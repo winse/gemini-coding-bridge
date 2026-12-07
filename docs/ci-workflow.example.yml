@@ -1,0 +1,50 @@
+# GitHub Actions CI 参考配置（可复制到 .github/workflows/ci.yml）
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-host:
+    name: Rust Native Host (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+      - name: Build gcb-host
+        run: cargo build --release
+      - name: Run unit, contract & integration tests
+        run: cargo test
+
+  chrome-extension:
+    name: Chrome MV3 Extension (TypeScript + Vitest + WXT)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm install
+      - name: Strict TypeScript check
+        run: npm run typecheck
+      - name: Run Vitest unit & 10-round loop tests
+        run: npm test
+      - name: Build WXT Chrome MV3 bundle
+        run: npm run build

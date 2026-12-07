@@ -181,8 +181,9 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       pickBtn.dataset.testid = 'btn-pick-workspace';
       pickBtn.addEventListener('click', () => {
         void runAction(async () => {
-          await actions.pickWorkspace();
           showWorkspacePicker = false;
+          await actions.pickWorkspace();
+          render();
         });
       });
       head.appendChild(pickBtn);
@@ -200,8 +201,9 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
           );
           selBtn.addEventListener('click', () => {
             void runAction(async () => {
-              await actions.selectWorkspace(ws.workspaceId);
               showWorkspacePicker = false;
+              await actions.selectWorkspace(ws.workspaceId);
+              render();
             });
           });
           const revBtn = el('button', 'gcb-btn gcb-btn-danger', '撤销');

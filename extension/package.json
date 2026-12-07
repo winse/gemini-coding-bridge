@@ -10,7 +10,7 @@
     "zip": "wxt zip",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "playwright test"
+    "test:e2e": "NODE_PATH=./node_modules playwright test"
   },
   "dependencies": {
     "zod": "^3.23.8"
