@@ -8,6 +8,7 @@ import { TaskCheckpoint } from '../../src/storage/indexeddb';
 export interface SidePanelActions {
   openSetupPage?(): Promise<void>;
   openActivityPage?(): Promise<void>;
+  openWorkbenchPage?(): Promise<void>;
   checkConnection(): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
@@ -80,6 +81,15 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     const topbar = el('header', 'gcb-topbar');
     topbar.appendChild(el('h1', 'gcb-brand', 'Gemini Coding Bridge'));
     const topActions = el('div', 'gcb-topbar-actions');
+
+    if (actions.openWorkbenchPage) {
+      const wbBtn = el('button', 'gcb-btn gcb-btn-primary', '主工作台 ↗');
+      wbBtn.dataset.testid = 'btn-open-workbench';
+      wbBtn.addEventListener('click', () => {
+        void runAction(() => actions.openWorkbenchPage!());
+      });
+      topActions.appendChild(wbBtn);
+    }
 
     if (actions.openSetupPage) {
       const setupBtn = el('button', 'gcb-btn gcb-btn-ghost', '初始化向导');

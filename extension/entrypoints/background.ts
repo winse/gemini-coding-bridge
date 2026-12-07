@@ -135,14 +135,19 @@ class TabMessagingAdapter implements PlatformAdapter {
     if (this.boundTabId !== null) {
       return this.boundTabId;
     }
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const active = tabs.find(
+    const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const active = activeTabs.find(
       (t) => typeof t.id === 'number' && (t.url ?? '').startsWith('https://gemini.google.com/'),
     );
-    if (!active || typeof active.id !== 'number') {
-      throw new Error('请先打开并切换到 https://gemini.google.com 会话标签页');
+    if (active && typeof active.id === 'number') {
+      return active.id;
     }
-    return active.id;
+    const anyGemini = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+    const fallback = anyGemini.find((t) => typeof t.id === 'number');
+    if (fallback && typeof fallback.id === 'number') {
+      return fallback.id;
+    }
+    throw new Error('未找到已打开的 https://gemini.google.com 通道标签页，请点击右上角「Gemini 通道」打开');
   }
 }
 
@@ -303,6 +308,45 @@ export default defineBackground({
               case 'openActivityPage': {
                 await chrome.tabs.create({ url: chrome.runtime.getURL('/activity.html') });
                 sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'openWorkbenchPage': {
+                await chrome.tabs.create({ url: chrome.runtime.getURL('/workbench.html') });
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'focusGeminiTab': {
+                const geminiTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+                if (geminiTabs[0]?.id !== undefined) {
+                  await chrome.tabs.update(geminiTabs[0].id, { active: true });
+                } else {
+                  await chrome.tabs.create({ url: 'https://gemini.google.com/app' });
+                }
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'enqueueSteering': {
+                await runtime.enqueueSteering(msg.instruction);
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'requestCompaction': {
+                const handoff = runtime.buildCompactionHandoff();
+                sendResponse({ ok: true, handoff });
+                break;
+              }
+              case 'restoreLatestCheckpoint': {
+                const cp = runtime.getCheckpoint();
+                if (!cp) throw new Error('当前无活动会话可回滚');
+                const cps = await hostClient.listCheckpoints(cp.sessionId);
+                const latest = cps[cps.length - 1];
+                if (!latest) throw new Error('当前会话暂无可回滚的文件快照');
+                const res = await hostClient.restoreCheckpoint({
+                  sessionId: cp.sessionId,
+                  workspaceId: cp.binding.workspaceId,
+                  checkpointId: latest.checkpointId,
+                });
+                sendResponse({ ok: true, restoredFiles: res.restoredFiles, state: await buildDashboardState() });
                 break;
               }
               case 'checkConnection': {
