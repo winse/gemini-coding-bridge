@@ -22,6 +22,9 @@ function bootstrap(): void {
   const port = chrome.runtime.connect({ name: SIDEPANEL_PORT_NAME });
 
   const app = mountSidePanelApp(root, {
+    async openSetupPage() {
+      await sendUiAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
+    },
     async checkConnection() {
       const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'checkConnection' });
       if (r.state) app.updateState(r.state);

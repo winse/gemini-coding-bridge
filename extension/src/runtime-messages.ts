@@ -38,6 +38,7 @@ export interface BridgeDashboardState {
 
 export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'getState' }
+  | { channel: 'gcb:ui-action'; action: 'openSetupPage' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
   | { channel: 'gcb:ui-action'; action: 'selectWorkspace'; workspaceId: string }
@@ -45,7 +46,12 @@ export type SidePanelActionMessage =
   | {
       channel: 'gcb:ui-action';
       action: 'updatePreferences';
-      patch: { mode?: PermissionMode; autoSend?: boolean };
+      patch: {
+        mode?: PermissionMode;
+        autoSend?: boolean;
+        agentAllowedCommands?: string[];
+        selectedWorkspaceId?: string | null;
+      };
     }
   | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string }
   | { channel: 'gcb:ui-action'; action: 'confirmSend' }

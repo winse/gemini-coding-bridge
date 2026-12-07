@@ -4,6 +4,7 @@ import { BridgeDashboardState } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
 
 export interface SidePanelActions {
+  openSetupPage?(): Promise<void>;
   checkConnection(): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
@@ -83,6 +84,15 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     topbar.appendChild(el('h1', 'gcb-brand', 'Gemini Coding Bridge'));
     const topActions = el('div', 'gcb-topbar-actions');
 
+    if (actions.openSetupPage) {
+      const setupBtn = el('button', 'gcb-btn gcb-btn-ghost', '初始化向导');
+      setupBtn.dataset.testid = 'btn-open-setup';
+      setupBtn.addEventListener('click', () => {
+        void runAction(() => actions.openSetupPage!());
+      });
+      topActions.appendChild(setupBtn);
+    }
+
     const switchWsBtn = el('button', 'gcb-btn gcb-btn-ghost', '切换项目');
     switchWsBtn.dataset.testid = 'btn-switch-project';
     switchWsBtn.addEventListener('click', () => {
@@ -114,9 +124,20 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       null;
 
     if (uiError || state.hostError) {
-      shell.appendChild(
-        el('div', 'gcb-error-banner', uiError ?? `本地连接异常：${state.hostError}`),
+      const banner = el('div', 'gcb-error-banner');
+      banner.appendChild(
+        el('div', undefined, uiError ?? `本地连接异常：${state.hostError}`),
       );
+      if (!state.hostConnected && actions.openSetupPage) {
+        const openWizBtn = el('button', 'gcb-btn gcb-btn-primary', '打开一站式初始化注册页');
+        openWizBtn.style.marginTop = '6px';
+        openWizBtn.dataset.testid = 'btn-banner-open-setup';
+        openWizBtn.addEventListener('click', () => {
+          void runAction(() => actions.openSetupPage!());
+        });
+        banner.appendChild(openWizBtn);
+      }
+      shell.appendChild(banner);
     }
 
     if (showSettings) {

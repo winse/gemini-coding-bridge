@@ -34,6 +34,19 @@ export function isTrustedGeminiTabSender(sender: chrome.runtime.MessageSender): 
   }
 }
 
+/**
+ * Verifies sender is a privileged extension page (`sidepanel.html` or `setup.html`)
+ * served from `chrome-extension://<our-id>/`, blocking content scripts on external webpages.
+ */
+export function isTrustedExtensionUiSender(sender: chrome.runtime.MessageSender): boolean {
+  if (sender.id !== chrome.runtime.id) return false;
+  const extOriginPrefix = `chrome-extension://${chrome.runtime.id}/`;
+  if (sender.url) {
+    return sender.url.startsWith(extOriginPrefix);
+  }
+  return !sender.tab;
+}
+
 class TabMessagingAdapter implements PlatformAdapter {
   private boundTabId: number | null = null;
   private readonly listeners = new Set<(event: AdapterEvent) => void>();
@@ -139,6 +152,15 @@ export default defineBackground({
       chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
     }
 
+    // Automatically open the One-Page Setup & Registration Wizard upon first extension install
+    chrome.runtime.onInstalled.addListener((details) => {
+      if (details.reason === 'install') {
+        chrome.tabs
+          .create({ url: chrome.runtime.getURL('/setup.html') })
+          .catch(() => undefined);
+      }
+    });
+
     const transport = new NativeTransport();
     const hostClient = new NativeHostClient(transport);
     const store = new IndexedDbCheckpointStore();
@@ -221,7 +243,7 @@ export default defineBackground({
 
     chrome.runtime.onConnect.addListener((port) => {
       if (port.name !== SIDEPANEL_PORT_NAME) return;
-      if (port.sender?.id !== chrome.runtime.id) {
+      if (!port.sender || !isTrustedExtensionUiSender(port.sender)) {
         port.disconnect();
         return;
       }
@@ -252,7 +274,7 @@ export default defineBackground({
       }
 
       if (channel === 'gcb:ui-action') {
-        if (sender.id !== chrome.runtime.id || sender.tab) {
+        if (!isTrustedExtensionUiSender(sender)) {
           sendResponse({ ok: false, error: 'Untrusted UI action sender rejected' });
           return false;
         }
@@ -262,6 +284,11 @@ export default defineBackground({
           try {
             switch (msg.action) {
               case 'getState': {
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'openSetupPage': {
+                await chrome.tabs.create({ url: chrome.runtime.getURL('/setup.html') });
                 sendResponse({ ok: true, state: await buildDashboardState() });
                 break;
               }

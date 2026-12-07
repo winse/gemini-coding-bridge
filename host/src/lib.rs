@@ -4,6 +4,7 @@ pub mod jobs;
 pub mod journal;
 pub mod policy;
 pub mod rpc;
+pub mod setup;
 pub mod transport;
 pub mod workspace;
 
@@ -11,8 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const LOG_RETENTION_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600); // 7 days per SPEC 9.2
-pub const LOG_RETENTION_MAX_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB per SPEC 9.2
+pub const LOG_RETENTION_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const LOG_RETENTION_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 pub fn resolve_default_data_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("GCB_DATA_DIR") {
@@ -32,7 +33,6 @@ pub fn resolve_default_data_dir() -> PathBuf {
     std::env::temp_dir().join("gemini-coding-bridge")
 }
 
-/// Enforces SPEC 9.2 retention policy (7 days or 100 MiB cap) on local log directory.
 pub fn enforce_log_retention(log_dir: &Path) {
     let Ok(entries) = fs::read_dir(log_dir) else {
         return;
@@ -58,7 +58,6 @@ pub fn enforce_log_retention(log_dir: &Path) {
         survivors.push((path, modified, meta.len()));
     }
 
-    // Oldest first if total exceeds 100 MiB
     survivors.sort_by_key(|(_, mtime, _)| *mtime);
     let mut total_bytes: u64 = survivors.iter().map(|(_, _, len)| *len).sum();
     for (path, _, len) in survivors {
