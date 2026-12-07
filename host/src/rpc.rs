@@ -9,18 +9,24 @@ use crate::jobs::{
     parse_and_validate_command, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS, SHELL_RETURN_BUDGET_BYTES,
 };
 use crate::journal::{OperationJournal, OperationState};
-use crate::snapshots::SnapshotStore;
+use crate::leases::PathLeaseRegistry;
 use crate::policy::{
     assess_command_risks, classify_tool, compute_json_digest, PermissionMode, PolicyEngine,
     ToolCategory,
 };
+use crate::snapshots::SnapshotStore;
 use crate::transport::{RpcRequest, RpcResponse, MAX_FRAME_BYTES, PROTOCOL_VERSION};
 use crate::workspace::{now_ms, pick_native_folder, WorkspaceRegistry};
+use crate::worktree::{
+    apply_worktree_changes, cleanup_git_worktree, create_git_worktree, inspect_worktree_diff,
+    WorktreeRecord,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,22 +34,31 @@ pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[serde(rename_all = "camelCase")]
 pub struct BoundSession {
     pub session_id: String,
+    pub parent_session_id: Option<String>,
     pub workspace_id: String,
     pub mode: PermissionMode,
+    pub scope_paths: Option<Vec<String>>,
     pub bound_at_ms: u64,
     pub modified_files: Vec<String>,
     pub last_test_status: String,
 }
 
-pub struct HostServer {
+struct HostInner {
     data_dir: PathBuf,
-    workspaces: WorkspaceRegistry,
-    policy: PolicyEngine,
-    journal: OperationJournal,
+    workspaces: RwLock<WorkspaceRegistry>,
+    policy: Mutex<PolicyEngine>,
+    journal: Mutex<OperationJournal>,
     snapshots: SnapshotStore,
+    leases: Mutex<PathLeaseRegistry>,
+    worktrees: RwLock<HashMap<String, WorktreeRecord>>,
     jobs: JobManager,
-    sessions: HashMap<String, BoundSession>,
+    sessions: RwLock<HashMap<String, BoundSession>>,
     started_at_ms: u64,
+}
+
+#[derive(Clone)]
+pub struct HostServer {
+    inner: Arc<HostInner>,
 }
 
 impl HostServer {
@@ -52,22 +67,40 @@ impl HostServer {
         let journal = OperationJournal::load(&data_dir)?;
         let snapshots = SnapshotStore::new(&data_dir)?;
         Ok(Self {
-            data_dir,
-            workspaces,
-            policy: PolicyEngine::new(),
-            journal,
-            snapshots,
-            jobs: JobManager::new(),
-            sessions: HashMap::new(),
-            started_at_ms: now_ms(),
+            inner: Arc::new(HostInner {
+                data_dir,
+                workspaces: RwLock::new(workspaces),
+                policy: Mutex::new(PolicyEngine::new()),
+                journal: Mutex::new(journal),
+                snapshots,
+                leases: Mutex::new(PathLeaseRegistry::new()),
+                worktrees: RwLock::new(HashMap::new()),
+                jobs: JobManager::new(),
+                sessions: RwLock::new(HashMap::new()),
+                started_at_ms: now_ms(),
+            }),
         })
     }
 
     pub async fn shutdown(&self) {
-        self.jobs.shutdown_all().await;
+        self.inner.jobs.shutdown_all().await;
+        let active_wts: Vec<(PathBuf, PathBuf)> = {
+            let wts = self.inner.worktrees.read().unwrap();
+            let ws = self.inner.workspaces.read().unwrap();
+            wts.values()
+                .filter_map(|wt| {
+                    ws.get_authorized(&wt.parent_workspace_id)
+                        .ok()
+                        .map(|p| (p.root_path.clone(), wt.root_path.clone()))
+                })
+                .collect()
+        };
+        for (parent_root, wt_root) in active_wts {
+            let _ = cleanup_git_worktree(&parent_root, &wt_root).await;
+        }
     }
 
-    pub async fn handle_request(&mut self, req: RpcRequest) -> RpcResponse {
+    pub async fn handle_request(&self, req: RpcRequest) -> RpcResponse {
         let id = req.id.clone();
         match self.dispatch(&req.method, &req.params).await {
             Ok(val) => RpcResponse::success(id, val),
@@ -75,15 +108,22 @@ impl HostServer {
         }
     }
 
-    async fn dispatch(&mut self, method: &str, params: &Value) -> HostResult<Value> {
+    async fn dispatch(&self, method: &str, params: &Value) -> HostResult<Value> {
         match method {
             "hello" => self.handle_hello(params),
             "health" => self.handle_health(),
             "workspace.pick" => self.handle_workspace_pick(params).await,
-            "workspace.list" => Ok(json!({ "workspaces": self.workspaces.list_active() })),
+            "workspace.list" => {
+                let list = self.inner.workspaces.read().unwrap().list_active();
+                Ok(json!({ "workspaces": list }))
+            }
             "workspace.revoke" => self.handle_workspace_revoke(params).await,
             "workspace.list_checkpoints" => self.handle_list_checkpoints(params),
             "workspace.restore_checkpoint" => self.handle_restore_checkpoint(params),
+            "worktree.create" => self.handle_worktree_create(params).await,
+            "worktree.diff" => self.handle_worktree_diff(params).await,
+            "worktree.apply" => self.handle_worktree_apply(params).await,
+            "worktree.cleanup" => self.handle_worktree_cleanup(params).await,
             "session.bind" => self.handle_session_bind(params),
             "session.close" => self.handle_session_close(params).await,
             "tool.describe" => Ok(Self::describe_tools()),
@@ -121,6 +161,9 @@ impl HostServer {
                 "workspace.nativePicker",
                 "filesystem.safeRead",
                 "filesystem.atomicEdit",
+                "filesystem.pathLeases",
+                "worktree.gitIsolation",
+                "rpc.asyncMultiplexed",
                 "jobs.boundedProcessTree",
                 "journal.durableReplayGuard",
                 "policy.threeTier"
@@ -129,15 +172,17 @@ impl HostServer {
     }
 
     fn handle_health(&self) -> HostResult<Value> {
+        let active_sessions = self.inner.sessions.read().unwrap().len();
+        let auth_ws = self.inner.workspaces.read().unwrap().list_active().len();
         Ok(json!({
             "status": "ok",
-            "uptimeMs": now_ms().saturating_sub(self.started_at_ms),
-            "activeSessions": self.sessions.len(),
-            "authorizedWorkspaces": self.workspaces.list_active().len()
+            "uptimeMs": now_ms().saturating_sub(self.inner.started_at_ms),
+            "activeSessions": active_sessions,
+            "authorizedWorkspaces": auth_ws
         }))
     }
 
-    async fn handle_workspace_pick(&mut self, params: &Value) -> HostResult<Value> {
+    async fn handle_workspace_pick(&self, params: &Value) -> HostResult<Value> {
         let allow_send = params
             .get("allowSendToGemini")
             .and_then(|v| v.as_bool())
@@ -159,36 +204,97 @@ impl HostServer {
             pick_native_folder(prompt_title).await?
         };
 
-        let summary = self.workspaces.register_directory(&chosen_path, allow_send)?;
+        let summary = self
+            .inner
+            .workspaces
+            .write()
+            .unwrap()
+            .register_directory(&chosen_path, allow_send)?;
         Ok(json!({ "workspace": summary }))
     }
 
-    async fn handle_workspace_revoke(&mut self, params: &Value) -> HostResult<Value> {
+    async fn handle_workspace_revoke(&self, params: &Value) -> HostResult<Value> {
         let workspace_id = required_str(params, "workspaceId")?;
-        let affected_sessions: Vec<String> = self
-            .sessions
-            .values()
-            .filter(|s| s.workspace_id == workspace_id)
-            .map(|s| s.session_id.clone())
-            .collect();
+        let affected_sessions: Vec<String> = {
+            let sess_map = self.inner.sessions.read().unwrap();
+            sess_map
+                .values()
+                .filter(|s| s.workspace_id == workspace_id)
+                .map(|s| s.session_id.clone())
+                .collect()
+        };
         for sid in affected_sessions {
-            self.jobs.stop_all_for_session(&sid).await;
-            self.policy.revoke_session(&sid);
-            self.sessions.remove(&sid);
+            self.inner.jobs.stop_all_for_session(&sid).await;
+            self.inner.policy.lock().unwrap().revoke_session(&sid);
+            self.inner.leases.lock().unwrap().release_session(&sid);
+            self.inner.sessions.write().unwrap().remove(&sid);
         }
-        self.workspaces.revoke(workspace_id)?;
+        let child_wts: Vec<(PathBuf, PathBuf, String)> = {
+            let mut wts = self.inner.worktrees.write().unwrap();
+            let ws = self.inner.workspaces.read().unwrap();
+            let p_root = ws.get_authorized(workspace_id).ok().map(|p| p.root_path.clone());
+            let keys: Vec<String> = wts
+                .values()
+                .filter(|r| r.parent_workspace_id == workspace_id)
+                .map(|r| r.worktree_workspace_id.clone())
+                .collect();
+            let mut out = Vec::new();
+            for k in keys {
+                if let Some(rec) = wts.remove(&k) {
+                    if let Some(ref pr) = p_root {
+                        out.push((pr.clone(), rec.root_path, k));
+                    }
+                }
+            }
+            out
+        };
+        for (p_root, wt_root, wt_id) in child_wts {
+            self.inner.workspaces.write().unwrap().remove_ephemeral(&wt_id);
+            let _ = cleanup_git_worktree(&p_root, &wt_root).await;
+        }
+        self.inner
+            .leases
+            .lock()
+            .unwrap()
+            .release_workspace(workspace_id);
+        self.inner.workspaces.write().unwrap().revoke(workspace_id)?;
         Ok(json!({ "revoked": true, "workspaceId": workspace_id }))
     }
 
-    fn handle_session_bind(&mut self, params: &Value) -> HostResult<Value> {
+    fn handle_session_bind(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
-        let ws = self.workspaces.get_authorized(workspace_id)?;
-        let mode: PermissionMode = params
+        let parent_session_id = params
+            .get("parentSessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let project_name = {
+            let ws = self.inner.workspaces.read().unwrap();
+            ws.get_authorized(workspace_id)?.name.clone()
+        };
+
+        let mut requested_mode: PermissionMode = params
             .get("mode")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or(PermissionMode::Edit);
+
+        // Enforce Permission Ceiling Intersection if parentSessionId is specified!
+        if let Some(ref pid) = parent_session_id {
+            if let Some(parent_sess) = self.inner.sessions.read().unwrap().get(pid) {
+                requested_mode = intersect_permission_mode(parent_sess.mode, requested_mode);
+            }
+        }
+
+        let scope_paths = params
+            .get("scopePaths")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            });
 
         if let Some(allowed_cmds) = params
             .get("agentAllowedCommands")
@@ -198,34 +304,196 @@ impl HostServer {
                 .iter()
                 .filter_map(|x| x.as_str().map(str::to_string))
                 .collect();
-            self.policy
+            self.inner
+                .policy
+                .lock()
+                .unwrap()
                 .register_agent_command_signatures(session_id, sigs);
         }
 
         let session = BoundSession {
             session_id: session_id.to_string(),
+            parent_session_id,
             workspace_id: workspace_id.to_string(),
-            mode,
+            mode: requested_mode,
+            scope_paths,
             bound_at_ms: now_ms(),
             modified_files: Vec::new(),
             last_test_status: "not_run".to_string(),
         };
-        self.sessions.insert(session_id.to_string(), session.clone());
+        self.inner
+            .sessions
+            .write()
+            .unwrap()
+            .insert(session_id.to_string(), session.clone());
         Ok(json!({
             "session": session,
-            "projectName": ws.name
+            "projectName": project_name
         }))
     }
 
-    async fn handle_session_close(&mut self, params: &Value) -> HostResult<Value> {
+    async fn handle_session_close(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
-        self.jobs.stop_all_for_session(session_id).await;
-        self.policy.revoke_session(session_id);
-        let removed = self.sessions.remove(session_id);
+        // Collect this session + any subordinate child sessions so parent close cascades cleanly!
+        let to_close: Vec<String> = {
+            let sess_map = self.inner.sessions.read().unwrap();
+            let mut ids = vec![session_id.to_string()];
+            for s in sess_map.values() {
+                if s.parent_session_id.as_deref() == Some(session_id) {
+                    ids.push(s.session_id.clone());
+                }
+            }
+            ids
+        };
+
+        let mut closed_any = false;
+        for sid in to_close {
+            self.inner.jobs.stop_all_for_session(&sid).await;
+            self.inner.policy.lock().unwrap().revoke_session(&sid);
+            self.inner.leases.lock().unwrap().release_session(&sid);
+            if self.inner.sessions.write().unwrap().remove(&sid).is_some() {
+                closed_any = true;
+            }
+        }
+
         Ok(json!({
-            "closed": removed.is_some(),
+            "closed": closed_any,
             "sessionId": session_id
         }))
+    }
+
+    async fn handle_worktree_create(&self, params: &Value) -> HostResult<Value> {
+        let parent_workspace_id = required_str(params, "parentWorkspaceId")?;
+        let parent_session_id = required_str(params, "parentSessionId")?;
+        let subagent_id = required_str(params, "subagentId")?;
+
+        let parent_root = {
+            let ws = self.inner.workspaces.read().unwrap();
+            ws.get_authorized(parent_workspace_id)?.root_path.clone()
+        };
+
+        let wt_path = create_git_worktree(
+            &self.inner.data_dir,
+            &parent_root,
+            parent_session_id,
+            subagent_id,
+        )
+        .await?;
+
+        let summary = self
+            .inner
+            .workspaces
+            .write()
+            .unwrap()
+            .register_ephemeral_worktree(parent_workspace_id, subagent_id, &wt_path)?;
+
+        let rec = WorktreeRecord {
+            worktree_workspace_id: summary.workspace_id.clone(),
+            parent_workspace_id: parent_workspace_id.to_string(),
+            parent_session_id: parent_session_id.to_string(),
+            subagent_id: subagent_id.to_string(),
+            root_path: wt_path,
+        };
+        self.inner
+            .worktrees
+            .write()
+            .unwrap()
+            .insert(summary.workspace_id.clone(), rec);
+
+        Ok(json!({
+            "worktreeWorkspaceId": summary.workspace_id,
+            "workspace": summary
+        }))
+    }
+
+    async fn handle_worktree_diff(&self, params: &Value) -> HostResult<Value> {
+        let wt_ws_id = required_str(params, "worktreeWorkspaceId")?;
+        let wt_root = {
+            let wts = self.inner.worktrees.read().unwrap();
+            wts.get(wt_ws_id)
+                .map(|r| r.root_path.clone())
+                .ok_or_else(|| HostError::invalid_args(format!("Unknown worktree '{wt_ws_id}'")))?
+        };
+        let report = inspect_worktree_diff(&wt_root).await?;
+        Ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+    }
+
+    async fn handle_worktree_apply(&self, params: &Value) -> HostResult<Value> {
+        let wt_ws_id = required_str(params, "worktreeWorkspaceId")?;
+        let filter_paths = params.get("paths").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        });
+
+        let expected_parent_ws = params.get("parentWorkspaceId").and_then(|v| v.as_str());
+        let (wt_rec, parent_root) = {
+            let wts = self.inner.worktrees.read().unwrap();
+            let rec = wts
+                .get(wt_ws_id)
+                .cloned()
+                .ok_or_else(|| HostError::invalid_args(format!("Unknown worktree '{wt_ws_id}'")))?;
+            if let Some(exp) = expected_parent_ws {
+                if exp != rec.parent_workspace_id {
+                    return Err(HostError::session_mismatch(format!(
+                        "Worktree parentWorkspaceId '{}' != expected '{}'",
+                        rec.parent_workspace_id, exp
+                    )));
+                }
+            }
+            let ws = self.inner.workspaces.read().unwrap();
+            let p_root = ws.get_authorized(&rec.parent_workspace_id)?.root_path.clone();
+            (rec, p_root)
+        };
+
+        let applied = apply_worktree_changes(
+            &wt_rec.root_path,
+            &parent_root,
+            &self.inner.snapshots,
+            &wt_rec.parent_session_id,
+            &wt_rec.parent_workspace_id,
+            &wt_rec.subagent_id,
+            filter_paths.as_deref(),
+        )
+        .await?;
+
+        if !applied.is_empty() {
+            let mut sessions = self.inner.sessions.write().unwrap();
+            if let Some(parent_sess) = sessions.get_mut(&wt_rec.parent_session_id) {
+                for p in &applied {
+                    if !parent_sess.modified_files.contains(p) {
+                        parent_sess.modified_files.push(p.clone());
+                    }
+                }
+                parent_sess.last_test_status = "pending_retest".to_string();
+            }
+        }
+
+        Ok(json!({ "ok": true, "appliedFiles": applied }))
+    }
+
+    async fn handle_worktree_cleanup(&self, params: &Value) -> HostResult<Value> {
+        let wt_ws_id = required_str(params, "worktreeWorkspaceId")?;
+        let removed = self.inner.worktrees.write().unwrap().remove(wt_ws_id);
+        let Some(wt_rec) = removed else {
+            return Ok(json!({ "cleaned": false }));
+        };
+        self.inner
+            .workspaces
+            .write()
+            .unwrap()
+            .remove_ephemeral(wt_ws_id);
+
+        let parent_root = {
+            let ws = self.inner.workspaces.read().unwrap();
+            ws.get_authorized(&wt_rec.parent_workspace_id)
+                .map(|p| p.root_path.clone())
+                .ok()
+        };
+        if let Some(p_root) = parent_root {
+            cleanup_git_worktree(&p_root, &wt_rec.root_path).await?;
+        }
+        Ok(json!({ "cleaned": true, "worktreeWorkspaceId": wt_ws_id }))
     }
 
     fn describe_tools() -> Value {
@@ -247,20 +515,28 @@ impl HostServer {
         })
     }
 
-    fn verify_bound_session(&self, session_id: &str, workspace_id: &str) -> HostResult<(&BoundSession, PathBuf, String)> {
-        let sess = self.sessions.get(session_id).ok_or_else(|| {
-            HostError::session_mismatch(format!("Session '{session_id}' is not bound"))
-        })?;
+    fn verify_bound_session(&self, session_id: &str, workspace_id: &str) -> HostResult<(BoundSession, PathBuf, String)> {
+        let sess = self
+            .inner
+            .sessions
+            .read()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                HostError::session_mismatch(format!("Session '{session_id}' is not bound"))
+            })?;
         if sess.workspace_id != workspace_id {
             return Err(HostError::session_mismatch(
                 "Session workspaceId does not match request workspaceId",
             ));
         }
-        let ws = self.workspaces.get_authorized(workspace_id)?;
+        let ws_guard = self.inner.workspaces.read().unwrap();
+        let ws = ws_guard.get_authorized(workspace_id)?;
         Ok((sess, ws.root_path.clone(), ws.name.clone()))
     }
 
-    fn handle_tool_preview(&mut self, params: &Value) -> HostResult<Value> {
+    fn handle_tool_preview(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let operation_id = required_str(params, "operationId")?;
@@ -271,7 +547,10 @@ impl HostServer {
         let mode = sess.mode;
         let args_digest = compute_json_digest(&args);
         let _ = self
+            .inner
             .journal
+            .lock()
+            .unwrap()
             .check_replay(operation_id, session_id, workspace_id, &args_digest)?;
 
         let category = classify_tool(tool_name)?;
@@ -285,8 +564,15 @@ impl HostServer {
 
         match tool_name {
             "edit_files" => {
-                let (_, preview) = prepare_edit_files(&root, &args)?;
-                self.journal.record_prepared(
+                let (prepared, preview) = prepare_edit_files(&root, &args)?;
+                let rel_paths: Vec<String> = prepared.iter().map(|e| e.relative_path.clone()).collect();
+                self.inner.leases.lock().unwrap().check_can_acquire(
+                    workspace_id,
+                    session_id,
+                    &rel_paths,
+                    sess.scope_paths.as_deref(),
+                )?;
+                self.inner.journal.lock().unwrap().record_prepared(
                     operation_id,
                     session_id,
                     workspace_id,
@@ -307,8 +593,15 @@ impl HostServer {
                 }))
             }
             "write_file" => {
-                let (_, preview) = prepare_write_file(&root, &args)?;
-                self.journal.record_prepared(
+                let (single, preview) = prepare_write_file(&root, &args)?;
+                let rel_paths = vec![single.relative_path];
+                self.inner.leases.lock().unwrap().check_can_acquire(
+                    workspace_id,
+                    session_id,
+                    &rel_paths,
+                    sess.scope_paths.as_deref(),
+                )?;
+                self.inner.journal.lock().unwrap().record_prepared(
                     operation_id,
                     session_id,
                     workspace_id,
@@ -332,7 +625,7 @@ impl HostServer {
                 let spec =
                     parse_and_validate_command(&root, &args, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
                 let risks = assess_command_risks(&args);
-                self.journal.record_prepared(
+                self.inner.journal.lock().unwrap().record_prepared(
                     operation_id,
                     session_id,
                     workspace_id,
@@ -341,7 +634,10 @@ impl HostServer {
                     HashMap::new(),
                 )?;
                 let requires_approval = self
+                    .inner
                     .policy
+                    .lock()
+                    .unwrap()
                     .authorize_tool_call(
                         mode,
                         workspace_id,
@@ -378,7 +674,7 @@ impl HostServer {
         }
     }
 
-    fn handle_tool_approve(&mut self, params: &Value) -> HostResult<Value> {
+    fn handle_tool_approve(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let operation_id = required_str(params, "operationId")?;
@@ -405,7 +701,7 @@ impl HostServer {
         };
 
         let ttl_ms = params.get("ttlMs").and_then(|v| v.as_u64());
-        let grant = self.policy.issue_approval(
+        let grant = self.inner.policy.lock().unwrap().issue_approval(
             workspace_id,
             session_id,
             operation_id,
@@ -420,7 +716,7 @@ impl HostServer {
         }))
     }
 
-    async fn handle_tool_call(&mut self, params: &Value) -> HostResult<Value> {
+    async fn handle_tool_call(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let operation_id = required_str(params, "operationId")?;
@@ -432,15 +728,21 @@ impl HostServer {
         let mode = sess.mode;
         let args_digest = compute_json_digest(&args);
 
-        if let Some(cached) =
-            self.journal
-                .check_replay(operation_id, session_id, workspace_id, &args_digest)?
-        {
+        let cached = self
+            .inner
+            .journal
+            .lock()
+            .unwrap()
+            .check_replay(operation_id, session_id, workspace_id, &args_digest)?
+            .cloned();
+
+        if let Some(cached) = cached {
             return match cached.state {
-                OperationState::Succeeded => Ok(cached.cached_result.clone().unwrap_or_else(|| json!({}))),
+                OperationState::Succeeded => {
+                    Ok(cached.cached_result.unwrap_or_else(|| json!({})))
+                }
                 OperationState::Failed => Err(cached
                     .error
-                    .clone()
                     .unwrap_or_else(|| HostError::invalid_protocol("Cached operation failed"))),
                 _ => Err(HostError::unknown_outcome(
                     "Operation state is indeterminate; manual inspection required",
@@ -475,7 +777,8 @@ impl HostServer {
                         .unwrap_or(SHELL_RETURN_BUDGET_BYTES as u64)
                         as usize;
                     let wait_ms = args.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(1_500);
-                    self.jobs
+                    self.inner
+                        .jobs
                         .poll_job(
                             session_id,
                             workspace_id,
@@ -489,7 +792,10 @@ impl HostServer {
                 }
                 "stop_job" => {
                     let job_id = required_str(&args, "jobId")?;
-                    self.jobs.stop_job(session_id, workspace_id, job_id).await
+                    self.inner
+                        .jobs
+                        .stop_job(session_id, workspace_id, job_id)
+                        .await
                 }
                 _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_name}'"))),
             },
@@ -501,7 +807,7 @@ impl HostServer {
                     (vec![single], prev)
                 };
 
-                self.policy.authorize_tool_call(
+                self.inner.policy.lock().unwrap().authorize_tool_call(
                     mode,
                     workspace_id,
                     session_id,
@@ -512,23 +818,34 @@ impl HostServer {
                     approval_id,
                 )?;
 
-                if self.journal.get(operation_id).is_none() {
-                    self.journal.record_prepared(
-                        operation_id,
-                        session_id,
-                        workspace_id,
-                        tool_name,
-                        &args_digest,
-                        preview.before_hashes,
-                    )?;
-                }
-                self.journal.record_started(operation_id)?;
-
                 let rel_paths: Vec<String> = prepared_edits
                     .iter()
                     .map(|e| e.relative_path.clone())
                     .collect();
-                let _ = self.snapshots.capture_before_edit(
+
+                self.inner.leases.lock().unwrap().acquire_paths(
+                    workspace_id,
+                    session_id,
+                    &rel_paths,
+                    sess.scope_paths.as_deref(),
+                )?;
+
+                {
+                    let mut j = self.inner.journal.lock().unwrap();
+                    if j.get(operation_id).is_none() {
+                        j.record_prepared(
+                            operation_id,
+                            session_id,
+                            workspace_id,
+                            tool_name,
+                            &args_digest,
+                            preview.before_hashes,
+                        )?;
+                    }
+                    j.record_started(operation_id)?;
+                }
+
+                let _ = self.inner.snapshots.capture_before_edit(
                     session_id,
                     workspace_id,
                     operation_id,
@@ -538,20 +855,41 @@ impl HostServer {
 
                 match commit_prepared_edits(&root, &prepared_edits) {
                     Ok((res_val, after_hashes)) => {
-                        if let Some(sess_mut) = self.sessions.get_mut(session_id) {
-                            for path in after_hashes.keys() {
-                                if !sess_mut.modified_files.contains(path) {
-                                    sess_mut.modified_files.push(path.clone());
+                        {
+                            let mut sessions = self.inner.sessions.write().unwrap();
+                            if let Some(sess_mut) = sessions.get_mut(session_id) {
+                                for path in after_hashes.keys() {
+                                    if !sess_mut.modified_files.contains(path) {
+                                        sess_mut.modified_files.push(path.clone());
+                                    }
+                                }
+                                sess_mut.last_test_status = "pending_retest".to_string();
+                            }
+                            if let Some(ref pid) = sess.parent_session_id {
+                                if let Some(parent_mut) = sessions.get_mut(pid) {
+                                    for path in after_hashes.keys() {
+                                        if !parent_mut.modified_files.contains(path) {
+                                            parent_mut.modified_files.push(path.clone());
+                                        }
+                                    }
+                                    parent_mut.last_test_status = "pending_retest".to_string();
                                 }
                             }
-                            sess_mut.last_test_status = "pending_retest".to_string();
                         }
-                        self.journal
-                            .record_succeeded(operation_id, after_hashes, res_val.clone())?;
+                        self.inner.journal.lock().unwrap().record_succeeded(
+                            operation_id,
+                            after_hashes,
+                            res_val.clone(),
+                        )?;
                         Ok(res_val)
                     }
                     Err((err, _partial)) => {
-                        let _ = self.journal.record_failed(operation_id, err.clone());
+                        let _ = self
+                            .inner
+                            .journal
+                            .lock()
+                            .unwrap()
+                            .record_failed(operation_id, err.clone());
                         Err(err)
                     }
                 }
@@ -559,7 +897,7 @@ impl HostServer {
             ToolCategory::ShellCommand => {
                 let spec =
                     parse_and_validate_command(&root, &args, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
-                self.policy.authorize_tool_call(
+                self.inner.policy.lock().unwrap().authorize_tool_call(
                     mode,
                     workspace_id,
                     session_id,
@@ -570,50 +908,65 @@ impl HostServer {
                     approval_id,
                 )?;
 
-                if self.journal.get(operation_id).is_none() {
-                    self.journal.record_prepared(
-                        operation_id,
-                        session_id,
-                        workspace_id,
-                        tool_name,
-                        &args_digest,
-                        HashMap::new(),
-                    )?;
+                {
+                    let mut j = self.inner.journal.lock().unwrap();
+                    if j.get(operation_id).is_none() {
+                        j.record_prepared(
+                            operation_id,
+                            session_id,
+                            workspace_id,
+                            tool_name,
+                            &args_digest,
+                            HashMap::new(),
+                        )?;
+                    }
+                    j.record_started(operation_id)?;
                 }
-                self.journal.record_started(operation_id)?;
 
                 let wait_for_completion = tool_name == "run_command";
                 match self
+                    .inner
                     .jobs
                     .launch_job(session_id, workspace_id, &root, spec.clone(), wait_for_completion)
                     .await
                 {
                     Ok(res_val) => {
                         if is_test_command_label(&spec.label) {
-                            if let Some(sess_mut) = self.sessions.get_mut(session_id) {
-                                let running = res_val
-                                    .get("running")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                                if !running {
-                                    let code = res_val
-                                        .get("exitCode")
-                                        .and_then(|v| v.as_i64())
-                                        .unwrap_or(-1);
-                                    sess_mut.last_test_status = if code == 0 {
-                                        "passed".to_string()
-                                    } else {
-                                        "failed".to_string()
-                                    };
+                            let running = res_val
+                                .get("running")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if !running {
+                                let code = res_val
+                                    .get("exitCode")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(-1);
+                                let status_str = if code == 0 { "passed" } else { "failed" };
+                                let mut sessions = self.inner.sessions.write().unwrap();
+                                if let Some(sess_mut) = sessions.get_mut(session_id) {
+                                    sess_mut.last_test_status = status_str.to_string();
+                                }
+                                if let Some(ref pid) = sess.parent_session_id {
+                                    if let Some(parent_mut) = sessions.get_mut(pid) {
+                                        parent_mut.last_test_status = status_str.to_string();
+                                    }
                                 }
                             }
                         }
-                        self.journal
-                            .record_succeeded(operation_id, HashMap::new(), res_val.clone())?;
+                        self.inner.journal.lock().unwrap().record_succeeded(
+                            operation_id,
+                            HashMap::new(),
+                            res_val.clone(),
+                        )?;
                         Ok(res_val)
                     }
                     Err(err) => {
-                        let _ = self.journal.record_failed(operation_id, err.clone());
+                        let _ = self
+                            .inner
+                            .journal
+                            .lock()
+                            .unwrap()
+                            .record_failed(operation_id, err.clone());
                         Err(err)
                     }
                 }
@@ -621,7 +974,7 @@ impl HostServer {
         }
     }
 
-    async fn handle_job_poll(&mut self, params: &Value) -> HostResult<Value> {
+    async fn handle_job_poll(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let job_id = required_str(params, "jobId")?;
@@ -643,6 +996,7 @@ impl HostServer {
         let wait_ms = params.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(1_500);
 
         let res = self
+            .inner
             .jobs
             .poll_job(
                 session_id,
@@ -658,8 +1012,11 @@ impl HostServer {
         let running = res.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
         if !running {
             if let Some(code) = res.get("exitCode").and_then(|v| v.as_i64()) {
-                if let Some(sess_mut) = self.sessions.get_mut(session_id) {
-                    if sess_mut.last_test_status == "not_run"
+                let cmd_label = res.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                let mut sessions = self.inner.sessions.write().unwrap();
+                if let Some(sess_mut) = sessions.get_mut(session_id) {
+                    if is_test_command_label(cmd_label)
+                        || sess_mut.last_test_status == "not_run"
                         || sess_mut.last_test_status == "pending_retest"
                     {
                         sess_mut.last_test_status = if code == 0 {
@@ -680,12 +1037,19 @@ impl HostServer {
         let workspace_id = required_str(params, "workspaceId")?;
         let job_id = required_str(params, "jobId")?;
         let _ = self.verify_bound_session(session_id, workspace_id)?;
-        self.jobs.stop_job(session_id, workspace_id, job_id).await
+        self.inner
+            .jobs
+            .stop_job(session_id, workspace_id, job_id)
+            .await
     }
 
     fn handle_operation_status(&self, params: &Value) -> HostResult<Value> {
         let operation_id = required_str(params, "operationId")?;
-        let Some(rec) = self.journal.get(operation_id) else {
+        let rec = {
+            let j = self.inner.journal.lock().unwrap();
+            j.get(operation_id).cloned()
+        };
+        let Some(rec) = rec else {
             return Ok(json!({
                 "operationId": operation_id,
                 "found": false,
@@ -694,7 +1058,13 @@ impl HostServer {
         };
 
         let mut current_hashes = HashMap::new();
-        if let Ok(ws) = self.workspaces.get_authorized(&rec.workspace_id) {
+        if let Ok(ws) = self
+            .inner
+            .workspaces
+            .read()
+            .unwrap()
+            .get_authorized(&rec.workspace_id)
+        {
             for rel in rec.before_hashes.keys() {
                 if let Ok(resolved) =
                     resolve_workspace_path(&ws.root_path, rel, false, false, false)
@@ -708,12 +1078,18 @@ impl HostServer {
             }
         }
 
-        let session_summary = self.sessions.get(&rec.session_id).map(|s| {
-            json!({
-                "modifiedFiles": s.modified_files,
-                "lastTestStatus": s.last_test_status
-            })
-        });
+        let session_summary = self
+            .inner
+            .sessions
+            .read()
+            .unwrap()
+            .get(&rec.session_id)
+            .map(|s| {
+                json!({
+                    "modifiedFiles": s.modified_files,
+                    "lastTestStatus": s.last_test_status
+                })
+            });
 
         Ok(json!({
             "operationId": rec.operation_id,
@@ -732,7 +1108,10 @@ impl HostServer {
     fn handle_logs_export(&self, params: &Value) -> HostResult<Value> {
         let session_id = params.get("sessionId").and_then(|v| v.as_str());
         let ops = if let Some(sid) = session_id {
-            self.journal
+            self.inner
+                .journal
+                .lock()
+                .unwrap()
                 .list_session_operations(sid)
                 .into_iter()
                 .cloned()
@@ -740,9 +1119,10 @@ impl HostServer {
         } else {
             Vec::new()
         };
-        let sess_info = session_id.and_then(|sid| self.sessions.get(sid)).cloned();
+        let sess_info =
+            session_id.and_then(|sid| self.inner.sessions.read().unwrap().get(sid).cloned());
         Ok(json!({
-            "dataDirHint": self.data_dir.file_name().and_then(|s| s.to_str()).unwrap_or("GeminiCodingBridge"),
+            "dataDirHint": self.inner.data_dir.file_name().and_then(|s| s.to_str()).unwrap_or("GeminiCodingBridge"),
             "session": sess_info,
             "operations": ops
         }))
@@ -750,28 +1130,40 @@ impl HostServer {
 
     fn handle_list_checkpoints(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
-        let checkpoints = self.snapshots.list_session_checkpoints(session_id)?;
+        let checkpoints = self.inner.snapshots.list_session_checkpoints(session_id)?;
         Ok(json!({ "checkpoints": checkpoints }))
     }
 
-    fn handle_restore_checkpoint(&mut self, params: &Value) -> HostResult<Value> {
+    fn handle_restore_checkpoint(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let checkpoint_id = required_str(params, "checkpointId")?;
-        let root = PathBuf::from(&self.workspaces.get_authorized(workspace_id)?.root_path);
+        let root = {
+            let ws = self.inner.workspaces.read().unwrap();
+            ws.get_authorized(workspace_id)?.root_path.clone()
+        };
         let restored = self
+            .inner
             .snapshots
             .restore_checkpoint(session_id, checkpoint_id, &root)?;
         Ok(json!({ "ok": true, "restoredFiles": restored }))
     }
 
-    fn handle_logs_clear(&mut self) -> HostResult<Value> {
-        let active: Vec<String> = self.sessions.keys().cloned().collect();
-        let removed = self.journal.clear_completed(&active)?;
+    fn handle_logs_clear(&self) -> HostResult<Value> {
+        let active: Vec<String> = self.inner.sessions.read().unwrap().keys().cloned().collect();
+        let removed = self.inner.journal.lock().unwrap().clear_completed(&active)?;
         Ok(json!({
             "clearedOperations": removed,
             "preservedActiveSessions": active.len()
         }))
+    }
+}
+
+fn intersect_permission_mode(parent: PermissionMode, requested: PermissionMode) -> PermissionMode {
+    match (parent, requested) {
+        (PermissionMode::Ask, _) | (_, PermissionMode::Ask) => PermissionMode::Ask,
+        (PermissionMode::Edit, _) | (_, PermissionMode::Edit) => PermissionMode::Edit,
+        (PermissionMode::Agent, PermissionMode::Agent) => PermissionMode::Agent,
     }
 }
 
