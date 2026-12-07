@@ -1,0 +1,9 @@
+{
+  "name": "com.geminicoding.bridge",
+  "description": "Gemini Coding Bridge local host",
+  "path": "__HOST_EXE_PATH__",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://__EXTENSION_ID__/"
+  ]
+}

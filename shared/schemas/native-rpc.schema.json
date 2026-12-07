@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://geminicodingbridge.local/schemas/native-rpc.v1.json",
+  "title": "Gemini Coding Bridge Native Messaging RPC v1",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/RpcRequest" },
+    { "$ref": "#/$defs/RpcResponse" }
+  ],
+  "$defs": {
+    "RpcMethod": {
+      "type": "string",
+      "enum": [
+        "hello",
+        "health",
+        "workspace.pick",
+        "workspace.list",
+        "workspace.revoke",
+        "session.bind",
+        "session.close",
+        "tool.describe",
+        "tool.preview",
+        "tool.approve",
+        "tool.call",
+        "job.poll",
+        "job.stop",
+        "operation.status",
+        "logs.export",
+        "logs.clear"
+      ]
+    },
+    "RpcRequest": {
+      "type": "object",
+      "required": ["v", "id", "method"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "method": { "$ref": "#/$defs/RpcMethod" },
+        "params": { "type": "object" }
+      }
+    },
+    "RpcResponse": {
+      "type": "object",
+      "required": ["v", "id", "ok"],
+      "additionalProperties": false,
+      "properties": {
+        "v": { "const": 1 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ok": { "type": "boolean" },
+        "result": { "type": "object" },
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "retryable"],
+          "additionalProperties": false,
+          "properties": {
+            "code": { "type": "string" },
+            "message": { "type": "string" },
+            "retryable": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

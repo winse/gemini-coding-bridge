@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://geminicodingbridge.local/schemas/gcb-protocol.v1.json",
+  "title": "GCB/1 Application Tool Protocol",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/CallsEnvelope" },
+    { "$ref": "#/$defs/ResultsEnvelope" },
+    { "$ref": "#/$defs/DoneEnvelope" },
+    { "$ref": "#/$defs/AskEnvelope" }
+  ],
+  "$defs": {
+    "Header": {
+      "type": "object",
+      "required": ["v", "session", "request", "round"],
+      "properties": {
+        "v": { "const": 1 },
+        "session": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "request": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "round": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "ToolCall": {
+      "type": "object",
+      "required": ["id", "name", "args"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": {
+          "type": "string",
+          "enum": [
+            "project_info",
+            "list_files",
+            "search",
+            "read_files",
+            "edit_files",
+            "write_file",
+            "run_command",
+            "start_job",
+            "poll_job",
+            "stop_job"
+          ]
+        },
+        "args": { "type": "object" }
+      }
+    },
+    "CallsEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/Header" },
+        {
+          "type": "object",
+          "required": ["type", "calls"],
+          "additionalProperties": false,
+          "properties": {
+            "v": { "const": 1 },
+            "type": { "const": "calls" },
+            "session": { "type": "string" },
+            "request": { "type": "string" },
+            "round": { "type": "integer" },
+            "calls": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": { "$ref": "#/$defs/ToolCall" }
+            }
+          }
+        }
+      ]
+    },
+    "ErrorObject": {
+      "type": "object",
+      "required": ["code", "message", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "HOST_UNAVAILABLE",
+            "VERSION_MISMATCH",
+            "INVALID_PROTOCOL",
+            "SESSION_MISMATCH",
+            "INVALID_PATH",
+            "SENSITIVE_FILE",
+            "PERMISSION_DENIED",
+            "APPROVAL_REQUIRED",
+            "USER_REJECTED",
+            "FILE_CHANGED",
+            "PATCH_CONFLICT",
+            "TOOL_NOT_FOUND",
+            "INVALID_ARGS",
+            "TIMEOUT",
+            "OUTPUT_LIMIT",
+            "UNKNOWN_OUTCOME",
+            "PLATFORM_BLOCKED"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "ToolResultItem": {
+      "type": "object",
+      "required": ["id", "ok"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "ok": { "type": "boolean" },
+        "data": { "type": "object" },
+        "error": { "$ref": "#/$defs/ErrorObject" }
+      }
+    },
+    "ResultsEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/Header" },
+        {
+          "type": "object",
+          "required": ["type", "results", "next"],
+          "additionalProperties": false,
+          "properties": {
+            "v": { "const": 1 },
+            "type": { "const": "results" },
+            "session": { "type": "string" },
+            "request": { "type": "string" },
+            "round": { "type": "integer" },
+            "results": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": { "$ref": "#/$defs/ToolResultItem" }
+            },
+            "next": {
+              "type": "object",
+              "required": ["request", "round"],
+              "additionalProperties": false,
+              "properties": {
+                "request": { "type": "string", "minLength": 1 },
+                "round": { "type": "integer", "minimum": 1 }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "DoneEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/Header" },
+        {
+          "type": "object",
+          "required": ["type", "summary"],
+          "additionalProperties": false,
+          "properties": {
+            "v": { "const": 1 },
+            "type": { "const": "done" },
+            "session": { "type": "string" },
+            "request": { "type": "string" },
+            "round": { "type": "integer" },
+            "summary": { "type": "string", "minLength": 1 },
+            "tests": {
+              "type": "string",
+              "enum": ["passed", "failed", "not_run", "unknown"]
+            }
+          }
+        }
+      ]
+    },
+    "AskEnvelope": {
+      "allOf": [
+        { "$ref": "#/$defs/Header" },
+        {
+          "type": "object",
+          "required": ["type", "question"],
+          "additionalProperties": false,
+          "properties": {
+            "v": { "const": 1 },
+            "type": { "const": "ask" },
+            "session": { "type": "string" },
+            "request": { "type": "string" },
+            "round": { "type": "integer" },
+            "question": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    }
+  }
+}

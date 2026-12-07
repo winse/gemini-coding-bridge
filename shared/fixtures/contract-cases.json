@@ -1,0 +1,119 @@
+{
+  "protocolVersion": 1,
+  "maxFrameBytes": 262144,
+  "maxJsonDepth": 32,
+  "maxCallsPerRound": 4,
+  "errorCodes": [
+    "HOST_UNAVAILABLE",
+    "VERSION_MISMATCH",
+    "INVALID_PROTOCOL",
+    "SESSION_MISMATCH",
+    "INVALID_PATH",
+    "SENSITIVE_FILE",
+    "PERMISSION_DENIED",
+    "APPROVAL_REQUIRED",
+    "USER_REJECTED",
+    "FILE_CHANGED",
+    "PATCH_CONFLICT",
+    "TOOL_NOT_FOUND",
+    "INVALID_ARGS",
+    "TIMEOUT",
+    "OUTPUT_LIMIT",
+    "UNKNOWN_OUTCOME",
+    "PLATFORM_BLOCKED"
+  ],
+  "validEnvelopes": [
+    {
+      "name": "single_read_files_call",
+      "expectedSession": "s1",
+      "expectedRequest": "r3",
+      "expectedRound": 3,
+      "markdown": "我将先读取入口文件了解当前结构。\n\n```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\",\"name\":\"read_files\",\"args\":{\"files\":[{\"path\":\"src/Main.java\",\"startLine\":1,\"endLine\":80}]}}]}\n```",
+      "expectedType": "calls"
+    },
+    {
+      "name": "batch_search_and_list_calls",
+      "expectedSession": "sess-9",
+      "expectedRequest": "req-1",
+      "expectedRound": 1,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"sess-9\",\"request\":\"req-1\",\"round\":1,\"calls\":[{\"id\":\"c1\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c2\",\"name\":\"search\",\"args\":{\"query\":\"Calculator\",\"mode\":\"literal\",\"limit\":20}}]}\n```",
+      "expectedType": "calls"
+    },
+    {
+      "name": "done_envelope",
+      "expectedSession": "s1",
+      "expectedRequest": "r5",
+      "expectedRound": 5,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"done\",\"session\":\"s1\",\"request\":\"r5\",\"round\":5,\"summary\":\"修复了 Calculator.add 的符号错误并通过单测\",\"tests\":\"passed\"}\n```",
+      "expectedType": "done"
+    },
+    {
+      "name": "ask_envelope",
+      "expectedSession": "s1",
+      "expectedRequest": "r2",
+      "expectedRound": 2,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"ask\",\"session\":\"s1\",\"request\":\"r2\",\"round\":2,\"question\":\"检测到两个配置文件，请问应当更新 dev 还是 prod 配置？\"}\n```",
+      "expectedType": "ask"
+    }
+  ],
+  "invalidEnvelopes": [
+    {
+      "name": "truncated_json_in_gcb_fence",
+      "expectedSession": "s1",
+      "expectedRequest": "r3",
+      "expectedRound": 3,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\"",
+      "expectedErrorCode": "INVALID_PROTOCOL"
+    },
+    {
+      "name": "multiple_gcb_fences_rejected",
+      "expectedSession": "s1",
+      "expectedRequest": "r3",
+      "expectedRound": 3,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\",\"name\":\"project_info\",\"args\":{}}]}\n```\n\n```gcb\n{\"v\":1,\"type\":\"done\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"summary\":\"done\"}\n```",
+      "expectedErrorCode": "INVALID_PROTOCOL"
+    },
+    {
+      "name": "quoted_historical_block_not_executed_as_calls",
+      "expectedSession": "s1",
+      "expectedRequest": "r3",
+      "expectedRound": 3,
+      "markdown": "> ```gcb\n> {\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\",\"name\":\"project_info\",\"args\":{}}]}\n> ```\n以上是上一步的示例说明。",
+      "expectedPlainText": true
+    },
+    {
+      "name": "mismatched_round_and_request",
+      "expectedSession": "s1",
+      "expectedRequest": "r3",
+      "expectedRound": 3,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r2\",\"round\":2,\"calls\":[{\"id\":\"c1\",\"name\":\"project_info\",\"args\":{}}]}\n```",
+      "expectedErrorCode": "SESSION_MISMATCH"
+    },
+    {
+      "name": "unknown_tool_name",
+      "expectedSession": "s1",
+      "expectedRequest": "r3",
+      "expectedRound": 3,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\",\"name\":\"delete_entire_disk\",\"args\":{}}]}\n```",
+      "expectedErrorCode": "TOOL_NOT_FOUND"
+    },
+    {
+      "name": "too_many_calls_in_batch",
+      "expectedSession": "s1",
+      "expectedRequest": "r3",
+      "expectedRound": 3,
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c2\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c3\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c4\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c5\",\"name\":\"project_info\",\"args\":{}}]}\n```",
+      "expectedErrorCode": "INVALID_PROTOCOL"
+    }
+  ],
+  "invalidPaths": [
+    "../secret.txt",
+    "src/../../etc/passwd",
+    "C:\\Windows\\System32\\drivers\\etc\\hosts",
+    "/etc/shadow",
+    "\\\\server\\share\\file.txt",
+    "src/Main.java:Zone.Identifier",
+    "CON",
+    "NUL.txt"
+  ]
+}
