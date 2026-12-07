@@ -50,3 +50,13 @@
   1. **主从反转**：Gemini 网页端退居后台作为「模型推理与登录态通道」，扩展新增独立宽屏三栏 **`workbench.html`** 作为唯一主对话工作台（对标 Claude Code / OpenAI Codex Desktop / OpenCode / Cursor Agent / Google Antigravity），流式搬运正文并实时剥离 `gcb` 围栏块；Side Panel 精简为轻伴随入口。
   2. **双层自治 Agent Loop（“先干到死，又能知进退”）**：外层负责 Steering 纠偏/Queue 排队与人工审批，内层通过安全自动续轮、验证驱动完工门禁（拒绝未通过测试的 `done`）、工具报错结构化自愈与跨会话 `/compact` 续航实现持续推进；同时通过 Doom-Loop 死循环检测、无进展预算熔断、结构化 `ask` 决策卡、高危操作红线与 Rust Host 单轮文件 Checkpoint 回滚确保精准知进退。
 - **影响**：严格保持 ADR-03（纯原生 DOM `textContent` 防 XSS）与 ADR-05（零监听端口 Native Messaging）不变，大幅提升日用专业度、任务闭环率与可控性。
+
+## ADR-09：V3 架构演进——多标签页 Subagent 并行编排、后台异步作业反应器与 Rust Host 多路复用
+
+- **状态**：已规划待实施（2026-12-07，详见 `docs/V3_SUBAGENT_AND_PARALLEL_EXECUTION_PLAN.md`）
+- **背景**：复杂研发任务往往同时包含多模块代码检索、长耗时编译构建、测试验证与第三方命令行调用。单进程串行循环会导致主会话在等待慢命令期间空转，且大量中间检索输出会迅速稀释主上下文注意力（Context Rot）。同时，审计发现 V2 Rust Host 的 `stdin/stdout` 为单循环串行等待，慢命令会造成 Native Messaging 管道队头阻塞。
+- **决策**：
+  1. **Rust Host 异步多路复用与写冲突隔离**：将 `gcb-host` 升级为 `stdin` 解帧即并发 `tokio::spawn` + `mpsc` 独立 `stdout` 写协程的多路复用架构；共享工作区引入文件级写租约（`PathLeaseRegistry`），并为高冲突并行改码提供按需 `git worktree` 物理隔离（`worktree.create / diff / apply / cleanup`）。
+  2. **双轨并行机制（慢命令后台化 + 认知子代理并行化）**：耗时编译与第三方 CLI 通过 `start_job` + `BackgroundJobReactor` 后台非阻塞执行并在退出时主动推送完成事件；多轮独立探索/编码/验证通过 `spawn_subagents`（支持 `parallel` 与 `chain` 模式）交由 `GeminiTabPool`（默认上限 `3` 个后台折叠标签页，`depth = 1` 防递归）并行推理与执行。
+  3. **安全与视觉收敛**：子代理有效权限严格取父会话模式与角色白名单的交集（`explore` / `verifier` / `coder` / `reviewer`），单子代理返回摘要限流 `12 KiB`，失败或中断必保留 `subagentId` 支持 `followup_subagent` 续跑；所有子代理审批统一路由至主工作台收件箱，延续克制专业的中性浅色三栏界面。
+- **影响**：在不新增任何本地监听端口（坚守 ADR-05）和前端框架依赖（坚守 ADR-03）的前提下，彻底打通从底层 Rust I/O 到多 Gemini 推理通道的端到端真并行能力。
