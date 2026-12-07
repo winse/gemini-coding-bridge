@@ -6,11 +6,13 @@ use crate::filesystem::read::{
 };
 use crate::filesystem::safe_path::resolve_workspace_path;
 use crate::jobs::{
-    parse_and_validate_command, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS, SHELL_RETURN_BUDGET_BYTES,
+    parse_and_validate_command, JobFilterOptions, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS,
+    SHELL_RETURN_BUDGET_BYTES,
 };
 use crate::journal::{OperationJournal, OperationState};
 use crate::leases::PathLeaseRegistry;
 use crate::mcp::{McpHubManager, McpServerConfig, LOCAL_MCP_PREFIX};
+use crate::output_filter::OutputFilterManager;
 use crate::policy::{
     assess_command_risks, classify_tool, compute_json_digest, PermissionMode, PolicyEngine,
     ToolCategory,
@@ -54,6 +56,7 @@ struct HostInner {
     worktrees: RwLock<HashMap<String, WorktreeRecord>>,
     jobs: JobManager,
     mcp: McpHubManager,
+    output_filter: OutputFilterManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
     started_at_ms: u64,
 }
@@ -69,6 +72,7 @@ impl HostServer {
         let journal = OperationJournal::load(&data_dir)?;
         let snapshots = SnapshotStore::new(&data_dir)?;
         let mcp = McpHubManager::new(data_dir.clone())?;
+        let output_filter = OutputFilterManager::new(data_dir.clone());
         Ok(Self {
             inner: Arc::new(HostInner {
                 data_dir,
@@ -80,6 +84,7 @@ impl HostServer {
                 worktrees: RwLock::new(HashMap::new()),
                 jobs: JobManager::new(),
                 mcp,
+                output_filter,
                 sessions: RwLock::new(HashMap::new()),
                 started_at_ms: now_ms(),
             }),
@@ -117,6 +122,8 @@ impl HostServer {
         match method {
             "hello" => self.handle_hello(params),
             "health" => self.handle_health(),
+            "output.get_config" => Ok(serde_json::to_value(self.inner.output_filter.snapshot()).unwrap_or_else(|_| json!({}))),
+            "output.set_config" => self.handle_output_set_config(params),
             "workspace.pick" => self.handle_workspace_pick(params).await,
             "workspace.list" => {
                 let list = self.inner.workspaces.read().unwrap().list_active();
@@ -171,6 +178,7 @@ impl HostServer {
             "arch": std::env::consts::ARCH,
             "maxFrameBytes": MAX_FRAME_BYTES,
             "privilegeNotice": "以当前用户权限运行（无系统级容器隔离）",
+            "outputFilter": self.inner.output_filter.snapshot(),
             "capabilities": [
                 "workspace.nativePicker",
                 "filesystem.safeRead",
@@ -178,6 +186,7 @@ impl HostServer {
                 "filesystem.pathLeases",
                 "worktree.gitIsolation",
                 "mcp.nativeClientHub",
+                "output.dualLayerCompactor",
                 "rpc.asyncMultiplexed",
                 "jobs.boundedProcessTree",
                 "journal.durableReplayGuard",
@@ -187,14 +196,26 @@ impl HostServer {
     }
 
     fn handle_health(&self) -> HostResult<Value> {
+        self.inner.output_filter.refresh_probe();
         let active_sessions = self.inner.sessions.read().unwrap().len();
         let auth_ws = self.inner.workspaces.read().unwrap().list_active().len();
         Ok(json!({
             "status": "ok",
             "uptimeMs": now_ms().saturating_sub(self.inner.started_at_ms),
             "activeSessions": active_sessions,
-            "authorizedWorkspaces": auth_ws
+            "authorizedWorkspaces": auth_ws,
+            "outputFilter": self.inner.output_filter.snapshot()
         }))
+    }
+
+    fn handle_output_set_config(&self, params: &Value) -> HostResult<Value> {
+        let enable_builtin = params.get("enableBuiltinCompactor").and_then(|v| v.as_bool());
+        let enable_rtk = params.get("enableRtk").and_then(|v| v.as_bool());
+        let snap = self
+            .inner
+            .output_filter
+            .update_settings(enable_builtin, enable_rtk)?;
+        Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
     }
 
     fn resolve_optional_workspace(&self, params: &Value) -> (Option<String>, Option<PathBuf>) {
@@ -428,7 +449,6 @@ impl HostServer {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or(PermissionMode::Edit);
 
-        // Enforce Permission Ceiling Intersection if parentSessionId is specified!
         if let Some(ref pid) = parent_session_id {
             if let Some(parent_sess) = self.inner.sessions.read().unwrap().get(pid) {
                 requested_mode = intersect_permission_mode(parent_sess.mode, requested_mode);
@@ -1174,10 +1194,22 @@ impl HostServer {
                 }
 
                 let wait_for_completion = tool_name == "run_command";
+                let filter_opts = JobFilterOptions {
+                    operation_id: Some(operation_id.to_string()),
+                    enable_builtin_compactor: self.inner.output_filter.builtin_compactor_enabled(),
+                    rtk_binary: self.inner.output_filter.active_rtk_binary(),
+                };
                 match self
                     .inner
                     .jobs
-                    .launch_job(session_id, workspace_id, &root, spec.clone(), wait_for_completion)
+                    .launch_job(
+                        session_id,
+                        workspace_id,
+                        &root,
+                        spec.clone(),
+                        wait_for_completion,
+                        filter_opts,
+                    )
                     .await
                 {
                     Ok(res_val) => {

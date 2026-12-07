@@ -1,10 +1,12 @@
 use crate::error::{HostError, HostResult};
 use crate::filesystem::safe_path::resolve_workspace_path;
+use crate::output_filter::rtk::{maybe_rewrite_for_rtk, strip_rtk_stderr_noise};
+use crate::output_filter::{clean_terminal_hygiene, process_command_output, ProcessedCommandOutput};
 use crate::policy::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
@@ -52,6 +54,13 @@ const ALLOWED_ENV_KEYS: &[&str] = &[
     "LANG",
     "LC_ALL",
 ];
+
+#[derive(Debug, Clone, Default)]
+pub struct JobFilterOptions {
+    pub operation_id: Option<String>,
+    pub enable_builtin_compactor: bool,
+    pub rtk_binary: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,6 +134,7 @@ struct JobSharedState {
     started_at: Instant,
     finished_at: Option<Instant>,
     pid: Option<u32>,
+    final_processed: Option<ProcessedCommandOutput>,
     #[cfg(windows)]
     win_job: Option<WinJobHandle>,
 }
@@ -132,9 +142,13 @@ struct JobSharedState {
 #[derive(Clone)]
 struct ManagedJob {
     job_id: String,
+    log_id: String,
     session_id: String,
     workspace_id: String,
+    workspace_root: PathBuf,
     command_label: String,
+    enable_compactor: bool,
+    rtk_used: bool,
     state: Arc<Mutex<JobSharedState>>,
     notify: Arc<Notify>,
 }
@@ -304,8 +318,8 @@ impl JobManager {
         canonical_root: &Path,
         spec: ValidatedCommandSpec,
         wait_for_completion: bool,
+        filter_opts: JobFilterOptions,
     ) -> HostResult<Value> {
-        // Snapshot existing jobs for workspace without holding std lock across .await
         let existing_in_ws: Vec<ManagedJob> = {
             let guard = self.jobs.read().unwrap();
             guard
@@ -336,7 +350,25 @@ impl JobManager {
 
         let resolved_cwd =
             resolve_workspace_path(canonical_root, &spec.cwd_rel, true, false, false)?;
-        let mut cmd = build_os_command(&spec.mode)?;
+
+        // V5 Layer 2: Transparently wrap eligible read/test commands via local `rtk` when enabled & safe!
+        let mut effective_mode = spec.mode.clone();
+        let mut rtk_used = false;
+        if let (Some(ref rtk_bin), CommandLaunchMode::Program { ref program, ref args }) =
+            (&filter_opts.rtk_binary, &spec.mode)
+        {
+            if let Some((rtk_prog, rtk_args)) =
+                maybe_rewrite_for_rtk(rtk_bin, program, args, cfg!(windows))
+            {
+                effective_mode = CommandLaunchMode::Program {
+                    program: rtk_prog,
+                    args: rtk_args,
+                };
+                rtk_used = true;
+            }
+        }
+
+        let mut cmd = build_os_command(&effective_mode)?;
         cmd.current_dir(&resolved_cwd.absolute)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -382,6 +414,11 @@ impl JobManager {
             .ok_or_else(|| HostError::invalid_protocol("Failed capturing child stderr"))?;
 
         let job_id = format!("job-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let log_id = filter_opts
+            .operation_id
+            .clone()
+            .unwrap_or_else(|| job_id.clone());
+
         let shared = Arc::new(Mutex::new(JobSharedState {
             status: JobStatus::Running,
             exit_code: None,
@@ -392,6 +429,7 @@ impl JobManager {
             started_at: Instant::now(),
             finished_at: None,
             pid,
+            final_processed: None,
             #[cfg(windows)]
             win_job,
         }));
@@ -474,19 +512,22 @@ impl JobManager {
             notify_wait.notify_waiters();
         });
 
+        let managed = ManagedJob {
+            job_id: job_id.clone(),
+            log_id: log_id.clone(),
+            session_id: session_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+            workspace_root: canonical_root.to_path_buf(),
+            command_label: spec.label.clone(),
+            enable_compactor: filter_opts.enable_builtin_compactor,
+            rtk_used,
+            state: Arc::clone(&shared),
+            notify: Arc::clone(&notify),
+        };
+
         {
             let mut guard = self.jobs.write().unwrap();
-            guard.insert(
-                job_id.clone(),
-                ManagedJob {
-                    job_id: job_id.clone(),
-                    session_id: session_id.to_string(),
-                    workspace_id: workspace_id.to_string(),
-                    command_label: spec.label.clone(),
-                    state: Arc::clone(&shared),
-                    notify: Arc::clone(&notify),
-                },
-            );
+            guard.insert(job_id.clone(), managed.clone());
         }
 
         if !wait_for_completion {
@@ -495,6 +536,7 @@ impl JobManager {
                 "command": spec.label,
                 "running": true,
                 "status": "running",
+                "rtkUsed": rtk_used,
                 "stdoutCursor": 0,
                 "stderrCursor": 0
             }));
@@ -504,28 +546,37 @@ impl JobManager {
         loop {
             let notified = notify.notified();
             {
-                let st = shared.lock().await;
+                let mut st = shared.lock().await;
                 if st.status != JobStatus::Running {
-                    return Ok(format_terminal_command_output(&job_id, &st));
+                    return Ok(format_terminal_command_output(&managed, &mut st));
                 }
             }
             let now = Instant::now();
             if now >= deadline {
-                let st = shared.lock().await;
+                let mut st = shared.lock().await;
                 if st.status != JobStatus::Running {
-                    return Ok(format_terminal_command_output(&job_id, &st));
+                    return Ok(format_terminal_command_output(&managed, &mut st));
                 }
                 let (out_bytes, out_next, _) =
                     st.stdout_ring.read_from_cursor(0, SHELL_RETURN_BUDGET_BYTES / 2);
                 let (err_bytes, err_next, _) =
                     st.stderr_ring.read_from_cursor(0, SHELL_RETURN_BUDGET_BYTES / 2);
-                let (out_clean, out_redacted) = redact_secrets(&String::from_utf8_lossy(&out_bytes));
-                let (err_clean, err_redacted) = redact_secrets(&String::from_utf8_lossy(&err_bytes));
+                let raw_err = String::from_utf8_lossy(&err_bytes);
+                let filtered_err = if rtk_used {
+                    strip_rtk_stderr_noise(&raw_err)
+                } else {
+                    raw_err.to_string()
+                };
+                let (out_clean, out_redacted) =
+                    redact_secrets(&clean_terminal_hygiene(&String::from_utf8_lossy(&out_bytes)));
+                let (err_clean, err_redacted) =
+                    redact_secrets(&clean_terminal_hygiene(&filtered_err));
                 return Ok(json!({
                     "jobId": job_id,
                     "status": "running",
                     "running": true,
                     "timedOut": false,
+                    "rtkUsed": rtk_used,
                     "durationMs": st.started_at.elapsed().as_millis() as u64,
                     "stdout": out_clean,
                     "stderr": err_clean,
@@ -578,13 +629,22 @@ impl JobManager {
             }
         }
 
-        let st = job.state.lock().await;
+        let mut st = job.state.lock().await;
         let half = capped_limit / 2;
         let (out_bytes, out_next, out_dropped) = st.stdout_ring.read_from_cursor(stdout_cursor, half);
         let (err_bytes, err_next, err_dropped) = st.stderr_ring.read_from_cursor(stderr_cursor, half);
 
-        let (out_str, out_redacted) = redact_secrets(&String::from_utf8_lossy(&out_bytes));
-        let (err_str, err_redacted) = redact_secrets(&String::from_utf8_lossy(&err_bytes));
+        let raw_err_chunk = String::from_utf8_lossy(&err_bytes);
+        let filtered_err_chunk = if job.rtk_used {
+            strip_rtk_stderr_noise(&raw_err_chunk)
+        } else {
+            raw_err_chunk.to_string()
+        };
+
+        let (out_str, out_redacted) =
+            redact_secrets(&clean_terminal_hygiene(&String::from_utf8_lossy(&out_bytes)));
+        let (err_str, err_redacted) =
+            redact_secrets(&clean_terminal_hygiene(&filtered_err_chunk));
 
         let duration_ms = st
             .finished_at
@@ -592,13 +652,39 @@ impl JobManager {
             .duration_since(st.started_at)
             .as_millis() as u64;
 
+        let is_running = st.status == JobStatus::Running;
+        if !is_running {
+            let final_out = ensure_final_processed(&job, &mut st);
+            return Ok(json!({
+                "jobId": job.job_id,
+                "command": job.command_label,
+                "status": st.status,
+                "running": false,
+                "exitCode": st.exit_code,
+                "timedOut": st.timed_out,
+                "durationMs": duration_ms,
+                "stdout": out_str,
+                "stderr": err_str,
+                "finalStdout": final_out.ai_stdout,
+                "finalStderr": final_out.ai_stderr,
+                "uiStdout": final_out.ui_stdout,
+                "uiStderr": final_out.ui_stderr,
+                "compaction": final_out.metrics,
+                "stdoutCursor": out_next,
+                "stderrCursor": err_next,
+                "truncated": out_dropped || err_dropped || final_out.truncated_or_compacted,
+                "redacted": out_redacted || err_redacted || final_out.redacted
+            }));
+        }
+
         Ok(json!({
             "jobId": job.job_id,
             "command": job.command_label,
             "status": st.status,
-            "running": st.status == JobStatus::Running,
+            "running": true,
             "exitCode": st.exit_code,
             "timedOut": st.timed_out,
+            "rtkUsed": job.rtk_used,
             "durationMs": duration_ms,
             "stdout": out_str,
             "stderr": err_str,
@@ -691,18 +777,32 @@ impl JobManager {
     }
 }
 
-fn format_terminal_command_output(job_id: &str, st: &JobSharedState) -> Value {
-    let (raw_out, out_ring_dropped) = st.stdout_ring.snapshot_all();
-    let (raw_err, err_ring_dropped) = st.stderr_ring.snapshot_all();
-
+fn ensure_final_processed(job: &ManagedJob, st: &mut JobSharedState) -> ProcessedCommandOutput {
+    if let Some(ref cached) = st.final_processed {
+        return cached.clone();
+    }
+    let (raw_out, _) = st.stdout_ring.snapshot_all();
+    let (raw_err, _) = st.stderr_ring.snapshot_all();
     let out_full = String::from_utf8_lossy(&raw_out);
     let err_full = String::from_utf8_lossy(&raw_err);
 
-    let (out_budgeted, out_trunc) = summarize_stream(&out_full, (SHELL_RETURN_BUDGET_BYTES * 5) / 10);
-    let (err_budgeted, err_trunc) = summarize_stream(&err_full, (SHELL_RETURN_BUDGET_BYTES * 5) / 10);
+    let processed = process_command_output(
+        Some(&job.workspace_root),
+        &job.log_id,
+        &out_full,
+        &err_full,
+        (SHELL_RETURN_BUDGET_BYTES * 5) / 10,
+        job.enable_compactor,
+        job.rtk_used,
+    );
+    st.final_processed = Some(processed.clone());
+    processed
+}
 
-    let (out_clean, out_redacted) = redact_secrets(&out_budgeted);
-    let (err_clean, err_redacted) = redact_secrets(&err_budgeted);
+fn format_terminal_command_output(job: &ManagedJob, st: &mut JobSharedState) -> Value {
+    let (_, out_ring_dropped) = st.stdout_ring.snapshot_all();
+    let (_, err_ring_dropped) = st.stderr_ring.snapshot_all();
+    let processed = ensure_final_processed(job, st);
 
     let duration_ms = st
         .finished_at
@@ -711,60 +811,22 @@ fn format_terminal_command_output(job_id: &str, st: &JobSharedState) -> Value {
         .as_millis() as u64;
 
     json!({
-        "jobId": job_id,
+        "jobId": job.job_id,
         "status": st.status,
         "running": false,
         "exitCode": st.exit_code.unwrap_or(-1),
-        "stdout": out_clean,
-        "stderr": err_clean,
+        "stdout": processed.ai_stdout,
+        "stderr": processed.ai_stderr,
+        "uiStdout": processed.ui_stdout,
+        "uiStderr": processed.ui_stderr,
+        "compaction": processed.metrics,
         "rawStdoutBytes": st.stdout_ring.total_written,
         "rawStderrBytes": st.stderr_ring.total_written,
         "durationMs": duration_ms,
-        "truncated": out_ring_dropped || err_ring_dropped || out_trunc || err_trunc,
+        "truncated": out_ring_dropped || err_ring_dropped || processed.truncated_or_compacted,
         "timedOut": st.timed_out,
-        "redacted": out_redacted || err_redacted
+        "redacted": processed.redacted
     })
-}
-
-fn summarize_stream(full: &str, max_bytes: usize) -> (String, bool) {
-    if full.len() <= max_bytes {
-        return (full.to_string(), false);
-    }
-
-    let mut key_errors = Vec::new();
-    for line in full.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("error")
-            || lower.contains("failed")
-            || lower.contains("exception")
-            || lower.contains("panic")
-        {
-            key_errors.push(line);
-            if key_errors.len() >= 15 {
-                break;
-            }
-        }
-    }
-
-    let error_header = if key_errors.is_empty() {
-        String::new()
-    } else {
-        let joined = key_errors.join("\n");
-        let cap = max_bytes / 3;
-        let mut cut = joined.len().min(cap);
-        while cut > 0 && !joined.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        format!("[Key Diagnostic Lines]\n{}\n...\n", &joined[..cut])
-    };
-
-    let tail_budget = max_bytes.saturating_sub(error_header.len() + 32);
-    let mut tail_start = full.len().saturating_sub(tail_budget);
-    while tail_start < full.len() && !full.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-
-    (format!("{}[Tail]\n{}", error_header, &full[tail_start..]), true)
 }
 
 fn build_os_command(mode: &CommandLaunchMode) -> HostResult<Command> {
@@ -832,9 +894,7 @@ fn build_os_command(mode: &CommandLaunchMode) -> HostResult<Command> {
 
 fn which_exists(bin_name: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join(bin_name).is_file())
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin_name).is_file()))
         .unwrap_or(false)
 }
 
