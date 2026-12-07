@@ -1,9 +1,16 @@
 import { formatDurationMs } from '../../src/activity/model';
 import { buildApprovalCardModel } from '../../src/approval/policy-view';
 import { PermissionMode } from '../../src/native/client';
+import { SubagentRoleName } from '../../src/protocol/schemas';
 import { BridgeDashboardState } from '../../src/runtime-messages';
 import { deriveTurnFeedback } from '../../src/sidepanel/feedback-model';
-import { ActivityLogEntry, ToolCallCardItem } from '../../src/storage/indexeddb';
+import {
+  ActivityLogEntry,
+  BackgroundJobRecord,
+  SubagentRunStatus,
+  SubagentSummaryRecord,
+  ToolCallCardItem,
+} from '../../src/storage/indexeddb';
 import { renderSafeMarkdown } from '../../src/workbench/markdown';
 
 export interface WorkbenchController {
@@ -12,9 +19,18 @@ export interface WorkbenchController {
   focusGeminiTab(): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
-  updatePreferences(patch: { mode?: PermissionMode; autoSend?: boolean }): Promise<void>;
+  updatePreferences(patch: {
+    mode?: PermissionMode;
+    autoSend?: boolean;
+    maxConcurrentWorkers?: number;
+  }): Promise<void>;
   startTask(userTask: string): Promise<void>;
   enqueueSteering(instruction: string): Promise<void>;
+  steerSubagent?(subagentId: string, instruction: string): Promise<void>;
+  stopSubagent?(subagentId: string): Promise<void>;
+  applySubagentWorktree?(subagentId: string): Promise<string[]>;
+  discardSubagentWorktree?(subagentId: string): Promise<void>;
+  stopBackgroundJob?(jobId: string): Promise<void>;
   confirmSend(): Promise<void>;
   decideApproval(decision: 'allow_once' | 'reject'): Promise<void>;
   pause(): Promise<void>;
@@ -24,16 +40,49 @@ export interface WorkbenchController {
   restoreLatestCheckpoint(): Promise<string[]>;
 }
 
-type RightTab = 'diff' | 'terminal' | 'progress';
+type RightTab = 'diff' | 'fleet' | 'terminal' | 'progress';
+
+const ROLE_LABELS: Record<SubagentRoleName, string> = {
+  explore: 'explore',
+  verifier: 'verifier',
+  coder: 'coder',
+  reviewer: 'reviewer',
+};
+
+function formatSubagentStatus(status: SubagentRunStatus): {
+  label: string;
+  dotClass: string;
+  badgeClass: string;
+} {
+  switch (status) {
+    case 'running':
+      return { label: '运行中', dotClass: 'wb-dot dot-running pulse', badgeClass: 'wb-status-tag active' };
+    case 'waiting_approval':
+      return { label: '待审批', dotClass: 'wb-dot dot-warn pulse', badgeClass: 'wb-status-tag warn' };
+    case 'completed':
+      return { label: '已完成', dotClass: 'wb-dot dot-ok', badgeClass: 'wb-status-tag ok' };
+    case 'queued':
+      return { label: '排队中', dotClass: 'wb-dot', badgeClass: 'wb-status-tag' };
+    case 'paused':
+      return { label: '已暂停', dotClass: 'wb-dot dot-warn', badgeClass: 'wb-status-tag warn' };
+    case 'failed':
+      return { label: '失败', dotClass: 'wb-dot dot-err', badgeClass: 'wb-status-tag err' };
+    case 'stopped':
+      return { label: '已终止', dotClass: 'wb-dot', badgeClass: 'wb-status-tag' };
+  }
+}
 
 /**
- * V2 Primary 3-Pane AI Coding Workbench (`workbench.html`).
+ * V3 Primary 3-Pane AI Coding Workbench (`workbench.html`).
  * Pure native DOM (`createElement` + `textContent` only — zero `innerHTML`).
+ * Studio-grade restrained neutral light aesthetic inspired by Codex Desktop & Antigravity.
  * Features:
  * - Left: Workspace picker & session threads
  * - Center: Clean Markdown chat stream (raw GCB protocol stripped), Smart Sticky Scroll,
- *   Chain-Folded read-only tools, inline Approval / Send / Walkthrough cards, IME-safe Composer with Steer/Queue
- * - Right: Diff Review + Rollback, Terminal/Call Output, and Round Progress + /compact Handoff
+ *   Chain-Folded read-only tools, Collapsible Parallel/Chain Subagent Group cards,
+ *   Consolidated Subagent/Root Approval cards, IME-safe Composer with `@subagent` direct steer
+ * - Right: Parallel Subagent Fleet & Background Job Inspector (drill-down transcript, Git Worktree review & merge),
+ *   Diff Review + Rollback, Terminal/Call Output, and Round Progress + /compact Handoff
  */
 export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchController) {
   let state: BridgeDashboardState | null = null;
@@ -41,7 +90,10 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
   let showRight = true;
   let rightTab: RightTab = 'diff';
   let expandedChains = new Set<string>();
+  let collapsedSubagentGroups = new Set<string>();
   let selectedLogIdx: number | null = null;
+  let selectedSubagentId: string | null = null;
+  let subagentSteerDraft = '';
   let draftText = '';
   let stickyBottom = true;
   let showScrollBtn = false;
@@ -125,6 +177,130 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     return btn;
   }
 
+  function renderSubagentGroupCard(
+    groupKey: string,
+    mode: 'parallel' | 'chain',
+    subagentIds: string[],
+    allSubagents: SubagentSummaryRecord[],
+  ): HTMLElement {
+    const byId = new Map(allSubagents.map((s) => [s.subagentId, s]));
+    const items = subagentIds
+      .map((id) => byId.get(id))
+      .filter((s): s is SubagentSummaryRecord => Boolean(s));
+
+    const runningCount = items.filter(
+      (s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
+    ).length;
+    const doneCount = items.filter((s) => s.status === 'completed').length;
+    const isCollapsed = collapsedSubagentGroups.has(groupKey);
+
+    const box = el('div', 'wb-subagent-group');
+    box.dataset.testid = 'wb-subagent-group';
+
+    const header = el('button', 'wb-subagent-group-head');
+    header.type = 'button';
+
+    const headLeft = el('div', 'wb-subagent-head-left');
+    headLeft.append(
+      el('span', 'wb-subagent-chevron', isCollapsed ? '▸' : '▾'),
+      el(
+        'span',
+        'wb-subagent-group-title',
+        mode === 'chain'
+          ? `串联子代理流水线 · ${items.length || subagentIds.length} 步`
+          : `并行子代理协作 · ${items.length || subagentIds.length} 路并发`,
+      ),
+    );
+
+    const headRight = el('div', 'wb-subagent-head-right');
+    const summaryParts: string[] = [];
+    if (runningCount > 0) summaryParts.push(`${runningCount} 运行中`);
+    summaryParts.push(`${doneCount}/${items.length || subagentIds.length} 已完成`);
+    if (items.length > 0) {
+      const minStart = Math.min(...items.map((s) => s.startedAtMs));
+      const maxEnd = Math.max(...items.map((s) => s.finishedAtMs ?? Date.now()));
+      summaryParts.push(formatDurationMs(Math.max(0, maxEnd - minStart)));
+    }
+    headRight.appendChild(el('span', 'wb-muted', summaryParts.join(' · ')));
+
+    header.append(headLeft, headRight);
+    header.addEventListener('click', () => {
+      if (isCollapsed) collapsedSubagentGroups.delete(groupKey);
+      else collapsedSubagentGroups.add(groupKey);
+      render();
+    });
+    box.appendChild(header);
+
+    if (!isCollapsed && items.length > 0) {
+      const list = el('div', 'wb-subagent-rows');
+      for (const sub of items) {
+        const st = formatSubagentStatus(sub.status);
+        const row = el('button', 'wb-subagent-row');
+        row.type = 'button';
+        row.dataset.testid = `wb-subagent-row-${sub.subagentId}`;
+
+        const rowTop = el('div', 'wb-subagent-row-top');
+        const rowTitleWrap = el('div', 'wb-subagent-row-title-wrap');
+        rowTitleWrap.append(
+          el('span', st.dotClass),
+          el('span', 'wb-role-tag', ROLE_LABELS[sub.role]),
+          el('span', 'wb-subagent-title', sub.title),
+          el('span', 'wb-subagent-handle', `@${sub.subagentId}`),
+        );
+        if (sub.isolation === 'worktree') {
+          rowTitleWrap.appendChild(
+            el('span', 'wb-role-tag', sub.worktreeApplied ? 'worktree ✓' : 'worktree'),
+          );
+        }
+
+        const subElapsed = formatDurationMs(
+          Math.max(0, (sub.finishedAtMs ?? Date.now()) - sub.startedAtMs),
+        );
+        const rowMeta = el('div', 'wb-subagent-row-meta');
+        rowMeta.append(
+          el('span', 'wb-muted', `R${sub.round}/${sub.maxRounds} · ${subElapsed}`),
+          el('span', st.badgeClass, st.label),
+        );
+        rowTop.append(rowTitleWrap, rowMeta);
+
+        const previewLine = (sub.summary ?? sub.currentActivity ?? '').replace(/\s+/g, ' ').trim();
+        const subLine = el(
+          'div',
+          'wb-subagent-row-sub',
+          previewLine || '等待返回阶段结论...',
+        );
+
+        row.append(rowTop, subLine);
+        row.addEventListener('click', () => {
+          showRight = true;
+          rightTab = 'fleet';
+          selectedSubagentId = sub.subagentId;
+          render();
+        });
+        list.appendChild(row);
+      }
+      box.appendChild(list);
+    }
+
+    return box;
+  }
+
+  async function handleSubmitSubagentSteer(subagentId: string): Promise<void> {
+    const text = subagentSteerDraft.trim();
+    if (!text) return;
+    subagentSteerDraft = '';
+    try {
+      if (controller.steerSubagent) {
+        await controller.steerSubagent(subagentId, text);
+      } else {
+        await controller.enqueueSteering(`@${subagentId} ${text}`);
+      }
+      showToast(`已向子代理 @${subagentId} 发送定向指令。`);
+    } catch (err) {
+      showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   async function handleSubmitComposer(): Promise<void> {
     const text = draftText.trim();
     if (!text) return;
@@ -159,13 +335,38 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       render();
       return;
     }
+    if (text === '/agents') {
+      draftText = '';
+      showRight = true;
+      rightTab = 'fleet';
+      selectedSubagentId = null;
+      render();
+      return;
+    }
 
     const cp = state?.checkpoint;
     const isActiveRun =
       cp &&
-      ['BINDING', 'WAIT_AI', 'PARSE', 'APPROVAL', 'EXECUTE', 'CHECKPOINT', 'SEND_RESULT'].includes(
+      ['BINDING', 'WAIT_AI', 'PARSE', 'APPROVAL', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS', 'CHECKPOINT', 'SEND_RESULT'].includes(
         cp.state,
       );
+
+    // Direct `@subagent-id ...` works even after Root paused/completed if the subagent exists!
+    const directSubMatch = text.match(/^@([a-zA-Z0-9_-]+)\s+([\s\S]+)$/);
+    if (
+      directSubMatch &&
+      cp?.subagents?.some((s) => s.subagentId === directSubMatch[1]) &&
+      controller.steerSubagent
+    ) {
+      draftText = '';
+      try {
+        await controller.steerSubagent(directSubMatch[1]!, directSubMatch[2]!.trim());
+        showToast(`已向子代理 @${directSubMatch[1]} 发送定向指令。`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
 
     draftText = '';
     try {
@@ -180,16 +381,376 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }
   }
 
+  function renderFleetInspector(
+    container: HTMLElement,
+    subagents: SubagentSummaryRecord[],
+    bgJobs: BackgroundJobRecord[],
+  ): void {
+    const pool = state?.checkpoint?.workerPoolStatus;
+    const selectedSub = selectedSubagentId
+      ? subagents.find((s) => s.subagentId === selectedSubagentId) ?? null
+      : null;
+
+    if (selectedSubagentId && !selectedSub) {
+      selectedSubagentId = null;
+    }
+
+    if (selectedSub) {
+      const detail = el('div', 'wb-subagent-detail');
+      detail.dataset.testid = 'wb-subagent-detail';
+
+      const navBar = el('div', 'wb-row');
+      const backBtn = el('button', 'wb-btn wb-btn-ghost', '← 返回并行总览');
+      backBtn.type = 'button';
+      backBtn.dataset.testid = 'wb-subagent-back';
+      backBtn.addEventListener('click', () => {
+        selectedSubagentId = null;
+        render();
+      });
+
+      const navRight = el('div', 'wb-composer-left');
+      const st = formatSubagentStatus(selectedSub.status);
+      navRight.appendChild(el('span', st.badgeClass, st.label));
+      if (
+        (selectedSub.status === 'running' ||
+          selectedSub.status === 'queued' ||
+          selectedSub.status === 'waiting_approval') &&
+        controller.stopSubagent
+      ) {
+        const stopSubBtn = el('button', 'wb-btn wb-btn-danger', '终止子代理');
+        stopSubBtn.type = 'button';
+        stopSubBtn.dataset.testid = 'wb-btn-stop-subagent';
+        stopSubBtn.addEventListener('click', () => {
+          void controller
+            .stopSubagent!(selectedSub.subagentId)
+            .then(() => showToast(`已终止子代理 @${selectedSub.subagentId}`))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        navRight.appendChild(stopSubBtn);
+      }
+      navBar.append(backBtn, navRight);
+      detail.appendChild(navBar);
+
+      // Identity & Scope Card
+      const metaCard = el('div', 'wb-fleet-card');
+      const titleRow = el('div', 'wb-subagent-row-title-wrap');
+      titleRow.append(
+        el('span', st.dotClass),
+        el('span', 'wb-role-tag', ROLE_LABELS[selectedSub.role]),
+        el('strong', undefined, selectedSub.title),
+        el('span', 'wb-subagent-handle', `@${selectedSub.subagentId}`),
+      );
+      metaCard.appendChild(titleRow);
+
+      const scopeInfo: string[] = [
+        `轮次 R${selectedSub.round}/${selectedSub.maxRounds}`,
+        selectedSub.isolation === 'worktree' ? 'Git Worktree 隔离副本' : '共享工作区路径租约',
+      ];
+      if (selectedSub.scopePaths && selectedSub.scopePaths.length > 0) {
+        scopeInfo.push(`授权路径: ${selectedSub.scopePaths.join(', ')}`);
+      }
+      metaCard.appendChild(el('div', 'wb-muted', scopeInfo.join(' · ')));
+      if (selectedSub.currentActivity) {
+        metaCard.appendChild(el('div', 'wb-subagent-activity-line', selectedSub.currentActivity));
+      }
+      detail.appendChild(metaCard);
+
+      // Git Worktree Diff & Apply Card
+      if (
+        selectedSub.isolation === 'worktree' &&
+        (selectedSub.worktreeWorkspaceId || selectedSub.worktreeDiff)
+      ) {
+        const wtCard = el('div', 'wb-fleet-card');
+        const wtHead = el('div', 'wb-row');
+        wtHead.appendChild(
+          el('strong', undefined, `Worktree 隔离变更 (${selectedSub.modifiedFiles.length})`),
+        );
+        if (selectedSub.worktreeApplied) {
+          wtHead.appendChild(el('span', 'wb-badge-ok', '✓ 已合入主工作区'));
+        } else if (selectedSub.worktreeDiscarded) {
+          wtHead.appendChild(el('span', 'wb-status-tag', '已丢弃副本'));
+        } else if (selectedSub.worktreeWorkspaceId) {
+          const wtBtns = el('div', 'wb-composer-left');
+          if (controller.discardSubagentWorktree) {
+            const discardBtn = el('button', 'wb-btn wb-btn-danger', '丢弃副本');
+            discardBtn.type = 'button';
+            discardBtn.dataset.testid = 'wb-btn-discard-worktree';
+            discardBtn.addEventListener('click', () => {
+              void controller
+                .discardSubagentWorktree!(selectedSub.subagentId)
+                .then(() => showToast(`已丢弃并清理 @${selectedSub.subagentId} 的独立 Worktree 副本。`))
+                .catch((err) => showToast(`清理失败：${err instanceof Error ? err.message : String(err)}`));
+            });
+            wtBtns.appendChild(discardBtn);
+          }
+          if (controller.applySubagentWorktree) {
+            const applyBtn = el('button', 'wb-btn wb-btn-primary', '合入主工作区');
+            applyBtn.type = 'button';
+            applyBtn.dataset.testid = 'wb-btn-apply-worktree';
+            applyBtn.disabled = selectedSub.modifiedFiles.length === 0;
+            applyBtn.addEventListener('click', () => {
+              void controller
+                .applySubagentWorktree!(selectedSub.subagentId)
+                .then((files) =>
+                  showToast(`已将 @${selectedSub.subagentId} 的 ${files.length} 个文件合入主工作区（支持 /undo 回滚）。`),
+                )
+                .catch((err) => showToast(`合入失败：${err instanceof Error ? err.message : String(err)}`));
+            });
+            wtBtns.appendChild(applyBtn);
+          }
+          wtHead.appendChild(wtBtns);
+        }
+        wtCard.appendChild(wtHead);
+
+        if (selectedSub.modifiedFiles.length > 0) {
+          const fileRow = el('div', 'wb-composer-left');
+          for (const f of selectedSub.modifiedFiles) {
+            fileRow.appendChild(el('span', 'md-file-mention', f));
+          }
+          wtCard.appendChild(fileRow);
+        }
+        if (selectedSub.worktreeDiff) {
+          renderDiffLines(wtCard, selectedSub.worktreeDiff);
+        } else {
+          wtCard.appendChild(el('div', 'wb-muted', '该 Worktree 尚未产生未提交文件差异。'));
+        }
+        detail.appendChild(wtCard);
+      }
+
+      // Final / Partial Summary Card
+      if (selectedSub.summary) {
+        const sumCard = el('div', 'wb-fleet-card');
+        sumCard.appendChild(el('div', 'wb-sec-label', '子代理产出结论'));
+        const mdBox = el('div');
+        renderSafeMarkdown(mdBox, selectedSub.summary);
+        sumCard.appendChild(mdBox);
+        detail.appendChild(sumCard);
+      }
+
+      // Isolated Transcript & Tool Calls
+      const traceCard = el('div', 'wb-fleet-card');
+      traceCard.appendChild(
+        el('div', 'wb-sec-label', `独立执行轨迹 (${selectedSub.logs.length} 条记录)`),
+      );
+      if (selectedSub.logs.length === 0) {
+        traceCard.appendChild(el('div', 'wb-muted', '暂无工具调用记录。'));
+      } else {
+        const logList = el('div', 'wb-subagent-log-list');
+        for (const lg of selectedSub.logs.slice(-12)) {
+          const line = el('div', 'wb-subagent-log-item');
+          line.append(
+            el('span', 'wb-tool-name', lg.toolName ?? lg.kind),
+            el('span', 'wb-subagent-log-text', `R${lg.round} · ${lg.summary}`),
+          );
+          logList.appendChild(line);
+        }
+        traceCard.appendChild(logList);
+      }
+      detail.appendChild(traceCard);
+
+      // Targeted @subagent Steer / Follow-up Box
+      const steerBox = el('div', 'wb-subagent-steer-box');
+      const steerInput = el('input', 'wb-subagent-steer-input') as HTMLInputElement;
+      steerInput.type = 'text';
+      steerInput.dataset.testid = 'wb-subagent-steer-input';
+      steerInput.value = subagentSteerDraft;
+      steerInput.placeholder = `向 @${selectedSub.subagentId} 发送追加或纠偏指令...`;
+      steerInput.addEventListener('input', () => {
+        subagentSteerDraft = steerInput.value;
+      });
+      steerInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          void handleSubmitSubagentSteer(selectedSub.subagentId);
+        }
+      });
+
+      const steerBtn = el('button', 'wb-btn wb-btn-primary', '发送 →');
+      steerBtn.type = 'button';
+      steerBtn.dataset.testid = 'wb-subagent-steer-submit';
+      steerBtn.addEventListener('click', () => {
+        void handleSubmitSubagentSteer(selectedSub.subagentId);
+      });
+      steerBox.append(steerInput, steerBtn);
+      detail.appendChild(steerBox);
+
+      container.appendChild(detail);
+      return;
+    }
+
+    // Overview Mode (Codex Desktop right-card style: clean counts, Subagents list, Background Jobs list)
+    const workingSubs = subagents.filter(
+      (s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
+    ).length;
+    const doneSubs = subagents.filter((s) => s.status === 'completed').length;
+    const runningJobs = bgJobs.filter((j) => j.status === 'running').length;
+
+    const summaryStrip = el('div', 'wb-fleet-card');
+    summaryStrip.dataset.testid = 'wb-fleet-summary';
+    const sumTop = el('div', 'wb-row');
+    sumTop.append(
+      el('strong', undefined, '并行子代理与后台作业'),
+      el(
+        'span',
+        'wb-muted',
+        pool
+          ? `并发槽位 ${pool.activeWorkers}/${pool.maxConcurrency}${pool.degradedSerial ? ' (串行保护)' : ''}`
+          : '并发上限 3',
+      ),
+    );
+    const metricsRow = el('div', 'wb-fleet-metrics');
+    metricsRow.append(
+      el('span', 'wb-fleet-metric', `${workingSubs} 子代理运行中`),
+      el('span', 'wb-fleet-metric', `${doneSubs} 已完成`),
+      el('span', 'wb-fleet-metric', `${runningJobs} 后台作业`),
+    );
+    const limitRow = el('div', 'wb-row');
+    limitRow.appendChild(el('span', 'wb-muted', '后台并发标签上限'));
+    const limitSeg = el('div', 'wb-mode-seg');
+    const currentLimit = state?.preferences.maxConcurrentWorkers ?? pool?.maxConcurrency ?? 3;
+    for (const n of [1, 2, 3, 4] as const) {
+      const nb = el(
+        'button',
+        `wb-mode-btn ${currentLimit === n ? 'active' : ''}`.trim(),
+        String(n),
+      );
+      nb.type = 'button';
+      nb.dataset.testid = `wb-concurrency-btn-${n}`;
+      nb.addEventListener('click', () => {
+        void controller.updatePreferences({ maxConcurrentWorkers: n });
+      });
+      limitSeg.appendChild(nb);
+    }
+    limitRow.appendChild(limitSeg);
+
+    summaryStrip.append(sumTop, metricsRow, limitRow);
+    container.appendChild(summaryStrip);
+
+    // Section 1: Subagents
+    const subSecLabel = el('div', 'wb-sec-label');
+    subSecLabel.append(
+      el('span', undefined, `子代理实例 (${subagents.length})`),
+      el('span', 'wb-muted', subagents.length > 0 ? '点击查看独立轨迹' : ''),
+    );
+    container.appendChild(subSecLabel);
+
+    if (subagents.length === 0) {
+      container.appendChild(
+        el('div', 'wb-muted', '主代理调用 spawn_subagents 后，将在此实时展示各路子代理进度与产出。'),
+      );
+    } else {
+      for (const sub of subagents) {
+        const st = formatSubagentStatus(sub.status);
+        const card = el('button', 'wb-fleet-sub-card');
+        card.type = 'button';
+        card.dataset.testid = `wb-inspector-sub-${sub.subagentId}`;
+
+        const top = el('div', 'wb-row');
+        const left = el('div', 'wb-subagent-row-title-wrap');
+        left.append(
+          el('span', st.dotClass),
+          el('span', 'wb-role-tag', ROLE_LABELS[sub.role]),
+          el('strong', 'wb-subagent-title', sub.title),
+        );
+        top.append(left, el('span', st.badgeClass, st.label));
+
+        const mid = el(
+          'div',
+          'wb-muted',
+          `@${sub.subagentId} · R${sub.round}/${sub.maxRounds} · ${
+            sub.isolation === 'worktree'
+              ? sub.worktreeApplied
+                ? 'Worktree 已合入'
+                : 'Worktree 隔离'
+              : '共享工作区'
+          }`,
+        );
+
+        const bottomText = (sub.summary ?? sub.currentActivity ?? '').replace(/\s+/g, ' ').trim();
+        const bottom = el('div', 'wb-subagent-row-sub', bottomText || '正在等待响应...');
+
+        card.append(top, mid, bottom);
+        card.addEventListener('click', () => {
+          selectedSubagentId = sub.subagentId;
+          render();
+        });
+        container.appendChild(card);
+      }
+    }
+
+    // Section 2: Background Jobs (`start_job`)
+    const jobSecLabel = el('div', 'wb-sec-label');
+    jobSecLabel.appendChild(el('span', undefined, `后台异步命令 (${bgJobs.length})`));
+    container.appendChild(jobSecLabel);
+
+    if (bgJobs.length === 0) {
+      container.appendChild(
+        el('div', 'wb-muted', '长耗时编译、测试或第三方 CLI 通过 start_job 启动后在此后台流式输出。'),
+      );
+    } else {
+      for (const job of bgJobs) {
+        const jCard = el('div', 'wb-fleet-card');
+        jCard.dataset.testid = `wb-bg-job-card-${job.jobId}`;
+
+        const jTop = el('div', 'wb-row');
+        jTop.appendChild(el('span', 'wb-tool-name', `$ ${job.commandLine}`));
+
+        const jRight = el('div', 'wb-composer-left');
+        if (job.status === 'running') {
+          jRight.appendChild(el('span', 'wb-status-tag active', '运行中'));
+          if (controller.stopBackgroundJob) {
+            const stopJobBtn = el('button', 'wb-btn wb-btn-danger', '终止');
+            stopJobBtn.type = 'button';
+            stopJobBtn.dataset.testid = `wb-btn-stop-job-${job.jobId}`;
+            stopJobBtn.addEventListener('click', () => {
+              void controller
+                .stopBackgroundJob!(job.jobId)
+                .then(() => showToast(`已终止后台作业 ${job.jobId}`))
+                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            });
+            jRight.appendChild(stopJobBtn);
+          }
+        } else if (job.status === 'completed') {
+          jRight.appendChild(el('span', 'wb-badge-ok', `exit ${job.exitCode ?? 0}`));
+        } else if (job.status === 'failed') {
+          jRight.appendChild(el('span', 'wb-badge-err', `exit ${job.exitCode ?? -1}`));
+        } else {
+          jRight.appendChild(el('span', 'wb-status-tag', '已终止'));
+        }
+        jTop.appendChild(jRight);
+        jCard.appendChild(jTop);
+
+        jCard.appendChild(
+          el('div', 'wb-muted', `${job.jobId} · 耗时 ${formatDurationMs(job.durationMs)}`),
+        );
+
+        const combinedOut = [job.stdout, job.stderr].filter(Boolean).join('\n').trim();
+        if (combinedOut) {
+          jCard.appendChild(el('pre', 'wb-pre', combinedOut.slice(-2000)));
+        }
+        container.appendChild(jCard);
+      }
+    }
+  }
+
   function render(): void {
     const prevStream = root.querySelector<HTMLElement>('.wb-stream');
     const prevScrollTop = prevStream ? prevStream.scrollTop : 0;
 
+    // Preserve active input focus & cursor across background poller re-renders
+    const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+    const activeTestId = activeEl?.dataset?.testid ?? null;
+    const selStart = activeEl && 'selectionStart' in activeEl ? activeEl.selectionStart : null;
+    const selEnd = activeEl && 'selectionEnd' in activeEl ? activeEl.selectionEnd : null;
+
     root.replaceChildren();
     const cp = state?.checkpoint ?? null;
+    const subagents = cp?.subagents ?? [];
+    const bgJobs = cp?.backgroundJobs ?? [];
     const feedback = state ? deriveTurnFeedback(state) : null;
     const isActiveRun = Boolean(
       cp &&
-        ['BINDING', 'WAIT_AI', 'PARSE', 'APPROVAL', 'EXECUTE', 'CHECKPOINT', 'SEND_RESULT'].includes(
+        ['BINDING', 'WAIT_AI', 'PARSE', 'APPROVAL', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS', 'CHECKPOINT', 'SEND_RESULT'].includes(
           cp.state,
         ),
     );
@@ -204,7 +765,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     const brandBar = el('div', 'wb-brand-bar');
     brandBar.append(
       el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
-      el('span', 'wb-pill', 'V2'),
+      el('span', 'wb-pill', 'V3'),
     );
     leftPane.appendChild(brandBar);
 
@@ -256,6 +817,29 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       );
       item.append(top, el('div', 'wb-session-sub', cp.currentActivity ?? cp.recentSummary));
       sessList.appendChild(item);
+
+      // Compact sub-tree of active/completed subagents in left thread sidebar
+      for (const sub of subagents) {
+        const st = formatSubagentStatus(sub.status);
+        const subBtn = el(
+          'button',
+          `wb-session-subitem ${selectedSubagentId === sub.subagentId && rightTab === 'fleet' ? 'active' : ''}`.trim(),
+        );
+        subBtn.type = 'button';
+        const subLeft = el('div', 'wb-subagent-row-title-wrap');
+        subLeft.append(
+          el('span', st.dotClass),
+          el('span', 'wb-session-subname', `@${sub.subagentId}`),
+        );
+        subBtn.append(subLeft, el('span', 'wb-muted', st.label));
+        subBtn.addEventListener('click', () => {
+          showRight = true;
+          rightTab = 'fleet';
+          selectedSubagentId = sub.subagentId;
+          render();
+        });
+        sessList.appendChild(subBtn);
+      }
     } else {
       const empty = el('div', 'wb-muted', '发起任务后将在此记录会话线程。');
       empty.style.padding = '8px 4px';
@@ -309,6 +893,34 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       topLeft.appendChild(statusPill);
     }
 
+    if (subagents.length > 0 || bgJobs.length > 0) {
+      const workingCount = subagents.filter(
+        (s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
+      ).length;
+      const doneCount = subagents.filter((s) => s.status === 'completed').length;
+      const runningBg = bgJobs.filter((j) => j.status === 'running').length;
+      const fleetPill = el('button', 'wb-pill clickable');
+      fleetPill.type = 'button';
+      fleetPill.dataset.testid = 'wb-topbar-fleet-pill';
+      fleetPill.append(
+        el('span', workingCount > 0 || runningBg > 0 ? 'wb-dot dot-running pulse' : 'wb-dot dot-ok'),
+        el(
+          'span',
+          undefined,
+          `子代理 ${workingCount > 0 ? `${workingCount} 运行中 · ` : ''}${doneCount}/${subagents.length} 完成${
+            runningBg > 0 ? ` · ${runningBg} 后台作业` : ''
+          }`,
+        ),
+      );
+      fleetPill.addEventListener('click', () => {
+        showRight = true;
+        rightTab = 'fleet';
+        selectedSubagentId = null;
+        render();
+      });
+      topLeft.appendChild(fleetPill);
+    }
+
     const topRight = el('div', 'wb-topbar-right');
     const geminiPill = el('button', 'wb-pill clickable');
     geminiPill.type = 'button';
@@ -337,19 +949,19 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     if (messages.length === 0 && !cp?.streamingText) {
       const hero = el('div', 'wb-empty-hero');
       hero.append(
-        el('h2', undefined, '以工作台为主界面的本地 AI 编程闭环'),
+        el('h2', undefined, '以工作台为主界面的多代理并行编程闭环'),
         el(
           'p',
           undefined,
-          '底层 Gemini 网页通道自动承载模型推理与协议帧；在这里专注看干净的对话、折叠工具链、彩色 Diff 审批与一键回滚。',
+          '主代理可按需拆分并行子代理与后台编译测试作业；底层协议帧自动静默隔离，在这里专注干净对话、统一审批与 Worktree 变更合入。',
         ),
       );
       const quickGrid = el('div', 'wb-quick-prompts');
       for (const sample of [
-        '定位失败的单元测试，分析根因并修复后重新跑绿',
-        '梳理当前项目的核心目录结构与入口调用链',
-        '审查最近修改的代码，检查潜在并发或空指针隐患',
-        '为关键工具函数补充边界条件单元测试并验证通过',
+        '并行检索鉴权、路由与数据库模块的核心调用链并输出架构小结',
+        '后台启动全量测试，同时定位并修复最近改动引发的边界异常',
+        '审查最近修改的代码，检查潜在并发竞争或资源泄漏隐患',
+        '在独立 Worktree 中为工具函数补充单元测试并验证通过',
       ]) {
         const chip = el('button', 'wb-prompt-chip', sample);
         chip.type = 'button';
@@ -384,13 +996,14 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
           );
           const body = el('div', 'wb-assistant-body');
 
-          for (const part of msg.parts) {
+          for (let pIdx = 0; pIdx < msg.parts.length; pIdx++) {
+            const part = msg.parts[pIdx]!;
             if (part.kind === 'text') {
               const mdHost = el('div');
               renderSafeMarkdown(mdHost, part.text);
               body.appendChild(mdHost);
             } else if (part.kind === 'tool_chain') {
-              const chainKey = `${msg.id}-chain`;
+              const chainKey = `${msg.id}-chain-${pIdx}`;
               const isExpanded = expandedChains.has(chainKey);
               const totalMs = part.items.reduce((acc, it) => acc + (it.durationMs ?? 0), 0);
               const chainBox = el('div', 'wb-tool-chain');
@@ -421,6 +1034,15 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
                 chainBox.appendChild(itemsWrap);
               }
               body.appendChild(chainBox);
+            } else if (part.kind === 'subagent_group') {
+              body.appendChild(
+                renderSubagentGroupCard(
+                  `${msg.id}-sg-${pIdx}`,
+                  part.mode,
+                  part.subagentIds,
+                  subagents,
+                ),
+              );
             } else if (part.kind === 'tool_card') {
               body.appendChild(renderToolCard(part.item, cp?.logs ?? []));
             } else if (part.kind === 'walkthrough') {
@@ -478,7 +1100,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       if (cp.streamingInFence) {
         const fencePill = el('div', 'wb-stream-fence-pill');
         fencePill.append(
-          el('span', 'wb-dot pulse'),
+          el('span', 'wb-dot dot-running pulse'),
           el('span', undefined, '正在组装本地工具调用指令（底层协议已自动隐藏）...'),
         );
         liveBody.appendChild(fencePill);
@@ -489,17 +1111,47 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
 
     // Never-Collapsed Inline Approval / Send-Confirm / Pause Decision Cards
     if (cp?.pendingApproval) {
-      const model = buildApprovalCardModel(cp.pendingApproval.preview);
+      const approval = cp.pendingApproval;
+      const model = buildApprovalCardModel(approval.preview);
       const card = el('div', 'wb-decision-card');
       card.dataset.testid = 'wb-inline-approval';
+
+      const headRow = el('div', 'wb-row');
+      headRow.appendChild(el('strong', undefined, `⚠ 安全审批 · ${model.headline}`));
+
+      const metaBadges = el('div', 'wb-composer-left');
+      if (approval.sourceSubagentId) {
+        const srcPill = el(
+          'span',
+          'wb-role-tag',
+          `子代理 · ${approval.sourceSubagentRole ?? 'worker'} · @${approval.sourceSubagentId}`,
+        );
+        srcPill.dataset.testid = 'wb-approval-source-pill';
+        metaBadges.appendChild(srcPill);
+      }
+      if ((cp.approvalQueueCount ?? 0) > 1) {
+        metaBadges.appendChild(
+          el('span', 'wb-muted', `队列 1/${cp.approvalQueueCount}`),
+        );
+      }
+      if (metaBadges.childNodes.length > 0) {
+        headRow.appendChild(metaBadges);
+      }
+
       card.append(
-        el('strong', undefined, `⚠ 安全审批 · ${model.headline}`),
-        el('div', 'wb-muted', model.subline),
+        headRow,
+        el(
+          'div',
+          'wb-muted',
+          approval.sourceSubagentTitle
+            ? `${approval.sourceSubagentTitle} — ${model.subline}`
+            : model.subline,
+        ),
       );
-      if (cp.pendingApproval.preview.diff) {
-        renderDiffLines(card, cp.pendingApproval.preview.diff);
-      } else if (cp.pendingApproval.preview.command) {
-        card.appendChild(el('pre', 'wb-pre', `$ ${cp.pendingApproval.preview.command}`));
+      if (approval.preview.diff) {
+        renderDiffLines(card, approval.preview.diff);
+      } else if (approval.preview.command) {
+        card.appendChild(el('pre', 'wb-pre', `$ ${approval.preview.command}`));
       }
       const btns = el('div', 'wb-composer-left');
       const allowBtn = el('button', 'wb-btn wb-btn-attention', '允许一次并继续 →');
@@ -577,8 +1229,8 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     textarea.dataset.testid = 'wb-composer-input';
     textarea.value = draftText;
     textarea.placeholder = isActiveRun
-      ? '任务进行中：直接输入纠偏指令（Enter 加入队列），或输入 /compact · /undo · /review...'
-      : '描述编程任务（支持 @文件路径 提及，Enter 发送 / Shift+Enter 换行，/compact /undo /review）...';
+      ? '任务进行中：直接输入纠偏指令，或使用 @子代理ID 定向指令、/agents · /compact · /undo...'
+      : '描述编程任务（支持并行子代理拆解、@文件路径 提及，Enter 发送 / Shift+Enter 换行，/agents /compact /undo）...';
     textarea.addEventListener('input', () => {
       draftText = textarea.value;
     });
@@ -646,8 +1298,10 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     // ================= RIGHT CONTEXT INSPECTOR =================
     const rightPane = el('aside', 'wb-right');
     const rTabs = el('div', 'wb-right-tabs');
+    const fleetCount = subagents.length + bgJobs.length;
     for (const t of [
       { id: 'diff', label: `变更 Diff (${cp?.modifiedFiles.length ?? 0})` },
+      { id: 'fleet', label: fleetCount > 0 ? `并行与后台 (${fleetCount})` : '并行与后台' },
       { id: 'terminal', label: '终端与调用' },
       { id: 'progress', label: '进度与交接' },
     ] as const) {
@@ -687,10 +1341,15 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         rBody.appendChild(el('div', 'wb-muted', '当前会话尚未产生代码变更 Diff。'));
       } else {
         for (const dl of diffLogs) {
-          rBody.appendChild(el('div', 'wb-muted', `R${dl.round} · ${dl.targetPaths?.join(', ') || dl.summary}`));
+          const prefix = dl.subagentId ? `@${dl.subagentId} · ` : '';
+          rBody.appendChild(
+            el('div', 'wb-muted', `${prefix}R${dl.round} · ${dl.targetPaths?.join(', ') || dl.summary}`),
+          );
           renderDiffLines(rBody, dl.diff!);
         }
       }
+    } else if (rightTab === 'fleet') {
+      renderFleetInspector(rBody, subagents, bgJobs);
     } else if (rightTab === 'terminal') {
       const toolLogs = reversedLogs.filter((l) => l.toolName || l.kind === 'tool' || l.kind === 'error');
       if (toolLogs.length === 0) {
@@ -749,13 +1408,36 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     } else {
       stream.scrollTop = prevScrollTop;
     }
+
+    // Restore active input focus & cursor if user was typing during live update
+    if (activeTestId) {
+      const restored = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        `[data-testid="${activeTestId}"]`,
+      );
+      if (restored) {
+        restored.focus();
+        if (typeof selStart === 'number' && typeof selEnd === 'number') {
+          try {
+            restored.setSelectionRange(selStart, selEnd);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
   }
 
   render();
 
   return {
     updateState(next: BridgeDashboardState) {
+      const hadNoSubagents = (state?.checkpoint?.subagents?.length ?? 0) === 0;
+      const nowHasSubagents = (next.checkpoint?.subagents?.length ?? 0) > 0;
       state = next;
+      // Automatically switch right pane to Fleet Overview the first time subagents spin up!
+      if (hadNoSubagents && nowHasSubagents && rightTab === 'diff' && (next.checkpoint?.modifiedFiles.length ?? 0) === 0) {
+        rightTab = 'fleet';
+      }
       render();
     },
   };
