@@ -17,6 +17,10 @@ pub struct WorkspaceRecord {
     pub created_at_ms: u64,
     pub last_used_at_ms: u64,
     pub revoked: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub parent_workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +74,7 @@ impl WorkspaceRegistry {
             })?;
             let list: Vec<WorkspaceRecord> = serde_json::from_str(&content).unwrap_or_default();
             list.into_iter()
+                .filter(|r| !r.ephemeral)
                 .map(|r| (r.workspace_id.clone(), r))
                 .collect()
         } else {
@@ -83,7 +88,8 @@ impl WorkspaceRegistry {
     }
 
     pub fn save(&self) -> HostResult<()> {
-        let mut list: Vec<&WorkspaceRecord> = self.records.values().collect();
+        let mut list: Vec<&WorkspaceRecord> =
+            self.records.values().filter(|r| !r.ephemeral).collect();
         list.sort_by_key(|r| r.created_at_ms);
         let serialized = serde_json::to_string_pretty(&list)
             .map_err(|e| HostError::invalid_protocol(format!("Serialize workspaces failed: {e}")))?;
@@ -107,7 +113,6 @@ impl WorkspaceRegistry {
         if !meta.is_dir() {
             return Err(HostError::invalid_path("Selected path is not a directory"));
         }
-        // Reject selecting filesystem root directly (e.g. C:\ or /)
         if canonical.parent().is_none() {
             return Err(HostError::permission_denied(
                 "Refusing to authorize entire filesystem root as a project workspace",
@@ -115,11 +120,10 @@ impl WorkspaceRegistry {
         }
 
         let now = now_ms();
-        // Reuse existing workspaceId if same canonical path was previously registered
         if let Some(existing) = self
             .records
             .values_mut()
-            .find(|r| r.root_path == canonical)
+            .find(|r| !r.ephemeral && r.root_path == canonical)
         {
             existing.revoked = false;
             existing.allow_send_to_gemini = allow_send_to_gemini;
@@ -143,6 +147,8 @@ impl WorkspaceRegistry {
             created_at_ms: now,
             last_used_at_ms: now,
             revoked: false,
+            ephemeral: false,
+            parent_workspace_id: None,
         };
         let summary = WorkspacePublicSummary::from(&record);
         self.records.insert(workspace_id, record);
@@ -150,11 +156,54 @@ impl WorkspaceRegistry {
         Ok(summary)
     }
 
+    /// Registers an in-memory ephemeral Git worktree workspace derived from an authorized parent workspace.
+    /// Never written to `workspaces.json` and hidden from `list_active()`.
+    pub fn register_ephemeral_worktree(
+        &mut self,
+        parent_workspace_id: &str,
+        subagent_id: &str,
+        worktree_dir: &Path,
+    ) -> HostResult<WorkspacePublicSummary> {
+        let parent = self.get_authorized(parent_workspace_id)?.clone();
+        let canonical = fs::canonicalize(worktree_dir).map_err(|e| {
+            HostError::invalid_path(format!("Worktree directory does not exist: {e}"))
+        })?;
+        let now = now_ms();
+        let workspace_id = format!("wt-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let record = WorkspaceRecord {
+            workspace_id: workspace_id.clone(),
+            name: format!("{} [wt:{}]", parent.name, subagent_id),
+            root_path: canonical,
+            allow_send_to_gemini: parent.allow_send_to_gemini,
+            created_at_ms: now,
+            last_used_at_ms: now,
+            revoked: false,
+            ephemeral: true,
+            parent_workspace_id: Some(parent_workspace_id.to_string()),
+        };
+        let summary = WorkspacePublicSummary::from(&record);
+        self.records.insert(workspace_id, record);
+        Ok(summary)
+    }
+
+    pub fn remove_ephemeral(&mut self, workspace_id: &str) -> Option<WorkspaceRecord> {
+        if self
+            .records
+            .get(workspace_id)
+            .map(|r| r.ephemeral)
+            .unwrap_or(false)
+        {
+            self.records.remove(workspace_id)
+        } else {
+            None
+        }
+    }
+
     pub fn list_active(&self) -> Vec<WorkspacePublicSummary> {
         let mut items: Vec<WorkspacePublicSummary> = self
             .records
             .values()
-            .filter(|r| !r.revoked && r.allow_send_to_gemini)
+            .filter(|r| !r.revoked && !r.ephemeral && r.allow_send_to_gemini)
             .map(WorkspacePublicSummary::from)
             .collect();
         items.sort_by(|a, b| b.last_used_at_ms.cmp(&a.last_used_at_ms));
@@ -164,7 +213,9 @@ impl WorkspaceRegistry {
     pub fn revoke(&mut self, workspace_id: &str) -> HostResult<bool> {
         if let Some(rec) = self.records.get_mut(workspace_id) {
             rec.revoked = true;
-            self.save()?;
+            if !rec.ephemeral {
+                self.save()?;
+            }
             Ok(true)
         } else {
             Err(HostError::permission_denied(format!(

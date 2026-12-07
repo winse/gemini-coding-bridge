@@ -2,12 +2,14 @@ pub mod error;
 pub mod filesystem;
 pub mod jobs;
 pub mod journal;
+pub mod leases;
 pub mod policy;
 pub mod rpc;
 pub mod setup;
 pub mod snapshots;
 pub mod transport;
 pub mod workspace;
+pub mod worktree;
 
 use std::fs;
 use std::path::{Path, PathBuf};

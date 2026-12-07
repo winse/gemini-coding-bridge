@@ -7,6 +7,8 @@ use gcb_host::transport::{
 };
 use gcb_host::{enforce_log_retention, resolve_default_data_dir};
 use std::path::PathBuf;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::{error, info};
 
 fn try_handle_setup_cli(args: &[String]) -> Option<i32> {
@@ -105,8 +107,6 @@ async fn main() {
         std::process::exit(exit_code);
     }
 
-    // CRITICAL (SPEC 9.1): In Native Messaging mode, stdout is strictly reserved for
-    // length-prefixed JSON frames. All diagnostic logs go exclusively to stderr.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
@@ -121,7 +121,7 @@ async fn main() {
     let _ = std::fs::create_dir_all(&log_dir);
     enforce_log_retention(&log_dir);
 
-    let mut server = match HostServer::new(data_dir) {
+    let server = match HostServer::new(data_dir) {
         Ok(s) => s,
         Err(err) => {
             error!("Failed initializing HostServer: {err}");
@@ -129,35 +129,54 @@ async fn main() {
         }
     };
 
-    info!("gcb-host started (stdio native messaging mode, zero listening ports)");
+    info!("gcb-host started (V3 multiplexed stdio native messaging mode, zero listening ports)");
 
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<RpcResponse>();
+
+    let writer_handle = tokio::spawn(async move {
+        while let Some(response) = resp_rx.recv().await {
+            if let Err(write_err) = write_response_frame(&mut stdout, &response).await {
+                error!("Fatal stdout frame write failure: {write_err}");
+                break;
+            }
+        }
+    });
+
+    let mut inflight = JoinSet::new();
 
     loop {
         match read_raw_frame(&mut stdin).await {
             Ok(Some(raw_bytes)) => {
-                let response = match decode_rpc_request(&raw_bytes) {
-                    Ok(req) => server.handle_request(req).await,
-                    Err(err) => RpcResponse::failure("invalid", err),
-                };
-                if let Err(write_err) = write_response_frame(&mut stdout, &response).await {
-                    error!("Fatal stdout frame write failure: {write_err}");
-                    break;
+                match decode_rpc_request(&raw_bytes) {
+                    Ok(req) => {
+                        let srv = server.clone();
+                        let tx = resp_tx.clone();
+                        inflight.spawn(async move {
+                            let response = srv.handle_request(req).await;
+                            let _ = tx.send(response);
+                        });
+                    }
+                    Err(err) => {
+                        let _ = resp_tx.send(RpcResponse::failure("invalid", err));
+                    }
                 }
             }
             Ok(None) => {
-                info!("Native Messaging stdin closed (EOF); shutting down active jobs");
+                info!("Native Messaging stdin closed (EOF); draining inflight & shutting down active jobs");
                 break;
             }
             Err(frame_err) => {
                 error!("Framing violation on stdin: {frame_err}");
-                let resp = RpcResponse::failure("frame-error", frame_err);
-                let _ = write_response_frame(&mut stdout, &resp).await;
+                let _ = resp_tx.send(RpcResponse::failure("frame-error", frame_err));
                 break;
             }
         }
     }
 
+    while inflight.join_next().await.is_some() {}
+    drop(resp_tx);
+    let _ = writer_handle.await;
     server.shutdown().await;
 }

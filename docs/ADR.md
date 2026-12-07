@@ -44,7 +44,7 @@
 
 ## ADR-08：V2 架构演进——主从界面反转（以 `workbench.html` 主对话工作台为主）与双层自治 Agent Loop
 
-- **状态**：已规划待实施（2026-12-07，详见 `docs/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md`）
+- **状态**：已采纳并实现（2026-12-07，详见 `docs/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md`）
 - **背景**：在 v0.1 实机验证中，若以 Gemini 原生网页作为主聊天窗口，底层 `gcb` 协议信封与工具 JSON 会大段暴露在对话记录中造成严重干扰，且 380px 侧边栏难以承载专业的代码审阅、流式折叠工具链与多轮会话管理。
 - **决策**：
   1. **主从反转**：Gemini 网页端退居后台作为「模型推理与登录态通道」，扩展新增独立宽屏三栏 **`workbench.html`** 作为唯一主对话工作台（对标 Claude Code / OpenAI Codex Desktop / OpenCode / Cursor Agent / Google Antigravity），流式搬运正文并实时剥离 `gcb` 围栏块；Side Panel 精简为轻伴随入口。
@@ -53,7 +53,7 @@
 
 ## ADR-09：V3 架构演进——多标签页 Subagent 并行编排、后台异步作业反应器与 Rust Host 多路复用
 
-- **状态**：已规划待实施（2026-12-07，详见 `docs/V3_SUBAGENT_AND_PARALLEL_EXECUTION_PLAN.md`）
+- **状态**：已采纳并实现（2026-12-07，详见 `docs/V3_SUBAGENT_AND_PARALLEL_EXECUTION_PLAN.md`）
 - **背景**：复杂研发任务往往同时包含多模块代码检索、长耗时编译构建、测试验证与第三方命令行调用。单进程串行循环会导致主会话在等待慢命令期间空转，且大量中间检索输出会迅速稀释主上下文注意力（Context Rot）。同时，审计发现 V2 Rust Host 的 `stdin/stdout` 为单循环串行等待，慢命令会造成 Native Messaging 管道队头阻塞。
 - **决策**：
   1. **Rust Host 异步多路复用与写冲突隔离**：将 `gcb-host` 升级为 `stdin` 解帧即并发 `tokio::spawn` + `mpsc` 独立 `stdout` 写协程的多路复用架构；共享工作区引入文件级写租约（`PathLeaseRegistry`），并为高冲突并行改码提供按需 `git worktree` 物理隔离（`worktree.create / diff / apply / cleanup`）。
