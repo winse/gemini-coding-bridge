@@ -3,6 +3,7 @@ import { PermissionMode, ToolClient, ToolPreviewInfo } from '../native/client';
 import { extractCommandLineFromArgs, extractTargetPathsFromArgs } from '../activity/model';
 import { describeToolCallActivity } from '../sidepanel/feedback-model';
 import { NativeRpcError } from '../native/transport';
+import { diagnoseProtocolDrift } from '../protocol/drift-detector';
 import { encodeResultsEnvelope } from '../protocol/encoder';
 import { parseGcbMessage } from '../protocol/parser';
 import { filterStreamingGcbFence } from '../protocol/streaming-filter';
@@ -18,6 +19,7 @@ import {
   META_TOOLS,
   MUTATING_TOOLS,
   ORCHESTRATION_TOOLS,
+  ParsedAiEnvelope,
   PROTOCOL_VERSION,
   READ_ONLY_TOOLS,
   SubagentRoleName,
@@ -36,6 +38,7 @@ import {
   ToolCallCardItem,
   TrackedOperation,
 } from '../storage/indexeddb';
+import { WebModelPlatform } from '../storage/preferences';
 import {
   computeOperationId,
   DEFAULT_AI_TIMEOUT_MS,
@@ -46,6 +49,7 @@ import {
 } from './turn-gate';
 import { AutonomousLoopGuard } from './loop-guard';
 import { BackgroundJobReactor } from './job-reactor';
+import { DriftRecoveryBudget } from './recovery-budget';
 import { WorkerPoolStatus } from '../subagent/tab-pool';
 
 export interface SubagentRuntimeContext {
@@ -95,15 +99,30 @@ export interface StartTaskInput {
   autoSend: boolean;
   sessionIdOverride?: string;
   agentAllowedCommands?: string[];
+  platform?: WebModelPlatform;
+  inheritedModifiedFiles?: string[];
+  inheritedTestStatus?: TaskCheckpoint['testStatus'];
 }
 
 type StateListener = (checkpoint: TaskCheckpoint | null) => void;
+
+function formatCompactionLabel(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const comp = raw as { savedPercent?: number; rtkUsed?: boolean };
+  const parts: string[] = [];
+  if (comp.rtkUsed) parts.push('RTK');
+  if (typeof comp.savedPercent === 'number' && comp.savedPercent > 0) {
+    parts.push(`省流 ${comp.savedPercent}%`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined;
+}
 
 export class AgentRuntime {
   private current: TaskCheckpoint | null = null;
   private readonly listeners = new Set<StateListener>();
   private readonly failureTracker = new FailureRepeatTracker();
   private readonly loopGuard = new AutonomousLoopGuard();
+  private readonly driftBudget = new DriftRecoveryBudget();
   private readonly enforceVerificationBeforeDone: boolean;
   private readonly maxRounds: number;
   private readonly aiTimeoutMs: number;
@@ -169,6 +188,7 @@ export class AgentRuntime {
                 commandLine: job.commandLine,
                 stdout: job.stdout,
                 stderr: job.stderr,
+                compactionLabel: job.compactionLabel,
               },
             );
             void this.persistAndEmit();
@@ -399,6 +419,7 @@ export class AgentRuntime {
     this.clearAiTimer();
     this.failureTracker.reset();
     this.loopGuard.reset();
+    this.driftBudget.reset();
     this.jobReactor.reset();
     this.mailboxQueue.splice(0);
     if (!this.subagentContext && this.orchestrator) {
@@ -418,6 +439,10 @@ export class AgentRuntime {
       input.sessionIdOverride ??
       `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const requestId = 'r1';
+    const platform: WebModelPlatform =
+      input.platform ??
+      (snap.conversationKey.startsWith('aistudio:') ? 'aistudio' : 'gemini');
+    const platformLabel = platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
 
     const binding: ConversationBinding = {
       tabId: input.tabId,
@@ -440,7 +465,7 @@ export class AgentRuntime {
         const mcpSnap = await this.host.listMcpServers(input.workspaceId);
         this.mcpCatalog.updateSnapshot(mcpSnap);
       } catch {
-        // Non-fatal
+        // Non-fatal if MCP catalog unavailable
       }
     }
     const readOnlyMcpOnly =
@@ -481,6 +506,7 @@ export class AgentRuntime {
       sessionId,
       projectName: bound.projectName,
       os: hello.os,
+      platform,
       binding,
       mode: input.mode,
       autoSend: input.autoSend,
@@ -496,12 +522,14 @@ export class AgentRuntime {
       approvalQueueCount: 0,
       activeJobId: null,
       operations: [],
-      currentActivity: '初始任务提示词已生成，等待确认发送到 Gemini',
+      currentActivity: `初始任务提示词已生成，等待确认发送到 ${platformLabel}`,
       phaseStartedAtMs: Date.now(),
       recentSummary: '已初始化任务与会话基线',
-      modifiedFiles: [],
-      testStatus: 'not_run',
+      modifiedFiles: input.inheritedModifiedFiles ? [...input.inheritedModifiedFiles] : [],
+      testStatus: input.inheritedTestStatus ?? 'not_run',
       pauseReason: null,
+      driftPaused: false,
+      platformBlockedPaused: false,
       aiQuestion: null,
       finalSummary: null,
       logs: [
@@ -509,7 +537,7 @@ export class AgentRuntime {
           timestampMs: Date.now(),
           round: 1,
           kind: 'info',
-          summary: `绑定项目 ${bound.projectName}（模式：${input.mode.toUpperCase()}）`,
+          summary: `绑定项目 ${bound.projectName}（通道：${platformLabel} · 模式：${input.mode.toUpperCase()}）`,
         },
       ],
       messages: [
@@ -536,13 +564,17 @@ export class AgentRuntime {
     if (this.current.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
       await this.confirmAndSendPending();
     } else {
-      this.current.pauseReason = '待人工确认发送初始任务至 Gemini';
+      this.current.pauseReason = `待人工确认发送初始任务至 ${platformLabel}`;
       await this.persistAndEmit();
     }
 
     return this.current;
   }
 
+  /**
+   * Used by `followup_subagent` to continue an existing completed or paused subagent session
+   * in its preserved conversation context without re-reading files from scratch.
+   */
   async continueWithFollowup(followUpPrompt: string): Promise<void> {
     const cp = this.current;
     if (!cp) return;
@@ -562,6 +594,8 @@ export class AgentRuntime {
     const nextReq = `r${nextRound}`;
     cp.finalSummary = null;
     cp.pauseReason = null;
+    cp.driftPaused = false;
+    cp.platformBlockedPaused = false;
     cp.aiQuestion = null;
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextReq;
@@ -615,23 +649,27 @@ export class AgentRuntime {
       this.awaitingInitialRouteUpgrade = false;
     }
 
+    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
     cp.round = cp.pendingNextRound ?? cp.round;
     cp.requestId = cp.pendingNextRequestId ?? cp.requestId;
     cp.pendingOutboundText = null;
     cp.pendingNextRequestId = null;
     cp.pendingNextRound = null;
     cp.pauseReason = null;
+    cp.driftPaused = false;
+    cp.platformBlockedPaused = false;
     cp.aiQuestion = null;
     cp.state = 'WAIT_AI';
     cp.phaseStartedAtMs = Date.now();
-    cp.currentActivity = `已提交第 ${cp.round} 轮上下文，正在等待 Gemini 网页端回复...`;
-    this.appendLog('protocol', `已提交第 ${cp.round} 轮消息 (${cp.requestId})，等待 Gemini 回复`);
+    cp.currentActivity = `已提交第 ${cp.round} 轮上下文，正在等待 ${platformLabel} 回复...`;
+    this.appendLog('protocol', `已提交第 ${cp.round} 轮消息 (${cp.requestId})，等待 ${platformLabel} 回复`);
     await this.persistAndEmit();
     this.armAiTimeout();
   }
 
   async sendProtocolReminder(): Promise<void> {
     if (!this.current) return;
+    this.driftBudget.noteExplicitUserAction();
     const cp = this.current;
     const nextRound = cp.round + 1;
     const nextReq = `r${nextRound}`;
@@ -644,11 +682,16 @@ export class AgentRuntime {
     });
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextReq;
+    cp.driftPaused = false;
+    cp.platformBlockedPaused = false;
     cp.state = 'SEND_RESULT';
     cp.phaseStartedAtMs = Date.now();
-    cp.currentActivity = '已生成协议格式提醒消息，等待确认发送到 Gemini';
+    cp.currentActivity = '已生成协议格式提醒消息，等待确认发送';
     cp.pauseReason = '已生成协议格式提醒，请确认发送';
     await this.persistAndEmit();
+    if (cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
+      await this.confirmAndSendPending();
+    }
   }
 
   async decideApproval(decision: 'allow_once' | 'reject'): Promise<void> {
@@ -677,6 +720,7 @@ export class AgentRuntime {
 
   async resume(): Promise<void> {
     if (!this.current) return;
+    this.driftBudget.noteExplicitUserAction();
     this.pauseRequested = false;
     const snap = await this.adapter.snapshot();
     if (
@@ -689,6 +733,9 @@ export class AgentRuntime {
       return;
     }
 
+    this.current.driftPaused = false;
+    this.current.platformBlockedPaused = false;
+
     if (this.current.pendingOutboundText) {
       this.current.state = 'SEND_RESULT';
       await this.persistAndEmit();
@@ -700,7 +747,7 @@ export class AgentRuntime {
 
     this.current.state = 'WAIT_AI';
     this.current.phaseStartedAtMs = Date.now();
-    this.current.currentActivity = `继续监听第 ${this.current.round} 轮 Gemini 回复...`;
+    this.current.currentActivity = `继续监听第 ${this.current.round} 轮回复...`;
     this.current.pauseReason = null;
     await this.persistAndEmit();
     this.armAiTimeout();
@@ -763,7 +810,9 @@ export class AgentRuntime {
   async enqueueSteering(instruction: string): Promise<void> {
     const trimmed = instruction.trim();
     if (!this.current || !trimmed) return;
+    this.driftBudget.noteExplicitUserAction();
 
+    // Support `@subagent-id <message>` direct addressing (Pi Agent / codex-rs style)!
     const directSubMatch = trimmed.match(/^@([a-zA-Z0-9_-]+)\s+([\s\S]+)$/);
     if (directSubMatch && this.orchestrator) {
       const targetId = directSubMatch[1]!;
@@ -866,13 +915,14 @@ export class AgentRuntime {
         event.currentKey !== cp.binding.conversationKey
       ) {
         await this.transitionToPaused(
-          `检测到 Gemini 会话切换 (${cp.binding.conversationKey} → ${event.currentKey})，旧任务结果已隔离，绝不注入新会话`,
+          `检测到会话切换 (${cp.binding.conversationKey} → ${event.currentKey})，旧任务结果已隔离，绝不注入新会话`,
         );
       }
       return;
     }
 
     if (event.type === 'platform_blocked') {
+      cp.platformBlockedPaused = true;
       this.subagentContext?.onPlatformBlocked?.();
       await this.transitionToPaused(`平台限制 [PLATFORM_BLOCKED]：${event.reason}`);
       return;
@@ -948,22 +998,101 @@ export class AgentRuntime {
     cp.streamingText = null;
     cp.streamingInFence = false;
     cp.nativeConfirmationPending = null;
-    cp.currentActivity = '已收到 Gemini 完整回复，正在解析工具调用指令...';
+    cp.currentActivity = '已收到模型完整回复，正在解析工具调用指令...';
     await this.persistAndEmit();
 
-    const parsed = parseGcbMessage(
-      assistantText,
-      {
-        session: cp.sessionId,
-        request: cp.requestId,
-        round: cp.round,
-      },
-      gcbCodeBlocks,
-    );
+    const expectedIdentity = {
+      session: cp.sessionId,
+      request: cp.requestId,
+      round: cp.round,
+    };
 
+    const parsed = parseGcbMessage(assistantText, expectedIdentity, gcbCodeBlocks);
     const cleanProse = filterStreamingGcbFence(assistantText).visibleProse;
 
-    if (parsed.kind === 'plain_text') {
+    let env: ParsedAiEnvelope | null = parsed.kind === 'envelope' ? parsed.envelope : null;
+
+    // V5 Phase 2: Four-Class Protocol Drift Detection & 1-Retry Failure-Chain Self-Healing
+    if (!env) {
+      const extraMcpTools = new Set<string>();
+      for (const t of this.mcpCatalog.getActiveTools()) {
+        extraMcpTools.add(t.qualifiedName);
+        extraMcpTools.add(t.rawName);
+      }
+      const driftDiag = diagnoseProtocolDrift(assistantText, expectedIdentity, extraMcpTools);
+
+      if (driftDiag.kind === 'normalized_envelope') {
+        // Type A: Wrong fence tag (e.g. ```json or ```) around a 100% valid envelope with exact triple match -> zero-round lossless execution!
+        env = driftDiag.envelope;
+        this.appendLog(
+          'protocol',
+          `fence_tag_normalized：自动归一化围栏标签 (${driftDiag.originalFenceTag} -> gcb)，零轮次无损执行`,
+        );
+      } else if (driftDiag.kind === 'recoverable_drift') {
+        const latestSnap = await this.adapter.snapshot().catch(() => null);
+        const hasComposerDraft = Boolean(latestSnap && latestSnap.draft.trim().length > 0);
+        const uiAvailable = this.uiPanelConnected || Boolean(this.subagentContext);
+        const nextRound = cp.round + 1;
+        const nextReq = `r${nextRound}`;
+        const recoveryPrompt = driftDiag.buildRecoveryPrompt({
+          session: cp.sessionId,
+          request: nextReq,
+          round: nextRound,
+        });
+
+        if (
+          this.driftBudget.canAutoRecover({
+            autoSend: cp.autoSend,
+            hasComposerDraft,
+            uiAvailable,
+          }) &&
+          this.driftBudget.consume()
+        ) {
+          this.appendLog(
+            'protocol',
+            `[协议漂移自动自愈 1/1 · ${driftDiag.driftType}] ${driftDiag.reason}`,
+            assistantText.slice(0, 500),
+          );
+          cp.pendingOutboundText = recoveryPrompt;
+          cp.pendingNextRound = nextRound;
+          cp.pendingNextRequestId = nextReq;
+          cp.driftPaused = false;
+          cp.state = 'SEND_RESULT';
+          cp.phaseStartedAtMs = Date.now();
+          cp.currentActivity = `检测到协议格式漂移 (${driftDiag.driftType})，正在自动补发 1 次协议校准指令...`;
+          await this.persistAndEmit();
+          await this.confirmAndSendPending();
+          return;
+        }
+
+        if (!cp.autoSend && this.driftBudget.getRemaining() > 0) {
+          this.appendLog(
+            'protocol',
+            `检测到协议格式漂移 (${driftDiag.driftType})：${driftDiag.reason}（已生成校准提醒，待确认发送）`,
+          );
+          cp.pendingOutboundText = recoveryPrompt;
+          cp.pendingNextRound = nextRound;
+          cp.pendingNextRequestId = nextReq;
+          cp.driftPaused = true;
+          cp.state = 'SEND_RESULT';
+          cp.phaseStartedAtMs = Date.now();
+          cp.currentActivity = `${driftDiag.reason}，待你确认发送协议校准指令`;
+          cp.pauseReason = `${driftDiag.reason}（已生成协议校准提醒，待你确认发送）`;
+          await this.persistAndEmit();
+          return;
+        }
+
+        cp.driftPaused = true;
+        const breakerMsg = hasComposerDraft
+          ? `协议格式漂移 (${driftDiag.driftType})：${driftDiag.reason}（输入框存在未发送草稿，已停止自动补发）`
+          : `连续协议漂移熔断 [${driftDiag.driftType}]：${driftDiag.reason}（自动自愈限额 1/1 已耗尽，可一键发送完整协议重置或切换至 AI Studio 续跑）`;
+        this.appendLog('error', breakerMsg, assistantText.slice(0, 600));
+        await this.transitionToPaused(breakerMsg);
+        return;
+      }
+    }
+
+    if (!env && parsed.kind === 'plain_text') {
       if (cleanProse) {
         this.pushMessage({
           id: `msg-a-${Date.now().toString(36)}`,
@@ -1002,7 +1131,7 @@ export class AgentRuntime {
           .join('\n');
         cp.state = 'SEND_RESULT';
         cp.phaseStartedAtMs = Date.now();
-        cp.currentActivity = '后台作业已完成并自动唤醒，准备发送至 Gemini';
+        cp.currentActivity = '后台作业已完成并自动唤醒，准备发送至模型';
         await this.persistAndEmit();
         if (cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
           await this.confirmAndSendPending();
@@ -1014,7 +1143,8 @@ export class AgentRuntime {
       return;
     }
 
-    if (parsed.kind === 'error') {
+    if (!env && parsed.kind === 'error') {
+      cp.driftPaused = true;
       this.appendLog(
         'error',
         `协议校验未通过 [${parsed.error.code}]：${parsed.error.message}`,
@@ -1026,7 +1156,7 @@ export class AgentRuntime {
       return;
     }
 
-    const env = parsed.envelope;
+    if (!env) return;
 
     if (env.type === 'ask') {
       if (this.subagentContext) {
@@ -1056,7 +1186,7 @@ export class AgentRuntime {
           }
         }
       } catch {
-        // Keep tracked local status
+        // Keep tracked local status if export unavailable
       }
 
       const gate = this.loopGuard.evaluateDoneGate(
@@ -1113,6 +1243,8 @@ export class AgentRuntime {
       return;
     }
 
+    // env.type === 'calls'
+    // 1. Subagent Role Capability & Depth=1 Anti-Recursion Guard!
     if (this.subagentContext) {
       const forbidden = env.calls.find(
         (c) =>
@@ -1191,6 +1323,7 @@ export class AgentRuntime {
         : '正在执行本地工具...';
     await this.persistAndEmit();
 
+    // 1. Run read-only calls with bounded concurrency (max 2)
     for (let i = 0; i < readCalls.length; i += READ_ONLY_CONCURRENCY) {
       if (this.stopRequested) return;
       const chunk = readCalls.slice(i, i + READ_ONLY_CONCURRENCY);
@@ -1227,9 +1360,11 @@ export class AgentRuntime {
       await this.persistAndEmit();
     }
 
+    // 2. Run orchestration, mutating, and job-control calls sequentially in declared order
     for (const call of sequentialCalls) {
       if (this.stopRequested) return;
 
+      // V3 Subagent Orchestration Virtual Tools
       if (ORCHESTRATION_TOOLS.has(call.name)) {
         if (!this.orchestrator) {
           resultsById.set(call.id, {
@@ -1507,6 +1642,12 @@ export class AgentRuntime {
       await this.persistAndEmit();
     }
 
+    // V5 Phase 2: Reset 1-retry drift budget ONLY if at least 1 substantive non-meta tool succeeded!
+    const succeededToolNames = calls
+      .filter((c) => resultsById.get(c.id)?.ok === true)
+      .map((c) => c.name);
+    this.driftBudget.noteToolBatchOutcome(succeededToolNames);
+
     const orderedResults: ToolResultItem[] = calls.map(
       (c) =>
         resultsById.get(c.id) ?? {
@@ -1534,7 +1675,7 @@ export class AgentRuntime {
     const readCardItems: ToolCallCardItem[] = [];
     const mutatingCardItems: ToolCallCardItem[] = [];
     for (const c of calls) {
-      if (c.name === 'spawn_subagents') continue;
+      if (c.name === 'spawn_subagents') continue; // Rendered via dedicated subagent_group card!
       const r = resultsById.get(c.id);
       const data = r?.data as Record<string, unknown> | undefined;
       const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
@@ -1547,6 +1688,7 @@ export class AgentRuntime {
         exitCode,
         commandLine: extractCommandLineFromArgs(c.args),
         targetPaths: extractTargetPathsFromArgs(c.args),
+        compactionLabel: formatCompactionLabel(data?.compaction),
       };
       if (READ_ONLY_TOOLS.has(c.name) || (c.name.startsWith(LOCAL_MCP_PREFIX) && this.mcpCatalog.findTool(c.name)?.effectiveReadOnly)) {
         readCardItems.push(card);
@@ -1671,9 +1813,36 @@ export class AgentRuntime {
       const durationMs =
         typeof data.durationMs === 'number' ? data.durationMs : Date.now() - startedAtMs;
       const exitCode = typeof data.exitCode === 'number' ? data.exitCode : null;
-      const stdout = typeof data.stdout === 'string' ? data.stdout.slice(0, 8000) : undefined;
-      const stderr = typeof data.stderr === 'string' ? data.stderr.slice(0, 8000) : undefined;
+      // Dual-track output: Workbench UI shows full local `uiStdout` (up to 16KB), while AI gets compacted `stdout`!
+      const uiStdout =
+        typeof data.uiStdout === 'string' && data.uiStdout.length > 0
+          ? data.uiStdout.slice(0, 16_384)
+          : typeof data.stdout === 'string'
+            ? data.stdout.slice(0, 8000)
+            : undefined;
+      const uiStderr =
+        typeof data.uiStderr === 'string' && data.uiStderr.length > 0
+          ? data.uiStderr.slice(0, 16_384)
+          : typeof data.stderr === 'string'
+            ? data.stderr.slice(0, 8000)
+            : undefined;
       const diff = typeof data.diff === 'string' ? data.diff.slice(0, 8000) : undefined;
+      const compactionLabel = formatCompactionLabel(data.compaction);
+      const compSaved = (data.compaction as { savedPercent?: number } | undefined)?.savedPercent;
+      if (typeof compSaved === 'number' && compSaved > 0) {
+        cp.lastCompactionSavedPercent = compSaved;
+      }
+
+      // Strip UI-only uncompacted buffers before serializing back into the LLM context window!
+      if ('uiStdout' in data || 'uiStderr' in data || 'finalStdout' in data || 'finalStderr' in data) {
+        const cleaned = { ...data };
+        delete cleaned.uiStdout;
+        delete cleaned.uiStderr;
+        delete cleaned.finalStdout;
+        delete cleaned.finalStderr;
+        data = cleaned;
+      }
+
       const rawOutputJson = JSON.stringify(data, null, 2).slice(0, 6000);
       const isCmdFailed = exitCode !== null && exitCode !== 0;
 
@@ -1689,11 +1858,12 @@ export class AgentRuntime {
           commandLine,
           targetPaths,
           argsJson,
-          stdout,
-          stderr,
+          stdout: uiStdout,
+          stderr: uiStderr,
           diff,
           rawOutputJson,
           subagentId: this.subagentContext?.subagentId,
+          compactionLabel,
         },
       );
 
@@ -1778,8 +1948,10 @@ export class AgentRuntime {
         return {
           ...polled,
           running: false,
-          stdout: outChunks,
-          stderr: errChunks,
+          stdout: typeof polled.finalStdout === 'string' ? polled.finalStdout : outChunks,
+          stderr: typeof polled.finalStderr === 'string' ? polled.finalStderr : errChunks,
+          uiStdout: typeof polled.uiStdout === 'string' ? polled.uiStdout : outChunks,
+          uiStderr: typeof polled.uiStderr === 'string' ? polled.uiStderr : errChunks,
         };
       }
     }
@@ -1853,15 +2025,16 @@ export class AgentRuntime {
       return;
     }
 
+    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
     cp.state = 'SEND_RESULT';
     cp.phaseStartedAtMs = Date.now();
-    cp.currentActivity = `第 ${cp.round} 轮本地工具已完成（${summaryLine}），等待确认发送至 Gemini`;
+    cp.currentActivity = `第 ${cp.round} 轮本地工具已完成（${summaryLine}），等待确认发送至 ${platformLabel}`;
     await this.persistAndEmit();
 
     if (cp.autoSend) {
       await this.confirmAndSendPending();
     } else {
-      cp.pauseReason = `第 ${cp.round} 轮执行完毕（${summaryLine}），未开启自动回传，待你确认发送至 Gemini`;
+      cp.pauseReason = `第 ${cp.round} 轮执行完毕（${summaryLine}），未开启自动回传，待你确认发送至 ${platformLabel}`;
       await this.persistAndEmit();
     }
   }
@@ -1900,7 +2073,7 @@ export class AgentRuntime {
     this.clearAiTimer();
     this.aiTimeoutTimer = setTimeout(() => {
       void this.transitionToPaused(
-        `等待 Gemini 回复超时 (${Math.round(this.aiTimeoutMs / 1000)} 秒)，已暂停任务`,
+        `等待模型回复超时 (${Math.round(this.aiTimeoutMs / 1000)} 秒)，已暂停任务`,
       );
     }, this.aiTimeoutMs);
   }
