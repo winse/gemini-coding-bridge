@@ -11,9 +11,9 @@
 
 ## ADR-02：Chrome Manifest V3 + WXT + TypeScript (Strict)
 
-- **状态**：已采纳（2026-12-07）
+- **状态**：已采纳（2026-12-07，V5 起按 ADR-11 最小化扩充 `https://aistudio.google.com/*` 热备通道）
 - **决策**：扩展端使用 WXT 构建 Manifest V3 工程，开启 TypeScript `strict` 模式，运行时使用 Zod 校验所有跨边界消息与工具契约。
-- **权限约束**：仅申请 `nativeMessaging`、`storage`、`sidePanel` 与 `https://gemini.google.com/*`，严禁申请 `<all_urls>`、`cookies`、`debugger` 或暴露外部网页消息桥接。
+- **权限约束**：仅申请 `nativeMessaging`、`storage`、`sidePanel` 与明确列举的官方模型网页域名（`https://gemini.google.com/*` 及 V5 新增的 `https://aistudio.google.com/*`），严禁申请 `<all_urls>`、`cookies`、`debugger` 或暴露外部网页消息桥接。
 
 ## ADR-03：原生 Side Panel + 原生 HTML/CSS/DOM API
 
@@ -60,3 +60,21 @@
   2. **双轨并行机制（慢命令后台化 + 认知子代理并行化）**：耗时编译与第三方 CLI 通过 `start_job` + `BackgroundJobReactor` 后台非阻塞执行并在退出时主动推送完成事件；多轮独立探索/编码/验证通过 `spawn_subagents`（支持 `parallel` 与 `chain` 模式）交由 `GeminiTabPool`（默认上限 `3` 个后台折叠标签页，`depth = 1` 防递归）并行推理与执行。
   3. **安全与视觉收敛**：子代理有效权限严格取父会话模式与角色白名单的交集（`explore` / `verifier` / `coder` / `reviewer`），单子代理返回摘要限流 `12 KiB`，失败或中断必保留 `subagentId` 支持 `followup_subagent` 续跑；所有子代理审批统一路由至主工作台收件箱，延续克制专业的中性浅色三栏界面。
 - **影响**：在不新增任何本地监听端口（坚守 ADR-05）和前端框架依赖（坚守 ADR-03）的前提下，彻底打通从底层 Rust I/O 到多 Gemini 推理通道的端到端真并行能力。
+
+## ADR-10：V4 架构演进——Rust `gcb-host` 原生本地 MCP Hub、渐进式工具目录与 Gemini 云端 Connectors 双通道协同
+
+- **状态**：已采纳（2026-12-08，详见 `docs/V4_MCP_INTEGRATION_PLAN.md`）
+- **背景**：用户需要复用丰富的外部 MCP 工具生态，但浏览器扩展直接接入 MCP 面临需额外运行本地 HTTP/SSE Proxy、申请宽泛网络权限与明文暴露密钥等痛点；同时 Gemini 网页端原生支持 `Customize → Connectors` 云端连接器，若不划清边界会导致 Prompt 自废云端能力、半轮抢跑误暂停与命名撞车。
+- **决策**：
+  1. **双通道黄金分工**：「公网 SaaS 连接器归 Gemini 云端 `Customize → Connectors` 原生直调，本机 `stdio` 与内网/私有 `Streamable HTTP / SSE` 归 Rust `gcb-host` 原生 MCP Client Hub」。本地 MCP 统一采用 `local_mcp__<server>__<tool>` 命名空间，浏览器扩展保持零监听端口与零 `<all_urls>` 权限，所有密钥留在本地 Host 并支持 `${ENV}` 展开及项目级 `.mcp.json` 显式信任门禁。
+  2. **渐进式发现与 1ms 自愈**：吸收 `MCP-SuperAssistant-G` 的分层紧凑工具索引、扩展内存 1ms 秒回的 `tool_lookup` / `get_tool_schema` 元工具、幻觉工具名 Fast-Fail 纠错与 JSON-RPC `-32602` Schema-on-Error 自动补全。
+  3. **云端连接器 DOM 协同与安全闭环**：DOM 适配器识别 Gemini 原生连接器调用加载态与原生网页确认卡片（`nativeConfirmationPending`），输入框 `@` 语法仅精确拦截已有 `subagentId` 而原样透传 `@Connector`；本地 MCP 统一走 Ask/Edit/Agent 三档权限、凭据脱敏与超大输出落盘缓存，并与 V3 只读子代理无缝融合。
+
+## ADR-11：V5 架构演进——双层终端输出降噪（内置语义折叠 + RTK）、AI Studio 双平台热备与协议漂移预算自愈
+
+- **状态**：已采纳（2026-12-08，详见 `docs/V5_RESILIENCE_COMPRESSION_AND_MULTIPLATFORM_PLAN.md`）
+- **背景**：大型仓库长会话实战面临三大瓶颈：构建测试输出动辄数万 Token 稀释上下文、单一依赖 Gemini Web 在遭遇限流或 DOM 改版时缺乏备用通道、多轮对话后模型偶发遗忘 `gcb` 围栏或退化为裸 JSON 简写导致流程中断。
+- **决策**：
+  1. **双引擎输出降噪管道**：Rust `gcb-host` 内置零依赖 ANSI/进度条清洗与测试构建语义折叠器（100% 保留统计行与报错堆栈，原始全文无损落盘至 `.gcb/logs/`），同时自动探测并安全联动本机 `rtk`（硬编码禁止对写操作/管道/重定向/结构化输出及 Windows 陷阱命令套用 `rtk`）。
+  2. **Google AI Studio 双平台热备**：在 `manifest.json` 精确增加 `https://aistudio.google.com/*`，实现覆盖 `/prompts/*` 与 `/apps/*`（排除 `.monaco-editor`）及虚拟滚动正向因果防重放门禁的 `DomAIStudioAdapter`，支持顶栏通道切换与限流时一键携带 `/compact` 热切续跑。
+  3. **协议漂移四级识别与单失败链 1 次自愈预算**：区分错围栏标签（三元组精确匹配时无损提取）、元数据漂移、裸 `{"tool","args"}` 简写（严禁直接执行）与超长截断；每条失败链限 1 次自动纠偏，仅在实质工具调用成功或用户介入后重置预算，杜绝死循环自聊。
