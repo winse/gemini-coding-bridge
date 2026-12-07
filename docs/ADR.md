@@ -1,0 +1,43 @@
+# Architecture Decision Records (ADR)
+
+本文档提炼并固化 `docs/SPEC.md` 第 02 节与第 03～12 节中的核心架构决策，作为代码实现与模块演进的约束基线。
+
+## ADR-01：新建轻量专用扩展，而非复用通用 MCP 客户端底座
+
+- **状态**：已采纳（2026-12-07）
+- **背景**：MCP-SuperAssistant-G + WebCodex 验证了网页会话驱动本地工具的可行性，但存在服务配置繁琐、工具过程卡片过多、多平台历史包袱重等问题。
+- **决策**：从零构建面向 Gemini Web 单平台的轻量扩展，吸收输出完成检测、轮次去重、慢工具等待、批次合并、SPA 会话切换与输入框草稿保护等设计经验，不继承通用 MCP 发现与复杂卡片 UI。
+- **影响**：代码体积小、职责清晰、默认界面低打扰；后续如需兼容外部生态可在 v0.4 独立增加适配层。
+
+## ADR-02：Chrome Manifest V3 + WXT + TypeScript (Strict)
+
+- **状态**：已采纳（2026-12-07）
+- **决策**：扩展端使用 WXT 构建 Manifest V3 工程，开启 TypeScript `strict` 模式，运行时使用 Zod 校验所有跨边界消息与工具契约。
+- **权限约束**：仅申请 `nativeMessaging`、`storage`、`sidePanel` 与 `https://gemini.google.com/*`，严禁申请 `<all_urls>`、`cookies`、`debugger` 或暴露外部网页消息桥接。
+
+## ADR-03：原生 Side Panel + 原生 HTML/CSS/DOM API
+
+- **状态**：已采纳（2026-12-07）
+- **决策**：Side Panel 使用原生 HTML/CSS 与原生 DOM API 实现，不引入 React、Monaco 或重量级状态库。所有来自网页、模型或文件/命令的输出统一使用 `textContent` 渲染，杜绝 XSS 注入与远程脚本加载。
+
+## ADR-04：Rust 原生本地 Host
+
+- **状态**：已采纳（2026-12-07）
+- **决策**：本地守护端采用 Rust 编写单一可执行文件（`gcb-host` / `host.exe`），统一承载工作区目录授权、安全路径解析、文件读写编辑、受限正则搜索、进程管理、操作审计日志（Journal）与敏感信息过滤。
+- **跨平台设计**：核心协议、文件系统、状态日志与任务管理在全平台可编译测试；针对 Windows 11 提供原生文件夹选择器、注册表 HKCU 集成与 Windows Job Object 子进程树回收，同时在 Unix/Linux CI 环境中提供等效进程组清理以便自动化回归验证。
+
+## ADR-05：Chrome Native Messaging + 有界自定义 JSON-RPC
+
+- **状态**：已采纳（2026-12-07）
+- **决策**：通过 Chrome `connectNative` 建立长连接，采用 32 位本机小端长度前缀 + UTF-8 JSON 帧通信，不监听任何本地或公网 TCP/HTTP 端口，无需自签证书或代理服务。
+- **边界约束**：双向单帧严格限制为 `256 KiB`，校验 UTF-8 合法性、JSON 嵌套深度（上限 32 层）与协议版本号 `v: 1`；`stdout` 专用于 RPC 帧输出，日志统一写入本地文件或 `stderr`。
+
+## ADR-06：Windows 优先受控命令执行模型
+
+- **状态**：已采纳（2026-12-07）
+- **决策**：命令工具优先采用 `program + args` 数组模式直接调用系统工具链（`git`、`mvn.cmd`、`flutter.bat`、`npm.cmd` 等），避免拼接 Shell 字符串；脚本模式显式声明 `powershell`（`pwsh` 优先，回退 `powershell.exe`）或 `cmd`，原文预览并强制逐次审批。
+
+## ADR-07：v0.1 不引入 Wasm 或 MCP SDK，应用层采用 GCB/1 围栏协议
+
+- **状态**：已采纳（2026-12-07）
+- **决策**：v0.1 直接通过原生进程执行真实构建测试，不引入 Wasm 沙箱或 MCP SDK。AI 交互协议定义为独立完整的 ```gcb 围栏代码块（`GCB/1`），强制回显 `session`、`request`、`round` 三元组，由 Host 作为权限、文件变更与命令退出码的唯一权威记录源。

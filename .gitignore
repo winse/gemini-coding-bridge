@@ -1,0 +1,17 @@
+# Node / Extension
+node_modules/
+extension/node_modules/
+extension/.wxt/
+extension/.output/
+extension/dist/
+coverage/
+
+# Rust Host
+host/target/
+
+# E2E & Runtime Artifacts
+playwright-report/
+test-results/
+*.log
+.DS_Store
+Thumbs.db
