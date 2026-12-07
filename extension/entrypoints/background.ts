@@ -7,6 +7,7 @@ import {
   SendReceipt,
 } from '../src/adapter/types';
 import { AgentRuntime } from '../src/agent/loop';
+import { McpCatalogRegistry, McpHubSnapshot, McpImportCandidate } from '../src/mcp/catalog';
 import { HostHelloInfo, NativeHostClient, WorkspaceSummary } from '../src/native/client';
 import { NativeTransport } from '../src/native/transport';
 import {
@@ -38,10 +39,6 @@ export function isTrustedGeminiTabSender(sender: chrome.runtime.MessageSender): 
   }
 }
 
-/**
- * Verifies sender is a privileged extension page (`workbench.html`, `sidepanel.html`, `setup.html`, `activity.html`)
- * served from `chrome-extension://<our-id>/`, blocking content scripts on external webpages.
- */
 export function isTrustedExtensionUiSender(sender: chrome.runtime.MessageSender): boolean {
   if (sender.id !== chrome.runtime.id) return false;
   const extOriginPrefix = `chrome-extension://${chrome.runtime.id}/`;
@@ -203,8 +200,6 @@ export default defineBackground({
     const hostClient = new NativeHostClient(transport);
     const store = new IndexedDbCheckpointStore();
 
-    // Registry of background subagent worker tabs (`tabId -> TabMessagingAdapter`)
-    // strictly isolated from the Root conversation tab!
     const workerAdaptersByTabId = new Map<number, TabMessagingAdapter>();
     let workerTabGroupId: number | undefined;
 
@@ -222,8 +217,9 @@ export default defineBackground({
       forEach: (cb) => workerAdaptersByTabId.forEach((_v, k) => cb(k, k, workerTabIdSet)),
     };
 
+    const mcpCatalog = new McpCatalogRegistry();
     const tabAdapter = new TabMessagingAdapter(workerTabIdSet);
-    const runtime = new AgentRuntime(tabAdapter, hostClient, store);
+    const runtime = new AgentRuntime(tabAdapter, hostClient, store, { mcpCatalog });
 
     const workerPool = new ManagedWorkerTabPool(
       async () => {
@@ -236,7 +232,6 @@ export default defineBackground({
           throw new Error('无法创建后台 Gemini 工作标签页');
         }
 
-        // Group background worker tabs tidily together when Chrome supports tabs.group
         if (typeof chrome.tabs?.group === 'function') {
           try {
             workerTabGroupId = await chrome.tabs.group(
@@ -290,6 +285,7 @@ export default defineBackground({
       pushRootMailbox: (notification) => {
         runtime.pushMailboxNotification(notification);
       },
+      mcpCatalog,
     });
     runtime.attachOrchestrator(orchestrator);
 
@@ -304,6 +300,8 @@ export default defineBackground({
     let hostError: string | null = null;
     let hostInfo: HostHelloInfo | null = null;
     let workspaces: WorkspaceSummary[] = [];
+    let mcpHub: McpHubSnapshot = mcpCatalog.getSnapshot();
+    let mcpImportCandidates: McpImportCandidate[] = [];
     const uiPorts = new Set<chrome.runtime.Port>();
 
     runtime.setUiPanelConnected(false);
@@ -312,6 +310,14 @@ export default defineBackground({
       try {
         hostInfo = await hostClient.hello();
         workspaces = await hostClient.listWorkspaces();
+        const prefs = await loadPreferences();
+        const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+        try {
+          mcpHub = await hostClient.listMcpServers(wsId);
+          mcpCatalog.updateSnapshot(mcpHub);
+        } catch {
+          // ignore
+        }
         hostConnected = true;
         hostError = null;
       } catch (err) {
@@ -353,6 +359,7 @@ export default defineBackground({
           documentId: snap.documentId,
           generating: snap.generating,
           hasDraft: snap.draft.length > 0,
+          nativeConfirmationPending: snap.nativeConfirmationPending ?? null,
         };
       } catch {
         activeTabGemini = null;
@@ -364,6 +371,8 @@ export default defineBackground({
         hostInfo,
         workspaces,
         preferences,
+        mcpHub: mcpCatalog.getSnapshot(),
+        mcpImportCandidates,
         activeTabGemini,
         checkpoint: runtime.getCheckpoint(),
       };
@@ -448,14 +457,18 @@ export default defineBackground({
                 break;
               }
               case 'focusGeminiTab': {
-                const geminiTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
-                const rootTab = geminiTabs.find(
-                  (t) => typeof t.id === 'number' && !workerAdaptersByTabId.has(t.id),
-                );
-                if (rootTab?.id !== undefined) {
-                  await chrome.tabs.update(rootTab.id, { active: true });
+                if (typeof msg.tabId === 'number') {
+                  await chrome.tabs.update(msg.tabId, { active: true }).catch(() => undefined);
                 } else {
-                  await chrome.tabs.create({ url: 'https://gemini.google.com/app' });
+                  const geminiTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+                  const rootTab = geminiTabs.find(
+                    (t) => typeof t.id === 'number' && !workerAdaptersByTabId.has(t.id),
+                  );
+                  if (rootTab?.id !== undefined) {
+                    await chrome.tabs.update(rootTab.id, { active: true });
+                  } else {
+                    await chrome.tabs.create({ url: 'https://gemini.google.com/app' });
+                  }
                 }
                 sendResponse({ ok: true, state: await buildDashboardState() });
                 break;
@@ -527,6 +540,12 @@ export default defineBackground({
               }
               case 'selectWorkspace': {
                 await savePreferences({ selectedWorkspaceId: msg.workspaceId });
+                try {
+                  mcpHub = await hostClient.listMcpServers(msg.workspaceId);
+                  mcpCatalog.updateSnapshot(mcpHub);
+                } catch {
+                  // ignore
+                }
                 const state = await buildDashboardState();
                 await broadcastDashboardState();
                 sendResponse({ ok: true, state });
@@ -541,6 +560,77 @@ export default defineBackground({
                     selectedWorkspaceId: workspaces[0]?.workspaceId ?? null,
                   });
                 }
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'refreshMcpHub': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.refreshMcpTools(wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'scanMcpImports': {
+                mcpImportCandidates = await hostClient.listMcpImportCandidates();
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'importMcpJson': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.importMcpJson(msg.jsonText, wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'toggleMcpServer': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.toggleMcpServer(msg.serverId, msg.enabled, wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'removeMcpServer': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.removeMcpServer(msg.serverId, wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'updateMcpToolPolicy': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.updateMcpToolPolicy({
+                  serverId: msg.serverId,
+                  toolName: msg.toolName,
+                  enabled: msg.enabled,
+                  readOnlyOverride: msg.readOnlyOverride,
+                  workspaceId: wsId,
+                });
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'setProjectMcpTrust': {
+                mcpHub = await hostClient.setProjectMcpTrust(msg.workspaceId, msg.trusted);
+                mcpCatalog.updateSnapshot(mcpHub);
                 const state = await buildDashboardState();
                 await broadcastDashboardState();
                 sendResponse({ ok: true, state });

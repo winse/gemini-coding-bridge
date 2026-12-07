@@ -28,8 +28,36 @@ function bootstrapWorkbench(): void {
     async openActivityPage() {
       await sendAction({ channel: 'gcb:ui-action', action: 'openActivityPage' });
     },
-    async focusGeminiTab() {
-      await sendAction({ channel: 'gcb:ui-action', action: 'focusGeminiTab' });
+    async focusGeminiTab(tabId?: number) {
+      await sendAction({ channel: 'gcb:ui-action', action: 'focusGeminiTab', tabId });
+    },
+    async refreshMcpHub() {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'refreshMcpHub' });
+      if (r.state) app.updateState(r.state);
+    },
+    async scanMcpImports() {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'scanMcpImports' });
+      if (r.state) app.updateState(r.state);
+    },
+    async importMcpJson(jsonText) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'importMcpJson', jsonText });
+      if (r.state) app.updateState(r.state);
+    },
+    async toggleMcpServer(serverId, enabled) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'toggleMcpServer', serverId, enabled });
+      if (r.state) app.updateState(r.state);
+    },
+    async removeMcpServer(serverId) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'removeMcpServer', serverId });
+      if (r.state) app.updateState(r.state);
+    },
+    async updateMcpToolPolicy(params) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'updateMcpToolPolicy', ...params });
+      if (r.state) app.updateState(r.state);
+    },
+    async setProjectMcpTrust(workspaceId, trusted) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'setProjectMcpTrust', workspaceId, trusted });
+      if (r.state) app.updateState(r.state);
     },
     async pickWorkspace() {
       const r = await sendAction({ channel: 'gcb:ui-action', action: 'pickWorkspace' });
