@@ -1,6 +1,6 @@
 import { ConversationBinding } from '../adapter/types';
 import { PermissionMode, ToolPreviewInfo } from '../native/client';
-import { ToolResultItem } from '../protocol/schemas';
+import { SubagentRoleName, ToolResultItem } from '../protocol/schemas';
 
 export type AgentStateName =
   | 'IDLE'
@@ -9,6 +9,8 @@ export type AgentStateName =
   | 'PARSE'
   | 'APPROVAL'
   | 'EXECUTE'
+  | 'WAIT_SUBAGENTS'
+  | 'WAIT_JOBS'
   | 'CHECKPOINT'
   | 'SEND_RESULT'
   | 'PAUSED'
@@ -43,6 +45,7 @@ export interface ActivityLogEntry {
   stderr?: string;
   diff?: string;
   rawOutputJson?: string;
+  subagentId?: string;
 }
 
 export interface ToolCallCardItem {
@@ -59,10 +62,68 @@ export interface ToolCallCardItem {
   targetPaths?: string[];
 }
 
+export type SubagentRunStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'paused'
+  | 'stopped';
+
+export interface SubagentSummaryRecord {
+  subagentId: string;
+  canonicalPath: string;
+  parentSessionId: string;
+  childSessionId: string;
+  role: SubagentRoleName;
+  title: string;
+  prompt: string;
+  isolation: 'shared' | 'worktree';
+  scopePaths?: string[];
+  worktreeWorkspaceId?: string;
+  worktreeDiff?: string;
+  worktreeApplied?: boolean;
+  worktreeDiscarded?: boolean;
+  status: SubagentRunStatus;
+  round: number;
+  maxRounds: number;
+  currentActivity: string;
+  summary: string | null;
+  errorMessage?: string | null;
+  readFiles?: string[];
+  modifiedFiles: string[];
+  testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
+  startedAtMs: number;
+  finishedAtMs?: number;
+  messages: ChatMessage[];
+  logs: ActivityLogEntry[];
+}
+
+export interface BackgroundJobRecord {
+  jobId: string;
+  sessionId: string;
+  workspaceId: string;
+  commandLine: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  exitCode: number | null;
+  startedAtMs: number;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  stdoutCursor: number;
+  stderrCursor: number;
+}
+
 export type ChatMessagePart =
   | { kind: 'text'; text: string }
   | { kind: 'tool_chain'; items: ToolCallCardItem[] }
   | { kind: 'tool_card'; item: ToolCallCardItem }
+  | {
+      kind: 'subagent_group';
+      mode: 'parallel' | 'chain';
+      subagentIds: string[];
+    }
   | { kind: 'steering'; text: string }
   | {
       kind: 'walkthrough';
@@ -80,6 +141,18 @@ export interface ChatMessage {
   parts: ChatMessagePart[];
 }
 
+export interface PendingApprovalEntry {
+  approvalKey?: string;
+  callId: string;
+  operationId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  preview: ToolPreviewInfo;
+  sourceSubagentId?: string;
+  sourceSubagentTitle?: string;
+  sourceSubagentRole?: SubagentRoleName;
+}
+
 export interface TaskCheckpoint {
   sessionId: string;
   projectName: string;
@@ -87,6 +160,7 @@ export interface TaskCheckpoint {
   binding: ConversationBinding;
   mode: PermissionMode;
   autoSend: boolean;
+  agentAllowedCommands?: string[];
   state: AgentStateName;
   round: number;
   maxRounds: number;
@@ -94,13 +168,8 @@ export interface TaskCheckpoint {
   pendingOutboundText: string | null;
   pendingNextRequestId: string | null;
   pendingNextRound: number | null;
-  pendingApproval: {
-    callId: string;
-    operationId: string;
-    toolName: string;
-    args: Record<string, unknown>;
-    preview: ToolPreviewInfo;
-  } | null;
+  pendingApproval: PendingApprovalEntry | null;
+  approvalQueueCount?: number;
   activeJobId: string | null;
   operations: TrackedOperation[];
   currentActivity?: string | null;
@@ -113,6 +182,14 @@ export interface TaskCheckpoint {
   finalSummary: string | null;
   logs: ActivityLogEntry[];
   messages?: ChatMessage[];
+  subagents?: SubagentSummaryRecord[];
+  backgroundJobs?: BackgroundJobRecord[];
+  workerPoolStatus?: {
+    maxConcurrency: number;
+    activeWorkers: number;
+    queuedTasks: number;
+    degradedSerial: boolean;
+  };
   streamingText?: string | null;
   streamingInFence?: boolean;
   steeringQueue?: string[];
@@ -130,10 +207,6 @@ const DB_NAME = 'gcb_agent_db_v1';
 const STORE_NAME = 'checkpoints';
 const META_KEY_LATEST = '__latest_session_id__';
 
-/**
- * IndexedDB checkpoint storage (SPEC 2.2 & 9.2).
- * Persists agent state across MV3 Service Worker hibernation without backing up full source files.
- */
 export class IndexedDbCheckpointStore implements CheckpointStore {
   private dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -155,10 +228,9 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
 
   async saveCheckpoint(cp: TaskCheckpoint): Promise<void> {
     const db = await this.openDb();
-    // Bound stored log entries to 60 items so IndexedDB stays tiny
     const bounded: TaskCheckpoint = {
       ...cp,
-      logs: cp.logs.slice(-60),
+      logs: cp.logs.slice(-80),
       updatedAtMs: Date.now(),
     };
     await new Promise<void>((resolve, reject) => {
@@ -187,7 +259,7 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(META_KEY_LATEST);
       req.onsuccess = () => resolve((req.result as string | undefined) ?? null);
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB read latest failed'));
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB meta read failed'));
     });
     if (!latestId) return null;
     return this.loadCheckpoint(latestId);

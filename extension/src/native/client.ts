@@ -22,6 +22,12 @@ export interface WorkspaceSummary {
   lastUsedAtMs: number;
 }
 
+export interface WorktreeDiffInfo {
+  modifiedFiles: string[];
+  deletedFiles: string[];
+  diff: string;
+}
+
 export interface ToolPreviewInfo {
   operationId: string;
   tool: ToolName;
@@ -73,8 +79,10 @@ export interface ToolClient {
   revokeWorkspace(workspaceId: string): Promise<void>;
   bindSession(params: {
     sessionId: string;
+    parentSessionId?: string;
     workspaceId: string;
     mode: PermissionMode;
+    scopePaths?: string[];
     agentAllowedCommands?: string[];
   }): Promise<{ projectName: string }>;
   closeSession(sessionId: string): Promise<void>;
@@ -117,6 +125,17 @@ export interface ToolClient {
   operationStatus(operationId: string): Promise<OperationStatusInfo>;
   exportLogs(sessionId?: string): Promise<SessionExportInfo>;
   clearLogs(): Promise<Record<string, unknown>>;
+  createWorktree?(params: {
+    parentWorkspaceId: string;
+    parentSessionId: string;
+    subagentId: string;
+  }): Promise<{ worktreeWorkspaceId: string; workspace: WorkspaceSummary }>;
+  diffWorktree?(worktreeWorkspaceId: string): Promise<WorktreeDiffInfo>;
+  applyWorktree?(params: {
+    worktreeWorkspaceId: string;
+    paths?: string[];
+  }): Promise<{ ok: boolean; appliedFiles: string[] }>;
+  cleanupWorktree?(worktreeWorkspaceId: string): Promise<{ cleaned: boolean }>;
   onDisconnect(cb: (reason: string) => void): () => void;
 }
 
@@ -156,8 +175,10 @@ export class NativeHostClient implements ToolClient {
 
   async bindSession(params: {
     sessionId: string;
+    parentSessionId?: string;
     workspaceId: string;
     mode: PermissionMode;
+    scopePaths?: string[];
     agentAllowedCommands?: string[];
   }): Promise<{ projectName: string }> {
     const res = await this.transport.request('session.bind', params, 10_000);
@@ -253,6 +274,43 @@ export class NativeHostClient implements ToolClient {
       ok: boolean;
       restoredFiles: string[];
     };
+  }
+
+  async createWorktree(params: {
+    parentWorkspaceId: string;
+    parentSessionId: string;
+    subagentId: string;
+  }): Promise<{ worktreeWorkspaceId: string; workspace: WorkspaceSummary }> {
+    return (await this.transport.request('worktree.create', params, 30_000)) as unknown as {
+      worktreeWorkspaceId: string;
+      workspace: WorkspaceSummary;
+    };
+  }
+
+  async diffWorktree(worktreeWorkspaceId: string): Promise<WorktreeDiffInfo> {
+    return (await this.transport.request(
+      'worktree.diff',
+      { worktreeWorkspaceId },
+      15_000,
+    )) as unknown as WorktreeDiffInfo;
+  }
+
+  async applyWorktree(params: {
+    worktreeWorkspaceId: string;
+    paths?: string[];
+  }): Promise<{ ok: boolean; appliedFiles: string[] }> {
+    return (await this.transport.request('worktree.apply', params, 30_000)) as unknown as {
+      ok: boolean;
+      appliedFiles: string[];
+    };
+  }
+
+  async cleanupWorktree(worktreeWorkspaceId: string): Promise<{ cleaned: boolean }> {
+    return (await this.transport.request(
+      'worktree.cleanup',
+      { worktreeWorkspaceId },
+      20_000,
+    )) as unknown as { cleaned: boolean };
   }
 
   async clearLogs(): Promise<Record<string, unknown>> {

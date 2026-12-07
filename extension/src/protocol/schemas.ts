@@ -2,8 +2,8 @@ import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1 as const;
 export const MAX_CALLS_PER_ROUND = 4 as const;
-export const MAX_TURN_PAYLOAD_BYTES = 48 * 1024;
-export const MAX_RPC_FRAME_BYTES = 256 * 1024;
+export const MAX_TURN_PAYLOAD_BYTES = 48 * 1024; // 48 KiB single-turn budget (SPEC 11.3)
+export const MAX_RPC_FRAME_BYTES = 256 * 1024; // 256 KiB Native Messaging frame cap (SPEC 9.1)
 
 export const ERROR_CODES = [
   'HOST_UNAVAILABLE',
@@ -39,6 +39,9 @@ export const ProtocolErrorSchema = z
 
 export type ProtocolError = z.infer<typeof ProtocolErrorSchema>;
 
+export const SUBAGENT_ROLES = ['explore', 'verifier', 'coder', 'reviewer'] as const;
+export type SubagentRoleName = (typeof SUBAGENT_ROLES)[number];
+
 export const TOOL_NAMES = [
   'project_info',
   'list_files',
@@ -50,6 +53,10 @@ export const TOOL_NAMES = [
   'start_job',
   'poll_job',
   'stop_job',
+  'spawn_subagents',
+  'wait_subagents',
+  'followup_subagent',
+  'stop_subagent',
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -67,6 +74,31 @@ export const MUTATING_TOOLS = new Set<ToolName>([
   'run_command',
   'start_job',
 ]);
+
+export const ORCHESTRATION_TOOLS = new Set<ToolName>([
+  'spawn_subagents',
+  'wait_subagents',
+  'followup_subagent',
+  'stop_subagent',
+]);
+
+export const SubagentTaskSpecSchema = z
+  .object({
+    id: z
+      .string()
+      .min(1)
+      .max(48)
+      .regex(/^[a-zA-Z0-9_-]+$/)
+      .optional(),
+    role: z.enum(SUBAGENT_ROLES).optional(),
+    title: z.string().min(1).max(120),
+    prompt: z.string().min(1).max(8000),
+    scopePaths: z.array(z.string().min(1)).max(16).optional(),
+    isolation: z.enum(['shared', 'worktree']).optional(),
+  })
+  .strict();
+
+export type SubagentTaskSpec = z.infer<typeof SubagentTaskSpecSchema>;
 
 export const ToolArgsSchemas: Record<ToolName, z.ZodTypeAny> = {
   project_info: z.object({}).strict(),
@@ -177,6 +209,31 @@ export const ToolArgsSchemas: Record<ToolName, z.ZodTypeAny> = {
   stop_job: z
     .object({
       jobId: z.string().min(1),
+    })
+    .strict(),
+  spawn_subagents: z
+    .object({
+      mode: z.enum(['parallel', 'chain']).optional(),
+      wait: z.boolean().optional(),
+      tasks: z.array(SubagentTaskSpecSchema).min(1).max(8),
+    })
+    .strict(),
+  wait_subagents: z
+    .object({
+      ids: z.array(z.string().min(1).max(64)).max(8).optional(),
+      timeoutMs: z.number().int().min(500).max(600_000).optional(),
+    })
+    .strict(),
+  followup_subagent: z
+    .object({
+      id: z.string().min(1).max(64),
+      prompt: z.string().min(1).max(8000),
+      wait: z.boolean().optional(),
+    })
+    .strict(),
+  stop_subagent: z
+    .object({
+      id: z.string().min(1).max(64),
     })
     .strict(),
 };

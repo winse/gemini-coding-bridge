@@ -43,6 +43,11 @@ export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'openWorkbenchPage' }
   | { channel: 'gcb:ui-action'; action: 'focusGeminiTab' }
   | { channel: 'gcb:ui-action'; action: 'enqueueSteering'; instruction: string }
+  | { channel: 'gcb:ui-action'; action: 'steerSubagent'; subagentId: string; instruction: string }
+  | { channel: 'gcb:ui-action'; action: 'stopSubagent'; subagentId: string }
+  | { channel: 'gcb:ui-action'; action: 'applySubagentWorktree'; subagentId: string }
+  | { channel: 'gcb:ui-action'; action: 'discardSubagentWorktree'; subagentId: string }
+  | { channel: 'gcb:ui-action'; action: 'stopBackgroundJob'; jobId: string }
   | { channel: 'gcb:ui-action'; action: 'requestCompaction' }
   | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
@@ -57,6 +62,7 @@ export type SidePanelActionMessage =
         autoSend?: boolean;
         agentAllowedCommands?: string[];
         selectedWorkspaceId?: string | null;
+        maxConcurrentWorkers?: number;
       };
     }
   | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string }
