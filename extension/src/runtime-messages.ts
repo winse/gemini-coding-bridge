@@ -1,4 +1,5 @@
 import { AdapterEvent, ConversationBinding, ConversationSnapshot, SendReceipt } from './adapter/types';
+import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import { HostHelloInfo, PermissionMode, WorkspaceSummary } from './native/client';
 import { TaskCheckpoint } from './storage/indexeddb';
 import { BridgePreferences } from './storage/preferences';
@@ -26,12 +27,15 @@ export interface BridgeDashboardState {
   hostInfo: HostHelloInfo | null;
   workspaces: WorkspaceSummary[];
   preferences: BridgePreferences;
+  mcpHub?: McpHubSnapshot;
+  mcpImportCandidates?: McpImportCandidate[];
   activeTabGemini: {
     tabId: number;
     conversationKey: string;
     documentId: string;
     generating: boolean;
     hasDraft: boolean;
+    nativeConfirmationPending?: string | null;
   } | null;
   checkpoint: TaskCheckpoint | null;
 }
@@ -41,7 +45,7 @@ export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'openSetupPage' }
   | { channel: 'gcb:ui-action'; action: 'openActivityPage' }
   | { channel: 'gcb:ui-action'; action: 'openWorkbenchPage' }
-  | { channel: 'gcb:ui-action'; action: 'focusGeminiTab' }
+  | { channel: 'gcb:ui-action'; action: 'focusGeminiTab'; tabId?: number }
   | { channel: 'gcb:ui-action'; action: 'enqueueSteering'; instruction: string }
   | { channel: 'gcb:ui-action'; action: 'steerSubagent'; subagentId: string; instruction: string }
   | { channel: 'gcb:ui-action'; action: 'stopSubagent'; subagentId: string }
@@ -54,6 +58,20 @@ export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
   | { channel: 'gcb:ui-action'; action: 'selectWorkspace'; workspaceId: string }
   | { channel: 'gcb:ui-action'; action: 'revokeWorkspace'; workspaceId: string }
+  | { channel: 'gcb:ui-action'; action: 'refreshMcpHub' }
+  | { channel: 'gcb:ui-action'; action: 'scanMcpImports' }
+  | { channel: 'gcb:ui-action'; action: 'importMcpJson'; jsonText: string }
+  | { channel: 'gcb:ui-action'; action: 'toggleMcpServer'; serverId: string; enabled: boolean }
+  | { channel: 'gcb:ui-action'; action: 'removeMcpServer'; serverId: string }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'updateMcpToolPolicy';
+      serverId: string;
+      toolName: string;
+      enabled?: boolean;
+      readOnlyOverride?: boolean;
+    }
+  | { channel: 'gcb:ui-action'; action: 'setProjectMcpTrust'; workspaceId: string; trusted: boolean }
   | {
       channel: 'gcb:ui-action';
       action: 'updatePreferences';

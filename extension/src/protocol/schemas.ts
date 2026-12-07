@@ -5,6 +5,8 @@ export const MAX_CALLS_PER_ROUND = 4 as const;
 export const MAX_TURN_PAYLOAD_BYTES = 48 * 1024; // 48 KiB single-turn budget (SPEC 11.3)
 export const MAX_RPC_FRAME_BYTES = 256 * 1024; // 256 KiB Native Messaging frame cap (SPEC 9.1)
 
+export const LOCAL_MCP_PREFIX = 'local_mcp__' as const;
+
 export const ERROR_CODES = [
   'HOST_UNAVAILABLE',
   'VERSION_MISMATCH',
@@ -57,25 +59,41 @@ export const TOOL_NAMES = [
   'wait_subagents',
   'followup_subagent',
   'stop_subagent',
+  'tool_lookup',
+  'get_tool_schema',
 ] as const;
 
-export type ToolName = (typeof TOOL_NAMES)[number];
+export type BuiltinToolName = (typeof TOOL_NAMES)[number];
+export type LocalMcpToolName = `local_mcp__${string}`;
+export type ToolName = BuiltinToolName | LocalMcpToolName;
 
-export const READ_ONLY_TOOLS = new Set<ToolName>([
+export function isBuiltinToolName(name: string): name is BuiltinToolName {
+  return (TOOL_NAMES as readonly string[]).includes(name);
+}
+
+export function isLocalMcpToolName(name: string): name is LocalMcpToolName {
+  return /^local_mcp__[a-z0-9_-]+__[a-zA-Z0-9_-]+$/.test(name);
+}
+
+export const META_TOOLS = new Set<string>(['tool_lookup', 'get_tool_schema']);
+
+export const READ_ONLY_TOOLS = new Set<string>([
   'project_info',
   'list_files',
   'search',
   'read_files',
+  'tool_lookup',
+  'get_tool_schema',
 ]);
 
-export const MUTATING_TOOLS = new Set<ToolName>([
+export const MUTATING_TOOLS = new Set<string>([
   'edit_files',
   'write_file',
   'run_command',
   'start_job',
 ]);
 
-export const ORCHESTRATION_TOOLS = new Set<ToolName>([
+export const ORCHESTRATION_TOOLS = new Set<string>([
   'spawn_subagents',
   'wait_subagents',
   'followup_subagent',
@@ -100,7 +118,7 @@ export const SubagentTaskSpecSchema = z
 
 export type SubagentTaskSpec = z.infer<typeof SubagentTaskSpecSchema>;
 
-export const ToolArgsSchemas: Record<ToolName, z.ZodTypeAny> = {
+export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
   project_info: z.object({}).strict(),
   list_files: z
     .object({
@@ -236,6 +254,21 @@ export const ToolArgsSchemas: Record<ToolName, z.ZodTypeAny> = {
       id: z.string().min(1).max(64),
     })
     .strict(),
+  tool_lookup: z
+    .object({
+      query: z.string().max(128).optional(),
+      server: z.string().max(64).optional(),
+    })
+    .strict(),
+  get_tool_schema: z
+    .object({
+      name: z.string().min(1).max(128).optional(),
+      names: z.array(z.string().min(1).max(128)).min(1).max(8).optional(),
+    })
+    .strict()
+    .refine((v) => Boolean(v.name || (v.names && v.names.length > 0)), {
+      message: 'Provide name or names array',
+    }),
 };
 
 export const RawToolCallSchema = z

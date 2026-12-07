@@ -74,7 +74,7 @@ impl HostServer {
                 data_dir,
                 workspaces: RwLock::new(workspaces),
                 policy: Mutex::new(PolicyEngine::new()),
-                journal: Mutex<OperationJournal>::new(journal),
+                journal: Mutex::new(journal),
                 snapshots,
                 leases: Mutex::new(PathLeaseRegistry::new()),
                 worktrees: RwLock::new(HashMap::new()),

@@ -1,3 +1,4 @@
+import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
 import { PROTOCOL_VERSION, ToolName } from '../protocol/schemas';
 import { NativeTransport } from './transport';
 
@@ -136,6 +137,24 @@ export interface ToolClient {
     paths?: string[];
   }): Promise<{ ok: boolean; appliedFiles: string[] }>;
   cleanupWorktree?(worktreeWorkspaceId: string): Promise<{ cleaned: boolean }>;
+  listMcpServers?(workspaceId?: string | null): Promise<McpHubSnapshot>;
+  refreshMcpTools?(workspaceId?: string | null): Promise<McpHubSnapshot>;
+  importMcpJson?(jsonText: string, workspaceId?: string | null): Promise<McpHubSnapshot>;
+  toggleMcpServer?(
+    serverId: string,
+    enabled: boolean,
+    workspaceId?: string | null,
+  ): Promise<McpHubSnapshot>;
+  removeMcpServer?(serverId: string, workspaceId?: string | null): Promise<McpHubSnapshot>;
+  updateMcpToolPolicy?(params: {
+    serverId: string;
+    toolName: string;
+    enabled?: boolean;
+    readOnlyOverride?: boolean;
+    workspaceId?: string | null;
+  }): Promise<McpHubSnapshot>;
+  listMcpImportCandidates?(): Promise<McpImportCandidate[]>;
+  setProjectMcpTrust?(workspaceId: string, trusted: boolean): Promise<McpHubSnapshot>;
   onDisconnect(cb: (reason: string) => void): () => void;
 }
 
@@ -196,7 +215,7 @@ export class NativeHostClient implements ToolClient {
     name: ToolName;
     args: Record<string, unknown>;
   }): Promise<ToolPreviewInfo> {
-    const res = await this.transport.request('tool.preview', params, 15_000);
+    const res = await this.transport.request('tool.preview', params, 20_000);
     return res as unknown as ToolPreviewInfo;
   }
 
@@ -208,7 +227,7 @@ export class NativeHostClient implements ToolClient {
     args: Record<string, unknown>;
     decision: 'allow_once' | 'reject';
   }): Promise<{ approvalId: string; expiresAtMs: number }> {
-    const res = await this.transport.request('tool.approve', params, 10_000);
+    const res = await this.transport.request('tool.approve', params, 15_000);
     return res as unknown as { approvalId: string; expiresAtMs: number };
   }
 
@@ -220,7 +239,7 @@ export class NativeHostClient implements ToolClient {
     args: Record<string, unknown>;
     approvalId?: string;
   }): Promise<Record<string, unknown>> {
-    return this.transport.request('tool.call', params, 60_000);
+    return this.transport.request('tool.call', params, 65_000);
   }
 
   async pollJob(params: {
@@ -311,6 +330,75 @@ export class NativeHostClient implements ToolClient {
       { worktreeWorkspaceId },
       20_000,
     )) as unknown as { cleaned: boolean };
+  }
+
+  async listMcpServers(workspaceId?: string | null): Promise<McpHubSnapshot> {
+    return (await this.transport.request(
+      'mcp.list_servers',
+      workspaceId ? { workspaceId } : {},
+      45_000,
+    )) as unknown as McpHubSnapshot;
+  }
+
+  async refreshMcpTools(workspaceId?: string | null): Promise<McpHubSnapshot> {
+    return (await this.transport.request(
+      'mcp.refresh_tools',
+      workspaceId ? { workspaceId } : {},
+      45_000,
+    )) as unknown as McpHubSnapshot;
+  }
+
+  async importMcpJson(jsonText: string, workspaceId?: string | null): Promise<McpHubSnapshot> {
+    return (await this.transport.request(
+      'mcp.import_json',
+      { jsonText, ...(workspaceId ? { workspaceId } : {}) },
+      45_000,
+    )) as unknown as McpHubSnapshot;
+  }
+
+  async toggleMcpServer(
+    serverId: string,
+    enabled: boolean,
+    workspaceId?: string | null,
+  ): Promise<McpHubSnapshot> {
+    return (await this.transport.request(
+      'mcp.toggle_server',
+      { serverId, enabled, ...(workspaceId ? { workspaceId } : {}) },
+      45_000,
+    )) as unknown as McpHubSnapshot;
+  }
+
+  async removeMcpServer(serverId: string, workspaceId?: string | null): Promise<McpHubSnapshot> {
+    return (await this.transport.request(
+      'mcp.remove_server',
+      { serverId, ...(workspaceId ? { workspaceId } : {}) },
+      20_000,
+    )) as unknown as McpHubSnapshot;
+  }
+
+  async updateMcpToolPolicy(params: {
+    serverId: string;
+    toolName: string;
+    enabled?: boolean;
+    readOnlyOverride?: boolean;
+    workspaceId?: string | null;
+  }): Promise<McpHubSnapshot> {
+    return (await this.transport.request('mcp.update_tool', params, 25_000)) as unknown as McpHubSnapshot;
+  }
+
+  async listMcpImportCandidates(): Promise<McpImportCandidate[]> {
+    const res = (await this.transport.request('mcp.import_candidates', {}, 15_000)) as {
+      candidates?: McpImportCandidate[];
+    };
+    return res.candidates ?? [];
+  }
+
+  async setProjectMcpTrust(workspaceId: string, trusted: boolean): Promise<McpHubSnapshot> {
+    return (await this.transport.request(
+      'mcp.set_project_trust',
+      { workspaceId, trusted },
+      45_000,
+    )) as unknown as McpHubSnapshot;
   }
 
   async clearLogs(): Promise<Record<string, unknown>> {

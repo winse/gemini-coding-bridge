@@ -90,11 +90,32 @@ export function readDomSnapshot(
 
   const stopBtn = queryFirstVisible<HTMLButtonElement>(doc, GEMINI_SELECTORS.stopButtons);
   const stopGeneratingActive = Boolean(stopBtn && !stopBtn.disabled);
+  const cloudToolBusy = Boolean(
+    lastAssistant && queryFirstVisible(lastAssistant, GEMINI_SELECTORS.cloudConnectorBusyIndicators),
+  );
   const busyIndicator = Boolean(
     queryFirstVisible(doc, GEMINI_SELECTORS.streamingIndicators) ||
-      (lastAssistant && lastAssistant.getAttribute('data-streaming') === 'true'),
+      (lastAssistant && lastAssistant.getAttribute('data-streaming') === 'true') ||
+      cloudToolBusy,
   );
   const generating = stopGeneratingActive || busyIndicator;
+
+  let nativeConfirmationPending: string | null = null;
+  if (lastAssistant) {
+    const confirmCard = queryFirstVisible<HTMLElement>(
+      lastAssistant,
+      GEMINI_SELECTORS.nativeConnectorConfirmCards,
+    );
+    if (confirmCard) {
+      const enabledButtons = Array.from(confirmCard.querySelectorAll<HTMLButtonElement>('button')).filter(
+        (b) => !b.disabled,
+      );
+      if (enabledButtons.length > 0) {
+        const rawSummary = (confirmCard.textContent ?? '').replace(/\s+/g, ' ').trim();
+        nativeConfirmationPending = rawSummary.slice(0, 160) || 'Gemini 云端连接器请求操作确认';
+      }
+    }
+  }
 
   const draft = readComposerDraft(doc);
 
@@ -123,6 +144,8 @@ export function readDomSnapshot(
     text,
     gcbCodeBlocks,
     generating,
+    cloudToolBusy,
+    nativeConfirmationPending,
     draft,
     error,
     platformBlocked,

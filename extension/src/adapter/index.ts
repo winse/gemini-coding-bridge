@@ -15,26 +15,22 @@ export interface DomGeminiAdapterOptions {
   documentId?: string;
   debounceMs?: number;
   stabilityCheckMs?: number;
+  cloudStabilityCheckMs?: number;
 }
 
-/**
- * Concrete Gemini Web DOM Adapter (SPEC 5.1).
- * Turn completion strictly requires ALL four conditions:
- * 1. A genuinely new assistant turn relative to the post-send baseline
- * 2. UI state is no longer generating (`!snapshot.generating`)
- * 3. Candidate assistant text remained byte-identical across consecutive stability checks
- * 4. If a ```gcb fence started in text, its closing ``` fence is present
- */
 export class DomGeminiAdapter implements PlatformAdapter {
   private readonly doc: Document;
   private readonly win: Window;
   private readonly documentId: string;
   private readonly debounceMs: number;
   private readonly stabilityCheckMs: number;
+  private readonly cloudStabilityCheckMs: number;
 
   private baselineAssistantCount = 0;
   private baselineAssistantKey: string | null = null;
   private lastDeliveredTurnSignature: string | null = null;
+  private lastNotifiedNativeConfirmSig: string | null = null;
+  private sawCloudActivityInCurrentTurn = false;
   private lastKnownConversationKey: string;
 
   constructor(opts: DomGeminiAdapterOptions = {}) {
@@ -44,6 +40,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
       opts.documentId ?? `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.debounceMs = opts.debounceMs ?? 120;
     this.stabilityCheckMs = opts.stabilityCheckMs ?? 180;
+    this.cloudStabilityCheckMs = opts.cloudStabilityCheckMs ?? Math.max(450, (opts.stabilityCheckMs ?? 180) * 3);
 
     const initial = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
     this.baselineAssistantCount = initial.assistantTurnCount;
@@ -59,6 +56,8 @@ export class DomGeminiAdapter implements PlatformAdapter {
     this.baselineAssistantCount = snap.assistantTurnCount;
     this.baselineAssistantKey = snap.assistantMessageKey;
     this.lastDeliveredTurnSignature = null;
+    this.lastNotifiedNativeConfirmSig = null;
+    this.sawCloudActivityInCurrentTurn = false;
   }
 
   async send(
@@ -73,6 +72,8 @@ export class DomGeminiAdapter implements PlatformAdapter {
       this.baselineAssistantCount = receipt.assistantBaselineCount;
       this.baselineAssistantKey = receipt.assistantBaselineKey;
       this.lastDeliveredTurnSignature = null;
+      this.lastNotifiedNativeConfirmSig = null;
+      this.sawCloudActivityInCurrentTurn = false;
     }
     return receipt;
   }
@@ -120,7 +121,32 @@ export class DomGeminiAdapter implements PlatformAdapter {
           snap.assistantMessageKey !== this.baselineAssistantKey &&
           snap.assistantTurnCount >= Math.max(1, this.baselineAssistantCount));
 
-      if (hasNewReply && snap.text.length > 0 && (snap.generating || (hasUnclosedGcbFence(snap.text) && snap.gcbCodeBlocks.length === 0))) {
+      if (hasNewReply && snap.cloudToolBusy) {
+        this.sawCloudActivityInCurrentTurn = true;
+      }
+
+      if (hasNewReply && snap.nativeConfirmationPending) {
+        const confirmSig = `${snap.conversationKey}|${snap.assistantMessageKey}|${snap.nativeConfirmationPending}`;
+        if (confirmSig !== this.lastNotifiedNativeConfirmSig) {
+          this.lastNotifiedNativeConfirmSig = confirmSig;
+          listener({
+            type: 'native_confirmation_pending',
+            summary: snap.nativeConfirmationPending,
+            snapshot: snap,
+          });
+        }
+        if (stabilityTimer) {
+          clearTimeout(stabilityTimer);
+          stabilityTimer = null;
+        }
+        return;
+      }
+
+      if (
+        hasNewReply &&
+        snap.text.length > 0 &&
+        (snap.generating || (hasUnclosedGcbFence(snap.text) && snap.gcbCodeBlocks.length === 0))
+      ) {
         listener({ type: 'turn_streaming', snapshot: snap });
       }
 
@@ -147,20 +173,26 @@ export class DomGeminiAdapter implements PlatformAdapter {
         clearTimeout(stabilityTimer);
       }
 
+      const effectiveWaitMs = this.sawCloudActivityInCurrentTurn
+        ? this.cloudStabilityCheckMs
+        : this.stabilityCheckMs;
+
       stabilityTimer = setTimeout(() => {
         const recheck = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
         if (
           !recheck.generating &&
+          !recheck.nativeConfirmationPending &&
           recheck.text === candidateText &&
           recheck.conversationKey === snap.conversationKey
         ) {
           const confirmedSig = `${recheck.conversationKey}|${recheck.assistantTurnCount}|${recheck.assistantMessageKey}|${recheck.text}`;
           if (confirmedSig !== this.lastDeliveredTurnSignature) {
             this.lastDeliveredTurnSignature = confirmedSig;
+            this.sawCloudActivityInCurrentTurn = false;
             listener({ type: 'turn_completed', snapshot: recheck });
           }
         }
-      }, this.stabilityCheckMs);
+      }, effectiveWaitMs);
     };
 
     const scheduleCheck = () => {
@@ -176,7 +208,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['aria-busy', 'disabled', 'data-streaming', 'data-generating'],
+        attributeFilter: ['aria-busy', 'disabled', 'data-streaming', 'data-generating', 'data-status'],
       });
     }
 
