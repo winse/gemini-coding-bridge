@@ -8,10 +8,17 @@ export const GEMINI_SELECTORS = {
     '[data-gcb-role="composer-input"]',
   ],
   sendButtons: [
+    'button.send-button',
+    'button[data-test-id="send-button"]',
     'button[aria-label*="Send message" i]',
     'button[aria-label*="Send" i]',
+    'button[aria-label*="Submit" i]',
     'button[aria-label*="发送"]',
     'button[aria-label*="傳送"]',
+    'button[aria-label*="提交"]',
+    'button[mattooltip*="Send" i]',
+    'button[mattooltip*="发送"]',
+    'button.submit',
     '[data-gcb-role="send-button"]',
   ],
   stopButtons: [

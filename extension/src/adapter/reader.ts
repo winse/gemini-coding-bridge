@@ -86,6 +86,37 @@ export function readDomSnapshot(
         break;
       }
     }
+    // Gemini Web renders unknown fence languages (like ```gcb) as generic "Code snippet" blocks
+    // without language-gcb attributes. Fallback to detecting standalone GCB/1 JSON code blocks.
+    if (gcbCodeBlocks.length === 0) {
+      const seen = new Set<string>();
+      const genericBlocks = Array.from(
+        lastAssistant.querySelectorAll<HTMLElement>('pre code, code-block pre, pre'),
+      );
+      for (const block of genericBlocks) {
+        if (block.closest('blockquote')) continue;
+        if (block.tagName === 'PRE' && block.querySelector('code')) continue;
+        const codeText = (block.textContent ?? '').trim();
+        if (!codeText.startsWith('{') || !codeText.endsWith('}') || seen.has(codeText)) {
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(codeText) as Record<string, unknown>;
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            parsed.v === 1 &&
+            (parsed.type === 'calls' || parsed.type === 'ask' || parsed.type === 'done')
+          ) {
+            seen.add(codeText);
+            gcbCodeBlocks.push(codeText);
+          }
+        } catch {
+          // Not a valid JSON code block; ignore.
+        }
+      }
+    }
   }
 
   const stopBtn = queryFirstVisible<HTMLButtonElement>(doc, GEMINI_SELECTORS.stopButtons);

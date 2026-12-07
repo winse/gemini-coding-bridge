@@ -72,9 +72,10 @@ class TabMessagingAdapter implements PlatformAdapter {
     if (this.boundTabId === null && this.excludedWorkerTabIds?.has(tabId)) {
       return;
     }
-    const patchedSnapshot: ConversationSnapshot = senderDocumentId
-      ? { ...event.snapshot, documentId: senderDocumentId }
-      : event.snapshot;
+    const patchedSnapshot: ConversationSnapshot =
+      event.snapshot.documentId || !senderDocumentId
+        ? event.snapshot
+        : { ...event.snapshot, documentId: senderDocumentId };
     const patchedEvent: AdapterEvent = { ...event, snapshot: patchedSnapshot } as AdapterEvent;
     for (const cb of this.listeners) {
       cb(patchedEvent);

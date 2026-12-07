@@ -851,6 +851,20 @@ export class AgentRuntime {
       return;
     }
 
+    if (event.type === 'turn_streaming' || event.type === 'turn_completed') {
+      if (
+        cp.state === 'WAIT_AI' &&
+        this.awaitingInitialRouteUpgrade &&
+        cp.binding.conversationKey === 'conv:new' &&
+        event.snapshot.documentId === cp.binding.documentId &&
+        event.snapshot.conversationKey !== 'conv:new'
+      ) {
+        cp.binding.conversationKey = event.snapshot.conversationKey;
+        this.awaitingInitialRouteUpgrade = false;
+        this.appendLog('info', `新会话路由已锁定为 ${event.snapshot.conversationKey}`);
+      }
+    }
+
     if (event.type === 'turn_streaming') {
       if (cp.state !== 'WAIT_AI') return;
       if (
