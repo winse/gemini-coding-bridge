@@ -31,9 +31,6 @@ export interface TurnFeedbackModel {
   badge: ActionBadgeSpec;
 }
 
-/**
- * Produces a concise, human-readable description of a specific tool call in progress.
- */
 export function describeToolCallActivity(call: ToolCallItem): string {
   switch (call.name) {
     case 'read_files': {
@@ -91,8 +88,18 @@ export function describeToolCallActivity(call: ToolCallItem): string {
       return `正在向子代理 ${String(call.args.id ?? '')} 追问推进`;
     case 'stop_subagent':
       return `正在停止子代理 ${String(call.args.id ?? '')}`;
-    default:
+    case 'tool_lookup':
+      return `正在检索本地 MCP 工具目录：${String(call.args.query ?? '*')}`;
+    case 'get_tool_schema':
+      return '正在拉取本地 MCP 工具参数 Schema';
+    default: {
+      if (call.name.startsWith('local_mcp__')) {
+        const rest = call.name.slice('local_mcp__'.length);
+        const [srv, raw] = rest.split('__');
+        return `正在调用本地 MCP [${srv ?? 'mcp'}/${raw ?? call.name}]`;
+      }
       return `正在执行本地工具：${call.name}`;
+    }
   }
 }
 

@@ -3,6 +3,7 @@ import {
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
+import { WebModelPlatform } from '../../src/storage/preferences';
 import { mountWorkbenchApp } from './ui';
 
 async function sendAction<T = { ok: boolean; state?: BridgeDashboardState; error?: string }>(
@@ -28,8 +29,56 @@ function bootstrapWorkbench(): void {
     async openActivityPage() {
       await sendAction({ channel: 'gcb:ui-action', action: 'openActivityPage' });
     },
-    async focusGeminiTab() {
-      await sendAction({ channel: 'gcb:ui-action', action: 'focusGeminiTab' });
+    async focusGeminiTab(tabId?: number, platform?: WebModelPlatform) {
+      await sendAction({ channel: 'gcb:ui-action', action: 'focusGeminiTab', tabId, platform });
+    },
+    async failoverPlatform(targetPlatform: WebModelPlatform) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'failoverPlatform',
+        targetPlatform,
+      });
+      if (r.state) app.updateState(r.state);
+    },
+    async updateOutputFilter(patch: { enableBuiltinCompactor?: boolean; enableRtk?: boolean }) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'updateOutputFilter',
+        patch,
+      });
+      if (r.state) app.updateState(r.state);
+    },
+    async sendProtocolReminder() {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'sendProtocolReminder' });
+      if (r.state) app.updateState(r.state);
+    },
+    async refreshMcpHub() {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'refreshMcpHub' });
+      if (r.state) app.updateState(r.state);
+    },
+    async scanMcpImports() {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'scanMcpImports' });
+      if (r.state) app.updateState(r.state);
+    },
+    async importMcpJson(jsonText) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'importMcpJson', jsonText });
+      if (r.state) app.updateState(r.state);
+    },
+    async toggleMcpServer(serverId, enabled) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'toggleMcpServer', serverId, enabled });
+      if (r.state) app.updateState(r.state);
+    },
+    async removeMcpServer(serverId) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'removeMcpServer', serverId });
+      if (r.state) app.updateState(r.state);
+    },
+    async updateMcpToolPolicy(params) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'updateMcpToolPolicy', ...params });
+      if (r.state) app.updateState(r.state);
+    },
+    async setProjectMcpTrust(workspaceId, trusted) {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'setProjectMcpTrust', workspaceId, trusted });
+      if (r.state) app.updateState(r.state);
     },
     async pickWorkspace() {
       const r = await sendAction({ channel: 'gcb:ui-action', action: 'pickWorkspace' });

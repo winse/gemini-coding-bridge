@@ -15,15 +15,20 @@ export interface DomGeminiAdapterOptions {
   documentId?: string;
   debounceMs?: number;
   stabilityCheckMs?: number;
+  cloudStabilityCheckMs?: number;
+  truncatedFenceGraceMs?: number;
 }
 
 /**
- * Concrete Gemini Web DOM Adapter (SPEC 5.1).
- * Turn completion strictly requires ALL four conditions:
+ * Concrete Gemini Web DOM Adapter (SPEC 5.1 + V4 Cloud Connectors Coexistence + V5 Truncated Fence Grace).
+ * Turn completion strictly requires ALL conditions:
  * 1. A genuinely new assistant turn relative to the post-send baseline
- * 2. UI state is no longer generating (`!snapshot.generating`)
- * 3. Candidate assistant text remained byte-identical across consecutive stability checks
- * 4. If a ```gcb fence started in text, its closing ``` fence is present
+ * 2. UI state is no longer generating (`!snapshot.generating` and `!snapshot.cloudToolBusy`)
+ * 3. No active Gemini native Cloud Connector confirmation card is blocking the turn (`!snapshot.nativeConfirmationPending`)
+ * 4. Candidate assistant text remained byte-identical across consecutive stability checks
+ *    (dynamically widened when cloud connector activity occurred mid-turn!)
+ * 5. If a ```gcb fence started in text, wait for closing ``` fence (or `truncatedFenceGraceMs` of dead-stop
+ *    inactivity when the model hits max-token truncation so V5 Type D self-healing can recover).
  */
 export class DomGeminiAdapter implements PlatformAdapter {
   private readonly doc: Document;
@@ -31,10 +36,14 @@ export class DomGeminiAdapter implements PlatformAdapter {
   private readonly documentId: string;
   private readonly debounceMs: number;
   private readonly stabilityCheckMs: number;
+  private readonly cloudStabilityCheckMs: number;
+  private readonly truncatedFenceGraceMs: number;
 
   private baselineAssistantCount = 0;
   private baselineAssistantKey: string | null = null;
   private lastDeliveredTurnSignature: string | null = null;
+  private lastNotifiedNativeConfirmSig: string | null = null;
+  private sawCloudActivityInCurrentTurn = false;
   private lastKnownConversationKey: string;
 
   constructor(opts: DomGeminiAdapterOptions = {}) {
@@ -44,6 +53,8 @@ export class DomGeminiAdapter implements PlatformAdapter {
       opts.documentId ?? `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.debounceMs = opts.debounceMs ?? 120;
     this.stabilityCheckMs = opts.stabilityCheckMs ?? 180;
+    this.cloudStabilityCheckMs = opts.cloudStabilityCheckMs ?? Math.max(450, (opts.stabilityCheckMs ?? 180) * 3);
+    this.truncatedFenceGraceMs = opts.truncatedFenceGraceMs ?? 2400;
 
     const initial = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
     this.baselineAssistantCount = initial.assistantTurnCount;
@@ -59,6 +70,8 @@ export class DomGeminiAdapter implements PlatformAdapter {
     this.baselineAssistantCount = snap.assistantTurnCount;
     this.baselineAssistantKey = snap.assistantMessageKey;
     this.lastDeliveredTurnSignature = null;
+    this.lastNotifiedNativeConfirmSig = null;
+    this.sawCloudActivityInCurrentTurn = false;
   }
 
   async send(
@@ -73,6 +86,8 @@ export class DomGeminiAdapter implements PlatformAdapter {
       this.baselineAssistantCount = receipt.assistantBaselineCount;
       this.baselineAssistantKey = receipt.assistantBaselineKey;
       this.lastDeliveredTurnSignature = null;
+      this.lastNotifiedNativeConfirmSig = null;
+      this.sawCloudActivityInCurrentTurn = false;
     }
     return receipt;
   }
@@ -120,7 +135,31 @@ export class DomGeminiAdapter implements PlatformAdapter {
           snap.assistantMessageKey !== this.baselineAssistantKey &&
           snap.assistantTurnCount >= Math.max(1, this.baselineAssistantCount));
 
-      if (hasNewReply && snap.text.length > 0 && (snap.generating || (hasUnclosedGcbFence(snap.text) && snap.gcbCodeBlocks.length === 0))) {
+      if (hasNewReply && snap.cloudToolBusy) {
+        this.sawCloudActivityInCurrentTurn = true;
+      }
+
+      if (hasNewReply && snap.nativeConfirmationPending) {
+        const confirmSig = `${snap.conversationKey}|${snap.assistantMessageKey}|${snap.nativeConfirmationPending}`;
+        if (confirmSig !== this.lastNotifiedNativeConfirmSig) {
+          this.lastNotifiedNativeConfirmSig = confirmSig;
+          listener({
+            type: 'native_confirmation_pending',
+            summary: snap.nativeConfirmationPending,
+            snapshot: snap,
+          });
+        }
+        // Do NOT treat the turn as completed while Gemini's native connector confirmation card is awaiting click!
+        if (stabilityTimer) {
+          clearTimeout(stabilityTimer);
+          stabilityTimer = null;
+        }
+        return;
+      }
+
+      const isUnclosedFence = hasUnclosedGcbFence(snap.text) && snap.gcbCodeBlocks.length === 0;
+
+      if (hasNewReply && snap.text.length > 0 && (snap.generating || isUnclosedFence)) {
         listener({ type: 'turn_streaming', snapshot: snap });
       }
 
@@ -130,10 +169,6 @@ export class DomGeminiAdapter implements PlatformAdapter {
           clearTimeout(stabilityTimer);
           stabilityTimer = null;
         }
-        return;
-      }
-
-      if (hasUnclosedGcbFence(snap.text) && snap.gcbCodeBlocks.length === 0) {
         return;
       }
 
@@ -147,20 +182,28 @@ export class DomGeminiAdapter implements PlatformAdapter {
         clearTimeout(stabilityTimer);
       }
 
+      const effectiveWaitMs = isUnclosedFence
+        ? this.truncatedFenceGraceMs
+        : this.sawCloudActivityInCurrentTurn
+          ? this.cloudStabilityCheckMs
+          : this.stabilityCheckMs;
+
       stabilityTimer = setTimeout(() => {
         const recheck = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
         if (
           !recheck.generating &&
+          !recheck.nativeConfirmationPending &&
           recheck.text === candidateText &&
           recheck.conversationKey === snap.conversationKey
         ) {
           const confirmedSig = `${recheck.conversationKey}|${recheck.assistantTurnCount}|${recheck.assistantMessageKey}|${recheck.text}`;
           if (confirmedSig !== this.lastDeliveredTurnSignature) {
             this.lastDeliveredTurnSignature = confirmedSig;
+            this.sawCloudActivityInCurrentTurn = false;
             listener({ type: 'turn_completed', snapshot: recheck });
           }
         }
-      }, this.stabilityCheckMs);
+      }, effectiveWaitMs);
     };
 
     const scheduleCheck = () => {
@@ -176,7 +219,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['aria-busy', 'disabled', 'data-streaming', 'data-generating'],
+        attributeFilter: ['aria-busy', 'disabled', 'data-streaming', 'data-generating', 'data-status'],
       });
     }
 
@@ -212,3 +255,4 @@ export * from './types';
 export * from './reader';
 export * from './selectors';
 export * from './sender';
+export * from './aistudio';

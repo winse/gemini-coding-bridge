@@ -6,14 +6,6 @@ export interface JobReactorCallbacks {
   onJobCompleted(job: BackgroundJobRecord, formattedNotification: string): void;
 }
 
-/**
- * Non-blocking Background Job Reactor (Phase 2).
- * Allows the Root Agent (or Subagents) to launch slow builds, test suites, or 3rd-party CLI commands
- * via `start_job` and immediately continue reading/editing other files without head-of-line waiting.
- * Streams incremental stdout/stderr at 800ms intervals into the Workbench inspector, pushes a synthetic
- * `<background_job_completed>` notification upon exit, and wakes any `WAIT_JOBS` suspension immediately
- * with zero wasted LLM polling rounds.
- */
 export class BackgroundJobReactor {
   private readonly jobs = new Map<string, BackgroundJobRecord>();
   private readonly activePollers = new Set<string>();
@@ -41,13 +33,6 @@ export class BackgroundJobReactor {
     return false;
   }
 
-  /**
-   * Suspends locally (zero LLM polling turns) until:
-   * - `targetJobId` (if specified) finishes, OR
-   * - ANY running background job finishes (if `targetJobId` omitted), OR
-   * - external user steering / stop interrupts via `notifyExternalActivity()`, OR
-   * - `timeoutMs` elapses.
-   */
   async waitForJobOrActivity(
     targetJobId?: string,
     timeoutMs = 180_000,
@@ -237,14 +222,34 @@ export class BackgroundJobReactor {
           const exitCode = typeof polled.exitCode === 'number' ? polled.exitCode : -1;
           rec.exitCode = exitCode;
           rec.status = exitCode === 0 ? 'completed' : 'failed';
+          if (typeof polled.uiStdout === 'string' && polled.uiStdout.length > 0) {
+            rec.stdout = polled.uiStdout;
+          }
+          if (typeof polled.uiStderr === 'string' && polled.uiStderr.length > 0) {
+            rec.stderr = polled.uiStderr;
+          }
+          const comp = polled.compaction as
+            | { savedPercent?: number; rtkUsed?: boolean }
+            | undefined;
+          if (comp && (comp.rtkUsed || (comp.savedPercent ?? 0) > 0)) {
+            rec.compactionLabel = [
+              comp.rtkUsed ? 'RTK' : '',
+              (comp.savedPercent ?? 0) > 0 ? `省流 ${comp.savedPercent}%` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+          }
+
           this.activePollers.delete(jobId);
           this.callbacks.onUpdate(this.getJobs());
 
+          const aiOut =
+            typeof polled.finalStdout === 'string' ? polled.finalStdout : rec.stdout.slice(-2400);
+          const aiErr =
+            typeof polled.finalStderr === 'string' ? polled.finalStderr : rec.stderr.slice(-2400);
+
           const tailOutput =
-            [
-              rec.stdout ? `STDOUT:\n${rec.stdout.slice(-2400)}` : '',
-              rec.stderr ? `STDERR:\n${rec.stderr.slice(-2400)}` : '',
-            ]
+            [aiOut ? `STDOUT:\n${aiOut}` : '', aiErr ? `STDERR:\n${aiErr}` : '']
               .filter(Boolean)
               .join('\n') || '(无输出)';
 

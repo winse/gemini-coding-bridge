@@ -8,6 +8,10 @@ export interface ConversationSnapshot {
   text: string;
   gcbCodeBlocks: string[];
   generating: boolean;
+  /** True when Gemini Web is actively invoking a native Cloud Extension / Customize -> Connector */
+  cloudToolBusy?: boolean;
+  /** Non-null when Gemini Web is showing a native Cloud Connector confirmation card awaiting user click */
+  nativeConfirmationPending?: string | null;
   draft: string;
   error: string | null;
   platformBlocked: boolean;
@@ -38,7 +42,8 @@ export type AdapterEvent =
   | { type: 'turn_streaming'; snapshot: ConversationSnapshot }
   | { type: 'turn_completed'; snapshot: ConversationSnapshot }
   | { type: 'route_changed'; previousKey: string; currentKey: string; snapshot: ConversationSnapshot }
-  | { type: 'platform_blocked'; reason: string; snapshot: ConversationSnapshot };
+  | { type: 'platform_blocked'; reason: string; snapshot: ConversationSnapshot }
+  | { type: 'native_confirmation_pending'; summary: string; snapshot: ConversationSnapshot };
 
 export interface PlatformAdapter {
   snapshot(): Promise<ConversationSnapshot>;

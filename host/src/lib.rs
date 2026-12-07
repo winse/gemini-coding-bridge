@@ -3,6 +3,8 @@ pub mod filesystem;
 pub mod jobs;
 pub mod journal;
 pub mod leases;
+pub mod mcp;
+pub mod output_filter;
 pub mod policy;
 pub mod rpc;
 pub mod setup;

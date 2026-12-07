@@ -30,7 +30,8 @@ tokio = { version = "1.38", features = [
   "process",
   "rt-multi-thread",
   "sync",
-  "time"
+  "time",
+  "net"
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

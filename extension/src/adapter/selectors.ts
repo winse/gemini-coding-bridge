@@ -45,6 +45,19 @@ export const GEMINI_SELECTORS = {
     '[data-generating="true"]',
     'model-response[data-streaming="true"]',
   ],
+  cloudConnectorBusyIndicators: [
+    'tool-call-step[data-status="running"]',
+    'extension-processing',
+    'mat-progress-spinner',
+    'mat-spinner',
+    '[data-gcb-role="cloud-connector-busy"]',
+  ],
+  nativeConnectorConfirmCards: [
+    'action-confirmation-card',
+    'tool-confirmation-card',
+    '[data-test-id*="confirmation-card"]',
+    '[data-gcb-role="native-connector-confirm"]',
+  ],
   gcbCodeBlocks: [
     'pre code.language-gcb',
     'code[data-language="gcb"]',

@@ -7,7 +7,13 @@ import {
   SendReceipt,
 } from '../src/adapter/types';
 import { AgentRuntime } from '../src/agent/loop';
-import { HostHelloInfo, NativeHostClient, WorkspaceSummary } from '../src/native/client';
+import { McpCatalogRegistry, McpHubSnapshot, McpImportCandidate } from '../src/mcp/catalog';
+import {
+  HostHelloInfo,
+  NativeHostClient,
+  OutputFilterSnapshot,
+  WorkspaceSummary,
+} from '../src/native/client';
 import { NativeTransport } from '../src/native/transport';
 import {
   BackgroundToContentMessage,
@@ -18,12 +24,14 @@ import {
 } from '../src/runtime-messages';
 import { deriveBadgeForCheckpoint } from '../src/sidepanel/feedback-model';
 import { IndexedDbCheckpointStore } from '../src/storage/indexeddb';
-import { loadPreferences, savePreferences } from '../src/storage/preferences';
+import { loadPreferences, savePreferences, WebModelPlatform } from '../src/storage/preferences';
 import { SubagentOrchestrator } from '../src/subagent/orchestrator';
 import { DEFAULT_WORKER_CONCURRENCY } from '../src/subagent/roles';
 import { ManagedWorkerTabPool } from '../src/subagent/tab-pool';
 
-export function isTrustedGeminiTabSender(sender: chrome.runtime.MessageSender): sender is chrome.runtime.MessageSender & {
+export function isTrustedGeminiTabSender(
+  sender: chrome.runtime.MessageSender,
+): sender is chrome.runtime.MessageSender & {
   tab: chrome.tabs.Tab & { id: number };
 } {
   if (sender.id !== chrome.runtime.id) return false;
@@ -36,6 +44,32 @@ export function isTrustedGeminiTabSender(sender: chrome.runtime.MessageSender): 
   } catch {
     return false;
   }
+}
+
+export function detectTrustedModelPlatform(
+  sender: chrome.runtime.MessageSender,
+): WebModelPlatform | null {
+  if (sender.id !== chrome.runtime.id) return null;
+  if (sender.frameId !== 0) return null;
+  if (!sender.tab || typeof sender.tab.id !== 'number') return null;
+  const rawUrl = sender.url ?? sender.tab.url ?? '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.hostname === 'gemini.google.com') return 'gemini';
+    if (parsed.hostname === 'aistudio.google.com') return 'aistudio';
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function isTrustedModelTabSender(
+  sender: chrome.runtime.MessageSender,
+): sender is chrome.runtime.MessageSender & {
+  tab: chrome.tabs.Tab & { id: number };
+} {
+  return detectTrustedModelPlatform(sender) !== null;
 }
 
 /**
@@ -51,26 +85,69 @@ export function isTrustedExtensionUiSender(sender: chrome.runtime.MessageSender)
   return !sender.tab;
 }
 
+function getPlatformNewChatUrl(platform: WebModelPlatform): string {
+  return platform === 'aistudio'
+    ? 'https://aistudio.google.com/prompts/new_chat'
+    : 'https://gemini.google.com/app';
+}
+
+function getPlatformUrlPattern(platform: WebModelPlatform): string {
+  return platform === 'aistudio'
+    ? 'https://aistudio.google.com/*'
+    : 'https://gemini.google.com/*';
+}
+
+function getPlatformOriginPrefix(platform: WebModelPlatform): string {
+  return platform === 'aistudio'
+    ? 'https://aistudio.google.com/'
+    : 'https://gemini.google.com/';
+}
+
+function getPlatformDisplayName(platform: WebModelPlatform): string {
+  return platform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+}
+
 class TabMessagingAdapter implements PlatformAdapter {
   private boundTabId: number | null = null;
+  private boundPlatform: WebModelPlatform | null = null;
+  private preferredPlatform: WebModelPlatform = 'gemini';
   private readonly listeners = new Set<(event: AdapterEvent) => void>();
 
   constructor(private readonly excludedWorkerTabIds?: ReadonlySet<number>) {}
 
-  setTargetTab(tabId: number | null): void {
+  setPreferredPlatform(platform: WebModelPlatform): void {
+    this.preferredPlatform = platform;
+  }
+
+  getPreferredPlatform(): WebModelPlatform {
+    return this.boundPlatform ?? this.preferredPlatform;
+  }
+
+  setTargetTab(tabId: number | null, platform?: WebModelPlatform): void {
     this.boundTabId = tabId;
+    this.boundPlatform = tabId === null ? null : (platform ?? this.preferredPlatform);
   }
 
   getTargetTab(): number | null {
     return this.boundTabId;
   }
 
-  dispatchFromTrustedTab(tabId: number, senderDocumentId: string | undefined, event: AdapterEvent): void {
+  dispatchFromTrustedTab(
+    tabId: number,
+    senderDocumentId: string | undefined,
+    event: AdapterEvent,
+    senderPlatform?: WebModelPlatform,
+  ): void {
     if (this.boundTabId !== null && tabId !== this.boundTabId) {
       return;
     }
-    if (this.boundTabId === null && this.excludedWorkerTabIds?.has(tabId)) {
-      return;
+    if (this.boundTabId === null) {
+      if (this.excludedWorkerTabIds?.has(tabId)) {
+        return;
+      }
+      if (senderPlatform && senderPlatform !== this.preferredPlatform) {
+        return;
+      }
     }
     const patchedSnapshot: ConversationSnapshot =
       event.snapshot.documentId || !senderDocumentId
@@ -83,7 +160,7 @@ class TabMessagingAdapter implements PlatformAdapter {
   }
 
   async snapshot(): Promise<ConversationSnapshot> {
-    const tabId = await this.resolveActiveOrBoundGeminiTab();
+    const { tabId, platform } = await this.resolveActiveOrBoundTab();
     const msg: BackgroundToContentMessage = { channel: 'gcb:content-cmd', cmd: 'snapshot' };
     const resp = (await chrome.tabs.sendMessage(tabId, msg)) as {
       ok: boolean;
@@ -91,7 +168,7 @@ class TabMessagingAdapter implements PlatformAdapter {
       error?: string;
     };
     if (!resp?.ok || !resp.snapshot) {
-      throw new Error(resp?.error ?? 'Failed reading Gemini page snapshot');
+      throw new Error(resp?.error ?? `Failed reading ${getPlatformDisplayName(platform)} page snapshot`);
     }
     return resp.snapshot;
   }
@@ -100,7 +177,7 @@ class TabMessagingAdapter implements PlatformAdapter {
     text: string,
     expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
   ): Promise<SendReceipt> {
-    const tabId = await this.resolveActiveOrBoundGeminiTab();
+    const { tabId } = await this.resolveActiveOrBoundTab();
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
       cmd: 'send',
@@ -144,35 +221,52 @@ class TabMessagingAdapter implements PlatformAdapter {
 
   markTurnBaseline(_snapshot: ConversationSnapshot): void {}
 
-  async resolveActiveOrBoundGeminiTab(): Promise<number> {
-    if (this.boundTabId !== null) {
-      return this.boundTabId;
+  async resolveActiveOrBoundTab(
+    platformOverride?: WebModelPlatform,
+  ): Promise<{ tabId: number; platform: WebModelPlatform }> {
+    if (this.boundTabId !== null && !platformOverride) {
+      return {
+        tabId: this.boundTabId,
+        platform: this.boundPlatform ?? this.preferredPlatform,
+      };
     }
+    const targetPlatform = platformOverride ?? this.preferredPlatform;
     const isEligibleRootTab = (id: number | undefined): id is number =>
       typeof id === 'number' && !this.excludedWorkerTabIds?.has(id);
 
+    const originPrefix = getPlatformOriginPrefix(targetPlatform);
     const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const active = activeTabs.find(
-      (t) => isEligibleRootTab(t.id) && (t.url ?? '').startsWith('https://gemini.google.com/'),
+      (t) => isEligibleRootTab(t.id) && (t.url ?? '').startsWith(originPrefix),
     );
     if (active && isEligibleRootTab(active.id)) {
-      return active.id;
+      return { tabId: active.id, platform: targetPlatform };
     }
-    const anyGemini = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
-    const fallback = anyGemini.find((t) => isEligibleRootTab(t.id));
+
+    const anyMatching = await chrome.tabs.query({ url: getPlatformUrlPattern(targetPlatform) });
+    const fallback = anyMatching.find((t) => isEligibleRootTab(t.id));
     if (fallback && isEligibleRootTab(fallback.id)) {
-      return fallback.id;
+      return { tabId: fallback.id, platform: targetPlatform };
     }
-    throw new Error('未找到已打开的 https://gemini.google.com 通道标签页，请点击右上角「Gemini 通道」打开');
+
+    const label = getPlatformDisplayName(targetPlatform);
+    throw new Error(
+      `未找到已打开的 ${label} (${originPrefix}) 通道标签页，请点击右上角「${targetPlatform === 'aistudio' ? 'AI Studio' : 'Gemini'} 通道」打开`,
+    );
+  }
+
+  async resolveActiveOrBoundGeminiTab(): Promise<number> {
+    const resolved = await this.resolveActiveOrBoundTab();
+    return resolved.tabId;
   }
 }
 
-async function waitForGeminiWorkerTabReady(
+async function waitForModelTabReady(
   adapter: TabMessagingAdapter,
   timeoutMs = 15_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  let lastErr = 'Gemini 工作标签页尚未就绪';
+  let lastErr = '模型工作标签页尚未就绪';
   while (Date.now() < deadline) {
     try {
       await adapter.snapshot();
@@ -182,7 +276,7 @@ async function waitForGeminiWorkerTabReady(
       await new Promise((r) => setTimeout(r, 350));
     }
   }
-  throw new Error(`初始化后台子代理 Gemini 标签页超时：${lastErr}`);
+  throw new Error(`初始化模型工作标签页超时：${lastErr}`);
 }
 
 export default defineBackground({
@@ -223,18 +317,21 @@ export default defineBackground({
       forEach: (cb) => workerAdaptersByTabId.forEach((_v, k) => cb(k, k, workerTabIdSet)),
     };
 
+    const mcpCatalog = new McpCatalogRegistry();
     const tabAdapter = new TabMessagingAdapter(workerTabIdSet);
-    const runtime = new AgentRuntime(tabAdapter, hostClient, store);
+    const runtime = new AgentRuntime(tabAdapter, hostClient, store, { mcpCatalog });
 
     const workerPool = new ManagedWorkerTabPool(
       async () => {
+        const prefs = await loadPreferences();
+        const workerPlatform: WebModelPlatform = prefs.preferredPlatform ?? 'gemini';
         const createdTab = await chrome.tabs.create({
-          url: 'https://gemini.google.com/app',
+          url: getPlatformNewChatUrl(workerPlatform),
           active: false,
         });
         const workerTabId = createdTab.id;
         if (typeof workerTabId !== 'number') {
-          throw new Error('无法创建后台 Gemini 工作标签页');
+          throw new Error(`无法创建后台 ${getPlatformDisplayName(workerPlatform)} 工作标签页`);
         }
 
         // Group background worker tabs tidily together when Chrome supports tabs.group
@@ -251,11 +348,12 @@ export default defineBackground({
         }
 
         const workerAdapter = new TabMessagingAdapter();
-        workerAdapter.setTargetTab(workerTabId);
+        workerAdapter.setPreferredPlatform(workerPlatform);
+        workerAdapter.setTargetTab(workerTabId, workerPlatform);
         workerAdaptersByTabId.set(workerTabId, workerAdapter);
 
         try {
-          await waitForGeminiWorkerTabReady(workerAdapter);
+          await waitForModelTabReady(workerAdapter);
         } catch (err) {
           workerAdaptersByTabId.delete(workerTabId);
           await chrome.tabs.remove(workerTabId).catch(() => undefined);
@@ -282,6 +380,7 @@ export default defineBackground({
 
     void loadPreferences().then((prefs) => {
       workerPool.setMaxConcurrency(prefs.maxConcurrentWorkers ?? DEFAULT_WORKER_CONCURRENCY);
+      tabAdapter.setPreferredPlatform(prefs.preferredPlatform ?? 'gemini');
     });
 
     const orchestrator = new SubagentOrchestrator(hostClient, workerPool, {
@@ -291,6 +390,7 @@ export default defineBackground({
       pushRootMailbox: (notification) => {
         runtime.pushMailboxNotification(notification);
       },
+      mcpCatalog,
     });
     runtime.attachOrchestrator(orchestrator);
 
@@ -299,12 +399,18 @@ export default defineBackground({
       if (workerAdaptersByTabId.size === 0) {
         workerTabGroupId = undefined;
       }
+      if (tabAdapter.getTargetTab() === closedTabId) {
+        tabAdapter.setTargetTab(null);
+      }
     });
 
     let hostConnected = false;
     let hostError: string | null = null;
     let hostInfo: HostHelloInfo | null = null;
+    let outputFilter: OutputFilterSnapshot | null = null;
     let workspaces: WorkspaceSummary[] = [];
+    let mcpHub: McpHubSnapshot = mcpCatalog.getSnapshot();
+    let mcpImportCandidates: McpImportCandidate[] = [];
     const uiPorts = new Set<chrome.runtime.Port>();
 
     runtime.setUiPanelConnected(false);
@@ -312,7 +418,19 @@ export default defineBackground({
     async function refreshHostConnection(): Promise<void> {
       try {
         hostInfo = await hostClient.hello();
+        outputFilter =
+          hostInfo.outputFilter ??
+          (await hostClient.getOutputFilterConfig().catch(() => null));
         workspaces = await hostClient.listWorkspaces();
+        const prefs = await loadPreferences();
+        tabAdapter.setPreferredPlatform(prefs.preferredPlatform ?? 'gemini');
+        const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+        try {
+          mcpHub = await hostClient.listMcpServers(wsId);
+          mcpCatalog.updateSnapshot(mcpHub);
+        } catch {
+          // Keep existing snapshot if MCP refresh fails
+        }
         hostConnected = true;
         hostError = null;
       } catch (err) {
@@ -342,19 +460,66 @@ export default defineBackground({
 
     void runtime.recover();
 
+    async function findOrCreatePlatformTab(
+      targetPlatform: WebModelPlatform,
+      activateTab = false,
+    ): Promise<number> {
+      const existingTabs = await chrome.tabs.query({
+        url: getPlatformUrlPattern(targetPlatform),
+      });
+      const reusable = existingTabs.find(
+        (t) => typeof t.id === 'number' && !workerAdaptersByTabId.has(t.id),
+      );
+      if (reusable && typeof reusable.id === 'number') {
+        if (activateTab) {
+          await chrome.tabs.update(reusable.id, { active: true }).catch(() => undefined);
+        }
+        return reusable.id;
+      }
+
+      const created = await chrome.tabs.create({
+        url: getPlatformNewChatUrl(targetPlatform),
+        active: activateTab,
+      });
+      if (typeof created.id !== 'number') {
+        throw new Error(`无法打开 ${getPlatformDisplayName(targetPlatform)} 标签页`);
+      }
+      return created.id;
+    }
+
     async function buildDashboardState(): Promise<BridgeDashboardState> {
       const preferences = await loadPreferences();
+      const targetPlatform = preferences.preferredPlatform ?? 'gemini';
+      tabAdapter.setPreferredPlatform(targetPlatform);
+
+      const cp = runtime.getCheckpoint();
+      const isRunBound =
+        cp &&
+        ['BINDING', 'WAIT_AI', 'PARSE', 'APPROVAL', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS', 'CHECKPOINT', 'SEND_RESULT'].includes(
+          cp.state,
+        );
+
       let activeTabGemini: BridgeDashboardState['activeTabGemini'] = null;
       try {
-        const tabId = await tabAdapter.resolveActiveOrBoundGeminiTab();
-        const snap = await tabAdapter.snapshot();
-        activeTabGemini = {
-          tabId,
-          conversationKey: snap.conversationKey,
-          documentId: snap.documentId,
-          generating: snap.generating,
-          hasDraft: snap.draft.length > 0,
+        const resolved = isRunBound
+          ? await tabAdapter.resolveActiveOrBoundTab()
+          : await tabAdapter.resolveActiveOrBoundTab(targetPlatform);
+        const msg: BackgroundToContentMessage = { channel: 'gcb:content-cmd', cmd: 'snapshot' };
+        const resp = (await chrome.tabs.sendMessage(resolved.tabId, msg)) as {
+          ok: boolean;
+          snapshot?: ConversationSnapshot;
         };
+        if (resp?.ok && resp.snapshot) {
+          activeTabGemini = {
+            tabId: resolved.tabId,
+            platform: resolved.platform,
+            conversationKey: resp.snapshot.conversationKey,
+            documentId: resp.snapshot.documentId,
+            generating: resp.snapshot.generating,
+            hasDraft: resp.snapshot.draft.length > 0,
+            nativeConfirmationPending: resp.snapshot.nativeConfirmationPending ?? null,
+          };
+        }
       } catch {
         activeTabGemini = null;
       }
@@ -363,10 +528,13 @@ export default defineBackground({
         hostConnected,
         hostError,
         hostInfo,
+        outputFilter,
         workspaces,
         preferences,
+        mcpHub: mcpCatalog.getSnapshot(),
+        mcpImportCandidates,
         activeTabGemini,
-        checkpoint: runtime.getCheckpoint(),
+        checkpoint: cp,
       };
     }
 
@@ -406,15 +574,26 @@ export default defineBackground({
       const channel = (raw as { channel?: string }).channel;
 
       if (channel === 'gcb:adapter-event') {
-        if (!isTrustedGeminiTabSender(sender)) {
+        const senderPlatform = detectTrustedModelPlatform(sender);
+        if (!senderPlatform || !isTrustedModelTabSender(sender)) {
           return false;
         }
         const msg = raw as ContentToBackgroundMessage;
         const workerTarget = workerAdaptersByTabId.get(sender.tab.id);
         if (workerTarget) {
-          workerTarget.dispatchFromTrustedTab(sender.tab.id, sender.documentId, msg.event);
+          workerTarget.dispatchFromTrustedTab(
+            sender.tab.id,
+            sender.documentId,
+            msg.event,
+            senderPlatform,
+          );
         } else {
-          tabAdapter.dispatchFromTrustedTab(sender.tab.id, sender.documentId, msg.event);
+          tabAdapter.dispatchFromTrustedTab(
+            sender.tab.id,
+            sender.documentId,
+            msg.event,
+            senderPlatform,
+          );
         }
         return false;
       }
@@ -449,16 +628,69 @@ export default defineBackground({
                 break;
               }
               case 'focusGeminiTab': {
-                const geminiTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
-                const rootTab = geminiTabs.find(
-                  (t) => typeof t.id === 'number' && !workerAdaptersByTabId.has(t.id),
-                );
-                if (rootTab?.id !== undefined) {
-                  await chrome.tabs.update(rootTab.id, { active: true });
+                if (typeof msg.tabId === 'number') {
+                  await chrome.tabs.update(msg.tabId, { active: true }).catch(() => undefined);
                 } else {
-                  await chrome.tabs.create({ url: 'https://gemini.google.com/app' });
+                  const prefs = await loadPreferences();
+                  const targetPlatform = msg.platform ?? prefs.preferredPlatform ?? 'gemini';
+                  await findOrCreatePlatformTab(targetPlatform, true);
                 }
                 sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'failoverPlatform': {
+                const targetPlatform = msg.targetPlatform;
+                const prefs = await savePreferences({ preferredPlatform: targetPlatform });
+                tabAdapter.setPreferredPlatform(targetPlatform);
+
+                const prevCp = runtime.getCheckpoint();
+                const handoff = prevCp ? runtime.buildCompactionHandoff() : '';
+                const inheritedModifiedFiles = prevCp ? [...prevCp.modifiedFiles] : [];
+                const inheritedTestStatus = prevCp?.testStatus ?? 'not_run';
+                const wsId =
+                  prevCp?.binding.workspaceId ??
+                  prefs.selectedWorkspaceId ??
+                  workspaces[0]?.workspaceId;
+
+                if (prevCp && prevCp.state !== 'IDLE' && prevCp.state !== 'COMPLETED') {
+                  await runtime.stop();
+                }
+
+                const targetTabId = await findOrCreatePlatformTab(targetPlatform, false);
+                const probeAdapter = new TabMessagingAdapter();
+                probeAdapter.setPreferredPlatform(targetPlatform);
+                probeAdapter.setTargetTab(targetTabId, targetPlatform);
+                await waitForModelTabReady(probeAdapter);
+
+                tabAdapter.setTargetTab(targetTabId, targetPlatform);
+
+                if (prevCp && wsId && handoff) {
+                  await runtime.startTask({
+                    tabId: targetTabId,
+                    workspaceId: wsId,
+                    userTask: handoff,
+                    mode: prefs.mode,
+                    autoSend: prefs.autoSend,
+                    agentAllowedCommands: prefs.agentAllowedCommands,
+                    platform: targetPlatform,
+                    inheritedModifiedFiles,
+                    inheritedTestStatus,
+                  });
+                }
+
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'updateOutputFilter': {
+                outputFilter = await hostClient.setOutputFilterConfig(msg.patch);
+                if (hostInfo) {
+                  hostInfo = { ...hostInfo, outputFilter };
+                }
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
                 break;
               }
               case 'enqueueSteering': {
@@ -528,6 +760,12 @@ export default defineBackground({
               }
               case 'selectWorkspace': {
                 await savePreferences({ selectedWorkspaceId: msg.workspaceId });
+                try {
+                  mcpHub = await hostClient.listMcpServers(msg.workspaceId);
+                  mcpCatalog.updateSnapshot(mcpHub);
+                } catch {
+                  // ignore
+                }
                 const state = await buildDashboardState();
                 await broadcastDashboardState();
                 sendResponse({ ok: true, state });
@@ -547,9 +785,92 @@ export default defineBackground({
                 sendResponse({ ok: true, state });
                 break;
               }
+              case 'refreshMcpHub': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.refreshMcpTools(wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'scanMcpImports': {
+                mcpImportCandidates = await hostClient.listMcpImportCandidates();
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'importMcpJson': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.importMcpJson(msg.jsonText, wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'toggleMcpServer': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.toggleMcpServer(msg.serverId, msg.enabled, wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'removeMcpServer': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.removeMcpServer(msg.serverId, wsId);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'updateMcpToolPolicy': {
+                const prefs = await loadPreferences();
+                const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+                mcpHub = await hostClient.updateMcpToolPolicy({
+                  serverId: msg.serverId,
+                  toolName: msg.toolName,
+                  enabled: msg.enabled,
+                  readOnlyOverride: msg.readOnlyOverride,
+                  workspaceId: wsId,
+                });
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
+              case 'setProjectMcpTrust': {
+                mcpHub = await hostClient.setProjectMcpTrust(msg.workspaceId, msg.trusted);
+                mcpCatalog.updateSnapshot(mcpHub);
+                const state = await buildDashboardState();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                break;
+              }
               case 'updatePreferences': {
                 const updated = await savePreferences(msg.patch);
                 workerPool.setMaxConcurrency(updated.maxConcurrentWorkers ?? DEFAULT_WORKER_CONCURRENCY);
+                if (msg.patch.preferredPlatform) {
+                  tabAdapter.setPreferredPlatform(msg.patch.preferredPlatform);
+                  const cp = runtime.getCheckpoint();
+                  const isActive =
+                    cp &&
+                    ['BINDING', 'WAIT_AI', 'PARSE', 'APPROVAL', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS', 'CHECKPOINT', 'SEND_RESULT'].includes(
+                      cp.state,
+                    );
+                  if (!isActive) {
+                    tabAdapter.setTargetTab(null);
+                  }
+                }
                 await runtime.setPreferences({
                   mode: updated.mode,
                   autoSend: updated.autoSend,
@@ -561,21 +882,35 @@ export default defineBackground({
               }
               case 'startTask': {
                 const prefs = await loadPreferences();
+                const targetPlatform = prefs.preferredPlatform ?? 'gemini';
                 workerPool.setMaxConcurrency(prefs.maxConcurrentWorkers ?? DEFAULT_WORKER_CONCURRENCY);
                 const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId;
                 if (!wsId) {
                   throw new Error('请先点击「+ 授权」选择并授权一个本地项目目录');
                 }
+                tabAdapter.setPreferredPlatform(targetPlatform);
                 tabAdapter.setTargetTab(null);
-                const tabId = await tabAdapter.resolveActiveOrBoundGeminiTab();
-                tabAdapter.setTargetTab(tabId);
+                let targetTabId: number;
+                try {
+                  const resolved = await tabAdapter.resolveActiveOrBoundTab(targetPlatform);
+                  targetTabId = resolved.tabId;
+                } catch {
+                  // Auto-open target platform tab if not yet opened so user doesn't hit an unnecessary dead-end!
+                  targetTabId = await findOrCreatePlatformTab(targetPlatform, false);
+                  const probe = new TabMessagingAdapter();
+                  probe.setPreferredPlatform(targetPlatform);
+                  probe.setTargetTab(targetTabId, targetPlatform);
+                  await waitForModelTabReady(probe);
+                }
+                tabAdapter.setTargetTab(targetTabId, targetPlatform);
                 await runtime.startTask({
-                  tabId,
+                  tabId: targetTabId,
                   workspaceId: wsId,
                   userTask: msg.userTask,
                   mode: prefs.mode,
                   autoSend: prefs.autoSend,
                   agentAllowedCommands: prefs.agentAllowedCommands,
+                  platform: targetPlatform,
                 });
                 sendResponse({ ok: true, state: await buildDashboardState() });
                 break;

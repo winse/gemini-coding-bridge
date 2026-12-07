@@ -6,10 +6,13 @@ use crate::filesystem::read::{
 };
 use crate::filesystem::safe_path::resolve_workspace_path;
 use crate::jobs::{
-    parse_and_validate_command, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS, SHELL_RETURN_BUDGET_BYTES,
+    parse_and_validate_command, JobFilterOptions, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS,
+    SHELL_RETURN_BUDGET_BYTES,
 };
 use crate::journal::{OperationJournal, OperationState};
 use crate::leases::PathLeaseRegistry;
+use crate::mcp::{McpHubManager, McpServerConfig, LOCAL_MCP_PREFIX};
+use crate::output_filter::OutputFilterManager;
 use crate::policy::{
     assess_command_risks, classify_tool, compute_json_digest, PermissionMode, PolicyEngine,
     ToolCategory,
@@ -52,6 +55,8 @@ struct HostInner {
     leases: Mutex<PathLeaseRegistry>,
     worktrees: RwLock<HashMap<String, WorktreeRecord>>,
     jobs: JobManager,
+    mcp: McpHubManager,
+    output_filter: OutputFilterManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
     started_at_ms: u64,
 }
@@ -66,6 +71,8 @@ impl HostServer {
         let workspaces = WorkspaceRegistry::load(&data_dir)?;
         let journal = OperationJournal::load(&data_dir)?;
         let snapshots = SnapshotStore::new(&data_dir)?;
+        let mcp = McpHubManager::new(data_dir.clone())?;
+        let output_filter = OutputFilterManager::new(data_dir.clone());
         Ok(Self {
             inner: Arc::new(HostInner {
                 data_dir,
@@ -76,6 +83,8 @@ impl HostServer {
                 leases: Mutex::new(PathLeaseRegistry::new()),
                 worktrees: RwLock::new(HashMap::new()),
                 jobs: JobManager::new(),
+                mcp,
+                output_filter,
                 sessions: RwLock::new(HashMap::new()),
                 started_at_ms: now_ms(),
             }),
@@ -84,6 +93,7 @@ impl HostServer {
 
     pub async fn shutdown(&self) {
         self.inner.jobs.shutdown_all().await;
+        self.inner.mcp.shutdown_all().await;
         let active_wts: Vec<(PathBuf, PathBuf)> = {
             let wts = self.inner.worktrees.read().unwrap();
             let ws = self.inner.workspaces.read().unwrap();
@@ -112,6 +122,8 @@ impl HostServer {
         match method {
             "hello" => self.handle_hello(params),
             "health" => self.handle_health(),
+            "output.get_config" => Ok(serde_json::to_value(self.inner.output_filter.snapshot()).unwrap_or_else(|_| json!({}))),
+            "output.set_config" => self.handle_output_set_config(params),
             "workspace.pick" => self.handle_workspace_pick(params).await,
             "workspace.list" => {
                 let list = self.inner.workspaces.read().unwrap().list_active();
@@ -124,11 +136,20 @@ impl HostServer {
             "worktree.diff" => self.handle_worktree_diff(params).await,
             "worktree.apply" => self.handle_worktree_apply(params).await,
             "worktree.cleanup" => self.handle_worktree_cleanup(params).await,
+            "mcp.list_servers" => self.handle_mcp_list_servers(params).await,
+            "mcp.save_server" => self.handle_mcp_save_server(params).await,
+            "mcp.import_json" => self.handle_mcp_import_json(params).await,
+            "mcp.remove_server" => self.handle_mcp_remove_server(params).await,
+            "mcp.toggle_server" => self.handle_mcp_toggle_server(params).await,
+            "mcp.update_tool" => self.handle_mcp_update_tool(params).await,
+            "mcp.refresh_tools" => self.handle_mcp_refresh_tools(params).await,
+            "mcp.import_candidates" => self.handle_mcp_import_candidates(params),
+            "mcp.set_project_trust" => self.handle_mcp_set_project_trust(params).await,
             "session.bind" => self.handle_session_bind(params),
             "session.close" => self.handle_session_close(params).await,
             "tool.describe" => Ok(Self::describe_tools()),
-            "tool.preview" => self.handle_tool_preview(params),
-            "tool.approve" => self.handle_tool_approve(params),
+            "tool.preview" => self.handle_tool_preview(params).await,
+            "tool.approve" => self.handle_tool_approve(params).await,
             "tool.call" => self.handle_tool_call(params).await,
             "job.poll" => self.handle_job_poll(params).await,
             "job.stop" => self.handle_job_stop(params).await,
@@ -157,12 +178,15 @@ impl HostServer {
             "arch": std::env::consts::ARCH,
             "maxFrameBytes": MAX_FRAME_BYTES,
             "privilegeNotice": "以当前用户权限运行（无系统级容器隔离）",
+            "outputFilter": self.inner.output_filter.snapshot(),
             "capabilities": [
                 "workspace.nativePicker",
                 "filesystem.safeRead",
                 "filesystem.atomicEdit",
                 "filesystem.pathLeases",
                 "worktree.gitIsolation",
+                "mcp.nativeClientHub",
+                "output.dualLayerCompactor",
                 "rpc.asyncMultiplexed",
                 "jobs.boundedProcessTree",
                 "journal.durableReplayGuard",
@@ -172,14 +196,159 @@ impl HostServer {
     }
 
     fn handle_health(&self) -> HostResult<Value> {
+        self.inner.output_filter.refresh_probe();
         let active_sessions = self.inner.sessions.read().unwrap().len();
         let auth_ws = self.inner.workspaces.read().unwrap().list_active().len();
         Ok(json!({
             "status": "ok",
             "uptimeMs": now_ms().saturating_sub(self.inner.started_at_ms),
             "activeSessions": active_sessions,
-            "authorizedWorkspaces": auth_ws
+            "authorizedWorkspaces": auth_ws,
+            "outputFilter": self.inner.output_filter.snapshot()
         }))
+    }
+
+    fn handle_output_set_config(&self, params: &Value) -> HostResult<Value> {
+        let enable_builtin = params.get("enableBuiltinCompactor").and_then(|v| v.as_bool());
+        let enable_rtk = params.get("enableRtk").and_then(|v| v.as_bool());
+        let snap = self
+            .inner
+            .output_filter
+            .update_settings(enable_builtin, enable_rtk)?;
+        Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+    }
+
+    fn resolve_optional_workspace(&self, params: &Value) -> (Option<String>, Option<PathBuf>) {
+        let ws_id = params
+            .get("workspaceId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let root = ws_id.as_deref().and_then(|id| {
+            self.inner
+                .workspaces
+                .read()
+                .unwrap()
+                .get_authorized(id)
+                .ok()
+                .map(|w| w.root_path.clone())
+        });
+        (ws_id, root)
+    }
+
+    async fn handle_mcp_list_servers(&self, params: &Value) -> HostResult<Value> {
+        let (ws_id, root) = self.resolve_optional_workspace(params);
+        self.inner
+            .mcp
+            .list_servers_and_tools(ws_id.as_deref(), root.as_deref(), false)
+            .await
+    }
+
+    async fn handle_mcp_refresh_tools(&self, params: &Value) -> HostResult<Value> {
+        let (ws_id, root) = self.resolve_optional_workspace(params);
+        self.inner
+            .mcp
+            .list_servers_and_tools(ws_id.as_deref(), root.as_deref(), true)
+            .await
+    }
+
+    async fn handle_mcp_save_server(&self, params: &Value) -> HostResult<Value> {
+        let server_id = required_str(params, "serverId")?;
+        let raw_cfg = params
+            .get("config")
+            .cloned()
+            .ok_or_else(|| HostError::invalid_args("Missing 'config' object"))?;
+        let cfg: McpServerConfig = serde_json::from_value(raw_cfg)
+            .map_err(|e| HostError::invalid_args(format!("Invalid MCP server config: {e}")))?;
+        let (ws_id, root) = self.resolve_optional_workspace(params);
+        self.inner
+            .mcp
+            .save_server(server_id, cfg, ws_id.as_deref(), root.as_deref())
+            .await
+    }
+
+    async fn handle_mcp_import_json(&self, params: &Value) -> HostResult<Value> {
+        let json_text = required_str(params, "jsonText")?;
+        let (ws_id, root) = self.resolve_optional_workspace(params);
+        self.inner
+            .mcp
+            .import_json_snippet(json_text, ws_id.as_deref(), root.as_deref())
+            .await
+    }
+
+    async fn handle_mcp_remove_server(&self, params: &Value) -> HostResult<Value> {
+        let server_id = required_str(params, "serverId")?;
+        let (ws_id, root) = self.resolve_optional_workspace(params);
+        self.inner
+            .mcp
+            .remove_server(server_id, ws_id.as_deref(), root.as_deref())
+            .await
+    }
+
+    async fn handle_mcp_toggle_server(&self, params: &Value) -> HostResult<Value> {
+        let server_id = required_str(params, "serverId")?;
+        let enabled = params
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| HostError::invalid_args("Missing boolean 'enabled'"))?;
+        let (ws_id, root) = self.resolve_optional_workspace(params);
+        self.inner
+            .mcp
+            .toggle_server(server_id, enabled, ws_id.as_deref(), root.as_deref())
+            .await
+    }
+
+    async fn handle_mcp_update_tool(&self, params: &Value) -> HostResult<Value> {
+        let server_id = required_str(params, "serverId")?;
+        let tool_name = required_str(params, "toolName")?;
+        let enabled = params.get("enabled").and_then(|v| v.as_bool());
+        let read_only = params.get("readOnlyOverride").and_then(|v| v.as_bool());
+        let (ws_id, root) = self.resolve_optional_workspace(params);
+        self.inner
+            .mcp
+            .update_tool_policy(
+                server_id,
+                tool_name,
+                enabled,
+                read_only,
+                ws_id.as_deref(),
+                root.as_deref(),
+            )
+            .await
+    }
+
+    fn handle_mcp_import_candidates(&self, params: &Value) -> HostResult<Value> {
+        let extra: Vec<PathBuf> = params
+            .get("extraPaths")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(PathBuf::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let candidates = self.inner.mcp.list_import_candidates(&extra);
+        Ok(json!({ "candidates": candidates }))
+    }
+
+    async fn handle_mcp_set_project_trust(&self, params: &Value) -> HostResult<Value> {
+        let workspace_id = required_str(params, "workspaceId")?;
+        let trusted = params
+            .get("trusted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let root = self
+            .inner
+            .workspaces
+            .read()
+            .unwrap()
+            .get_authorized(workspace_id)
+            .ok()
+            .map(|w| w.root_path.clone());
+        self.inner
+            .mcp
+            .set_project_trust(workspace_id, root.as_deref(), trusted)
+            .await
     }
 
     async fn handle_workspace_pick(&self, params: &Value) -> HostResult<Value> {
@@ -280,7 +449,6 @@ impl HostServer {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or(PermissionMode::Edit);
 
-        // Enforce Permission Ceiling Intersection if parentSessionId is specified!
         if let Some(ref pid) = parent_session_id {
             if let Some(parent_sess) = self.inner.sessions.read().unwrap().get(pid) {
                 requested_mode = intersect_permission_mode(parent_sess.mode, requested_mode);
@@ -334,7 +502,6 @@ impl HostServer {
 
     async fn handle_session_close(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
-        // Collect this session + any subordinate child sessions so parent close cascades cleanly!
         let to_close: Vec<String> = {
             let sess_map = self.inner.sessions.read().unwrap();
             let mut ids = vec![session_id.to_string()];
@@ -536,7 +703,7 @@ impl HostServer {
         Ok((sess, ws.root_path.clone(), ws.name.clone()))
     }
 
-    fn handle_tool_preview(&self, params: &Value) -> HostResult<Value> {
+    async fn handle_tool_preview(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let operation_id = required_str(params, "operationId")?;
@@ -554,6 +721,38 @@ impl HostServer {
             .check_replay(operation_id, session_id, workspace_id, &args_digest)?;
 
         let category = classify_tool(tool_name)?;
+        if category == ToolCategory::ExternalMcp {
+            let (desc, _trust, requires_approval) = self
+                .inner
+                .mcp
+                .evaluate_tool_policy(tool_name, mode, Some(workspace_id), Some(&root))
+                .await?;
+            self.inner.journal.lock().unwrap().record_prepared(
+                operation_id,
+                session_id,
+                workspace_id,
+                tool_name,
+                &args_digest,
+                HashMap::new(),
+            )?;
+            let pretty_args = serde_json::to_string_pretty(&args).unwrap_or_else(|_| "{}".to_string());
+            let mut risks = Vec::new();
+            if desc.destructive_hint {
+                risks.push("该外部 MCP 工具声明为破坏性操作 (destructiveHint)".to_string());
+            } else if !desc.effective_read_only {
+                risks.push("外部 MCP 工具调用（可能修改外部服务或本机状态）".to_string());
+            }
+            return Ok(json!({
+                "operationId": operation_id,
+                "tool": tool_name,
+                "requiresApproval": requires_approval,
+                "summary": format!("调用本地 MCP [{}/{}]", desc.server_id, desc.raw_name),
+                "command": format!("{} ({})\n{}", tool_name, desc.description, pretty_args),
+                "expectedHashes": [],
+                "risks": risks,
+            }));
+        }
+
         if mode == PermissionMode::Ask
             && matches!(category, ToolCategory::FileMutate | ToolCategory::ShellCommand)
         {
@@ -674,7 +873,7 @@ impl HostServer {
         }
     }
 
-    fn handle_tool_approve(&self, params: &Value) -> HostResult<Value> {
+    async fn handle_tool_approve(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let operation_id = required_str(params, "operationId")?;
@@ -684,20 +883,29 @@ impl HostServer {
             .and_then(|v| v.as_str())
             .unwrap_or("allow_once");
 
-        let (_, root, _) = self.verify_bound_session(session_id, workspace_id)?;
+        let (sess, root, _) = self.verify_bound_session(session_id, workspace_id)?;
         if decision == "reject" {
             return Err(HostError::user_rejected("User rejected tool execution"));
         }
 
         let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
-        let expected_hashes = match tool_name {
-            "edit_files" => prepare_edit_files(&root, &args)?.1.expected_hashes,
-            "write_file" => prepare_write_file(&root, &args)?.1.expected_hashes,
-            "run_command" | "start_job" => {
-                let _ = parse_and_validate_command(&root, &args, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
-                Vec::new()
+        let expected_hashes = if tool_name.starts_with(LOCAL_MCP_PREFIX) {
+            let _ = self
+                .inner
+                .mcp
+                .evaluate_tool_policy(tool_name, sess.mode, Some(workspace_id), Some(&root))
+                .await?;
+            Vec::new()
+        } else {
+            match tool_name {
+                "edit_files" => prepare_edit_files(&root, &args)?.1.expected_hashes,
+                "write_file" => prepare_write_file(&root, &args)?.1.expected_hashes,
+                "run_command" | "start_job" => {
+                    let _ = parse_and_validate_command(&root, &args, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
+                    Vec::new()
+                }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
         };
 
         let ttl_ms = params.get("ttlMs").and_then(|v| v.as_u64());
@@ -759,6 +967,68 @@ impl HostServer {
                 "read_files" => execute_read_files(&root, &args),
                 _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_name}'"))),
             },
+            ToolCategory::ExternalMcp => {
+                let (_desc, _trust, requires_approval) = self
+                    .inner
+                    .mcp
+                    .evaluate_tool_policy(tool_name, mode, Some(workspace_id), Some(&root))
+                    .await?;
+
+                if requires_approval {
+                    self.inner
+                        .policy
+                        .lock()
+                        .unwrap()
+                        .consume_external_mcp_approval(
+                            workspace_id,
+                            session_id,
+                            operation_id,
+                            tool_name,
+                            &args,
+                            approval_id,
+                        )?;
+                }
+
+                {
+                    let mut j = self.inner.journal.lock().unwrap();
+                    if j.get(operation_id).is_none() {
+                        j.record_prepared(
+                            operation_id,
+                            session_id,
+                            workspace_id,
+                            tool_name,
+                            &args_digest,
+                            HashMap::new(),
+                        )?;
+                    }
+                    j.record_started(operation_id)?;
+                }
+
+                match self
+                    .inner
+                    .mcp
+                    .execute_tool_call(tool_name, &args, operation_id, &root)
+                    .await
+                {
+                    Ok(outcome) => {
+                        self.inner.journal.lock().unwrap().record_succeeded(
+                            operation_id,
+                            HashMap::new(),
+                            outcome.payload.clone(),
+                        )?;
+                        Ok(outcome.payload)
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .inner
+                            .journal
+                            .lock()
+                            .unwrap()
+                            .record_failed(operation_id, err.clone());
+                        Err(err)
+                    }
+                }
+            }
             ToolCategory::JobControl => match tool_name {
                 "poll_job" => {
                     let job_id = required_str(&args, "jobId")?;
@@ -924,10 +1194,22 @@ impl HostServer {
                 }
 
                 let wait_for_completion = tool_name == "run_command";
+                let filter_opts = JobFilterOptions {
+                    operation_id: Some(operation_id.to_string()),
+                    enable_builtin_compactor: self.inner.output_filter.builtin_compactor_enabled(),
+                    rtk_binary: self.inner.output_filter.active_rtk_binary(),
+                };
                 match self
                     .inner
                     .jobs
-                    .launch_job(session_id, workspace_id, &root, spec.clone(), wait_for_completion)
+                    .launch_job(
+                        session_id,
+                        workspace_id,
+                        &root,
+                        spec.clone(),
+                        wait_for_completion,
+                        filter_opts,
+                    )
                     .await
                 {
                     Ok(res_val) => {

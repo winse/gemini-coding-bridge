@@ -1,4 +1,5 @@
 use crate::error::{HostError, HostResult};
+use crate::mcp::LOCAL_MCP_PREFIX;
 use crate::workspace::now_ms;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -31,9 +32,13 @@ pub enum ToolCategory {
     FileMutate,
     ShellCommand,
     JobControl,
+    ExternalMcp,
 }
 
 pub fn classify_tool(name: &str) -> HostResult<ToolCategory> {
+    if name.starts_with(LOCAL_MCP_PREFIX) {
+        return Ok(ToolCategory::ExternalMcp);
+    }
     match name {
         "project_info" | "list_files" | "search" | "read_files" => Ok(ToolCategory::ReadSearch),
         "edit_files" | "write_file" => Ok(ToolCategory::FileMutate),
@@ -114,6 +119,27 @@ impl PolicyEngine {
         grant
     }
 
+    /// Consumes a one-time approval grant for external MCP tools when `requires_approval` was true.
+    pub fn consume_external_mcp_approval(
+        &mut self,
+        workspace_id: &str,
+        session_id: &str,
+        operation_id: &str,
+        tool_name: &str,
+        args: &Value,
+        approval_id: Option<&str>,
+    ) -> HostResult<()> {
+        self.verify_and_consume_approval(
+            approval_id,
+            workspace_id,
+            session_id,
+            operation_id,
+            tool_name,
+            args,
+            &[],
+        )
+    }
+
     /// Enforces SPEC 11.1 three-tier permission model and consumes one-time approval grants when needed.
     pub fn authorize_tool_call(
         &mut self,
@@ -129,6 +155,15 @@ impl PolicyEngine {
         let category = classify_tool(tool_name)?;
         match category {
             ToolCategory::ReadSearch | ToolCategory::JobControl => Ok(()),
+            ToolCategory::ExternalMcp => self.verify_and_consume_approval(
+                approval_id,
+                workspace_id,
+                session_id,
+                operation_id,
+                tool_name,
+                args,
+                &[],
+            ),
             ToolCategory::FileMutate => match mode {
                 PermissionMode::Ask => Err(HostError::permission_denied(
                     "File modifications are forbidden in 'Ask' mode",
@@ -158,6 +193,8 @@ impl PolicyEngine {
                     current_expected_hashes,
                 ),
                 PermissionMode::Agent => {
+                    // Agent mode ONLY auto-allows exact pre-approved program+args signatures without high-risk flags.
+                    // Script mode and high-risk commands always require explicit per-call approval.
                     if let Some(sig) = extract_exact_command_signature(args) {
                         let risks = assess_command_risks(args);
                         let allowed = self

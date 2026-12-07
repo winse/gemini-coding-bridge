@@ -12,9 +12,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const MAX_READ_FILES_BATCH: usize = 4;
-pub const PER_FILE_READ_BUDGET_BYTES: usize = 32 * 1024;
-pub const PER_TURN_READ_BUDGET_BYTES: usize = 48 * 1024;
-pub const MAX_RAW_SEARCHABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const PER_FILE_READ_BUDGET_BYTES: usize = 32 * 1024; // 32 KiB per SPEC 11.3
+pub const PER_TURN_READ_BUDGET_BYTES: usize = 48 * 1024; // 48 KiB per SPEC 11.3
+pub const MAX_RAW_SEARCHABLE_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB text scan cap
 pub const DEFAULT_LIST_LIMIT: usize = 200;
 pub const DEFAULT_SEARCH_LIMIT: usize = 50;
 
@@ -98,7 +98,7 @@ pub fn execute_project_info(canonical_root: &Path, project_name: &str) -> HostRe
 
     for entry in collected {
         let name = entry.file_name().to_string_lossy().to_string();
-        if DEFAULT_IGNORED_DIRS.contains(&name.as_str()) {
+        if DEFAULT_IGNORED_DIRS.contains(&name.as_str()) || name == ".gcb" {
             continue;
         }
         let rel = Path::new(&name);
@@ -154,6 +154,7 @@ pub fn execute_list_files(canonical_root: &Path, args: &Value) -> HostResult<Val
 
     let walker = build_workspace_walker(canonical_root, &resolved.absolute, Some(depth));
     let mut all_items = Vec::new();
+    let explicitly_listing_gcb = resolved.relative.starts_with(".gcb");
 
     for entry in walker.flatten() {
         if entry.path() == resolved.absolute {
@@ -162,6 +163,9 @@ pub fn execute_list_files(canonical_root: &Path, args: &Value) -> HostResult<Val
         let Ok(rel) = entry.path().strip_prefix(canonical_root) else {
             continue;
         };
+        if !explicitly_listing_gcb && rel.starts_with(".gcb") {
+            continue;
+        }
         if is_sensitive_relative_path(rel) {
             continue;
         }
@@ -239,9 +243,15 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
 
-    let glob_matcher: Option<GlobMatcher> = if let Some(glob_pat) =
-        args.get("glob").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
-    {
+    let raw_glob_str = args
+        .get("glob")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let glob_targets_gcb = raw_glob_str
+        .map(|g| g.contains(".gcb"))
+        .unwrap_or(false);
+
+    let glob_matcher: Option<GlobMatcher> = if let Some(glob_pat) = raw_glob_str {
         let compiled = Glob::new(glob_pat)
             .map_err(|e| HostError::invalid_args(format!("Invalid glob pattern: {e}")))?
             .compile_matcher();
@@ -281,6 +291,9 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
             continue;
         };
         if rel.as_os_str().is_empty() || is_sensitive_relative_path(rel) {
+            continue;
+        }
+        if !glob_targets_gcb && rel.starts_with(".gcb") {
             continue;
         }
         let rel_norm = rel.to_string_lossy().replace('\\', "/");

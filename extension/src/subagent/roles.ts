@@ -15,7 +15,7 @@ export interface RoleProfile {
   allowedTools: ReadonlySet<ToolName>;
 }
 
-const READ_TOOLS: ToolName[] = ['project_info', 'list_files', 'search', 'read_files'];
+const READ_TOOLS: ToolName[] = ['project_info', 'list_files', 'search', 'read_files', 'tool_lookup', 'get_tool_schema'];
 const JOB_TOOLS: ToolName[] = ['run_command', 'start_job', 'poll_job', 'stop_job'];
 const EDIT_TOOLS: ToolName[] = ['edit_files', 'write_file'];
 
@@ -54,10 +54,6 @@ export const SUBAGENT_ROLE_PROFILES: Record<SubagentRoleName, RoleProfile> = {
   },
 };
 
-/**
- * Permission Ceiling Intersection (codex-rs `intersect_effective_permission_profiles` & OpenCode `deriveSubagentSessionPermission`).
- * Guarantees a subagent NEVER exceeds its parent session's permission mode or its role's capability ceiling.
- */
 export function intersectSubagentPermissionMode(
   parentMode: PermissionMode,
   role: SubagentRoleName,
@@ -68,9 +64,6 @@ export function intersectSubagentPermissionMode(
   return effectiveRank === 0 ? 'ask' : effectiveRank === 1 ? 'edit' : 'agent';
 }
 
-/**
- * Intersects the role's allowed toolset with the effective permission mode (`Ask` strips all mutating/shell tools).
- */
 export function intersectSubagentAllowedTools(
   effectiveMode: PermissionMode,
   role: SubagentRoleName,
@@ -86,10 +79,6 @@ export function intersectSubagentAllowedTools(
   return roleAllowed;
 }
 
-/**
- * Caps LLM-facing subagent output to `PER_SUBAGENT_RESULT_CAP_BYTES` (12 KiB) using UTF-8 safe head+tail truncation
- * so 4 parallel subagents never exceed the 48 KiB single-turn envelope budget.
- */
 export function truncateSubagentOutput(text: string, maxBytes = PER_SUBAGENT_RESULT_CAP_BYTES): string {
   const encoder = new TextEncoder();
   const bytes = encoder.encode(text);

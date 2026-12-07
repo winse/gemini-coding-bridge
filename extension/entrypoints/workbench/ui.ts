@@ -11,18 +11,38 @@ import {
   SubagentSummaryRecord,
   ToolCallCardItem,
 } from '../../src/storage/indexeddb';
+import { WebModelPlatform } from '../../src/storage/preferences';
 import { renderSafeMarkdown } from '../../src/workbench/markdown';
 
 export interface WorkbenchController {
   openSetupPage(): Promise<void>;
   openActivityPage(): Promise<void>;
-  focusGeminiTab(): Promise<void>;
+  focusGeminiTab(tabId?: number, platform?: WebModelPlatform): Promise<void>;
+  failoverPlatform?(targetPlatform: WebModelPlatform): Promise<void>;
+  updateOutputFilter?(patch: {
+    enableBuiltinCompactor?: boolean;
+    enableRtk?: boolean;
+  }): Promise<void>;
+  sendProtocolReminder?(): Promise<void>;
+  refreshMcpHub?(): Promise<void>;
+  scanMcpImports?(): Promise<void>;
+  importMcpJson?(jsonText: string): Promise<void>;
+  toggleMcpServer?(serverId: string, enabled: boolean): Promise<void>;
+  removeMcpServer?(serverId: string): Promise<void>;
+  updateMcpToolPolicy?(params: {
+    serverId: string;
+    toolName: string;
+    enabled?: boolean;
+    readOnlyOverride?: boolean;
+  }): Promise<void>;
+  setProjectMcpTrust?(workspaceId: string, trusted: boolean): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
   updatePreferences(patch: {
     mode?: PermissionMode;
     autoSend?: boolean;
     maxConcurrentWorkers?: number;
+    preferredPlatform?: WebModelPlatform;
   }): Promise<void>;
   startTask(userTask: string): Promise<void>;
   enqueueSteering(instruction: string): Promise<void>;
@@ -40,7 +60,7 @@ export interface WorkbenchController {
   restoreLatestCheckpoint(): Promise<string[]>;
 }
 
-type RightTab = 'diff' | 'fleet' | 'terminal' | 'progress';
+type RightTab = 'diff' | 'fleet' | 'mcp' | 'terminal' | 'progress';
 
 const ROLE_LABELS: Record<SubagentRoleName, string> = {
   explore: 'explore',
@@ -73,16 +93,17 @@ function formatSubagentStatus(status: SubagentRunStatus): {
 }
 
 /**
- * V3 Primary 3-Pane AI Coding Workbench (`workbench.html`).
+ * V5 Primary 3-Pane AI Coding Workbench (`workbench.html`).
  * Pure native DOM (`createElement` + `textContent` only — zero `innerHTML`).
  * Studio-grade restrained neutral light aesthetic inspired by Codex Desktop & Antigravity.
  * Features:
  * - Left: Workspace picker & session threads
  * - Center: Clean Markdown chat stream (raw GCB protocol stripped), Smart Sticky Scroll,
  *   Chain-Folded read-only tools, Collapsible Parallel/Chain Subagent Group cards,
- *   Consolidated Subagent/Root Approval cards, IME-safe Composer with `@subagent` direct steer
- * - Right: Parallel Subagent Fleet & Background Job Inspector (drill-down transcript, Git Worktree review & merge),
- *   Diff Review + Rollback, Terminal/Call Output, and Round Progress + /compact Handoff
+ *   Consolidated Subagent/Root Approval cards, Protocol Drift 1-Click Reset & Gemini ⇄ AI Studio Live Failover,
+ *   IME-safe Composer with `@subagent` direct steer
+ * - Right: Parallel Subagent Fleet & Background Job Inspector, Local MCP Hub, Diff Review + Rollback,
+ *   Terminal/Call Output (full uncompacted local buffer), and Round Progress + Output Compactor / RTK + /compact Handoff
  */
 export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchController) {
   let state: BridgeDashboardState | null = null;
@@ -94,6 +115,9 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
   let selectedLogIdx: number | null = null;
   let selectedSubagentId: string | null = null;
   let subagentSteerDraft = '';
+  let expandedMcpServers = new Set<string>();
+  let mcpJsonDraft = '';
+  let showMcpAddForm = false;
   let draftText = '';
   let stickyBottom = true;
   let showScrollBtn = false;
@@ -144,12 +168,25 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     btn.dataset.testid = `wb-tool-card-${item.toolName}`;
 
     const left = el('div', 'wb-tool-left');
-    left.append(
-      el('span', 'wb-tool-name', item.toolName),
-      el('span', 'wb-tool-summary', item.summary),
-    );
+    if (item.toolName.startsWith('local_mcp__')) {
+      const rest = item.toolName.slice('local_mcp__'.length);
+      const [srv, raw] = rest.split('__');
+      left.append(
+        el('span', 'wb-role-tag', `MCP · ${srv ?? 'local'}`),
+        el('span', 'wb-tool-name', raw ?? item.toolName),
+        el('span', 'wb-tool-summary', item.summary),
+      );
+    } else {
+      left.append(
+        el('span', 'wb-tool-name', item.toolName),
+        el('span', 'wb-tool-summary', item.summary),
+      );
+    }
 
     const right = el('div', 'wb-tool-right');
+    if (item.compactionLabel) {
+      right.appendChild(el('span', 'wb-role-tag', item.compactionLabel));
+    }
     if (typeof item.exitCode === 'number') {
       right.appendChild(
         el('span', item.exitCode === 0 ? 'wb-badge-ok' : 'wb-badge-err', `exit ${item.exitCode}`),
@@ -301,6 +338,17 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }
   }
 
+  async function handleFailoverTo(targetPlatform: WebModelPlatform): Promise<void> {
+    if (!controller.failoverPlatform) return;
+    const label = targetPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+    try {
+      await controller.failoverPlatform(targetPlatform);
+      showToast(`已切换至 ${label} 通道并携带会话上下文续跑。`);
+    } catch (err) {
+      showToast(`切换通道失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   async function handleSubmitComposer(): Promise<void> {
     const text = draftText.trim();
     if (!text) return;
@@ -340,6 +388,13 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       showRight = true;
       rightTab = 'fleet';
       selectedSubagentId = null;
+      render();
+      return;
+    }
+    if (text === '/mcp') {
+      draftText = '';
+      showRight = true;
+      rightTab = 'mcp';
       render();
       return;
     }
@@ -578,7 +633,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       return;
     }
 
-    // Overview Mode (Codex Desktop right-card style: clean counts, Subagents list, Background Jobs list)
+    // Overview Mode
     const workingSubs = subagents.filter(
       (s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
     ).length;
@@ -696,6 +751,9 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         jTop.appendChild(el('span', 'wb-tool-name', `$ ${job.commandLine}`));
 
         const jRight = el('div', 'wb-composer-left');
+        if (job.compactionLabel) {
+          jRight.appendChild(el('span', 'wb-role-tag', job.compactionLabel));
+        }
         if (job.status === 'running') {
           jRight.appendChild(el('span', 'wb-status-tag active', '运行中'));
           if (controller.stopBackgroundJob) {
@@ -733,6 +791,329 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }
   }
 
+  function renderMcpInspector(container: HTMLElement): void {
+    const hub = state?.mcpHub ?? {
+      servers: [],
+      tools: [],
+      projectMcpPath: null,
+      projectMcpTrusted: false,
+    };
+    const candidates = state?.mcpImportCandidates ?? [];
+    const currentWsId =
+      state?.checkpoint?.binding.workspaceId ??
+      state?.preferences.selectedWorkspaceId ??
+      state?.workspaces[0]?.workspaceId ??
+      null;
+
+    // Dual-Channel Golden Division Guidance Card
+    const guideCard = el('div', 'wb-fleet-card');
+    guideCard.dataset.testid = 'wb-mcp-dual-channel-card';
+    guideCard.append(
+      el('strong', undefined, '双通道 MCP 协同边界'),
+      el(
+        'div',
+        'wb-muted',
+        '1. 云端公网服务（GitHub / Workspace / Notion 等）：推荐直接在 Gemini 网页的 Customize → Connectors 开启，由 Google 服务器原生零配置执行，不占本地上下文。',
+      ),
+      el(
+        'div',
+        'wb-muted',
+        '2. 本机命令行与内网服务（SQLite / Docker / Playwright / 内网 API）：在此由 Rust gcb-host 原生托管，使用 local_mcp__* 命名空间与三档安全审批。',
+      ),
+    );
+
+    const actionRow = el('div', 'wb-composer-left');
+    const toggleAddBtn = el(
+      'button',
+      'wb-btn wb-btn-primary',
+      showMcpAddForm ? '收起配置框' : '+ 添加 / 导入 MCP JSON',
+    );
+    toggleAddBtn.type = 'button';
+    toggleAddBtn.dataset.testid = 'wb-btn-toggle-mcp-add';
+    toggleAddBtn.addEventListener('click', () => {
+      showMcpAddForm = !showMcpAddForm;
+      render();
+    });
+    actionRow.appendChild(toggleAddBtn);
+
+    if (controller.scanMcpImports) {
+      const scanBtn = el('button', 'wb-btn', '扫描 Claude/Cursor 配置');
+      scanBtn.type = 'button';
+      scanBtn.dataset.testid = 'wb-btn-scan-mcp';
+      scanBtn.addEventListener('click', () => {
+        void controller
+          .scanMcpImports!()
+          .then(() => showToast('已扫描本机 Claude Desktop / Cursor MCP 配置。'))
+          .catch((err) => showToast(`扫描失败：${err instanceof Error ? err.message : String(err)}`));
+      });
+      actionRow.appendChild(scanBtn);
+    }
+
+    if (controller.refreshMcpHub) {
+      const refBtn = el('button', 'wb-btn wb-btn-ghost', '↻ 刷新重连');
+      refBtn.type = 'button';
+      refBtn.dataset.testid = 'wb-btn-refresh-mcp';
+      refBtn.addEventListener('click', () => {
+        void controller
+          .refreshMcpHub!()
+          .then(() => showToast('已刷新本地 MCP 连接与工具目录。'))
+          .catch((err) => showToast(`刷新失败：${err instanceof Error ? err.message : String(err)}`));
+      });
+      actionRow.appendChild(refBtn);
+    }
+    guideCard.appendChild(actionRow);
+    container.appendChild(guideCard);
+
+    // Untrusted Project `.mcp.json` Security Gate Banner
+    if (hub.projectMcpPath && !hub.projectMcpTrusted && currentWsId && controller.setProjectMcpTrust) {
+      const trustCard = el('div', 'wb-decision-card');
+      trustCard.dataset.testid = 'wb-mcp-project-trust-card';
+      trustCard.append(
+        el('strong', undefined, '⚠ 检测到项目级 MCP 配置（待信任授权）'),
+        el(
+          'div',
+          'wb-muted',
+          `当前仓库包含 ${hub.projectMcpPath}。为防止陌生仓库自动执行恶意命令，需你确认信任后才会启动其中的本地 MCP 进程。`,
+        ),
+      );
+      const trustBtn = el('button', 'wb-btn wb-btn-attention', '信任并启用此项目 MCP →');
+      trustBtn.type = 'button';
+      trustBtn.dataset.testid = 'wb-btn-trust-project-mcp';
+      trustBtn.addEventListener('click', () => {
+        void controller
+          .setProjectMcpTrust!(currentWsId, true)
+          .then(() => showToast('已信任并加载当前项目的本地 MCP 配置。'))
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      });
+      trustCard.appendChild(trustBtn);
+      container.appendChild(trustCard);
+    }
+
+    // Add / Paste standard `mcpServers` JSON form
+    if (showMcpAddForm && controller.importMcpJson) {
+      const formCard = el('div', 'wb-fleet-card');
+      formCard.dataset.testid = 'wb-mcp-import-form';
+      formCard.appendChild(
+        el('div', 'wb-sec-label', '粘贴兼容 Claude / Cursor 的 mcpServers JSON（支持 ${ENV_VAR}）'),
+      );
+      const ta = el('textarea', 'wb-textarea') as HTMLTextAreaElement;
+      ta.dataset.testid = 'wb-mcp-json-input';
+      ta.rows = 6;
+      ta.value =
+        mcpJsonDraft ||
+        '{\n  "mcpServers": {\n    "sqlite_local": {\n      "command": "uvx",\n      "args": ["mcp-server-sqlite", "--db-path", "./dev.db"]\n    }\n  }\n}';
+      if (!mcpJsonDraft) {
+        mcpJsonDraft = ta.value;
+      }
+      ta.addEventListener('input', () => {
+        mcpJsonDraft = ta.value;
+      });
+      const saveBtn = el('button', 'wb-btn wb-btn-primary', '保存并连接 →');
+      saveBtn.type = 'button';
+      saveBtn.dataset.testid = 'wb-btn-save-mcp-json';
+      saveBtn.addEventListener('click', () => {
+        void controller
+          .importMcpJson!(mcpJsonDraft)
+          .then(() => {
+            showMcpAddForm = false;
+            mcpJsonDraft = '';
+            showToast('已导入并保存本地 MCP Server 配置（密钥仅保存在本机 Host）。');
+          })
+          .catch((err) => showToast(`导入失败：${err instanceof Error ? err.message : String(err)}`));
+      });
+      formCard.append(ta, saveBtn);
+      container.appendChild(formCard);
+    }
+
+    // Discovered Claude / Cursor Import Candidates
+    if (candidates.length > 0 && controller.importMcpJson) {
+      const candSec = el('div', 'wb-fleet-card');
+      candSec.dataset.testid = 'wb-mcp-candidates';
+      candSec.appendChild(el('div', 'wb-sec-label', `发现本机可导入配置 (${candidates.length})`));
+      for (const c of candidates) {
+        const row = el('div', 'wb-fleet-card');
+        const rTop = el('div', 'wb-row');
+        rTop.append(
+          el('strong', undefined, `${c.serverId} (${c.sourceApp})`),
+          el('span', 'wb-role-tag', c.transport),
+        );
+        row.appendChild(rTop);
+        row.appendChild(el('div', 'wb-muted', c.commandOrUrl));
+        if (c.cloudOverlapHint) {
+          row.appendChild(el('div', 'wb-muted', `💡 ${c.cloudOverlapHint}`));
+        }
+        const impBtn = el('button', 'wb-btn', '导入此服务');
+        impBtn.type = 'button';
+        impBtn.addEventListener('click', () => {
+          const payload = JSON.stringify({ mcpServers: { [c.serverId]: c.config } });
+          void controller
+            .importMcpJson!(payload)
+            .then(() => showToast(`已导入 ${c.serverId}`))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        row.appendChild(impBtn);
+        candSec.appendChild(row);
+      }
+      container.appendChild(candSec);
+    }
+
+    // Active / Configured Local MCP Servers List
+    const srvLabel = el('div', 'wb-sec-label');
+    srvLabel.append(
+      el('span', undefined, `本地 MCP 服务 (${hub.servers.length})`),
+      el('span', 'wb-muted', `已启用工具 ${hub.tools.length}`),
+    );
+    container.appendChild(srvLabel);
+
+    if (hub.servers.length === 0) {
+      container.appendChild(
+        el('div', 'wb-muted', '尚未配置本地 MCP 服务。点击上方「+ 添加 / 导入 MCP JSON」即可接入本机 stdio 或内网 HTTP/SSE 工具。'),
+      );
+      return;
+    }
+
+    for (const srv of hub.servers) {
+      const sCard = el('div', 'wb-fleet-card');
+      sCard.dataset.testid = `wb-mcp-server-${srv.serverId}`;
+
+      const sTop = el('div', 'wb-row');
+      const sTitle = el('div', 'wb-subagent-row-title-wrap');
+      const dotCls =
+        srv.status === 'connected'
+          ? 'wb-dot dot-ok'
+          : srv.status === 'error'
+            ? 'wb-dot dot-err'
+            : 'wb-dot';
+      sTitle.append(
+        el('span', dotCls),
+        el('strong', undefined, srv.serverId),
+        el('span', 'wb-role-tag', srv.transport === 'streamable_http' ? 'HTTP/SSE' : 'stdio'),
+      );
+      if (srv.scope === 'project') {
+        sTitle.appendChild(el('span', 'wb-role-tag', '项目级'));
+      }
+
+      const sControls = el('div', 'wb-composer-left');
+      const statusText =
+        srv.status === 'connected'
+          ? `${srv.tools.filter((t) => t.enabled).length}/${srv.tools.length} 工具`
+          : srv.status === 'untrusted_project'
+            ? '待信任'
+            : srv.status === 'error'
+              ? '连接失败'
+              : '已停用';
+      sControls.appendChild(
+        el(
+          'span',
+          srv.status === 'connected'
+            ? 'wb-status-tag ok'
+            : srv.status === 'error'
+              ? 'wb-status-tag err'
+              : 'wb-status-tag',
+          statusText,
+        ),
+      );
+
+      if (srv.scope === 'global' && controller.toggleMcpServer) {
+        const togBtn = el('button', 'wb-btn wb-btn-ghost', srv.enabled ? '停用' : '启用');
+        togBtn.type = 'button';
+        togBtn.dataset.testid = `wb-mcp-toggle-${srv.serverId}`;
+        togBtn.addEventListener('click', () => {
+          void controller
+            .toggleMcpServer!(srv.serverId, !srv.enabled)
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        sControls.appendChild(togBtn);
+      }
+      if (srv.scope === 'global' && controller.removeMcpServer) {
+        const delBtn = el('button', 'wb-btn wb-btn-danger', '移除');
+        delBtn.type = 'button';
+        delBtn.addEventListener('click', () => {
+          void controller
+            .removeMcpServer!(srv.serverId)
+            .then(() => showToast(`已移除本地 MCP 服务 ${srv.serverId}`))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        sControls.appendChild(delBtn);
+      }
+
+      sTop.append(sTitle, sControls);
+      sCard.appendChild(sTop);
+
+      const endpointDesc =
+        srv.transport === 'streamable_http'
+          ? srv.url ?? ''
+          : `${srv.command ?? ''} ${srv.args.join(' ')}`.trim();
+      if (endpointDesc) {
+        sCard.appendChild(el('div', 'wb-muted', endpointDesc));
+      }
+      if (srv.envKeys.length > 0 || srv.headerKeys.length > 0) {
+        const secretKeys = [...srv.envKeys, ...srv.headerKeys];
+        sCard.appendChild(
+          el('div', 'wb-muted', `已托管密钥字段（Host 侧隔离）：${secretKeys.join(', ')}`),
+        );
+      }
+      if (srv.cloudOverlapHint) {
+        sCard.appendChild(el('div', 'wb-muted', `💡 ${srv.cloudOverlapHint}`));
+      }
+      if (srv.lastError) {
+        sCard.appendChild(el('div', 'wb-badge-err', `错误：${srv.lastError}`));
+      }
+
+      const isExpanded = expandedMcpServers.has(srv.serverId);
+      if (srv.tools.length > 0 || srv.stderrTail.length > 0) {
+        const expBtn = el(
+          'button',
+          'wb-btn wb-btn-ghost',
+          isExpanded
+            ? `▾ 收起工具与日志`
+            : `▸ 管理 ${srv.tools.length} 个工具${srv.stderrTail.length > 0 ? ' / 查看排障日志' : ''}`,
+        );
+        expBtn.type = 'button';
+        expBtn.dataset.testid = `wb-mcp-expand-${srv.serverId}`;
+        expBtn.addEventListener('click', () => {
+          if (isExpanded) expandedMcpServers.delete(srv.serverId);
+          else expandedMcpServers.add(srv.serverId);
+          render();
+        });
+        sCard.appendChild(expBtn);
+      }
+
+      if (isExpanded) {
+        for (const t of srv.tools) {
+          const tRow = el('div', 'wb-subagent-log-item');
+          const tLeft = el('div', 'wb-subagent-row-title-wrap');
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.checked = t.enabled;
+          chk.disabled = srv.scope !== 'global' || !controller.updateMcpToolPolicy;
+          chk.addEventListener('change', () => {
+            void controller.updateMcpToolPolicy?.({
+              serverId: srv.serverId,
+              toolName: t.rawName,
+              enabled: chk.checked,
+            });
+          });
+          tLeft.append(
+            chk,
+            el('span', 'wb-tool-name', t.rawName),
+            el('span', 'wb-muted', t.effectiveReadOnly ? '只读免批' : '写/需审批'),
+          );
+          tRow.append(tLeft, el('div', 'wb-muted', t.description.slice(0, 80)));
+          sCard.appendChild(tRow);
+        }
+        if (srv.stderrTail.length > 0) {
+          sCard.append(
+            el('div', 'wb-muted', 'STDERR 诊断日志'),
+            el('pre', 'wb-pre', srv.stderrTail.join('\n')),
+          );
+        }
+      }
+
+      container.appendChild(sCard);
+    }
+  }
+
   function render(): void {
     const prevStream = root.querySelector<HTMLElement>('.wb-stream');
     const prevScrollTop = prevStream ? prevStream.scrollTop : 0;
@@ -754,6 +1135,11 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
           cp.state,
         ),
     );
+    const currentPlatform: WebModelPlatform =
+      (isActiveRun ? cp?.platform : undefined) ??
+      state?.preferences.preferredPlatform ??
+      'gemini';
+    const currentPlatformShort = currentPlatform === 'aistudio' ? 'AI Studio' : 'Gemini';
 
     const layout = el(
       'div',
@@ -765,7 +1151,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     const brandBar = el('div', 'wb-brand-bar');
     brandBar.append(
       el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
-      el('span', 'wb-pill', 'V3'),
+      el('span', 'wb-pill', 'V5'),
     );
     leftPane.appendChild(brandBar);
 
@@ -813,7 +1199,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       const top = el('div', 'wb-session-top');
       top.append(
         el('span', undefined, cp.projectName),
-        el('span', 'wb-muted', `R${cp.round}`),
+        el('span', 'wb-muted', `${cp.platform === 'aistudio' ? 'AI Studio · ' : ''}R${cp.round}`),
       );
       item.append(top, el('div', 'wb-session-sub', cp.currentActivity ?? cp.recentSummary));
       sessList.appendChild(item);
@@ -893,6 +1279,53 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       topLeft.appendChild(statusPill);
     }
 
+    // V5 Phase 1: Output Filter / RTK status pill
+    const outFilter = state?.outputFilter ?? state?.hostInfo?.outputFilter ?? null;
+    if (outFilter) {
+      const rtkActive = outFilter.rtk.available && outFilter.enableRtk;
+      const compActive = rtkActive || outFilter.enableBuiltinCompactor;
+      const savedSuffix =
+        cp?.lastCompactionSavedPercent && cp.lastCompactionSavedPercent > 0
+          ? ` · 省流 ${cp.lastCompactionSavedPercent}%`
+          : '';
+      const filterText = rtkActive
+        ? `RTK 降噪${savedSuffix}`
+        : outFilter.enableBuiltinCompactor
+          ? `语义降噪${savedSuffix}`
+          : '输出降噪已关';
+      const filterPill = el('button', 'wb-pill clickable');
+      filterPill.type = 'button';
+      filterPill.dataset.testid = 'wb-topbar-output-filter-pill';
+      filterPill.append(
+        el('span', compActive ? 'wb-dot dot-ok' : 'wb-dot'),
+        el('span', undefined, filterText),
+      );
+      filterPill.addEventListener('click', () => {
+        showRight = true;
+        rightTab = 'progress';
+        render();
+      });
+      topLeft.appendChild(filterPill);
+    }
+
+    const activeMcpToolCount = state?.mcpHub?.tools.length ?? 0;
+    const mcpServerCount = state?.mcpHub?.servers.length ?? 0;
+    if (mcpServerCount > 0 || state?.mcpHub?.projectMcpPath) {
+      const mcpPill = el('button', 'wb-pill clickable');
+      mcpPill.type = 'button';
+      mcpPill.dataset.testid = 'wb-topbar-mcp-pill';
+      mcpPill.append(
+        el('span', activeMcpToolCount > 0 ? 'wb-dot dot-ok' : 'wb-dot'),
+        el('span', undefined, `本地 MCP · ${activeMcpToolCount} 工具`),
+      );
+      mcpPill.addEventListener('click', () => {
+        showRight = true;
+        rightTab = 'mcp';
+        render();
+      });
+      topLeft.appendChild(mcpPill);
+    }
+
     if (subagents.length > 0 || bgJobs.length > 0) {
       const workingCount = subagents.filter(
         (s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
@@ -922,13 +1355,51 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }
 
     const topRight = el('div', 'wb-topbar-right');
+
+    // V5 Phase 3: Segmented Dual-Channel Switcher `[Gemini Web | AI Studio]`
+    const platformSeg = el('div', 'wb-mode-seg');
+    platformSeg.dataset.testid = 'wb-platform-switcher';
+    for (const p of [
+      { id: 'gemini', label: 'Gemini Web' },
+      { id: 'aistudio', label: 'AI Studio' },
+    ] as const) {
+      const pb = el(
+        'button',
+        `wb-mode-btn ${currentPlatform === p.id ? 'active' : ''}`.trim(),
+        p.label,
+      );
+      pb.type = 'button';
+      pb.dataset.testid = `wb-platform-btn-${p.id}`;
+      pb.addEventListener('click', () => {
+        if (currentPlatform === p.id) return;
+        if (isActiveRun) {
+          showToast('任务正在执行中，如需热备迁移请先暂停或使用交接面板切换。');
+          return;
+        }
+        void controller
+          .updatePreferences({ preferredPlatform: p.id })
+          .then(() =>
+            showToast(
+              `已切换默认模型入口至 ${p.id === 'aistudio' ? 'Google AI Studio' : 'Gemini Web'}。`,
+            ),
+          )
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      });
+      platformSeg.appendChild(pb);
+    }
+
     const geminiPill = el('button', 'wb-pill clickable');
     geminiPill.type = 'button';
     geminiPill.dataset.testid = 'wb-gemini-channel-pill';
-    geminiPill.textContent = state?.activeTabGemini
-      ? `Gemini 通道 · ${state.activeTabGemini.generating ? '流式输出中' : '已就绪'} ↗`
-      : 'Gemini 通道 · 点击打开 ↗';
-    geminiPill.addEventListener('click', () => void controller.focusGeminiTab());
+    const hasMatchingChannelTab =
+      state?.activeTabGemini &&
+      (state.activeTabGemini.platform ?? 'gemini') === currentPlatform;
+    geminiPill.textContent = hasMatchingChannelTab
+      ? `${currentPlatformShort} 通道 · ${state!.activeTabGemini!.generating ? '流式输出中' : '已就绪'} ↗`
+      : `${currentPlatformShort} 通道 · 点击打开 ↗`;
+    geminiPill.addEventListener('click', () =>
+      void controller.focusGeminiTab(undefined, currentPlatform),
+    );
 
     const toggleRightBtn = el('button', 'wb-btn wb-btn-ghost', showRight ? '收起检查器' : '展开检查器');
     toggleRightBtn.addEventListener('click', () => {
@@ -936,7 +1407,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       render();
     });
 
-    topRight.append(geminiPill, toggleRightBtn);
+    topRight.append(platformSeg, geminiPill, toggleRightBtn);
     topbar.append(topLeft, topRight);
     centerPane.appendChild(topbar);
 
@@ -953,7 +1424,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         el(
           'p',
           undefined,
-          '主代理可按需拆分并行子代理与后台编译测试作业；底层协议帧自动静默隔离，在这里专注干净对话、统一审批与 Worktree 变更合入。',
+          '支持 Gemini Web ⇄ Google AI Studio 双平台热备接力、终端长日志语义降噪与 RTK 压缩、以及协议漂移自动自愈；在这里专注干净对话、统一审批与 Worktree 变更合入。',
         ),
       );
       const quickGrid = el('div', 'wb-quick-prompts');
@@ -974,6 +1445,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       hero.appendChild(quickGrid);
       streamInner.appendChild(hero);
     } else {
+      const msgPlatformShort = cp?.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
       for (const msg of messages) {
         if (msg.role === 'user') {
           const wrap = el('div', 'wb-msg wb-msg-user');
@@ -991,7 +1463,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
           const wrap = el('div', 'wb-msg wb-msg-assistant');
           const head = el('div', 'wb-assistant-head');
           head.append(
-            el('span', undefined, `Gemini · 第 ${msg.round} 轮`),
+            el('span', undefined, `${msgPlatformShort} · 第 ${msg.round} 轮`),
             el('span', undefined, new Date(msg.timestampMs).toLocaleTimeString()),
           );
           const body = el('div', 'wb-assistant-body');
@@ -1088,9 +1560,12 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
 
     // Live Streaming Assistant Bubble (raw GCB fence stripped!)
     if (cp && (cp.streamingText || cp.streamingInFence)) {
+      const livePlatformShort = cp.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
       const liveWrap = el('div', 'wb-msg wb-msg-assistant');
       liveWrap.dataset.testid = 'wb-live-streaming';
-      liveWrap.appendChild(el('div', 'wb-assistant-head', `Gemini · 正在回复第 ${cp.round} 轮...`));
+      liveWrap.appendChild(
+        el('div', 'wb-assistant-head', `${livePlatformShort} · 正在回复第 ${cp.round} 轮...`),
+      );
       const liveBody = el('div', 'wb-assistant-body');
       if (cp.streamingText) {
         const mdHost = el('div');
@@ -1110,6 +1585,36 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }
 
     // Never-Collapsed Inline Approval / Send-Confirm / Pause Decision Cards
+    // Gemini Web Native Cloud Connector Confirmation Handoff Card!
+    const subWaitingCloud = subagents.find((s) => Boolean(s.nativeConfirmationPending));
+    const cloudPendingSummary =
+      cp?.nativeConfirmationPending ||
+      state?.activeTabGemini?.nativeConfirmationPending ||
+      subWaitingCloud?.nativeConfirmationPending ||
+      null;
+    if (cloudPendingSummary) {
+      const cloudCard = el('div', 'wb-decision-card');
+      cloudCard.dataset.testid = 'wb-cloud-connector-confirm-card';
+      cloudCard.append(
+        el(
+          'strong',
+          undefined,
+          subWaitingCloud
+            ? `⚠ 子代理 @${subWaitingCloud.subagentId} 触发了 Gemini 云端连接器确认卡片`
+            : '⚠ Gemini 云端连接器 (Customize → Connectors) 正在等待你在网页端确认',
+        ),
+        el('div', 'wb-muted', cloudPendingSummary),
+      );
+      const jumpBtn = el('button', 'wb-btn wb-btn-attention', '跳转至 Gemini 页面点击确认 ↗');
+      jumpBtn.type = 'button';
+      jumpBtn.dataset.testid = 'wb-btn-jump-cloud-confirm';
+      jumpBtn.addEventListener('click', () => {
+        void controller.focusGeminiTab(subWaitingCloud?.workerTabId);
+      });
+      cloudCard.appendChild(jumpBtn);
+      streamInner.appendChild(cloudCard);
+    }
+
     if (cp?.pendingApproval) {
       const approval = cp.pendingApproval;
       const model = buildApprovalCardModel(approval.preview);
@@ -1165,12 +1670,13 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     } else if (cp?.pendingOutboundText && (cp.state === 'SEND_RESULT' || cp.state === 'PAUSED')) {
       const card = el('div', 'wb-decision-card');
       card.dataset.testid = 'wb-inline-confirm-send';
+      const targetName = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
       card.append(
-        el('strong', undefined, '需要你确认 · 待发送下一轮至 Gemini'),
+        el('strong', undefined, `需要你确认 · 待发送下一轮至 ${targetName}`),
         el('div', 'wb-muted', cp.currentActivity ?? cp.pauseReason ?? '本地工具已完成，等待确认发送。'),
       );
       const btns = el('div', 'wb-composer-left');
-      const sendBtn = el('button', 'wb-btn wb-btn-attention', '确认发送到 Gemini →');
+      const sendBtn = el('button', 'wb-btn wb-btn-attention', `确认发送到 ${targetName} →`);
       sendBtn.dataset.testid = 'wb-btn-confirm-send';
       sendBtn.addEventListener('click', () => void controller.confirmSend());
       const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止任务');
@@ -1181,14 +1687,57 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     } else if (cp?.state === 'PAUSED') {
       const card = el('div', 'wb-decision-card');
       card.dataset.testid = 'wb-inline-paused';
+      const pausedHeadline = cp.aiQuestion
+        ? 'AI 向你提问 · 需要决策'
+        : cp.platformBlockedPaused
+          ? '⚠ 当前模型通道触发限流或异常 · 可一键热备切换续跑'
+          : cp.driftPaused
+            ? '⚠ 协议漂移自动保护已暂停 · 可一键重置协议或切换通道'
+            : '任务已暂停 · 需要你介入';
       card.append(
-        el('strong', undefined, cp.aiQuestion ? 'AI 向你提问 · 需要决策' : '任务已暂停 · 需要你介入'),
+        el('strong', undefined, pausedHeadline),
         el('div', 'wb-muted', cp.pauseReason ?? '请查看原因后决定是否继续。'),
       );
       const btns = el('div', 'wb-composer-left');
+      btns.style.flexWrap = 'wrap';
+
+      const altPlatform: WebModelPlatform =
+        (cp.platform ?? currentPlatform) === 'aistudio' ? 'gemini' : 'aistudio';
+      const altPlatformLabel =
+        altPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+
+      if (cp.driftPaused && controller.sendProtocolReminder) {
+        const remindBtn = el('button', 'wb-btn wb-btn-attention', '一键发送完整协议重置 →');
+        remindBtn.type = 'button';
+        remindBtn.dataset.testid = 'wb-btn-protocol-reset';
+        remindBtn.addEventListener('click', () => {
+          void controller
+            .sendProtocolReminder!()
+            .then(() => showToast('已生成并提交完整 GCB/1 协议重置提醒。'))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        btns.appendChild(remindBtn);
+      }
+
+      if (controller.failoverPlatform) {
+        const failoverBtn = el(
+          'button',
+          cp.platformBlockedPaused ? 'wb-btn wb-btn-attention' : 'wb-btn',
+          `一键切换至 ${altPlatformLabel} 续跑 →`,
+        );
+        failoverBtn.type = 'button';
+        failoverBtn.dataset.testid = 'wb-btn-failover-platform';
+        failoverBtn.addEventListener('click', () => {
+          void handleFailoverTo(altPlatform);
+        });
+        btns.appendChild(failoverBtn);
+      }
+
       const resumeBtn = el('button', 'wb-btn wb-btn-primary', '继续监听');
+      resumeBtn.type = 'button';
       resumeBtn.addEventListener('click', () => void controller.resume());
       const compactBtn = el('button', 'wb-btn', '生成 /compact 交接单');
+      compactBtn.type = 'button';
       compactBtn.addEventListener('click', () => {
         draftText = '/compact';
         void handleSubmitComposer();
@@ -1229,8 +1778,8 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     textarea.dataset.testid = 'wb-composer-input';
     textarea.value = draftText;
     textarea.placeholder = isActiveRun
-      ? '任务进行中：直接输入纠偏指令，或使用 @子代理ID 定向指令、/agents · /compact · /undo...'
-      : '描述编程任务（支持并行子代理拆解、@文件路径 提及，Enter 发送 / Shift+Enter 换行，/agents /compact /undo）...';
+      ? '任务进行中：直接输入纠偏指令，或使用 @子代理ID 定向指令、/agents · /mcp · /compact · /undo...'
+      : `描述编程任务（当前通道：${currentPlatformShort}，支持并行子代理拆解、@文件路径 提及，Enter 发送 / Shift+Enter 换行）...`;
     textarea.addEventListener('input', () => {
       draftText = textarea.value;
     });
@@ -1302,6 +1851,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     for (const t of [
       { id: 'diff', label: `变更 Diff (${cp?.modifiedFiles.length ?? 0})` },
       { id: 'fleet', label: fleetCount > 0 ? `并行与后台 (${fleetCount})` : '并行与后台' },
+      { id: 'mcp', label: activeMcpToolCount > 0 ? `MCP (${activeMcpToolCount})` : 'MCP' },
       { id: 'terminal', label: '终端与调用' },
       { id: 'progress', label: '进度与交接' },
     ] as const) {
@@ -1350,48 +1900,143 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       }
     } else if (rightTab === 'fleet') {
       renderFleetInspector(rBody, subagents, bgJobs);
+    } else if (rightTab === 'mcp') {
+      renderMcpInspector(rBody);
     } else if (rightTab === 'terminal') {
       const toolLogs = reversedLogs.filter((l) => l.toolName || l.kind === 'tool' || l.kind === 'error');
       if (toolLogs.length === 0) {
         rBody.appendChild(el('div', 'wb-muted', '暂无工具与命令调用输出。'));
       } else {
         const activeLog = toolLogs[selectedLogIdx ?? 0] ?? toolLogs[0]!;
-        rBody.appendChild(
+        const termHead = el('div', 'wb-row');
+        termHead.appendChild(
           el(
-            'div',
-            'wb-row',
+            'span',
+            undefined,
             `R${activeLog.round} · ${activeLog.toolName ?? activeLog.kind.toUpperCase()} (${formatDurationMs(activeLog.durationMs)})`,
           ),
         );
+        if (activeLog.compactionLabel) {
+          termHead.appendChild(el('span', 'wb-role-tag', `AI 回传已降噪 · ${activeLog.compactionLabel}`));
+        }
+        rBody.appendChild(termHead);
         if (activeLog.commandLine) {
           rBody.appendChild(el('pre', 'wb-pre', `$ ${activeLog.commandLine}`));
         }
         if (activeLog.stdout) {
-          rBody.append(el('div', 'wb-muted', 'STDOUT'), el('pre', 'wb-pre', activeLog.stdout));
+          rBody.append(
+            el('div', 'wb-muted', 'STDOUT（本地完整缓冲）'),
+            el('pre', 'wb-pre', activeLog.stdout),
+          );
         }
         if (activeLog.stderr) {
-          rBody.append(el('div', 'wb-muted', 'STDERR'), el('pre', 'wb-pre', activeLog.stderr));
+          rBody.append(
+            el('div', 'wb-muted', 'STDERR（本地完整缓冲）'),
+            el('pre', 'wb-pre', activeLog.stderr),
+          );
         }
         if (!activeLog.stdout && !activeLog.stderr && activeLog.rawOutputJson) {
           rBody.append(el('div', 'wb-muted', '返回结果'), el('pre', 'wb-pre', activeLog.rawOutputJson));
         }
       }
     } else {
-      const progTitle = el('strong', undefined, '当前轮次状态与跨会话交接');
-      rBody.appendChild(progTitle);
+      // V5 Output Compaction & RTK Governance Card
+      const filterCard = el('div', 'wb-fleet-card');
+      filterCard.dataset.testid = 'wb-output-filter-card';
+      filterCard.appendChild(el('strong', undefined, '终端高噪声输出压缩与 RTK 加速'));
+
+      const builtinEnabled = outFilter?.enableBuiltinCompactor ?? true;
+      const rtkEnabled = outFilter?.enableRtk ?? true;
+      const rtkAvailable = outFilter?.rtk.available ?? false;
+
+      const builtinLabel = el('label', 'wb-subagent-row-title-wrap');
+      builtinLabel.style.cursor = 'pointer';
+      const builtinChk = document.createElement('input');
+      builtinChk.type = 'checkbox';
+      builtinChk.dataset.testid = 'wb-toggle-builtin-compactor';
+      builtinChk.checked = builtinEnabled;
+      builtinChk.disabled = !controller.updateOutputFilter;
+      builtinChk.addEventListener('change', () => {
+        void controller
+          .updateOutputFilter?.({ enableBuiltinCompactor: builtinChk.checked })
+          .then(() =>
+            showToast(
+              builtinChk.checked ? '已开启内置语义输出折叠引擎。' : '已关闭内置语义输出折叠。',
+            ),
+          )
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      });
+      builtinLabel.append(
+        builtinChk,
+        el('span', undefined, '内置语义输出折叠（ANSI 清洗 / PASS 折叠 / .gcb/logs 无损落盘）'),
+      );
+      filterCard.appendChild(builtinLabel);
+
+      const rtkLabel = el('label', 'wb-subagent-row-title-wrap');
+      rtkLabel.style.cursor = 'pointer';
+      const rtkChk = document.createElement('input');
+      rtkChk.type = 'checkbox';
+      rtkChk.dataset.testid = 'wb-toggle-rtk';
+      rtkChk.checked = rtkEnabled;
+      rtkChk.disabled = !controller.updateOutputFilter;
+      rtkChk.addEventListener('change', () => {
+        void controller
+          .updateOutputFilter?.({ enableRtk: rtkChk.checked })
+          .then(() =>
+            showToast(rtkChk.checked ? '已开启本机 RTK 降噪加速。' : '已停用本机 RTK 降噪重写。'),
+          )
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      });
+      rtkLabel.append(rtkChk, el('span', undefined, '本机 RTK 命令行降噪重写（白名单只读与测试命令）'));
+      filterCard.appendChild(rtkLabel);
+
+      filterCard.appendChild(
+        el(
+          'div',
+          'wb-muted',
+          rtkAvailable
+            ? `● 已检测到本机 RTK (${outFilter?.rtk.version || outFilter?.rtk.binaryPath || 'rtk'})`
+            : '○ 未检测到本机 rtk 二进制（当前由内置语义折叠引擎自动兜底保护上下文）',
+        ),
+      );
+      rBody.appendChild(filterCard);
+
+      // Session Progress & Dual-Platform Hot-Standby Handoff Card
+      const handoffCard = el('div', 'wb-fleet-card');
+      handoffCard.appendChild(el('strong', undefined, '当前轮次状态与双平台热备交接'));
       if (feedback) {
-        rBody.appendChild(el('div', 'wb-muted', feedback.activityLine));
-        rBody.appendChild(el('div', 'wb-muted', feedback.nextActionHint));
+        handoffCard.appendChild(el('div', 'wb-muted', feedback.activityLine));
+        handoffCard.appendChild(el('div', 'wb-muted', feedback.nextActionHint));
       }
+
+      const handoffActions = el('div', 'wb-composer-left');
+      handoffActions.style.flexWrap = 'wrap';
       const compactBtn = el('button', 'wb-btn wb-btn-primary', '生成 /compact 跨会话交接单');
+      compactBtn.type = 'button';
       compactBtn.addEventListener('click', () => {
         draftText = '/compact';
         void handleSubmitComposer();
       });
-      rBody.appendChild(compactBtn);
-      if (compactionText) {
-        rBody.appendChild(el('pre', 'wb-pre', compactionText));
+      handoffActions.appendChild(compactBtn);
+
+      if (controller.failoverPlatform) {
+        const altPlatform: WebModelPlatform =
+          (cp?.platform ?? currentPlatform) === 'aistudio' ? 'gemini' : 'aistudio';
+        const altName = altPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+        const migrateBtn = el('button', 'wb-btn', `热备接力至 ${altName} →`);
+        migrateBtn.type = 'button';
+        migrateBtn.dataset.testid = 'wb-progress-failover-btn';
+        migrateBtn.addEventListener('click', () => {
+          void handleFailoverTo(altPlatform);
+        });
+        handoffActions.appendChild(migrateBtn);
       }
+
+      handoffCard.appendChild(handoffActions);
+      if (compactionText) {
+        handoffCard.appendChild(el('pre', 'wb-pre', compactionText));
+      }
+      rBody.appendChild(handoffCard);
     }
 
     rightPane.appendChild(rBody);

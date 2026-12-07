@@ -2,9 +2,9 @@ import {
   AskEnvelopeSchema,
   CallsEnvelopeSchema,
   DoneEnvelopeSchema,
+  isBuiltinToolName,
   ParsedAiEnvelope,
   ProtocolError,
-  TOOL_NAMES,
   ToolArgsSchemas,
   ToolCallItem,
   ToolName,
@@ -21,6 +21,15 @@ export type ParseTurnOutcome =
   | { kind: 'plain_text'; text: string }
   | { kind: 'error'; error: ProtocolError };
 
+/**
+ * Extracts and validates a unique standalone ```gcb fenced code block per SPEC 6.1.
+ * - Ignores blockquoted historical blocks (lines starting with `>`)
+ * - Rejects unclosed/truncated `gcb` fences
+ * - Rejects messages containing multiple `gcb` fences
+ * - Validates built-in & meta-tools against strict Zod schemas, while passing non-builtin tool names
+ *   (such as `local_mcp__*` or mistyped tool names) into `AgentRuntime` so per-call Fast-Fail & Schema-on-Error
+ *   self-healing can guide the model instead of halting the session!
+ */
 export function parseGcbMessage(
   rawAssistantText: string,
   expected: ExpectedTurnIdentity,
@@ -98,6 +107,7 @@ export function parseGcbMessage(
     };
   }
 
+  // Enforce session/request/round echo BEFORE validating tool execution
   if (
     record.session !== expected.session ||
     record.request !== expected.request ||
@@ -142,33 +152,40 @@ export function parseGcbMessage(
         }
         seenCallIds.add(call.id);
 
-        if (!(TOOL_NAMES as readonly string[]).includes(call.name)) {
-          return {
-            kind: 'error',
-            error: {
-              code: 'TOOL_NOT_FOUND',
-              message: `Unknown tool '${call.name}'`,
-              retryable: false,
-            },
-          };
+        if (isBuiltinToolName(call.name)) {
+          const argsRes = ToolArgsSchemas[call.name].safeParse(call.args);
+          if (!argsRes.success) {
+            return {
+              kind: 'error',
+              error: {
+                code: 'INVALID_ARGS',
+                message: `Invalid arguments for '${call.name}': ${argsRes.error.issues[0]?.message ?? 'invalid args'}`,
+                retryable: false,
+              },
+            };
+          }
+          validatedCalls.push({
+            id: call.id,
+            name: call.name,
+            args: argsRes.data as Record<string, unknown>,
+          });
+        } else {
+          if (!call.name.startsWith('local_mcp__')) {
+            return {
+              kind: 'error',
+              error: {
+                code: 'TOOL_NOT_FOUND',
+                message: `Unknown tool '${call.name}'`,
+                retryable: false,
+              },
+            };
+          }
+          validatedCalls.push({
+            id: call.id,
+            name: call.name as ToolName,
+            args: call.args,
+          });
         }
-        const toolName = call.name as ToolName;
-        const argsRes = ToolArgsSchemas[toolName].safeParse(call.args);
-        if (!argsRes.success) {
-          return {
-            kind: 'error',
-            error: {
-              code: 'INVALID_ARGS',
-              message: `Invalid arguments for '${toolName}': ${argsRes.error.issues[0]?.message ?? 'invalid args'}`,
-              retryable: false,
-            },
-          };
-        }
-        validatedCalls.push({
-          id: call.id,
-          name: toolName,
-          args: argsRes.data as Record<string, unknown>,
-        });
       }
 
       return {
@@ -227,7 +244,7 @@ export function parseGcbMessage(
   }
 }
 
-function extractStandaloneGcbFences(markdown: string): { blocks: string[]; unclosed: boolean } {
+export function extractStandaloneGcbFences(markdown: string): { blocks: string[]; unclosed: boolean } {
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const blocks: string[] = [];
   let inGcbFence = false;

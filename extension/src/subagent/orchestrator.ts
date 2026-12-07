@@ -1,4 +1,5 @@
 import { AgentRuntime, SubagentOrchestratorDelegate } from '../agent/loop';
+import { McpCatalogRegistry } from '../mcp/catalog';
 import { ToolClient } from '../native/client';
 import {
   READ_ONLY_TOOLS,
@@ -52,17 +53,6 @@ interface QueuedApprovalItem {
   resolve: (decision: 'allow_once' | 'reject') => void;
 }
 
-/**
- * V3 Subagent Fleet Orchestrator (`codex-rs` + OpenCode + Pi Agent + Antigravity synthesis).
- * Features:
- * - Parallel fan-out (`mode: "parallel"`, bounded by `WorkerTabPool` semaphore) & sequential pipeline (`mode: "chain"` with `{previous}`)
- * - Foreground barrier (`wait: true`) & background async dispatch (`wait: false` + push `<subagent_completed>` mailbox event + `wait_subagents`)
- * - Early `wait_subagents` wakeup on user mid-flight Steer (`notifyUserActivity`) or stop (`codex-rs` `subscribe_input_activity` semantics)
- * - Always preserves `subagentId`, `readFiles`, `modifiedFiles`, and partial findings on error/timeout/pause so `followup_subagent` can resume in-place (OpenCode #13910 fix)
- * - Collision-free child namespace IDs (`sub-<parentShort>-<slug>-<rand4>`, Codex #46061 fix)
- * - FIFO Consolidated Approval Queue routing all child approvals cleanly to the Root Workbench UI
- * - Optional Git Worktree isolation (`worktree.create` -> `worktree.diff` -> `worktree.apply` / `worktree.cleanup`)
- */
 export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
   private readonly instances = new Map<string, ManagedSubagentInstance>();
   private readonly approvalQueue: QueuedApprovalItem[] = [];
@@ -77,6 +67,7 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
       pushRootMailbox(notification: string): void;
       aiTimeoutMs?: number;
       jobPollIntervalMs?: number;
+      mcpCatalog?: McpCatalogRegistry;
     },
   ) {}
 
@@ -410,6 +401,7 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
       try {
         lease = await this.pool.acquire(rec.subagentId);
         inst.lease = lease;
+        rec.workerTabId = lease.tabId;
         inst.destroyParkedTab = () => lease!.destroyTab();
         rec.status = 'running';
         rec.currentActivity = '已分配独立推理通道，正在绑定工作区...';
@@ -437,6 +429,7 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
             maxRounds: profile.maxRounds,
             aiTimeoutMs: this.callbacks.aiTimeoutMs,
             jobPollIntervalMs: this.callbacks.jobPollIntervalMs,
+            mcpCatalog: this.callbacks.mcpCatalog,
             subagentContext: {
               subagentId: rec.subagentId,
               parentSessionId: parentCp.sessionId,
@@ -465,8 +458,12 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
           rec.currentActivity = childCp.currentActivity ?? childCp.recentSummary;
           rec.modifiedFiles = [...childCp.modifiedFiles];
           rec.testStatus = childCp.testStatus;
+          rec.nativeConfirmationPending = childCp.nativeConfirmationPending ?? null;
           rec.messages = structuredClone(childCp.messages ?? []);
           rec.logs = structuredClone(childCp.logs ?? []);
+          if (childCp.nativeConfirmationPending) {
+            this.callbacks.onStateChanged();
+          }
 
           const readSet = new Set<string>(rec.readFiles ?? []);
           for (const lg of childCp.logs) {
