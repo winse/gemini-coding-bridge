@@ -11,8 +11,11 @@ import {
   buildProtocolReminderPrompt,
   buildSubagentTaskPrompt,
 } from '../protocol/prompt';
+import { McpCatalogRegistry } from '../mcp/catalog';
 import {
   ErrorCode,
+  LOCAL_MCP_PREFIX,
+  META_TOOLS,
   MUTATING_TOOLS,
   ORCHESTRATION_TOOLS,
   PROTOCOL_VERSION,
@@ -81,6 +84,7 @@ export interface AgentRuntimeConfig {
   jobPollIntervalMs?: number;
   enforceVerificationBeforeDone?: boolean;
   subagentContext?: SubagentRuntimeContext;
+  mcpCatalog?: McpCatalogRegistry;
 }
 
 export interface StartTaskInput {
@@ -105,6 +109,7 @@ export class AgentRuntime {
   private readonly aiTimeoutMs: number;
   private readonly jobPollIntervalMs: number;
   private readonly subagentContext?: SubagentRuntimeContext;
+  private mcpCatalog: McpCatalogRegistry;
   private readonly jobReactor: BackgroundJobReactor;
   private orchestrator: SubagentOrchestratorDelegate | null = null;
   private readonly mailboxQueue: string[] = [];
@@ -128,6 +133,7 @@ export class AgentRuntime {
     this.jobPollIntervalMs = config.jobPollIntervalMs ?? 800;
     this.enforceVerificationBeforeDone = config.enforceVerificationBeforeDone ?? false;
     this.subagentContext = config.subagentContext;
+    this.mcpCatalog = config.mcpCatalog ?? new McpCatalogRegistry();
 
     this.jobReactor = new BackgroundJobReactor(
       this.host,
@@ -183,6 +189,14 @@ export class AgentRuntime {
 
   attachOrchestrator(orchestrator: SubagentOrchestratorDelegate): void {
     this.orchestrator = orchestrator;
+  }
+
+  attachMcpCatalog(catalog: McpCatalogRegistry): void {
+    this.mcpCatalog = catalog;
+  }
+
+  getMcpCatalog(): McpCatalogRegistry {
+    return this.mcpCatalog;
   }
 
   pushMailboxNotification(notification: string): void {
@@ -421,6 +435,20 @@ export class AgentRuntime {
       agentAllowedCommands: input.agentAllowedCommands,
     });
 
+    if (!this.subagentContext && this.host.listMcpServers) {
+      try {
+        const mcpSnap = await this.host.listMcpServers(input.workspaceId);
+        this.mcpCatalog.updateSnapshot(mcpSnap);
+      } catch {
+        // Non-fatal
+      }
+    }
+    const readOnlyMcpOnly =
+      input.mode === 'ask' ||
+      this.subagentContext?.role === 'explore' ||
+      this.subagentContext?.role === 'reviewer';
+    const activeMcpTools = this.mcpCatalog.getActiveTools({ readOnlyOnly: readOnlyMcpOnly });
+
     const initialPrompt = this.subagentContext
       ? buildSubagentTaskPrompt({
           session: sessionId,
@@ -434,6 +462,8 @@ export class AgentRuntime {
           scopePaths: this.subagentContext.scopePaths,
           allowedTools: this.subagentContext.allowedTools,
           taskPrompt: input.userTask,
+          mcpTools: activeMcpTools,
+          readOnlyMcpOnly,
         })
       : buildInitialTaskPrompt({
           session: sessionId,
@@ -443,6 +473,8 @@ export class AgentRuntime {
           os: hello.os,
           userTask: input.userTask,
           enableSubagents: Boolean(this.orchestrator),
+          mcpTools: activeMcpTools,
+          readOnlyMcpOnly,
         });
 
     this.current = {
@@ -511,10 +543,6 @@ export class AgentRuntime {
     return this.current;
   }
 
-  /**
-   * Used by `followup_subagent` to continue an existing completed or paused subagent session
-   * in its preserved conversation context without re-reading files from scratch.
-   */
   async continueWithFollowup(followUpPrompt: string): Promise<void> {
     const cp = this.current;
     if (!cp) return;
@@ -736,7 +764,6 @@ export class AgentRuntime {
     const trimmed = instruction.trim();
     if (!this.current || !trimmed) return;
 
-    // Support `@subagent-id <message>` direct addressing (Pi Agent / codex-rs style)!
     const directSubMatch = trimmed.match(/^@([a-zA-Z0-9_-]+)\s+([\s\S]+)$/);
     if (directSubMatch && this.orchestrator) {
       const targetId = directSubMatch[1]!;
@@ -851,6 +878,31 @@ export class AgentRuntime {
       return;
     }
 
+    if (event.type === 'native_confirmation_pending') {
+      if (
+        event.snapshot.documentId === cp.binding.documentId &&
+        event.snapshot.conversationKey === cp.binding.conversationKey
+      ) {
+        cp.nativeConfirmationPending = event.summary;
+        cp.currentActivity = `等待你在 Gemini 网页端确认云端连接器操作：${event.summary}`;
+        await this.persistAndEmit();
+      }
+      return;
+    }
+
+    if (event.type === 'snapshot') {
+      if (
+        cp.nativeConfirmationPending &&
+        !event.snapshot.nativeConfirmationPending &&
+        event.snapshot.documentId === cp.binding.documentId &&
+        event.snapshot.conversationKey === cp.binding.conversationKey
+      ) {
+        cp.nativeConfirmationPending = null;
+        this.emit();
+      }
+      return;
+    }
+
     if (event.type === 'turn_streaming') {
       if (cp.state !== 'WAIT_AI') return;
       if (
@@ -895,6 +947,7 @@ export class AgentRuntime {
     cp.phaseStartedAtMs = Date.now();
     cp.streamingText = null;
     cp.streamingInFence = false;
+    cp.nativeConfirmationPending = null;
     cp.currentActivity = '已收到 Gemini 完整回复，正在解析工具调用指令...';
     await this.persistAndEmit();
 
@@ -977,8 +1030,6 @@ export class AgentRuntime {
 
     if (env.type === 'ask') {
       if (this.subagentContext) {
-        // OpenCode `question: false` rule: subagents never block human UI directly on `ask`;
-        // convert to paused summary so parent `/root` receives the question alongside `subagentId`!
         cp.aiQuestion = env.question;
         cp.finalSummary = `[需要主代理补充决策] ${env.question}`;
         await this.transitionToPaused(`子代理请求决策：${env.question}`);
@@ -1005,7 +1056,7 @@ export class AgentRuntime {
           }
         }
       } catch {
-        // Keep tracked local status if export unavailable
+        // Keep tracked local status
       }
 
       const gate = this.loopGuard.evaluateDoneGate(
@@ -1062,10 +1113,12 @@ export class AgentRuntime {
       return;
     }
 
-    // env.type === 'calls'
-    // 1. Subagent Role Capability & Depth=1 Anti-Recursion Guard!
     if (this.subagentContext) {
-      const forbidden = env.calls.find((c) => !this.subagentContext!.allowedTools.has(c.name));
+      const forbidden = env.calls.find(
+        (c) =>
+          !c.name.startsWith(LOCAL_MCP_PREFIX) &&
+          !this.subagentContext!.allowedTools.has(c.name),
+      );
       if (forbidden) {
         const deniedMsg = ORCHESTRATION_TOOLS.has(forbidden.name)
           ? `禁止嵌套递归分派子代理 (${forbidden.name})：子代理深度上限为 1`
@@ -1118,8 +1171,16 @@ export class AgentRuntime {
     let cmdCount = 0;
     let subCount = 0;
 
-    const readCalls = calls.filter((c) => READ_ONLY_TOOLS.has(c.name));
-    const sequentialCalls = calls.filter((c) => !READ_ONLY_TOOLS.has(c.name));
+    const isReadOnlyCall = (c: ToolCallItem): boolean => {
+      if (READ_ONLY_TOOLS.has(c.name)) return true;
+      if (c.name.startsWith(LOCAL_MCP_PREFIX)) {
+        const desc = this.mcpCatalog.findTool(c.name);
+        return Boolean(desc?.effectiveReadOnly);
+      }
+      return false;
+    };
+    const readCalls = calls.filter(isReadOnlyCall);
+    const sequentialCalls = calls.filter((c) => !isReadOnlyCall(c));
 
     cp.state = 'EXECUTE';
     cp.phaseStartedAtMs = Date.now();
@@ -1130,7 +1191,6 @@ export class AgentRuntime {
         : '正在执行本地工具...';
     await this.persistAndEmit();
 
-    // 1. Run read-only calls with bounded concurrency (max 2)
     for (let i = 0; i < readCalls.length; i += READ_ONLY_CONCURRENCY) {
       if (this.stopRequested) return;
       const chunk = readCalls.slice(i, i + READ_ONLY_CONCURRENCY);
@@ -1167,11 +1227,9 @@ export class AgentRuntime {
       await this.persistAndEmit();
     }
 
-    // 2. Run orchestration, mutating, and job-control calls sequentially in declared order
     for (const call of sequentialCalls) {
       if (this.stopRequested) return;
 
-      // V3 Subagent Orchestration Virtual Tools
       if (ORCHESTRATION_TOOLS.has(call.name)) {
         if (!this.orchestrator) {
           resultsById.set(call.id, {
@@ -1209,7 +1267,6 @@ export class AgentRuntime {
           });
         }
         this.syncSubagentSnapshot();
-        // Propagate any modified files from shared-workspace subagents into Root summary
         for (const sub of cp.subagents ?? []) {
           if (sub.isolation === 'shared') {
             for (const f of sub.modifiedFiles) {
@@ -1227,7 +1284,32 @@ export class AgentRuntime {
       const opId = computeOperationId(cp.sessionId, cp.round, assistantMessageKey, call.id);
       let approvalId: string | undefined;
 
-      if (MUTATING_TOOLS.has(call.name)) {
+      if (call.name.startsWith(LOCAL_MCP_PREFIX)) {
+        const readOnlyOnly =
+          cp.mode === 'ask' ||
+          this.subagentContext?.role === 'explore' ||
+          this.subagentContext?.role === 'reviewer';
+        const preflight = this.mcpCatalog.preflightValidateMcpCall(call.name, call.args, {
+          readOnlyOnly,
+        });
+        if (!preflight.ok) {
+          const preErr = {
+            code: preflight.code,
+            message: preflight.message,
+            retryable: preflight.retryable,
+          };
+          resultsById.set(call.id, { id: call.id, ok: false, error: preErr });
+          failuresForGate.push({
+            toolName: call.name,
+            code: preErr.code,
+            message: preErr.message,
+          });
+          this.appendLog('error', `MCP 本地预检拦截 (${call.name})：${preErr.message}`);
+          continue;
+        }
+      }
+
+      if (MUTATING_TOOLS.has(call.name) || call.name.startsWith(LOCAL_MCP_PREFIX)) {
         let preview: ToolPreviewInfo;
         try {
           preview = await this.host.previewTool({
@@ -1452,7 +1534,7 @@ export class AgentRuntime {
     const readCardItems: ToolCallCardItem[] = [];
     const mutatingCardItems: ToolCallCardItem[] = [];
     for (const c of calls) {
-      if (c.name === 'spawn_subagents') continue; // Rendered via dedicated subagent_group card!
+      if (c.name === 'spawn_subagents') continue;
       const r = resultsById.get(c.id);
       const data = r?.data as Record<string, unknown> | undefined;
       const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
@@ -1466,7 +1548,7 @@ export class AgentRuntime {
         commandLine: extractCommandLineFromArgs(c.args),
         targetPaths: extractTargetPathsFromArgs(c.args),
       };
-      if (READ_ONLY_TOOLS.has(c.name)) {
+      if (READ_ONLY_TOOLS.has(c.name) || (c.name.startsWith(LOCAL_MCP_PREFIX) && this.mcpCatalog.findTool(c.name)?.effectiveReadOnly)) {
         readCardItems.push(card);
       } else {
         mutatingCardItems.push(card);
@@ -1520,6 +1602,48 @@ export class AgentRuntime {
     const cp = this.current;
 
     const startedAtMs = Date.now();
+    const readOnlyOnly =
+      cp.mode === 'ask' ||
+      this.subagentContext?.role === 'explore' ||
+      this.subagentContext?.role === 'reviewer';
+
+    if (META_TOOLS.has(call.name)) {
+      const metaRes = this.mcpCatalog.executeMetaTool(
+        call.name as 'tool_lookup' | 'get_tool_schema',
+        call.args,
+        { readOnlyOnly },
+      );
+      this.appendLog('tool', `${describeToolCallActivity(call).replace(/^正在/, '')}`, JSON.stringify(metaRes).slice(0, 800), {
+        toolName: call.name,
+        status: 'ok',
+        durationMs: Math.max(1, Date.now() - startedAtMs),
+        subagentId: this.subagentContext?.subagentId,
+      });
+      return {
+        id: call.id,
+        ok: true,
+        data: metaRes,
+      };
+    }
+
+    if (call.name.startsWith(LOCAL_MCP_PREFIX)) {
+      const preflight = this.mcpCatalog.preflightValidateMcpCall(call.name, call.args, {
+        readOnlyOnly,
+      });
+      if (!preflight.ok) {
+        this.appendLog('error', `MCP 本地预检拦截 (${call.name})：${preflight.message}`);
+        return {
+          id: call.id,
+          ok: false,
+          error: {
+            code: preflight.code,
+            message: preflight.message,
+            retryable: preflight.retryable,
+          },
+        };
+      }
+    }
+
     const targetPaths = extractTargetPathsFromArgs(call.args);
     const commandLine = extractCommandLineFromArgs(call.args);
     const argsJson = JSON.stringify(call.args, null, 2).slice(0, 4000);
@@ -1573,6 +1697,13 @@ export class AgentRuntime {
         },
       );
 
+      if (call.name.startsWith(LOCAL_MCP_PREFIX) && data.isError === true && typeof data.text === 'string') {
+        data = {
+          ...data,
+          text: this.mcpCatalog.enrichErrorWithSchema(call.name, data.text),
+        };
+      }
+
       return {
         id: call.id,
         ok: true,
@@ -1580,7 +1711,13 @@ export class AgentRuntime {
       };
     } catch (err) {
       const durationMs = Date.now() - startedAtMs;
-      const protoErr = this.toProtocolError(err);
+      const rawProtoErr = this.toProtocolError(err);
+      const protoErr = call.name.startsWith(LOCAL_MCP_PREFIX)
+        ? {
+            ...rawProtoErr,
+            message: this.mcpCatalog.enrichErrorWithSchema(call.name, rawProtoErr.message),
+          }
+        : rawProtoErr;
       this.appendLog('error', `${call.name} 失败 [${protoErr.code}]：${protoErr.message}`, protoErr.message, {
         toolName: call.name,
         status: 'error',

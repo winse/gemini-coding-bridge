@@ -85,6 +85,8 @@ export interface SubagentSummaryRecord {
   worktreeDiff?: string;
   worktreeApplied?: boolean;
   worktreeDiscarded?: boolean;
+  workerTabId?: number;
+  nativeConfirmationPending?: string | null;
   status: SubagentRunStatus;
   round: number;
   maxRounds: number;
@@ -192,6 +194,7 @@ export interface TaskCheckpoint {
   };
   streamingText?: string | null;
   streamingInFence?: boolean;
+  nativeConfirmationPending?: string | null;
   steeringQueue?: string[];
   updatedAtMs: number;
 }
