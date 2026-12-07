@@ -18,7 +18,7 @@
 ## ADR-03：原生 Side Panel + 原生 HTML/CSS/DOM API
 
 - **状态**：已采纳（2026-12-07）
-- **决策**：Side Panel 使用原生 HTML/CSS 与原生 DOM API 实现，不引入 React、Monaco 或重量级状态库。所有来自网页、模型或文件/命令的输出统一使用 `textContent` 渲染，杜绝 XSS 注入与远程脚本加载。
+- **决策**：扩展界面使用原生 HTML/CSS 与原生 DOM API 实现，不引入 React、Monaco 或重量级状态库。所有来自网页、模型或文件/命令的输出统一使用 `textContent` 渲染，杜绝 XSS 注入与远程脚本加载。
 
 ## ADR-04：Rust 原生本地 Host
 
@@ -41,3 +41,12 @@
 
 - **状态**：已采纳（2026-12-07）
 - **决策**：v0.1 直接通过原生进程执行真实构建测试，不引入 Wasm 沙箱或 MCP SDK。AI 交互协议定义为独立完整的 ```gcb 围栏代码块（`GCB/1`），强制回显 `session`、`request`、`round` 三元组，由 Host 作为权限、文件变更与命令退出码的唯一权威记录源。
+
+## ADR-08：V2 架构演进——主从界面反转（以 `workbench.html` 主对话工作台为主）与双层自治 Agent Loop
+
+- **状态**：已规划待实施（2026-12-07，详见 `docs/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md`）
+- **背景**：在 v0.1 实机验证中，若以 Gemini 原生网页作为主聊天窗口，底层 `gcb` 协议信封与工具 JSON 会大段暴露在对话记录中造成严重干扰，且 380px 侧边栏难以承载专业的代码审阅、流式折叠工具链与多轮会话管理。
+- **决策**：
+  1. **主从反转**：Gemini 网页端退居后台作为「模型推理与登录态通道」，扩展新增独立宽屏三栏 **`workbench.html`** 作为唯一主对话工作台（对标 Claude Code / OpenAI Codex Desktop / OpenCode / Cursor Agent / Google Antigravity），流式搬运正文并实时剥离 `gcb` 围栏块；Side Panel 精简为轻伴随入口。
+  2. **双层自治 Agent Loop（“先干到死，又能知进退”）**：外层负责 Steering 纠偏/Queue 排队与人工审批，内层通过安全自动续轮、验证驱动完工门禁（拒绝未通过测试的 `done`）、工具报错结构化自愈与跨会话 `/compact` 续航实现持续推进；同时通过 Doom-Loop 死循环检测、无进展预算熔断、结构化 `ask` 决策卡、高危操作红线与 Rust Host 单轮文件 Checkpoint 回滚确保精准知进退。
+- **影响**：严格保持 ADR-03（纯原生 DOM `textContent` 防 XSS）与 ADR-05（零监听端口 Native Messaging）不变，大幅提升日用专业度、任务闭环率与可控性。
