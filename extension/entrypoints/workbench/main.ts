@@ -67,6 +67,52 @@ function bootstrapWorkbench(): void {
       });
       if (r.state) app.updateState(r.state);
     },
+    async steerSubagent(subagentId, instruction) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'steerSubagent',
+        subagentId,
+        instruction,
+      });
+      if (r.state) app.updateState(r.state);
+    },
+    async stopSubagent(subagentId) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'stopSubagent',
+        subagentId,
+      });
+      if (r.state) app.updateState(r.state);
+    },
+    async applySubagentWorktree(subagentId) {
+      const r = await sendAction<{
+        ok: boolean;
+        appliedFiles: string[];
+        state?: BridgeDashboardState;
+      }>({
+        channel: 'gcb:ui-action',
+        action: 'applySubagentWorktree',
+        subagentId,
+      });
+      if (r.state) app.updateState(r.state);
+      return r.appliedFiles;
+    },
+    async discardSubagentWorktree(subagentId) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'discardSubagentWorktree',
+        subagentId,
+      });
+      if (r.state) app.updateState(r.state);
+    },
+    async stopBackgroundJob(jobId) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'stopBackgroundJob',
+        jobId,
+      });
+      if (r.state) app.updateState(r.state);
+    },
     async confirmSend() {
       const r = await sendAction({ channel: 'gcb:ui-action', action: 'confirmSend' });
       if (r.state) app.updateState(r.state);
@@ -99,7 +145,11 @@ function bootstrapWorkbench(): void {
       return r.handoff;
     },
     async restoreLatestCheckpoint() {
-      const r = await sendAction<{ ok: boolean; restoredFiles: string[]; state?: BridgeDashboardState }>({
+      const r = await sendAction<{
+        ok: boolean;
+        restoredFiles: string[];
+        state?: BridgeDashboardState;
+      }>({
         channel: 'gcb:ui-action',
         action: 'restoreLatestCheckpoint',
       });

@@ -19,23 +19,15 @@ export interface ActionBadgeSpec {
 
 export interface TurnFeedbackModel {
   actor: TurnActorKind;
-  /** Short unmistakable ownership pill: e.g. "自动进行中 · 无需操作" vs "需要你介入" */
   actorLabel: string;
-  /** Whether the dot should pulse to signal live work is in progress */
   isAnimating: boolean;
-  /** Main one-line status headline (compatible with existing status-headline assertions) */
   headline: string;
-  /** Exact current activity or reason it stopped */
   activityLine: string;
-  /** Direct, unambiguous instruction on whether user needs to act and what to click */
   nextActionHint: string;
-  /** Whether to show live ticking elapsed timer from phaseStartedAtMs */
   showElapsedTimer: boolean;
   elapsedPrefix: string;
   phaseStartedAtMs: number | null;
-  /** 4-step micro-progress bar within the current round */
   roundSteps: RoundProgressStep[];
-  /** Toolbar icon badge so user notices required intervention even while focused on Gemini Web */
   badge: ActionBadgeSpec;
 }
 
@@ -81,12 +73,24 @@ export function describeToolCallActivity(call: ToolCallItem): string {
         ? (call.args.args as unknown[]).map(String).join(' ')
         : '';
       const cmdPreview = `${program} ${args}`.trim() || String(call.args.script ?? '').trim();
-      return `正在执行本地命令：${cmdPreview.slice(0, 64)}`;
+      const prefix = call.name === 'start_job' ? '正在启动后台作业' : '正在执行本地命令';
+      return `${prefix}：${cmdPreview.slice(0, 64)}`;
     }
     case 'poll_job':
-      return `正在等待后台命令输出 (${String(call.args.jobId ?? '')})`;
+      return `正在等待后台命令完成 (${String(call.args.jobId ?? '')})`;
     case 'stop_job':
       return '正在停止运行中的本地进程';
+    case 'spawn_subagents': {
+      const tasks = Array.isArray(call.args.tasks) ? call.args.tasks : [];
+      const mode = call.args.mode === 'chain' ? '串联流水线' : '并行协作';
+      return `正在分派 ${tasks.length} 个子代理 (${mode})`;
+    }
+    case 'wait_subagents':
+      return '正在等待后台子代理汇聚结论';
+    case 'followup_subagent':
+      return `正在向子代理 ${String(call.args.id ?? '')} 追问推进`;
+    case 'stop_subagent':
+      return `正在停止子代理 ${String(call.args.id ?? '')}`;
     default:
       return `正在执行本地工具：${call.name}`;
   }
@@ -106,6 +110,9 @@ export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadge
   if (!cp || cp.state === 'IDLE') {
     return { text: '', color: '#6c7589' };
   }
+  if (cp.pendingApproval) {
+    return { text: '审批', color: '#f0a830' };
+  }
   switch (cp.state) {
     case 'APPROVAL':
       return { text: '审批', color: '#f0a830' };
@@ -118,6 +125,8 @@ export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadge
     case 'BINDING':
     case 'PARSE':
     case 'EXECUTE':
+    case 'WAIT_SUBAGENTS':
+    case 'WAIT_JOBS':
     case 'CHECKPOINT':
     case 'STOPPING':
       return { text: '···', color: '#4f7cff' };
@@ -133,6 +142,8 @@ const STATE_HEADLINES: Record<AgentStateName, string> = {
   PARSE: '正在校验协议',
   APPROVAL: '等待你的审批',
   EXECUTE: '正在执行本地工具',
+  WAIT_SUBAGENTS: '等待并行子代理汇聚',
+  WAIT_JOBS: '等待后台异步作业完成',
   CHECKPOINT: '保存检查点',
   SEND_RESULT: '待你确认发送',
   PAUSED: '已暂停 · 等待你介入',
@@ -176,6 +187,8 @@ function buildRoundSteps(cp: TaskCheckpoint | null): RoundProgressStep[] {
         { key: 'reply', label: '回传继续', status: 'pending' },
       ];
     case 'EXECUTE':
+    case 'WAIT_SUBAGENTS':
+    case 'WAIT_JOBS':
     case 'CHECKPOINT':
       return [
         { key: 'ai', label: 'AI 思考', status: 'done' },
@@ -263,6 +276,39 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
     };
   }
 
+  if (cp.pendingApproval && cp.state !== 'APPROVAL') {
+    const srcLabel = cp.pendingApproval.sourceSubagentId
+      ? `[子代理 ${cp.pendingApproval.sourceSubagentId}] `
+      : '';
+    return {
+      actor: 'need_user',
+      actorLabel: '需要你介入 · 安全审批',
+      isAnimating: false,
+      headline: `状态：等待你的审批 · 第 ${cp.round}/${cp.maxRounds} 轮`,
+      activityLine: `${srcLabel}${cp.pendingApproval.preview.summary}`,
+      nextActionHint: '请查看对话流下方统一审批卡，点击「允许一次」或「拒绝」继续。',
+      showElapsedTimer: true,
+      elapsedPrefix: '已等待确认',
+      phaseStartedAtMs: cp.phaseStartedAtMs ?? cp.updatedAtMs,
+      roundSteps: buildRoundSteps({ ...cp, state: 'APPROVAL' }),
+      badge: { text: '审批', color: '#f0a830' },
+    };
+  }
+
+  const runningSubs = (cp.subagents ?? []).filter(
+    (s) => s.status === 'running' || s.status === 'queued',
+  ).length;
+  const runningBgJobs = (cp.backgroundJobs ?? []).filter((j) => j.status === 'running').length;
+  const parallelBadgeSuffix =
+    runningSubs > 0 || runningBgJobs > 0
+      ? `（并行：${[
+          runningSubs > 0 ? `${runningSubs} 子代理` : '',
+          runningBgJobs > 0 ? `${runningBgJobs} 后台命令` : '',
+        ]
+          .filter(Boolean)
+          .join(' + ')}）`
+      : '';
+
   const roundSuffix = ` · 第 ${cp.round}/${cp.maxRounds} 轮`;
   const headline = `状态：${STATE_HEADLINES[cp.state]}${roundSuffix}`;
   const phaseStartedAtMs = cp.phaseStartedAtMs ?? cp.updatedAtMs;
@@ -275,7 +321,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
       const geminiStreaming = Boolean(state.activeTabGemini?.generating);
       return {
         actor: 'busy_ai',
-        actorLabel: '自动进行中 · AI 思考中（无需操作）',
+        actorLabel: `自动进行中 · AI 思考中${parallelBadgeSuffix || '（无需操作）'}`,
         isAnimating: true,
         headline,
         activityLine:
@@ -307,17 +353,47 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         badge,
       };
 
+    case 'WAIT_SUBAGENTS':
+      return {
+        actor: 'busy_local',
+        actorLabel: `自动进行中 · 并行子代理协作中${parallelBadgeSuffix || '（无需操作）'}`,
+        isAnimating: true,
+        headline,
+        activityLine: cp.currentActivity ?? '多路后台子代理正在并行推理与执行本地工具...',
+        nextActionHint: '各路子代理完成后将自动压缩汇总报告并唤醒主会话，无需手动轮询。',
+        showElapsedTimer: true,
+        elapsedPrefix: '已并行运行',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+
+    case 'WAIT_JOBS':
+      return {
+        actor: 'busy_local',
+        actorLabel: `自动进行中 · 等待后台命令完成${parallelBadgeSuffix || '（自动唤醒）'}`,
+        isAnimating: true,
+        headline,
+        activityLine: cp.currentActivity ?? '后台异步作业仍在运行，进程退出后立即自动唤醒主代理...',
+        nextActionHint: '零空转轮询挂起中；也可随时输入纠偏指令提前唤醒主代理。',
+        showElapsedTimer: true,
+        elapsedPrefix: '已等待后台命令',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+
     case 'EXECUTE':
     case 'CHECKPOINT':
       return {
         actor: 'busy_local',
-        actorLabel: '自动进行中 · 本地执行中（无需操作）',
+        actorLabel: `自动进行中 · 并行执行中${parallelBadgeSuffix || '（无需操作）'}`,
         isAnimating: true,
         headline,
         activityLine: cp.currentActivity ?? `本地 Host 正在项目 ${cp.projectName} 中执行工具调用...`,
         nextActionHint: cp.autoSend
-          ? '本地工具完成后将自动把结果发回 Gemini 进入下一轮。'
-          : '本地工具完成后将停在「待确认发送」提醒你把结果发回 Gemini。',
+          ? '本地工具或并行子代理完成后将自动把结果发回 Gemini 进入下一轮。'
+          : '当前批次完成后将停在「待确认发送」提醒你把结果发回 Gemini。',
         showElapsedTimer: true,
         elapsedPrefix: '已执行',
         phaseStartedAtMs,
@@ -325,16 +401,20 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         badge,
       };
 
-    case 'APPROVAL':
+    case 'APPROVAL': {
+      const srcPrefix = cp.pendingApproval?.sourceSubagentId
+        ? `[子代理 ${cp.pendingApproval.sourceSubagentId}] `
+        : '';
       return {
         actor: 'need_user',
         actorLabel: '需要你介入 · 安全审批',
         isAnimating: false,
         headline,
-        activityLine:
+        activityLine: `${srcPrefix}${
           cp.pendingApproval?.preview.summary ??
           cp.currentActivity ??
-          'Gemini 请求执行写入或命令操作，等待你的单次授权',
+          'Gemini 请求执行写入或命令操作，等待你的单次授权'
+        }`,
         nextActionHint: '请查看下方审批卡片（可展开预览 Diff/命令），点击「允许一次」或「拒绝」继续。',
         showElapsedTimer: true,
         elapsedPrefix: '已等待确认',
@@ -342,6 +422,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         roundSteps,
         badge,
       };
+    }
 
     case 'SEND_RESULT': {
       const isInitialTask = cp.round === 1 && cp.operations.length === 0;
@@ -415,10 +496,10 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
     case 'STOPPING':
       return {
         actor: 'busy_local',
-        actorLabel: '正在停止 · 回收本地进程',
+        actorLabel: '正在停止 · 回收本地进程与子代理',
         isAnimating: true,
         headline,
-        activityLine: '正在终止运行中的本地子进程并注销临时审批令牌...',
+        activityLine: '正在终止运行中的子代理、本地子进程并注销临时审批令牌...',
         nextActionHint: '请稍候，清理完成后将安全停止。',
         showElapsedTimer: true,
         elapsedPrefix: '已耗时',

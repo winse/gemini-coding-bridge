@@ -19,6 +19,9 @@ import {
 import { deriveBadgeForCheckpoint } from '../src/sidepanel/feedback-model';
 import { IndexedDbCheckpointStore } from '../src/storage/indexeddb';
 import { loadPreferences, savePreferences } from '../src/storage/preferences';
+import { SubagentOrchestrator } from '../src/subagent/orchestrator';
+import { DEFAULT_WORKER_CONCURRENCY } from '../src/subagent/roles';
+import { ManagedWorkerTabPool } from '../src/subagent/tab-pool';
 
 export function isTrustedGeminiTabSender(sender: chrome.runtime.MessageSender): sender is chrome.runtime.MessageSender & {
   tab: chrome.tabs.Tab & { id: number };
@@ -36,7 +39,7 @@ export function isTrustedGeminiTabSender(sender: chrome.runtime.MessageSender): 
 }
 
 /**
- * Verifies sender is a privileged extension page (`sidepanel.html` or `setup.html`)
+ * Verifies sender is a privileged extension page (`workbench.html`, `sidepanel.html`, `setup.html`, `activity.html`)
  * served from `chrome-extension://<our-id>/`, blocking content scripts on external webpages.
  */
 export function isTrustedExtensionUiSender(sender: chrome.runtime.MessageSender): boolean {
@@ -52,12 +55,21 @@ class TabMessagingAdapter implements PlatformAdapter {
   private boundTabId: number | null = null;
   private readonly listeners = new Set<(event: AdapterEvent) => void>();
 
+  constructor(private readonly excludedWorkerTabIds?: ReadonlySet<number>) {}
+
   setTargetTab(tabId: number | null): void {
     this.boundTabId = tabId;
   }
 
+  getTargetTab(): number | null {
+    return this.boundTabId;
+  }
+
   dispatchFromTrustedTab(tabId: number, senderDocumentId: string | undefined, event: AdapterEvent): void {
     if (this.boundTabId !== null && tabId !== this.boundTabId) {
+      return;
+    }
+    if (this.boundTabId === null && this.excludedWorkerTabIds?.has(tabId)) {
       return;
     }
     const patchedSnapshot: ConversationSnapshot = senderDocumentId
@@ -135,20 +147,41 @@ class TabMessagingAdapter implements PlatformAdapter {
     if (this.boundTabId !== null) {
       return this.boundTabId;
     }
+    const isEligibleRootTab = (id: number | undefined): id is number =>
+      typeof id === 'number' && !this.excludedWorkerTabIds?.has(id);
+
     const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
     const active = activeTabs.find(
-      (t) => typeof t.id === 'number' && (t.url ?? '').startsWith('https://gemini.google.com/'),
+      (t) => isEligibleRootTab(t.id) && (t.url ?? '').startsWith('https://gemini.google.com/'),
     );
-    if (active && typeof active.id === 'number') {
+    if (active && isEligibleRootTab(active.id)) {
       return active.id;
     }
     const anyGemini = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
-    const fallback = anyGemini.find((t) => typeof t.id === 'number');
-    if (fallback && typeof fallback.id === 'number') {
+    const fallback = anyGemini.find((t) => isEligibleRootTab(t.id));
+    if (fallback && isEligibleRootTab(fallback.id)) {
       return fallback.id;
     }
     throw new Error('未找到已打开的 https://gemini.google.com 通道标签页，请点击右上角「Gemini 通道」打开');
   }
+}
+
+async function waitForGeminiWorkerTabReady(
+  adapter: TabMessagingAdapter,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = 'Gemini 工作标签页尚未就绪';
+  while (Date.now() < deadline) {
+    try {
+      await adapter.snapshot();
+      return;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+  throw new Error(`初始化后台子代理 Gemini 标签页超时：${lastErr}`);
 }
 
 export default defineBackground({
@@ -158,7 +191,6 @@ export default defineBackground({
       chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
     }
 
-    // Automatically open the One-Page Setup & Registration Wizard upon first extension install
     chrome.runtime.onInstalled.addListener((details) => {
       if (details.reason === 'install') {
         chrome.tabs
@@ -170,8 +202,103 @@ export default defineBackground({
     const transport = new NativeTransport();
     const hostClient = new NativeHostClient(transport);
     const store = new IndexedDbCheckpointStore();
-    const tabAdapter = new TabMessagingAdapter();
+
+    // Registry of background subagent worker tabs (`tabId -> TabMessagingAdapter`)
+    // strictly isolated from the Root conversation tab!
+    const workerAdaptersByTabId = new Map<number, TabMessagingAdapter>();
+    let workerTabGroupId: number | undefined;
+
+    const workerTabIdSet: ReadonlySet<number> = {
+      has: (id: number) => workerAdaptersByTabId.has(id),
+      get size() {
+        return workerAdaptersByTabId.size;
+      },
+      [Symbol.iterator]: () => workerAdaptersByTabId.keys(),
+      entries: () => {
+        throw new Error('Not implemented');
+      },
+      keys: () => workerAdaptersByTabId.keys(),
+      values: () => workerAdaptersByTabId.keys(),
+      forEach: (cb) => workerAdaptersByTabId.forEach((_v, k) => cb(k, k, workerTabIdSet)),
+    };
+
+    const tabAdapter = new TabMessagingAdapter(workerTabIdSet);
     const runtime = new AgentRuntime(tabAdapter, hostClient, store);
+
+    const workerPool = new ManagedWorkerTabPool(
+      async () => {
+        const createdTab = await chrome.tabs.create({
+          url: 'https://gemini.google.com/app',
+          active: false,
+        });
+        const workerTabId = createdTab.id;
+        if (typeof workerTabId !== 'number') {
+          throw new Error('无法创建后台 Gemini 工作标签页');
+        }
+
+        // Group background worker tabs tidily together when Chrome supports tabs.group
+        if (typeof chrome.tabs?.group === 'function') {
+          try {
+            workerTabGroupId = await chrome.tabs.group(
+              workerTabGroupId !== undefined
+                ? { tabIds: [workerTabId], groupId: workerTabGroupId }
+                : { tabIds: [workerTabId] },
+            );
+          } catch {
+            workerTabGroupId = undefined;
+          }
+        }
+
+        const workerAdapter = new TabMessagingAdapter();
+        workerAdapter.setTargetTab(workerTabId);
+        workerAdaptersByTabId.set(workerTabId, workerAdapter);
+
+        try {
+          await waitForGeminiWorkerTabReady(workerAdapter);
+        } catch (err) {
+          workerAdaptersByTabId.delete(workerTabId);
+          await chrome.tabs.remove(workerTabId).catch(() => undefined);
+          throw err;
+        }
+
+        return {
+          tabId: workerTabId,
+          adapter: workerAdapter,
+          destroy: async () => {
+            workerAdaptersByTabId.delete(workerTabId);
+            if (workerAdaptersByTabId.size === 0) {
+              workerTabGroupId = undefined;
+            }
+            await chrome.tabs.remove(workerTabId).catch(() => undefined);
+          },
+        };
+      },
+      DEFAULT_WORKER_CONCURRENCY,
+      () => {
+        runtime.syncSubagentSnapshot();
+      },
+    );
+
+    void loadPreferences().then((prefs) => {
+      workerPool.setMaxConcurrency(prefs.maxConcurrentWorkers ?? DEFAULT_WORKER_CONCURRENCY);
+    });
+
+    const orchestrator = new SubagentOrchestrator(hostClient, workerPool, {
+      onStateChanged: () => {
+        runtime.syncSubagentSnapshot();
+      },
+      pushRootMailbox: (notification) => {
+        runtime.pushMailboxNotification(notification);
+      },
+    });
+    runtime.attachOrchestrator(orchestrator);
+
+    chrome.tabs.onRemoved?.addListener((closedTabId) => {
+      workerAdaptersByTabId.delete(closedTabId);
+      if (workerAdaptersByTabId.size === 0) {
+        workerTabGroupId = undefined;
+      }
+    });
 
     let hostConnected = false;
     let hostError: string | null = null;
@@ -282,7 +409,12 @@ export default defineBackground({
           return false;
         }
         const msg = raw as ContentToBackgroundMessage;
-        tabAdapter.dispatchFromTrustedTab(sender.tab.id, sender.documentId, msg.event);
+        const workerTarget = workerAdaptersByTabId.get(sender.tab.id);
+        if (workerTarget) {
+          workerTarget.dispatchFromTrustedTab(sender.tab.id, sender.documentId, msg.event);
+        } else {
+          tabAdapter.dispatchFromTrustedTab(sender.tab.id, sender.documentId, msg.event);
+        }
         return false;
       }
 
@@ -317,8 +449,11 @@ export default defineBackground({
               }
               case 'focusGeminiTab': {
                 const geminiTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
-                if (geminiTabs[0]?.id !== undefined) {
-                  await chrome.tabs.update(geminiTabs[0].id, { active: true });
+                const rootTab = geminiTabs.find(
+                  (t) => typeof t.id === 'number' && !workerAdaptersByTabId.has(t.id),
+                );
+                if (rootTab?.id !== undefined) {
+                  await chrome.tabs.update(rootTab.id, { active: true });
                 } else {
                   await chrome.tabs.create({ url: 'https://gemini.google.com/app' });
                 }
@@ -327,6 +462,31 @@ export default defineBackground({
               }
               case 'enqueueSteering': {
                 await runtime.enqueueSteering(msg.instruction);
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'steerSubagent': {
+                await runtime.steerSubagent(msg.subagentId, msg.instruction);
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'stopSubagent': {
+                await runtime.stopSubagent(msg.subagentId);
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'applySubagentWorktree': {
+                const appliedFiles = await runtime.applySubagentWorktree(msg.subagentId);
+                sendResponse({ ok: true, appliedFiles, state: await buildDashboardState() });
+                break;
+              }
+              case 'discardSubagentWorktree': {
+                await runtime.discardSubagentWorktree(msg.subagentId);
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'stopBackgroundJob': {
+                await runtime.stopBackgroundJob(msg.jobId);
                 sendResponse({ ok: true, state: await buildDashboardState() });
                 break;
               }
@@ -388,6 +548,7 @@ export default defineBackground({
               }
               case 'updatePreferences': {
                 const updated = await savePreferences(msg.patch);
+                workerPool.setMaxConcurrency(updated.maxConcurrentWorkers ?? DEFAULT_WORKER_CONCURRENCY);
                 await runtime.setPreferences({
                   mode: updated.mode,
                   autoSend: updated.autoSend,
@@ -399,9 +560,10 @@ export default defineBackground({
               }
               case 'startTask': {
                 const prefs = await loadPreferences();
+                workerPool.setMaxConcurrency(prefs.maxConcurrentWorkers ?? DEFAULT_WORKER_CONCURRENCY);
                 const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId;
                 if (!wsId) {
-                  throw new Error('请先点击「切换项目」选择并授权一个本地项目目录');
+                  throw new Error('请先点击「+ 授权」选择并授权一个本地项目目录');
                 }
                 tabAdapter.setTargetTab(null);
                 const tabId = await tabAdapter.resolveActiveOrBoundGeminiTab();
