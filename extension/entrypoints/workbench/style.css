@@ -1025,3 +1025,346 @@ body,
   font-size: 12px;
   box-shadow: var(--shadow-float);
 }
+
+/* V3 SUBAGENT GROUP CARDS & FLEET INSPECTOR (Calm, neutral-light Codex / Antigravity aesthetic) */
+.wb-dot.dot-running {
+  background: var(--accent-dot);
+}
+
+.wb-dot.dot-ok {
+  background: var(--ok);
+}
+
+.wb-dot.dot-warn {
+  background: var(--warn);
+}
+
+.wb-dot.dot-err {
+  background: var(--err);
+}
+
+.wb-session-subitem {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  border-radius: var(--radius-sm);
+  padding: 5px 10px 5px 20px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.wb-session-subitem:hover {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.wb-session-subitem.active {
+  background: var(--bg-active);
+  color: var(--text-main);
+  font-weight: 500;
+}
+
+.wb-session-subname {
+  font-family: var(--font-code);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-subagent-group {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+.wb-subagent-group-head {
+  width: 100%;
+  border: none;
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  padding: 9px 13px;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.wb-subagent-group-head:hover {
+  background: var(--bg-hover);
+}
+
+.wb-subagent-head-left,
+.wb-subagent-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wb-subagent-chevron {
+  color: var(--text-sub);
+  font-size: 11px;
+}
+
+.wb-subagent-group-title {
+  font-weight: 550;
+  color: var(--text-main);
+}
+
+.wb-subagent-rows {
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-subagent-row {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  padding: 10px 13px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: background 0.12s ease;
+}
+
+.wb-subagent-row:last-child {
+  border-bottom: none;
+}
+
+.wb-subagent-row:hover {
+  background: var(--bg-inspector);
+}
+
+.wb-subagent-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-subagent-row-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.wb-subagent-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.wb-role-tag {
+  font-family: var(--font-code);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-sub);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.wb-subagent-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-subagent-handle {
+  font-family: var(--font-code);
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.wb-subagent-row-sub {
+  font-size: 12px;
+  color: var(--text-sub);
+  padding-left: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-status-tag {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-sub);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.wb-status-tag.active {
+  background: var(--bg-surface);
+  color: var(--text-main);
+  border-color: var(--border-strong);
+}
+
+.wb-status-tag.ok {
+  color: var(--ok);
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+}
+
+.wb-status-tag.warn {
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.wb-status-tag.err {
+  color: var(--err);
+  background: var(--err-bg);
+  border-color: var(--err-border);
+}
+
+/* RIGHT FLEET INSPECTOR CARDS */
+.wb-right-tabs {
+  overflow-x: auto;
+}
+
+.wb-rtab {
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+
+.wb-fleet-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 11px 12px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wb-fleet-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wb-fleet-metric {
+  font-size: 11.5px;
+  color: var(--text-body);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 3px 8px;
+}
+
+.wb-fleet-sub-card {
+  width: 100%;
+  text-align: left;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.wb-fleet-sub-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+}
+
+.wb-fleet-sub-card .wb-subagent-row-sub {
+  padding-left: 0;
+}
+
+.wb-subagent-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wb-subagent-activity-line {
+  font-size: 12px;
+  color: var(--text-body);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+  padding: 6px 9px;
+}
+
+.wb-subagent-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.wb-subagent-log-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-body);
+}
+
+.wb-subagent-log-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-subagent-steer-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 6px 8px;
+  box-shadow: var(--shadow-card);
+}
+
+.wb-subagent-steer-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.wb-subagent-steer-input::placeholder {
+  color: var(--text-dim);
+}
