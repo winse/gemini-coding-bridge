@@ -26,11 +26,23 @@ export interface TrackedOperation {
 }
 
 export interface ActivityLogEntry {
+  id?: string;
   timestampMs: number;
   round: number;
   kind: 'info' | 'tool' | 'approval' | 'error' | 'protocol';
   summary: string;
   detail?: string;
+  toolName?: string;
+  status?: 'ok' | 'error' | 'pending' | 'rejected';
+  durationMs?: number;
+  exitCode?: number | null;
+  commandLine?: string;
+  targetPaths?: string[];
+  argsJson?: string;
+  stdout?: string;
+  stderr?: string;
+  diff?: string;
+  rawOutputJson?: string;
 }
 
 export interface TaskCheckpoint {
@@ -56,6 +68,8 @@ export interface TaskCheckpoint {
   } | null;
   activeJobId: string | null;
   operations: TrackedOperation[];
+  currentActivity?: string | null;
+  phaseStartedAtMs?: number;
   recentSummary: string;
   modifiedFiles: string[];
   testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
@@ -77,6 +91,10 @@ const DB_NAME = 'gcb_agent_db_v1';
 const STORE_NAME = 'checkpoints';
 const META_KEY_LATEST = '__latest_session_id__';
 
+/**
+ * IndexedDB checkpoint storage (SPEC 2.2 & 9.2).
+ * Persists agent state across MV3 Service Worker hibernation without backing up full source files.
+ */
 export class IndexedDbCheckpointStore implements CheckpointStore {
   private dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -98,6 +116,7 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
 
   async saveCheckpoint(cp: TaskCheckpoint): Promise<void> {
     const db = await this.openDb();
+    // Bound stored log entries to 60 items so IndexedDB stays tiny
     const bounded: TaskCheckpoint = {
       ...cp,
       logs: cp.logs.slice(-60),

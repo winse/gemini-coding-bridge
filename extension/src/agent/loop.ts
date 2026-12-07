@@ -1,5 +1,7 @@
 import { AdapterEvent, ConversationBinding, PlatformAdapter } from '../adapter/types';
 import { PermissionMode, ToolClient, ToolPreviewInfo } from '../native/client';
+import { extractCommandLineFromArgs, extractTargetPathsFromArgs } from '../activity/model';
+import { describeToolCallActivity } from '../sidepanel/feedback-model';
 import { NativeRpcError } from '../native/transport';
 import { encodeResultsEnvelope } from '../protocol/encoder';
 import { parseGcbMessage } from '../protocol/parser';
@@ -100,6 +102,8 @@ export class AgentRuntime {
   setUiPanelConnected(connected: boolean): void {
     this.uiPanelConnected = connected;
     if (!connected && this.current) {
+      // SPEC 3.3: Closing Side Panel allows current approved operation to complete,
+      // but prevents auto-sending the next round until reopened and re-confirmed.
       this.pauseRequested = true;
       this.appendLog('info', 'Side Panel 已关闭：当前批准操作完成后将暂停发送下一轮');
       void this.persistAndEmit();
@@ -131,6 +135,7 @@ export class AgentRuntime {
       return this.current;
     }
 
+    // Reconcile any IN_FLIGHT operations with Host authoritative journal (SPEC 9.2 & 10.2)
     let foundUnknown = false;
     for (const op of this.current.operations) {
       if (op.status === 'IN_FLIGHT') {
@@ -238,6 +243,8 @@ export class AgentRuntime {
       pendingApproval: null,
       activeJobId: null,
       operations: [],
+      currentActivity: '初始任务提示词已生成，等待确认发送到 Gemini',
+      phaseStartedAtMs: Date.now(),
       recentSummary: '已初始化任务与会话基线',
       modifiedFiles: [],
       testStatus: 'not_run',
@@ -294,6 +301,7 @@ export class AgentRuntime {
       return;
     }
 
+    // Check if sending from /app upgraded URL immediately to /app/<id>
     const postSendSnap = await this.adapter.snapshot();
     if (wasNewConversation && postSendSnap.conversationKey !== 'conv:new') {
       cp.binding.conversationKey = postSendSnap.conversationKey;
@@ -308,6 +316,8 @@ export class AgentRuntime {
     cp.pauseReason = null;
     cp.aiQuestion = null;
     cp.state = 'WAIT_AI';
+    cp.phaseStartedAtMs = Date.now();
+    cp.currentActivity = `已提交第 ${cp.round} 轮上下文，正在等待 Gemini 网页端回复...`;
     this.appendLog('protocol', `已提交第 ${cp.round} 轮消息 (${cp.requestId})，等待 Gemini 回复`);
     await this.persistAndEmit();
     this.armAiTimeout();
@@ -328,6 +338,8 @@ export class AgentRuntime {
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextReq;
     cp.state = 'SEND_RESULT';
+    cp.phaseStartedAtMs = Date.now();
+    cp.currentActivity = '已生成协议格式提醒消息，等待确认发送到 Gemini';
     cp.pauseReason = '已生成协议格式提醒，请确认发送';
     await this.persistAndEmit();
   }
@@ -375,6 +387,8 @@ export class AgentRuntime {
     }
 
     this.current.state = 'WAIT_AI';
+    this.current.phaseStartedAtMs = Date.now();
+    this.current.currentActivity = `继续监听第 ${this.current.round} 轮 Gemini 回复...`;
     this.current.pauseReason = null;
     await this.persistAndEmit();
     this.armAiTimeout();
@@ -509,6 +523,8 @@ export class AgentRuntime {
     if (!this.current) return;
     const cp = this.current;
     cp.state = 'PARSE';
+    cp.phaseStartedAtMs = Date.now();
+    cp.currentActivity = '已收到 Gemini 完整回复，正在解析工具调用指令...';
     await this.persistAndEmit();
 
     const parsed = parseGcbMessage(
@@ -549,6 +565,8 @@ export class AgentRuntime {
     }
 
     if (env.type === 'done') {
+      // CRITICAL (SPEC 6.1): Reconcile modified files & test status from Host authoritative records,
+      // never trusting AI's self-reported test status!
       try {
         const exported = await this.host.exportLogs(cp.sessionId);
         if (exported.session) {
@@ -556,11 +574,13 @@ export class AgentRuntime {
           cp.testStatus = this.normalizeTestStatus(exported.session.lastTestStatus);
         }
       } catch {
-        // Keep tracked local status
+        // Keep tracked local status if export unavailable
       }
       cp.finalSummary = env.summary;
       cp.recentSummary = `任务完成 · 修改 ${cp.modifiedFiles.length} 个文件`;
       cp.state = 'COMPLETED';
+      cp.phaseStartedAtMs = Date.now();
+      cp.currentActivity = env.summary;
       cp.pauseReason = null;
       this.appendLog('info', `任务完成：${env.summary}`);
       await this.host.closeSession(cp.sessionId).catch(() => undefined);
@@ -568,6 +588,7 @@ export class AgentRuntime {
       return;
     }
 
+    // env.type === 'calls'
     const depConflict = detectSameRoundPathDependency(env.calls);
     if (depConflict) {
       const conflictResults: ToolResultItem[] = env.calls.map((c) => ({
@@ -603,8 +624,11 @@ export class AgentRuntime {
     const sequentialCalls = calls.filter((c) => !READ_ONLY_TOOLS.has(c.name));
 
     cp.state = 'EXECUTE';
+    cp.phaseStartedAtMs = Date.now();
+    cp.currentActivity = readCalls[0] ? describeToolCallActivity(readCalls[0]) : (sequentialCalls[0] ? describeToolCallActivity(sequentialCalls[0]) : '正在执行本地工具...');
     await this.persistAndEmit();
 
+    // 1. Run read-only calls with bounded concurrency (max 2)
     for (let i = 0; i < readCalls.length; i += READ_ONLY_CONCURRENCY) {
       if (this.stopRequested) return;
       const chunk = readCalls.slice(i, i + READ_ONLY_CONCURRENCY);
@@ -641,6 +665,7 @@ export class AgentRuntime {
       await this.persistAndEmit();
     }
 
+    // 2. Run mutating and job-control calls sequentially in declared order
     for (const call of sequentialCalls) {
       if (this.stopRequested) return;
       const opId = computeOperationId(cp.sessionId, cp.round, assistantMessageKey, call.id);
@@ -670,6 +695,8 @@ export class AgentRuntime {
 
         if (preview.requiresApproval) {
           cp.state = 'APPROVAL';
+          cp.phaseStartedAtMs = Date.now();
+          cp.currentActivity = `等待你审批：${preview.summary}`;
           cp.pendingApproval = {
             callId: call.id,
             operationId: opId,
@@ -677,7 +704,14 @@ export class AgentRuntime {
             args: call.args,
             preview,
           };
-          this.appendLog('approval', `等待用户批准：${preview.summary}`, preview.diff ?? preview.command);
+          this.appendLog('approval', `等待用户批准：${preview.summary}`, preview.diff ?? preview.command, {
+            toolName: call.name,
+            status: 'pending',
+            commandLine: preview.command ?? extractCommandLineFromArgs(call.args),
+            targetPaths: preview.files?.length ? preview.files.map((f) => typeof f === 'string' ? f : String((f as { path?: unknown }).path ?? '')).filter(Boolean) : extractTargetPathsFromArgs(call.args),
+            argsJson: JSON.stringify(call.args, null, 2),
+            diff: preview.diff,
+          });
           await this.persistAndEmit();
 
           const decision = await this.waitForUserApproval();
@@ -722,15 +756,18 @@ export class AgentRuntime {
       }
 
       cp.state = 'EXECUTE';
+      cp.phaseStartedAtMs = Date.now();
+      const callDesc = describeToolCallActivity(call);
+      cp.currentActivity = callDesc;
       const tracked: TrackedOperation = {
         operationId: opId,
         callId: call.id,
         toolName: call.name,
         status: 'IN_FLIGHT',
-        summary: call.name,
+        summary: callDesc,
       };
       cp.operations.push(tracked);
-      await this.persistAndEmit();
+      await this.persistAndEmit(); // Persist IN_FLIGHT BEFORE side-effecting RPC!
 
       const resultItem = await this.invokeSingleCall(call, opId, approvalId);
       if (this.stopRequested) return;
@@ -813,6 +850,11 @@ export class AgentRuntime {
     }
     const cp = this.current;
 
+    const startedAtMs = Date.now();
+    const targetPaths = extractTargetPathsFromArgs(call.args);
+    const commandLine = extractCommandLineFromArgs(call.args);
+    const argsJson = JSON.stringify(call.args, null, 2).slice(0, 4000);
+
     try {
       let data = await this.host.callTool({
         sessionId: cp.sessionId,
@@ -823,6 +865,8 @@ export class AgentRuntime {
         approvalId,
       });
 
+      // If run_command exceeded short UI threshold and returned running:true + jobId,
+      // poll the SAME jobId until completion before sealing the round result (SPEC 8.2 & 14.1)!
       if (call.name === 'run_command' && data.running === true && typeof data.jobId === 'string') {
         data = await this.drainRunningJobToCompletion(
           data.jobId,
@@ -833,10 +877,32 @@ export class AgentRuntime {
         );
       }
 
+      const durationMs =
+        typeof data.durationMs === 'number' ? data.durationMs : Date.now() - startedAtMs;
+      const exitCode = typeof data.exitCode === 'number' ? data.exitCode : null;
+      const stdout = typeof data.stdout === 'string' ? data.stdout.slice(0, 8000) : undefined;
+      const stderr = typeof data.stderr === 'string' ? data.stderr.slice(0, 8000) : undefined;
+      const diff = typeof data.diff === 'string' ? data.diff.slice(0, 8000) : undefined;
+      const rawOutputJson = JSON.stringify(data, null, 2).slice(0, 6000);
+      const isCmdFailed = exitCode !== null && exitCode !== 0;
+
       this.appendLog(
         'tool',
-        `${call.name} 完成`,
-        JSON.stringify(data).slice(0, 1200),
+        `${describeToolCallActivity(call).replace(/^正在/, '')}`,
+        rawOutputJson.slice(0, 1200),
+        {
+          toolName: call.name,
+          status: isCmdFailed ? 'error' : 'ok',
+          durationMs,
+          exitCode,
+          commandLine,
+          targetPaths,
+          argsJson,
+          stdout,
+          stderr,
+          diff,
+          rawOutputJson,
+        },
       );
 
       return {
@@ -845,8 +911,18 @@ export class AgentRuntime {
         data,
       };
     } catch (err) {
+      const durationMs = Date.now() - startedAtMs;
       const protoErr = this.toProtocolError(err);
-      this.appendLog('error', `${call.name} 失败 [${protoErr.code}]：${protoErr.message}`);
+      this.appendLog('error', `${call.name} 失败 [${protoErr.code}]：${protoErr.message}`, protoErr.message, {
+        toolName: call.name,
+        status: 'error',
+        durationMs,
+        commandLine,
+        targetPaths,
+        argsJson,
+        stderr: protoErr.message,
+        rawOutputJson: JSON.stringify(protoErr, null, 2),
+      });
       return {
         id: call.id,
         ok: false,
@@ -956,12 +1032,14 @@ export class AgentRuntime {
     }
 
     cp.state = 'SEND_RESULT';
+    cp.phaseStartedAtMs = Date.now();
+    cp.currentActivity = `第 ${cp.round} 轮本地工具已完成（${summaryLine}），等待确认发送至 Gemini`;
     await this.persistAndEmit();
 
     if (cp.autoSend) {
       await this.confirmAndSendPending();
     } else {
-      cp.pauseReason = `第 ${cp.round} 轮执行完毕，待确认回传结果至 Gemini`;
+      cp.pauseReason = `第 ${cp.round} 轮执行完毕（${summaryLine}），未开启自动回传，待你确认发送至 Gemini`;
       await this.persistAndEmit();
     }
   }
@@ -1016,6 +1094,8 @@ export class AgentRuntime {
     this.clearAiTimer();
     if (!this.current) return;
     this.current.state = 'PAUSED';
+    this.current.phaseStartedAtMs = Date.now();
+    this.current.currentActivity = reason;
     this.current.pauseReason = reason;
     await this.persistAndEmit();
   }
@@ -1024,14 +1104,17 @@ export class AgentRuntime {
     kind: ActivityLogEntry['kind'],
     summary: string,
     detail?: string,
+    extra?: Partial<ActivityLogEntry>,
   ): void {
     if (!this.current) return;
     this.current.logs.push({
+      id: `log-${Date.now().toString(36)}-${this.current.logs.length + 1}`,
       timestampMs: Date.now(),
       round: this.current.round,
       kind,
       summary,
       detail,
+      ...extra,
     });
   }
 

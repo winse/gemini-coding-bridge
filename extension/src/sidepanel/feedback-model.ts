@@ -1,0 +1,460 @@
+import { ToolCallItem } from '../protocol/schemas';
+import { BridgeDashboardState } from '../runtime-messages';
+import { AgentStateName, TaskCheckpoint } from '../storage/indexeddb';
+
+export type TurnActorKind = 'busy_ai' | 'busy_local' | 'need_user' | 'done' | 'idle';
+
+export type RoundStepStatus = 'done' | 'active' | 'waiting_user' | 'pending' | 'skipped';
+
+export interface RoundProgressStep {
+  key: 'ai' | 'approve' | 'exec' | 'reply';
+  label: string;
+  status: RoundStepStatus;
+}
+
+export interface ActionBadgeSpec {
+  text: string;
+  color: string;
+}
+
+export interface TurnFeedbackModel {
+  actor: TurnActorKind;
+  /** Short unmistakable ownership pill: e.g. "自动进行中 · 无需操作" vs "需要你介入" */
+  actorLabel: string;
+  /** Whether the dot should pulse to signal live work is in progress */
+  isAnimating: boolean;
+  /** Main one-line status headline (compatible with existing status-headline assertions) */
+  headline: string;
+  /** Exact current activity or reason it stopped */
+  activityLine: string;
+  /** Direct, unambiguous instruction on whether user needs to act and what to click */
+  nextActionHint: string;
+  /** Whether to show live ticking elapsed timer from phaseStartedAtMs */
+  showElapsedTimer: boolean;
+  elapsedPrefix: string;
+  phaseStartedAtMs: number | null;
+  /** 4-step micro-progress bar within the current round */
+  roundSteps: RoundProgressStep[];
+  /** Toolbar icon badge so user notices required intervention even while focused on Gemini Web */
+  badge: ActionBadgeSpec;
+}
+
+/**
+ * Produces a concise, human-readable description of a specific tool call in progress.
+ */
+export function describeToolCallActivity(call: ToolCallItem): string {
+  switch (call.name) {
+    case 'read_files': {
+      const files = Array.isArray(call.args.files)
+        ? (call.args.files as Array<{ path?: string }>)
+        : [];
+      const first = files[0]?.path;
+      if (files.length > 1 && first) {
+        return `正在读取 ${first} 等 ${files.length} 个文件`;
+      }
+      if (first) {
+        return `正在读取文件 ${first}`;
+      }
+      return '正在读取项目文件';
+    }
+    case 'project_info':
+      return '正在读取项目基础信息与技术栈摘要';
+    case 'search':
+      return `正在搜索代码：${String(call.args.query ?? '').slice(0, 40) || '项目检索'}`;
+    case 'list_files':
+      return `正在列出目录：${String(call.args.path ?? '.')}`;
+    case 'edit_files': {
+      const edits = Array.isArray(call.args.edits)
+        ? (call.args.edits as Array<{ path?: string }>)
+        : [];
+      const first = edits[0]?.path;
+      return first
+        ? `正在写入修改：${first}${edits.length > 1 ? ` 等 ${edits.length} 个文件` : ''}`
+        : '正在应用代码修改';
+    }
+    case 'write_file':
+      return `正在写入文件：${String(call.args.path ?? '')}`;
+    case 'run_command':
+    case 'start_job': {
+      const program = String(call.args.program ?? '').trim();
+      const args = Array.isArray(call.args.args)
+        ? (call.args.args as unknown[]).map(String).join(' ')
+        : '';
+      const cmdPreview = `${program} ${args}`.trim() || String(call.args.script ?? '').trim();
+      return `正在执行本地命令：${cmdPreview.slice(0, 64)}`;
+    }
+    case 'poll_job':
+      return `正在等待后台命令输出 (${String(call.args.jobId ?? '')})`;
+    case 'stop_job':
+      return '正在停止运行中的本地进程';
+    default:
+      return `正在执行本地工具：${call.name}`;
+  }
+}
+
+export function formatElapsedDuration(elapsedMs: number): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}m ${secs.toString().padStart(2, '0')}s`;
+}
+
+export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadgeSpec {
+  if (!cp || cp.state === 'IDLE') {
+    return { text: '', color: '#6c7589' };
+  }
+  switch (cp.state) {
+    case 'APPROVAL':
+      return { text: '审批', color: '#f0a830' };
+    case 'SEND_RESULT':
+      return { text: '待发', color: '#f0a830' };
+    case 'PAUSED':
+    case 'FAILED':
+      return { text: '介入', color: '#eb5757' };
+    case 'WAIT_AI':
+    case 'BINDING':
+    case 'PARSE':
+    case 'EXECUTE':
+    case 'CHECKPOINT':
+    case 'STOPPING':
+      return { text: '···', color: '#4f7cff' };
+    case 'COMPLETED':
+      return { text: '✓', color: '#28c780' };
+  }
+}
+
+const STATE_HEADLINES: Record<AgentStateName, string> = {
+  IDLE: '空闲待命',
+  BINDING: '正在绑定会话',
+  WAIT_AI: '等待 Gemini 回复',
+  PARSE: '正在校验协议',
+  APPROVAL: '等待你的审批',
+  EXECUTE: '正在执行本地工具',
+  CHECKPOINT: '保存检查点',
+  SEND_RESULT: '待你确认发送',
+  PAUSED: '已暂停 · 等待你介入',
+  STOPPING: '正在停止并回收进程',
+  COMPLETED: '任务已完成',
+  FAILED: '执行失败 · 需要处理',
+};
+
+function buildRoundSteps(cp: TaskCheckpoint | null): RoundProgressStep[] {
+  const base: RoundProgressStep[] = [
+    { key: 'ai', label: 'AI 思考', status: 'pending' },
+    { key: 'approve', label: '安全审批', status: 'pending' },
+    { key: 'exec', label: '本地执行', status: 'pending' },
+    { key: 'reply', label: '回传继续', status: 'pending' },
+  ];
+  if (!cp || cp.state === 'IDLE') {
+    return base;
+  }
+
+  switch (cp.state) {
+    case 'BINDING':
+    case 'WAIT_AI':
+      return [
+        { key: 'ai', label: 'AI 思考', status: 'active' },
+        { key: 'approve', label: '安全审批', status: 'pending' },
+        { key: 'exec', label: '本地执行', status: 'pending' },
+        { key: 'reply', label: '回传继续', status: 'pending' },
+      ];
+    case 'PARSE':
+      return [
+        { key: 'ai', label: 'AI 思考', status: 'done' },
+        { key: 'approve', label: '安全审批', status: 'active' },
+        { key: 'exec', label: '本地执行', status: 'pending' },
+        { key: 'reply', label: '回传继续', status: 'pending' },
+      ];
+    case 'APPROVAL':
+      return [
+        { key: 'ai', label: 'AI 思考', status: 'done' },
+        { key: 'approve', label: '安全审批', status: 'waiting_user' },
+        { key: 'exec', label: '本地执行', status: 'pending' },
+        { key: 'reply', label: '回传继续', status: 'pending' },
+      ];
+    case 'EXECUTE':
+    case 'CHECKPOINT':
+      return [
+        { key: 'ai', label: 'AI 思考', status: 'done' },
+        { key: 'approve', label: '安全审批', status: 'done' },
+        { key: 'exec', label: '本地执行', status: 'active' },
+        { key: 'reply', label: '回传继续', status: 'pending' },
+      ];
+    case 'SEND_RESULT':
+      return [
+        { key: 'ai', label: 'AI 思考', status: cp.round === 1 && cp.operations.length === 0 ? 'pending' : 'done' },
+        { key: 'approve', label: '安全审批', status: cp.round === 1 && cp.operations.length === 0 ? 'skipped' : 'done' },
+        { key: 'exec', label: '本地执行', status: cp.round === 1 && cp.operations.length === 0 ? 'skipped' : 'done' },
+        { key: 'reply', label: '回传继续', status: 'waiting_user' },
+      ];
+    case 'PAUSED':
+    case 'FAILED':
+      if (cp.pendingOutboundText) {
+        return [
+          { key: 'ai', label: 'AI 思考', status: 'done' },
+          { key: 'approve', label: '安全审批', status: 'done' },
+          { key: 'exec', label: '本地执行', status: 'done' },
+          { key: 'reply', label: '回传继续', status: 'waiting_user' },
+        ];
+      }
+      return [
+        { key: 'ai', label: 'AI 思考', status: 'waiting_user' },
+        { key: 'approve', label: '安全审批', status: 'pending' },
+        { key: 'exec', label: '本地执行', status: 'pending' },
+        { key: 'reply', label: '回传继续', status: 'pending' },
+      ];
+    case 'STOPPING':
+      return [
+        { key: 'ai', label: 'AI 思考', status: 'done' },
+        { key: 'approve', label: '安全审批', status: 'done' },
+        { key: 'exec', label: '本地执行', status: 'active' },
+        { key: 'reply', label: '回传继续', status: 'pending' },
+      ];
+    case 'COMPLETED':
+      return [
+        { key: 'ai', label: 'AI 思考', status: 'done' },
+        { key: 'approve', label: '安全审批', status: 'done' },
+        { key: 'exec', label: '本地执行', status: 'done' },
+        { key: 'reply', label: '回传继续', status: 'done' },
+      ];
+  }
+}
+
+export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackModel {
+  const cp = state.checkpoint;
+
+  if (!state.hostConnected) {
+    return {
+      actor: 'need_user',
+      actorLabel: '需要你介入 · 未连接',
+      isAnimating: false,
+      headline: '本地 Native Host 尚未连接',
+      activityLine: state.hostError ?? '尚未检测到本地 gcb-host 进程响应',
+      nextActionHint: '请点击「打开一站式初始化注册页」完成注册，或点击「检测连接」重试。',
+      showElapsedTimer: false,
+      elapsedPrefix: '',
+      phaseStartedAtMs: null,
+      roundSteps: buildRoundSteps(null),
+      badge: { text: '!', color: '#eb5757' },
+    };
+  }
+
+  if (!cp || cp.state === 'IDLE') {
+    const hasWorkspace = state.workspaces.length > 0;
+    return {
+      actor: hasWorkspace ? 'idle' : 'need_user',
+      actorLabel: hasWorkspace ? '空闲待命' : '需要你介入 · 选项目',
+      isAnimating: false,
+      headline: '状态：空闲待命',
+      activityLine: hasWorkspace
+        ? '本地 Host 与工作区已就绪，随时可以开始新一轮编程任务'
+        : '尚未授权任何本地项目目录',
+      nextActionHint: hasWorkspace
+        ? '在下方输入需求并点击「开始任务」启动闭环。'
+        : '请先点击顶部「切换项目」选择并授权一个本地代码目录。',
+      showElapsedTimer: false,
+      elapsedPrefix: '',
+      phaseStartedAtMs: null,
+      roundSteps: buildRoundSteps(null),
+      badge: { text: '', color: '#6c7589' },
+    };
+  }
+
+  const roundSuffix = ` · 第 ${cp.round}/${cp.maxRounds} 轮`;
+  const headline = `状态：${STATE_HEADLINES[cp.state]}${roundSuffix}`;
+  const phaseStartedAtMs = cp.phaseStartedAtMs ?? cp.updatedAtMs;
+  const roundSteps = buildRoundSteps(cp);
+  const badge = deriveBadgeForCheckpoint(cp);
+
+  switch (cp.state) {
+    case 'BINDING':
+    case 'WAIT_AI': {
+      const geminiStreaming = Boolean(state.activeTabGemini?.generating);
+      return {
+        actor: 'busy_ai',
+        actorLabel: '自动进行中 · AI 思考中（无需操作）',
+        isAnimating: true,
+        headline,
+        activityLine:
+          cp.currentActivity ??
+          (geminiStreaming
+            ? `Gemini 网页端正在流式输出第 ${cp.round} 轮回复...`
+            : `已发送第 ${cp.round} 轮上下文，正在等待 Gemini 回复`),
+        nextActionHint: '当前在自动对话轮次中，无需你操作；收到完整回复后会自动解析并执行。',
+        showElapsedTimer: true,
+        elapsedPrefix: '已等待',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+    }
+
+    case 'PARSE':
+      return {
+        actor: 'busy_ai',
+        actorLabel: '自动进行中 · 解析协议（无需操作）',
+        isAnimating: true,
+        headline,
+        activityLine: cp.currentActivity ?? '已收到 Gemini 回复，正在校验 GCB/1 工具指令...',
+        nextActionHint: '解析完成后将自动进入审批或本地工具执行。',
+        showElapsedTimer: true,
+        elapsedPrefix: '已耗时',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+
+    case 'EXECUTE':
+    case 'CHECKPOINT':
+      return {
+        actor: 'busy_local',
+        actorLabel: '自动进行中 · 本地执行中（无需操作）',
+        isAnimating: true,
+        headline,
+        activityLine: cp.currentActivity ?? `本地 Host 正在项目 ${cp.projectName} 中执行工具调用...`,
+        nextActionHint: cp.autoSend
+          ? '本地工具完成后将自动把结果发回 Gemini 进入下一轮。'
+          : '本地工具完成后将停在「待确认发送」提醒你把结果发回 Gemini。',
+        showElapsedTimer: true,
+        elapsedPrefix: '已执行',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+
+    case 'APPROVAL':
+      return {
+        actor: 'need_user',
+        actorLabel: '需要你介入 · 安全审批',
+        isAnimating: false,
+        headline,
+        activityLine:
+          cp.pendingApproval?.preview.summary ??
+          cp.currentActivity ??
+          'Gemini 请求执行写入或命令操作，等待你的单次授权',
+        nextActionHint: '请查看下方审批卡片（可展开预览 Diff/命令），点击「允许一次」或「拒绝」继续。',
+        showElapsedTimer: true,
+        elapsedPrefix: '已等待确认',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+
+    case 'SEND_RESULT': {
+      const isInitialTask = cp.round === 1 && cp.operations.length === 0;
+      return {
+        actor: 'need_user',
+        actorLabel: '需要你介入 · 待发送下一轮',
+        isAnimating: false,
+        headline,
+        activityLine:
+          cp.currentActivity ??
+          (isInitialTask
+            ? '初始任务提示词已准备就绪，尚未提交至 Gemini'
+            : `本轮本地工具已执行完毕（${cp.recentSummary}），结果尚未发回 Gemini`),
+        nextActionHint: isInitialTask
+          ? '请点击下方「确认发送到 Gemini」正式发起第 1 轮对话。'
+          : '当前未开启自动回传（autoSend=关），请点击「确认发送到 Gemini」继续下一轮。',
+        showElapsedTimer: true,
+        elapsedPrefix: '等待发送',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+    }
+
+    case 'PAUSED': {
+      if (cp.aiQuestion) {
+        return {
+          actor: 'need_user',
+          actorLabel: '需要你介入 · AI 向你提问',
+          isAnimating: false,
+          headline,
+          activityLine: `Gemini 提问：${cp.aiQuestion}`,
+          nextActionHint: '请在左侧 Gemini 网页输入框回复你的决定，随后点击「继续监听」。',
+          showElapsedTimer: false,
+          elapsedPrefix: '',
+          phaseStartedAtMs,
+          roundSteps,
+          badge,
+        };
+      }
+      if (cp.pendingOutboundText) {
+        return {
+          actor: 'need_user',
+          actorLabel: '需要你介入 · 待确认续传',
+          isAnimating: false,
+          headline,
+          activityLine: cp.pauseReason ?? '本轮结果已暂存，等待确认发送',
+          nextActionHint: '核对状态无误后，点击「确认发送到 Gemini」继续对话，或点击「停止」结束任务。',
+          showElapsedTimer: false,
+          elapsedPrefix: '',
+          phaseStartedAtMs,
+          roundSteps,
+          badge,
+        };
+      }
+      return {
+        actor: 'need_user',
+        actorLabel: '需要你介入 · 任务已暂停',
+        isAnimating: false,
+        headline,
+        activityLine: cp.pauseReason ?? '任务当前处于暂停状态',
+        nextActionHint: '查看上方原因后，可点击「继续监听」、发送「协议提醒」或点击「停止」。',
+        showElapsedTimer: false,
+        elapsedPrefix: '',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+    }
+
+    case 'STOPPING':
+      return {
+        actor: 'busy_local',
+        actorLabel: '正在停止 · 回收本地进程',
+        isAnimating: true,
+        headline,
+        activityLine: '正在终止运行中的本地子进程并注销临时审批令牌...',
+        nextActionHint: '请稍候，清理完成后将安全停止。',
+        showElapsedTimer: true,
+        elapsedPrefix: '已耗时',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+
+    case 'COMPLETED':
+      return {
+        actor: 'done',
+        actorLabel: '已完成 · 可查看变更',
+        isAnimating: false,
+        headline,
+        activityLine: cp.finalSummary ?? cp.recentSummary,
+        nextActionHint: '本轮闭环已结束，可点击「查看变更」核对文件，或在下方发起新任务。',
+        showElapsedTimer: false,
+        elapsedPrefix: '',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+
+    case 'FAILED':
+      return {
+        actor: 'need_user',
+        actorLabel: '需要你介入 · 执行异常',
+        isAnimating: false,
+        headline,
+        activityLine: cp.pauseReason ?? '任务遇到异常中断',
+        nextActionHint: '请点击「查看详情」排查日志，处理后可重新发起任务。',
+        showElapsedTimer: false,
+        elapsedPrefix: '',
+        phaseStartedAtMs,
+        roundSteps,
+        badge,
+      };
+  }
+}

@@ -1,10 +1,13 @@
+import { formatDurationMs } from '../../src/activity/model';
 import { buildApprovalCardModel } from '../../src/approval/policy-view';
+import { deriveTurnFeedback, formatElapsedDuration } from '../../src/sidepanel/feedback-model';
 import { PermissionMode } from '../../src/native/client';
 import { BridgeDashboardState } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
 
 export interface SidePanelActions {
   openSetupPage?(): Promise<void>;
+  openActivityPage?(): Promise<void>;
   checkConnection(): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
@@ -20,21 +23,6 @@ export interface SidePanelActions {
   exportLogs(): Promise<string>;
   clearLogs(): Promise<void>;
 }
-
-const STATE_LABELS: Record<TaskCheckpoint['state'], string> = {
-  IDLE: '空闲待命',
-  BINDING: '正在绑定会话',
-  WAIT_AI: '等待 Gemini 回复',
-  PARSE: '正在校验协议',
-  APPROVAL: '等待用户批准',
-  EXECUTE: '正在执行本地工具',
-  CHECKPOINT: '保存检查点',
-  SEND_RESULT: '待发送本轮消息',
-  PAUSED: '已暂停',
-  STOPPING: '正在停止并回收进程',
-  COMPLETED: '任务已完成',
-  FAILED: '执行失败',
-};
 
 const TEST_LABELS: Record<TaskCheckpoint['testStatus'], { label: string; cls: string }> = {
   not_run: { label: '未运行', cls: '' },
@@ -54,6 +42,14 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
   let taskDraft = '';
   let uiError: string | null = null;
   let exportedJsonText: string | null = null;
+  let elapsedTimerHandle: ReturnType<typeof setInterval> | null = null;
+
+  function clearElapsedTimer(): void {
+    if (elapsedTimerHandle !== null) {
+      clearInterval(elapsedTimerHandle);
+      elapsedTimerHandle = null;
+    }
+  }
 
   function el<K extends keyof HTMLElementTagNameMap>(
     tag: K,
@@ -77,6 +73,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
   }
 
   function render(): void {
+    clearElapsedTimer();
     root.replaceChildren();
     const shell = el('div', 'gcb-shell');
 
@@ -284,15 +281,72 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     metaGrid.append(projLine, sessLine);
     statusCard.appendChild(metaGrid);
 
-    const statusLine = el('div', 'gcb-status-line');
-    const phaseLabel = cp ? STATE_LABELS[cp.state] : '空闲待命';
-    const roundSuffix = cp ? ` · 第 ${cp.round}/${cp.maxRounds} 轮` : '';
-    const statusText = el('div', 'gcb-status-text', `状态：${phaseLabel}${roundSuffix}`);
-    statusText.dataset.testid = 'status-headline';
-    statusLine.appendChild(statusText);
-    statusCard.appendChild(statusLine);
+    const feedback = deriveTurnFeedback(state);
+    const turnBanner = el('div', `gcb-turn-banner actor-${feedback.actor}`);
+    turnBanner.dataset.testid = 'turn-feedback-banner';
+    turnBanner.dataset.actor = feedback.actor;
 
-    if (cp?.pauseReason) {
+    const turnTop = el('div', 'gcb-turn-top');
+    const actorPill = el('span', 'gcb-actor-pill');
+    actorPill.dataset.testid = 'turn-actor-pill';
+    actorPill.append(
+      el('span', `gcb-pulse-dot ${feedback.isAnimating ? 'animating' : ''}`.trim()),
+      el('span', undefined, feedback.actorLabel),
+    );
+    turnTop.appendChild(actorPill);
+
+    if (feedback.showElapsedTimer && feedback.phaseStartedAtMs !== null) {
+      const startMs = feedback.phaseStartedAtMs;
+      const elapsedEl = el(
+        'span',
+        'gcb-elapsed',
+        `${feedback.elapsedPrefix} ${formatElapsedDuration(Date.now() - startMs)}`,
+      );
+      elapsedEl.dataset.testid = 'turn-elapsed-timer';
+      turnTop.appendChild(elapsedEl);
+      elapsedTimerHandle = setInterval(() => {
+        if (!elapsedEl.isConnected) {
+          clearElapsedTimer();
+          return;
+        }
+        elapsedEl.textContent = `${feedback.elapsedPrefix} ${formatElapsedDuration(Date.now() - startMs)}`;
+      }, 1000);
+    }
+
+    const statusText = el('div', 'gcb-status-text', feedback.headline);
+    statusText.dataset.testid = 'status-headline';
+
+    const activityText = el('div', 'gcb-activity-text', feedback.activityLine);
+    activityText.dataset.testid = 'turn-activity-line';
+
+    const nextHint = el('div', 'gcb-next-hint', feedback.nextActionHint);
+    nextHint.dataset.testid = 'turn-next-hint';
+
+    turnBanner.append(turnTop, statusText, activityText, nextHint);
+
+    if (cp && cp.state !== 'IDLE') {
+      const stepsRow = el('div', 'gcb-round-steps');
+      stepsRow.dataset.testid = 'round-progress-steps';
+      for (const step of feedback.roundSteps) {
+        const icon =
+          step.status === 'done'
+            ? '✓'
+            : step.status === 'waiting_user'
+              ? '!'
+              : step.status === 'active'
+                ? '●'
+                : '○';
+        const stepEl = el('span', `gcb-rstep ${step.status}`, `${icon} ${step.label}`);
+        stepEl.dataset.stepKey = step.key;
+        stepEl.dataset.stepStatus = step.status;
+        stepsRow.appendChild(stepEl);
+      }
+      turnBanner.appendChild(stepsRow);
+    }
+
+    statusCard.appendChild(turnBanner);
+
+    if (cp?.pauseReason && cp.state !== 'SEND_RESULT' && cp.pauseReason !== feedback.activityLine) {
       const notice = el('div', 'gcb-notice', cp.pauseReason);
       notice.dataset.testid = 'pause-notice';
       statusCard.appendChild(notice);
@@ -312,7 +366,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       );
 
     if (cp && cp.pendingOutboundText && (cp.state === 'SEND_RESULT' || cp.state === 'PAUSED')) {
-      const sendNowBtn = el('button', 'gcb-btn gcb-btn-primary', '确认发送到 Gemini');
+      const sendNowBtn = el('button', 'gcb-btn gcb-btn-attention', '确认发送到 Gemini →');
       sendNowBtn.dataset.testid = 'btn-confirm-send';
       sendNowBtn.addEventListener('click', () => {
         void runAction(() => actions.confirmSend());
@@ -486,7 +540,17 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       render();
     });
 
-    testRow.append(testLeft, changesBtn);
+    const summaryRight = el('div', 'gcb-actions');
+    if (actions.openActivityPage) {
+      const actBtn = el('button', 'gcb-btn gcb-btn-ghost', '活动审计 ↗');
+      actBtn.dataset.testid = 'btn-open-activity';
+      actBtn.addEventListener('click', () => {
+        void runAction(() => actions.openActivityPage!());
+      });
+      summaryRight.appendChild(actBtn);
+    }
+    summaryRight.appendChild(changesBtn);
+    testRow.append(testLeft, summaryRight);
     summaryCard.appendChild(testRow);
     shell.appendChild(summaryCard);
 
@@ -544,14 +608,32 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
           for (const entry of [...logs].reverse()) {
             const item = el('div', 'gcb-log-item');
             const h = el('div', 'gcb-log-head');
-            h.append(
-              el('span', undefined, `第 ${entry.round} 轮 · ${entry.kind.toUpperCase()}`),
-              el('span', undefined, new Date(entry.timestampMs).toLocaleTimeString()),
-            );
+            const tagText = entry.toolName ? `R${entry.round} · ${entry.toolName}` : `R${entry.round} · ${entry.kind.toUpperCase()}`;
+            const metaRight = [
+              typeof entry.exitCode === 'number' ? `exit ${entry.exitCode}` : '',
+              entry.durationMs !== undefined ? formatDurationMs(entry.durationMs) : '',
+              new Date(entry.timestampMs).toLocaleTimeString(),
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            h.append(el('span', undefined, tagText), el('span', undefined, metaRight));
             item.appendChild(h);
             item.appendChild(el('div', undefined, entry.summary));
-            if (entry.detail) {
-              item.appendChild(el('pre', 'gcb-code-preview', entry.detail));
+            if (entry.commandLine) {
+              item.appendChild(el('div', 'gcb-muted', `$ ${entry.commandLine}`));
+            } else if (entry.targetPaths && entry.targetPaths.length > 0) {
+              item.appendChild(el('div', 'gcb-muted', entry.targetPaths.join(', ')));
+            }
+            if (entry.diff || entry.stdout || entry.stderr) {
+              item.appendChild(
+                el(
+                  'pre',
+                  'gcb-code-preview',
+                  (entry.diff ?? entry.stderr ?? entry.stdout ?? '').slice(0, 600),
+                ),
+              );
+            } else if (entry.detail) {
+              item.appendChild(el('pre', 'gcb-code-preview', entry.detail.slice(0, 600)));
             }
             logList.appendChild(item);
           }

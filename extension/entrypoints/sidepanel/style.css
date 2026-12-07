@@ -76,6 +76,167 @@ body {
   background: linear-gradient(180deg, rgba(240, 168, 48, 0.08), var(--bg-surface) 60%);
 }
 
+/* Turn Feedback Hero Banner — unmistakably separates "Auto Running" vs "Need Your Action" */
+.gcb-turn-banner {
+  border-radius: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--border-subtle);
+  background: #12151e;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.gcb-turn-banner.actor-busy_ai,
+.gcb-turn-banner.actor-busy_local {
+  border-color: rgba(79, 124, 255, 0.45);
+  background: linear-gradient(180deg, rgba(79, 124, 255, 0.12), rgba(18, 21, 30, 0.96) 75%);
+}
+
+.gcb-turn-banner.actor-need_user {
+  border-color: rgba(240, 168, 48, 0.72);
+  background: linear-gradient(180deg, rgba(240, 168, 48, 0.16), rgba(24, 20, 16, 0.96) 80%);
+  box-shadow: 0 0 0 1px rgba(240, 168, 48, 0.18) inset;
+}
+
+.gcb-turn-banner.actor-done {
+  border-color: rgba(40, 199, 128, 0.48);
+  background: linear-gradient(180deg, rgba(40, 199, 128, 0.11), rgba(18, 21, 30, 0.96) 75%);
+}
+
+.gcb-turn-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gcb-actor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.actor-busy_ai .gcb-actor-pill,
+.actor-busy_local .gcb-actor-pill {
+  background: rgba(79, 124, 255, 0.2);
+  color: #9ec0ff;
+  border: 1px solid rgba(79, 124, 255, 0.45);
+}
+
+.actor-need_user .gcb-actor-pill {
+  background: rgba(240, 168, 48, 0.22);
+  color: #ffd07a;
+  border: 1px solid rgba(240, 168, 48, 0.55);
+}
+
+.actor-done .gcb-actor-pill {
+  background: rgba(40, 199, 128, 0.18);
+  color: #7ee8b7;
+  border: 1px solid rgba(40, 199, 128, 0.45);
+}
+
+.actor-idle .gcb-actor-pill {
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.gcb-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.gcb-pulse-dot.animating {
+  animation: gcb-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes gcb-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.75);
+  }
+}
+
+.gcb-elapsed {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.gcb-activity-text {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.gcb-next-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.actor-need_user .gcb-next-hint {
+  color: #f8d493;
+  font-weight: 500;
+}
+
+/* 4-step Current Round Progress Strip */
+.gcb-round-steps {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.gcb-rstep {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 3px 4px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-muted);
+}
+
+.gcb-rstep.done {
+  color: var(--success);
+  border-color: rgba(40, 199, 128, 0.35);
+  background: rgba(40, 199, 128, 0.08);
+}
+
+.gcb-rstep.active {
+  color: #9ec0ff;
+  border-color: rgba(79, 124, 255, 0.6);
+  background: rgba(79, 124, 255, 0.16);
+}
+
+.gcb-rstep.waiting_user {
+  color: #ffd07a;
+  border-color: rgba(240, 168, 48, 0.7);
+  background: rgba(240, 168, 48, 0.18);
+}
+
 .gcb-row {
   display: flex;
   align-items: center;
@@ -131,7 +292,7 @@ body {
 
 .gcb-status-text {
   font-weight: 600;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-primary);
 }
 
@@ -194,6 +355,18 @@ body {
 .gcb-btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
+}
+
+.gcb-btn-attention {
+  background: #d98a12;
+  border-color: #f0a830;
+  color: #0f1117;
+  font-weight: 650;
+}
+
+.gcb-btn-attention:hover:not(:disabled) {
+  background: #f0a830;
+  border-color: #ffbe4f;
 }
 
 .gcb-btn-danger {

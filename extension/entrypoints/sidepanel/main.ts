@@ -25,6 +25,9 @@ function bootstrap(): void {
     async openSetupPage() {
       await sendUiAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
     },
+    async openActivityPage() {
+      await sendUiAction({ channel: 'gcb:ui-action', action: 'openActivityPage' });
+    },
     async checkConnection() {
       const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'checkConnection' });
       if (r.state) app.updateState(r.state);

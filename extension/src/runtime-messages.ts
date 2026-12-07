@@ -39,6 +39,7 @@ export interface BridgeDashboardState {
 export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'getState' }
   | { channel: 'gcb:ui-action'; action: 'openSetupPage' }
+  | { channel: 'gcb:ui-action'; action: 'openActivityPage' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
   | { channel: 'gcb:ui-action'; action: 'selectWorkspace'; workspaceId: string }

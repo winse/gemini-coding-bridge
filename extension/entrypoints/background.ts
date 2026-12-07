@@ -16,6 +16,7 @@ import {
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
 } from '../src/runtime-messages';
+import { deriveBadgeForCheckpoint } from '../src/sidepanel/feedback-model';
 import { IndexedDbCheckpointStore } from '../src/storage/indexeddb';
 import { loadPreferences, savePreferences } from '../src/storage/preferences';
 
@@ -195,7 +196,14 @@ export default defineBackground({
       void broadcastDashboardState();
     });
 
-    runtime.subscribe(() => {
+    runtime.subscribe((cp) => {
+      if (typeof chrome !== 'undefined' && chrome.action?.setBadgeText) {
+        const badge = deriveBadgeForCheckpoint(cp);
+        chrome.action.setBadgeText({ text: badge.text }).catch(() => undefined);
+        if (badge.text && chrome.action.setBadgeBackgroundColor) {
+          chrome.action.setBadgeBackgroundColor({ color: badge.color }).catch(() => undefined);
+        }
+      }
       void broadcastDashboardState();
     });
 
@@ -289,6 +297,11 @@ export default defineBackground({
               }
               case 'openSetupPage': {
                 await chrome.tabs.create({ url: chrome.runtime.getURL('/setup.html') });
+                sendResponse({ ok: true, state: await buildDashboardState() });
+                break;
+              }
+              case 'openActivityPage': {
+                await chrome.tabs.create({ url: chrome.runtime.getURL('/activity.html') });
                 sendResponse({ ok: true, state: await buildDashboardState() });
                 break;
               }
