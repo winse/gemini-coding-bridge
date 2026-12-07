@@ -5,6 +5,7 @@ pub mod journal;
 pub mod policy;
 pub mod rpc;
 pub mod setup;
+pub mod snapshots;
 pub mod transport;
 pub mod workspace;
 

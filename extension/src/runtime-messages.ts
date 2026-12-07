@@ -40,6 +40,11 @@ export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'getState' }
   | { channel: 'gcb:ui-action'; action: 'openSetupPage' }
   | { channel: 'gcb:ui-action'; action: 'openActivityPage' }
+  | { channel: 'gcb:ui-action'; action: 'openWorkbenchPage' }
+  | { channel: 'gcb:ui-action'; action: 'focusGeminiTab' }
+  | { channel: 'gcb:ui-action'; action: 'enqueueSteering'; instruction: string }
+  | { channel: 'gcb:ui-action'; action: 'requestCompaction' }
+  | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
   | { channel: 'gcb:ui-action'; action: 'selectWorkspace'; workspaceId: string }

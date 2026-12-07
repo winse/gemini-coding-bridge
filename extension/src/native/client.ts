@@ -221,7 +221,6 @@ export class NativeHostClient implements ToolClient {
     return this.transport.request('job.stop', params, 15_000);
   }
 
-  async operationStatus(operationId: string): Promise<OperationStatusInfo>;
   async operationStatus(operationId: string): Promise<OperationStatusInfo> {
     const res = await this.transport.request('operation.status', { operationId }, 10_000);
     return res as unknown as OperationStatusInfo;
@@ -234,6 +233,26 @@ export class NativeHostClient implements ToolClient {
       15_000,
     );
     return res as unknown as SessionExportInfo;
+  }
+
+  async listCheckpoints(
+    sessionId: string,
+  ): Promise<Array<{ checkpointId: string; createdAtMs: number; files: Array<{ relPath: string }> }>> {
+    const res = (await this.transport.request('workspace.list_checkpoints', { sessionId })) as {
+      checkpoints?: Array<{ checkpointId: string; createdAtMs: number; files: Array<{ relPath: string }> }>;
+    };
+    return res.checkpoints ?? [];
+  }
+
+  async restoreCheckpoint(params: {
+    sessionId: string;
+    workspaceId: string;
+    checkpointId: string;
+  }): Promise<{ ok: boolean; restoredFiles: string[] }> {
+    return (await this.transport.request('workspace.restore_checkpoint', params)) as {
+      ok: boolean;
+      restoredFiles: string[];
+    };
   }
 
   async clearLogs(): Promise<Record<string, unknown>> {

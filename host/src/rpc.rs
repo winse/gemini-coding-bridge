@@ -9,6 +9,7 @@ use crate::jobs::{
     parse_and_validate_command, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS, SHELL_RETURN_BUDGET_BYTES,
 };
 use crate::journal::{OperationJournal, OperationState};
+use crate::snapshots::SnapshotStore;
 use crate::policy::{
     assess_command_risks, classify_tool, compute_json_digest, PermissionMode, PolicyEngine,
     ToolCategory,
@@ -39,6 +40,7 @@ pub struct HostServer {
     workspaces: WorkspaceRegistry,
     policy: PolicyEngine,
     journal: OperationJournal,
+    snapshots: SnapshotStore,
     jobs: JobManager,
     sessions: HashMap<String, BoundSession>,
     started_at_ms: u64,
@@ -48,11 +50,13 @@ impl HostServer {
     pub fn new(data_dir: PathBuf) -> HostResult<Self> {
         let workspaces = WorkspaceRegistry::load(&data_dir)?;
         let journal = OperationJournal::load(&data_dir)?;
+        let snapshots = SnapshotStore::new(&data_dir)?;
         Ok(Self {
             data_dir,
             workspaces,
             policy: PolicyEngine::new(),
             journal,
+            snapshots,
             jobs: JobManager::new(),
             sessions: HashMap::new(),
             started_at_ms: now_ms(),
@@ -78,6 +82,8 @@ impl HostServer {
             "workspace.pick" => self.handle_workspace_pick(params).await,
             "workspace.list" => Ok(json!({ "workspaces": self.workspaces.list_active() })),
             "workspace.revoke" => self.handle_workspace_revoke(params).await,
+            "workspace.list_checkpoints" => self.handle_list_checkpoints(params),
+            "workspace.restore_checkpoint" => self.handle_restore_checkpoint(params),
             "session.bind" => self.handle_session_bind(params),
             "session.close" => self.handle_session_close(params).await,
             "tool.describe" => Ok(Self::describe_tools()),
@@ -518,6 +524,18 @@ impl HostServer {
                 }
                 self.journal.record_started(operation_id)?;
 
+                let rel_paths: Vec<String> = prepared_edits
+                    .iter()
+                    .map(|e| e.relative_path.clone())
+                    .collect();
+                let _ = self.snapshots.capture_before_edit(
+                    session_id,
+                    workspace_id,
+                    operation_id,
+                    &root,
+                    &rel_paths,
+                );
+
                 match commit_prepared_edits(&root, &prepared_edits) {
                     Ok((res_val, after_hashes)) => {
                         if let Some(sess_mut) = self.sessions.get_mut(session_id) {
@@ -728,6 +746,23 @@ impl HostServer {
             "session": sess_info,
             "operations": ops
         }))
+    }
+
+    fn handle_list_checkpoints(&self, params: &Value) -> HostResult<Value> {
+        let session_id = required_str(params, "sessionId")?;
+        let checkpoints = self.snapshots.list_session_checkpoints(session_id)?;
+        Ok(json!({ "checkpoints": checkpoints }))
+    }
+
+    fn handle_restore_checkpoint(&mut self, params: &Value) -> HostResult<Value> {
+        let session_id = required_str(params, "sessionId")?;
+        let workspace_id = required_str(params, "workspaceId")?;
+        let checkpoint_id = required_str(params, "checkpointId")?;
+        let root = PathBuf::from(&self.workspaces.get_authorized(workspace_id)?.root_path);
+        let restored = self
+            .snapshots
+            .restore_checkpoint(session_id, checkpoint_id, &root)?;
+        Ok(json!({ "ok": true, "restoredFiles": restored }))
     }
 
     fn handle_logs_clear(&mut self) -> HostResult<Value> {

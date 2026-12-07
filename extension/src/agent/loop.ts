@@ -5,6 +5,7 @@ import { describeToolCallActivity } from '../sidepanel/feedback-model';
 import { NativeRpcError } from '../native/transport';
 import { encodeResultsEnvelope } from '../protocol/encoder';
 import { parseGcbMessage } from '../protocol/parser';
+import { filterStreamingGcbFence } from '../protocol/streaming-filter';
 import { buildInitialTaskPrompt, buildProtocolReminderPrompt } from '../protocol/prompt';
 import {
   ErrorCode,
@@ -16,8 +17,11 @@ import {
 } from '../protocol/schemas';
 import {
   ActivityLogEntry,
+  ChatMessage,
+  ChatMessagePart,
   CheckpointStore,
   TaskCheckpoint,
+  ToolCallCardItem,
   TrackedOperation,
 } from '../storage/indexeddb';
 import {
@@ -28,11 +32,13 @@ import {
   FailureRepeatTracker,
   READ_ONLY_CONCURRENCY,
 } from './turn-gate';
+import { AutonomousLoopGuard } from './loop-guard';
 
 export interface AgentRuntimeConfig {
   maxRounds?: number;
   aiTimeoutMs?: number;
   jobPollIntervalMs?: number;
+  enforceVerificationBeforeDone?: boolean;
 }
 
 export interface StartTaskInput {
@@ -50,6 +56,8 @@ export class AgentRuntime {
   private current: TaskCheckpoint | null = null;
   private readonly listeners = new Set<StateListener>();
   private readonly failureTracker = new FailureRepeatTracker();
+  private readonly loopGuard = new AutonomousLoopGuard();
+  private readonly enforceVerificationBeforeDone: boolean;
   private readonly maxRounds: number;
   private readonly aiTimeoutMs: number;
   private readonly jobPollIntervalMs: number;
@@ -71,6 +79,7 @@ export class AgentRuntime {
     this.maxRounds = config.maxRounds ?? DEFAULT_MAX_ROUNDS;
     this.aiTimeoutMs = config.aiTimeoutMs ?? DEFAULT_AI_TIMEOUT_MS;
     this.jobPollIntervalMs = config.jobPollIntervalMs ?? 350;
+    this.enforceVerificationBeforeDone = config.enforceVerificationBeforeDone ?? false;
 
     this.unsubscribeAdapter = this.adapter.observe((ev) => {
       void this.onAdapterEvent(ev);
@@ -191,6 +200,7 @@ export class AgentRuntime {
   async startTask(input: StartTaskInput): Promise<TaskCheckpoint> {
     this.clearAiTimer();
     this.failureTracker.reset();
+    this.loopGuard.reset();
     this.pauseRequested = false;
     this.stopRequested = false;
 
@@ -259,6 +269,18 @@ export class AgentRuntime {
           summary: `绑定项目 ${bound.projectName}（模式：${input.mode.toUpperCase()}）`,
         },
       ],
+      messages: [
+        {
+          id: `msg-u-${Date.now().toString(36)}`,
+          role: 'user',
+          round: 1,
+          timestampMs: Date.now(),
+          parts: [{ kind: 'text', text: input.userTask }],
+        },
+      ],
+      streamingText: null,
+      streamingInFence: false,
+      steeringQueue: [],
       updatedAtMs: Date.now(),
     };
 
@@ -443,6 +465,46 @@ export class AgentRuntime {
     await this.persistAndEmit();
   }
 
+  async enqueueSteering(instruction: string): Promise<void> {
+    const trimmed = instruction.trim();
+    if (!this.current || !trimmed) return;
+    if (!this.current.steeringQueue) {
+      this.current.steeringQueue = [];
+    }
+    this.current.steeringQueue.push(trimmed);
+    this.pushMessage({
+      id: `msg-steer-${Date.now().toString(36)}`,
+      role: 'user',
+      round: this.current.round,
+      timestampMs: Date.now(),
+      parts: [{ kind: 'steering', text: trimmed }],
+    });
+    this.appendLog('info', `已加入运行中纠偏指令：${trimmed.slice(0, 80)}`);
+    await this.persistAndEmit();
+  }
+
+  buildCompactionHandoff(): string {
+    const cp = this.current;
+    if (!cp) return '';
+    const filesLine = cp.modifiedFiles.length > 0 ? cp.modifiedFiles.join(', ') : '无';
+    const recentLogs = cp.logs
+      .slice(-8)
+      .map((l) => `- [R${l.round}] ${l.summary}`)
+      .join('\n');
+    return [
+      `# 会话交接摘要（项目：${cp.projectName} · 原会话 ${cp.sessionId}）`,
+      `- 已完成轮次：${cp.round}/${cp.maxRounds}`,
+      `- 已修改文件：${filesLine}`,
+      `- Host 权威测试状态：${cp.testStatus}`,
+      cp.pauseReason ? `- 当前状态/卡点：${cp.pauseReason}` : '',
+      '## 最近关键进展',
+      recentLogs || '- 无',
+      '\n请基于上述上下文在新会话中继续推进未完成目标。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
   private async onHostDisconnected(reason: string): Promise<void> {
     this.clearAiTimer();
     if (!this.current) return;
@@ -497,6 +559,21 @@ export class AgentRuntime {
       return;
     }
 
+    if (event.type === 'turn_streaming') {
+      if (cp.state !== 'WAIT_AI') return;
+      if (
+        event.snapshot.documentId !== cp.binding.documentId ||
+        event.snapshot.conversationKey !== cp.binding.conversationKey
+      ) {
+        return;
+      }
+      const filtered = filterStreamingGcbFence(event.snapshot.text);
+      cp.streamingText = filtered.visibleProse || null;
+      cp.streamingInFence = filtered.inGcbFence;
+      this.emit();
+      return;
+    }
+
     if (event.type === 'turn_completed') {
       if (cp.state !== 'WAIT_AI') return;
       if (
@@ -524,6 +601,8 @@ export class AgentRuntime {
     const cp = this.current;
     cp.state = 'PARSE';
     cp.phaseStartedAtMs = Date.now();
+    cp.streamingText = null;
+    cp.streamingInFence = false;
     cp.currentActivity = '已收到 Gemini 完整回复，正在解析工具调用指令...';
     await this.persistAndEmit();
 
@@ -537,7 +616,18 @@ export class AgentRuntime {
       gcbCodeBlocks,
     );
 
+    const cleanProse = filterStreamingGcbFence(assistantText).visibleProse;
+
     if (parsed.kind === 'plain_text') {
+      if (cleanProse) {
+        this.pushMessage({
+          id: `msg-a-${Date.now().toString(36)}`,
+          role: 'assistant',
+          round: cp.round,
+          timestampMs: Date.now(),
+          parts: [{ kind: 'text', text: cleanProse }],
+        });
+      }
       this.appendLog('info', 'Gemini 返回普通文本回复（无 GCB 工具块），已暂停等待用户查看');
       await this.transitionToPaused('Gemini 返回普通文本回复（未请求工具），任务已暂停');
       return;
@@ -576,12 +666,56 @@ export class AgentRuntime {
       } catch {
         // Keep tracked local status if export unavailable
       }
+
+      // Verification-Driven Completion Gate ("干到死")
+      const gate = this.loopGuard.evaluateDoneGate(
+        cp.modifiedFiles.length,
+        cp.testStatus,
+        this.enforceVerificationBeforeDone,
+      );
+      if (!gate.allowDone && gate.rejectionFeedback) {
+        this.appendLog('info', gate.rejectionFeedback);
+        await this.stageNextRoundResults(
+          [
+            {
+              id: 'verification-gate',
+              ok: false,
+              error: {
+                code: 'INVALID_PROTOCOL',
+                message: gate.rejectionFeedback,
+                retryable: true,
+              },
+            },
+          ],
+          '完工门禁拦截：需先完成构建/测试验证',
+        );
+        return;
+      }
+
       cp.finalSummary = env.summary;
       cp.recentSummary = `任务完成 · 修改 ${cp.modifiedFiles.length} 个文件`;
       cp.state = 'COMPLETED';
       cp.phaseStartedAtMs = Date.now();
       cp.currentActivity = env.summary;
       cp.pauseReason = null;
+      const doneParts: ChatMessagePart[] = [];
+      if (cleanProse) {
+        doneParts.push({ kind: 'text', text: cleanProse });
+      }
+      doneParts.push({
+        kind: 'walkthrough',
+        summary: env.summary,
+        modifiedFiles: [...cp.modifiedFiles],
+        testStatus: cp.testStatus,
+        rounds: cp.round,
+      });
+      this.pushMessage({
+        id: `msg-done-${Date.now().toString(36)}`,
+        role: 'assistant',
+        round: cp.round,
+        timestampMs: Date.now(),
+        parts: doneParts,
+      });
       this.appendLog('info', `任务完成：${env.summary}`);
       await this.host.closeSession(cp.sessionId).catch(() => undefined);
       await this.persistAndEmit();
@@ -604,12 +738,13 @@ export class AgentRuntime {
       return;
     }
 
-    await this.executeToolBatch(env.calls, assistantMessageKey);
+    await this.executeToolBatch(env.calls, assistantMessageKey, cleanProse);
   }
 
   private async executeToolBatch(
     calls: ToolCallItem[],
     assistantMessageKey: string | null,
+    assistantProse = '',
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
@@ -832,8 +967,61 @@ export class AgentRuntime {
     if (cmdCount > 0) summaryParts.push(`执行 ${cmdCount} 条命令`);
     const summaryLine = summaryParts.join(' · ') || `执行 ${calls.length} 个工具调用`;
 
+    // Build structured ChatMessage parts: optional prose + Chain-Folded read-only tools + individual edit/command cards
+    const msgParts: ChatMessagePart[] = [];
+    if (assistantProse.trim()) {
+      msgParts.push({ kind: 'text', text: assistantProse.trim() });
+    }
+    const readCardItems: ToolCallCardItem[] = [];
+    const mutatingCardItems: ToolCallCardItem[] = [];
+    for (const c of calls) {
+      const r = resultsById.get(c.id);
+      const data = r?.data as Record<string, unknown> | undefined;
+      const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
+      const card: ToolCallCardItem = {
+        id: c.id,
+        toolName: c.name,
+        summary: describeToolCallActivity(c).replace(/^正在/, ''),
+        status: !r?.ok || (exitCode !== null && exitCode !== 0) ? 'error' : 'ok',
+        durationMs: typeof data?.durationMs === 'number' ? data.durationMs : undefined,
+        exitCode,
+        commandLine: extractCommandLineFromArgs(c.args),
+        targetPaths: extractTargetPathsFromArgs(c.args),
+      };
+      if (READ_ONLY_TOOLS.has(c.name)) {
+        readCardItems.push(card);
+      } else {
+        mutatingCardItems.push(card);
+      }
+    }
+    if (readCardItems.length > 0) {
+      msgParts.push({ kind: 'tool_chain', items: readCardItems });
+    }
+    for (const mc of mutatingCardItems) {
+      msgParts.push({ kind: 'tool_card', item: mc });
+    }
+    if (msgParts.length > 0) {
+      this.pushMessage({
+        id: `msg-r${cp.round}-${Date.now().toString(36)}`,
+        role: 'assistant',
+        round: cp.round,
+        timestampMs: Date.now(),
+        parts: msgParts,
+      });
+    }
+
+    const doomVerdict = this.loopGuard.recordToolBatch(
+      calls,
+      editCount > 0,
+      failuresForGate.map((f) => `${f.toolName}:${f.code}:${f.message}`),
+    );
     const repeatedFailure = this.failureTracker.recordBatchFailures(failuresForGate);
-    await this.stageNextRoundResults(orderedResults, summaryLine, repeatedFailure);
+    await this.stageNextRoundResults(
+      orderedResults,
+      summaryLine,
+      repeatedFailure,
+      doomVerdict.tripped ? doomVerdict.reason : undefined,
+    );
   }
 
   private async invokeSingleCall(
@@ -990,6 +1178,7 @@ export class AgentRuntime {
     results: ToolResultItem[],
     summaryLine: string,
     repeatedFailure = false,
+    doomReason?: string,
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
@@ -1008,12 +1197,23 @@ export class AgentRuntime {
       nextRound,
     });
 
-    cp.pendingOutboundText = encoded.formattedMessage;
+    let outbound = encoded.formattedMessage;
+    if (cp.steeringQueue && cp.steeringQueue.length > 0) {
+      const steerBlock = cp.steeringQueue.map((s) => `- ${s}`).join('\n');
+      cp.steeringQueue = [];
+      outbound = `[用户在执行中补充的新指令，请优先遵循]\n${steerBlock}\n\n${outbound}`;
+    }
+    cp.pendingOutboundText = outbound;
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextRequest;
 
     if (cp.round >= cp.maxRounds) {
       await this.transitionToPaused(`已达到单任务最大轮次上限 (${cp.maxRounds} 轮)，请核查后决定是否继续`);
+      return;
+    }
+
+    if (doomReason) {
+      await this.transitionToPaused(doomReason);
       return;
     }
 
@@ -1098,6 +1298,14 @@ export class AgentRuntime {
     this.current.currentActivity = reason;
     this.current.pauseReason = reason;
     await this.persistAndEmit();
+  }
+
+  private pushMessage(msg: ChatMessage): void {
+    if (!this.current) return;
+    if (!this.current.messages) {
+      this.current.messages = [];
+    }
+    this.current.messages.push(msg);
   }
 
   private appendLog(

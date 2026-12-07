@@ -17,6 +17,14 @@ export interface DomGeminiAdapterOptions {
   stabilityCheckMs?: number;
 }
 
+/**
+ * Concrete Gemini Web DOM Adapter (SPEC 5.1).
+ * Turn completion strictly requires ALL four conditions:
+ * 1. A genuinely new assistant turn relative to the post-send baseline
+ * 2. UI state is no longer generating (`!snapshot.generating`)
+ * 3. Candidate assistant text remained byte-identical across consecutive stability checks
+ * 4. If a ```gcb fence started in text, its closing ``` fence is present
+ */
 export class DomGeminiAdapter implements PlatformAdapter {
   private readonly doc: Document;
   private readonly win: Window;
@@ -111,6 +119,10 @@ export class DomGeminiAdapter implements PlatformAdapter {
         (snap.assistantMessageKey !== null &&
           snap.assistantMessageKey !== this.baselineAssistantKey &&
           snap.assistantTurnCount >= Math.max(1, this.baselineAssistantCount));
+
+      if (hasNewReply && snap.text.length > 0 && (snap.generating || (hasUnclosedGcbFence(snap.text) && snap.gcbCodeBlocks.length === 0))) {
+        listener({ type: 'turn_streaming', snapshot: snap });
+      }
 
       if (!hasNewReply || snap.generating || snap.text.length === 0) {
         candidateText = null;

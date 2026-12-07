@@ -35,6 +35,7 @@ export interface SendReceipt {
 
 export type AdapterEvent =
   | { type: 'snapshot'; snapshot: ConversationSnapshot }
+  | { type: 'turn_streaming'; snapshot: ConversationSnapshot }
   | { type: 'turn_completed'; snapshot: ConversationSnapshot }
   | { type: 'route_changed'; previousKey: string; currentKey: string; snapshot: ConversationSnapshot }
   | { type: 'platform_blocked'; reason: string; snapshot: ConversationSnapshot };

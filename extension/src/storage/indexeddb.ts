@@ -45,6 +45,41 @@ export interface ActivityLogEntry {
   rawOutputJson?: string;
 }
 
+export interface ToolCallCardItem {
+  id: string;
+  logId?: string;
+  toolName: string;
+  summary: string;
+  status: 'running' | 'ok' | 'error' | 'rejected';
+  durationMs?: number;
+  exitCode?: number | null;
+  addedLines?: number;
+  removedLines?: number;
+  commandLine?: string;
+  targetPaths?: string[];
+}
+
+export type ChatMessagePart =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool_chain'; items: ToolCallCardItem[] }
+  | { kind: 'tool_card'; item: ToolCallCardItem }
+  | { kind: 'steering'; text: string }
+  | {
+      kind: 'walkthrough';
+      summary: string;
+      modifiedFiles: string[];
+      testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
+      rounds: number;
+    };
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  round: number;
+  timestampMs: number;
+  parts: ChatMessagePart[];
+}
+
 export interface TaskCheckpoint {
   sessionId: string;
   projectName: string;
@@ -77,6 +112,10 @@ export interface TaskCheckpoint {
   aiQuestion: string | null;
   finalSummary: string | null;
   logs: ActivityLogEntry[];
+  messages?: ChatMessage[];
+  streamingText?: string | null;
+  streamingInFence?: boolean;
+  steeringQueue?: string[];
   updatedAtMs: number;
 }
 
