@@ -13,7 +13,7 @@ async fn captures_pre_edit_checkpoint_and_restores_exact_original_file() {
     std::fs::write(&target_file, original_bytes).unwrap();
 
     std::env::set_var("GCB_TEST_PICKER_PATH", ws_dir.path());
-    let mut server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
 
     // 1. Pick workspace & bind session in agent mode
     let pick = server

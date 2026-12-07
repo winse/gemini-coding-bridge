@@ -9,7 +9,7 @@ async fn setup_bound_server() -> (TempDir, TempDir, HostServer, String) {
     let ws_dir = TempDir::new().unwrap();
     std::env::set_var("GCB_ALLOW_EXPLICIT_WORKSPACE_PATH", "1");
 
-    let mut server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
     let pick = server
         .handle_request(RpcRequest {
             v: 1,
@@ -78,6 +78,7 @@ async fn blocks_symlink_escape_binary_files_and_respects_gcbignore() {
         std::os::unix::fs::symlink(&outside_secret, ws_dir.path().join("escape_link.txt")).unwrap();
     }
 
+    // Write .gcbignore, node_modules, binary file, and valid source file
     std::fs::write(ws_dir.path().join(".gcbignore"), "ignored_dir/\n").unwrap();
     std::fs::create_dir_all(ws_dir.path().join("ignored_dir")).unwrap();
     std::fs::write(ws_dir.path().join("ignored_dir/skip.ts"), "export const x = 1;").unwrap();
@@ -87,6 +88,7 @@ async fn blocks_symlink_escape_binary_files_and_respects_gcbignore() {
     std::fs::write(ws_dir.path().join("src/app.ts"), "export function greet() {\n  return 'hi';\n}\n").unwrap();
     std::fs::write(ws_dir.path().join("src/logo.bin"), [0x89, 0x50, 0x4E, 0x00, 0x0D]).unwrap();
 
+    // 1. Symlink escaping workspace root MUST fail
     #[cfg(unix)]
     {
         let sym_res = call_tool(
@@ -101,6 +103,7 @@ async fn blocks_symlink_escape_binary_files_and_respects_gcbignore() {
         assert_eq!(sym_res.error.unwrap().code, ErrorCode::InvalidPath);
     }
 
+    // 2. Binary file MUST fail cleanly
     let bin_res = call_tool(
         &mut server,
         &ws_id,
@@ -112,6 +115,7 @@ async fn blocks_symlink_escape_binary_files_and_respects_gcbignore() {
     assert!(!bin_res.ok);
     assert_eq!(bin_res.error.unwrap().code, ErrorCode::InvalidArgs);
 
+    // 3. list_files skips node_modules and .gcbignore directories
     let list_res = call_tool(
         &mut server,
         &ws_id,
@@ -127,6 +131,7 @@ async fn blocks_symlink_escape_binary_files_and_respects_gcbignore() {
     assert!(!paths.iter().any(|p| p.contains("node_modules")));
     assert!(!paths.iter().any(|p| p.contains("ignored_dir")));
 
+    // 4. project_info never leaks full absolute path
     std::fs::write(ws_dir.path().join("tsconfig.json"), "{}").unwrap();
     let info_res = call_tool(&mut server, &ws_id, "op-info", "project_info", json!({})).await;
     assert!(info_res.ok);
@@ -140,6 +145,7 @@ async fn atomic_edit_preserves_bom_crlf_and_enforces_optimistic_hash_lock() {
     let (_data_dir, ws_dir, mut server, ws_id) = setup_bound_server().await;
     std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
 
+    // Write UTF-8 with BOM + CRLF line endings
     let mut raw = vec![0xEF, 0xBB, 0xBF];
     raw.extend_from_slice(b"public class Calc {\r\n    public int add(int a, int b) {\r\n        return a - b;\r\n    }\r\n}\r\n");
     let target = ws_dir.path().join("src/Calc.java");
@@ -159,6 +165,7 @@ async fn atomic_edit_preserves_bom_crlf_and_enforces_optimistic_hash_lock() {
     assert_eq!(file_obj["lineEnding"], "CRLF");
     let initial_hash = file_obj["hash"].as_str().unwrap().to_string();
 
+    // 1. Stale expectedHash -> FILE_CHANGED
     let stale_edit = call_tool(
         &mut server,
         &ws_id,
@@ -177,6 +184,7 @@ async fn atomic_edit_preserves_bom_crlf_and_enforces_optimistic_hash_lock() {
     assert!(!stale_edit.ok);
     assert_eq!(stale_edit.error.unwrap().code, ErrorCode::FileChanged);
 
+    // 2. Valid edit -> preserves UTF-8 BOM and CRLF!
     let ok_edit = call_tool(
         &mut server,
         &ws_id,
@@ -199,6 +207,7 @@ async fn atomic_edit_preserves_bom_crlf_and_enforces_optimistic_hash_lock() {
     assert!(updated_text.contains("\r\n"), "CRLF must be preserved");
     assert!(updated_text.contains("return a + b;\r\n"));
 
+    // 3. write_file without expectedHash on existing file -> PATCH_CONFLICT (no silent overwrite)
     let silent_overwrite = call_tool(
         &mut server,
         &ws_id,

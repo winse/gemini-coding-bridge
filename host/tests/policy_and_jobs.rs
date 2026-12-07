@@ -39,7 +39,7 @@ async fn enforces_three_tier_permissions_single_use_approvals_and_sensitive_filt
     .unwrap();
     std::fs::write(ws_dir.path().join("hello.txt"), "hello world\n").unwrap();
 
-    let mut server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
     let pick = server
         .handle_request(RpcRequest {
             v: 1,
@@ -56,6 +56,7 @@ async fn enforces_three_tier_permissions_single_use_approvals_and_sensitive_filt
         .unwrap()
         .to_string();
 
+    // 1. Ask mode forbids write_file & run_command
     server
         .handle_request(RpcRequest {
             v: 1,
@@ -82,6 +83,7 @@ async fn enforces_three_tier_permissions_single_use_approvals_and_sensitive_filt
     assert!(!ask_write.ok);
     assert_eq!(ask_write.error.unwrap().code, ErrorCode::PermissionDenied);
 
+    // 2. Sensitive file (.env & embedded token) blocked even for read_files
     for (idx, blocked_file) in [".env", "server.key", "config.txt"].iter().enumerate() {
         let res = server
             .handle_request(RpcRequest {
@@ -101,6 +103,7 @@ async fn enforces_three_tier_permissions_single_use_approvals_and_sensitive_filt
         assert_eq!(res.error.unwrap().code, ErrorCode::SensitiveFile);
     }
 
+    // 3. Edit mode requires single-use, non-expired approval matching exact args
     server
         .handle_request(RpcRequest {
             v: 1,
@@ -127,6 +130,7 @@ async fn enforces_three_tier_permissions_single_use_approvals_and_sensitive_filt
     assert!(!unapproved.ok);
     assert_eq!(unapproved.error.unwrap().code, ErrorCode::ApprovalRequired);
 
+    // Expired approval (ttlMs = 0) rejected
     let exp_grant = server
         .handle_request(RpcRequest {
             v: 1,
@@ -165,6 +169,7 @@ async fn enforces_three_tier_permissions_single_use_approvals_and_sensitive_filt
     assert!(!expired_call.ok);
     assert_eq!(expired_call.error.unwrap().code, ErrorCode::PermissionDenied);
 
+    // Valid approval succeeds once and cannot be reused for another operationId
     let ok_grant = server
         .handle_request(RpcRequest {
             v: 1,
@@ -201,6 +206,7 @@ async fn enforces_three_tier_permissions_single_use_approvals_and_sensitive_filt
         .await;
     assert!(first_exec.ok);
 
+    // Reusing same consumed approvalId on a new operation MUST fail
     let replay_approval = server
         .handle_request(RpcRequest {
             v: 1,
@@ -244,7 +250,7 @@ async fn shell_jobs_support_chinese_output_secret_redaction_long_poll_stop_and_c
         crashed_journal.record_started("op-crashed-shell").unwrap();
     }
 
-    let mut server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
 
     let crashed_status = server
         .handle_request(RpcRequest {
@@ -285,6 +291,7 @@ async fn shell_jobs_support_chinese_output_secret_redaction_long_poll_stop_and_c
         })
         .await;
 
+    // 1. Run UTF-8 Chinese output + secret redaction + non-zero exit code
     let fake_token = format!("ghp_{}", "Z9y8X7w6V5u4".repeat(3));
     let cmd_args = json!({
         "program": "sh",
@@ -330,6 +337,7 @@ async fn shell_jobs_support_chinese_output_secret_redaction_long_poll_stop_and_c
     assert!(stdout.contains("[REDACTED_GITHUB_TOKEN]"));
     assert!(!stdout.contains(&fake_token));
 
+    // 2. Long-running job with child process tree -> poll incremental output -> stop_job cleans tree
     let pid_file = ws_dir.path().join("grandchild.pid");
     let long_args = json!({
         "program": "sh",

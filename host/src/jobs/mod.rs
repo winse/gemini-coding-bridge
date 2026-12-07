@@ -6,17 +6,18 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
-pub const JOB_RING_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024;
-pub const SHELL_RETURN_BUDGET_BYTES: usize = 12 * 1024;
-pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120_000;
-pub const DEFAULT_UI_WAIT_THRESHOLD_MS: u64 = 10_000;
+pub const JOB_RING_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per SPEC 8.2
+pub const SHELL_RETURN_BUDGET_BYTES: usize = 12 * 1024; // 12 KiB per SPEC 11.3
+pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120_000; // 120s per SPEC 8.2
+pub const DEFAULT_UI_WAIT_THRESHOLD_MS: u64 = 10_000; // 10s per SPEC 8.2
+pub const MAX_CONCURRENT_JOBS_PER_WORKSPACE: usize = 4; // V3 parallel subagents + background job cap
 
 const ALLOWED_ENV_KEYS: &[&str] = &[
     "PATH",
@@ -128,6 +129,7 @@ struct JobSharedState {
     win_job: Option<WinJobHandle>,
 }
 
+#[derive(Clone)]
 struct ManagedJob {
     job_id: String,
     session_id: String,
@@ -138,7 +140,7 @@ struct ManagedJob {
 }
 
 pub struct JobManager {
-    jobs: HashMap<String, ManagedJob>,
+    jobs: StdRwLock<HashMap<String, ManagedJob>>,
 }
 
 impl Default for JobManager {
@@ -280,12 +282,13 @@ pub fn parse_and_validate_command(
 impl JobManager {
     pub fn new() -> Self {
         Self {
-            jobs: HashMap::new(),
+            jobs: StdRwLock::new(HashMap::new()),
         }
     }
 
     pub fn has_running_job_in_workspace(&self, workspace_id: &str) -> bool {
-        self.jobs.values().any(|j| {
+        let guard = self.jobs.read().unwrap();
+        guard.values().any(|j| {
             j.workspace_id == workspace_id
                 && j.state
                     .try_lock()
@@ -295,23 +298,40 @@ impl JobManager {
     }
 
     pub async fn launch_job(
-        &mut self,
+        &self,
         session_id: &str,
         workspace_id: &str,
         canonical_root: &Path,
         spec: ValidatedCommandSpec,
         wait_for_completion: bool,
     ) -> HostResult<Value> {
-        for existing in self.jobs.values() {
-            if existing.workspace_id == workspace_id {
-                let st = existing.state.lock().await;
-                if st.status == JobStatus::Running {
+        // Snapshot existing jobs for workspace without holding std lock across .await
+        let existing_in_ws: Vec<ManagedJob> = {
+            let guard = self.jobs.read().unwrap();
+            guard
+                .values()
+                .filter(|j| j.workspace_id == workspace_id)
+                .cloned()
+                .collect()
+        };
+
+        let mut running_in_ws = 0usize;
+        for existing in existing_in_ws {
+            let st = existing.state.lock().await;
+            if st.status == JobStatus::Running {
+                running_in_ws += 1;
+                if wait_for_completion && existing.session_id == session_id {
                     return Err(HostError::permission_denied(format!(
-                        "Another command job ('{}') is still running in this workspace; poll or stop it first",
+                        "Another foreground command job ('{}') is still running in this session; poll or stop it first",
                         existing.job_id
                     )));
                 }
             }
+        }
+        if running_in_ws >= MAX_CONCURRENT_JOBS_PER_WORKSPACE {
+            return Err(HostError::permission_denied(format!(
+                "Workspace concurrency cap ({MAX_CONCURRENT_JOBS_PER_WORKSPACE} running jobs) reached; wait for active jobs to finish"
+            )));
         }
 
         let resolved_cwd =
@@ -421,7 +441,9 @@ impl JobManager {
                     let _ = tokio::join!(out_reader, err_reader);
                     let mut st = state_wait.lock().await;
                     st.finished_at = Some(Instant::now());
-                    st.exit_code = exit_status.code().or(Some(if exit_status.success() { 0 } else { -1 }));
+                    st.exit_code = exit_status
+                        .code()
+                        .or(Some(if exit_status.success() { 0 } else { -1 }));
                     st.status = if st.stopped_by_user {
                         JobStatus::Failed
                     } else {
@@ -452,21 +474,26 @@ impl JobManager {
             notify_wait.notify_waiters();
         });
 
-        self.jobs.insert(
-            job_id.clone(),
-            ManagedJob {
-                job_id: job_id.clone(),
-                session_id: session_id.to_string(),
-                workspace_id: workspace_id.to_string(),
-                command_label: spec.label.clone(),
-                state: Arc::clone(&shared),
-                notify: Arc::clone(&notify),
-            },
-        );
+        {
+            let mut guard = self.jobs.write().unwrap();
+            guard.insert(
+                job_id.clone(),
+                ManagedJob {
+                    job_id: job_id.clone(),
+                    session_id: session_id.to_string(),
+                    workspace_id: workspace_id.to_string(),
+                    command_label: spec.label.clone(),
+                    state: Arc::clone(&shared),
+                    notify: Arc::clone(&notify),
+                },
+            );
+        }
 
         if !wait_for_completion {
             return Ok(json!({
                 "jobId": job_id,
+                "command": spec.label,
+                "running": true,
                 "status": "running",
                 "stdoutCursor": 0,
                 "stderrCursor": 0
@@ -521,10 +548,13 @@ impl JobManager {
         limit_bytes: usize,
         wait_ms: u64,
     ) -> HostResult<Value> {
-        let job = self
-            .jobs
-            .get(job_id)
-            .ok_or_else(|| HostError::invalid_args(format!("Unknown jobId '{job_id}'")))?;
+        let job = {
+            let guard = self.jobs.read().unwrap();
+            guard
+                .get(job_id)
+                .cloned()
+                .ok_or_else(|| HostError::invalid_args(format!("Unknown jobId '{job_id}'")))?
+        };
 
         if job.session_id != session_id || job.workspace_id != workspace_id {
             return Err(HostError::session_mismatch(
@@ -542,12 +572,13 @@ impl JobManager {
                     && st.stderr_ring.total_written <= stderr_cursor
             };
             if should_wait {
-                let _ = tokio::time::timeout(Duration::from_millis(wait_ms.min(10_000)), notified).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(wait_ms.min(10_000)), notified)
+                        .await;
             }
         }
 
         let st = job.state.lock().await;
-        let _ = &job.command_label;
         let half = capped_limit / 2;
         let (out_bytes, out_next, out_dropped) = st.stdout_ring.read_from_cursor(stdout_cursor, half);
         let (err_bytes, err_next, err_dropped) = st.stderr_ring.read_from_cursor(stderr_cursor, half);
@@ -563,6 +594,7 @@ impl JobManager {
 
         Ok(json!({
             "jobId": job.job_id,
+            "command": job.command_label,
             "status": st.status,
             "running": st.status == JobStatus::Running,
             "exitCode": st.exit_code,
@@ -583,10 +615,13 @@ impl JobManager {
         workspace_id: &str,
         job_id: &str,
     ) -> HostResult<Value> {
-        let job = self
-            .jobs
-            .get(job_id)
-            .ok_or_else(|| HostError::invalid_args(format!("Unknown jobId '{job_id}'")))?;
+        let job = {
+            let guard = self.jobs.read().unwrap();
+            guard
+                .get(job_id)
+                .cloned()
+                .ok_or_else(|| HostError::invalid_args(format!("Unknown jobId '{job_id}'")))?
+        };
         if job.session_id != session_id || job.workspace_id != workspace_id {
             return Err(HostError::session_mismatch(
                 "jobId does not belong to current session and workspace",
@@ -624,7 +659,15 @@ impl JobManager {
     }
 
     pub async fn stop_all_for_session(&self, session_id: &str) {
-        for job in self.jobs.values().filter(|j| j.session_id == session_id) {
+        let matched: Vec<ManagedJob> = {
+            let guard = self.jobs.read().unwrap();
+            guard
+                .values()
+                .filter(|j| j.session_id == session_id)
+                .cloned()
+                .collect()
+        };
+        for job in matched {
             let mut st = job.state.lock().await;
             if st.status == JobStatus::Running {
                 st.stopped_by_user = true;
@@ -634,7 +677,11 @@ impl JobManager {
     }
 
     pub async fn shutdown_all(&self) {
-        for job in self.jobs.values() {
+        let all: Vec<ManagedJob> = {
+            let guard = self.jobs.read().unwrap();
+            guard.values().cloned().collect()
+        };
+        for job in all {
             let mut st = job.state.lock().await;
             if st.status == JobStatus::Running {
                 st.stopped_by_user = true;
