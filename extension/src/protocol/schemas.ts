@@ -1,0 +1,255 @@
+import { z } from 'zod';
+
+export const PROTOCOL_VERSION = 1 as const;
+export const MAX_CALLS_PER_ROUND = 4 as const;
+export const MAX_TURN_PAYLOAD_BYTES = 48 * 1024;
+export const MAX_RPC_FRAME_BYTES = 256 * 1024;
+
+export const ERROR_CODES = [
+  'HOST_UNAVAILABLE',
+  'VERSION_MISMATCH',
+  'INVALID_PROTOCOL',
+  'SESSION_MISMATCH',
+  'INVALID_PATH',
+  'SENSITIVE_FILE',
+  'PERMISSION_DENIED',
+  'APPROVAL_REQUIRED',
+  'USER_REJECTED',
+  'FILE_CHANGED',
+  'PATCH_CONFLICT',
+  'TOOL_NOT_FOUND',
+  'INVALID_ARGS',
+  'TIMEOUT',
+  'OUTPUT_LIMIT',
+  'UNKNOWN_OUTCOME',
+  'PLATFORM_BLOCKED',
+] as const;
+
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+export const ErrorCodeSchema = z.enum(ERROR_CODES);
+
+export const ProtocolErrorSchema = z
+  .object({
+    code: ErrorCodeSchema,
+    message: z.string().min(1),
+    retryable: z.boolean(),
+  })
+  .strict();
+
+export type ProtocolError = z.infer<typeof ProtocolErrorSchema>;
+
+export const TOOL_NAMES = [
+  'project_info',
+  'list_files',
+  'search',
+  'read_files',
+  'edit_files',
+  'write_file',
+  'run_command',
+  'start_job',
+  'poll_job',
+  'stop_job',
+] as const;
+
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+export const READ_ONLY_TOOLS = new Set<ToolName>([
+  'project_info',
+  'list_files',
+  'search',
+  'read_files',
+]);
+
+export const MUTATING_TOOLS = new Set<ToolName>([
+  'edit_files',
+  'write_file',
+  'run_command',
+  'start_job',
+]);
+
+export const ToolArgsSchemas: Record<ToolName, z.ZodTypeAny> = {
+  project_info: z.object({}).strict(),
+  list_files: z
+    .object({
+      path: z.string().min(1).optional(),
+      depth: z.number().int().min(1).max(8).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      cursor: z.string().optional(),
+    })
+    .strict(),
+  search: z
+    .object({
+      query: z.string().min(1).max(256),
+      mode: z.enum(['literal', 'regex', 'name']).optional(),
+      glob: z.string().optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+      cursor: z.string().optional(),
+    })
+    .strict(),
+  read_files: z
+    .object({
+      files: z
+        .array(
+          z
+            .object({
+              path: z.string().min(1),
+              startLine: z.number().int().min(1).optional(),
+              endLine: z.number().int().min(1).optional(),
+            })
+            .strict(),
+        )
+        .min(1)
+        .max(4),
+    })
+    .strict(),
+  edit_files: z
+    .object({
+      edits: z
+        .array(
+          z
+            .object({
+              path: z.string().min(1),
+              oldText: z.string().min(1),
+              newText: z.string(),
+              expectedHash: z.string().min(1),
+            })
+            .strict(),
+        )
+        .min(1)
+        .max(4),
+    })
+    .strict(),
+  write_file: z
+    .object({
+      path: z.string().min(1),
+      content: z.string(),
+      expectedHash: z.string().min(1).optional(),
+    })
+    .strict(),
+  run_command: z
+    .object({
+      program: z.string().min(1).optional(),
+      args: z.array(z.string()).optional(),
+      shell: z.enum(['powershell', 'cmd']).optional(),
+      script: z.string().min(1).optional(),
+      cwd: z.string().min(1).optional(),
+      timeoutMs: z.number().int().min(500).max(3_600_000).optional(),
+      waitMs: z.number().int().min(100).max(60_000).optional(),
+    })
+    .strict()
+    .refine(
+      (val) => {
+        const hasProgram = Boolean(val.program);
+        const hasScript = Boolean(val.shell || val.script);
+        return (hasProgram && !hasScript) || (!hasProgram && Boolean(val.shell && val.script));
+      },
+      { message: 'Provide either (program + optional args) OR (shell + script)' },
+    ),
+  start_job: z
+    .object({
+      program: z.string().min(1).optional(),
+      args: z.array(z.string()).optional(),
+      shell: z.enum(['powershell', 'cmd']).optional(),
+      script: z.string().min(1).optional(),
+      cwd: z.string().min(1).optional(),
+      timeoutMs: z.number().int().min(500).max(3_600_000).optional(),
+    })
+    .strict()
+    .refine(
+      (val) => {
+        const hasProgram = Boolean(val.program);
+        const hasScript = Boolean(val.shell || val.script);
+        return (hasProgram && !hasScript) || (!hasProgram && Boolean(val.shell && val.script));
+      },
+      { message: 'Provide either (program + optional args) OR (shell + script)' },
+    ),
+  poll_job: z
+    .object({
+      jobId: z.string().min(1),
+      cursor: z.number().int().min(0).optional(),
+      stdoutCursor: z.number().int().min(0).optional(),
+      stderrCursor: z.number().int().min(0).optional(),
+      limitBytes: z.number().int().min(512).max(65_536).optional(),
+      waitMs: z.number().int().min(0).max(10_000).optional(),
+    })
+    .strict(),
+  stop_job: z
+    .object({
+      jobId: z.string().min(1),
+    })
+    .strict(),
+};
+
+export const RawToolCallSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    name: z.string().min(1),
+    args: z.record(z.unknown()),
+  })
+  .strict();
+
+export type ToolCallItem = {
+  id: string;
+  name: ToolName;
+  args: Record<string, unknown>;
+};
+
+const BaseHeaderSchema = z.object({
+  v: z.literal(PROTOCOL_VERSION),
+  session: z.string().min(1).max(128),
+  request: z.string().min(1).max(128),
+  round: z.number().int().min(1).max(100),
+});
+
+export const CallsEnvelopeSchema = BaseHeaderSchema.extend({
+  type: z.literal('calls'),
+  calls: z.array(RawToolCallSchema).min(1).max(MAX_CALLS_PER_ROUND),
+}).strict();
+
+export const DoneEnvelopeSchema = BaseHeaderSchema.extend({
+  type: z.literal('done'),
+  summary: z.string().min(1),
+  tests: z.enum(['passed', 'failed', 'not_run', 'unknown']).optional(),
+}).strict();
+
+export const AskEnvelopeSchema = BaseHeaderSchema.extend({
+  type: z.literal('ask'),
+  question: z.string().min(1),
+}).strict();
+
+export const ToolResultItemSchema = z
+  .object({
+    id: z.string().min(1),
+    ok: z.boolean(),
+    data: z.record(z.unknown()).optional(),
+    error: ProtocolErrorSchema.optional(),
+  })
+  .strict();
+
+export type ToolResultItem = z.infer<typeof ToolResultItemSchema>;
+
+export const ResultsEnvelopeSchema = BaseHeaderSchema.extend({
+  type: z.literal('results'),
+  results: z.array(ToolResultItemSchema).min(1).max(MAX_CALLS_PER_ROUND),
+  next: z
+    .object({
+      request: z.string().min(1),
+      round: z.number().int().min(1),
+    })
+    .strict(),
+}).strict();
+
+export type ResultsEnvelope = z.infer<typeof ResultsEnvelopeSchema>;
+
+export type ParsedAiEnvelope =
+  | {
+      type: 'calls';
+      v: 1;
+      session: string;
+      request: string;
+      round: number;
+      calls: ToolCallItem[];
+    }
+  | z.infer<typeof DoneEnvelopeSchema>
+  | z.infer<typeof AskEnvelopeSchema>;

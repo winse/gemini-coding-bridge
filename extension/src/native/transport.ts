@@ -1,0 +1,212 @@
+import { MAX_RPC_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError } from '../protocol/schemas';
+import { utf8ByteLength } from '../protocol/encoder';
+
+export const NATIVE_HOST_NAME = 'com.geminicoding.bridge';
+
+export interface RpcRequestEnvelope {
+  v: 1;
+  id: string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface RpcResponseEnvelope {
+  v: 1;
+  id: string;
+  ok: boolean;
+  result?: Record<string, unknown>;
+  error?: ProtocolError;
+}
+
+export interface NativePortLike {
+  postMessage(message: unknown): void;
+  disconnect(): void;
+  onMessage: {
+    addListener(cb: (msg: unknown) => void): void;
+  };
+  onDisconnect: {
+    addListener(cb: () => void): void;
+  };
+}
+
+export type NativePortFactory = (hostName: string) => NativePortLike;
+
+export class NativeRpcError extends Error {
+  readonly code: ProtocolError['code'];
+  readonly retryable: boolean;
+
+  constructor(err: ProtocolError) {
+    super(err.message);
+    this.name = 'NativeRpcError';
+    this.code = err.code;
+    this.retryable = err.retryable;
+  }
+}
+
+interface PendingCall {
+  resolve: (value: Record<string, unknown>) => void;
+  reject: (err: NativeRpcError) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export class NativeTransport {
+  private port: NativePortLike | null = null;
+  private seq = 0;
+  private readonly pending = new Map<string, PendingCall>();
+  private readonly disconnectListeners = new Set<(reason: string) => void>();
+  private readonly portFactory: NativePortFactory;
+
+  constructor(portFactory?: NativePortFactory) {
+    this.portFactory =
+      portFactory ??
+      ((hostName: string) => {
+        if (typeof chrome === 'undefined' || !chrome.runtime?.connectNative) {
+          throw new NativeRpcError({
+            code: 'HOST_UNAVAILABLE',
+            message: 'chrome.runtime.connectNative is unavailable in this context',
+            retryable: false,
+          });
+        }
+        return chrome.runtime.connectNative(hostName);
+      });
+  }
+
+  get isConnected(): boolean {
+    return this.port !== null;
+  }
+
+  onDisconnect(listener: (reason: string) => void): () => void {
+    this.disconnectListeners.add(listener);
+    return () => this.disconnectListeners.delete(listener);
+  }
+
+  ensureConnected(): NativePortLike {
+    if (this.port) return this.port;
+
+    const port = this.portFactory(NATIVE_HOST_NAME);
+    port.onMessage.addListener((raw: unknown) => this.handleIncoming(raw));
+    port.onDisconnect.addListener(() => {
+      const lastErr =
+        (typeof chrome !== 'undefined' && chrome.runtime?.lastError?.message) ||
+        'Native host connection closed';
+      this.handlePortDisconnect(lastErr);
+    });
+
+    this.port = port;
+    return port;
+  }
+
+  disconnect(): void {
+    if (this.port) {
+      const p = this.port;
+      this.port = null;
+      try {
+        p.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    this.rejectAllPending('Native port closed by extension');
+  }
+
+  async request(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 30_000,
+  ): Promise<Record<string, unknown>> {
+    const port = this.ensureConnected();
+    const id = `rpc-${Date.now()}-${++this.seq}`;
+    const envelope: RpcRequestEnvelope = {
+      v: PROTOCOL_VERSION,
+      id,
+      method,
+      params,
+    };
+
+    const rawBytes = utf8ByteLength(JSON.stringify(envelope));
+    if (rawBytes > MAX_RPC_FRAME_BYTES) {
+      throw new NativeRpcError({
+        code: 'OUTPUT_LIMIT',
+        message: `Outgoing RPC request (${rawBytes} bytes) exceeds 256 KiB limit`,
+        retryable: false,
+      });
+    }
+
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(
+          new NativeRpcError({
+            code: 'TIMEOUT',
+            message: `Native Host RPC '${method}' timed out after ${timeoutMs}ms`,
+            retryable: true,
+          }),
+        );
+      }, timeoutMs);
+
+      this.pending.set(id, { resolve, reject, timer });
+
+      try {
+        port.postMessage(envelope);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        this.handlePortDisconnect(err instanceof Error ? err.message : String(err));
+        reject(
+          new NativeRpcError({
+            code: 'HOST_UNAVAILABLE',
+            message: `Failed posting message to Native Host: ${err instanceof Error ? err.message : String(err)}`,
+            retryable: true,
+          }),
+        );
+      }
+    });
+  }
+
+  private handleIncoming(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') return;
+    const msg = raw as Partial<RpcResponseEnvelope>;
+    if (msg.v !== PROTOCOL_VERSION || typeof msg.id !== 'string') return;
+
+    const entry = this.pending.get(msg.id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.pending.delete(msg.id);
+
+    if (msg.ok) {
+      entry.resolve(msg.result ?? {});
+    } else {
+      entry.reject(
+        new NativeRpcError(
+          msg.error ?? {
+            code: 'INVALID_PROTOCOL',
+            message: 'Host returned error without structured error payload',
+            retryable: false,
+          },
+        ),
+      );
+    }
+  }
+
+  private handlePortDisconnect(reason: string): void {
+    this.port = null;
+    this.rejectAllPending(reason);
+    for (const cb of this.disconnectListeners) {
+      cb(reason);
+    }
+  }
+
+  private rejectAllPending(reason: string): void {
+    for (const [id, pending] of this.pending.entries()) {
+      clearTimeout(pending.timer);
+      this.pending.delete(id);
+      pending.reject(
+        new NativeRpcError({
+          code: 'HOST_UNAVAILABLE',
+          message: `Native Host disconnected while awaiting response: ${reason}`,
+          retryable: false,
+        }),
+      );
+    }
+  }
+}

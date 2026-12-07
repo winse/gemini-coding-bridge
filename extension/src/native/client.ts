@@ -1,0 +1,242 @@
+import { PROTOCOL_VERSION, ToolName } from '../protocol/schemas';
+import { NativeTransport } from './transport';
+
+export type PermissionMode = 'ask' | 'edit' | 'agent';
+
+export interface HostHelloInfo {
+  hostName: string;
+  hostVersion: string;
+  protocolVersion: number;
+  os: string;
+  arch: string;
+  maxFrameBytes: number;
+  privilegeNotice: string;
+  capabilities: string[];
+}
+
+export interface WorkspaceSummary {
+  workspaceId: string;
+  name: string;
+  displayHint: string;
+  allowSendToGemini: boolean;
+  lastUsedAtMs: number;
+}
+
+export interface ToolPreviewInfo {
+  operationId: string;
+  tool: ToolName;
+  requiresApproval: boolean;
+  summary: string;
+  diff?: string;
+  command?: string;
+  cwd?: string;
+  timeoutMs?: number;
+  files?: Array<Record<string, unknown>>;
+  expectedHashes: string[];
+  risks: string[];
+  privilegeNotice?: string;
+}
+
+export interface OperationStatusInfo {
+  operationId: string;
+  found: boolean;
+  toolName?: string;
+  state: 'PREPARED' | 'STARTED' | 'SUCCEEDED' | 'FAILED' | 'UNKNOWN' | 'NOT_FOUND';
+  beforeHashes?: Record<string, string | null>;
+  afterHashes?: Record<string, string>;
+  currentHashes?: Record<string, string | null>;
+  cachedResult?: Record<string, unknown>;
+  error?: { code: string; message: string; retryable: boolean };
+  sessionSummary?: {
+    modifiedFiles: string[];
+    lastTestStatus: string;
+  };
+}
+
+export interface SessionExportInfo {
+  dataDirHint: string;
+  session?: {
+    sessionId: string;
+    workspaceId: string;
+    mode: PermissionMode;
+    modifiedFiles: string[];
+    lastTestStatus: string;
+  };
+  operations: Array<Record<string, unknown>>;
+}
+
+export interface ToolClient {
+  hello(): Promise<HostHelloInfo>;
+  health(): Promise<Record<string, unknown>>;
+  pickWorkspace(allowSendToGemini: boolean): Promise<WorkspaceSummary>;
+  listWorkspaces(): Promise<WorkspaceSummary[]>;
+  revokeWorkspace(workspaceId: string): Promise<void>;
+  bindSession(params: {
+    sessionId: string;
+    workspaceId: string;
+    mode: PermissionMode;
+    agentAllowedCommands?: string[];
+  }): Promise<{ projectName: string }>;
+  closeSession(sessionId: string): Promise<void>;
+  previewTool(params: {
+    sessionId: string;
+    workspaceId: string;
+    operationId: string;
+    name: ToolName;
+    args: Record<string, unknown>;
+  }): Promise<ToolPreviewInfo>;
+  approveTool(params: {
+    sessionId: string;
+    workspaceId: string;
+    operationId: string;
+    name: ToolName;
+    args: Record<string, unknown>;
+    decision: 'allow_once' | 'reject';
+  }): Promise<{ approvalId: string; expiresAtMs: number }>;
+  callTool(params: {
+    sessionId: string;
+    workspaceId: string;
+    operationId: string;
+    name: ToolName;
+    args: Record<string, unknown>;
+    approvalId?: string;
+  }): Promise<Record<string, unknown>>;
+  pollJob(params: {
+    sessionId: string;
+    workspaceId: string;
+    jobId: string;
+    stdoutCursor: number;
+    stderrCursor: number;
+    waitMs?: number;
+  }): Promise<Record<string, unknown>>;
+  stopJob(params: {
+    sessionId: string;
+    workspaceId: string;
+    jobId: string;
+  }): Promise<Record<string, unknown>>;
+  operationStatus(operationId: string): Promise<OperationStatusInfo>;
+  exportLogs(sessionId?: string): Promise<SessionExportInfo>;
+  clearLogs(): Promise<Record<string, unknown>>;
+  onDisconnect(cb: (reason: string) => void): () => void;
+}
+
+export class NativeHostClient implements ToolClient {
+  constructor(private readonly transport: NativeTransport) {}
+
+  onDisconnect(cb: (reason: string) => void): () => void {
+    return this.transport.onDisconnect(cb);
+  }
+
+  async hello(): Promise<HostHelloInfo> {
+    const res = await this.transport.request('hello', { protocolVersion: PROTOCOL_VERSION }, 10_000);
+    return res as unknown as HostHelloInfo;
+  }
+
+  async health(): Promise<Record<string, unknown>> {
+    return this.transport.request('health', {}, 5_000);
+  }
+
+  async pickWorkspace(allowSendToGemini: boolean): Promise<WorkspaceSummary> {
+    const res = await this.transport.request(
+      'workspace.pick',
+      { allowSendToGemini },
+      120_000,
+    );
+    return res.workspace as WorkspaceSummary;
+  }
+
+  async listWorkspaces(): Promise<WorkspaceSummary[]> {
+    const res = await this.transport.request('workspace.list', {}, 10_000);
+    return (res.workspaces as WorkspaceSummary[]) ?? [];
+  }
+
+  async revokeWorkspace(workspaceId: string): Promise<void> {
+    await this.transport.request('workspace.revoke', { workspaceId }, 10_000);
+  }
+
+  async bindSession(params: {
+    sessionId: string;
+    workspaceId: string;
+    mode: PermissionMode;
+    agentAllowedCommands?: string[];
+  }): Promise<{ projectName: string }> {
+    const res = await this.transport.request('session.bind', params, 10_000);
+    return { projectName: String(res.projectName ?? 'workspace') };
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.transport.request('session.close', { sessionId }, 10_000);
+  }
+
+  async previewTool(params: {
+    sessionId: string;
+    workspaceId: string;
+    operationId: string;
+    name: ToolName;
+    args: Record<string, unknown>;
+  }): Promise<ToolPreviewInfo> {
+    const res = await this.transport.request('tool.preview', params, 15_000);
+    return res as unknown as ToolPreviewInfo;
+  }
+
+  async approveTool(params: {
+    sessionId: string;
+    workspaceId: string;
+    operationId: string;
+    name: ToolName;
+    args: Record<string, unknown>;
+    decision: 'allow_once' | 'reject';
+  }): Promise<{ approvalId: string; expiresAtMs: number }> {
+    const res = await this.transport.request('tool.approve', params, 10_000);
+    return res as unknown as { approvalId: string; expiresAtMs: number };
+  }
+
+  async callTool(params: {
+    sessionId: string;
+    workspaceId: string;
+    operationId: string;
+    name: ToolName;
+    args: Record<string, unknown>;
+    approvalId?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.transport.request('tool.call', params, 60_000);
+  }
+
+  async pollJob(params: {
+    sessionId: string;
+    workspaceId: string;
+    jobId: string;
+    stdoutCursor: number;
+    stderrCursor: number;
+    waitMs?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.transport.request('job.poll', params, 20_000);
+  }
+
+  async stopJob(params: {
+    sessionId: string;
+    workspaceId: string;
+    jobId: string;
+  }): Promise<Record<string, unknown>> {
+    return this.transport.request('job.stop', params, 15_000);
+  }
+
+  async operationStatus(operationId: string): Promise<OperationStatusInfo>;
+  async operationStatus(operationId: string): Promise<OperationStatusInfo> {
+    const res = await this.transport.request('operation.status', { operationId }, 10_000);
+    return res as unknown as OperationStatusInfo;
+  }
+
+  async exportLogs(sessionId?: string): Promise<SessionExportInfo> {
+    const res = await this.transport.request(
+      'logs.export',
+      sessionId ? { sessionId } : {},
+      15_000,
+    );
+    return res as unknown as SessionExportInfo;
+  }
+
+  async clearLogs(): Promise<Record<string, unknown>> {
+    return this.transport.request('logs.clear', {}, 10_000);
+  }
+}
