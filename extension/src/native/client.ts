@@ -4,6 +4,19 @@ import { NativeTransport } from './transport';
 
 export type PermissionMode = 'ask' | 'edit' | 'agent';
 
+export interface RtkStatusInfo {
+  available: boolean;
+  enabled: boolean;
+  binaryPath?: string | null;
+  version?: string | null;
+}
+
+export interface OutputFilterSnapshot {
+  enableBuiltinCompactor: boolean;
+  enableRtk: boolean;
+  rtk: RtkStatusInfo;
+}
+
 export interface HostHelloInfo {
   hostName: string;
   hostVersion: string;
@@ -12,6 +25,7 @@ export interface HostHelloInfo {
   arch: string;
   maxFrameBytes: number;
   privilegeNotice: string;
+  outputFilter?: OutputFilterSnapshot;
   capabilities: string[];
 }
 
@@ -155,6 +169,11 @@ export interface ToolClient {
   }): Promise<McpHubSnapshot>;
   listMcpImportCandidates?(): Promise<McpImportCandidate[]>;
   setProjectMcpTrust?(workspaceId: string, trusted: boolean): Promise<McpHubSnapshot>;
+  getOutputFilterConfig?(): Promise<OutputFilterSnapshot>;
+  setOutputFilterConfig?(patch: {
+    enableBuiltinCompactor?: boolean;
+    enableRtk?: boolean;
+  }): Promise<OutputFilterSnapshot>;
   onDisconnect(cb: (reason: string) => void): () => void;
 }
 
@@ -399,6 +418,17 @@ export class NativeHostClient implements ToolClient {
       { workspaceId, trusted },
       45_000,
     )) as unknown as McpHubSnapshot;
+  }
+
+  async getOutputFilterConfig(): Promise<OutputFilterSnapshot> {
+    return (await this.transport.request('output.get_config', {}, 10_000)) as unknown as OutputFilterSnapshot;
+  }
+
+  async setOutputFilterConfig(patch: {
+    enableBuiltinCompactor?: boolean;
+    enableRtk?: boolean;
+  }): Promise<OutputFilterSnapshot> {
+    return (await this.transport.request('output.set_config', patch, 10_000)) as unknown as OutputFilterSnapshot;
   }
 
   async clearLogs(): Promise<Record<string, unknown>> {

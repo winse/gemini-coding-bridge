@@ -1,8 +1,8 @@
 import { AdapterEvent, ConversationBinding, ConversationSnapshot, SendReceipt } from './adapter/types';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
-import { HostHelloInfo, PermissionMode, WorkspaceSummary } from './native/client';
+import { HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
 import { TaskCheckpoint } from './storage/indexeddb';
-import { BridgePreferences } from './storage/preferences';
+import { BridgePreferences, WebModelPlatform } from './storage/preferences';
 
 export const SIDEPANEL_PORT_NAME = 'gcb-sidepanel-ui-port';
 
@@ -25,12 +25,14 @@ export interface BridgeDashboardState {
   hostConnected: boolean;
   hostError: string | null;
   hostInfo: HostHelloInfo | null;
+  outputFilter?: OutputFilterSnapshot | null;
   workspaces: WorkspaceSummary[];
   preferences: BridgePreferences;
   mcpHub?: McpHubSnapshot;
   mcpImportCandidates?: McpImportCandidate[];
   activeTabGemini: {
     tabId: number;
+    platform?: WebModelPlatform;
     conversationKey: string;
     documentId: string;
     generating: boolean;
@@ -45,7 +47,13 @@ export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'openSetupPage' }
   | { channel: 'gcb:ui-action'; action: 'openActivityPage' }
   | { channel: 'gcb:ui-action'; action: 'openWorkbenchPage' }
-  | { channel: 'gcb:ui-action'; action: 'focusGeminiTab'; tabId?: number }
+  | { channel: 'gcb:ui-action'; action: 'focusGeminiTab'; tabId?: number; platform?: WebModelPlatform }
+  | { channel: 'gcb:ui-action'; action: 'failoverPlatform'; targetPlatform: WebModelPlatform }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'updateOutputFilter';
+      patch: { enableBuiltinCompactor?: boolean; enableRtk?: boolean };
+    }
   | { channel: 'gcb:ui-action'; action: 'enqueueSteering'; instruction: string }
   | { channel: 'gcb:ui-action'; action: 'steerSubagent'; subagentId: string; instruction: string }
   | { channel: 'gcb:ui-action'; action: 'stopSubagent'; subagentId: string }
@@ -81,6 +89,7 @@ export type SidePanelActionMessage =
         agentAllowedCommands?: string[];
         selectedWorkspaceId?: string | null;
         maxConcurrentWorkers?: number;
+        preferredPlatform?: WebModelPlatform;
       };
     }
   | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string }

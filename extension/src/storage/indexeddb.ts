@@ -1,6 +1,7 @@
 import { ConversationBinding } from '../adapter/types';
 import { PermissionMode, ToolPreviewInfo } from '../native/client';
 import { SubagentRoleName, ToolResultItem } from '../protocol/schemas';
+import { WebModelPlatform } from './preferences';
 
 export type AgentStateName =
   | 'IDLE'
@@ -46,6 +47,7 @@ export interface ActivityLogEntry {
   diff?: string;
   rawOutputJson?: string;
   subagentId?: string;
+  compactionLabel?: string;
 }
 
 export interface ToolCallCardItem {
@@ -60,6 +62,7 @@ export interface ToolCallCardItem {
   removedLines?: number;
   commandLine?: string;
   targetPaths?: string[];
+  compactionLabel?: string;
 }
 
 export type SubagentRunStatus =
@@ -115,6 +118,7 @@ export interface BackgroundJobRecord {
   stderr: string;
   stdoutCursor: number;
   stderrCursor: number;
+  compactionLabel?: string;
 }
 
 export type ChatMessagePart =
@@ -159,6 +163,7 @@ export interface TaskCheckpoint {
   sessionId: string;
   projectName: string;
   os: string;
+  platform?: WebModelPlatform;
   binding: ConversationBinding;
   mode: PermissionMode;
   autoSend: boolean;
@@ -180,6 +185,9 @@ export interface TaskCheckpoint {
   modifiedFiles: string[];
   testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
   pauseReason: string | null;
+  driftPaused?: boolean;
+  platformBlockedPaused?: boolean;
+  lastCompactionSavedPercent?: number;
   aiQuestion: string | null;
   finalSummary: string | null;
   logs: ActivityLogEntry[];
