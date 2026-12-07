@@ -1,0 +1,64 @@
+import { AdapterEvent, ConversationBinding, ConversationSnapshot, SendReceipt } from './adapter/types';
+import { HostHelloInfo, PermissionMode, WorkspaceSummary } from './native/client';
+import { TaskCheckpoint } from './storage/indexeddb';
+import { BridgePreferences } from './storage/preferences';
+
+export const SIDEPANEL_PORT_NAME = 'gcb-sidepanel-ui-port';
+
+export type ContentToBackgroundMessage = {
+  channel: 'gcb:adapter-event';
+  event: AdapterEvent;
+};
+
+export type BackgroundToContentMessage =
+  | { channel: 'gcb:content-cmd'; cmd: 'snapshot' }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'send';
+      text: string;
+      expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>;
+    }
+  | { channel: 'gcb:content-cmd'; cmd: 'stopGeneration' };
+
+export interface BridgeDashboardState {
+  hostConnected: boolean;
+  hostError: string | null;
+  hostInfo: HostHelloInfo | null;
+  workspaces: WorkspaceSummary[];
+  preferences: BridgePreferences;
+  activeTabGemini: {
+    tabId: number;
+    conversationKey: string;
+    documentId: string;
+    generating: boolean;
+    hasDraft: boolean;
+  } | null;
+  checkpoint: TaskCheckpoint | null;
+}
+
+export type SidePanelActionMessage =
+  | { channel: 'gcb:ui-action'; action: 'getState' }
+  | { channel: 'gcb:ui-action'; action: 'checkConnection' }
+  | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
+  | { channel: 'gcb:ui-action'; action: 'selectWorkspace'; workspaceId: string }
+  | { channel: 'gcb:ui-action'; action: 'revokeWorkspace'; workspaceId: string }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'updatePreferences';
+      patch: { mode?: PermissionMode; autoSend?: boolean };
+    }
+  | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string }
+  | { channel: 'gcb:ui-action'; action: 'confirmSend' }
+  | { channel: 'gcb:ui-action'; action: 'sendProtocolReminder' }
+  | { channel: 'gcb:ui-action'; action: 'decideApproval'; decision: 'allow_once' | 'reject' }
+  | { channel: 'gcb:ui-action'; action: 'pause' }
+  | { channel: 'gcb:ui-action'; action: 'resume' }
+  | { channel: 'gcb:ui-action'; action: 'stop' }
+  | { channel: 'gcb:ui-action'; action: 'exportLogs' }
+  | { channel: 'gcb:ui-action'; action: 'clearLogs' };
+
+export type ContentCommandResponse =
+  | { ok: true; snapshot: ConversationSnapshot }
+  | { ok: true; receipt: SendReceipt }
+  | { ok: true }
+  | { ok: false; error: string };

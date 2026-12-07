@@ -1,0 +1,640 @@
+import 'fake-indexeddb/auto';
+import { describe, expect, it } from 'vitest';
+import { isTrustedGeminiTabSender } from '../entrypoints/background';
+import {
+  AdapterEvent,
+  ConversationBinding,
+  ConversationSnapshot,
+  PlatformAdapter,
+  SendReceipt,
+} from '../src/adapter/types';
+import { AgentRuntime } from '../src/agent/loop';
+import {
+  HostHelloInfo,
+  OperationStatusInfo,
+  PermissionMode,
+  SessionExportInfo,
+  ToolClient,
+  ToolPreviewInfo,
+  WorkspaceSummary,
+} from '../src/native/client';
+import { IndexedDbCheckpointStore } from '../src/storage/indexeddb';
+
+class MockPlatformAdapter implements PlatformAdapter {
+  currentSnapshot: ConversationSnapshot = {
+    route: '/app/conv-100',
+    conversationKey: 'conv:conv-100',
+    assistantMessageKey: 'a:0',
+    userMessageKey: 'u:0',
+    assistantTurnCount: 1,
+    userTurnCount: 1,
+    text: 'Ready',
+    gcbCodeBlocks: [],
+    generating: false,
+    draft: '',
+    error: null,
+    platformBlocked: false,
+    documentId: 'doc-fixed-1',
+  };
+
+  sentMessages: string[] = [];
+  private readonly listeners = new Set<(e: AdapterEvent) => void>();
+
+  async snapshot(): Promise<ConversationSnapshot> {
+    return structuredClone(this.currentSnapshot);
+  }
+
+  async send(
+    text: string,
+    expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
+  ): Promise<SendReceipt> {
+    if (
+      this.currentSnapshot.documentId !== expected.documentId ||
+      this.currentSnapshot.conversationKey !== expected.conversationKey
+    ) {
+      return {
+        ok: false,
+        submittedAtMs: Date.now(),
+        userMessageKey: null,
+        assistantBaselineKey: null,
+        assistantBaselineCount: this.currentSnapshot.assistantTurnCount,
+        error: { code: 'SESSION_MISMATCH', message: 'Conversation changed' },
+      };
+    }
+    this.sentMessages.push(text);
+    this.currentSnapshot.userTurnCount += 1;
+    this.currentSnapshot.userMessageKey = `u:${this.currentSnapshot.userTurnCount}`;
+    return {
+      ok: true,
+      submittedAtMs: Date.now(),
+      userMessageKey: this.currentSnapshot.userMessageKey,
+      assistantBaselineKey: this.currentSnapshot.assistantMessageKey,
+      assistantBaselineCount: this.currentSnapshot.assistantTurnCount,
+    };
+  }
+
+  observe(listener: (event: AdapterEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  async stopGeneration(): Promise<void> {}
+
+  markTurnBaseline(_snapshot: ConversationSnapshot): void {}
+
+  emitAssistantGcbReply(payload: Record<string, unknown>): void {
+    const raw = JSON.stringify(payload);
+    this.currentSnapshot.assistantTurnCount += 1;
+    this.currentSnapshot.assistantMessageKey = `a:${this.currentSnapshot.assistantTurnCount}`;
+    this.currentSnapshot.text = `\`\`\`gcb\n${raw}\n\`\`\``;
+    this.currentSnapshot.gcbCodeBlocks = [raw];
+    for (const cb of this.listeners) {
+      cb({ type: 'turn_completed', snapshot: structuredClone(this.currentSnapshot) });
+    }
+  }
+
+  switchRoute(newConvKey: string): void {
+    const prev = this.currentSnapshot.conversationKey;
+    this.currentSnapshot.conversationKey = newConvKey;
+    this.currentSnapshot.route = `/app/${newConvKey.replace('conv:', '')}`;
+    for (const cb of this.listeners) {
+      cb({
+        type: 'route_changed',
+        previousKey: prev,
+        currentKey: newConvKey,
+        snapshot: structuredClone(this.currentSnapshot),
+      });
+    }
+  }
+}
+
+class MockHostToolClient implements ToolClient {
+  executedOps: string[] = [];
+  modifiedFiles: string[] = [];
+  lastTestStatus = 'not_run';
+  pollCounter = 0;
+  statusMap = new Map<string, OperationStatusInfo>();
+
+  onDisconnect(_cb: (reason: string) => void): () => void {
+    return () => undefined;
+  }
+
+  async hello(): Promise<HostHelloInfo> {
+    return {
+      hostName: 'com.geminicoding.bridge',
+      hostVersion: '0.1.0',
+      protocolVersion: 1,
+      os: 'windows',
+      arch: 'x86_64',
+      maxFrameBytes: 262144,
+      privilegeNotice: '以当前用户权限运行',
+      capabilities: [],
+    };
+  }
+
+  async health(): Promise<Record<string, unknown>> {
+    return { status: 'ok' };
+  }
+
+  async pickWorkspace(): Promise<WorkspaceSummary> {
+    return {
+      workspaceId: 'ws-java',
+      name: 'my-java-app',
+      displayHint: '.../code/my-java-app',
+      allowSendToGemini: true,
+      lastUsedAtMs: Date.now(),
+    };
+  }
+
+  async listWorkspaces(): Promise<WorkspaceSummary[]> {
+    return [await this.pickWorkspace()];
+  }
+
+  async revokeWorkspace(): Promise<void> {}
+
+  async bindSession(_params: {
+    sessionId: string;
+    workspaceId: string;
+    mode: PermissionMode;
+  }): Promise<{ projectName: string }> {
+    return { projectName: 'my-java-app' };
+  }
+
+  async closeSession(): Promise<void> {}
+
+  async previewTool(params: {
+    operationId: string;
+    name: ToolPreviewInfo['tool'];
+    args: Record<string, unknown>;
+  }): Promise<ToolPreviewInfo> {
+    return {
+      operationId: params.operationId,
+      tool: params.name,
+      requiresApproval: true,
+      summary: `预览 ${params.name}`,
+      diff: '--- a/Calc.java\n+++ b/Calc.java\n-return a - b;\n+return a + b;',
+      expectedHashes: ['src/Calc.java:sha256:v1'],
+      risks: [],
+    };
+  }
+
+  async approveTool(params: {
+    operationId: string;
+  }): Promise<{ approvalId: string; expiresAtMs: number }> {
+    return {
+      approvalId: `apr-for-${params.operationId}`,
+      expiresAtMs: Date.now() + 300_000,
+    };
+  }
+
+  async callTool(params: {
+    operationId: string;
+    name: string;
+    args: Record<string, unknown>;
+    approvalId?: string;
+  }): Promise<Record<string, unknown>> {
+    this.executedOps.push(params.operationId);
+
+    if (params.name === 'project_info') {
+      return { projectName: 'my-java-app', languages: ['Java (Maven)'] };
+    }
+    if (params.name === 'list_files') {
+      return { entries: [{ path: 'src/Calc.java', kind: 'file', size: 120 }], truncated: false };
+    }
+    if (params.name === 'search') {
+      return {
+        matches: [{ path: 'src/Calc.java', line: 3, snippet: 'return a - b;' }],
+        truncated: false,
+      };
+    }
+    if (params.name === 'read_files') {
+      return {
+        files: [
+          {
+            path: 'src/Calc.java',
+            text: 'public class Calc { int add(int a,int b){ return a - b; } }',
+            hash: 'sha256:v1',
+          },
+        ],
+      };
+    }
+    if (params.name === 'edit_files') {
+      if (!params.approvalId) throw new Error('Missing approvalId in edit mode');
+      if (!this.modifiedFiles.includes('src/Calc.java')) {
+        this.modifiedFiles.push('src/Calc.java');
+      }
+      this.lastTestStatus = 'pending_retest';
+      return {
+        files: [{ path: 'src/Calc.java', status: 'applied', newHash: 'sha256:v2' }],
+      };
+    }
+    if (params.name === 'run_command') {
+      if (!params.approvalId) throw new Error('Missing approvalId for shell');
+      const argv = (params.args.args as string[] | undefined) ?? [];
+      if (argv.includes('--fail-first')) {
+        this.lastTestStatus = 'failed';
+        return { exitCode: 1, running: false, stdout: 'Tests run: 1, Failures: 1', stderr: '' };
+      }
+      if (argv.includes('--long-running')) {
+        this.pollCounter = 0;
+        return {
+          jobId: 'job-long-90s',
+          running: true,
+          stdout: '[1/3] Compiling...\n',
+          stderr: '',
+          stdoutCursor: 19,
+          stderrCursor: 0,
+        };
+      }
+      return { exitCode: 0, running: false, stdout: 'M src/Calc.java', stderr: '' };
+    }
+    return {};
+  }
+
+  async pollJob(): Promise<Record<string, unknown>> {
+    this.pollCounter += 1;
+    if (this.pollCounter < 3) {
+      return {
+        jobId: 'job-long-90s',
+        running: true,
+        stdout: `[${this.pollCounter + 1}/3] Running suite...\n`,
+        stderr: '',
+        stdoutCursor: 19 + this.pollCounter * 20,
+        stderrCursor: 0,
+      };
+    }
+    this.lastTestStatus = 'passed';
+    return {
+      jobId: 'job-long-90s',
+      running: false,
+      status: 'exited',
+      exitCode: 0,
+      stdout: 'BUILD SUCCESS - All tests passed!\n',
+      stderr: '',
+      stdoutCursor: 100,
+      stderrCursor: 0,
+    };
+  }
+
+  async stopJob(): Promise<Record<string, unknown>> {
+    return { stopped: true };
+  }
+
+  async operationStatus(operationId: string): Promise<OperationStatusInfo> {
+    return (
+      this.statusMap.get(operationId) ?? {
+        operationId,
+        found: false,
+        state: 'NOT_FOUND',
+      }
+    );
+  }
+
+  async exportLogs(sessionId?: string): Promise<SessionExportInfo> {
+    return {
+      dataDirHint: 'GeminiCodingBridge',
+      session: {
+        sessionId: sessionId ?? 's1',
+        workspaceId: 'ws-java',
+        mode: 'edit',
+        modifiedFiles: [...this.modifiedFiles],
+        lastTestStatus: this.lastTestStatus,
+      },
+      operations: [],
+    };
+  }
+
+  async clearLogs(): Promise<Record<string, unknown>> {
+    return { clearedOperations: 0 };
+  }
+}
+
+describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Security', () => {
+  it('completes a full 10-round closed loop without duplicate side effects and uses Host truth on done', async () => {
+    const adapter = new MockPlatformAdapter();
+    const host = new MockHostToolClient();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+
+    const runtime = new AgentRuntime(adapter, host, store, { jobPollIntervalMs: 10 });
+    const cp0 = await runtime.startTask({
+      tabId: 10,
+      workspaceId: 'ws-java',
+      userTask: '修复 Calc.add 单测并验证',
+      mode: 'edit',
+      autoSend: true,
+    });
+
+    const sessionId = cp0.sessionId;
+    expect(adapter.sentMessages).toHaveLength(1);
+    expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+
+    const waitState = async (target: string) => {
+      for (let i = 0; i < 60; i++) {
+        if (runtime.getCheckpoint()?.state === target) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for state ${target}, current=${runtime.getCheckpoint()?.state}`);
+    };
+
+    const waitRound = async (round: number) => {
+      for (let i = 0; i < 80; i++) {
+        const c = runtime.getCheckpoint();
+        if (c?.state === 'WAIT_AI' && c.round === round) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for WAIT_AI round ${round}`);
+    };
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r1',
+      round: 1,
+      calls: [
+        { id: 'c1', name: 'project_info', args: {} },
+        { id: 'c2', name: 'list_files', args: { path: '.' } },
+      ],
+    });
+    await waitRound(2);
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r2',
+      round: 2,
+      calls: [{ id: 'c1', name: 'search', args: { query: 'add', mode: 'literal' } }],
+    });
+    await waitRound(3);
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r3',
+      round: 3,
+      calls: [{ id: 'c1', name: 'read_files', args: { files: [{ path: 'src/Calc.java' }] } }],
+    });
+    await waitRound(4);
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r4',
+      round: 4,
+      calls: [
+        {
+          id: 'c1',
+          name: 'edit_files',
+          args: {
+            edits: [
+              {
+                path: 'src/Calc.java',
+                oldText: 'return a - b;',
+                newText: 'return a + b;',
+                expectedHash: 'sha256:v1',
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await waitState('APPROVAL');
+    await runtime.decideApproval('allow_once');
+    await waitRound(5);
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r5',
+      round: 5,
+      calls: [{ id: 'c1', name: 'run_command', args: { program: 'mvn.cmd', args: ['test', '--fail-first'] } }],
+    });
+    await waitState('APPROVAL');
+    await runtime.decideApproval('allow_once');
+    await waitRound(6);
+    expect(runtime.getCheckpoint()?.testStatus).toBe('failed');
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r6',
+      round: 6,
+      calls: [{ id: 'c1', name: 'read_files', args: { files: [{ path: 'src/Calc.java' }] } }],
+    });
+    await waitRound(7);
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r7',
+      round: 7,
+      calls: [
+        {
+          id: 'c1',
+          name: 'edit_files',
+          args: {
+            edits: [
+              {
+                path: 'src/Calc.java',
+                oldText: 'return a + b;',
+                newText: 'return Math.addExact(a, b);',
+                expectedHash: 'sha256:v2',
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await waitState('APPROVAL');
+    await runtime.decideApproval('allow_once');
+    await waitRound(8);
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r8',
+      round: 8,
+      calls: [
+        {
+          id: 'c1',
+          name: 'run_command',
+          args: { program: 'flutter.bat', args: ['test', '--long-running'] },
+        },
+      ],
+    });
+    await waitState('APPROVAL');
+    await runtime.decideApproval('allow_once');
+    await waitRound(9);
+    expect(host.pollCounter).toBe(3);
+    expect(runtime.getCheckpoint()?.testStatus).toBe('passed');
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r9',
+      round: 9,
+      calls: [{ id: 'c1', name: 'run_command', args: { program: 'git', args: ['status', '--short'] } }],
+    });
+    await waitState('APPROVAL');
+    await runtime.decideApproval('allow_once');
+    await waitRound(10);
+
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'done',
+      session: sessionId,
+      request: 'r10',
+      round: 10,
+      summary: '已完成修复并通过全套单元测试',
+    });
+    await waitState('COMPLETED');
+
+    const finalCp = runtime.getCheckpoint()!;
+    expect(finalCp.state).toBe('COMPLETED');
+    expect(finalCp.modifiedFiles).toEqual(['src/Calc.java']);
+    expect(finalCp.testStatus).toBe('passed');
+
+    const uniqueOps = new Set(host.executedOps);
+    expect(uniqueOps.size).toBe(host.executedOps.length);
+    runtime.dispose();
+  });
+
+  it('isolates results and pauses immediately if user switches Gemini conversation mid-task', async () => {
+    const adapter = new MockPlatformAdapter();
+    const host = new MockHostToolClient();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+
+    const runtime = new AgentRuntime(adapter, host, store);
+    await runtime.startTask({
+      tabId: 10,
+      workspaceId: 'ws-java',
+      userTask: '读取项目信息',
+      mode: 'edit',
+      autoSend: true,
+    });
+
+    const sentBeforeSwitch = adapter.sentMessages.length;
+    adapter.switchRoute('conv:other-chat-999');
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('会话切换');
+    expect(adapter.sentMessages.length).toBe(sentBeforeSwitch);
+    runtime.dispose();
+  });
+
+  it('marks crashed IN_FLIGHT operations as UNKNOWN on recovery and refuses automatic replay', async () => {
+    const adapter = new MockPlatformAdapter();
+    const host = new MockHostToolClient();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+
+    await store.saveCheckpoint({
+      sessionId: 's-crash',
+      projectName: 'my-java-app',
+      os: 'windows',
+      binding: {
+        tabId: 10,
+        documentId: 'doc-fixed-1',
+        conversationKey: 'conv:conv-100',
+        workspaceId: 'ws-java',
+      },
+      mode: 'edit',
+      autoSend: true,
+      state: 'EXECUTE',
+      round: 2,
+      maxRounds: 30,
+      requestId: 'r2',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [
+        {
+          operationId: 's-crash:r2:a_2:c1',
+          callId: 'c1',
+          toolName: 'run_command',
+          status: 'IN_FLIGHT',
+          summary: 'run_command',
+        },
+      ],
+      recentSummary: '执行命令中',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      updatedAtMs: Date.now(),
+    });
+
+    host.statusMap.set('s-crash:r2:a_2:c1', {
+      operationId: 's-crash:r2:a_2:c1',
+      found: true,
+      toolName: 'run_command',
+      state: 'UNKNOWN',
+    });
+
+    const runtime = new AgentRuntime(adapter, host, store);
+    const recovered = await runtime.recover();
+
+    expect(recovered?.state).toBe('PAUSED');
+    expect(recovered?.operations[0]?.status).toBe('UNKNOWN');
+    expect(recovered?.pauseReason).toContain('UNKNOWN_OUTCOME');
+    expect(host.executedOps).toHaveLength(0);
+    runtime.dispose();
+  });
+
+  it('validates Chrome sender metadata and rejects forged origins, iframes, or foreign extensions', () => {
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+    };
+
+    expect(
+      isTrustedGeminiTabSender({
+        id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        frameId: 0,
+        url: 'https://gemini.google.com/app/123',
+        tab: { id: 5 } as chrome.tabs.Tab,
+      }),
+    ).toBe(true);
+
+    expect(
+      isTrustedGeminiTabSender({
+        id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        frameId: 1,
+        url: 'https://gemini.google.com/app/123',
+        tab: { id: 5 } as chrome.tabs.Tab,
+      }),
+    ).toBe(false);
+
+    expect(
+      isTrustedGeminiTabSender({
+        id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        frameId: 0,
+        url: 'https://evil.example.com/gemini.google.com',
+        tab: { id: 5 } as chrome.tabs.Tab,
+      }),
+    ).toBe(false);
+
+    expect(
+      isTrustedGeminiTabSender({
+        id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        frameId: 0,
+        url: 'https://gemini.google.com/app/123',
+        tab: { id: 5 } as chrome.tabs.Tab,
+      }),
+    ).toBe(false);
+  });
+});
