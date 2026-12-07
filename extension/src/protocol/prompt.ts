@@ -98,6 +98,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
 /**
  * Generates a role-scoped, context-isolated system prompt for a spawned Subagent (`/root/<subagentId>`).
  * Explicitly strips subagent-spawning tools (`depth = 1`) to guarantee flat star topology.
+ * Leads with a uniform `[GCB-Subagent]` header so Gemini's auto-generated chat title is easy to identify.
  */
 export function buildSubagentTaskPrompt(ctx: SubagentPromptContext): string {
   const allowedLines = (Object.keys(TOOL_SIGNATURES) as ToolName[])
@@ -110,6 +111,7 @@ export function buildSubagentTaskPrompt(ctx: SubagentPromptContext): string {
       : '';
 
   return [
+    `[GCB-Subagent] ${ctx.projectName} - ${ctx.title} (@${ctx.subagentId} / ${ctx.role})`,
     `你是子代理 /root/${ctx.subagentId}（角色：${ctx.role} · 任务：${ctx.title}）。`,
     '你拥有独立的上下文窗口，只负责高效完成主代理委派的专项子任务，并在完成后用 done 返回高密度结构化结论（注明准确文件路径、关键符号/行号与验证证据）。',
     '你不能再向下派发子代理，也不要向人类用户发起无关闲聊；遇到无法越过的阻塞直接在 done summary 中清晰汇报原因。',

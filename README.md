@@ -1,61 +1,112 @@
 # Gemini Coding Bridge
 
-连接 **Gemini 网页端** 与 **本地开发环境** 的极简编程桥接工具（Chrome Manifest V3 扩展 + Rust Native Host）。
+**把你的 Gemini 网页版，变成一个能看懂本地代码、动手改文件、还能“分身并行干活”的 AI 编程工作台。**
 
-保留 Gemini 原生网页订阅与模型选择，无需启动本地 HTTP 服务、无需配置复杂 MCP 地址或内网穿透，在单个授权工作区内完成 **“理解需求 → 搜索/读取代码 → 预览并修改文件 → 执行构建与测试 → 根据反馈修复 → 总结”** 的可控闭环。
+如果你平时习惯直接用浏览器里的 Gemini 网页版写代码，一定遇到过这些烦恼：每次都要手动复制文件贴进去、改完再一段段粘回来、遇到编译测试还得干等着，既不想额外买昂贵的 API Key，也不想在电脑上折腾一堆复杂的本地服务器和端口。
 
-## 核心特性
+**Gemini Coding Bridge** 就是为解决这个问题而生的。它由一个 **Chrome 浏览器扩展** 和一个轻量级 **本地助手程序（Rust）** 组成，直接复用了你现有的 Gemini 网页订阅，零网络端口监听，在你的授权下安全连接本地项目目录，让你在一个清爽的三栏工作台里完成从“提需求”到“改代码、跑测试、看对比、一键撤回”的完整闭环。
 
-- **一页式初始化注册配置台（零监听端口）**：
-  - **浏览器端一站式配置页（`setup.html`）**：首次安装自动打开（或从 Side Panel 随时呼出），在一页内集中完成环境核对、当前 32 位扩展 ID 自动识别、`gcb-host.exe` 路径与初始项目目录填写、默认权限策略设置、一键生成 PowerShell / CLI 注册指令以及同页实时 Host 握手验证。
-  - **Windows 桌面单窗口向导与 CLI 自注册**：内置免管理员权限的 `installer/windows/Launch-Setup.cmd`（`Setup-GUI.ps1`）原生窗口向导，以及 `gcb-host register | doctor | unregister` 自注册诊断子命令。
-- **零歧义实时交互反馈与宽屏活动审计台（`activity.html`）**：
-  - **强区分轮次归属**：Side Panel 内置「自动进行中（蓝灯脉冲）vs 需要你介入（琥珀色高亮）」状态主横幅、1 秒级实时耗时计时器、单轮 4 步微进度条与 Chrome 扩展图标角标提醒。
-  - **独立宽屏活动审计台（`activity.html`）**：结构化记录每次工具调用的入参命令、目标文件、耗时、退出码、分离的 `stdout/stderr` 与红绿着色 Unified Diff，支持多维筛选、关键词搜索与一键导出审计 JSON。
-- **零端口 Native Messaging 架构**：通过 Chrome `connectNative` 与本地 Rust Host 进行有界（256 KiB）JSON-RPC 通信，不监听任何 TCP/HTTP 端口，`stdout` 仅输出长度前缀协议帧。
-- **GCB/1 结构化围栏协议与 Host 权威安全边界**：
-  - 仅允许访问用户显式授权的项目根目录，逐段阻断路径穿越、盘符/UNC、Windows ADS、保留设备名与越界符号链接/Reparse Point。
-  - 支持 **Ask / Edit（默认）/ Agent** 三层权限模式；一次性审批令牌（`approvalId`）绑定操作摘要、预期文件 SHA-256 与 5 分钟有效期；硬性拦截 `.env*`/私钥证书等凭据文件并对命令输出脱敏。
-  - 原子文件替换保留原有 UTF-8 BOM 与 CRLF/LF 换行格式；持久化 `journal.jsonl` 支持崩溃断线对账（`UNKNOWN_OUTCOME` 绝不自动重放副作用命令）。
+## 它能帮你做什么？
 
-## 目录结构
+- **直接用现成的 Gemini 网页版，不用买 API**
+  保留你在网页端熟悉的订阅与模型选择。不用配置代理、不用开本地 HTTP 服务，浏览器与本地助手之间通过 Chrome 原生安全通道直连。
+- **清爽的三栏编程工作台，告别来回复制粘贴**
+  打开扩展即可进入专属工作台：左边选项目和会话，中间像平时聊天一样提需求（底层工具指令自动隐藏，只留干净的对话与进展卡片），右边实时查看红绿代码差异（Diff）、命令输出与任务进度。
+- **不再傻等：后台跑命令 + 多助手并行协作**
+  - **耗时命令丢后台**：编译、全量测试、打包等慢操作可以在后台安静运行，主助手不用干等，可以同时继续读代码或排查问题，等命令跑完会自动收到通知。
+  - **复杂任务自动分身**：面对跨模块的大需求，主助手可以同时派出 1～4 个不同分工的子代理（查代码的 `explore`、改代码的 `coder`、跑测试的 `verifier`、做审查的 `reviewer`）并行推进，大幅缩短等待时间。
+  - **独立副本放心试错**：高风险改动可以放进独立的 Git Worktree 隔离目录里完成，改完后你在右侧审阅完 Diff，满意就一键 **合入主工作区**，不满意一键 **丢弃副本**，绝不弄脏当前代码。
+- **随时插话纠偏，一切尽在掌握**
+  AI 正在跑的时候发现方向偏了？直接在输入框发一句补充说明即可插队纠偏；想单独吩咐某个子代理，直接输入 `@子代理名 你的指令` 就能精准传达。
+- **安全有底线，每一步都由你拍板**
+  - **绝不越界**：只允许访问你亲手授权的项目文件夹，电脑里其他目录一概碰不到。
+  - **敏感信息保护**：自动拦截 `.env`、私钥、证书等凭据文件，防止密钥意外外泄。
+  - **三档权限随心切**：支持 **Ask（只看不改）**、**Edit（默认，改文件或跑命令前必须经你同意）**、**Agent（授权范围内高效协作）**。
+  - **改错了随时反悔**：每次修改前自动留档，输入 `/undo` 或点一下「回滚最近修改」就能立刻还原。
+
+## 三步快速上手
+
+### 第一步：准备本地助手与扩展
+
+1. **构建本地助手（Rust）**：
+   ```bash
+   cd host
+   cargo build --release
+   ```
+2. **构建浏览器扩展**：
+   ```bash
+   cd extension
+   npm install
+   npm run build
+   ```
+3. 打开 Chrome 浏览器，访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序**，选择 `extension/.output/chrome-mv3` 目录。
+
+### 第二步：一页式完成连接配置
+
+首次安装扩展后会自动打开 **初始化配置页**（也可以随时在工作台左下角点击「初始化配置」打开）：
+
+- **Windows 用户**：直接双击 `installer/windows/Launch-Setup.cmd`，按图形向导点几下即可免管理员权限完成注册；也可在配置页一键复制注册命令执行。详细步骤见 [Windows 安装与连接指南](./docs/INSTALL_WINDOWS.md)。
+- 在配置页选好本地助手路径和你要授权的项目文件夹，点击测试连接，看到 **Rust Host 已连接** 即可开始使用。
+
+### 第三步：打开工作台，开始写代码
+
+点击浏览器工具栏的扩展图标打开工作台，选好项目目录，像跟同事聊天一样发需求就行，例如：
+
+- *“并行检索鉴权、路由与数据库模块的核心调用链，帮我画一份架构小结”*
+- *“后台启动全量测试，同时帮我定位最近改动引发的边界异常”*
+- *“在独立 Worktree 里为工具函数补齐单元测试并跑通”*
+
+## 常用快捷指令
+
+在工作台输入框里，除了自然语言，还支持几个顺手的小命令：
+
+| 指令 | 作用 |
+| :--- | :--- |
+| `/undo` | 一键把本地文件回滚到最近一次修改前的状态 |
+| `/review` | 切到右侧「变更 Diff」面板，集中审阅所有代码改动 |
+| `/agents` | 切到右侧「并行与后台」面板，查看各个子代理进度、独立轨迹和后台命令输出 |
+| `/compact` | 把当前进展打包成一份精炼的交接摘要，方便开新会话无缝接着干 |
+| `@子代理ID 指令` | 直接向某个正在运行或已暂停的子代理发送定向补充指令 |
+
+## 写给开发者的技术速览
+
+如果你关心底层实现、安全机制或想参与二次开发，这里是最核心的工程设计：
+
+- **零端口 Native Messaging 通信**：基于 Chrome `connectNative` 与 Rust `gcb-host` 通过长度前缀 JSON-RPC 通信，不监听任何 TCP/HTTP 端口；Host 侧采用异步多路复用，支持主代理与多个子代理并发调用。
+- **结构化围栏协议（GCB/1）与流式过滤**：工作台实时剥离底层协议围栏，仅向用户呈现干净的 Markdown 与工具卡片；单轮内置防死循环守卫与断线对账机制（`journal.jsonl`），未确认副作用绝不盲目重放。
+- **并发防冲突保障**：共享工作区内通过文件级路径租约防止多个子代理同时写坏同一文件；隔离模式下基于 `git worktree` 创建独立副本，合入前自动做基线快照以支持完整回滚。
+
+### 项目结构
 
 ```text
 gemini-coding-bridge/
-  extension/          # Chrome MV3 扩展 (WXT + TypeScript strict + sidepanel/setup/activity 三页面)
-  host/               # 本地原生守护进程 (Rust Cargo 工程：gcb-host，含 register/doctor/unregister CLI)
-  shared/             # GCB/1 与 Native RPC JSON Schema 及跨语言一致性测试样例
-  installer/windows/  # Windows 单窗口图形配置向导 (Launch-Setup.cmd / Setup-GUI.ps1)、HKCU 脚本与 Inno Setup
-  tests/e2e/          # 连接真实 Rust Host 的 Playwright 全链路端到端测试（闭环、反馈、初始化、活动审计）
-  docs/               # 完整项目文档与 V2 演进规划
+├── extension/          # Chrome MV3 扩展（WXT + TypeScript，含工作台 / 侧边栏 / 配置页 / 审计台）
+├── host/               # Rust 本地守护进程（gcb-host，含路径校验、审批、租约、Worktree 与 CLI）
+├── shared/             # 协议与 RPC Schema 定义及跨语言一致性样例
+├── installer/windows/  # Windows 免管理员图形配置向导（Launch-Setup.cmd）与安装脚本
+├── tests/e2e/          # 连接真实 Rust Host 的 Playwright 端到端与视觉测试
+└── docs/               # 产品规范、架构决策与 V2/V3 演进设计文档
 ```
 
-## 快速构建与测试
-
-### 1. Rust Native Host
+### 运行完整测试
 
 ```bash
-cd host
-cargo build --release
-cargo test
-```
+# Rust 本地助手单元测试与并发/Worktree 集成测试
+cd host && cargo test
 
-### 2. Chrome MV3 扩展与全栈 E2E 测试
-
-```bash
+# 扩展类型检查、单元测试与 Playwright 端到端测试
 cd extension
-npm install
-npm run typecheck   # TypeScript strict 类型检查
-npm test            # Vitest 协议、初始化、反馈、活动审计与闭环恢复单测
-npm run build       # 构建 .output/chrome-mv3 扩展包（含 sidepanel/setup/activity）
-npm run test:e2e    # 运行 Playwright 全套端到端与视觉验收测试
+npm run typecheck
+npm test
+npm run test:e2e
 ```
 
-## 文档目录（`docs/`）
+## 深入文档
 
-- [V2 深度调研与重构计划：主对话工作台与双层自治 Agent Loop (`docs/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md`)](./docs/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md)
-- [产品需求、技术架构与开发实施规范 (`docs/SPEC.md`)](./docs/SPEC.md)
-- [架构决策记录 (`docs/ADR.md`)](./docs/ADR.md)
-- [测试矩阵与发布标准 (`docs/TEST_MATRIX.md`)](./docs/TEST_MATRIX.md)
-- [Windows 11 一站式初始化注册、固定扩展 ID 与连接指南 (`docs/INSTALL_WINDOWS.md`)](./docs/INSTALL_WINDOWS.md)
-- [v0.1 实施与测试验收报告 (`docs/RELEASE_REPORT.md`)](./docs/RELEASE_REPORT.md)
+- [Windows 11 一站式安装与连接指南](./docs/INSTALL_WINDOWS.md)
+- [V3 并行子代理与异步执行设计方案](./docs/V3_SUBAGENT_AND_PARALLEL_EXECUTION_PLAN.md)
+- [V2 三栏工作台与自治循环重构计划](./docs/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md)
+- [产品需求与技术规范（SPEC）](./docs/SPEC.md)
+- [架构决策记录（ADR）](./docs/ADR.md)
+- [测试矩阵与发布标准](./docs/TEST_MATRIX.md)
+- [验收报告](./docs/RELEASE_REPORT.md)
