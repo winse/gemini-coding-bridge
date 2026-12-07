@@ -6,13 +6,20 @@ import { NativeRpcError } from '../native/transport';
 import { encodeResultsEnvelope } from '../protocol/encoder';
 import { parseGcbMessage } from '../protocol/parser';
 import { filterStreamingGcbFence } from '../protocol/streaming-filter';
-import { buildInitialTaskPrompt, buildProtocolReminderPrompt } from '../protocol/prompt';
+import {
+  buildInitialTaskPrompt,
+  buildProtocolReminderPrompt,
+  buildSubagentTaskPrompt,
+} from '../protocol/prompt';
 import {
   ErrorCode,
   MUTATING_TOOLS,
+  ORCHESTRATION_TOOLS,
   PROTOCOL_VERSION,
   READ_ONLY_TOOLS,
+  SubagentRoleName,
   ToolCallItem,
+  ToolName,
   ToolResultItem,
 } from '../protocol/schemas';
 import {
@@ -20,6 +27,8 @@ import {
   ChatMessage,
   ChatMessagePart,
   CheckpointStore,
+  PendingApprovalEntry,
+  SubagentSummaryRecord,
   TaskCheckpoint,
   ToolCallCardItem,
   TrackedOperation,
@@ -33,12 +42,45 @@ import {
   READ_ONLY_CONCURRENCY,
 } from './turn-gate';
 import { AutonomousLoopGuard } from './loop-guard';
+import { BackgroundJobReactor } from './job-reactor';
+import { WorkerPoolStatus } from '../subagent/tab-pool';
+
+export interface SubagentRuntimeContext {
+  subagentId: string;
+  parentSessionId: string;
+  role: SubagentRoleName;
+  title: string;
+  scopePaths?: string[];
+  allowedTools: ReadonlySet<ToolName>;
+  requestParentApproval(entry: PendingApprovalEntry): Promise<'allow_once' | 'reject'>;
+  onPlatformBlocked?(): void;
+}
+
+export interface SubagentOrchestratorDelegate {
+  handleOrchestrationCall(
+    parentCheckpoint: TaskCheckpoint,
+    call: ToolCallItem,
+  ): Promise<{ result: ToolResultItem; spawnedIds?: string[]; spawnMode?: 'parallel' | 'chain' }>;
+  decideQueuedSubagentApproval(decision: 'allow_once' | 'reject'): boolean;
+  hasPendingSubagentApproval(): PendingApprovalEntry | null;
+  pendingSubagentApprovalCount(): number;
+  getSubagents(): SubagentSummaryRecord[];
+  getPoolStatus(): WorkerPoolStatus;
+  steerSubagent(subagentId: string, instruction: string): Promise<void>;
+  stopSubagent(subagentId: string): Promise<void>;
+  applySubagentWorktree(subagentId: string): Promise<string[]>;
+  discardSubagentWorktree(subagentId: string): Promise<void>;
+  notifyUserActivity(): void;
+  stopAll(): Promise<void>;
+  reset(): void;
+}
 
 export interface AgentRuntimeConfig {
   maxRounds?: number;
   aiTimeoutMs?: number;
   jobPollIntervalMs?: number;
   enforceVerificationBeforeDone?: boolean;
+  subagentContext?: SubagentRuntimeContext;
 }
 
 export interface StartTaskInput {
@@ -47,6 +89,7 @@ export interface StartTaskInput {
   userTask: string;
   mode: PermissionMode;
   autoSend: boolean;
+  sessionIdOverride?: string;
   agentAllowedCommands?: string[];
 }
 
@@ -61,6 +104,10 @@ export class AgentRuntime {
   private readonly maxRounds: number;
   private readonly aiTimeoutMs: number;
   private readonly jobPollIntervalMs: number;
+  private readonly subagentContext?: SubagentRuntimeContext;
+  private readonly jobReactor: BackgroundJobReactor;
+  private orchestrator: SubagentOrchestratorDelegate | null = null;
+  private readonly mailboxQueue: string[] = [];
 
   private uiPanelConnected = true;
   private pauseRequested = false;
@@ -78,8 +125,52 @@ export class AgentRuntime {
   ) {
     this.maxRounds = config.maxRounds ?? DEFAULT_MAX_ROUNDS;
     this.aiTimeoutMs = config.aiTimeoutMs ?? DEFAULT_AI_TIMEOUT_MS;
-    this.jobPollIntervalMs = config.jobPollIntervalMs ?? 350;
+    this.jobPollIntervalMs = config.jobPollIntervalMs ?? 800;
     this.enforceVerificationBeforeDone = config.enforceVerificationBeforeDone ?? false;
+    this.subagentContext = config.subagentContext;
+
+    this.jobReactor = new BackgroundJobReactor(
+      this.host,
+      {
+        onUpdate: (jobs) => {
+          if (this.current) {
+            this.current.backgroundJobs = jobs;
+            this.emit();
+          }
+        },
+        onJobCompleted: (job, notification) => {
+          this.mailboxQueue.push(notification);
+          if (this.current) {
+            const lower = job.commandLine.toLowerCase();
+            if (
+              lower.includes('test') ||
+              lower.includes('vitest') ||
+              lower.includes('pytest') ||
+              lower.includes('jest') ||
+              lower.includes('cargo check')
+            ) {
+              this.current.testStatus = job.exitCode === 0 ? 'passed' : 'failed';
+            }
+            this.appendLog(
+              'tool',
+              `后台作业完成 (${job.jobId})：${job.commandLine} [exit ${job.exitCode ?? -1}]`,
+              job.stdout || job.stderr,
+              {
+                toolName: 'start_job',
+                status: job.exitCode === 0 ? 'ok' : 'error',
+                durationMs: job.durationMs,
+                exitCode: job.exitCode,
+                commandLine: job.commandLine,
+                stdout: job.stdout,
+                stderr: job.stderr,
+              },
+            );
+            void this.persistAndEmit();
+          }
+        },
+      },
+      Math.max(25, this.jobPollIntervalMs),
+    );
 
     this.unsubscribeAdapter = this.adapter.observe((ev) => {
       void this.onAdapterEvent(ev);
@@ -90,8 +181,107 @@ export class AgentRuntime {
     });
   }
 
+  attachOrchestrator(orchestrator: SubagentOrchestratorDelegate): void {
+    this.orchestrator = orchestrator;
+  }
+
+  pushMailboxNotification(notification: string): void {
+    this.mailboxQueue.push(notification);
+  }
+
+  syncSubagentSnapshot(): void {
+    if (!this.current || !this.orchestrator) return;
+    this.current.subagents = this.orchestrator.getSubagents();
+    this.current.workerPoolStatus = this.orchestrator.getPoolStatus();
+    for (const sub of this.current.subagents) {
+      if (sub.isolation === 'shared' || sub.worktreeApplied) {
+        for (const f of sub.modifiedFiles) {
+          if (!this.current.modifiedFiles.includes(f)) {
+            this.current.modifiedFiles.push(f);
+          }
+        }
+      }
+    }
+    const subApproval = this.orchestrator.hasPendingSubagentApproval();
+    const totalSubApprovals = this.orchestrator.pendingSubagentApprovalCount();
+    this.current.approvalQueueCount =
+      (this.approvalResolver ? 1 : 0) + totalSubApprovals;
+    if (!this.approvalResolver) {
+      this.current.pendingApproval = subApproval;
+    }
+    this.emit();
+  }
+
+  async steerSubagent(subagentId: string, instruction: string): Promise<void> {
+    if (!this.orchestrator) throw new Error('当前会话未启用子代理编排器');
+    await this.orchestrator.steerSubagent(subagentId, instruction);
+    this.syncSubagentSnapshot();
+    await this.persistAndEmit();
+  }
+
+  async stopSubagent(subagentId: string): Promise<void> {
+    if (!this.orchestrator) return;
+    await this.orchestrator.stopSubagent(subagentId);
+    this.syncSubagentSnapshot();
+    await this.persistAndEmit();
+  }
+
+  async applySubagentWorktree(subagentId: string): Promise<string[]> {
+    if (!this.orchestrator || !this.current) {
+      throw new Error('当前无活动会话可合入 Worktree');
+    }
+    const preSub = this.orchestrator.getSubagents().find((s) => s.subagentId === subagentId);
+    const appliedFiles = await this.orchestrator.applySubagentWorktree(subagentId);
+    for (const f of appliedFiles) {
+      if (!this.current.modifiedFiles.includes(f)) {
+        this.current.modifiedFiles.push(f);
+      }
+    }
+    if (preSub?.worktreeDiff) {
+      this.appendLog(
+        'tool',
+        `已合入子代理 ${subagentId} 的 Git Worktree 变更 (${appliedFiles.length} 个文件)`,
+        preSub.worktreeDiff,
+        {
+          toolName: 'edit_files',
+          status: 'ok',
+          targetPaths: appliedFiles,
+          diff: preSub.worktreeDiff,
+          subagentId,
+        },
+      );
+    }
+    this.syncSubagentSnapshot();
+    await this.persistAndEmit();
+    return appliedFiles;
+  }
+
+  async discardSubagentWorktree(subagentId: string): Promise<void> {
+    if (!this.orchestrator || !this.current) {
+      throw new Error('当前无活动会话可清理 Worktree');
+    }
+    await this.orchestrator.discardSubagentWorktree(subagentId);
+    this.appendLog('info', `已丢弃并清理子代理 ${subagentId} 的 Git Worktree 隔离副本`);
+    this.syncSubagentSnapshot();
+    await this.persistAndEmit();
+  }
+
+  async stopBackgroundJob(jobId: string): Promise<void> {
+    if (!this.current) return;
+    await this.host
+      .stopJob({
+        sessionId: this.current.sessionId,
+        workspaceId: this.current.binding.workspaceId,
+        jobId,
+      })
+      .catch(() => undefined);
+    this.jobReactor.markStopped(jobId);
+    await this.persistAndEmit();
+  }
+
   dispose(): void {
     this.clearAiTimer();
+    void this.jobReactor.stopAll();
     if (this.unsubscribeAdapter) {
       this.unsubscribeAdapter();
       this.unsubscribeAdapter = null;
@@ -110,9 +300,7 @@ export class AgentRuntime {
 
   setUiPanelConnected(connected: boolean): void {
     this.uiPanelConnected = connected;
-    if (!connected && this.current) {
-      // SPEC 3.3: Closing Side Panel allows current approved operation to complete,
-      // but prevents auto-sending the next round until reopened and re-confirmed.
+    if (!connected && this.current && !this.subagentContext) {
       this.pauseRequested = true;
       this.appendLog('info', 'Side Panel 已关闭：当前批准操作完成后将暂停发送下一轮');
       void this.persistAndEmit();
@@ -144,7 +332,6 @@ export class AgentRuntime {
       return this.current;
     }
 
-    // Reconcile any IN_FLIGHT operations with Host authoritative journal (SPEC 9.2 & 10.2)
     let foundUnknown = false;
     for (const op of this.current.operations) {
       if (op.status === 'IN_FLIGHT') {
@@ -187,10 +374,7 @@ export class AgentRuntime {
       await this.transitionToPaused(
         '检测到断线前存在未确认副作用 (UNKNOWN_OUTCOME)，请先核对本地文件或日志，不会自动重跑',
       );
-    } else if (
-      this.current.state !== 'COMPLETED' &&
-      this.current.state !== 'FAILED'
-    ) {
+    } else if (this.current.state !== 'COMPLETED' && this.current.state !== 'FAILED') {
       await this.transitionToPaused('已从检查点恢复任务状态，请确认会话绑定后继续');
     }
 
@@ -201,6 +385,12 @@ export class AgentRuntime {
     this.clearAiTimer();
     this.failureTracker.reset();
     this.loopGuard.reset();
+    this.jobReactor.reset();
+    this.mailboxQueue.splice(0);
+    if (!this.subagentContext && this.orchestrator) {
+      await this.orchestrator.stopAll();
+      this.orchestrator.reset();
+    }
     this.pauseRequested = false;
     this.stopRequested = false;
 
@@ -210,7 +400,9 @@ export class AgentRuntime {
     }
 
     const snap = await this.adapter.snapshot();
-    const sessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const sessionId =
+      input.sessionIdOverride ??
+      `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const requestId = 'r1';
 
     const binding: ConversationBinding = {
@@ -222,19 +414,36 @@ export class AgentRuntime {
 
     const bound = await this.host.bindSession({
       sessionId,
+      parentSessionId: this.subagentContext?.parentSessionId,
       workspaceId: input.workspaceId,
       mode: input.mode,
+      scopePaths: this.subagentContext?.scopePaths,
       agentAllowedCommands: input.agentAllowedCommands,
     });
 
-    const initialPrompt = buildInitialTaskPrompt({
-      session: sessionId,
-      request: requestId,
-      round: 1,
-      projectName: bound.projectName,
-      os: hello.os,
-      userTask: input.userTask,
-    });
+    const initialPrompt = this.subagentContext
+      ? buildSubagentTaskPrompt({
+          session: sessionId,
+          request: requestId,
+          round: 1,
+          projectName: bound.projectName,
+          os: hello.os,
+          subagentId: this.subagentContext.subagentId,
+          role: this.subagentContext.role,
+          title: this.subagentContext.title,
+          scopePaths: this.subagentContext.scopePaths,
+          allowedTools: this.subagentContext.allowedTools,
+          taskPrompt: input.userTask,
+        })
+      : buildInitialTaskPrompt({
+          session: sessionId,
+          request: requestId,
+          round: 1,
+          projectName: bound.projectName,
+          os: hello.os,
+          userTask: input.userTask,
+          enableSubagents: Boolean(this.orchestrator),
+        });
 
     this.current = {
       sessionId,
@@ -243,6 +452,7 @@ export class AgentRuntime {
       binding,
       mode: input.mode,
       autoSend: input.autoSend,
+      agentAllowedCommands: input.agentAllowedCommands,
       state: 'SEND_RESULT',
       round: 1,
       maxRounds: this.maxRounds,
@@ -251,6 +461,7 @@ export class AgentRuntime {
       pendingNextRequestId: requestId,
       pendingNextRound: 1,
       pendingApproval: null,
+      approvalQueueCount: 0,
       activeJobId: null,
       operations: [],
       currentActivity: '初始任务提示词已生成，等待确认发送到 Gemini',
@@ -278,6 +489,9 @@ export class AgentRuntime {
           parts: [{ kind: 'text', text: input.userTask }],
         },
       ],
+      subagents: [],
+      backgroundJobs: [],
+      workerPoolStatus: this.orchestrator?.getPoolStatus(),
       streamingText: null,
       streamingInFence: false,
       steeringQueue: [],
@@ -287,7 +501,7 @@ export class AgentRuntime {
     this.adapter.markTurnBaseline(snap);
     await this.persistAndEmit();
 
-    if (this.current.autoSend && this.uiPanelConnected) {
+    if (this.current.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
       await this.confirmAndSendPending();
     } else {
       this.current.pauseReason = '待人工确认发送初始任务至 Gemini';
@@ -295,6 +509,50 @@ export class AgentRuntime {
     }
 
     return this.current;
+  }
+
+  /**
+   * Used by `followup_subagent` to continue an existing completed or paused subagent session
+   * in its preserved conversation context without re-reading files from scratch.
+   */
+  async continueWithFollowup(followUpPrompt: string): Promise<void> {
+    const cp = this.current;
+    if (!cp) return;
+
+    this.pauseRequested = false;
+    this.stopRequested = false;
+
+    await this.host.bindSession({
+      sessionId: cp.sessionId,
+      parentSessionId: this.subagentContext?.parentSessionId,
+      workspaceId: cp.binding.workspaceId,
+      mode: cp.mode,
+      scopePaths: this.subagentContext?.scopePaths,
+    });
+
+    const nextRound = cp.round + 1;
+    const nextReq = `r${nextRound}`;
+    cp.finalSummary = null;
+    cp.pauseReason = null;
+    cp.aiQuestion = null;
+    cp.pendingNextRound = nextRound;
+    cp.pendingNextRequestId = nextReq;
+    cp.pendingOutboundText = [
+      `[主代理追加指令 · 请在当前上下文基础上继续执行]`,
+      followUpPrompt.trim(),
+      '',
+      `请继续使用 GCB/1 的 \`\`\`gcb 代码块输出本轮操作或 done 结论，回显标识：v=1, session="${cp.sessionId}", request="${nextReq}", round=${nextRound}`,
+    ].join('\n');
+    cp.state = 'SEND_RESULT';
+    this.pushMessage({
+      id: `msg-fu-${Date.now().toString(36)}`,
+      role: 'user',
+      round: nextRound,
+      timestampMs: Date.now(),
+      parts: [{ kind: 'text', text: followUpPrompt.trim() }],
+    });
+    await this.persistAndEmit();
+    await this.confirmAndSendPending();
   }
 
   async confirmAndSendPending(): Promise<void> {
@@ -323,7 +581,6 @@ export class AgentRuntime {
       return;
     }
 
-    // Check if sending from /app upgraded URL immediately to /app/<id>
     const postSendSnap = await this.adapter.snapshot();
     if (wasNewConversation && postSendSnap.conversationKey !== 'conv:new') {
       cp.binding.conversationKey = postSendSnap.conversationKey;
@@ -371,6 +628,11 @@ export class AgentRuntime {
       const resolve = this.approvalResolver;
       this.approvalResolver = null;
       resolve(decision);
+      this.syncSubagentSnapshot();
+      return;
+    }
+    if (this.orchestrator?.decideQueuedSubagentApproval(decision)) {
+      this.syncSubagentSnapshot();
     }
   }
 
@@ -402,7 +664,7 @@ export class AgentRuntime {
     if (this.current.pendingOutboundText) {
       this.current.state = 'SEND_RESULT';
       await this.persistAndEmit();
-      if (this.current.autoSend && this.uiPanelConnected) {
+      if (this.current.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
         await this.confirmAndSendPending();
       }
       return;
@@ -428,6 +690,11 @@ export class AgentRuntime {
     }
 
     await this.adapter.stopGeneration().catch(() => undefined);
+    await this.jobReactor.stopAll().catch(() => undefined);
+
+    if (!this.subagentContext && this.orchestrator) {
+      await this.orchestrator.stopAll().catch(() => undefined);
+    }
 
     if (this.current) {
       this.current.state = 'STOPPING';
@@ -448,8 +715,8 @@ export class AgentRuntime {
       this.current.pendingApproval = null;
       this.current.pendingOutboundText = null;
       this.current.state = 'PAUSED';
-      this.current.pauseReason = '任务已停止，本地子进程与临时授权已回收';
-      this.appendLog('info', '用户停止任务，已清理会话授权与运行中进程');
+      this.current.pauseReason = '任务已停止，子代理、本地子进程与临时授权已回收';
+      this.appendLog('info', '停止任务，已清理会话授权、子代理与运行中进程');
       await this.persistAndEmit();
     }
   }
@@ -468,6 +735,21 @@ export class AgentRuntime {
   async enqueueSteering(instruction: string): Promise<void> {
     const trimmed = instruction.trim();
     if (!this.current || !trimmed) return;
+
+    // Support `@subagent-id <message>` direct addressing (Pi Agent / codex-rs style)!
+    const directSubMatch = trimmed.match(/^@([a-zA-Z0-9_-]+)\s+([\s\S]+)$/);
+    if (directSubMatch && this.orchestrator) {
+      const targetId = directSubMatch[1]!;
+      const msg = directSubMatch[2]!.trim();
+      const exists = this.orchestrator.getSubagents().some((s) => s.subagentId === targetId);
+      if (exists) {
+        await this.orchestrator.steerSubagent(targetId, msg);
+        this.appendLog('info', `已向子代理 ${targetId} 发送定向纠偏：${msg.slice(0, 60)}`);
+        await this.persistAndEmit();
+        return;
+      }
+    }
+
     if (!this.current.steeringQueue) {
       this.current.steeringQueue = [];
     }
@@ -480,6 +762,8 @@ export class AgentRuntime {
       parts: [{ kind: 'steering', text: trimmed }],
     });
     this.appendLog('info', `已加入运行中纠偏指令：${trimmed.slice(0, 80)}`);
+    this.orchestrator?.notifyUserActivity();
+    this.jobReactor.notifyExternalActivity();
     await this.persistAndEmit();
   }
 
@@ -487,6 +771,12 @@ export class AgentRuntime {
     const cp = this.current;
     if (!cp) return '';
     const filesLine = cp.modifiedFiles.length > 0 ? cp.modifiedFiles.join(', ') : '无';
+    const subLines = (cp.subagents ?? [])
+      .map(
+        (s) =>
+          `- [${s.role}] ${s.subagentId} (${s.status}): ${(s.summary ?? s.currentActivity).slice(0, 140)}`,
+      )
+      .join('\n');
     const recentLogs = cp.logs
       .slice(-8)
       .map((l) => `- [R${l.round}] ${l.summary}`)
@@ -497,6 +787,7 @@ export class AgentRuntime {
       `- 已修改文件：${filesLine}`,
       `- Host 权威测试状态：${cp.testStatus}`,
       cp.pauseReason ? `- 当前状态/卡点：${cp.pauseReason}` : '',
+      subLines ? `## 子代理产出摘要\n${subLines}` : '',
       '## 最近关键进展',
       recentLogs || '- 无',
       '\n请基于上述上下文在新会话中继续推进未完成目标。',
@@ -555,6 +846,7 @@ export class AgentRuntime {
     }
 
     if (event.type === 'platform_blocked') {
+      this.subagentContext?.onPlatformBlocked?.();
       await this.transitionToPaused(`平台限制 [PLATFORM_BLOCKED]：${event.reason}`);
       return;
     }
@@ -628,7 +920,43 @@ export class AgentRuntime {
           parts: [{ kind: 'text', text: cleanProse }],
         });
       }
-      this.appendLog('info', 'Gemini 返回普通文本回复（无 GCB 工具块），已暂停等待用户查看');
+      if (this.jobReactor.hasRunningJobs() && !this.stopRequested && !this.pauseRequested) {
+        cp.state = 'WAIT_JOBS';
+        cp.phaseStartedAtMs = Date.now();
+        cp.currentActivity = '后台异步命令仍在运行，等待退出后自动唤醒主代理...';
+        this.appendLog('info', '进入 WAIT_JOBS 零轮询挂起态，等待后台作业退出自动唤醒');
+        await this.persistAndEmit();
+
+        await this.jobReactor.waitForJobOrActivity();
+        if (this.stopRequested) return;
+
+        const nextRound = cp.round + 1;
+        const nextReq = `r${nextRound}`;
+        const mailBlock = this.mailboxQueue.splice(0).join('\n\n');
+        const steerBlock =
+          cp.steeringQueue && cp.steeringQueue.length > 0
+            ? `[用户在执行中补充的新指令，请优先遵循]\n${cp.steeringQueue.splice(0).map((s) => `- ${s}`).join('\n')}\n\n`
+            : '';
+        cp.pendingNextRound = nextRound;
+        cp.pendingNextRequestId = nextReq;
+        cp.pendingOutboundText = [
+          steerBlock,
+          mailBlock ? `[后台异步作业/子代理完成事件通知]\n${mailBlock}` : '[后台等待已唤醒]',
+          '',
+          `请基于上述最新完成结果继续输出 GCB/1 的 \`\`\`gcb 代码块，回显标识：v=1, session="${cp.sessionId}", request="${nextReq}", round=${nextRound}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+        cp.state = 'SEND_RESULT';
+        cp.phaseStartedAtMs = Date.now();
+        cp.currentActivity = '后台作业已完成并自动唤醒，准备发送至 Gemini';
+        await this.persistAndEmit();
+        if (cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
+          await this.confirmAndSendPending();
+        }
+        return;
+      }
+      this.appendLog('info', 'Gemini 返回普通文本回复（无 GCB 工具块），已暂停');
       await this.transitionToPaused('Gemini 返回普通文本回复（未请求工具），任务已暂停');
       return;
     }
@@ -648,6 +976,14 @@ export class AgentRuntime {
     const env = parsed.envelope;
 
     if (env.type === 'ask') {
+      if (this.subagentContext) {
+        // OpenCode `question: false` rule: subagents never block human UI directly on `ask`;
+        // convert to paused summary so parent `/root` receives the question alongside `subagentId`!
+        cp.aiQuestion = env.question;
+        cp.finalSummary = `[需要主代理补充决策] ${env.question}`;
+        await this.transitionToPaused(`子代理请求决策：${env.question}`);
+        return;
+      }
       cp.aiQuestion = env.question;
       this.appendLog('info', `AI 请求用户确认：${env.question}`);
       await this.transitionToPaused(`AI 需要你的确认：${env.question}`);
@@ -655,19 +991,23 @@ export class AgentRuntime {
     }
 
     if (env.type === 'done') {
-      // CRITICAL (SPEC 6.1): Reconcile modified files & test status from Host authoritative records,
-      // never trusting AI's self-reported test status!
       try {
         const exported = await this.host.exportLogs(cp.sessionId);
         if (exported.session) {
-          cp.modifiedFiles = exported.session.modifiedFiles;
-          cp.testStatus = this.normalizeTestStatus(exported.session.lastTestStatus);
+          for (const f of exported.session.modifiedFiles) {
+            if (!cp.modifiedFiles.includes(f)) {
+              cp.modifiedFiles.push(f);
+            }
+          }
+          const exportedTest = this.normalizeTestStatus(exported.session.lastTestStatus);
+          if (exportedTest !== 'unknown' && exportedTest !== 'not_run') {
+            cp.testStatus = exportedTest;
+          }
         }
       } catch {
         // Keep tracked local status if export unavailable
       }
 
-      // Verification-Driven Completion Gate ("干到死")
       const gate = this.loopGuard.evaluateDoneGate(
         cp.modifiedFiles.length,
         cp.testStatus,
@@ -723,6 +1063,27 @@ export class AgentRuntime {
     }
 
     // env.type === 'calls'
+    // 1. Subagent Role Capability & Depth=1 Anti-Recursion Guard!
+    if (this.subagentContext) {
+      const forbidden = env.calls.find((c) => !this.subagentContext!.allowedTools.has(c.name));
+      if (forbidden) {
+        const deniedMsg = ORCHESTRATION_TOOLS.has(forbidden.name)
+          ? `禁止嵌套递归分派子代理 (${forbidden.name})：子代理深度上限为 1`
+          : `角色 '${this.subagentContext.role}' 无权调用工具 '${forbidden.name}'`;
+        const errResults: ToolResultItem[] = env.calls.map((c) => ({
+          id: c.id,
+          ok: false,
+          error: {
+            code: 'PERMISSION_DENIED',
+            message: deniedMsg,
+            retryable: false,
+          },
+        }));
+        await this.stageNextRoundResults(errResults, `权限拦截：${forbidden.name}`);
+        return;
+      }
+    }
+
     const depConflict = detectSameRoundPathDependency(env.calls);
     if (depConflict) {
       const conflictResults: ToolResultItem[] = env.calls.map((c) => ({
@@ -751,16 +1112,22 @@ export class AgentRuntime {
 
     const resultsById = new Map<string, ToolResultItem>();
     const failuresForGate: Array<{ toolName: string; code: string; message: string }> = [];
+    const spawnedGroups: Array<{ mode: 'parallel' | 'chain'; ids: string[] }> = [];
     let readCount = 0;
     let editCount = 0;
     let cmdCount = 0;
+    let subCount = 0;
 
     const readCalls = calls.filter((c) => READ_ONLY_TOOLS.has(c.name));
     const sequentialCalls = calls.filter((c) => !READ_ONLY_TOOLS.has(c.name));
 
     cp.state = 'EXECUTE';
     cp.phaseStartedAtMs = Date.now();
-    cp.currentActivity = readCalls[0] ? describeToolCallActivity(readCalls[0]) : (sequentialCalls[0] ? describeToolCallActivity(sequentialCalls[0]) : '正在执行本地工具...');
+    cp.currentActivity = readCalls[0]
+      ? describeToolCallActivity(readCalls[0])
+      : sequentialCalls[0]
+        ? describeToolCallActivity(sequentialCalls[0])
+        : '正在执行本地工具...';
     await this.persistAndEmit();
 
     // 1. Run read-only calls with bounded concurrency (max 2)
@@ -800,9 +1167,63 @@ export class AgentRuntime {
       await this.persistAndEmit();
     }
 
-    // 2. Run mutating and job-control calls sequentially in declared order
+    // 2. Run orchestration, mutating, and job-control calls sequentially in declared order
     for (const call of sequentialCalls) {
       if (this.stopRequested) return;
+
+      // V3 Subagent Orchestration Virtual Tools
+      if (ORCHESTRATION_TOOLS.has(call.name)) {
+        if (!this.orchestrator) {
+          resultsById.set(call.id, {
+            id: call.id,
+            ok: false,
+            error: {
+              code: 'TOOL_NOT_FOUND',
+              message: 'Subagent orchestrator is not enabled on this runtime',
+              retryable: false,
+            },
+          });
+          continue;
+        }
+        const willWaitSubagents =
+          call.name === 'wait_subagents' ||
+          ((call.name === 'spawn_subagents' || call.name === 'followup_subagent') &&
+            call.args.wait !== false);
+        if (willWaitSubagents) {
+          cp.state = 'WAIT_SUBAGENTS';
+          cp.phaseStartedAtMs = Date.now();
+        }
+        cp.currentActivity = describeToolCallActivity(call);
+        await this.persistAndEmit();
+
+        const orchRes = await this.orchestrator.handleOrchestrationCall(cp, call);
+        if (cp.state === 'WAIT_SUBAGENTS') {
+          cp.state = 'EXECUTE';
+        }
+        resultsById.set(call.id, orchRes.result);
+        if (orchRes.spawnedIds && orchRes.spawnedIds.length > 0) {
+          subCount += orchRes.spawnedIds.length;
+          spawnedGroups.push({
+            mode: orchRes.spawnMode ?? 'parallel',
+            ids: orchRes.spawnedIds,
+          });
+        }
+        this.syncSubagentSnapshot();
+        // Propagate any modified files from shared-workspace subagents into Root summary
+        for (const sub of cp.subagents ?? []) {
+          if (sub.isolation === 'shared') {
+            for (const f of sub.modifiedFiles) {
+              if (!cp.modifiedFiles.includes(f)) {
+                cp.modifiedFiles.push(f);
+                editCount += 1;
+              }
+            }
+          }
+        }
+        await this.persistAndEmit();
+        continue;
+      }
+
       const opId = computeOperationId(cp.sessionId, cp.round, assistantMessageKey, call.id);
       let approvalId: string | undefined;
 
@@ -832,25 +1253,38 @@ export class AgentRuntime {
           cp.state = 'APPROVAL';
           cp.phaseStartedAtMs = Date.now();
           cp.currentActivity = `等待你审批：${preview.summary}`;
-          cp.pendingApproval = {
+          const approvalEntry: PendingApprovalEntry = {
             callId: call.id,
             operationId: opId,
             toolName: call.name,
             args: call.args,
             preview,
+            sourceSubagentId: this.subagentContext?.subagentId,
+            sourceSubagentTitle: this.subagentContext?.title,
+            sourceSubagentRole: this.subagentContext?.role,
           };
+          cp.pendingApproval = approvalEntry;
           this.appendLog('approval', `等待用户批准：${preview.summary}`, preview.diff ?? preview.command, {
             toolName: call.name,
             status: 'pending',
             commandLine: preview.command ?? extractCommandLineFromArgs(call.args),
-            targetPaths: preview.files?.length ? preview.files.map((f) => typeof f === 'string' ? f : String((f as { path?: unknown }).path ?? '')).filter(Boolean) : extractTargetPathsFromArgs(call.args),
+            targetPaths: preview.files?.length
+              ? preview.files
+                  .map((f) =>
+                    typeof f === 'string' ? f : String((f as { path?: unknown }).path ?? ''),
+                  )
+                  .filter(Boolean)
+              : extractTargetPathsFromArgs(call.args),
             argsJson: JSON.stringify(call.args, null, 2),
             diff: preview.diff,
+            subagentId: this.subagentContext?.subagentId,
           });
           await this.persistAndEmit();
 
-          const decision = await this.waitForUserApproval();
-          cp.pendingApproval = null;
+          const decision = this.subagentContext
+            ? await this.subagentContext.requestParentApproval(approvalEntry)
+            : await this.waitForUserApproval();
+          cp.pendingApproval = this.orchestrator?.hasPendingSubagentApproval() ?? null;
 
           if (this.stopRequested) return;
 
@@ -890,7 +1324,12 @@ export class AgentRuntime {
         }
       }
 
-      cp.state = 'EXECUTE';
+      const reactorTargetJob =
+        call.name === 'poll_job' && typeof call.args.jobId === 'string'
+          ? this.jobReactor.getJob(call.args.jobId)
+          : undefined;
+
+      cp.state = reactorTargetJob && reactorTargetJob.status === 'running' ? 'WAIT_JOBS' : 'EXECUTE';
       cp.phaseStartedAtMs = Date.now();
       const callDesc = describeToolCallActivity(call);
       cp.currentActivity = callDesc;
@@ -902,9 +1341,29 @@ export class AgentRuntime {
         summary: callDesc,
       };
       cp.operations.push(tracked);
-      await this.persistAndEmit(); // Persist IN_FLIGHT BEFORE side-effecting RPC!
+      await this.persistAndEmit();
 
-      const resultItem = await this.invokeSingleCall(call, opId, approvalId);
+      let resultItem: ToolResultItem;
+      if (reactorTargetJob) {
+        const waited = await this.jobReactor.waitForJobOrActivity(reactorTargetJob.jobId);
+        const snapJob = waited.job ?? this.jobReactor.getJob(reactorTargetJob.jobId) ?? reactorTargetJob;
+        cp.state = 'EXECUTE';
+        resultItem = {
+          id: call.id,
+          ok: true,
+          data: {
+            jobId: snapJob.jobId,
+            running: snapJob.status === 'running',
+            exitCode: snapJob.exitCode,
+            stdout: snapJob.stdout,
+            stderr: snapJob.stderr,
+            durationMs: snapJob.durationMs,
+            interruptedByUserSteer: waited.interrupted,
+          },
+        };
+      } else {
+        resultItem = await this.invokeSingleCall(call, opId, approvalId);
+      }
       if (this.stopRequested) return;
 
       tracked.status = resultItem.ok
@@ -927,7 +1386,25 @@ export class AgentRuntime {
             }
           }
           cp.testStatus = 'pending_retest';
-        } else if (call.name === 'run_command' || call.name === 'start_job') {
+        } else if (call.name === 'start_job') {
+          cmdCount += 1;
+          if (typeof resultItem.data.jobId === 'string') {
+            this.jobReactor.registerStartedJob({
+              jobId: resultItem.data.jobId,
+              sessionId: cp.sessionId,
+              workspaceId: cp.binding.workspaceId,
+              commandLine:
+                extractCommandLineFromArgs(call.args) ??
+                String(resultItem.data.command ?? resultItem.data.jobId),
+              stdoutCursor: Number(resultItem.data.stdoutCursor ?? 0),
+              stderrCursor: Number(resultItem.data.stderrCursor ?? 0),
+            });
+          }
+        } else if (call.name === 'stop_job') {
+          if (typeof call.args.jobId === 'string') {
+            this.jobReactor.markStopped(call.args.jobId);
+          }
+        } else if (call.name === 'run_command') {
           cmdCount += 1;
           this.updateTestStatusFromCommand(call, resultItem.data);
         }
@@ -963,11 +1440,11 @@ export class AgentRuntime {
 
     const summaryParts: string[] = [];
     if (readCount > 0) summaryParts.push(`读取/搜索 ${readCount} 项`);
+    if (subCount > 0) summaryParts.push(`协同 ${subCount} 个子代理`);
     if (editCount > 0) summaryParts.push(`修改 ${editCount} 个文件`);
     if (cmdCount > 0) summaryParts.push(`执行 ${cmdCount} 条命令`);
     const summaryLine = summaryParts.join(' · ') || `执行 ${calls.length} 个工具调用`;
 
-    // Build structured ChatMessage parts: optional prose + Chain-Folded read-only tools + individual edit/command cards
     const msgParts: ChatMessagePart[] = [];
     if (assistantProse.trim()) {
       msgParts.push({ kind: 'text', text: assistantProse.trim() });
@@ -975,6 +1452,7 @@ export class AgentRuntime {
     const readCardItems: ToolCallCardItem[] = [];
     const mutatingCardItems: ToolCallCardItem[] = [];
     for (const c of calls) {
+      if (c.name === 'spawn_subagents') continue; // Rendered via dedicated subagent_group card!
       const r = resultsById.get(c.id);
       const data = r?.data as Record<string, unknown> | undefined;
       const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
@@ -997,6 +1475,9 @@ export class AgentRuntime {
     if (readCardItems.length > 0) {
       msgParts.push({ kind: 'tool_chain', items: readCardItems });
     }
+    for (const sg of spawnedGroups) {
+      msgParts.push({ kind: 'subagent_group', mode: sg.mode, subagentIds: sg.ids });
+    }
     for (const mc of mutatingCardItems) {
       msgParts.push({ kind: 'tool_card', item: mc });
     }
@@ -1012,7 +1493,7 @@ export class AgentRuntime {
 
     const doomVerdict = this.loopGuard.recordToolBatch(
       calls,
-      editCount > 0,
+      editCount > 0 || subCount > 0,
       failuresForGate.map((f) => `${f.toolName}:${f.code}:${f.message}`),
     );
     const repeatedFailure = this.failureTracker.recordBatchFailures(failuresForGate);
@@ -1053,8 +1534,6 @@ export class AgentRuntime {
         approvalId,
       });
 
-      // If run_command exceeded short UI threshold and returned running:true + jobId,
-      // poll the SAME jobId until completion before sealing the round result (SPEC 8.2 & 14.1)!
       if (call.name === 'run_command' && data.running === true && typeof data.jobId === 'string') {
         data = await this.drainRunningJobToCompletion(
           data.jobId,
@@ -1090,6 +1569,7 @@ export class AgentRuntime {
           stderr,
           diff,
           rawOutputJson,
+          subagentId: this.subagentContext?.subagentId,
         },
       );
 
@@ -1110,6 +1590,7 @@ export class AgentRuntime {
         argsJson,
         stderr: protoErr.message,
         rawOutputJson: JSON.stringify(protoErr, null, 2),
+        subagentId: this.subagentContext?.subagentId,
       });
       return {
         id: call.id,
@@ -1198,6 +1679,10 @@ export class AgentRuntime {
     });
 
     let outbound = encoded.formattedMessage;
+    if (this.mailboxQueue.length > 0) {
+      const mailBlock = this.mailboxQueue.splice(0).join('\n\n');
+      outbound = `[后台异步作业/子代理完成事件通知]\n${mailBlock}\n\n${outbound}`;
+    }
     if (cp.steeringQueue && cp.steeringQueue.length > 0) {
       const steerBlock = cp.steeringQueue.map((s) => `- ${s}`).join('\n');
       cp.steeringQueue = [];
@@ -1208,7 +1693,7 @@ export class AgentRuntime {
     cp.pendingNextRequestId = nextRequest;
 
     if (cp.round >= cp.maxRounds) {
-      await this.transitionToPaused(`已达到单任务最大轮次上限 (${cp.maxRounds} 轮)，请核查后决定是否继续`);
+      await this.transitionToPaused(`已达到最大轮次上限 (${cp.maxRounds} 轮)，请核查后决定是否继续`);
       return;
     }
 
@@ -1222,7 +1707,7 @@ export class AgentRuntime {
       return;
     }
 
-    if (this.pauseRequested || !this.uiPanelConnected) {
+    if (this.pauseRequested || (!this.uiPanelConnected && !this.subagentContext)) {
       await this.transitionToPaused(
         !this.uiPanelConnected
           ? 'Side Panel 已断开，本轮结果已保存，重新打开面板确认后再发送'
@@ -1342,7 +1827,7 @@ export class AgentRuntime {
   }
 
   private async persistAndEmit(): Promise<void> {
-    if (this.current) {
+    if (this.current && !this.subagentContext) {
       await this.store.saveCheckpoint(this.current);
     }
     this.emit();
