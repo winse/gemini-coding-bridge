@@ -10,12 +10,14 @@ export interface ConversationSwitchTarget {
   element: HTMLElement;
   targetLabel: string;
   targetUrl: string | null;
+  isNewChat?: boolean;
 }
 
 export interface NavigationGuardOptions {
   platform: WebModelPlatform;
   doc?: Document;
   win?: Window;
+  onConfirmLeave?: (target: ConversationSwitchTarget) => void;
 }
 
 export interface NavigationGuardHandle {
@@ -354,6 +356,7 @@ export function detectConversationSwitchTarget(
           element: anchor,
           targetLabel: extractCompactLabel(anchor) || '新对话',
           targetUrl: hrefUrl.toString(),
+          isNewChat: true,
         };
       }
       return null;
@@ -368,6 +371,7 @@ export function detectConversationSwitchTarget(
       targetLabel:
         extractCompactLabel(anchor) || (targetKey === 'conv:new' ? '新对话' : '其他会话'),
       targetUrl: hrefUrl.toString(),
+      isNewChat: targetKey === 'conv:new' || isNewChatAnchor,
     };
   }
 
@@ -378,6 +382,7 @@ export function detectConversationSwitchTarget(
       element: newChatBtn,
       targetLabel: extractCompactLabel(newChatBtn) || '新对话',
       targetUrl: null,
+      isNewChat: true,
     };
   }
 
@@ -398,6 +403,23 @@ export function detectConversationSwitchTarget(
     };
   }
 
+  return null;
+}
+
+/**
+ * Finds the native "New chat / New prompt" trigger button on Gemini Web or Google AI Studio
+ * so Workbench's "+ 新建" action can perform an instant SPA new-chat transition without reload.
+ */
+export function findNewChatTriggerElement(
+  doc: Document,
+  platform: WebModelPlatform,
+): HTMLElement | null {
+  const candidates = Array.from(doc.querySelectorAll<HTMLElement>(NEW_CHAT_SELECTORS[platform]));
+  for (const el of candidates) {
+    if (isInsideGcbUi(el)) continue;
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') continue;
+    return el;
+  }
   return null;
 }
 
@@ -550,6 +572,7 @@ export function mountConversationNavigationGuard(
     closeModal();
     if (!target) return;
     bypassUntilMs = Date.now() + 1200;
+    options.onConfirmLeave?.(target);
     if (target.element.isConnected) {
       target.element.click();
     } else if (target.targetUrl) {

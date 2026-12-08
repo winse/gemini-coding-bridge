@@ -5,11 +5,15 @@ import {
   readAIStudioTranscript,
 } from '../src/adapter/aistudio';
 import { isInsideGcbUi } from '../src/adapter/selectors';
-import { mountConversationNavigationGuard } from '../src/inpage/navigation-guard';
+import {
+  findNewChatTriggerElement,
+  mountConversationNavigationGuard,
+} from '../src/inpage/navigation-guard';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import {
   BackgroundToContentMessage,
   ContentToBackgroundMessage,
+  NavGuardConfirmedMessage,
 } from '../src/runtime-messages';
 
 export default defineContentScript({
@@ -24,7 +28,17 @@ export default defineContentScript({
 
     const adapter = new DomAIStudioAdapter();
     const inPageWorkbench = mountInPageWorkbenchHost({ platform: 'aistudio' });
-    const navGuard = mountConversationNavigationGuard({ platform: 'aistudio' });
+    const navGuard = mountConversationNavigationGuard({
+      platform: 'aistudio',
+      onConfirmLeave(target) {
+        const msg: NavGuardConfirmedMessage = {
+          channel: 'gcb:nav-guard-confirmed',
+          targetUrl: target.targetUrl,
+          isNewChat: Boolean(target.isNewChat),
+        };
+        chrome.runtime.sendMessage(msg).catch(() => {});
+      },
+    });
 
     adapter.observe((event) => {
       if (event.type === 'platform_blocked') {
@@ -100,8 +114,17 @@ export default defineContentScript({
               return;
             }
             navGuard.bypassFor(3000);
-            const anchors = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'));
             let clickedSpa = false;
+            if (msg.conversationKey === 'conv:new') {
+              const newChatEl = findNewChatTriggerElement(document, 'aistudio');
+              if (newChatEl) {
+                newChatEl.click();
+                clickedSpa = true;
+              }
+            }
+            const anchors = clickedSpa
+              ? []
+              : Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'));
             for (const anchor of anchors) {
               if (isInsideGcbUi(anchor)) continue;
               try {

@@ -5,7 +5,15 @@ import { mountSetupPageApp } from '../entrypoints/setup/ui';
 import { mountSidePanelApp } from '../entrypoints/sidepanel/ui';
 import { mountWorkbenchApp } from '../entrypoints/workbench/ui';
 import { BridgeDashboardState } from '../src/runtime-messages';
+import {
+  findNewChatTriggerElement,
+  mountConversationNavigationGuard,
+} from '../src/inpage/navigation-guard';
 import { enhanceUiResponsiveness } from '../src/workbench/responsiveness';
+import {
+  createBidirectionalNewChatSync,
+  navigateModelTabToNewChat,
+} from '../src/workbench/session-sync';
 
 function makeBaseState(overrides: Partial<BridgeDashboardState> = {}): BridgeDashboardState {
   return {
@@ -293,5 +301,163 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(rightCards[1]!.textContent).toContain('本地 Host 已注册就绪');
 
     root.remove();
+  });
+
+  it('supports bidirectional New Chat sync helpers: finds native Gemini/AI Studio new-chat buttons and reports isNewChat on leave confirm', () => {
+    window.history.replaceState({}, '', '/app/941020e1');
+    document.body.innerHTML = '';
+    const gcbFake = document.createElement('div');
+    gcbFake.setAttribute('data-gcb-ui', 'true');
+    const gcbBtn = document.createElement('button');
+    gcbBtn.setAttribute('data-test-id', 'new-chat-button');
+    gcbFake.appendChild(gcbBtn);
+
+    const realNewChat = document.createElement('button');
+    realNewChat.setAttribute('data-test-id', 'new-chat-button');
+    realNewChat.setAttribute('aria-label', 'New chat');
+    document.body.append(gcbFake, realNewChat);
+
+    // Must ignore GCB UI nodes and pick the real Gemini New Chat trigger
+    expect(findNewChatTriggerElement(document, 'gemini')).toBe(realNewChat);
+
+    const confirmedTargets: Array<{ isNewChat?: boolean; targetUrl: string | null }> = [];
+    let clickedReal = 0;
+    realNewChat.addEventListener('click', () => {
+      clickedReal += 1;
+    });
+
+    const guard = mountConversationNavigationGuard({
+      platform: 'gemini',
+      onConfirmLeave(target) {
+        confirmedTargets.push({ isNewChat: target.isNewChat, targetUrl: target.targetUrl });
+      },
+    });
+    guard.updateState({
+      active: true,
+      conversationKey: 'conv:941020e1',
+      projectName: 'open-foundry',
+      round: 5,
+    });
+
+    // Clicking Gemini New Chat while guarded opens modal
+    realNewChat.click();
+    expect(guard.isPromptOpen()).toBe(true);
+    expect(clickedReal).toBe(0);
+
+    // Confirming leave notifies onConfirmLeave with isNewChat=true AND replays click
+    const host = document.getElementById('gcb-inpage-nav-guard-host')!;
+    host.shadowRoot!.querySelector<HTMLButtonElement>('[data-testid="gcb-nav-guard-confirm"]')!.click();
+    expect(confirmedTargets).toEqual([{ isNewChat: true, targetUrl: null }]);
+    expect(clickedReal).toBe(1);
+
+    guard.dispose();
+    document.body.innerHTML = '';
+  });
+
+  it('synchronizes New Chat bidirectionally between Workbench and Gemini/AI Studio (both direct route change and nav-guard confirm)', async () => {
+    const resetWorkbenchSession = vi.fn(async () => makeBaseState({ checkpoint: null }));
+    const navigateTab = vi.fn(async () => 'spa');
+    const onStateUpdated = vi.fn();
+
+    const sync = createBidirectionalNewChatSync({
+      resetWorkbenchSession,
+      navigateTab,
+      onStateUpdated,
+    });
+
+    const boundCheckpoint = {
+      sessionId: 'sess-1',
+      platform: 'gemini' as const,
+      state: 'COMPLETED' as const,
+      round: 5,
+      projectName: 'open-foundry',
+      binding: {
+        tabId: 10,
+        documentId: 'doc-1',
+        conversationKey: 'conv:941020e1',
+        workspaceId: 'ws-1',
+        route: '/app/941020e1',
+      },
+      modifiedFiles: [],
+      testStatus: 'not_run' as const,
+      recentSummary: 'done',
+      logs: [],
+    } as unknown as BridgeDashboardState['checkpoint'];
+
+    // Seed active bound conversation
+    sync.observeState(
+      makeBaseState({
+        activeTabGemini: {
+          tabId: 10,
+          platform: 'gemini',
+          conversationKey: 'conv:941020e1',
+          documentId: 'doc-1',
+          generating: false,
+          hasDraft: false,
+        },
+        checkpoint: boundCheckpoint,
+      }),
+    );
+
+    // 1. Workbench "+ 新建" -> resets Workbench AND navigates Gemini tab 10 to New Chat
+    await sync.resetBothSides();
+    expect(resetWorkbenchSession).toHaveBeenCalledTimes(1);
+    expect(navigateTab).toHaveBeenCalledWith(10, 'gemini');
+
+    // 2. Left Gemini transitions from conv:941020e1 -> conv:new while Workbench still shows old checkpoint
+    sync.observeState(
+      makeBaseState({
+        activeTabGemini: {
+          tabId: 10,
+          platform: 'gemini',
+          conversationKey: 'conv:941020e1',
+          documentId: 'doc-1',
+          generating: false,
+          hasDraft: false,
+        },
+        checkpoint: boundCheckpoint,
+      }),
+    );
+    sync.observeState(
+      makeBaseState({
+        activeTabGemini: {
+          tabId: 10,
+          platform: 'gemini',
+          conversationKey: 'conv:new',
+          documentId: 'doc-1',
+          generating: false,
+          hasDraft: false,
+        },
+        checkpoint: boundCheckpoint,
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(resetWorkbenchSession).toHaveBeenCalledTimes(2);
+    });
+
+    // 3. Left Gemini confirms navigation-guard leave dialog for New Chat -> resets Workbench immediately
+    sync.handleContentMessage(
+      { channel: 'gcb:nav-guard-confirmed', targetUrl: null, isNewChat: true },
+      10,
+    );
+    await vi.waitFor(() => {
+      expect(resetWorkbenchSession).toHaveBeenCalledTimes(3);
+    });
+
+    // 4. navigateModelTabToNewChat uses SPA click first and falls back to tab URL update if needed
+    const updateTabUrl = vi.fn(async () => undefined);
+    const spaMethod = await navigateModelTabToNewChat(10, 'gemini', {
+      sendNavigateNewChat: vi.fn(async () => ({ ok: true, method: 'spa' as const })),
+      updateTabUrl,
+    });
+    expect(spaMethod).toBe('spa');
+    expect(updateTabUrl).not.toHaveBeenCalled();
+
+    const reloadMethod = await navigateModelTabToNewChat(10, 'aistudio', {
+      sendNavigateNewChat: vi.fn(async () => ({ ok: true, method: 'reload' as const })),
+      updateTabUrl,
+    });
+    expect(reloadMethod).toBe('reload');
+    expect(updateTabUrl).toHaveBeenCalledWith(10, 'https://aistudio.google.com/prompts/new_chat');
   });
 });

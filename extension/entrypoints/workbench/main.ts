@@ -6,6 +6,10 @@ import {
 } from '../../src/runtime-messages';
 import { WebModelPlatform } from '../../src/storage/preferences';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
+import {
+  createBidirectionalNewChatSync,
+  navigateModelTabToNewChat,
+} from '../../src/workbench/session-sync';
 import { mountWorkbenchApp } from './ui';
 
 async function sendAction<T = { ok: boolean; state?: BridgeDashboardState; error?: string }>(
@@ -143,8 +147,7 @@ function bootstrapWorkbench(): void {
       if (r.state) app.updateState(r.state);
     },
     async resetSession() {
-      const r = await sendAction({ channel: 'gcb:ui-action', action: 'resetSession' });
-      if (r.state) app.updateState(r.state);
+      await sessionSync.resetBothSides();
     },
     async switchConversation(params) {
       const r = await sendAction({
@@ -266,10 +269,49 @@ function bootstrapWorkbench(): void {
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const applyState = (next: BridgeDashboardState) => {
+    sessionSync.observeState(next);
+    app.updateState(next);
+  };
+
+  const sessionSync = createBidirectionalNewChatSync({
+    async resetWorkbenchSession() {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'resetSession' });
+      return r.state;
+    },
+    async navigateTab(tabId, platform) {
+      await navigateModelTabToNewChat(tabId, platform, {
+        sendNavigateNewChat(id, url) {
+          return chrome.tabs.sendMessage(
+            id,
+            {
+              channel: 'gcb:content-cmd',
+              cmd: 'navigateConversation',
+              conversationKey: 'conv:new',
+              url,
+            },
+            { frameId: 0 },
+          ) as Promise<{ ok?: boolean; method?: 'spa' | 'reload' }>;
+        },
+        async updateTabUrl(id, url) {
+          await chrome.tabs.update(id, { url });
+        },
+      });
+    },
+    onStateUpdated(next) {
+      app.updateState(next);
+    },
+  });
+
+  chrome.runtime.onMessage?.addListener((raw: unknown, sender) => {
+    sessionSync.handleContentMessage(raw, sender?.tab?.id);
+    return false;
+  });
+
   const syncStateNow = () => {
     void sendAction({ channel: 'gcb:ui-action', action: 'getState' })
       .then((r) => {
-        if (r.state) app.updateState(r.state);
+        if (r.state) applyState(r.state);
       })
       .catch(() => undefined);
   };
@@ -295,7 +337,7 @@ function bootstrapWorkbench(): void {
         typeof raw === 'object' &&
         (raw as { channel?: string }).channel === 'gcb:dashboard-state'
       ) {
-        app.updateState((raw as { state: BridgeDashboardState }).state);
+        applyState((raw as { state: BridgeDashboardState }).state);
       }
     });
 

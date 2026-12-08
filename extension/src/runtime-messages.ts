@@ -30,6 +30,12 @@ export type ContentToBackgroundMessage = {
   event: AdapterEvent;
 };
 
+export interface NavGuardConfirmedMessage {
+  channel: 'gcb:nav-guard-confirmed';
+  targetUrl: string | null;
+  isNewChat: boolean;
+}
+
 export type BackgroundToContentMessage =
   | { channel: 'gcb:content-cmd'; cmd: 'snapshot' }
   | { channel: 'gcb:content-cmd'; cmd: 'readTranscript' }
