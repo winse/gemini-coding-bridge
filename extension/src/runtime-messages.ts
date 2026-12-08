@@ -104,6 +104,13 @@ export type BackgroundToContentMessage =
       channel: 'gcb:content-cmd';
       cmd: 'attachImages';
       images: ComposerImageAttachment[];
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'editUserTurn';
+      originalText: string;
+      newText: string;
+      userTurnIndex: number;
     };
 
 export interface BridgeDashboardState {
@@ -225,5 +232,6 @@ export type ContentCommandResponse =
   | { ok: true; method: 'spa' | 'reload' }
   | { ok: true; modelPicker: ModelPickerSnapshot }
   | { ok: true; attachedCount: number; method: 'paste' | 'file-input' | 'drop' }
+  | { ok: true; method: 'native-edit' | 'not-found' }
   | { ok: true }
   | { ok: false; error: string };

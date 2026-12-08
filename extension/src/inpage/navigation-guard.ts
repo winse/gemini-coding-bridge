@@ -407,6 +407,15 @@ export function detectConversationSwitchTarget(
 }
 
 /**
+ * Installs a capture-phase conversation switch guard & isolated Shadow DOM confirmation dialog
+ * on Gemini Web / Google AI Studio so accidental sidebar clicks, "New chat", or tab reloads
+ * warn the user before interrupting an active local coding task.
+ *
+ * - Zero `innerHTML` (pure `createElement` + `textContent`, Trusted Types compliant).
+ * - Non-blocking (does not freeze Chrome extension messaging or background workers like `window.confirm`).
+ * - Tagged with `data-gcb-ui="true"` so DOM adapters ignore all modal nodes and mutations.
+ */
+/**
  * Finds the native "New chat / New prompt" trigger button on Gemini Web or Google AI Studio
  * so Workbench's "+ 新建" action can perform an instant SPA new-chat transition without reload.
  */
@@ -418,20 +427,32 @@ export function findNewChatTriggerElement(
   for (const el of candidates) {
     if (isInsideGcbUi(el)) continue;
     if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') continue;
+    // Unwrap custom Angular host wrappers (e.g. <side-nav-action-button>) to click the inner button/link
+    const innerClickable = el.matches('button, a[href], [role="button"]')
+      ? el
+      : el.querySelector<HTMLElement>('button, a[href], [role="button"]');
+    if (innerClickable && !innerClickable.hasAttribute('disabled') && innerClickable.getAttribute('aria-disabled') !== 'true') {
+      return innerClickable;
+    }
     return el;
   }
+
+  // Fallback: match visible sidebar "New chat" / "新对话" / "发起新对话" button or link by text
+  const NEW_CHAT_TEXT_RE = /^(?:new chat|start new chat|new prompt|发起新对话|发起新聊天|新对话|新聊天)$/i;
+  const navRoot = doc.querySelector<HTMLElement>('bard-sidenav, nav, aside') ?? doc.body;
+  const navClickables = Array.from(navRoot.querySelectorAll<HTMLElement>('a[href], button, [role="button"]'));
+  for (const el of navClickables) {
+    if (isInsideGcbUi(el)) continue;
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') continue;
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (NEW_CHAT_TEXT_RE.test(text)) {
+      return el;
+    }
+  }
+
   return null;
 }
 
-/**
- * Installs a capture-phase conversation switch guard & isolated Shadow DOM confirmation dialog
- * on Gemini Web / Google AI Studio so accidental sidebar clicks, "New chat", or tab reloads
- * warn the user before interrupting an active local coding task.
- *
- * - Zero `innerHTML` (pure `createElement` + `textContent`, Trusted Types compliant).
- * - Non-blocking (does not freeze Chrome extension messaging or background workers like `window.confirm`).
- * - Tagged with `data-gcb-ui="true"` so DOM adapters ignore all modal nodes and mutations.
- */
 export function mountConversationNavigationGuard(
   options: NavigationGuardOptions,
 ): NavigationGuardHandle {

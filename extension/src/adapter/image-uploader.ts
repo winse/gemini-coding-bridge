@@ -26,8 +26,11 @@ const PREVIEW_SELECTORS = [
 const UPLOAD_BUSY_SELECTORS = [
   'input-area-v2 mat-progress-spinner',
   'input-area-v2 mat-spinner',
+  'input-area-v2 [role="progressbar"]',
   'input-area-v2 [aria-busy="true"]',
+  'input-area-v2 .uploading',
   'ms-prompt-box mat-progress-spinner',
+  'ms-prompt-box [role="progressbar"]',
   'ms-prompt-box [aria-busy="true"]',
 ];
 
@@ -107,7 +110,7 @@ async function waitForPreviewIncrease(
   return countImagePreviews(doc) > baselineCount;
 }
 
-async function waitForUploadSettle(doc: Document, timeoutMs = 1500): Promise<void> {
+async function waitForUploadSettle(doc: Document, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() <= deadline) {
     if (!isUploadBusy(doc)) return;

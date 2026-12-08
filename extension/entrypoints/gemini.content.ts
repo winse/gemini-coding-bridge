@@ -6,6 +6,7 @@ import {
   readConversationTranscript,
 } from '../src/adapter';
 import { attachImagesToPageComposer } from '../src/adapter/image-uploader';
+import { editUserTurnInPage } from '../src/adapter/turn-editor';
 import {
   inspectModelPickerWithMenu,
   readModelPickerSnapshot,
@@ -137,10 +138,22 @@ export default defineContentScript({
               navGuard.bypassFor(3000);
               let clickedSpa = false;
               if (msg.conversationKey === 'conv:new') {
+                const beforeKey = deriveConversationKey(window.location.pathname, window.location.search);
                 const newChatEl = findNewChatTriggerElement(document, 'gemini');
                 if (newChatEl) {
                   newChatEl.click();
-                  clickedSpa = true;
+                  if (beforeKey === 'conv:new') {
+                    clickedSpa = true;
+                  } else {
+                    const deadline = Date.now() + 350;
+                    while (Date.now() < deadline) {
+                      if (deriveConversationKey(window.location.pathname, window.location.search) === 'conv:new') {
+                        clickedSpa = true;
+                        break;
+                      }
+                      await new Promise((r) => setTimeout(r, 35));
+                    }
+                  }
                 }
               }
               const anchors = clickedSpa
@@ -181,6 +194,17 @@ export default defineContentScript({
               sendResponse({ ok: true, modelPicker });
             } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
               const result = await attachImagesToPageComposer(document, 'gemini', msg.images);
+              sendResponse({ ok: true, ...result });
+            } else if (
+              msg.cmd === 'editUserTurn' &&
+              typeof msg.originalText === 'string' &&
+              typeof msg.newText === 'string'
+            ) {
+              const result = await editUserTurnInPage(document, 'gemini', {
+                originalText: msg.originalText,
+                newText: msg.newText,
+                userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
+              });
               sendResponse({ ok: true, ...result });
             } else {
               sendResponse({ ok: false, error: 'Unsupported content command' });

@@ -5,6 +5,7 @@ import {
   readAIStudioTranscript,
 } from '../src/adapter/aistudio';
 import { attachImagesToPageComposer } from '../src/adapter/image-uploader';
+import { editUserTurnInPage } from '../src/adapter/turn-editor';
 import { isInsideGcbUi } from '../src/adapter/selectors';
 import {
   inspectModelPickerWithMenu,
@@ -138,10 +139,22 @@ export default defineContentScript({
             navGuard.bypassFor(3000);
             let clickedSpa = false;
             if (msg.conversationKey === 'conv:new') {
+              const beforeKey = deriveAIStudioConversationKey(window.location.pathname, window.location.search);
               const newChatEl = findNewChatTriggerElement(document, 'aistudio');
               if (newChatEl) {
                 newChatEl.click();
-                clickedSpa = true;
+                if (beforeKey === 'conv:new') {
+                  clickedSpa = true;
+                } else {
+                  const deadline = Date.now() + 350;
+                  while (Date.now() < deadline) {
+                    if (deriveAIStudioConversationKey(window.location.pathname, window.location.search) === 'conv:new') {
+                      clickedSpa = true;
+                      break;
+                    }
+                    await new Promise((r) => setTimeout(r, 35));
+                  }
+                }
               }
             }
             const anchors = clickedSpa
@@ -182,6 +195,17 @@ export default defineContentScript({
             sendResponse({ ok: true, modelPicker });
           } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
             const result = await attachImagesToPageComposer(document, 'aistudio', msg.images);
+            sendResponse({ ok: true, ...result });
+          } else if (
+            msg.cmd === 'editUserTurn' &&
+            typeof msg.originalText === 'string' &&
+            typeof msg.newText === 'string'
+          ) {
+            const result = await editUserTurnInPage(document, 'aistudio', {
+              originalText: msg.originalText,
+              newText: msg.newText,
+              userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
+            });
             sendResponse({ ok: true, ...result });
           } else {
             sendResponse({ ok: false, error: 'Unsupported content command' });

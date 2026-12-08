@@ -134,7 +134,25 @@ function findEnabledSendButton(
   return searchSendButtonInRoot(doc).button;
 }
 
-function populateComposer(inputEl: HTMLElement, text: string): void {
+function insertContentEditableText(doc: Document, inputEl: HTMLElement, text: string): boolean {
+  if (typeof doc.execCommand !== 'function') return false;
+  try {
+    inputEl.focus();
+    const sel = doc.getSelection?.();
+    if (sel) {
+      const range = doc.createRange();
+      range.selectNodeContents(inputEl);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    doc.execCommand('insertText', false, text);
+    return isSamePayloadText(inputEl.textContent ?? '', text);
+  } catch {
+    return false;
+  }
+}
+
+function populateComposer(doc: Document, inputEl: HTMLElement, text: string): void {
   inputEl.focus();
   if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
     const proto =
@@ -151,6 +169,14 @@ function populateComposer(inputEl: HTMLElement, text: string): void {
     inputEl.dispatchEvent(new Event('change', { bubbles: true }));
     return;
   }
+
+  // Prefer native execCommand('insertText') so Quill / Angular ControlValueAccessor syncs immediately
+  // (especially after multimodal image pastes or multi-line GCB/1 result envelopes).
+  if (insertContentEditableText(doc, inputEl, text)) {
+    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
+  }
+
   inputEl.textContent = text;
   inputEl.dispatchEvent(
     new InputEvent('input', {
@@ -159,6 +185,7 @@ function populateComposer(inputEl: HTMLElement, text: string): void {
       data: text,
     }),
   );
+  inputEl.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 function nudgeComposerInput(doc: Document, inputEl: HTMLElement, text: string): void {
@@ -169,32 +196,19 @@ function nudgeComposerInput(doc: Document, inputEl: HTMLElement, text: string): 
     return;
   }
 
-  // If Quill still thinks the editor is blank after direct textContent assignment,
-  // try execCommand('insertText') to force Quill/Angular ControlValueAccessor sync.
-  if (inputEl.classList.contains('ql-blank') && typeof doc.execCommand === 'function') {
-    try {
-      const sel = doc.getSelection?.();
-      if (sel) {
-        const range = doc.createRange();
-        range.selectNodeContents(inputEl);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-      doc.execCommand('insertText', false, text);
-      if (isSamePayloadText(inputEl.textContent ?? '', text)) {
-        return;
-      }
-    } catch {
-      // Fall through to restoring textContent + synthetic input event
-    }
-    inputEl.textContent = text;
+  // Always attempt native execCommand('insertText') re-sync when a previous send click was a no-op
+  // or Quill/Angular ControlValueAccessor fell out of sync (even if .ql-blank is already removed).
+  if (insertContentEditableText(doc, inputEl, text)) {
+    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+    return;
   }
 
+  inputEl.textContent = text;
   inputEl.dispatchEvent(
     new InputEvent('input', {
       bubbles: true,
       inputType: 'insertText',
-      data: '',
+      data: text,
     }),
   );
   inputEl.dispatchEvent(new Event('change', { bubbles: true }));
@@ -413,7 +427,7 @@ export async function sendMessageToGemini(
   }
 
   if (!alreadyPopulated) {
-    populateComposer(inputEl, text);
+    populateComposer(doc, inputEl, text);
   } else {
     inputEl.focus();
   }
@@ -489,7 +503,7 @@ export async function sendMessageToGemini(
       repopulateAttempts < MAX_REPOPULATE_ATTEMPTS
     ) {
       repopulateAttempts += 1;
-      populateComposer(activeInput, text);
+      populateComposer(doc, activeInput, text);
       await Promise.resolve();
     }
 
