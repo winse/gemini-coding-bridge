@@ -153,7 +153,7 @@ describe('V2 Autonomous Loop Guard (Doom-Loop, No-Progress & Verification Gate)'
 
     // 3. Mutation task: reading 11 distinct files does NOT interrupt at 6; soft check-in fires at 12;
     // acknowledging user continue does NOT immediately re-trip on round 13!
-    const mutGuard = new AutonomousLoopGuard();
+    const mutGuard = new AutonomousLoopGuard(3, 3, 6, 2, 12);
     for (let i = 1; i <= 11; i += 1) {
       expect(
         mutGuard.recordToolBatch(

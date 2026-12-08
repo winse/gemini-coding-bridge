@@ -1,9 +1,19 @@
 import { LOCAL_MCP_PREFIX, ToolCallItem } from '../protocol/schemas';
 
+let pendingLoopGuardNudge: string | null = null;
+
+export function consumePendingLoopGuardNudge(): string | null {
+  const msg = pendingLoopGuardNudge;
+  pendingLoopGuardNudge = null;
+  return msg;
+}
+
 export interface DoomLoopVerdict {
   tripped: boolean;
   kind?: 'identical_calls' | 'identical_error' | 'no_progress' | 'long_exploration';
   reason?: string;
+  /** Soft non-blocking system reminder injected into next round's tool results to help the AI converge before tripping. */
+  nudgeMessage?: string;
 }
 
 export interface ToolBatchProgressContext {
@@ -133,7 +143,7 @@ export class AutonomousLoopGuard {
     private readonly maxIdenticalErrors = 3,
     private readonly maxStagnantRounds = 6,
     private readonly maxVerificationRejections = 2,
-    private readonly maxNovelExplorationRounds = 12,
+    private readonly maxNovelExplorationRounds = 18,
   ) {}
 
   reset(): void {
@@ -145,6 +155,7 @@ export class AutonomousLoopGuard {
     this.novelExplorationStreak = 0;
     this.seenExplorationKeys.clear();
     this.verificationRejectionCount = 0;
+    pendingLoopGuardNudge = null;
   }
 
   /**
@@ -156,6 +167,7 @@ export class AutonomousLoopGuard {
     this.identicalErrorStreak = 0;
     this.stagnantRounds = 0;
     this.novelExplorationStreak = 0;
+    pendingLoopGuardNudge = null;
   }
 
   private invalidateAfterEdit(editedPaths?: readonly string[]): void {
@@ -250,12 +262,25 @@ export class AutonomousLoopGuard {
     if (novelCount > 0) {
       this.stagnantRounds = 0;
       this.novelExplorationStreak += 1;
-      if (!context?.readOnlyContext && this.novelExplorationStreak >= this.maxNovelExplorationRounds) {
-        return {
-          tripped: true,
-          kind: 'long_exploration',
-          reason: `已连续阅读/探索 ${this.novelExplorationStreak} 轮新代码（累计 ${this.seenExplorationKeys.size} 项），暂未开始修改文件；若仍在调研点击「确认发送」即可继续，或直接输入 @文件 聚焦目标范围`,
-        };
+      if (!context?.readOnlyContext) {
+        if (this.novelExplorationStreak >= this.maxNovelExplorationRounds) {
+          return {
+            tripped: true,
+            kind: 'long_exploration',
+            reason: `已连续阅读/探索 ${this.novelExplorationStreak} 轮新代码（累计 ${this.seenExplorationKeys.size} 项），暂未开始修改文件；若仍在调研点击「确认发送」即可继续，或直接输入 @文件 聚焦目标范围`,
+          };
+        }
+        const firstNudgeAt = Math.max(6, Math.floor(this.maxNovelExplorationRounds * 0.5));
+        const finalNudgeAt = Math.max(firstNudgeAt + 2, this.maxNovelExplorationRounds - 2);
+        if (
+          this.novelExplorationStreak === firstNudgeAt ||
+          this.novelExplorationStreak === finalNudgeAt
+        ) {
+          const remaining = this.maxNovelExplorationRounds - this.novelExplorationStreak;
+          const nudgeMessage = `[系统节奏提醒] 你已连续只读探索 ${this.novelExplorationStreak} 轮（累计 ${this.seenExplorationKeys.size} 项，距自动暂停还剩 ${remaining} 轮），尚未开始落盘修改。请立即收敛调研：先简明列出改动计划与目标文件，并在下一轮直接调用 edit_files / write_file 开始实现；若存在关键需求歧义，请使用 type="ask" 向用户确认。`;
+          pendingLoopGuardNudge = nudgeMessage;
+          return { tripped: false, nudgeMessage };
+        }
       }
       return { tripped: false };
     }

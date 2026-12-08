@@ -1,6 +1,6 @@
 import { MUTATING_TOOLS, READ_ONLY_TOOLS, ToolCallItem } from '../protocol/schemas';
 
-export const DEFAULT_MAX_ROUNDS = 30;
+export const DEFAULT_MAX_ROUNDS = 50;
 export const DEFAULT_AI_TIMEOUT_MS = 180_000;
 export const DEFAULT_MAX_IDENTICAL_FAILURES = 2;
 export const READ_ONLY_CONCURRENCY = 2;
