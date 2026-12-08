@@ -373,13 +373,13 @@ function bootstrapWorkbench(): void {
         .catch(() => null)) as { ok?: boolean; modelPicker?: ModelPickerSnapshot } | null;
       return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
     },
-    async selectModel(label) {
+    async selectModel(label, submenuParent) {
       const tabId = resolveActiveModelTabId();
       if (tabId === null) return null;
       const resp = (await chrome.tabs
         .sendMessage(
           tabId,
-          { channel: 'gcb:content-cmd', cmd: 'selectModelOption', label },
+          { channel: 'gcb:content-cmd', cmd: 'selectModelOption', label, submenuParent },
           { frameId: 0 },
         )
         .catch(() => null)) as { ok?: boolean; modelPicker?: ModelPickerSnapshot } | null;

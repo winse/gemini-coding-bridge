@@ -177,7 +177,7 @@ export default defineContentScript({
             if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
             sendResponse({ ok: true, modelPicker });
           } else if (msg.cmd === 'selectModelOption' && typeof msg.label === 'string') {
-            const modelPicker = await selectModelPickerOption(document, 'aistudio', msg.label);
+            const modelPicker = await selectModelPickerOption(document, 'aistudio', msg.label, msg.submenuParent);
             if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
             sendResponse({ ok: true, modelPicker });
           } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {

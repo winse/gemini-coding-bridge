@@ -2,6 +2,8 @@ import { ModelPickerOptionInfo, ModelPickerSnapshot } from '../runtime-messages'
 import { WebModelPlatform } from '../storage/preferences';
 import { isInsideGcbUi } from './selectors';
 
+const STEALTH_STYLE_ID = 'gcb-stealth-model-overlay-style';
+
 const ICON_LIGATURE_NOISE = new Set([
   'keyboard_arrow_down',
   'keyboard_arrow_up',
@@ -9,8 +11,10 @@ const ICON_LIGATURE_NOISE = new Set([
   'expand_less',
   'arrow_drop_down',
   'arrow_drop_up',
+  'arrow_right',
   'chevron_right',
   'check',
+  'check_circle',
   'done',
   'spark',
   'auto_awesome',
@@ -51,15 +55,23 @@ const AISTUDIO_MODEL_TRIGGER_SELECTORS = [
   'mat-select[aria-label*="Model" i]',
 ];
 
-const OVERLAY_OPTION_SELECTORS = [
-  '.cdk-overlay-container [role="menuitemradio"]',
-  '.cdk-overlay-container [role="menuitem"]',
-  '.cdk-overlay-container [role="option"]',
-  '.cdk-overlay-container .mat-mdc-menu-content button',
-  '.cdk-overlay-container mat-option',
-  'bard-mode-switcher [role="menuitem"]',
-  '[role="listbox"] [role="option"]',
+const OVERLAY_PANE_SELECTORS = [
+  '.cdk-overlay-container .cdk-overlay-pane',
+  '.cdk-overlay-container .mat-mdc-menu-panel',
+  '.cdk-overlay-container [role="menu"]',
+  '.cdk-overlay-container [role="listbox"]',
+  '.cdk-overlay-container',
 ];
+
+const OPTION_ITEM_SELECTOR = [
+  'button.mat-mdc-menu-item',
+  '.mat-mdc-menu-content button',
+  '[role="menuitemradio"]',
+  '[role="menuitemcheckbox"]',
+  '[role="menuitem"]',
+  '[role="option"]',
+  'mat-option',
+].join(', ');
 
 const EXCLUDED_TRIGGER_KEYWORDS = [
   'send',
@@ -83,7 +95,7 @@ const EXCLUDED_TRIGGER_KEYWORDS = [
   '设置',
 ];
 
-function extractCleanText(el: HTMLElement): string {
+function collectLeafTexts(el: HTMLElement): string[] {
   const parts: string[] = [];
   const walk = (node: Node) => {
     if (node.nodeType === Node.TEXT_NODE) {
@@ -104,10 +116,13 @@ function extractCleanText(el: HTMLElement): string {
     }
   };
   walk(el);
-  const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+  return parts;
+}
+
+function extractCleanText(el: HTMLElement): string {
+  const joined = collectLeafTexts(el).join(' ').replace(/\s+/g, ' ').trim();
   if (joined) return joined;
-  const aria = (el.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
-  return aria;
+  return (el.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
 }
 
 function isUsableElement(el: HTMLElement): boolean {
@@ -141,7 +156,6 @@ export function findModelPickerTrigger(
     }
   }
 
-  // Fallback for Gemini UI variants: button with dropdown chevron inside input area
   if (platform === 'gemini') {
     const inputRoot =
       doc.querySelector<HTMLElement>('input-area-v2, .input-area-container, form') ?? doc.body;
@@ -164,10 +178,47 @@ export function findModelPickerTrigger(
   return null;
 }
 
-function parseOptionElement(el: HTMLElement): ModelPickerOptionInfo | null {
+function isSubmenuTrigger(el: HTMLElement): boolean {
+  if (el.classList.contains('mat-mdc-menu-item-submenu-trigger')) return true;
+  if (el.getAttribute('aria-haspopup') === 'menu') return true;
+  if (el.querySelector('svg.mat-mdc-menu-submenu-icon, .mat-mdc-menu-submenu-icon')) return true;
+  const icons = Array.from(el.querySelectorAll('mat-icon')).map((i) =>
+    `${i.getAttribute('fonticon') ?? ''} ${i.textContent ?? ''}`.toLowerCase(),
+  );
+  return icons.some((t) => t.includes('arrow_right') || t.includes('chevron_right'));
+}
+
+function hasCheckmarkIndicator(el: HTMLElement): boolean {
+  if (
+    el.getAttribute('aria-checked') === 'true' ||
+    el.getAttribute('aria-selected') === 'true' ||
+    el.classList.contains('selected') ||
+    el.classList.contains('is-selected') ||
+    el.classList.contains('mdc-list-item--selected')
+  ) {
+    return true;
+  }
+  const icons = Array.from(el.querySelectorAll('mat-icon'));
+  for (const icon of icons) {
+    const token = `${icon.getAttribute('fonticon') ?? ''} ${icon.textContent ?? ''}`
+      .trim()
+      .toLowerCase();
+    if (token === 'check' || token === 'done' || token === 'check_circle') {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface ParsedMenuItem {
+  el: HTMLElement;
+  info: ModelPickerOptionInfo;
+  isSubmenu: boolean;
+}
+
+function parseOptionElement(el: HTMLElement, submenuParent?: string): ParsedMenuItem | null {
   if (!isUsableElement(el)) return null;
 
-  // Prefer explicit title/description sub-elements when present (Gemini's 2-line model menu items)
   const titleEl = el.querySelector<HTMLElement>(
     '.title, .mode-title, .model-name, [data-test-id*="title"], .gds-label-l, strong',
   );
@@ -179,48 +230,92 @@ function parseOptionElement(el: HTMLElement): ModelPickerOptionInfo | null {
   let description = descEl ? extractCleanText(descEl) : undefined;
 
   if (!label) {
-    const rawLines = (el.textContent ?? '')
-      .split(/\r?\n/)
-      .map((s) => s.replace(/\s+/g, ' ').trim())
-      .filter((s) => s && !ICON_LIGATURE_NOISE.has(s.toLowerCase()));
-    label = rawLines[0] ?? extractCleanText(el);
-    if (!description && rawLines.length > 1) {
-      description = rawLines.slice(1).join(' · ').slice(0, 72);
+    const leaves = collectLeafTexts(el);
+    if (leaves.length >= 2) {
+      label = leaves[0]!;
+      description = leaves.slice(1).join(' · ').slice(0, 80);
+    } else {
+      const rawLines = (el.textContent ?? '')
+        .split(/\r?\n/)
+        .map((s) => s.replace(/\s+/g, ' ').trim())
+        .filter((s) => s && !ICON_LIGATURE_NOISE.has(s.toLowerCase()));
+      label = rawLines[0] ?? extractCleanText(el);
+      if (!description && rawLines.length > 1) {
+        description = rawLines.slice(1).join(' · ').slice(0, 80);
+      }
     }
   }
 
   if (!label || label.length > 64) return null;
 
-  const selected =
-    el.getAttribute('aria-checked') === 'true' ||
-    el.getAttribute('aria-selected') === 'true' ||
-    el.classList.contains('selected') ||
-    el.classList.contains('is-selected') ||
-    el.classList.contains('mdc-list-item--selected');
-
   return {
-    label,
-    description: description && description !== label ? description : undefined,
-    selected,
+    el,
+    isSubmenu: isSubmenuTrigger(el),
+    info: {
+      label,
+      description: description && description !== label ? description : undefined,
+      selected: hasCheckmarkIndicator(el),
+      ...(submenuParent ? { submenuParent } : {}),
+    },
   };
 }
 
-function findOpenMenuOptions(doc: Document): Array<{ el: HTMLElement; info: ModelPickerOptionInfo }> {
-  const seen = new Set<HTMLElement>();
-  const results: Array<{ el: HTMLElement; info: ModelPickerOptionInfo }> = [];
-  for (const sel of OVERLAY_OPTION_SELECTORS) {
-    const nodes = Array.from(doc.querySelectorAll<HTMLElement>(sel));
-    for (const node of nodes) {
-      if (seen.has(node)) continue;
-      seen.add(node);
-      const info = parseOptionElement(node);
-      if (info) {
-        results.push({ el: node, info });
+function collectMenuItemsFromRoot(
+  root: ParentNode,
+  submenuParent?: string,
+  excludeEls?: Set<HTMLElement>,
+): ParsedMenuItem[] {
+  const candidates = Array.from(root.querySelectorAll<HTMLElement>(OPTION_ITEM_SELECTOR));
+  const accepted: ParsedMenuItem[] = [];
+  const acceptedEls: HTMLElement[] = [];
+
+  for (const node of candidates) {
+    if (excludeEls?.has(node)) continue;
+    // Skip nested button/role inside an already-accepted menu item
+    if (acceptedEls.some((parent) => parent === node || parent.contains(node))) continue;
+    const parsed = parseOptionElement(node, submenuParent);
+    if (parsed) {
+      accepted.push(parsed);
+      acceptedEls.push(node);
+    }
+  }
+  return accepted;
+}
+
+function findOpenMenuOptions(doc: Document, excludeEls?: Set<HTMLElement>): ParsedMenuItem[] {
+  for (const paneSel of OVERLAY_PANE_SELECTORS) {
+    const panes = Array.from(doc.querySelectorAll<HTMLElement>(paneSel));
+    const collected: ParsedMenuItem[] = [];
+    const seen = new Set<HTMLElement>();
+    for (const pane of panes) {
+      const items = collectMenuItemsFromRoot(pane, undefined, excludeEls);
+      for (const item of items) {
+        if (!seen.has(item.el)) {
+          seen.add(item.el);
+          collected.push(item);
+        }
       }
     }
-    if (results.length > 0) break;
+    if (collected.length > 0) return collected;
   }
-  return results;
+
+  const fallbackRoot = doc.querySelector<HTMLElement>('bard-mode-switcher, [role="listbox"]');
+  return fallbackRoot ? collectMenuItemsFromRoot(fallbackRoot, undefined, excludeEls) : [];
+}
+
+function matchesCurrentModelLabel(info: ModelPickerOptionInfo, currentLabel: string | null): boolean {
+  if (info.selected) return true;
+  if (!currentLabel) return false;
+  const cur = currentLabel.trim().toLowerCase();
+  const lbl = info.label.trim().toLowerCase();
+  const desc = (info.description ?? '').trim().toLowerCase();
+  if (lbl === cur || desc === cur) return true;
+  // e.g. trigger shows "Neon" or "Neon High" while subtitle says "4 Neon"
+  const curFirstWord = cur.split(/\s+/)[0] ?? '';
+  if (curFirstWord.length >= 3 && (desc.includes(curFirstWord) || lbl.includes(curFirstWord))) {
+    return true;
+  }
+  return false;
 }
 
 export function readModelPickerSnapshot(
@@ -229,7 +324,12 @@ export function readModelPickerSnapshot(
 ): ModelPickerSnapshot {
   const trigger = findModelPickerTrigger(doc, platform);
   const currentLabel = trigger ? extractCleanText(trigger) || null : null;
-  const openOptions = findOpenMenuOptions(doc).map((o) => o.info);
+  const openOptions = findOpenMenuOptions(doc)
+    .filter((item) => !item.isSubmenu)
+    .map((o) => ({
+      ...o.info,
+      selected: matchesCurrentModelLabel(o.info, currentLabel),
+    }));
   return {
     currentLabel,
     options: openOptions,
@@ -242,26 +342,64 @@ function sleep(ms: number): Promise<void> {
 
 async function waitForMenuOptions(
   doc: Document,
-  timeoutMs = 360,
-): Promise<Array<{ el: HTMLElement; info: ModelPickerOptionInfo }>> {
+  timeoutMs = 380,
+  excludeEls?: Set<HTMLElement>,
+): Promise<ParsedMenuItem[]> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() <= deadline) {
-    const found = findOpenMenuOptions(doc);
+    const found = findOpenMenuOptions(doc, excludeEls);
     if (found.length > 0) return found;
-    await sleep(30);
+    await sleep(25);
   }
-  return findOpenMenuOptions(doc);
+  return findOpenMenuOptions(doc, excludeEls);
 }
 
-function closeOpenMenu(doc: Document, trigger: HTMLElement): void {
-  const backdrop = doc.querySelector<HTMLElement>('.cdk-overlay-backdrop');
-  if (backdrop) {
-    backdrop.click();
-    return;
+async function withStealthOverlay<T>(doc: Document, fn: () => Promise<T>): Promise<T> {
+  let styleEl = doc.getElementById(STEALTH_STYLE_ID) as HTMLStyleElement | null;
+  const created = !styleEl;
+  if (!styleEl) {
+    styleEl = doc.createElement('style');
+    styleEl.id = STEALTH_STYLE_ID;
+    styleEl.textContent = `
+      .cdk-overlay-container,
+      .cdk-overlay-backdrop,
+      .cdk-overlay-pane {
+        opacity: 0 !important;
+        pointer-events: none !important;
+        transition: none !important;
+        animation: none !important;
+      }
+    `;
+    (doc.head || doc.documentElement).appendChild(styleEl);
   }
-  doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  if (trigger.getAttribute('aria-expanded') === 'true') {
-    trigger.click();
+  try {
+    return await fn();
+  } finally {
+    if (created && styleEl) {
+      await sleep(30);
+      styleEl.remove();
+    }
+  }
+}
+
+async function closeOpenMenu(doc: Document, trigger: HTMLElement): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const backdrops = Array.from(doc.querySelectorAll<HTMLElement>('.cdk-overlay-backdrop'));
+    if (backdrops.length > 0) {
+      for (const bd of backdrops.reverse()) {
+        bd.click();
+      }
+    }
+    doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    if (doc.activeElement instanceof HTMLElement) {
+      doc.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    }
+    await sleep(25);
+    if (findOpenMenuOptions(doc).length === 0) return;
+    if (attempt === 1 && trigger.getAttribute('aria-expanded') === 'true') {
+      trigger.click();
+      await sleep(25);
+    }
   }
 }
 
@@ -278,31 +416,58 @@ export async function inspectModelPickerWithMenu(
   if (alreadyOpen.length > 0) {
     return {
       currentLabel,
-      options: alreadyOpen.map((o) => o.info),
+      options: alreadyOpen
+        .filter((o) => !o.isSubmenu)
+        .map((o) => ({
+          ...o.info,
+          selected: matchesCurrentModelLabel(o.info, currentLabel),
+        })),
     };
   }
 
-  trigger.click();
-  const options = await waitForMenuOptions(doc, 380);
-  const mapped = options.map((o) => ({
-    ...o.info,
-    selected:
-      o.info.selected ||
-      Boolean(currentLabel && o.info.label.toLowerCase() === currentLabel.toLowerCase()),
-  }));
-  if (options.length > 0 || trigger.getAttribute('aria-expanded') === 'true') {
-    closeOpenMenu(doc, trigger);
-  }
-  return {
-    currentLabel,
-    options: mapped,
-  };
+  return withStealthOverlay(doc, async () => {
+    trigger.click();
+    const topItems = await waitForMenuOptions(doc, 400);
+    const primaryOptions: ModelPickerOptionInfo[] = topItems
+      .filter((o) => !o.isSubmenu)
+      .map((o) => ({
+        ...o.info,
+        selected: matchesCurrentModelLabel(o.info, currentLabel),
+      }));
+
+    // Also inspect any submenu (e.g. "Thinking level") silently so Workbench can replicate it too
+    const submenus = topItems.filter((o) => o.isSubmenu);
+    const subOptions: ModelPickerOptionInfo[] = [];
+    if (submenus.length > 0) {
+      const topElSet = new Set(topItems.map((t) => t.el));
+      for (const sub of submenus) {
+        sub.el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+        sub.el.click();
+        const childItems = await waitForMenuOptions(doc, 260, topElSet);
+        for (const child of childItems) {
+          if (!child.isSubmenu) {
+            subOptions.push({
+              ...child.info,
+              submenuParent: sub.info.label,
+            });
+          }
+        }
+      }
+    }
+
+    await closeOpenMenu(doc, trigger);
+    return {
+      currentLabel,
+      options: [...primaryOptions, ...subOptions],
+    };
+  });
 }
 
 export async function selectModelPickerOption(
   doc: Document,
   platform: WebModelPlatform,
   targetLabel: string,
+  submenuParent?: string,
 ): Promise<ModelPickerSnapshot> {
   const trigger = findModelPickerTrigger(doc, platform);
   if (!trigger) {
@@ -310,32 +475,69 @@ export async function selectModelPickerOption(
   }
 
   const normalizedTarget = targetLabel.trim().toLowerCase();
-  let items = findOpenMenuOptions(doc);
-  if (items.length === 0) {
-    trigger.click();
-    items = await waitForMenuOptions(doc, 420);
-  }
+  const normalizedSubParent = submenuParent?.trim().toLowerCase();
 
-  const match =
-    items.find((item) => item.info.label.trim().toLowerCase() === normalizedTarget) ??
-    items.find((item) => item.info.label.trim().toLowerCase().includes(normalizedTarget));
+  return withStealthOverlay(doc, async () => {
+    let topItems = findOpenMenuOptions(doc);
+    if (topItems.length === 0) {
+      trigger.click();
+      topItems = await waitForMenuOptions(doc, 420);
+    }
 
-  if (match) {
-    match.el.click();
-    await sleep(120);
-  } else if (items.length > 0 || trigger.getAttribute('aria-expanded') === 'true') {
-    closeOpenMenu(doc, trigger);
-  }
+    let clickedLabel: string | null = null;
+    if (normalizedSubParent) {
+      const parentItem = topItems.find(
+        (item) => item.info.label.trim().toLowerCase() === normalizedSubParent,
+      );
+      if (parentItem) {
+        const topElSet = new Set(topItems.map((t) => t.el));
+        parentItem.el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+        parentItem.el.click();
+        const subItems = await waitForMenuOptions(doc, 320, topElSet);
+        const subMatch =
+          subItems.find((i) => i.info.label.trim().toLowerCase() === normalizedTarget) ??
+          subItems.find((i) => i.info.label.trim().toLowerCase().includes(normalizedTarget));
+        if (subMatch) {
+          subMatch.el.click();
+          clickedLabel = subMatch.info.label;
+          await sleep(100);
+        }
+      }
+    } else {
+      const match =
+        topItems.find(
+          (item) => !item.isSubmenu && item.info.label.trim().toLowerCase() === normalizedTarget,
+        ) ??
+        topItems.find(
+          (item) =>
+            !item.isSubmenu &&
+            (item.info.label.trim().toLowerCase().includes(normalizedTarget) ||
+              (item.info.description ?? '').trim().toLowerCase().includes(normalizedTarget)),
+        );
 
-  const freshTrigger = findModelPickerTrigger(doc, platform) ?? trigger;
-  const updatedLabel = extractCleanText(freshTrigger) || (match ? match.info.label : null);
-  return {
-    currentLabel: updatedLabel,
-    options: items.map((item) => ({
-      ...item.info,
-      selected: Boolean(
-        updatedLabel && item.info.label.trim().toLowerCase() === updatedLabel.trim().toLowerCase(),
-      ),
-    })),
-  };
+      if (match) {
+        match.el.click();
+        clickedLabel = match.info.label;
+        await sleep(100);
+      }
+    }
+
+    await closeOpenMenu(doc, trigger);
+
+    const freshTrigger = findModelPickerTrigger(doc, platform) ?? trigger;
+    const updatedLabel = extractCleanText(freshTrigger) || clickedLabel;
+    const primaryOptions = topItems
+      .filter((item) => !item.isSubmenu)
+      .map((item) => ({
+        ...item.info,
+        selected: normalizedSubParent
+          ? matchesCurrentModelLabel(item.info, updatedLabel)
+          : Boolean(clickedLabel && item.info.label === clickedLabel),
+      }));
+
+    return {
+      currentLabel: updatedLabel,
+      options: primaryOptions,
+    };
+  });
 }

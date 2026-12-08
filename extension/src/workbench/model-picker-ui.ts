@@ -1,8 +1,8 @@
-import { ModelPickerSnapshot } from '../runtime-messages';
+import { ModelPickerOptionInfo, ModelPickerSnapshot } from '../runtime-messages';
 
 export interface WorkbenchModelPickerController {
   fetchModelPicker(openMenu: boolean): Promise<ModelPickerSnapshot | null>;
-  selectModel(label: string): Promise<ModelPickerSnapshot | null>;
+  selectModel(label: string, submenuParent?: string): Promise<ModelPickerSnapshot | null>;
 }
 
 export interface WorkbenchModelPickerHandle {
@@ -12,11 +12,13 @@ export interface WorkbenchModelPickerHandle {
 }
 
 /**
- * Mounts a sleek, synchronized model selector dropdown inside the Workbench composer bar
+ * Mounts a sleek, replicated model selector dropdown inside the Workbench composer bar
  * (`.wb-composer-right`, right next to the primary send button).
  *
- * Survives full DOM re-renders by re-attaching via MutationObserver whenever `.wb-composer-right`
- * is rebuilt, while preserving the current model label & option list in closure state.
+ * - Pre-fetches & caches Gemini / AI Studio's model list silently so clicking the button opens
+ *   the Workbench's own replicated menu instantaneously (0ms) without popping open the left page.
+ * - Renders primary model items (title + subtitle + checkmark) and optional submenu rows
+ *   (such as Gemini's "Thinking level") right inside the Workbench popover.
  */
 export function mountWorkbenchModelPicker(
   root: HTMLElement,
@@ -27,6 +29,7 @@ export function mountWorkbenchModelPicker(
   let menuOpen = false;
   let loading = false;
   let selecting = false;
+  let hasFetchedFullMenu = false;
   let popoverEl: HTMLDivElement | null = null;
 
   function closePopover(): void {
@@ -35,6 +38,57 @@ export function mountWorkbenchModelPicker(
       popoverEl.remove();
       popoverEl = null;
     }
+  }
+
+  function mergeSnapshot(fresh: ModelPickerSnapshot): void {
+    if (fresh.options.length > 0) {
+      // Preserve existing submenu options if fresh response only updated primary options
+      const freshHasSub = fresh.options.some((o) => Boolean(o.submenuParent));
+      const existingSubs = freshHasSub
+        ? []
+        : snapshot.options.filter((o) => Boolean(o.submenuParent));
+      snapshot = {
+        currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
+        options: [...fresh.options, ...existingSubs],
+      };
+      hasFetchedFullMenu = true;
+    } else if (fresh.currentLabel) {
+      snapshot = {
+        ...snapshot,
+        currentLabel: fresh.currentLabel,
+      };
+    }
+  }
+
+  function triggerSelection(opt: ModelPickerOptionInfo): void {
+    closePopover();
+    const isSub = Boolean(opt.submenuParent);
+    snapshot = {
+      currentLabel: isSub ? snapshot.currentLabel : opt.label,
+      options: snapshot.options.map((o) => {
+        if (isSub) {
+          return o.submenuParent === opt.submenuParent
+            ? { ...o, selected: o.label === opt.label }
+            : o;
+        }
+        return !o.submenuParent ? { ...o, selected: o.label === opt.label } : o;
+      }),
+    };
+    selecting = true;
+    syncButtonDom();
+
+    void controller
+      .selectModel(opt.label, ...(opt.submenuParent ? [opt.submenuParent] : []))
+      .then((updated) => {
+        if (updated) {
+          mergeSnapshot(updated);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        selecting = false;
+        syncButtonDom();
+      });
   }
 
   function renderPopover(anchorBtn: HTMLButtonElement): void {
@@ -49,12 +103,22 @@ export function mountWorkbenchModelPicker(
     pop.dataset.testid = 'wb-composer-model-menu';
     pop.setAttribute('role', 'menu');
 
-    if (loading && snapshot.options.length === 0) {
+    const primaryOptions = snapshot.options.filter((o) => !o.submenuParent);
+    const subGroups = new Map<string, ModelPickerOptionInfo[]>();
+    for (const opt of snapshot.options) {
+      if (opt.submenuParent) {
+        const list = subGroups.get(opt.submenuParent) ?? [];
+        list.push(opt);
+        subGroups.set(opt.submenuParent, list);
+      }
+    }
+
+    if (loading && primaryOptions.length === 0) {
       const hint = doc.createElement('div');
       hint.className = 'wb-model-popover-empty';
-      hint.textContent = '正在读取模型列表…';
+      hint.textContent = '正在同步模型列表…';
       pop.appendChild(hint);
-    } else if (snapshot.options.length === 0) {
+    } else if (primaryOptions.length === 0) {
       const hint = doc.createElement('div');
       hint.className = 'wb-model-popover-empty';
       hint.textContent = snapshot.currentLabel
@@ -62,12 +126,8 @@ export function mountWorkbenchModelPicker(
         : '未检测到左侧模型选择器，请确认已打开 Gemini / AI Studio 页面';
       pop.appendChild(hint);
     } else {
-      for (const opt of snapshot.options) {
-        const isCurrent = Boolean(
-          opt.selected ||
-            (snapshot.currentLabel &&
-              opt.label.trim().toLowerCase() === snapshot.currentLabel.trim().toLowerCase()),
-        );
+      for (const opt of primaryOptions) {
+        const isCurrent = Boolean(opt.selected);
         const item = doc.createElement('button');
         item.type = 'button';
         item.className = `wb-model-opt ${isCurrent ? 'active' : ''}`.trim();
@@ -95,34 +155,39 @@ export function mountWorkbenchModelPicker(
 
         item.addEventListener('click', (e) => {
           e.stopPropagation();
-          closePopover();
-          // 0ms optimistic label update
-          snapshot = {
-            currentLabel: opt.label,
-            options: snapshot.options.map((o) => ({
-              ...o,
-              selected: o.label === opt.label,
-            })),
-          };
-          selecting = true;
-          syncButtonDom();
-          void controller
-            .selectModel(opt.label)
-            .then((updated) => {
-              if (updated && (updated.currentLabel || updated.options.length > 0)) {
-                snapshot = {
-                  currentLabel: updated.currentLabel ?? snapshot.currentLabel,
-                  options: updated.options.length > 0 ? updated.options : snapshot.options,
-                };
-              }
-            })
-            .catch(() => undefined)
-            .finally(() => {
-              selecting = false;
-              syncButtonDom();
-            });
+          triggerSelection(opt);
         });
         pop.appendChild(item);
+      }
+
+      // Render submenu sections (e.g. "Thinking level") as compact inline pill rows
+      for (const [groupName, items] of subGroups.entries()) {
+        const divider = doc.createElement('div');
+        divider.className = 'wb-model-popover-divider';
+        pop.appendChild(divider);
+
+        const groupWrap = doc.createElement('div');
+        groupWrap.className = 'wb-model-sub-group';
+        const groupTitle = doc.createElement('div');
+        groupTitle.className = 'wb-model-sub-title';
+        groupTitle.textContent = groupName;
+        const pillRow = doc.createElement('div');
+        pillRow.className = 'wb-model-sub-pills';
+
+        for (const subOpt of items) {
+          const pill = doc.createElement('button');
+          pill.type = 'button';
+          pill.className = `wb-model-sub-pill ${subOpt.selected ? 'active' : ''}`.trim();
+          pill.dataset.testid = 'wb-composer-model-suboption';
+          pill.textContent = subOpt.label;
+          pill.addEventListener('click', (e) => {
+            e.stopPropagation();
+            triggerSelection(subOpt);
+          });
+          pillRow.appendChild(pill);
+        }
+        groupWrap.append(groupTitle, pillRow);
+        pop.appendChild(groupWrap);
       }
     }
 
@@ -130,8 +195,8 @@ export function mountWorkbenchModelPicker(
     popoverEl = pop;
 
     const r = anchorBtn.getBoundingClientRect();
-    const popW = pop.offsetWidth || 220;
-    const popH = pop.offsetHeight || 120;
+    const popW = pop.offsetWidth || 232;
+    const popH = pop.offsetHeight || 160;
     const left = Math.max(8, Math.min(r.right - popW, window.innerWidth - popW - 8));
     const top = Math.max(8, r.top - popH - 6);
     pop.style.left = `${Math.round(left)}px`;
@@ -160,16 +225,19 @@ export function mountWorkbenchModelPicker(
         return;
       }
       menuOpen = true;
+      // If we already cached the replicated model list, open immediately without touching left page!
+      if (hasFetchedFullMenu && snapshot.options.some((o) => !o.submenuParent)) {
+        loading = false;
+        renderPopover(btn);
+        return;
+      }
       loading = true;
       renderPopover(btn);
       void controller
         .fetchModelPicker(true)
         .then((fresh) => {
           if (fresh) {
-            snapshot = {
-              currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
-              options: fresh.options.length > 0 ? fresh.options : snapshot.options,
-            };
+            mergeSnapshot(fresh);
           }
         })
         .catch(() => undefined)
@@ -235,10 +303,7 @@ export function mountWorkbenchModelPicker(
 
   return {
     updateSnapshot(next: ModelPickerSnapshot) {
-      snapshot = {
-        currentLabel: next.currentLabel ?? snapshot.currentLabel,
-        options: next.options.length > 0 ? next.options : snapshot.options,
-      };
+      mergeSnapshot(next);
       syncButtonDom();
       if (menuOpen) {
         const btn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
@@ -246,14 +311,13 @@ export function mountWorkbenchModelPicker(
       }
     },
     refreshNow() {
+      // Silently pre-fetch the full menu once on tab bind so the very first click is instant
+      const shouldInspectMenu = !hasFetchedFullMenu;
       void controller
-        .fetchModelPicker(false)
+        .fetchModelPicker(shouldInspectMenu)
         .then((fresh) => {
           if (fresh && (fresh.currentLabel || fresh.options.length > 0)) {
-            snapshot = {
-              currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
-              options: fresh.options.length > 0 ? fresh.options : snapshot.options,
-            };
+            mergeSnapshot(fresh);
             syncButtonDom();
           }
         })

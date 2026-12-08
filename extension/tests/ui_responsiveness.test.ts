@@ -493,42 +493,60 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     overlay.className = 'cdk-overlay-container';
     document.body.appendChild(overlay);
 
+    let sawStealthStyleDuringOpen = false;
     trigger.addEventListener('click', () => {
       if (overlay.childElementCount > 0) {
         overlay.innerHTML = '';
         return;
       }
+      sawStealthStyleDuringOpen = Boolean(document.getElementById('gcb-stealth-model-overlay-style'));
+      const content = document.createElement('div');
+      content.className = 'mat-mdc-menu-content';
       for (const m of [
-        { name: 'Fast', desc: 'Answers quickly' },
-        { name: 'Neon High', desc: 'Advanced reasoning' },
+        { name: 'Auto', desc: 'Adapts to your needs', short: 'Auto' },
+        { name: 'Deeper analysis', desc: '4 Neon', short: 'Neon High' },
       ]) {
         const opt = document.createElement('button');
-        opt.setAttribute('role', 'menuitemradio');
-        opt.setAttribute('aria-checked', String(labelSpan.textContent === m.name));
+        opt.className = 'mat-mdc-menu-item';
         const t = document.createElement('span');
-        t.className = 'mode-title';
+        t.className = 'gds-label-l';
         t.textContent = m.name;
         const d = document.createElement('span');
-        d.className = 'mode-desc';
+        d.className = 'gds-body-s';
         d.textContent = m.desc;
         opt.append(t, d);
+        if (labelSpan.textContent === m.short) {
+          const chk = document.createElement('mat-icon');
+          chk.textContent = 'check';
+          opt.appendChild(chk);
+        }
         opt.addEventListener('click', () => {
-          labelSpan.textContent = m.name;
+          labelSpan.textContent = m.short;
           overlay.innerHTML = '';
         });
-        overlay.appendChild(opt);
+        content.appendChild(opt);
       }
+      // Submenu trigger with role="menuitem" (must NOT hide sibling .mat-mdc-menu-item buttons!)
+      const subBtn = document.createElement('button');
+      subBtn.setAttribute('role', 'menuitem');
+      subBtn.setAttribute('aria-haspopup', 'menu');
+      subBtn.className = 'mat-mdc-menu-item mat-mdc-menu-item-submenu-trigger';
+      subBtn.textContent = 'Thinking level';
+      content.appendChild(subBtn);
+      overlay.appendChild(content);
     });
 
     const initialSnap = readModelPickerSnapshot(document, 'gemini');
     expect(initialSnap.currentLabel).toBe('Neon High');
 
     const inspected = await inspectModelPickerWithMenu(document, 'gemini');
-    expect(inspected.options.map((o) => o.label)).toEqual(['Fast', 'Neon High']);
+    expect(sawStealthStyleDuringOpen).toBe(true);
+    expect(document.getElementById('gcb-stealth-model-overlay-style')).toBeNull();
+    expect(inspected.options.map((o) => o.label)).toEqual(['Auto', 'Deeper analysis']);
 
-    const switched = await selectModelPickerOption(document, 'gemini', 'Fast');
-    expect(switched.currentLabel).toBe('Fast');
-    expect(labelSpan.textContent).toBe('Fast');
+    const switched = await selectModelPickerOption(document, 'gemini', 'Auto');
+    expect(switched.currentLabel).toBe('Auto');
+    expect(labelSpan.textContent).toBe('Auto');
 
     // 2. Workbench composer model picker widget test
     document.body.innerHTML = '';
@@ -577,9 +595,9 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     // 3. Flatter composer button CSS rules present
     const wbPolish = readFileSync(resolve(__dirname, '../entrypoints/workbench/ux-polish.css'), 'utf-8');
     expect(wbPolish).toContain('.wb-composer-bar .wb-btn');
-    expect(wbPolish).toContain('min-height: 28px;');
-    expect(wbPolish).toContain('.wb-composer-bar .wb-mode-btn');
     expect(wbPolish).toContain('min-height: 24px;');
+    expect(wbPolish).toContain('.wb-composer-bar .wb-mode-btn');
+    expect(wbPolish).toContain('min-height: 20px;');
 
     pickerUi.dispose();
     root.remove();

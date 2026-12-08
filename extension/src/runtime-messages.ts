@@ -40,6 +40,7 @@ export interface ModelPickerOptionInfo {
   label: string;
   description?: string;
   selected?: boolean;
+  submenuParent?: string;
 }
 
 export interface ModelPickerSnapshot {
@@ -97,6 +98,7 @@ export type BackgroundToContentMessage =
       channel: 'gcb:content-cmd';
       cmd: 'selectModelOption';
       label: string;
+      submenuParent?: string;
     }
   | {
       channel: 'gcb:content-cmd';
