@@ -9,6 +9,7 @@ import {
 } from '../../src/runtime-messages';
 import { WebModelPlatform } from '../../src/storage/preferences';
 import { mountWorkbenchComposerImages } from '../../src/workbench/composer-images';
+import { mountWorkbenchMessageEditor } from '../../src/workbench/message-editor-ui';
 import { mountWorkbenchModelPicker } from '../../src/workbench/model-picker-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import {
@@ -116,7 +117,9 @@ function bootstrapWorkbench(): void {
     },
     async pickWorkspace() {
       const r = await sendAction({ channel: 'gcb:ui-action', action: 'pickWorkspace' });
-      if (r.state) app.updateState(r.state);
+      if (r.state) applyState(r.state);
+      composerImages.clear();
+      await sessionSync.resetBothSides();
     },
     async selectWorkspace(workspaceId) {
       const r = await sendAction({
@@ -338,6 +341,72 @@ function bootstrapWorkbench(): void {
   };
 
   const composerImages = mountWorkbenchComposerImages(root);
+
+  mountWorkbenchMessageEditor(root, {
+    async rerunFromMessage({ originalText, newText, userTurnIndex }) {
+      const latest = sessionSync.getLatestState();
+      const cp = latest?.checkpoint;
+      const activeStates = new Set([
+        'BINDING',
+        'WAIT_AI',
+        'PARSE',
+        'APPROVAL',
+        'EXECUTE',
+        'WAIT_SUBAGENTS',
+        'WAIT_JOBS',
+        'CHECKPOINT',
+        'SEND_RESULT',
+      ]);
+      if (cp && activeStates.has(cp.state)) {
+        await sendAction({ channel: 'gcb:ui-action', action: 'stop' }).catch(() => undefined);
+      }
+
+      const tabId = resolveActiveModelTabId();
+      if (tabId !== null) {
+        const editResp = (await chrome.tabs
+          .sendMessage(
+            tabId,
+            {
+              channel: 'gcb:content-cmd',
+              cmd: 'editUserTurn',
+              originalText,
+              newText,
+              userTurnIndex,
+            },
+            { frameId: 0 },
+          )
+          .catch(() => null)) as { ok?: boolean; method?: 'native-edit' | 'not-found' } | null;
+
+        if (editResp?.ok && editResp.method === 'native-edit') {
+          // Wait briefly for Gemini to truncate later turns & start streaming, then re-sync & resume loop
+          await new Promise((r) => setTimeout(r, 450));
+          const synced = await sendAction({ channel: 'gcb:ui-action', action: 'bindCurrentTab' }).catch(() => null);
+          if (synced?.state) applyState(synced.state);
+          await sendAction({ channel: 'gcb:ui-action', action: 'resume', navigateToBound: false }).catch(() => undefined);
+          setTimeout(syncStateNow, 1500);
+          return;
+        }
+      }
+
+      // Fallback when page does not expose an inline Edit button: re-send as a new prompt
+      if (cp) {
+        const r = await sendAction({
+          channel: 'gcb:ui-action',
+          action: 'continueTask',
+          userMessage: newText,
+          sendImmediately: true,
+        });
+        if (r.state) applyState(r.state);
+      } else {
+        const r = await sendAction({
+          channel: 'gcb:ui-action',
+          action: 'startTask',
+          userTask: newText,
+        });
+        if (r.state) applyState(r.state);
+      }
+    },
+  });
 
   const uploadPendingImagesToPage = async (promptText: string): Promise<ComposerImageAttachment[]> => {
     const pending = composerImages.consumeImagesForSubmit(promptText);

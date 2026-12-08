@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { mountActivityPageApp } from '../entrypoints/activity/ui';
 import { mountSetupPageApp } from '../entrypoints/setup/ui';
 import { mountSidePanelApp } from '../entrypoints/sidepanel/ui';
 import { mountWorkbenchApp } from '../entrypoints/workbench/ui';
@@ -22,6 +23,11 @@ import {
   IMAGE_ONLY_FALLBACK_PROMPT,
   mountWorkbenchComposerImages,
 } from '../src/workbench/composer-images';
+import { AutonomousLoopGuard } from '../src/agent/loop-guard';
+import { DEFAULT_MAX_ROUNDS } from '../src/agent/turn-gate';
+import { buildInitialTaskPrompt } from '../src/protocol/prompt';
+import { editUserTurnInPage } from '../src/adapter/turn-editor';
+import { mountWorkbenchMessageEditor } from '../src/workbench/message-editor-ui';
 import { mountWorkbenchModelPicker } from '../src/workbench/model-picker-ui';
 import { enhanceUiResponsiveness } from '../src/workbench/responsiveness';
 import {
@@ -333,6 +339,17 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
 
     // Must ignore GCB UI nodes and pick the real Gemini New Chat trigger
     expect(findNewChatTriggerElement(document, 'gemini')).toBe(realNewChat);
+
+    // Must unwrap custom Angular host wrapper (<side-nav-action-button>) to click inner link/button
+    const wrapper = document.createElement('side-nav-action-button');
+    wrapper.setAttribute('data-test-id', 'new-chat-button');
+    const innerLink = document.createElement('a');
+    innerLink.href = '/app';
+    innerLink.textContent = 'New chat';
+    wrapper.appendChild(innerLink);
+    realNewChat.replaceWith(wrapper);
+    expect(findNewChatTriggerElement(document, 'gemini')).toBe(innerLink);
+    wrapper.replaceWith(realNewChat);
 
     const confirmedTargets: Array<{ isNewChat?: boolean; targetUrl: string | null }> = [];
     let clickedReal = 0;
@@ -648,8 +665,15 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     const wb = mountWorkbenchApp(root, controller);
     wb.updateState(makeBaseState());
 
+    // Insert a decoy .wb-composer-left (like the confirmation card) BEFORE .wb-composer
+    const decoyCard = document.createElement('div');
+    decoyCard.className = 'wb-composer-left';
+    decoyCard.dataset.testid = 'decoy-confirm-bar';
+    root.prepend(decoyCard);
+
     const imgHandle = mountWorkbenchComposerImages(root);
-    expect(root.querySelector('[data-testid="wb-composer-add-image"]')).not.toBeNull();
+    expect(decoyCard.querySelector('[data-testid="wb-composer-add-image"]')).toBeNull();
+    expect(root.querySelector('.wb-composer [data-testid="wb-composer-add-image"]')).not.toBeNull();
 
     const addedCount = await imgHandle.addFiles([decoded]);
     expect(addedCount).toBe(1);
@@ -690,6 +714,190 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     });
 
     imgHandle.dispose();
+    root.remove();
+  });
+
+  it('supports editing historical user messages from the pencil icon to re-execute from that turn', async () => {
+    // 1. Adapter DOM test: Gemini user-query with wrapped GCB prompt + Edit button -> textarea -> Update
+    document.body.innerHTML = '';
+    const turn1 = document.createElement('user-query');
+    const wrappedInitial = '你是当前用户授权本地项目「demo」\n【用户任务】\n检查登录接口';
+    const textDiv = document.createElement('div');
+    textDiv.textContent = wrappedInitial;
+    const editBtn = document.createElement('button');
+    editBtn.setAttribute('aria-label', 'Edit prompt');
+    turn1.append(textDiv, editBtn);
+    document.body.appendChild(turn1);
+
+    let submittedUpdatedText = '';
+    editBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.value = wrappedInitial;
+      const updateBtn = document.createElement('button');
+      updateBtn.textContent = 'Update';
+      updateBtn.addEventListener('click', () => {
+        submittedUpdatedText = ta.value;
+      });
+      turn1.append(ta, updateBtn);
+    });
+
+    const editRes = await editUserTurnInPage(document, 'gemini', {
+      originalText: '检查登录接口',
+      newText: '检查登录和注册接口',
+      userTurnIndex: 0,
+    });
+    expect(editRes).toEqual({ method: 'native-edit' });
+    // Preserves the GCB/1 wrapper while replacing only the user prompt text
+    expect(submittedUpdatedText).toContain('你是当前用户授权本地项目「demo」');
+    expect(submittedUpdatedText).toContain('检查登录和注册接口');
+    expect(submittedUpdatedText).not.toContain('检查登录接口');
+
+    // 2. Workbench UI test: pencil button in .wb-msg-actions.user opens inline editor & triggers rerunFromMessage
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const msgWrap = document.createElement('div');
+    msgWrap.className = 'wb-msg wb-msg-user';
+    const bubble = document.createElement('div');
+    bubble.className = 'wb-user-bubble';
+    const content = document.createElement('div');
+    content.className = 'wb-user-bubble-content';
+    content.textContent = '检查登录接口';
+    bubble.appendChild(content);
+    const actions = document.createElement('div');
+    actions.className = 'wb-msg-actions user';
+    msgWrap.append(bubble, actions);
+    root.appendChild(msgWrap);
+
+    const rerunFromMessage = vi.fn(async () => undefined);
+    const editorUi = mountWorkbenchMessageEditor(root, { rerunFromMessage });
+
+    const pencilBtn = actions.querySelector<HTMLButtonElement>('[data-testid="wb-user-msg-edit"]')!;
+    expect(pencilBtn).not.toBeNull();
+    pencilBtn.click();
+
+    const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-inline-edit-textarea"]')!;
+    expect(ta).not.toBeNull();
+    expect(ta.value).toBe('检查登录接口');
+
+    ta.value = '检查登录和注册接口';
+    ta.dispatchEvent(new Event('input'));
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-inline-edit-submit"]')!.click();
+
+    await vi.waitFor(() => {
+      expect(rerunFromMessage).toHaveBeenCalledWith({
+        originalText: '检查登录接口',
+        newText: '检查登录和注册接口',
+        userTurnIndex: 0,
+      });
+    });
+
+    editorUi.dispose();
+    root.remove();
+  });
+
+  it('provides planning & convergence discipline in initial prompt and emits proactive loop-guard nudges before tripping', () => {
+    const prompt = buildInitialTaskPrompt({
+      session: 's1',
+      request: 'r1',
+      round: 1,
+      projectName: 'demo',
+      os: 'win32',
+      userTask: '实现复杂跨模块功能',
+    });
+    expect(prompt).toContain('【复杂任务规划与执行纪律】');
+    expect(prompt).toContain('先规划再动手');
+    expect(prompt).toContain('探索收敛与自主决策');
+    expect(DEFAULT_MAX_ROUNDS).toBeGreaterThanOrEqual(50);
+
+    // 18-round runtime guard emits soft convergence nudges at round 9 & 16 without pausing, then trips at 18
+    const guard = new AutonomousLoopGuard(3, 3, 6, 2, 18);
+    let nudges = 0;
+    for (let i = 1; i <= 17; i += 1) {
+      const verdict = guard.recordToolBatch(
+        [{ id: `c${i}`, name: 'read_files', args: { files: [{ path: `src/f${i}.ts` }] } }],
+        false,
+        [],
+        { readOnlyContext: false },
+      );
+      expect(verdict.tripped).toBe(false);
+      if (verdict.nudgeMessage) {
+        nudges += 1;
+        expect(verdict.nudgeMessage).toContain('[系统节奏提醒]');
+      }
+    }
+    expect(nudges).toBe(2);
+
+    const eighteenth = guard.recordToolBatch(
+      [{ id: 'c18', name: 'read_files', args: { files: [{ path: 'src/f18.ts` }] } }],
+      false,
+      [],
+      { readOnlyContext: false },
+    );
+    expect(eighteenth.tripped).toBe(true);
+    expect(eighteenth.kind).toBe('long_exploration');
+  });
+
+  it('updates Activity detail pane locally without rebuilding timeline list or resetting scrollTop', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const logs = Array.from({ length: 12 }, (_, idx) => ({
+      id: `log-${idx + 1}`,
+      timestampMs: 1700000000000 + idx * 1000,
+      round: idx + 1,
+      kind: 'protocol' as const,
+      summary: `已提交第 ${idx + 1} 轮消息`,
+    }));
+
+    const state = makeBaseState({
+      checkpoint: {
+        sessionId: 'sess-act',
+        platform: 'gemini',
+        state: 'COMPLETED',
+        round: 12,
+        maxRounds: 50,
+        projectName: 'gemini-coding-bridge',
+        binding: {
+          tabId: 10,
+          documentId: 'doc-1',
+          conversationKey: 'conv:abc12345',
+          workspaceId: 'ws-1',
+        },
+        modifiedFiles: [],
+        testStatus: 'not_run',
+        recentSummary: 'done',
+        logs,
+      } as unknown as BridgeDashboardState['checkpoint'],
+    });
+
+    const app = mountActivityPageApp(root, {
+      refreshState: vi.fn(async () => state),
+      exportHostLogs: vi.fn(async () => '[]'),
+    });
+    app.updateState(state);
+
+    const listEl = root.querySelector<HTMLElement>('[data-testid="activity-timeline-list"]')!;
+    const item0Before = root.querySelector<HTMLButtonElement>('[data-testid="timeline-item-0"]')!;
+    const item5Before = root.querySelector<HTMLButtonElement>('[data-testid="timeline-item-5"]')!;
+    listEl.scrollTop = 240;
+
+    // Clicking item 5 must NOT rebuild list DOM or reset scrollTop
+    item5Before.click();
+    expect(root.querySelector('[data-testid="activity-timeline-list"]')).toBe(listEl);
+    expect(root.querySelector('[data-testid="timeline-item-0"]')).toBe(item0Before);
+    expect(root.querySelector('[data-testid="timeline-item-5"]')).toBe(item5Before);
+    expect(listEl.scrollTop).toBe(240);
+    expect(item5Before.classList.contains('selected')).toBe(true);
+    expect(item0Before.classList.contains('selected')).toBe(false);
+    expect(root.querySelector('[data-testid="activity-detail-pane"]')?.textContent).toContain('第 7 轮');
+
+    // Switching detail tab also keeps list DOM & scrollTop intact
+    root.querySelector<HTMLButtonElement>('[data-testid="detail-tab-raw"]')!.click();
+    expect(root.querySelector('[data-testid="timeline-item-5"]')).toBe(item5Before);
+    expect(listEl.scrollTop).toBe(240);
+
     root.remove();
   });
 });

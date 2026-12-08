@@ -160,7 +160,7 @@ export function mountWorkbenchComposerImages(
 
   function syncComposerDom(): void {
     const comp = root.querySelector<HTMLElement>('.wb-composer');
-    const compLeft = root.querySelector<HTMLElement>('.wb-composer-left');
+    const compLeft = comp?.querySelector<HTMLElement>('.wb-composer-left') ?? null;
     if (!comp || !compLeft) return;
 
     // 1. Ensure "+ 图片" button exists in .wb-composer-left
@@ -390,8 +390,8 @@ export function mountWorkbenchComposerImages(
   };
 
   const observer = new MutationObserver(() => {
-    const compLeft = root.querySelector('.wb-composer-left');
     const comp = root.querySelector('.wb-composer');
+    const compLeft = comp?.querySelector('.wb-composer-left') ?? null;
     if (compLeft && !compLeft.querySelector('[data-testid="wb-composer-add-image"]')) {
       syncComposerDom();
     } else if (comp && images.length > 0 && !comp.querySelector('[data-testid="wb-composer-image-strip"]')) {
