@@ -4,6 +4,7 @@ import {
   DomAIStudioAdapter,
   readAIStudioTranscript,
 } from '../src/adapter/aistudio';
+import { attachImagesToPageComposer } from '../src/adapter/image-uploader';
 import { isInsideGcbUi } from '../src/adapter/selectors';
 import {
   inspectModelPickerWithMenu,
@@ -179,6 +180,9 @@ export default defineContentScript({
             const modelPicker = await selectModelPickerOption(document, 'aistudio', msg.label);
             if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
             sendResponse({ ok: true, modelPicker });
+          } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
+            const result = await attachImagesToPageComposer(document, 'aistudio', msg.images);
+            sendResponse({ ok: true, ...result });
           } else {
             sendResponse({ ok: false, error: 'Unsupported content command' });
           }

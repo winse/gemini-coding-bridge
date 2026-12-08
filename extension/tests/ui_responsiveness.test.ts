@@ -14,6 +14,14 @@ import {
   readModelPickerSnapshot,
   selectModelPickerOption,
 } from '../src/adapter/model-picker';
+import {
+  attachImagesToPageComposer,
+  dataUrlToFile,
+} from '../src/adapter/image-uploader';
+import {
+  IMAGE_ONLY_FALLBACK_PROMPT,
+  mountWorkbenchComposerImages,
+} from '../src/workbench/composer-images';
 import { mountWorkbenchModelPicker } from '../src/workbench/model-picker-ui';
 import { enhanceUiResponsiveness } from '../src/workbench/responsiveness';
 import {
@@ -574,6 +582,96 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(wbPolish).toContain('min-height: 24px;');
 
     pickerUi.dispose();
+    root.remove();
+  });
+
+  it('supports image attachments in Workbench composer (preview strip, remove, image-only submit, bubble display) and uploads them to Gemini page composer', async () => {
+    const TINY_PNG_DATA_URL =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    // 1. Adapter image uploader: paste primary path
+    document.body.innerHTML = '';
+    const rich = document.createElement('rich-textarea');
+    const editor = document.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+    editor.setAttribute('role', 'textbox');
+    rich.appendChild(editor);
+    document.body.appendChild(rich);
+
+    let pastedFileCount = 0;
+    editor.addEventListener('paste', (ev: Event) => {
+      const cd = (ev as ClipboardEvent).clipboardData;
+      pastedFileCount = cd?.files?.length ?? 0;
+      ev.preventDefault();
+      const preview = document.createElement('uploader-file-preview');
+      document.body.appendChild(preview);
+    });
+
+    const sampleAttachment = {
+      id: 'img-1',
+      name: 'ui-bug.png',
+      mimeType: 'image/png',
+      dataUrl: TINY_PNG_DATA_URL,
+    };
+    const decoded = dataUrlToFile(sampleAttachment);
+    expect(decoded.name).toBe('ui-bug.png');
+    expect(decoded.type).toBe('image/png');
+    expect(decoded.size).toBeGreaterThan(0);
+
+    const pasteRes = await attachImagesToPageComposer(document, 'gemini', [sampleAttachment]);
+    expect(pasteRes).toEqual({ attachedCount: 1, method: 'paste' });
+    expect(pastedFileCount).toBe(1);
+
+    // 2. Workbench composer images UI: add, preview strip, remove, image-only submit, bubble thumbnails
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const controller = makeStubController();
+    const wb = mountWorkbenchApp(root, controller);
+    wb.updateState(makeBaseState());
+
+    const imgHandle = mountWorkbenchComposerImages(root);
+    expect(root.querySelector('[data-testid="wb-composer-add-image"]')).not.toBeNull();
+
+    const addedCount = await imgHandle.addFiles([decoded]);
+    expect(addedCount).toBe(1);
+    expect(root.querySelectorAll('[data-testid="wb-composer-img-chip"]').length).toBe(1);
+    const thumb = root.querySelector<HTMLImageElement>('.wb-composer-img-thumb')!;
+    expect(thumb.src).toContain('data:image/png;base64,');
+
+    // Removing image clears strip
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-img-remove"]')!.click();
+    expect(imgHandle.getImages().length).toBe(0);
+    expect(root.querySelector('[data-testid="wb-composer-image-strip"]')).toBeNull();
+
+    // Add again and submit with empty text -> auto-populates fallback prompt so ui.ts submits
+    await imgHandle.addFiles([decoded]);
+    const textarea = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]')!;
+    textarea.value = '';
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!.click();
+
+    await vi.waitFor(() => {
+      expect(controller.startTask).toHaveBeenCalledWith(IMAGE_ONLY_FALLBACK_PROMPT);
+    });
+
+    // Consuming images records them for matching user bubble thumbnails
+    const consumed = imgHandle.consumeImagesForSubmit(IMAGE_ONLY_FALLBACK_PROMPT);
+    expect(consumed.length).toBe(1);
+    expect(imgHandle.getImages().length).toBe(0);
+
+    const bubble = document.createElement('div');
+    bubble.className = 'wb-user-bubble';
+    const content = document.createElement('div');
+    content.className = 'wb-user-bubble-content';
+    content.textContent = IMAGE_ONLY_FALLBACK_PROMPT;
+    bubble.appendChild(content);
+    root.appendChild(bubble);
+
+    await vi.waitFor(() => {
+      expect(bubble.querySelectorAll('[data-testid="wb-user-bubble-images"] img').length).toBe(1);
+    });
+
+    imgHandle.dispose();
     root.remove();
   });
 });

@@ -52,6 +52,14 @@ export interface ModelPickerChangedMessage {
   modelPicker: ModelPickerSnapshot;
 }
 
+export interface ComposerImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  sizeBytes?: number;
+}
+
 export type BackgroundToContentMessage =
   | { channel: 'gcb:content-cmd'; cmd: 'snapshot' }
   | { channel: 'gcb:content-cmd'; cmd: 'readTranscript' }
@@ -89,6 +97,11 @@ export type BackgroundToContentMessage =
       channel: 'gcb:content-cmd';
       cmd: 'selectModelOption';
       label: string;
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'attachImages';
+      images: ComposerImageAttachment[];
     };
 
 export interface BridgeDashboardState {
@@ -209,5 +222,6 @@ export type ContentCommandResponse =
   | { ok: true; mode: InPageWorkbenchMode }
   | { ok: true; method: 'spa' | 'reload' }
   | { ok: true; modelPicker: ModelPickerSnapshot }
+  | { ok: true; attachedCount: number; method: 'paste' | 'file-input' | 'drop' }
   | { ok: true }
   | { ok: false; error: string };

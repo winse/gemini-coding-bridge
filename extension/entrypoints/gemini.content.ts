@@ -5,6 +5,7 @@ import {
   isInsideGcbUi,
   readConversationTranscript,
 } from '../src/adapter';
+import { attachImagesToPageComposer } from '../src/adapter/image-uploader';
 import {
   inspectModelPickerWithMenu,
   readModelPickerSnapshot,
@@ -178,6 +179,9 @@ export default defineContentScript({
               const modelPicker = await selectModelPickerOption(document, 'gemini', msg.label);
               if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
               sendResponse({ ok: true, modelPicker });
+            } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
+              const result = await attachImagesToPageComposer(document, 'gemini', msg.images);
+              sendResponse({ ok: true, ...result });
             } else {
               sendResponse({ ok: false, error: 'Unsupported content command' });
             }

@@ -1,5 +1,6 @@
 import {
   BridgeDashboardState,
+  ComposerImageAttachment,
   InPageWorkbenchMode,
   ModelPickerChangedMessage,
   ModelPickerSnapshot,
@@ -7,6 +8,7 @@ import {
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
 import { WebModelPlatform } from '../../src/storage/preferences';
+import { mountWorkbenchComposerImages } from '../../src/workbench/composer-images';
 import { mountWorkbenchModelPicker } from '../../src/workbench/model-picker-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import {
@@ -133,23 +135,36 @@ function bootstrapWorkbench(): void {
       if (r.state) app.updateState(r.state);
     },
     async startTask(userTask) {
-      const r = await sendAction({
-        channel: 'gcb:ui-action',
-        action: 'startTask',
-        userTask,
-      });
-      if (r.state) app.updateState(r.state);
+      const attached = await uploadPendingImagesToPage(userTask);
+      try {
+        const r = await sendAction({
+          channel: 'gcb:ui-action',
+          action: 'startTask',
+          userTask,
+        });
+        if (r.state) app.updateState(r.state);
+      } catch (err) {
+        composerImages.restoreImages(attached);
+        throw err;
+      }
     },
     async continueTask(userMessage, sendImmediately) {
-      const r = await sendAction({
-        channel: 'gcb:ui-action',
-        action: 'continueTask',
-        userMessage,
-        sendImmediately,
-      });
-      if (r.state) app.updateState(r.state);
+      const attached = await uploadPendingImagesToPage(userMessage);
+      try {
+        const r = await sendAction({
+          channel: 'gcb:ui-action',
+          action: 'continueTask',
+          userMessage,
+          sendImmediately,
+        });
+        if (r.state) app.updateState(r.state);
+      } catch (err) {
+        composerImages.restoreImages(attached);
+        throw err;
+      }
     },
     async resetSession() {
+      composerImages.clear();
       await sessionSync.resetBothSides();
     },
     async switchConversation(params) {
@@ -163,12 +178,18 @@ function bootstrapWorkbench(): void {
       if (r.state) app.updateState(r.state);
     },
     async enqueueSteering(instruction) {
-      const r = await sendAction({
-        channel: 'gcb:ui-action',
-        action: 'enqueueSteering',
-        instruction,
-      });
-      if (r.state) app.updateState(r.state);
+      const attached = await uploadPendingImagesToPage(instruction);
+      try {
+        const r = await sendAction({
+          channel: 'gcb:ui-action',
+          action: 'enqueueSteering',
+          instruction,
+        });
+        if (r.state) app.updateState(r.state);
+      } catch (err) {
+        composerImages.restoreImages(attached);
+        throw err;
+      }
     },
     async steerSubagent(subagentId, instruction) {
       const r = await sendAction({
@@ -314,6 +335,28 @@ function bootstrapWorkbench(): void {
   const resolveActiveModelTabId = (): number | null => {
     const s = sessionSync.getLatestState();
     return s?.activeTabGemini?.tabId ?? s?.checkpoint?.binding.tabId ?? null;
+  };
+
+  const composerImages = mountWorkbenchComposerImages(root);
+
+  const uploadPendingImagesToPage = async (promptText: string): Promise<ComposerImageAttachment[]> => {
+    const pending = composerImages.consumeImagesForSubmit(promptText);
+    if (pending.length === 0) return [];
+    const tabId = resolveActiveModelTabId();
+    if (tabId !== null) {
+      const resp = (await chrome.tabs
+        .sendMessage(
+          tabId,
+          { channel: 'gcb:content-cmd', cmd: 'attachImages', images: pending },
+          { frameId: 0 },
+        )
+        .catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (resp && resp.ok === false) {
+        composerImages.restoreImages(pending);
+        throw new Error(resp.error ?? '图片上传到左侧页面失败');
+      }
+    }
+    return pending;
   };
 
   let lastModelRefreshTabId: number | null = null;
