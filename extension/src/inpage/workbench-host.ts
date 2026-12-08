@@ -46,14 +46,15 @@ const HOST_SHADOW_CSS = `
   z-index: 2147482998;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 10px 12px 10px 13px;
+  gap: 8px;
+  min-height: 40px;
+  padding: 11px 15px 11px 16px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-right: none;
   border-radius: 12px 0 0 12px;
   background: rgba(24, 24, 27, 0.92);
   color: #f4f4f5;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1;
@@ -62,12 +63,16 @@ const HOST_SHADOW_CSS = `
   backdrop-filter: blur(10px);
   user-select: none;
   touch-action: none;
-  transition: padding-right 0.16s ease, background 0.16s ease, opacity 0.16s ease;
+  transition: padding-right 100ms ease, background 80ms ease, transform 60ms ease, opacity 120ms ease;
 }
 
 .gcb-launcher:hover {
-  padding-right: 17px;
+  padding-right: 20px;
   background: rgba(24, 24, 27, 0.98);
+}
+
+.gcb-launcher:active {
+  transform: translateY(-50%) scale(0.97);
 }
 
 .gcb-launcher[hidden] {
@@ -129,7 +134,7 @@ const HOST_SHADOW_CSS = `
   left: 0;
   top: 0;
   bottom: 0;
-  width: 6px;
+  width: 10px;
   cursor: col-resize;
   z-index: 3;
   display: none;
@@ -176,7 +181,7 @@ const HOST_SHADOW_CSS = `
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 10px;
   padding: 10px 14px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
 }
 
@@ -434,7 +439,7 @@ export function mountInPageWorkbenchHost(
 
   const onLauncherPointerMove = (e: PointerEvent) => {
     if (!isLauncherDragging) return;
-    if (Math.abs(e.clientY - dragStartY) > 6) {
+    if (Math.abs(e.clientY - dragStartY) > 8) {
       dragMoved = true;
     }
     if (!dragMoved) return;

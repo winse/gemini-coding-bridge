@@ -3,6 +3,7 @@ import {
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
+import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import { mountSidePanelApp } from './ui';
 
 async function sendUiAction<T = { ok: boolean; state?: BridgeDashboardState; error?: string }>(
@@ -19,7 +20,9 @@ function bootstrap(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
-  const app = mountSidePanelApp(root, {
+  const app = enhanceUiResponsiveness(
+    root,
+    mountSidePanelApp(root, {
     async openSetupPage() {
       await sendUiAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
     },
@@ -115,7 +118,8 @@ function bootstrap(): void {
       const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'clearLogs' });
       if (r.state) app.updateState(r.state);
     },
-  });
+    }),
+  );
 
   let reconnectDelayMs = 400;
   let pingTimer: ReturnType<typeof setInterval> | null = null;

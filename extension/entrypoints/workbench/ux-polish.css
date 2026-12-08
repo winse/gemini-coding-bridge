@@ -1,0 +1,490 @@
+/* ==========================================================================
+   Workbench UX Polish: Generous Click Targets (>=32px), Instant Tactile Press
+   Feedback, and Slightly Larger Readable Typography Scale (+1px)
+   ========================================================================== */
+
+html,
+body,
+#workbench-app {
+  font-size: 14.5px;
+}
+
+/* Align header bars to 52px to fit >=32px buttons with clean breathing room */
+.wb-brand-bar,
+.wb-topbar,
+.wb-right-tabs {
+  height: 52px;
+}
+
+.wb-brand-title {
+  font-size: 14.5px;
+}
+
+.wb-sec-label {
+  font-size: 12px;
+}
+
+.wb-select {
+  min-height: 34px;
+  padding: 6px 10px;
+  font-size: 13.5px;
+}
+
+.wb-muted {
+  font-size: 13px;
+}
+
+/* Primary & Standard Buttons: >=32px hit target + crisp tactile press */
+.wb-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 14px;
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.2;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 80ms ease, border-color 80ms ease, color 80ms ease, transform 60ms ease;
+}
+
+.wb-btn:active:not(:disabled) {
+  background: var(--bg-active);
+  transform: translateY(0.5px) scale(0.985);
+}
+
+.wb-btn-primary:active:not(:disabled),
+.wb-btn-attention:active:not(:disabled) {
+  background: #09090b;
+  border-color: #09090b;
+  transform: translateY(0.5px) scale(0.985);
+}
+
+.wb-btn-danger:active:not(:disabled) {
+  background: #fee2e2;
+  border-color: var(--err-border);
+  transform: translateY(0.5px) scale(0.985);
+}
+
+.wb-btn-ghost:active:not(:disabled) {
+  background: var(--bg-active);
+  transform: translateY(0.5px) scale(0.98);
+}
+
+/* Immediate visual feedback while async IPC action is in flight */
+.wb-btn.gcb-ux-pending,
+.wb-pill.gcb-ux-pending,
+.wb-mode-btn.gcb-ux-pending {
+  opacity: 0.72;
+  cursor: progress;
+}
+
+/* Override inline 1px 5px padding on compact section-header buttons (+ 授权 / + 新建) */
+.wb-sec-label > .wb-btn {
+  min-height: 30px;
+  padding: 4px 10px !important;
+  font-size: 12.5px !important;
+}
+
+.wb-sec-label > .wb-btn::after {
+  content: '';
+  position: absolute;
+  inset: -3px -4px;
+}
+
+/* Left sidebar toggle icon button */
+.wb-topbar-left > .wb-btn:first-child {
+  min-width: 36px;
+  min-height: 34px;
+  padding: 0 9px;
+  font-size: 15px;
+}
+
+/* Topbar & status pills */
+.wb-pill {
+  padding: 4px 11px;
+  font-size: 12.5px;
+}
+
+.wb-pill.clickable {
+  min-height: 34px;
+  padding: 5px 13px;
+  font-size: 13px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, border-color 80ms ease, transform 60ms ease;
+}
+
+.wb-pill.clickable:active {
+  background: var(--bg-active);
+  transform: translateY(0.5px) scale(0.985);
+}
+
+/* Segmented controls (Ask / Edit / Agent, Gemini Web / AI Studio, Concurrency) */
+.wb-mode-seg {
+  align-items: center;
+  padding: 3px;
+  gap: 3px;
+}
+
+.wb-mode-btn {
+  min-height: 30px;
+  min-width: 46px;
+  padding: 4px 12px;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, color 80ms ease, transform 60ms ease;
+}
+
+.wb-mode-btn:hover:not(.active) {
+  background: rgba(0, 0, 0, 0.045);
+  color: var(--text-main);
+}
+
+.wb-mode-btn:active {
+  transform: scale(0.97);
+}
+
+.wb-conc-seg .wb-mode-btn {
+  min-width: 44px;
+  min-height: 32px;
+}
+
+/* Right inspector tabs */
+.wb-rtab {
+  min-height: 34px;
+  padding: 6px 12px;
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, color 80ms ease, transform 60ms ease;
+}
+
+.wb-rtab:active {
+  background: var(--bg-active);
+  transform: scale(0.98);
+}
+
+/* Session list items */
+.wb-session-item {
+  min-height: 46px;
+  padding: 9px 11px;
+  justify-content: center;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, transform 60ms ease;
+}
+
+.wb-session-item:active {
+  background: var(--bg-active);
+  transform: scale(0.99);
+}
+
+.wb-session-top {
+  font-size: 13.5px;
+}
+
+.wb-session-sub {
+  font-size: 12.5px;
+}
+
+.wb-session-subitem {
+  min-height: 34px;
+  padding: 6px 10px 6px 20px;
+  font-size: 12.5px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, color 80ms ease, transform 60ms ease;
+}
+
+.wb-session-subitem:active {
+  background: var(--bg-active);
+  transform: scale(0.99);
+}
+
+.wb-session-subname {
+  font-size: 12px;
+}
+
+/* Checkbox labels (自动续轮, 输出降噪 toggles) */
+.wb-composer-left > label,
+.wb-fleet-card > label {
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  user-select: none;
+  touch-action: manipulation;
+  transition: background 80ms ease, color 80ms ease;
+}
+
+.wb-composer-left > label:hover,
+.wb-fleet-card > label:hover {
+  background: var(--bg-subtle);
+  color: var(--text-main);
+}
+
+.wb-composer-left > label input[type='checkbox'],
+.wb-fleet-card > label input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  accent-color: var(--ink-primary);
+}
+
+/* Chat stream typography & interactive inline triggers */
+.wb-empty-hero h2 {
+  font-size: 21px;
+}
+
+.wb-empty-hero p {
+  font-size: 14px;
+}
+
+.wb-prompt-chip {
+  min-height: 48px;
+  padding: 13px 15px;
+  font-size: 13.5px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: border-color 80ms ease, background 80ms ease, transform 60ms ease;
+}
+
+.wb-prompt-chip:active {
+  background: var(--bg-active);
+  transform: translateY(0.5px) scale(0.99);
+}
+
+.wb-user-bubble,
+.wb-user-bubble .md-p,
+.wb-user-bubble .md-list,
+.wb-user-bubble .md-h {
+  font-size: 14.5px;
+}
+
+.md-p,
+.md-list,
+.wb-narrative-commentary .md-p,
+.wb-narrative-commentary .md-list {
+  font-size: 15px;
+}
+
+.md-h1 {
+  font-size: 19.5px;
+}
+
+.md-h2 {
+  font-size: 17.5px;
+}
+
+.md-h3 {
+  font-size: 16px;
+}
+
+.md-table {
+  font-size: 14px;
+}
+
+.md-table th {
+  font-size: 13.5px;
+}
+
+.md-code-pre {
+  font-size: 13px;
+}
+
+.wb-pre,
+.wb-diff-box {
+  font-size: 12.5px;
+}
+
+.wb-textarea {
+  font-size: 14.5px;
+}
+
+.wb-user-bubble-toggle {
+  margin-top: 6px;
+  margin-left: -8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 13.5px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: color 80ms ease, background 80ms ease, transform 60ms ease;
+}
+
+.wb-user-bubble-toggle:active {
+  background: rgba(255, 255, 255, 0.16);
+  transform: scale(0.98);
+}
+
+.wb-action-icon-btn {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 4px 9px;
+  font-size: 12.5px;
+  justify-content: center;
+  touch-action: manipulation;
+  user-select: none;
+  transition: color 80ms ease, background 80ms ease, transform 60ms ease;
+}
+
+.wb-action-icon-btn:active {
+  background: rgba(0, 0, 0, 0.08);
+  transform: scale(0.97);
+}
+
+.md-copy-btn {
+  min-height: 30px;
+  padding: 4px 11px;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
+  user-select: none;
+  transition: color 80ms ease, border-color 80ms ease, background 80ms ease, transform 60ms ease;
+}
+
+.md-copy-btn:active {
+  background: var(--bg-active);
+  transform: scale(0.97);
+}
+
+.wb-process-toggle,
+.wb-activity-head {
+  margin-left: -9px;
+  min-height: 34px;
+  padding: 5px 9px;
+  max-width: calc(100% + 18px);
+  font-size: 14px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: color 80ms ease, background 80ms ease, transform 60ms ease;
+}
+
+.wb-process-toggle:active,
+.wb-activity-head:active {
+  background: rgba(0, 0, 0, 0.06);
+  transform: scale(0.99);
+}
+
+.wb-activity-item {
+  width: calc(100% + 10px);
+  margin-left: -8px;
+  min-height: 34px;
+  padding: 5px 8px;
+  font-size: 13.5px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: color 80ms ease, background 80ms ease, transform 60ms ease;
+}
+
+.wb-activity-item.wb-activity-single {
+  font-size: 14px;
+}
+
+.wb-activity-item:active {
+  background: rgba(0, 0, 0, 0.06);
+  transform: scale(0.995);
+}
+
+.wb-artifact-link {
+  min-height: 30px;
+  padding: 3px 7px;
+  margin-left: -7px;
+  font-size: 14px;
+  touch-action: manipulation;
+  transition: color 80ms ease, background 80ms ease;
+}
+
+.wb-artifact-link:active {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.wb-scroll-bottom-btn {
+  width: 38px;
+  height: 38px;
+  bottom: 14px;
+  touch-action: manipulation;
+}
+
+.wb-scroll-bottom-btn:active {
+  background: var(--bg-active);
+  transform: translateX(-50%) scale(0.94);
+}
+
+.wb-subagent-group-head,
+.wb-subagent-row,
+.wb-fleet-sub-card {
+  touch-action: manipulation;
+}
+
+.wb-subagent-group-head {
+  min-height: 38px;
+  font-size: 13.5px;
+}
+
+.wb-subagent-title {
+  font-size: 13.5px;
+}
+
+.wb-subagent-row-sub,
+.wb-subagent-activity-line {
+  font-size: 13px;
+}
+
+.wb-toast {
+  font-size: 13px;
+}
+
+/* Keep collapsed icon-only topbar targets comfortably >= 32px in narrow split view */
+@container wb-center (max-width: 900px) {
+  .wb-topbar .wb-tool[data-tier='3'] {
+    min-width: 34px;
+    min-height: 34px;
+    padding: 5px 9px;
+  }
+}
+
+@container wb-center (max-width: 680px) {
+  .wb-topbar .wb-tool[data-tier='2'] {
+    min-width: 34px;
+    min-height: 34px;
+    padding: 5px 9px;
+  }
+}
+
+@container wb-center (max-width: 560px) {
+  .wb-topbar .wb-pill,
+  .wb-topbar .wb-mode-btn,
+  .wb-topbar .wb-btn {
+    min-width: 34px;
+    min-height: 34px;
+    padding: 5px 9px;
+    font-size: 13px;
+  }
+}
+
+@container wb-center (max-width: 430px) {
+  .wb-topbar .wb-pill,
+  .wb-topbar .wb-mode-btn,
+  .wb-topbar .wb-btn {
+    min-width: 32px;
+    min-height: 32px;
+    padding: 4px 8px;
+  }
+}

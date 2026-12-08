@@ -5,6 +5,7 @@ import {
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
 import { WebModelPlatform } from '../../src/storage/preferences';
+import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import { mountWorkbenchApp } from './ui';
 
 async function sendAction<T = { ok: boolean; state?: BridgeDashboardState; error?: string }>(
@@ -24,7 +25,9 @@ function bootstrapWorkbench(): void {
   const searchParams = new URLSearchParams(window.location.search);
   const embedded = searchParams.get('embedded') === '1';
 
-  const app = mountWorkbenchApp(
+  const app = enhanceUiResponsiveness(
+    root,
+    mountWorkbenchApp(
     root,
     {
       async openSetupPage() {
@@ -256,6 +259,7 @@ function bootstrapWorkbench(): void {
     },
     },
     { embedded },
+    ),
   );
 
   let reconnectDelayMs = 400;

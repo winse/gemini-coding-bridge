@@ -31,7 +31,7 @@ body {
     var(--bg-page);
   color: var(--text-main);
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.5;
   min-height: 100vh;
   -webkit-font-smoothing: antialiased;
@@ -72,14 +72,14 @@ body {
 }
 
 .setup-title {
-  font-size: 15.5px;
+  font-size: 16.5px;
   font-weight: 650;
   letter-spacing: -0.01em;
   white-space: nowrap;
 }
 
 .setup-subtitle {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-sub);
   white-space: nowrap;
 }
@@ -97,7 +97,7 @@ body {
   gap: 5px;
   padding: 4px 9px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   background: var(--bg-elevated);
@@ -156,7 +156,7 @@ body {
 }
 
 .card-title {
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -178,12 +178,12 @@ body {
 }
 
 .prep-label {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-dim);
 }
 
 .prep-val {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-main);
 }
@@ -202,13 +202,13 @@ body {
 }
 
 .field-label {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-main);
 }
 
 .field-hint {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-dim);
 }
 
@@ -227,13 +227,13 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 7px 10px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-family: inherit;
 }
 
 .text-input.mono {
   font-family: var(--font-code);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .text-input:focus {
@@ -267,12 +267,12 @@ body {
 }
 
 .mode-name {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
 }
 
 .mode-desc {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-sub);
 }
 
@@ -280,7 +280,7 @@ body {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--text-sub);
   cursor: pointer;
 }
@@ -304,7 +304,7 @@ body {
   color: var(--text-sub);
   padding: 4px 9px;
   border-radius: 6px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
@@ -317,7 +317,7 @@ body {
 
 .code-box {
   font-family: var(--font-code);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.55;
   background: #080a10;
   border: 1px solid var(--border);
@@ -339,21 +339,34 @@ body {
 
 .btn {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-main);
   border-radius: var(--radius-md);
-  padding: 6px 12px;
-  font-size: 12px;
+  padding: 7px 14px;
+  font-family: inherit;
+  font-size: 13.5px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, border-color 80ms ease, transform 60ms ease;
 }
 
 .btn:hover:not(:disabled) {
   background: #252c40;
   border-color: #3a4460;
+}
+
+.btn:active:not(:disabled) {
+  background: #2d354d;
+  transform: translateY(0.5px) scale(0.985);
 }
 
 .btn:disabled {
@@ -379,26 +392,27 @@ body {
 }
 
 .btn-sm {
-  padding: 4px 8px;
-  font-size: 11.5px;
+  min-height: 30px;
+  padding: 5px 11px;
+  font-size: 13px;
 }
 
 .badge-ok {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ok);
   white-space: nowrap;
 }
 
 .badge-err {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--err);
   white-space: nowrap;
 }
 
 .badge-warn {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--warn);
   white-space: nowrap;
@@ -415,12 +429,12 @@ body {
 }
 
 .error-item {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: #ffaaaa;
 }
 
 .step-gate-hint {
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.55;
   color: var(--warn);
   background: rgba(240, 168, 48, 0.08);
@@ -469,13 +483,13 @@ body {
   border-radius: 6px;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .toast-banner {
   padding: 8px 12px;
   border-radius: var(--radius-md);
-  font-size: 12px;
+  font-size: 13px;
   background: rgba(79, 124, 255, 0.12);
   border: 1px solid rgba(79, 124, 255, 0.4);
   color: #cfe0ff;
