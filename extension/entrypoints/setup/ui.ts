@@ -69,8 +69,50 @@ export interface SetupPageController {
 export function mountSetupPageApp(root: HTMLElement, controller: SetupPageController) {
   let dashboard: BridgeDashboardState | null = null;
   let activeScriptTab: SetupScriptTabId = 'ps1';
+  let scriptDetailsExpanded = false;
   let feedbackMsg: { text: string; isError?: boolean } | null = null;
   let prefsInitializedFromState = false;
+  let autoPollTimer: ReturnType<typeof setInterval> | null = null;
+  let autoPollingActive = false;
+  let autoPollAttempts = 0;
+
+  function stopAutoPoll(): void {
+    if (autoPollTimer !== null) {
+      clearInterval(autoPollTimer);
+      autoPollTimer = null;
+    }
+    autoPollingActive = false;
+    autoPollAttempts = 0;
+  }
+
+  function startAutoPoll(): void {
+    if (dashboard?.hostConnected) {
+      stopAutoPoll();
+      return;
+    }
+    stopAutoPoll();
+    autoPollingActive = true;
+    autoPollAttempts = 0;
+    autoPollTimer = setInterval(() => {
+      if (!root.isConnected || dashboard?.hostConnected || autoPollAttempts >= 24) {
+        stopAutoPoll();
+        if (root.isConnected) render();
+        return;
+      }
+      autoPollAttempts += 1;
+      void controller
+        .checkConnection()
+        .then((next) => {
+          dashboard = next;
+          if (next.hostConnected) {
+            stopAutoPoll();
+            feedbackMsg = { text: '已自动检测到本地 Host 握手成功！' };
+            render();
+          }
+        })
+        .catch(() => undefined);
+    }, 2500);
+  }
 
   const form: SetupFormModel = {
     extensionId: controller.detectedExtensionId,
@@ -390,25 +432,9 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     leftCol.appendChild(formCard);
 
-    // RIGHT CARD 1: Generated One-Shot Registration Script & Manifest Preview
+    // RIGHT CARD 1 (Simplified): First-time One-Click Registration (auto-collapses once Host is connected)
     const scriptCard = el('section', 'panel-card');
     scriptCard.dataset.testid = 'card-generated-script';
-    const scriptHead = el('div', 'card-head');
-    scriptHead.appendChild(el('h2', 'card-title', '第一步：执行自动生成的注册脚本'));
-
-    const tabBar = el('div', 'tab-bar');
-    for (const t of SCRIPT_TABS) {
-      const tb = el('button', `tab-btn ${activeScriptTab === t.id ? 'active' : ''}`.trim(), t.label);
-      tb.type = 'button';
-      tb.dataset.testid = `tab-${t.id}`;
-      tb.addEventListener('click', () => {
-        activeScriptTab = t.id;
-        render();
-      });
-      tabBar.appendChild(tb);
-    }
-    scriptHead.appendChild(tabBar);
-    scriptCard.appendChild(scriptHead);
 
     const codeBox = el('pre', 'code-box');
     codeBox.dataset.testid = 'generated-code-box';
@@ -419,32 +445,49 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       return buildManifestPreviewJson(form);
     }
     codeBox.textContent = computeCurrentCodeText();
-    scriptCard.appendChild(codeBox);
-
-    const usageHint = el('div', 'field-hint', activeTabMeta.usageHint);
-    usageHint.dataset.testid = 'script-usage-hint';
-    scriptCard.appendChild(usageHint);
 
     function updateDynamicCodePreview(): void {
       codeBox.textContent = computeCurrentCodeText();
     }
 
+    const tabBar = el('div', 'tab-bar');
+    for (const t of SCRIPT_TABS) {
+      const tb = el('button', `tab-btn ${activeScriptTab === t.id ? 'active' : ''}`.trim(), t.label);
+      tb.type = 'button';
+      tb.dataset.testid = `tab-${t.id}`;
+      tb.addEventListener('click', () => {
+        activeScriptTab = t.id;
+        scriptDetailsExpanded = true;
+        render();
+      });
+      tabBar.appendChild(tb);
+    }
+
+    const usageHint = el('div', 'field-hint', activeTabMeta.usageHint);
+    usageHint.dataset.testid = 'script-usage-hint';
+
     const scriptActions = el('div', 'btn-row');
     const copyScriptBtn = el('button', 'btn btn-primary', activeTabMeta.copyLabel);
+    copyScriptBtn.type = 'button';
     copyScriptBtn.dataset.testid = 'btn-copy-script';
     copyScriptBtn.disabled = !paramsReady;
     copyScriptBtn.title = paramsReady ? activeTabMeta.usageHint : '请先补全左侧必填参数';
     copyScriptBtn.addEventListener('click', () => {
       const txt = computeCurrentCodeText();
       void navigator.clipboard?.writeText(txt);
-      setFeedback(activeTabMeta.copiedToast);
+      if (!hostConnected) startAutoPoll();
+      setFeedback(
+        hostConnected
+          ? activeTabMeta.copiedToast
+          : `${activeTabMeta.copiedToast} 本页已开始自动检测 Host 握手。`,
+      );
     });
-
     scriptActions.appendChild(copyScriptBtn);
 
     // The `.ps1` download only makes sense for the PowerShell tab — hide it on CLI / manifest tabs.
     if (activeScriptTab === 'ps1') {
       const downloadPs1Btn = el('button', 'btn', '下载 gcb-init-setup.ps1');
+      downloadPs1Btn.type = 'button';
       downloadPs1Btn.dataset.testid = 'btn-download-ps1';
       downloadPs1Btn.disabled = !paramsReady;
       downloadPs1Btn.title = paramsReady
@@ -452,18 +495,62 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         : '请先补全左侧必填参数';
       downloadPs1Btn.addEventListener('click', () => {
         downloadPowerShellScript(buildPowerShellSetupScript(form));
-        setFeedback('已下载专属初始化脚本 gcb-init-setup.ps1。');
+        if (!hostConnected) startAutoPoll();
+        setFeedback('已下载 gcb-init-setup.ps1，运行后本页将自动检测 Host 握手。');
       });
       scriptActions.appendChild(downloadPs1Btn);
     }
 
-    scriptCard.appendChild(scriptActions);
-    rightCol.appendChild(scriptCard);
+    if (autoPollingActive && !hostConnected) {
+      scriptActions.appendChild(el('span', 'poll-pill', '● 正在自动监听 Host 握手…'));
+    }
+
+    const details = document.createElement('details');
+    details.className = 'script-details';
+    details.dataset.testid = 'script-details';
+    details.open = scriptDetailsExpanded;
+    details.addEventListener('toggle', () => {
+      scriptDetailsExpanded = details.open;
+    });
+
+    const summary = document.createElement('summary');
+    summary.className = 'script-summary';
+    summary.textContent = hostReady
+      ? '✓ 本地 Host 已注册就绪（无需再执行脚本） · 点击展开查看或重新注册'
+      : '查看 / 切换注册脚本详情（PowerShell · CLI · 清单 JSON） ▾';
+    const detailsBody = el('div', 'script-details-body');
+    detailsBody.append(tabBar, codeBox, usageHint);
+    if (hostReady) {
+      detailsBody.appendChild(scriptActions);
+    }
+    details.append(summary, detailsBody);
+
+    if (hostReady) {
+      scriptCard.appendChild(details);
+    } else {
+      const scriptHead = el('div', 'card-head');
+      scriptHead.append(
+        el('h2', 'card-title', '首次连接：一键注册本地 Host'),
+        el('span', 'field-hint', '仅首次需要，完成后自动折叠'),
+      );
+      scriptCard.append(
+        scriptHead,
+        el(
+          'div',
+          'field-hint',
+          '受 Chrome 安全沙箱限制，扩展无法静默写入系统注册表。点击下方按钮复制后在 PowerShell 粘贴回车即可，页面将自动检测握手。',
+        ),
+        scriptActions,
+        details,
+      );
+    }
 
     // RIGHT CARD 2: Live Handshake Verification & Workspace Binding
     const verifyCard = el('section', 'panel-card');
     verifyCard.dataset.testid = 'card-live-verify';
-    verifyCard.appendChild(el('h2', 'card-title', '第二步：同页检测握手与绑定项目'));
+    verifyCard.appendChild(
+      el('h2', 'card-title', hostReady ? '本地 Host 连接与项目授权' : '握手状态与项目授权'),
+    );
 
     const verifyBox = el(
       'div',
@@ -500,7 +587,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           'field-hint',
           dashboard?.hostError
             ? `最近诊断信息：${dashboard.hostError}`
-            : '请先在 PowerShell 运行上方生成的初始化指令（或双击 installer\\windows\\Launch-Setup.cmd），随后点击下方「1. 检测 Host 握手」。',
+            : '请先点击上方按钮复制并在 PowerShell 执行注册（执行后将自动检测，也可手动点击下方「1. 检测 Host 握手」）。',
         ),
       );
     }
@@ -536,6 +623,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       'btn btn-primary',
       hostReady ? '✓ 1. Host 握手已确认' : '1. 检测 Host 握手',
     );
+    pingBtn.type = 'button';
     pingBtn.dataset.testid = 'btn-verify-handshake';
     pingBtn.disabled = !paramsReady;
     pingBtn.title = paramsReady
@@ -546,6 +634,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         try {
           dashboard = await controller.checkConnection();
           if (dashboard.hostConnected) {
+            stopAutoPoll();
             setFeedback('握手成功！本地 gcb-host 已就绪。');
           } else {
             setFeedback(`尚未连接：${dashboard.hostError ?? '请确认已执行注册指令'}`, true);
@@ -561,6 +650,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       'btn',
       workspaceReady ? '✓ 2. 项目目录已授权' : '2. 弹窗选择本地项目目录',
     );
+    pickWsBtn.type = 'button';
     pickWsBtn.dataset.testid = 'btn-setup-pick-workspace';
     pickWsBtn.disabled = !hostReady;
     pickWsBtn.title = hostReady
@@ -582,6 +672,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       'btn btn-success',
       workspaceReady ? '3. 保存偏好配置' : '3. 仅保存偏好配置',
     );
+    savePrefsBtn.type = 'button';
     savePrefsBtn.dataset.testid = 'btn-save-preferences';
     savePrefsBtn.disabled = !workspaceReady;
     savePrefsBtn.title = workspaceReady
@@ -620,7 +711,12 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     gateHint.dataset.testid = 'step-gate-hint';
     verifyCard.appendChild(gateHint);
 
-    rightCol.appendChild(verifyCard);
+    // When Host is already connected, put Verification & Workspace Binding FIRST and tuck script below!
+    if (hostReady) {
+      rightCol.append(verifyCard, scriptCard);
+    } else {
+      rightCol.append(scriptCard, verifyCard);
+    }
 
     grid.append(leftCol, rightCol);
     shell.appendChild(grid);
@@ -632,6 +728,9 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
   return {
     updateDashboard(next: BridgeDashboardState) {
       dashboard = next;
+      if (next.hostConnected) {
+        stopAutoPoll();
+      }
       if (!prefsInitializedFromState) {
         prefsInitializedFromState = true;
         form.mode = next.preferences.mode;

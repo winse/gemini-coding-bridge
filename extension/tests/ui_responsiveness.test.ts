@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { mountSetupPageApp } from '../entrypoints/setup/ui';
 import { mountSidePanelApp } from '../entrypoints/sidepanel/ui';
 import { mountWorkbenchApp } from '../entrypoints/workbench/ui';
 import { BridgeDashboardState } from '../src/runtime-messages';
@@ -237,16 +238,60 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(wbPolish).toContain('touch-action: manipulation;');
 
     const spCss = readFileSync(resolve(__dirname, '../entrypoints/sidepanel/style.css'), 'utf-8');
-    expect(spCss).toContain('min-height: 32px;');
+    expect(spCss).toContain('min-height: 34px;');
     expect(spCss).toContain('.gcb-btn:active:not(:disabled)');
     expect(spCss).toContain('font-size: 14px;');
 
     const actCss = readFileSync(resolve(__dirname, '../entrypoints/activity/style.css'), 'utf-8');
-    expect(actCss).toContain('min-height: 32px;');
+    expect(actCss).toContain('min-height: 34px;');
     expect(actCss).toContain('.btn:active');
 
     const setupCss = readFileSync(resolve(__dirname, '../entrypoints/setup/style.css'), 'utf-8');
     expect(setupCss).toContain('min-height: 34px;');
     expect(setupCss).toContain('.btn:active:not(:disabled)');
+  });
+
+  it('unifies all extension pages (workbench, setup, sidepanel, activity) onto the neutral-light palette', () => {
+    const setupCss = readFileSync(resolve(__dirname, '../entrypoints/setup/style.css'), 'utf-8');
+    const spCss = readFileSync(resolve(__dirname, '../entrypoints/sidepanel/style.css'), 'utf-8');
+    const actCss = readFileSync(resolve(__dirname, '../entrypoints/activity/style.css'), 'utf-8');
+
+    for (const css of [setupCss, spCss, actCss]) {
+      expect(css).toContain('#f7f7f8');
+      expect(css).toContain('#ffffff');
+      expect(css).not.toContain('#0b0d13');
+      expect(css).not.toContain('#0f1117');
+    }
+  });
+
+  it('simplifies setup registration: collapses script details by default, auto-polls on copy, and tucks script below verify once connected', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const connectedState = makeBaseState({ hostConnected: true });
+    const app = mountSetupPageApp(root, {
+      detectedExtensionId: 'abcdefghijklmnopabcdefghijklmnop',
+      checkConnection: vi.fn(async () => connectedState),
+      pickWorkspace: vi.fn(async () => connectedState),
+      savePreferences: vi.fn(async () => connectedState),
+      openGeminiWeb: vi.fn(async () => undefined),
+    });
+
+    // Initially disconnected: script details are collapsed so user sees 1-click actions instead of a code wall
+    const details = root.querySelector<HTMLDetailsElement>('[data-testid="script-details"]')!;
+    expect(details.open).toBe(false);
+
+    // Clicking copy starts auto-handshake polling indicator
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-copy-script"]')!.click();
+    expect(root.textContent).toContain('正在自动监听 Host 握手');
+
+    // Once Host connects, verify card moves above script card and script collapses to 1-line ready summary
+    app.updateDashboard(connectedState);
+    const rightCards = Array.from(root.querySelectorAll('.setup-col:last-child > .panel-card'));
+    expect((rightCards[0] as HTMLElement).dataset.testid).toBe('card-live-verify');
+    expect((rightCards[1] as HTMLElement).dataset.testid).toBe('card-generated-script');
+    expect(rightCards[1]!.textContent).toContain('本地 Host 已注册就绪');
+
+    root.remove();
   });
 });
