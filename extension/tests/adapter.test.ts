@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mountSidePanelApp } from '../entrypoints/sidepanel/ui';
 import { AdapterEvent, DomGeminiAdapter } from '../src/adapter';
 import { BridgeDashboardState } from '../src/runtime-messages';
@@ -99,7 +99,12 @@ describe('DomGeminiAdapter & Side Panel Minimalist UI Safety', () => {
 
     respEl.textContent =
       '```gcb\n{"v":1,"type":"done","session":"s1","request":"r1","round":1,"summary":"ok"}\n```';
-    await new Promise((r) => setTimeout(r, 90));
+    await vi.waitFor(
+      () => {
+        expect(events.filter((e) => e.type === 'turn_completed')).toHaveLength(1);
+      },
+      { timeout: 600, interval: 15 },
+    );
 
     const completedEvents = events.filter((e) => e.type === 'turn_completed');
     expect(completedEvents).toHaveLength(1);

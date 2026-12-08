@@ -1,10 +1,29 @@
-import { AdapterEvent, ConversationBinding, ConversationSnapshot, SendReceipt } from './adapter/types';
+import {
+  AdapterEvent,
+  ConversationBinding,
+  ConversationSnapshot,
+  ConversationTranscript,
+  SendReceipt,
+} from './adapter/types';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import { HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
+import { SessionThreadSummary } from './storage/history-sync';
 import { TaskCheckpoint } from './storage/indexeddb';
 import { BridgePreferences, WebModelPlatform } from './storage/preferences';
 
 export const SIDEPANEL_PORT_NAME = 'gcb-sidepanel-ui-port';
+
+export type InPageWorkbenchMode = 'hidden' | 'split' | 'full';
+
+export interface ActiveTaskGuardState {
+  active: boolean;
+  conversationKey?: string;
+  projectName?: string;
+  round?: number;
+  stateLabel?: string;
+  runningSubagents?: number;
+  hasPendingResult?: boolean;
+}
 
 export type ContentToBackgroundMessage = {
   channel: 'gcb:adapter-event';
@@ -13,13 +32,32 @@ export type ContentToBackgroundMessage = {
 
 export type BackgroundToContentMessage =
   | { channel: 'gcb:content-cmd'; cmd: 'snapshot' }
+  | { channel: 'gcb:content-cmd'; cmd: 'readTranscript' }
   | {
       channel: 'gcb:content-cmd';
       cmd: 'send';
       text: string;
       expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>;
     }
-  | { channel: 'gcb:content-cmd'; cmd: 'stopGeneration' };
+  | { channel: 'gcb:content-cmd'; cmd: 'stopGeneration' }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'setWorkbenchMode';
+      mode: InPageWorkbenchMode | 'toggle';
+    }
+  | { channel: 'gcb:content-cmd'; cmd: 'getWorkbenchMode' }
+  | { channel: 'gcb:content-cmd'; cmd: 'suppressLauncher'; suppressed: boolean }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'navigateConversation';
+      conversationKey: string;
+      url: string;
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'setNavigationGuard';
+      guard: ActiveTaskGuardState;
+    };
 
 export interface BridgeDashboardState {
   hostConnected: boolean;
@@ -37,16 +75,32 @@ export interface BridgeDashboardState {
     documentId: string;
     generating: boolean;
     hasDraft: boolean;
+    hasUnsentCurrentRoundDraft?: boolean;
     nativeConfirmationPending?: string | null;
+    boundToCurrentTab?: boolean;
   } | null;
+  inPageWorkbenchMode?: InPageWorkbenchMode;
   checkpoint: TaskCheckpoint | null;
+  /** Compact list of remembered per-conversation checkpoints across Gemini / AI Studio tabs. */
+  recentSessions?: SessionThreadSummary[];
 }
 
 export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'getState' }
   | { channel: 'gcb:ui-action'; action: 'openSetupPage' }
   | { channel: 'gcb:ui-action'; action: 'openActivityPage' }
-  | { channel: 'gcb:ui-action'; action: 'openWorkbenchPage' }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'openWorkbenchPage';
+      mode?: InPageWorkbenchMode | 'toggle';
+      standalone?: boolean;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'setInPageWorkbenchMode';
+      mode: InPageWorkbenchMode | 'toggle';
+    }
+  | { channel: 'gcb:ui-action'; action: 'bindCurrentTab' }
   | { channel: 'gcb:ui-action'; action: 'focusGeminiTab'; tabId?: number; platform?: WebModelPlatform }
   | { channel: 'gcb:ui-action'; action: 'failoverPlatform'; targetPlatform: WebModelPlatform }
   | {
@@ -92,18 +146,35 @@ export type SidePanelActionMessage =
         preferredPlatform?: WebModelPlatform;
       };
     }
-  | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string }
-  | { channel: 'gcb:ui-action'; action: 'confirmSend' }
+  | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string; forceNewSession?: boolean }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'continueTask';
+      userMessage: string;
+      sendImmediately?: boolean;
+    }
+  | { channel: 'gcb:ui-action'; action: 'resetSession' }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'switchConversation';
+      platform: WebModelPlatform;
+      conversationKey: string;
+      route?: string;
+    }
+  | { channel: 'gcb:ui-action'; action: 'confirmSend'; enableAutoSend?: boolean }
   | { channel: 'gcb:ui-action'; action: 'sendProtocolReminder' }
   | { channel: 'gcb:ui-action'; action: 'decideApproval'; decision: 'allow_once' | 'reject' }
   | { channel: 'gcb:ui-action'; action: 'pause' }
-  | { channel: 'gcb:ui-action'; action: 'resume' }
+  | { channel: 'gcb:ui-action'; action: 'resume'; navigateToBound?: boolean }
   | { channel: 'gcb:ui-action'; action: 'stop' }
   | { channel: 'gcb:ui-action'; action: 'exportLogs' }
   | { channel: 'gcb:ui-action'; action: 'clearLogs' };
 
 export type ContentCommandResponse =
   | { ok: true; snapshot: ConversationSnapshot }
+  | { ok: true; transcript: ConversationTranscript }
   | { ok: true; receipt: SendReceipt }
+  | { ok: true; mode: InPageWorkbenchMode }
+  | { ok: true; method: 'spa' | 'reload' }
   | { ok: true }
   | { ok: false; error: string };

@@ -1,5 +1,5 @@
 import { readDomSnapshot } from './reader';
-import { GEMINI_SELECTORS, queryFirstVisible } from './selectors';
+import { GEMINI_SELECTORS, isInsideGcbUi, queryFirstVisible } from './selectors';
 import { sendMessageToGemini } from './sender';
 import {
   AdapterEvent,
@@ -190,11 +190,24 @@ export class DomGeminiAdapter implements PlatformAdapter {
 
       stabilityTimer = setTimeout(() => {
         const recheck = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
+        if (recheck.conversationKey !== this.lastKnownConversationKey) {
+          const prev = this.lastKnownConversationKey;
+          this.lastKnownConversationKey = recheck.conversationKey;
+          listener({
+            type: 'route_changed',
+            previousKey: prev,
+            currentKey: recheck.conversationKey,
+            snapshot: recheck,
+          });
+        }
+        const sameOrUpgradedConv =
+          recheck.conversationKey === snap.conversationKey ||
+          (snap.conversationKey === 'conv:new' && recheck.conversationKey !== 'conv:new');
         if (
           !recheck.generating &&
           !recheck.nativeConfirmationPending &&
           recheck.text === candidateText &&
-          recheck.conversationKey === snap.conversationKey
+          sameOrUpgradedConv
         ) {
           const confirmedSig = `${recheck.conversationKey}|${recheck.assistantTurnCount}|${recheck.assistantMessageKey}|${recheck.text}`;
           if (confirmedSig !== this.lastDeliveredTurnSignature) {
@@ -202,6 +215,9 @@ export class DomGeminiAdapter implements PlatformAdapter {
             this.sawCloudActivityInCurrentTurn = false;
             listener({ type: 'turn_completed', snapshot: recheck });
           }
+        } else if (!recheck.generating && !recheck.nativeConfirmationPending && recheck.text.length > 0) {
+          // Text or route shifted during the stability check window without a subsequent mutation; re-evaluate.
+          scheduleCheck();
         }
       }, effectiveWaitMs);
     };
@@ -211,7 +227,18 @@ export class DomGeminiAdapter implements PlatformAdapter {
       debounceTimer = setTimeout(evaluateDom, this.debounceMs);
     };
 
-    const observer = new MutationObserver(scheduleCheck);
+    const isMutationOutsideGcbUi = (records: MutationRecord[]): boolean =>
+      records.some((r) => {
+        const node = r.target;
+        const el = node.nodeType === 1 ? (node as Element) : node.parentElement;
+        return !isInsideGcbUi(el);
+      });
+
+    const observer = new MutationObserver((records) => {
+      if (isMutationOutsideGcbUi(records)) {
+        scheduleCheck();
+      }
+    });
     const rootNode = this.doc.body ?? this.doc.documentElement;
     if (rootNode) {
       observer.observe(rootNode, {
@@ -219,7 +246,19 @@ export class DomGeminiAdapter implements PlatformAdapter {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['aria-busy', 'disabled', 'data-streaming', 'data-generating', 'data-status'],
+        attributeFilter: [
+          'aria-busy',
+          'aria-label',
+          'aria-hidden',
+          'aria-disabled',
+          'hidden',
+          'disabled',
+          'class',
+          'style',
+          'data-streaming',
+          'data-generating',
+          'data-status',
+        ],
       });
     }
 

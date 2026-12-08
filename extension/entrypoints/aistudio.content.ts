@@ -1,5 +1,12 @@
 import { defineContentScript } from 'wxt/sandbox';
-import { DomAIStudioAdapter } from '../src/adapter/aistudio';
+import {
+  deriveAIStudioConversationKey,
+  DomAIStudioAdapter,
+  readAIStudioTranscript,
+} from '../src/adapter/aistudio';
+import { isInsideGcbUi } from '../src/adapter/selectors';
+import { mountConversationNavigationGuard } from '../src/inpage/navigation-guard';
+import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import {
   BackgroundToContentMessage,
   ContentToBackgroundMessage,
@@ -16,8 +23,17 @@ export default defineContentScript({
     }
 
     const adapter = new DomAIStudioAdapter();
+    const inPageWorkbench = mountInPageWorkbenchHost({ platform: 'aistudio' });
+    const navGuard = mountConversationNavigationGuard({ platform: 'aistudio' });
 
     adapter.observe((event) => {
+      if (event.type === 'platform_blocked') {
+        inPageWorkbench.setStatusDot('warn');
+      } else if (event.type === 'turn_streaming' || event.snapshot.generating) {
+        inPageWorkbench.setStatusDot('busy');
+      } else {
+        inPageWorkbench.setStatusDot('idle');
+      }
       const msg: ContentToBackgroundMessage = {
         channel: 'gcb:adapter-event',
         event,
@@ -44,12 +60,71 @@ export default defineContentScript({
           if (msg.cmd === 'snapshot') {
             const snapshot = await adapter.snapshot();
             sendResponse({ ok: true, snapshot });
+          } else if (msg.cmd === 'readTranscript') {
+            const snap = await adapter.snapshot();
+            const transcript = readAIStudioTranscript(
+              document,
+              window.location.href,
+              snap.documentId,
+            );
+            sendResponse({ ok: true, transcript });
           } else if (msg.cmd === 'send' && typeof msg.text === 'string' && msg.expected) {
             const receipt = await adapter.send(msg.text, msg.expected);
             sendResponse({ ok: true, receipt });
           } else if (msg.cmd === 'stopGeneration') {
             await adapter.stopGeneration();
             sendResponse({ ok: true });
+          } else if (msg.cmd === 'setWorkbenchMode' && msg.mode) {
+            const mode = inPageWorkbench.setMode(msg.mode);
+            sendResponse({ ok: true, mode });
+          } else if (msg.cmd === 'getWorkbenchMode') {
+            sendResponse({ ok: true, mode: inPageWorkbench.getMode() });
+          } else if (msg.cmd === 'suppressLauncher') {
+            const suppressed = Boolean(msg.suppressed);
+            inPageWorkbench.setLauncherSuppressed(suppressed);
+            if (suppressed) {
+              navGuard.updateState({ active: false });
+            }
+            sendResponse({ ok: true });
+          } else if (msg.cmd === 'setNavigationGuard' && msg.guard) {
+            navGuard.updateState(msg.guard);
+            sendResponse({ ok: true });
+          } else if (
+            msg.cmd === 'navigateConversation' &&
+            typeof msg.conversationKey === 'string' &&
+            typeof msg.url === 'string'
+          ) {
+            const parsed = new URL(msg.url, window.location.origin);
+            if (parsed.protocol !== 'https:' || parsed.origin !== window.location.origin) {
+              sendResponse({ ok: false, error: 'Refused cross-origin navigation' });
+              return;
+            }
+            navGuard.bypassFor(3000);
+            const anchors = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'));
+            let clickedSpa = false;
+            for (const anchor of anchors) {
+              if (isInsideGcbUi(anchor)) continue;
+              try {
+                const candidate = new URL(anchor.href, window.location.origin);
+                if (
+                  candidate.origin === window.location.origin &&
+                  deriveAIStudioConversationKey(candidate.pathname, candidate.search) ===
+                    msg.conversationKey
+                ) {
+                  anchor.click();
+                  clickedSpa = true;
+                  break;
+                }
+              } catch {
+                // Ignore malformed href
+              }
+            }
+            if (clickedSpa) {
+              sendResponse({ ok: true, method: 'spa' });
+            } else {
+              inPageWorkbench.scheduleReopenAfterReload();
+              sendResponse({ ok: true, method: 'reload' });
+            }
           } else {
             sendResponse({ ok: false, error: 'Unsupported content command' });
           }

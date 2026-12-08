@@ -251,36 +251,21 @@ pub async fn pick_native_folder(prompt_title: Option<&str>) -> HostResult<PathBu
 
     #[cfg(windows)]
     {
-        let title = prompt_title.unwrap_or("Select Project Folder for Gemini Coding Bridge");
-        let safe_title = title.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $dlg.Description = '{safe_title}'; \
-             $dlg.ShowNewFolderButton = $false; \
-             if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-                 [Console]::Out.Write($dlg.SelectedPath) \
-             }} else {{ exit 2 }}"
-        );
-        let output = tokio::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", &script])
-            .output()
-            .await
-            .map_err(|e| HostError::permission_denied(format!("Failed launching folder dialog: {e}")))?;
-
-        if output.status.code() == Some(2) {
-            return Err(HostError::user_rejected("User cancelled native folder dialog"));
-        }
-        if !output.status.success() {
-            return Err(HostError::permission_denied(
-                "Native folder dialog exited abnormally",
-            ));
-        }
-        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if chosen.is_empty() {
-            return Err(HostError::user_rejected("No folder selected"));
-        }
-        return Ok(PathBuf::from(chosen));
+        let title = prompt_title
+            .unwrap_or("Select Project Folder for Gemini Coding Bridge")
+            .to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("gcb-folder-picker".to_string())
+            .spawn(move || {
+                let _ = tx.send(windows_picker::pick_folder(&title));
+            })
+            .map_err(|e| {
+                HostError::permission_denied(format!("Failed spawning folder dialog thread: {e}"))
+            })?;
+        return rx.await.map_err(|_| {
+            HostError::permission_denied("Native folder dialog exited abnormally")
+        })?;
     }
 
     #[cfg(not(windows))]
@@ -316,3 +301,364 @@ fn restrict_file_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict_file_permissions(_path: &Path) {}
+
+#[cfg(windows)]
+mod windows_picker {
+    use crate::error::{HostError, HostResult};
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use std::ptr;
+    use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
+    use windows_sys::Win32::Foundation::{HWND, S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        FileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN, SIGDN_FILESYSPATH,
+    };
+
+    /// `IID_IFileDialog` (`{42f85136-db7e-439c-85f1-e4075d135fc8}`) from `ShObjIdl_core.h`.
+    const IID_IFILE_DIALOG: GUID = GUID::from_u128(0x42f85136_db7e_439c_85f1_e4075d135fc8);
+
+    /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)` (`0x800704C7`).
+    const HRESULT_ERROR_CANCELLED: HRESULT = 0x8007_04C7u32 as HRESULT;
+
+    pub(super) const REQUIRED_DIALOG_OPTIONS: FILEOPENDIALOGOPTIONS =
+        FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+
+    #[repr(C)]
+    pub(super) struct IFileDialog {
+        lp_vtbl: *const IFileDialogVtbl,
+    }
+
+    #[repr(C)]
+    pub(super) struct IFileDialogVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        pub(super) release: unsafe extern "system" fn(*mut c_void) -> u32,
+        pub(super) show: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
+        _set_file_types: *const c_void,
+        _set_file_type_index: *const c_void,
+        _get_file_type_index: *const c_void,
+        _advise: *const c_void,
+        _unadvise: *const c_void,
+        pub(super) set_options:
+            unsafe extern "system" fn(*mut c_void, FILEOPENDIALOGOPTIONS) -> HRESULT,
+        pub(super) get_options:
+            unsafe extern "system" fn(*mut c_void, *mut FILEOPENDIALOGOPTIONS) -> HRESULT,
+        _set_default_folder: *const c_void,
+        _set_folder: *const c_void,
+        _get_folder: *const c_void,
+        _get_current_selection: *const c_void,
+        _set_file_name: *const c_void,
+        _get_file_name: *const c_void,
+        pub(super) set_title: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+        _set_ok_button_label: *const c_void,
+        _set_file_name_label: *const c_void,
+        pub(super) get_result:
+            unsafe extern "system" fn(*mut c_void, *mut *mut IShellItem) -> HRESULT,
+        _add_place: *const c_void,
+        _set_default_extension: *const c_void,
+        _close: *const c_void,
+        _set_client_guid: *const c_void,
+        _clear_client_data: *const c_void,
+        _set_filter: *const c_void,
+    }
+
+    #[repr(C)]
+    pub(super) struct IShellItem {
+        lp_vtbl: *const IShellItemVtbl,
+    }
+
+    #[repr(C)]
+    pub(super) struct IShellItemVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        pub(super) release: unsafe extern "system" fn(*mut c_void) -> u32,
+        _bind_to_handler: *const c_void,
+        _get_parent: *const c_void,
+        pub(super) get_display_name:
+            unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT,
+        _get_attributes: *const c_void,
+        _compare: *const c_void,
+    }
+
+    pub(super) struct ComStaGuard;
+
+    impl ComStaGuard {
+        pub(super) fn init() -> HostResult<Self> {
+            let hr = unsafe {
+                CoInitializeEx(
+                    ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self)
+            } else {
+                Err(HostError::permission_denied(format!(
+                    "Failed initializing COM STA for folder dialog (0x{:08X})",
+                    hr as u32
+                )))
+            }
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    pub(super) struct FileDialogGuard(*mut IFileDialog);
+
+    impl FileDialogGuard {
+        pub(super) fn create_configured(title: &str) -> HostResult<Self> {
+            let mut raw: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                CoCreateInstance(
+                    &FileOpenDialog,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_IFILE_DIALOG,
+                    &mut raw,
+                )
+            };
+            if hr < 0 || raw.is_null() {
+                return Err(HostError::permission_denied(format!(
+                    "Failed creating native folder dialog (0x{:08X})",
+                    hr as u32
+                )));
+            }
+            let guard = Self(raw.cast::<IFileDialog>());
+
+            let mut options = guard.options()?;
+            options |= REQUIRED_DIALOG_OPTIONS;
+            let hr = unsafe { ((*(*guard.0).lp_vtbl).set_options)(guard.0.cast(), options) };
+            if hr < 0 {
+                return Err(HostError::permission_denied(format!(
+                    "Failed configuring folder dialog options (0x{:08X})",
+                    hr as u32
+                )));
+            }
+
+            let wide_title = encode_wide_null_terminated(title);
+            let hr = unsafe {
+                ((*(*guard.0).lp_vtbl).set_title)(guard.0.cast(), wide_title.as_ptr())
+            };
+            if hr < 0 {
+                return Err(HostError::permission_denied(format!(
+                    "Failed setting folder dialog title (0x{:08X})",
+                    hr as u32
+                )));
+            }
+
+            Ok(guard)
+        }
+
+        pub(super) fn options(&self) -> HostResult<FILEOPENDIALOGOPTIONS> {
+            let mut options: FILEOPENDIALOGOPTIONS = 0;
+            let hr = unsafe { ((*(*self.0).lp_vtbl).get_options)(self.0.cast(), &mut options) };
+            if hr < 0 {
+                return Err(HostError::permission_denied(format!(
+                    "Failed reading folder dialog options (0x{:08X})",
+                    hr as u32
+                )));
+            }
+            Ok(options)
+        }
+
+        fn show(&self) -> HostResult<()> {
+            let hr = unsafe { ((*(*self.0).lp_vtbl).show)(self.0.cast(), ptr::null_mut()) };
+            if hr == HRESULT_ERROR_CANCELLED {
+                return Err(HostError::user_rejected(
+                    "User cancelled native folder dialog",
+                ));
+            }
+            if hr < 0 {
+                return Err(HostError::permission_denied(format!(
+                    "Native folder dialog failed (0x{:08X})",
+                    hr as u32
+                )));
+            }
+            Ok(())
+        }
+
+        fn result_item(&self) -> HostResult<ShellItemGuard> {
+            let mut item: *mut IShellItem = ptr::null_mut();
+            let hr = unsafe { ((*(*self.0).lp_vtbl).get_result)(self.0.cast(), &mut item) };
+            if hr < 0 || item.is_null() {
+                return Err(HostError::permission_denied(format!(
+                    "Failed reading selected folder from dialog (0x{:08X})",
+                    hr as u32
+                )));
+            }
+            Ok(ShellItemGuard(item))
+        }
+    }
+
+    impl Drop for FileDialogGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ((*(*self.0).lp_vtbl).release)(self.0.cast()) };
+            }
+        }
+    }
+
+    pub(super) struct ShellItemGuard(pub(super) *mut IShellItem);
+
+    impl ShellItemGuard {
+        pub(super) fn file_system_path(&self) -> HostResult<PathBuf> {
+            let mut raw_path: PWSTR = ptr::null_mut();
+            let hr = unsafe {
+                ((*(*self.0).lp_vtbl).get_display_name)(
+                    self.0.cast(),
+                    SIGDN_FILESYSPATH,
+                    &mut raw_path,
+                )
+            };
+            if hr < 0 || raw_path.is_null() {
+                return Err(HostError::permission_denied(format!(
+                    "Failed resolving selected folder path (0x{:08X})",
+                    hr as u32
+                )));
+            }
+            let _mem_guard = CoTaskMemGuard(raw_path);
+            let path = unsafe { decode_wide_null_terminated(raw_path) };
+            if path.as_os_str().is_empty() {
+                return Err(HostError::user_rejected("No folder selected"));
+            }
+            Ok(path)
+        }
+    }
+
+    impl Drop for ShellItemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ((*(*self.0).lp_vtbl).release)(self.0.cast()) };
+            }
+        }
+    }
+
+    struct CoTaskMemGuard(PWSTR);
+
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0.cast()) };
+            }
+        }
+    }
+
+    pub(super) fn encode_wide_null_terminated(s: &str) -> Vec<u16> {
+        s.encode_utf16()
+            .filter(|&unit| unit != 0)
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) unsafe fn decode_wide_null_terminated(ptr: *const u16) -> PathBuf {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        PathBuf::from(OsString::from_wide(slice))
+    }
+
+    pub(super) fn pick_folder(title: &str) -> HostResult<PathBuf> {
+        let _com = ComStaGuard::init()?;
+        let dialog = FileDialogGuard::create_configured(title)?;
+        dialog.show()?;
+        let item = dialog.result_item()?;
+        item.file_system_path()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_picker_tests {
+    use super::windows_picker::{
+        decode_wide_null_terminated, encode_wide_null_terminated, ComStaGuard, FileDialogGuard,
+        IFileDialogVtbl, IShellItem, IShellItemVtbl, ShellItemGuard, REQUIRED_DIALOG_OPTIONS,
+    };
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of};
+    use std::ptr;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::UI::Shell::SHCreateItemFromParsingName;
+
+    /// `IID_IShellItem` (`{43826d1e-e718-42ee-bc55-a1e261c37bfe}`).
+    const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+
+    #[test]
+    fn com_vtable_slot_offsets_match_shobjidl() {
+        let slot = size_of::<usize>();
+        assert_eq!(offset_of!(IFileDialogVtbl, release), 2 * slot);
+        assert_eq!(offset_of!(IFileDialogVtbl, show), 3 * slot);
+        assert_eq!(offset_of!(IFileDialogVtbl, set_options), 9 * slot);
+        assert_eq!(offset_of!(IFileDialogVtbl, get_options), 10 * slot);
+        assert_eq!(offset_of!(IFileDialogVtbl, set_title), 17 * slot);
+        assert_eq!(offset_of!(IFileDialogVtbl, get_result), 20 * slot);
+
+        assert_eq!(offset_of!(IShellItemVtbl, release), 2 * slot);
+        assert_eq!(offset_of!(IShellItemVtbl, get_display_name), 5 * slot);
+    }
+
+    #[test]
+    fn wide_string_round_trip_handles_unicode_and_interior_nuls() {
+        let encoded = encode_wide_null_terminated("C:\\项目\\a\0b\\demo");
+        assert_eq!(*encoded.last().unwrap(), 0);
+        assert!(!encoded[..encoded.len() - 1].contains(&0));
+        let decoded = unsafe { decode_wide_null_terminated(encoded.as_ptr()) };
+        assert_eq!(decoded.to_string_lossy(), "C:\\项目\\ab\\demo");
+    }
+
+    #[test]
+    fn configures_modern_file_open_dialog_with_folder_picker_flags() {
+        std::thread::spawn(|| {
+            let _com = ComStaGuard::init().expect("COM STA init failed");
+            let dialog = FileDialogGuard::create_configured("选择项目文件夹 / Select Folder")
+                .expect("FileOpenDialog creation failed");
+            let opts = dialog.options().expect("GetOptions failed");
+            assert_eq!(opts & REQUIRED_DIALOG_OPTIONS, REQUIRED_DIALOG_OPTIONS);
+        })
+        .join()
+        .expect("picker thread panicked");
+    }
+
+    #[test]
+    fn shell_item_reads_unicode_filesystem_path() {
+        let dir = tempfile::Builder::new()
+            .prefix("gcb-picker-中文-")
+            .tempdir()
+            .expect("create temp dir");
+        let expected = std::fs::canonicalize(dir.path()).expect("canonicalize temp dir");
+        let wide_dir = encode_wide_null_terminated(&dir.path().to_string_lossy());
+
+        let actual = std::thread::spawn(move || {
+            let _com = ComStaGuard::init().expect("COM STA init failed");
+            let mut raw: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                SHCreateItemFromParsingName(
+                    wide_dir.as_ptr(),
+                    ptr::null_mut(),
+                    &IID_ISHELL_ITEM,
+                    &mut raw,
+                )
+            };
+            assert!(hr >= 0 && !raw.is_null(), "SHCreateItemFromParsingName failed: 0x{:08X}", hr as u32);
+            let item = ShellItemGuard(raw.cast::<IShellItem>());
+            item.file_system_path().expect("GetDisplayName failed")
+        })
+        .join()
+        .expect("shell item thread panicked");
+
+        assert_eq!(
+            std::fs::canonicalize(actual).expect("canonicalize returned path"),
+            expected
+        );
+    }
+}

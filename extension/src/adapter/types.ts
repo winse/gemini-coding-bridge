@@ -7,21 +7,57 @@ export interface ConversationSnapshot {
   userTurnCount: number;
   text: string;
   gcbCodeBlocks: string[];
+  /** Clean DOM-extracted human-readable prose with GCB code blocks, thoughts, and SR chrome removed */
+  displayProse?: string;
+  /** True when the latest assistant turn DOM contains an active/in-progress GCB protocol code block */
+  streamingGcbBlock?: boolean;
+  /** Raw content of the latest GCB code block (even partial mid-stream) for structured UI preview */
+  streamingGcbRaw?: string;
   generating: boolean;
   /** True when Gemini Web is actively invoking a native Cloud Extension / Customize -> Connector */
   cloudToolBusy?: boolean;
   /** Non-null when Gemini Web is showing a native Cloud Connector confirmation card awaiting user click */
   nativeConfirmationPending?: string | null;
   draft: string;
+  /** True when a visible composer input box is currently mounted on the page */
+  composerReady?: boolean;
+  /** Normalized text content of the latest rendered user message turn */
+  lastUserText?: string;
   error: string | null;
   platformBlocked: boolean;
   documentId: string;
+}
+
+export interface DomTranscriptTurn {
+  role: 'user' | 'assistant';
+  index: number;
+  messageKey: string;
+  rawText: string;
+  /** Clean DOM-extracted human-readable prose for assistant turns (GCB blocks & chrome stripped). */
+  displayProse?: string;
+  /** Extracted standalone GCB/1 code block JSON strings for assistant turns. */
+  gcbCodeBlocks?: string[];
+  /** True when a user turn is an internal machine-generated GCB result/reminder envelope. */
+  isInternalGcbEnvelope?: boolean;
+  /** Extracted clean user prompt text when sent via a GCB prompt wrapper. */
+  extractedUserPrompt?: string;
+  /** Extracted mid-run steering instructions injected alongside an internal GCB envelope. */
+  extractedSteeringTexts?: string[];
+}
+
+export interface ConversationTranscript {
+  route: string;
+  conversationKey: string;
+  documentId: string;
+  generating: boolean;
+  turns: DomTranscriptTurn[];
 }
 
 export interface ConversationBinding {
   tabId: number;
   documentId: string;
   conversationKey: string;
+  route?: string;
   workspaceId: string;
 }
 

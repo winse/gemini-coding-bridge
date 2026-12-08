@@ -1,3 +1,75 @@
+export const GCB_UI_ROOT_SELECTOR = '#gcb-inpage-workbench-host, [data-gcb-ui="true"]';
+
+export const THOUGHTS_CONTAINER_SELECTOR =
+  'model-thoughts, .thoughts-container, [data-test-id="model-thoughts"], [data-test-id="thoughts-content"]';
+
+export function isInsideGcbUi(el: Element | null): boolean {
+  return Boolean(el && el.closest(GCB_UI_ROOT_SELECTOR));
+}
+
+export function isInsideThoughts(el: Element | null): boolean {
+  return Boolean(el && el.closest(THOUGHTS_CONTAINER_SELECTOR));
+}
+
+export function isElementVisible(el: Element): boolean {
+  if (isInsideGcbUi(el)) return false;
+  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') {
+    return false;
+  }
+  if (el.closest('[hidden], [aria-hidden="true"]')) {
+    return false;
+  }
+  const view = el.ownerDocument?.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    try {
+      let cur: Element | null = el;
+      let depth = 0;
+      while (cur && depth < 12) {
+        const style = view.getComputedStyle(cur);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.visibility === 'collapse' ||
+          (style.opacity !== '' && Number(style.opacity) === 0)
+        ) {
+          return false;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    } catch {
+      // Ignore detached node style lookup errors
+    }
+  }
+  return true;
+}
+
+export function isButtonInteractable(el: HTMLButtonElement): boolean {
+  if (!isElementVisible(el)) return false;
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+    return false;
+  }
+  if (
+    el.classList.contains('disabled') ||
+    el.classList.contains('mat-mdc-button-disabled') ||
+    el.classList.contains('mdc-icon-button--disabled')
+  ) {
+    return false;
+  }
+  const view = el.ownerDocument?.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    try {
+      const style = view.getComputedStyle(el);
+      if (style.pointerEvents === 'none') {
+        return false;
+      }
+    } catch {
+      // Ignore detached node style lookup errors
+    }
+  }
+  return true;
+}
+
 export const GEMINI_SELECTORS = {
   composerInputs: [
     'rich-textarea [contenteditable="true"][role="textbox"]',
@@ -8,8 +80,9 @@ export const GEMINI_SELECTORS = {
     '[data-gcb-role="composer-input"]',
   ],
   sendButtons: [
-    'button.send-button',
+    'button.send-button:not(.stop)',
     'button[data-test-id="send-button"]',
+    '.send-button-container button:not(.stop)',
     'button[aria-label*="Send message" i]',
     'button[aria-label*="Send" i]',
     'button[aria-label*="Submit" i]',
@@ -22,28 +95,37 @@ export const GEMINI_SELECTORS = {
     '[data-gcb-role="send-button"]',
   ],
   stopButtons: [
+    'button.send-button.stop',
+    'button[data-test-id="stop-button"]',
     'button[aria-label*="Stop response" i]',
     'button[aria-label*="Stop generating" i]',
-    'button[aria-label*="Stop" i]',
+    'button[aria-label="Stop" i]',
     'button[aria-label*="停止生成"]',
     'button[aria-label*="停止回应"]',
-    'button[aria-label*="停止"]',
+    'button[aria-label*="停止回答"]',
+    'button[aria-label*="停止回應"]',
+    'button[aria-label="停止"]',
     '[data-gcb-role="stop-button"]',
   ],
   assistantMessages: [
     'model-response',
     '[data-message-author-role="model"]',
+    '[data-test-id="model-response"]',
     '[data-gcb-role="assistant-message"]',
   ],
   userMessages: [
     'user-query',
     '[data-message-author-role="user"]',
+    '[data-test-id="user-query"]',
     '[data-gcb-role="user-message"]',
   ],
   streamingIndicators: [
-    '[aria-busy="true"]',
-    '[data-generating="true"]',
     'model-response[data-streaming="true"]',
+    'model-response[aria-busy="true"]',
+    '[data-message-author-role="model"][aria-busy="true"]',
+    '[data-gcb-role="assistant-message"][aria-busy="true"]',
+    '[data-generating="true"]',
+    '.response-streaming',
   ],
   cloudConnectorBusyIndicators: [
     'tool-call-step[data-status="running"]',
@@ -87,11 +169,12 @@ export const PLATFORM_BLOCK_KEYWORDS = [
 export function queryFirstVisible<T extends Element = HTMLElement>(
   root: ParentNode,
   selectors: readonly string[],
+  predicate?: (el: T) => boolean,
 ): T | null {
   for (const sel of selectors) {
     const matches = root.querySelectorAll<T>(sel);
     for (const el of matches) {
-      if (!el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true') {
+      if (isElementVisible(el) && (!predicate || predicate(el))) {
         return el;
       }
     }
@@ -101,7 +184,9 @@ export function queryFirstVisible<T extends Element = HTMLElement>(
 
 export function queryAllOrdered(root: ParentNode, selectors: readonly string[]): HTMLElement[] {
   for (const sel of selectors) {
-    const list = Array.from(root.querySelectorAll<HTMLElement>(sel));
+    const list = Array.from(root.querySelectorAll<HTMLElement>(sel)).filter(
+      (el) => !isInsideGcbUi(el),
+    );
     if (list.length > 0) {
       return list;
     }

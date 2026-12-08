@@ -2,22 +2,58 @@ import { formatDurationMs } from '../../src/activity/model';
 import { buildApprovalCardModel } from '../../src/approval/policy-view';
 import { PermissionMode } from '../../src/native/client';
 import { SubagentRoleName } from '../../src/protocol/schemas';
-import { BridgeDashboardState } from '../../src/runtime-messages';
+import {
+  extractStreamingGcbPreview,
+  filterStreamingGcbFence,
+  stripRenderedGcbBlocks,
+} from '../../src/protocol/streaming-filter';
+import { BridgeDashboardState, InPageWorkbenchMode } from '../../src/runtime-messages';
 import { deriveTurnFeedback } from '../../src/sidepanel/feedback-model';
 import {
   ActivityLogEntry,
   BackgroundJobRecord,
+  ChatMessage,
   SubagentRunStatus,
   SubagentSummaryRecord,
   ToolCallCardItem,
 } from '../../src/storage/indexeddb';
 import { WebModelPlatform } from '../../src/storage/preferences';
+import { createWorkbenchIcon, WorkbenchIconName } from '../../src/workbench/icons';
 import { renderSafeMarkdown } from '../../src/workbench/markdown';
+import {
+  buildProcessNarrativeUnits,
+  canContinueConversationThread,
+  classifyToolActivity,
+  extractTurnArtifactLinks,
+  formatActivityGroupSummary,
+  formatActivityItemPreview,
+  formatSubagentInlineSummary,
+  formatWorkedToggleLabel,
+  getTurnWalkthroughMeta,
+  groupChatTimelineSegments,
+  isCompactReceiptText,
+  isLongUserPrompt,
+  ToolActivityCategory,
+  TurnArtifactLink,
+} from '../../src/workbench/timeline';
+import {
+  clampResizedPaneWidth,
+  loadPaneWidthsAsync,
+  loadPaneWidthsSync,
+  MIN_LEFT_PANE_WIDTH_PX,
+  MIN_RIGHT_PANE_WIDTH_PX,
+  PersistedPaneWidths,
+  resolveEffectivePaneWidths,
+  savePaneWidths,
+  WorkbenchPaneSide,
+} from '../../src/workbench/pane-layout';
 
 export interface WorkbenchController {
   openSetupPage(): Promise<void>;
   openActivityPage(): Promise<void>;
   focusGeminiTab(tabId?: number, platform?: WebModelPlatform): Promise<void>;
+  setInPageWorkbenchMode?(mode: InPageWorkbenchMode | 'toggle'): Promise<void>;
+  bindCurrentTab?(): Promise<void>;
   failoverPlatform?(targetPlatform: WebModelPlatform): Promise<void>;
   updateOutputFilter?(patch: {
     enableBuiltinCompactor?: boolean;
@@ -45,13 +81,20 @@ export interface WorkbenchController {
     preferredPlatform?: WebModelPlatform;
   }): Promise<void>;
   startTask(userTask: string): Promise<void>;
+  continueTask?(userMessage: string, sendImmediately?: boolean): Promise<void>;
+  resetSession?(): Promise<void>;
+  switchConversation?(params: {
+    platform: WebModelPlatform;
+    conversationKey: string;
+    route?: string;
+  }): Promise<void>;
   enqueueSteering(instruction: string): Promise<void>;
   steerSubagent?(subagentId: string, instruction: string): Promise<void>;
   stopSubagent?(subagentId: string): Promise<void>;
   applySubagentWorktree?(subagentId: string): Promise<string[]>;
   discardSubagentWorktree?(subagentId: string): Promise<void>;
   stopBackgroundJob?(jobId: string): Promise<void>;
-  confirmSend(): Promise<void>;
+  confirmSend(opts?: { enableAutoSend?: boolean }): Promise<void>;
   decideApproval(decision: 'allow_once' | 'reject'): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
@@ -105,12 +148,41 @@ function formatSubagentStatus(status: SubagentRunStatus): {
  * - Right: Parallel Subagent Fleet & Background Job Inspector, Local MCP Hub, Diff Review + Rollback,
  *   Terminal/Call Output (full uncompacted local buffer), and Round Progress + Output Compactor / RTK + /compact Handoff
  */
-export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchController) {
+export interface MountWorkbenchOptions {
+  embedded?: boolean;
+}
+
+export function mountWorkbenchApp(
+  root: HTMLElement,
+  controller: WorkbenchController,
+  options: MountWorkbenchOptions = {},
+) {
+  const isEmbedded = Boolean(options.embedded);
   let state: BridgeDashboardState | null = null;
   let showLeft = true;
   let showRight = true;
+  let savedPaneWidths: PersistedPaneWidths = loadPaneWidthsSync();
+  let hasLocalPaneWidthMutation = false;
+  let pendingRenderAfterResize = false;
+  let wasConnected = root.isConnected;
+  let lastHandledResizeEvent: Event | null = null;
+  let activeResize: {
+    side: WorkbenchPaneSide;
+    pointerId: number;
+    startX: number;
+    startWidthPx: number;
+    containerWidth: number;
+    otherVisibleWidthPx: number;
+    otherWasShrunk: boolean;
+    moved: boolean;
+    layout: HTMLElement;
+    handle: HTMLElement;
+  } | null = null;
   let rightTab: RightTab = 'diff';
   let expandedChains = new Set<string>();
+  let expandedProcessGroups = new Set<string>();
+  let expandedUserMsgs = new Set<string>();
+  let expandedSubagentInline = new Set<string>();
   let collapsedSubagentGroups = new Set<string>();
   let selectedLogIdx: number | null = null;
   let selectedSubagentId: string | null = null;
@@ -124,6 +196,8 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
   let compactionText: string | null = null;
   let toastMsg: string | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let resumeInFlight = false;
+  let concScrollLeft = 0;
 
   function el<K extends keyof HTMLElementTagNameMap>(
     tag: K,
@@ -136,6 +210,70 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     return node;
   }
 
+  /**
+   * Build a topbar tool item that degrades to icon-only when horizontal space is tight.
+   * `icon` always stays visible; `label` is hidden by container-query breakpoints based on
+   * `tier` (3 = collapses first, 1 = collapses last). `tip` is shown as a floating tooltip.
+   */
+  function toolItem(
+    tag: 'button' | 'span',
+    className: string,
+    opts: { icon: string; label: string; tip: string; testid?: string; tier?: 1 | 2 | 3 },
+  ): HTMLElementTagNameMap[typeof tag] {
+    const node = el(tag, `${className} wb-tool`.trim());
+    if (tag === 'button') (node as HTMLButtonElement).type = 'button';
+    if (opts.testid) node.dataset.testid = opts.testid;
+    const icon = el('span', 'wb-tool-icon', opts.icon);
+    icon.setAttribute('aria-hidden', 'true');
+    const label = el('span', 'wb-tool-label', opts.label);
+    node.append(icon, label);
+    node.dataset.tip = opts.tip;
+    node.dataset.tier = String(opts.tier ?? 2);
+    node.title = opts.tip;
+    node.setAttribute('aria-label', opts.tip);
+    return node;
+  }
+
+  // Floating tooltip (position: fixed) so it is never clipped by the topbar's overflow.
+  let tipNode: HTMLDivElement | null = null;
+  function showTip(target: HTMLElement): void {
+    const text = target.dataset.tip;
+    if (!text) return;
+    if (!tipNode) {
+      tipNode = document.createElement('div');
+      tipNode.className = 'wb-float-tip';
+      tipNode.setAttribute('role', 'tooltip');
+      document.body.appendChild(tipNode);
+    }
+    tipNode.textContent = text;
+    tipNode.style.display = 'block';
+    const r = target.getBoundingClientRect();
+    const tw = tipNode.offsetWidth;
+    const th = tipNode.offsetHeight;
+    let left = r.left + r.width / 2 - tw / 2;
+    left = Math.max(6, Math.min(left, window.innerWidth - tw - 6));
+    let top = r.bottom + 6;
+    if (top + th > window.innerHeight - 6) top = r.top - th - 6;
+    tipNode.style.left = `${Math.round(left)}px`;
+    tipNode.style.top = `${Math.round(top)}px`;
+  }
+  function hideTip(): void {
+    if (tipNode) tipNode.style.display = 'none';
+  }
+  root.addEventListener('mouseover', (e) => {
+    const t = (e.target as HTMLElement | null)?.closest?.('.wb-tool') as HTMLElement | null;
+    if (t) showTip(t);
+  });
+  root.addEventListener('mouseout', (e) => {
+    const t = (e.target as HTMLElement | null)?.closest?.('.wb-tool') as HTMLElement | null;
+    if (t) hideTip();
+  });
+  root.addEventListener('focusin', (e) => {
+    const t = (e.target as HTMLElement | null)?.closest?.('.wb-tool') as HTMLElement | null;
+    if (t) showTip(t);
+  });
+  root.addEventListener('focusout', () => hideTip());
+
   function showToast(msg: string): void {
     toastMsg = msg;
     if (toastTimer) clearTimeout(toastTimer);
@@ -145,6 +283,287 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }, 3200);
     render();
   }
+
+  function getViewportWidth(): number {
+    return window.innerWidth || document.documentElement?.clientWidth || 1280;
+  }
+
+  function getLayoutContainerWidth(layout: HTMLElement): number {
+    const rectWidth = layout.getBoundingClientRect().width;
+    if (rectWidth > 0) return rectWidth;
+    if (layout.clientWidth > 0) return layout.clientWidth;
+    return getViewportWidth();
+  }
+
+  function setOrRemoveCssVar(elNode: HTMLElement, name: string, value: string | null): void {
+    if (value === null) {
+      if (elNode.style.getPropertyValue(name)) {
+        elNode.style.removeProperty(name);
+      }
+      return;
+    }
+    if (elNode.style.getPropertyValue(name) !== value) {
+      elNode.style.setProperty(name, value);
+    }
+  }
+
+  function applyPaneWidths(layout: HTMLElement): void {
+    const effective = resolveEffectivePaneWidths(savedPaneWidths, {
+      containerWidth: getLayoutContainerWidth(layout),
+      viewportWidth: getViewportWidth(),
+      showLeft,
+      showRight,
+    });
+
+    setOrRemoveCssVar(
+      layout,
+      '--wb-left-width',
+      effective.applyLeftVar && effective.leftVisible ? `${effective.leftPx}px` : null,
+    );
+    setOrRemoveCssVar(
+      layout,
+      '--wb-right-width',
+      effective.applyRightVar && effective.rightVisible ? `${effective.rightPx}px` : null,
+    );
+
+    const leftHandle = layout.querySelector<HTMLElement>('[data-testid="wb-resizer-left"]');
+    if (leftHandle) {
+      leftHandle.setAttribute('aria-valuemin', String(MIN_LEFT_PANE_WIDTH_PX));
+      leftHandle.setAttribute('aria-valuemax', String(effective.leftMaxPx));
+      leftHandle.setAttribute('aria-valuenow', String(effective.leftPx));
+    }
+
+    const rightHandle = layout.querySelector<HTMLElement>('[data-testid="wb-resizer-right"]');
+    if (rightHandle) {
+      rightHandle.setAttribute('aria-valuemin', String(MIN_RIGHT_PANE_WIDTH_PX));
+      rightHandle.setAttribute('aria-valuemax', String(effective.rightMaxPx));
+      rightHandle.setAttribute('aria-valuenow', String(effective.rightPx));
+    }
+  }
+
+  const onResizePointerMove = (e: PointerEvent) => {
+    if (!activeResize || e === lastHandledResizeEvent) return;
+    if (e.pointerId !== activeResize.pointerId) return;
+    lastHandledResizeEvent = e;
+
+    const deltaX = e.clientX - activeResize.startX;
+    if (!activeResize.moved && deltaX === 0) return;
+
+    if (!activeResize.moved) {
+      activeResize.moved = true;
+      if (activeResize.otherWasShrunk && activeResize.otherVisibleWidthPx > 0) {
+        savedPaneWidths =
+          activeResize.side === 'left'
+            ? { ...savedPaneWidths, rightWidthPx: Math.round(activeResize.otherVisibleWidthPx) }
+            : { ...savedPaneWidths, leftWidthPx: Math.round(activeResize.otherVisibleWidthPx) };
+      }
+    }
+
+    const rawWidth =
+      activeResize.side === 'left'
+        ? activeResize.startWidthPx + deltaX
+        : activeResize.startWidthPx - deltaX;
+    const nextWidth = clampResizedPaneWidth(
+      activeResize.side,
+      rawWidth,
+      activeResize.containerWidth,
+      activeResize.otherVisibleWidthPx,
+    );
+
+    hasLocalPaneWidthMutation = true;
+    savedPaneWidths =
+      activeResize.side === 'left'
+        ? { ...savedPaneWidths, leftWidthPx: nextWidth }
+        : { ...savedPaneWidths, rightWidthPx: nextWidth };
+    applyPaneWidths(activeResize.layout);
+  };
+
+  function finishPaneResize(pointerId?: number): void {
+    if (!activeResize) return;
+    if (pointerId !== undefined && pointerId !== activeResize.pointerId) return;
+
+    const current = activeResize;
+    activeResize = null;
+    current.layout.classList.remove('is-resizing');
+    current.handle.classList.remove('dragging');
+    try {
+      current.handle.releasePointerCapture?.(current.pointerId);
+    } catch {
+      // Ignore if capture was already released
+    }
+
+    window.removeEventListener('pointermove', onResizePointerMove);
+    window.removeEventListener('pointerup', onResizePointerUp);
+    window.removeEventListener('pointercancel', onResizePointerUp);
+    window.removeEventListener('blur', onResizeWindowBlur);
+
+    if (current.moved) {
+      savePaneWidths(savedPaneWidths);
+    }
+    if (pendingRenderAfterResize) {
+      pendingRenderAfterResize = false;
+      render();
+    }
+  }
+
+  const onResizePointerUp = (e: PointerEvent) => {
+    if (e === lastHandledResizeEvent) return;
+    lastHandledResizeEvent = e;
+    finishPaneResize(e.pointerId);
+  };
+
+  const onResizeWindowBlur = () => {
+    finishPaneResize();
+  };
+
+  function createPaneResizer(
+    side: WorkbenchPaneSide,
+    layout: HTMLElement,
+    targetPane: HTMLElement,
+    otherPane: HTMLElement,
+  ): HTMLElement {
+    const handle = el('div', `wb-resizer wb-resizer-${side}`);
+    handle.dataset.testid = `wb-resizer-${side}`;
+    handle.setAttribute('role', 'separator');
+    handle.setAttribute('aria-orientation', 'vertical');
+    handle.setAttribute('aria-label', side === 'left' ? '调整左侧栏宽度' : '调整右侧栏宽度');
+    handle.tabIndex = 0;
+    handle.title =
+      side === 'left' ? '拖动调整左侧栏宽度（双击重置）' : '拖动调整右侧栏宽度（双击重置）';
+
+    handle.addEventListener('pointerdown', (e: PointerEvent) => {
+      if (e.button !== 0 || activeResize) return;
+      const containerWidth = getLayoutContainerWidth(layout);
+      const viewportWidth = getViewportWidth();
+      const effective = resolveEffectivePaneWidths(savedPaneWidths, {
+        containerWidth,
+        viewportWidth,
+        showLeft,
+        showRight,
+      });
+      if (side === 'left' ? !effective.leftVisible : !effective.rightVisible) {
+        return;
+      }
+
+      e.preventDefault();
+      const targetRectWidth = targetPane.getBoundingClientRect().width;
+      const startWidthPx =
+        targetRectWidth > 0
+          ? targetRectWidth
+          : side === 'left'
+            ? effective.leftPx
+            : effective.rightPx;
+      const otherVisible = side === 'left' ? effective.rightVisible : effective.leftVisible;
+      const otherRectWidth = otherPane.getBoundingClientRect().width;
+      const otherVisibleWidthPx = otherVisible
+        ? otherRectWidth > 0
+          ? otherRectWidth
+          : side === 'left'
+            ? effective.rightPx
+            : effective.leftPx
+        : 0;
+
+      activeResize = {
+        side,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startWidthPx,
+        containerWidth,
+        otherVisibleWidthPx,
+        otherWasShrunk: side === 'left' ? effective.rightWasShrunk : effective.leftWasShrunk,
+        moved: false,
+        layout,
+        handle,
+      };
+      layout.classList.add('is-resizing');
+      handle.classList.add('dragging');
+      handle.setPointerCapture?.(e.pointerId);
+
+      window.addEventListener('pointermove', onResizePointerMove);
+      window.addEventListener('pointerup', onResizePointerUp);
+      window.addEventListener('pointercancel', onResizePointerUp);
+      window.addEventListener('blur', onResizeWindowBlur);
+    });
+
+    // Also attach directly so synthetic non-bubbling pointer events work reliably
+    handle.addEventListener('pointermove', onResizePointerMove);
+    handle.addEventListener('pointerup', onResizePointerUp);
+    handle.addEventListener('pointercancel', onResizePointerUp);
+
+    handle.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      hasLocalPaneWidthMutation = true;
+      savedPaneWidths =
+        side === 'left'
+          ? { ...savedPaneWidths, leftWidthPx: null }
+          : { ...savedPaneWidths, rightWidthPx: null };
+      savePaneWidths(savedPaneWidths);
+      applyPaneWidths(layout);
+    });
+
+    handle.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const containerWidth = getLayoutContainerWidth(layout);
+      const viewportWidth = getViewportWidth();
+      const effective = resolveEffectivePaneWidths(savedPaneWidths, {
+        containerWidth,
+        viewportWidth,
+        showLeft,
+        showRight,
+      });
+      if (side === 'left' ? !effective.leftVisible : !effective.rightVisible) return;
+
+      e.preventDefault();
+      const step = e.shiftKey ? 48 : 16;
+      const direction = e.key === 'ArrowRight' ? 1 : -1;
+      const delta = side === 'left' ? direction * step : -direction * step;
+      const currentWidth = side === 'left' ? effective.leftPx : effective.rightPx;
+      const otherWidth =
+        side === 'left'
+          ? effective.rightVisible
+            ? effective.rightPx
+            : 0
+          : effective.leftVisible
+            ? effective.leftPx
+            : 0;
+      const otherShrunk = side === 'left' ? effective.rightWasShrunk : effective.leftWasShrunk;
+      if (otherShrunk && otherWidth > 0) {
+        savedPaneWidths =
+          side === 'left'
+            ? { ...savedPaneWidths, rightWidthPx: otherWidth }
+            : { ...savedPaneWidths, leftWidthPx: otherWidth };
+      }
+
+      const nextWidth = clampResizedPaneWidth(side, currentWidth + delta, containerWidth, otherWidth);
+      hasLocalPaneWidthMutation = true;
+      savedPaneWidths =
+        side === 'left'
+          ? { ...savedPaneWidths, leftWidthPx: nextWidth }
+          : { ...savedPaneWidths, rightWidthPx: nextWidth };
+      savePaneWidths(savedPaneWidths);
+      applyPaneWidths(layout);
+    });
+
+    return handle;
+  }
+
+  const onWindowResize = () => {
+    if (wasConnected && !root.isConnected) {
+      finishPaneResize();
+      window.removeEventListener('resize', onWindowResize);
+      return;
+    }
+    if (root.isConnected) {
+      wasConnected = true;
+    }
+    const layout = root.querySelector<HTMLElement>('.wb-layout');
+    if (!layout) return;
+    if (activeResize) {
+      activeResize.containerWidth = getLayoutContainerWidth(layout);
+    }
+    applyPaneWidths(layout);
+  };
+  window.addEventListener('resize', onWindowResize);
 
   function renderDiffLines(container: HTMLElement, diffText: string): void {
     const box = el('div', 'wb-diff-box');
@@ -162,56 +581,312 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     container.appendChild(box);
   }
 
-  function renderToolCard(item: ToolCallCardItem, logs: ActivityLogEntry[]): HTMLElement {
-    const btn = el('button', 'wb-tool-card');
+  function iconForToolCategory(cat: ToolActivityCategory): WorkbenchIconName {
+    switch (cat) {
+      case 'command':
+        return 'terminal';
+      case 'read':
+        return 'file-text';
+      case 'search':
+        return 'search';
+      case 'edit':
+        return 'pencil';
+      case 'mcp':
+        return 'plug';
+      default:
+        return 'layers';
+    }
+  }
+
+  function iconForArtifact(kind: TurnArtifactLink['icon']): WorkbenchIconName {
+    switch (kind) {
+      case 'json':
+        return 'braces';
+      case 'folder':
+        return 'folder';
+      case 'doc':
+        return 'file-text';
+      default:
+        return 'file-code';
+    }
+  }
+
+  function iconForAgentRole(role: SubagentRoleName): WorkbenchIconName {
+    switch (role) {
+      case 'explore':
+        return 'agent-explore';
+      case 'coder':
+        return 'agent-coder';
+      case 'verifier':
+        return 'agent-verifier';
+      case 'reviewer':
+        return 'agent-reviewer';
+    }
+  }
+
+  function sanitizeAssistantProse(raw: string): string {
+    return stripRenderedGcbBlocks(raw)
+      .replace(/\s*(?:Code\s+snippet|代码片段)\s*$/gim, '')
+      .trim();
+  }
+
+  function formatShortTime(timestampMs: number): string {
+    try {
+      return new Date(timestampMs).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return '';
+    }
+  }
+
+  function openInspectorForToolItem(item: ToolCallCardItem, logs: ActivityLogEntry[]): void {
+    showRight = true;
+    const toolLogs = [...logs]
+      .reverse()
+      .filter((l) => l.toolName || l.kind === 'tool' || l.kind === 'error');
+    const findIdx = (): number => {
+      if (item.logId) {
+        const byId = toolLogs.findIndex((l) => l.id === item.logId);
+        if (byId >= 0) return byId;
+      }
+      if (item.commandLine) {
+        const byCmd = toolLogs.findIndex(
+          (l) => l.toolName === item.toolName && l.commandLine === item.commandLine,
+        );
+        if (byCmd >= 0) return byCmd;
+      }
+      if (item.targetPaths && item.targetPaths.length > 0) {
+        const firstPath = item.targetPaths[0];
+        const byPath = toolLogs.findIndex(
+          (l) => l.toolName === item.toolName && l.targetPaths?.includes(firstPath!),
+        );
+        if (byPath >= 0) return byPath;
+      }
+      const bySummary = toolLogs.findIndex(
+        (l) => l.toolName === item.toolName && l.summary === item.summary,
+      );
+      if (bySummary >= 0) return bySummary;
+      return toolLogs.findIndex((l) => l.toolName === item.toolName);
+    };
+    const idx = findIdx();
+    selectedLogIdx = idx >= 0 ? idx : 0;
+    rightTab = classifyToolActivity(item.toolName) === 'edit' ? 'diff' : 'terminal';
+    render();
+  }
+
+  function createCopyActionButton(getText: () => string, label = '复制'): HTMLButtonElement {
+    const btn = el('button', 'wb-action-icon-btn');
+    btn.type = 'button';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    const iconSlot = el('span', 'wb-action-icon-slot');
+    iconSlot.appendChild(createWorkbenchIcon('copy', 'wb-svg-icon'));
+    const textSlot = el('span', 'wb-action-label', label);
+    btn.append(iconSlot, textSlot);
+    btn.addEventListener('click', () => {
+      const text = getText();
+      if (!text) return;
+      void navigator.clipboard?.writeText(text);
+      iconSlot.replaceChildren(createWorkbenchIcon('check', 'wb-svg-icon'));
+      textSlot.textContent = '已复制';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        if (!btn.isConnected) return;
+        iconSlot.replaceChildren(createWorkbenchIcon('copy', 'wb-svg-icon'));
+        textSlot.textContent = label;
+        btn.classList.remove('copied');
+      }, 1400);
+    });
+    return btn;
+  }
+
+  function renderActivityItemRow(
+    item: ToolCallCardItem,
+    logs: ActivityLogEntry[],
+    opts: { standalone?: boolean; leadingVerb?: string } = {},
+  ): HTMLElement {
+    const cat = classifyToolActivity(item.toolName);
+    const isErr =
+      item.status === 'error' ||
+      item.status === 'rejected' ||
+      (typeof item.exitCode === 'number' && item.exitCode !== 0);
+    const btn = el(
+      'button',
+      `wb-activity-item ${opts.standalone ? 'wb-activity-single' : ''} ${cat === 'command' ? 'is-cmd' : ''} ${isErr ? 'is-err' : ''}`.trim(),
+    );
     btn.type = 'button';
     btn.dataset.testid = `wb-tool-card-${item.toolName}`;
 
-    const left = el('div', 'wb-tool-left');
-    if (item.toolName.startsWith('local_mcp__')) {
-      const rest = item.toolName.slice('local_mcp__'.length);
-      const [srv, raw] = rest.split('__');
-      left.append(
-        el('span', 'wb-role-tag', `MCP · ${srv ?? 'local'}`),
-        el('span', 'wb-tool-name', raw ?? item.toolName),
-        el('span', 'wb-tool-summary', item.summary),
-      );
-    } else {
-      left.append(
-        el('span', 'wb-tool-name', item.toolName),
-        el('span', 'wb-tool-summary', item.summary),
-      );
-    }
+    const preview = formatActivityItemPreview(item);
+    btn.title = preview ? `${item.toolName}: ${preview}` : item.toolName;
 
-    const right = el('div', 'wb-tool-right');
+    const left = el('span', 'wb-activity-item-left');
+    left.appendChild(createWorkbenchIcon(iconForToolCategory(cat), 'wb-svg-icon wb-activity-icon'));
+    if (opts.leadingVerb) {
+      left.appendChild(el('span', 'wb-activity-verb', opts.leadingVerb));
+    }
+    left.appendChild(el('span', 'wb-activity-preview', preview));
+
+    const right = el('span', 'wb-activity-item-right');
     if (item.compactionLabel) {
-      right.appendChild(el('span', 'wb-role-tag', item.compactionLabel));
+      right.appendChild(el('span', 'wb-activity-tag', item.compactionLabel));
     }
-    if (typeof item.exitCode === 'number') {
-      right.appendChild(
-        el('span', item.exitCode === 0 ? 'wb-badge-ok' : 'wb-badge-err', `exit ${item.exitCode}`),
-      );
-    } else if (item.status === 'ok') {
-      right.appendChild(el('span', 'wb-badge-ok', '✓'));
+    if (typeof item.exitCode === 'number' && item.exitCode !== 0) {
+      right.appendChild(el('span', 'wb-activity-err', `exit ${item.exitCode}`));
     } else if (item.status === 'error') {
-      right.appendChild(el('span', 'wb-badge-err', '✗'));
+      right.appendChild(el('span', 'wb-activity-err', '失败'));
+    } else if (item.status === 'rejected') {
+      right.appendChild(el('span', 'wb-activity-err', '已拒绝'));
+    } else if (item.status === 'running') {
+      right.appendChild(el('span', 'wb-dot dot-running pulse'));
     }
-    if (item.durationMs !== undefined) {
-      right.appendChild(el('span', undefined, formatDurationMs(item.durationMs)));
+    if (item.durationMs !== undefined && item.durationMs >= 20) {
+      right.appendChild(el('span', 'wb-activity-dur', formatDurationMs(item.durationMs)));
     }
 
-    btn.append(left, right);
-    btn.addEventListener('click', () => {
-      showRight = true;
-      const reversed = [...logs].reverse();
-      const idx = reversed.findIndex(
-        (l) => l.toolName === item.toolName && (item.commandLine ? l.commandLine === item.commandLine : true),
-      );
-      selectedLogIdx = idx >= 0 ? idx : 0;
-      rightTab = item.toolName === 'edit_files' || item.toolName === 'write_file' ? 'diff' : 'terminal';
+    btn.append(left);
+    if (right.childNodes.length > 0) {
+      btn.append(right);
+    }
+    btn.addEventListener('click', () => openInspectorForToolItem(item, logs));
+    return btn;
+  }
+
+  function renderActivityGroup(
+    groupKey: string,
+    items: readonly ToolCallCardItem[],
+    hasReadChain: boolean,
+    logs: ActivityLogEntry[],
+  ): HTMLElement {
+    const summary = formatActivityGroupSummary(items);
+    // Standalone single non-chain tool item renders as a crisp one-line flat row without an extra fold
+    if (items.length === 1 && !hasReadChain) {
+      return renderActivityItemRow(items[0]!, logs, {
+        standalone: true,
+        leadingVerb: summary.label,
+      });
+    }
+
+    const isExpanded = expandedChains.has(groupKey);
+    const box = el(
+      'div',
+      `wb-activity-group ${isExpanded ? 'expanded' : ''} ${summary.hasError ? 'has-err' : ''}`.trim(),
+    );
+    box.dataset.testid = hasReadChain ? 'wb-tool-chain' : 'wb-activity-group';
+
+    const toggle = el('button', 'wb-activity-head wb-chain-toggle');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(isExpanded));
+    toggle.title = summary.tooltip;
+
+    toggle.append(
+      createWorkbenchIcon(iconForToolCategory(summary.icon), 'wb-svg-icon wb-activity-icon'),
+      el('span', 'wb-activity-label', summary.label),
+    );
+    if (summary.detail) {
+      toggle.appendChild(el('span', 'wb-activity-detail', summary.detail));
+    }
+    toggle.appendChild(createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-activity-chevron'));
+
+    toggle.addEventListener('click', () => {
+      if (isExpanded) expandedChains.delete(groupKey);
+      else expandedChains.add(groupKey);
       render();
     });
-    return btn;
+    box.appendChild(toggle);
+
+    if (isExpanded) {
+      const rail = el('div', 'wb-activity-rail');
+      for (const it of items) {
+        rail.appendChild(renderActivityItemRow(it, logs));
+      }
+      box.appendChild(rail);
+    }
+    return box;
+  }
+
+  function renderSubagentInlineRow(
+    groupKey: string,
+    subagentIds: string[],
+    allSubagents: SubagentSummaryRecord[],
+  ): HTMLElement {
+    const info = formatSubagentInlineSummary(subagentIds, allSubagents);
+    const isExpanded = expandedSubagentInline.has(groupKey);
+    const box = el('div', `wb-activity-group wb-subagent-inline ${isExpanded ? 'expanded' : ''}`.trim());
+    box.dataset.testid = 'wb-subagent-group';
+
+    const toggle = el('button', 'wb-activity-head');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(isExpanded));
+    toggle.title = info.tooltip;
+
+    const glyphs = el('span', 'wb-agent-glyphs');
+    const previewRoles: SubagentRoleName[] =
+      info.items.length > 0
+        ? info.items.slice(0, 3).map((s) => s.role)
+        : (['explore', 'coder', 'verifier'] as const).slice(0, Math.min(3, Math.max(1, subagentIds.length)));
+    for (let i = 0; i < previewRoles.length; i += 1) {
+      const role = previewRoles[i]!;
+      glyphs.appendChild(
+        createWorkbenchIcon(iconForAgentRole(role), `wb-svg-icon wb-agent-glyph role-${role} slot-${i}`),
+      );
+    }
+
+    toggle.append(
+      glyphs,
+      el('span', `wb-activity-label ${info.isRunning ? 'is-shimmer' : ''}`.trim(), info.label),
+      createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-activity-chevron'),
+    );
+    toggle.addEventListener('click', () => {
+      if (info.items.length === 0) {
+        showRight = true;
+        rightTab = 'fleet';
+        selectedSubagentId = null;
+      } else if (isExpanded) {
+        expandedSubagentInline.delete(groupKey);
+      } else {
+        expandedSubagentInline.add(groupKey);
+      }
+      render();
+    });
+    box.appendChild(toggle);
+
+    if (isExpanded && info.items.length > 0) {
+      const rail = el('div', 'wb-activity-rail');
+      for (const sub of info.items) {
+        const st = formatSubagentStatus(sub.status);
+        const row = el('button', 'wb-activity-item wb-activity-subagent-item');
+        row.type = 'button';
+        row.dataset.testid = `wb-subagent-row-${sub.subagentId}`;
+        const left = el('span', 'wb-activity-item-left');
+        left.append(
+          createWorkbenchIcon(iconForAgentRole(sub.role), `wb-svg-icon wb-agent-glyph role-${sub.role}`),
+          el('span', 'wb-activity-preview', sub.title),
+          el('span', 'wb-subagent-handle', `@${sub.subagentId}`),
+        );
+        const subElapsed = formatDurationMs(
+          Math.max(0, (sub.finishedAtMs ?? Date.now()) - sub.startedAtMs),
+        );
+        const right = el('span', 'wb-activity-item-right');
+        right.append(
+          el('span', 'wb-activity-dur', subElapsed),
+          el('span', st.badgeClass, st.label),
+        );
+        row.append(left, right);
+        row.addEventListener('click', () => {
+          showRight = true;
+          rightTab = 'fleet';
+          selectedSubagentId = sub.subagentId;
+          render();
+        });
+        rail.appendChild(row);
+      }
+      box.appendChild(rail);
+    }
+
+    return box;
   }
 
   function renderSubagentGroupCard(
@@ -338,6 +1013,28 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }
   }
 
+  async function handleResumeClick(wasMismatch: boolean): Promise<void> {
+    if (resumeInFlight) return;
+    resumeInFlight = true;
+    render();
+    try {
+      await controller.resume();
+      const latestCp = state?.checkpoint;
+      if (latestCp?.state === 'PAUSED') {
+        showToast(latestCp.pauseReason ?? '任务仍处于暂停状态，请先切回原绑定会话或新建会话。');
+      } else if (wasMismatch) {
+        showToast('已切回原绑定会话并恢复任务。');
+      } else {
+        showToast('已恢复监听当前会话。');
+      }
+    } catch (err) {
+      showToast(`继续监听失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      resumeInFlight = false;
+      render();
+    }
+  }
+
   async function handleFailoverTo(targetPlatform: WebModelPlatform): Promise<void> {
     if (!controller.failoverPlatform) return;
     const label = targetPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
@@ -423,15 +1120,30 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       return;
     }
 
+    const canContinueExisting = (): boolean => {
+      const selectedWsId =
+        state?.preferences.selectedWorkspaceId ?? state?.workspaces[0]?.workspaceId ?? null;
+      return canContinueConversationThread({
+        checkpoint: cp,
+        isActiveRun: Boolean(isActiveRun),
+        hasContinueHandler: Boolean(controller.continueTask),
+        selectedWorkspaceId: selectedWsId,
+        activeTab: state?.activeTabGemini,
+      });
+    };
+
     draftText = '';
     try {
       if (isActiveRun) {
         await controller.enqueueSteering(text);
         showToast('已加入运行中纠偏队列，下一轮回传时自动注入给 AI。');
+      } else if (canContinueExisting()) {
+        await controller.continueTask!(text);
       } else {
         await controller.startTask(text);
       }
     } catch (err) {
+      draftText = text;
       showToast(err instanceof Error ? err.message : String(err));
     }
   }
@@ -507,6 +1219,15 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       metaCard.appendChild(el('div', 'wb-muted', scopeInfo.join(' · ')));
       if (selectedSub.currentActivity) {
         metaCard.appendChild(el('div', 'wb-subagent-activity-line', selectedSub.currentActivity));
+      }
+      if (
+        selectedSub.errorMessage &&
+        (selectedSub.status === 'failed' ||
+          selectedSub.status === 'paused' ||
+          selectedSub.status === 'stopped') &&
+        selectedSub.errorMessage !== selectedSub.currentActivity
+      ) {
+        metaCard.appendChild(el('div', 'wb-badge-err', selectedSub.errorMessage));
       }
       detail.appendChild(metaCard);
 
@@ -661,8 +1382,15 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     );
     const limitRow = el('div', 'wb-row');
     limitRow.appendChild(el('span', 'wb-muted', '后台并发标签上限'));
-    const limitSeg = el('div', 'wb-mode-seg');
+    const limitPos = el('span', 'wb-conc-pos');
+    limitPos.dataset.testid = 'wb-concurrency-pos';
+    limitRow.appendChild(limitPos);
+
+    const limitScroll = el('div', 'wb-conc-scroll');
+    limitScroll.dataset.testid = 'wb-concurrency-scroll';
+    const limitSeg = el('div', 'wb-mode-seg wb-conc-seg');
     const currentLimit = state?.preferences.maxConcurrentWorkers ?? pool?.maxConcurrency ?? 3;
+    const limitButtons: HTMLButtonElement[] = [];
     for (const n of [1, 2, 3, 4] as const) {
       const nb = el(
         'button',
@@ -671,15 +1399,71 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       );
       nb.type = 'button';
       nb.dataset.testid = `wb-concurrency-btn-${n}`;
+      nb.title = `后台并发标签上限 ${n}`;
       nb.addEventListener('click', () => {
         void controller.updatePreferences({ maxConcurrentWorkers: n });
       });
       limitSeg.appendChild(nb);
+      limitButtons.push(nb);
     }
-    limitRow.appendChild(limitSeg);
+    limitScroll.appendChild(limitSeg);
 
-    summaryStrip.append(sumTop, metricsRow, limitRow);
+    // Keep the active option visible when the strip overflows into a scrollbar
+    const activeLimitBtn = limitButtons.find((b) => b.classList.contains('active'));
+    if (activeLimitBtn && limitScroll.scrollWidth > limitScroll.clientWidth) {
+      const box = limitScroll.getBoundingClientRect();
+      const r = activeLimitBtn.getBoundingClientRect();
+      const offsetWithin = r.left - box.left + limitScroll.scrollLeft;
+      const targetLeft = offsetWithin - (limitScroll.clientWidth - r.width) / 2;
+      limitScroll.scrollLeft = Math.max(0, Math.round(targetLeft));
+    }
+    concScrollLeft = limitScroll.scrollLeft;
+
+    const updateLimitPos = (): void => {
+      const maxScroll = limitScroll.scrollWidth - limitScroll.clientWidth;
+      if (maxScroll <= 1) {
+        limitScroll.classList.remove('scrollable');
+        limitPos.textContent = `当前 ${currentLimit} / 4`;
+        return;
+      }
+      limitScroll.classList.add('scrollable');
+      const box = limitScroll.getBoundingClientRect();
+      const viewLeft = box.left;
+      const viewRight = box.right;
+      let first = 0;
+      let last = limitButtons.length - 1;
+      for (let i = 0; i < limitButtons.length; i += 1) {
+        const r = limitButtons[i]!.getBoundingClientRect();
+        if (r.right > viewLeft + 1) {
+          first = i;
+          break;
+        }
+      }
+      for (let i = limitButtons.length - 1; i >= 0; i -= 1) {
+        const r = limitButtons[i]!.getBoundingClientRect();
+        if (r.left < viewRight - 1) {
+          last = i;
+          break;
+        }
+      }
+      const total = limitButtons.length;
+      limitPos.textContent =
+        first === last ? `滑动 ${first + 1} / ${total}` : `滑动 ${first + 1}–${last + 1} / ${total}`;
+    };
+
+    limitScroll.addEventListener(
+      'scroll',
+      () => {
+        concScrollLeft = limitScroll.scrollLeft;
+        updateLimitPos();
+      },
+      { passive: true },
+    );
+    limitScroll.dataset.ready = '1';
+
+    summaryStrip.append(sumTop, metricsRow, limitRow, limitScroll);
     container.appendChild(summaryStrip);
+    queueMicrotask(updateLimitPos);
 
     // Section 1: Subagents
     const subSecLabel = el('div', 'wb-sec-label');
@@ -1115,6 +1899,14 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
   }
 
   function render(): void {
+    if (activeResize !== null) {
+      pendingRenderAfterResize = true;
+      return;
+    }
+    if (root.isConnected) {
+      wasConnected = true;
+    }
+
     const prevStream = root.querySelector<HTMLElement>('.wb-stream');
     const prevScrollTop = prevStream ? prevStream.scrollTop : 0;
 
@@ -1136,10 +1928,29 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         ),
     );
     const currentPlatform: WebModelPlatform =
+      (isEmbedded ? state?.activeTabGemini?.platform : undefined) ??
       (isActiveRun ? cp?.platform : undefined) ??
       state?.preferences.preferredPlatform ??
       'gemini';
     const currentPlatformShort = currentPlatform === 'aistudio' ? 'AI Studio' : 'Gemini';
+    const formatConvShort = (key: string): string =>
+      key === 'conv:new'
+        ? '新会话'
+        : key.replace(/^(?:conv:|aistudio:(?:prompt|app):)/, '').slice(0, 8);
+    const boundConvKey = cp?.binding.conversationKey ?? null;
+    const activeConvKey = state?.activeTabGemini?.conversationKey ?? null;
+    const isBoundConversationMismatch = Boolean(
+      cp &&
+        cp.state !== 'IDLE' &&
+        cp.state !== 'COMPLETED' &&
+        boundConvKey &&
+        boundConvKey !== 'conv:new' &&
+        activeConvKey &&
+        activeConvKey !== boundConvKey,
+    );
+    const viewingSubagent = isBoundConversationMismatch
+      ? (subagents.find((s) => s.conversationKey === activeConvKey) ?? null)
+      : null;
 
     const layout = el(
       'div',
@@ -1189,7 +2000,24 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     leftPane.appendChild(wsSec);
 
     const sessSecHead = el('div', 'wb-left-section');
-    sessSecHead.appendChild(el('div', 'wb-sec-label', '会话线程'));
+    const sessHeadRow = el('div', 'wb-sec-label');
+    sessHeadRow.append(el('span', undefined, '会话线程'));
+    if (controller.resetSession && cp) {
+      const newSessBtn = el('button', 'wb-btn wb-btn-ghost', '+ 新建');
+      newSessBtn.type = 'button';
+      newSessBtn.dataset.testid = 'wb-btn-new-session';
+      newSessBtn.style.padding = '1px 5px';
+      newSessBtn.style.fontSize = '11px';
+      newSessBtn.title = '清空当前线程，发起全新会话';
+      newSessBtn.addEventListener('click', () => {
+        void controller
+          .resetSession!()
+          .then(() => showToast('已新建空白会话线程。'))
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      });
+      sessHeadRow.appendChild(newSessBtn);
+    }
+    sessSecHead.appendChild(sessHeadRow);
     leftPane.appendChild(sessSecHead);
 
     const sessList = el('div', 'wb-session-list');
@@ -1202,6 +2030,12 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         el('span', 'wb-muted', `${cp.platform === 'aistudio' ? 'AI Studio · ' : ''}R${cp.round}`),
       );
       item.append(top, el('div', 'wb-session-sub', cp.currentActivity ?? cp.recentSummary));
+      item.addEventListener('click', () => {
+        if (selectedSubagentId !== null) {
+          selectedSubagentId = null;
+          render();
+        }
+      });
       sessList.appendChild(item);
 
       // Compact sub-tree of active/completed subagents in left thread sidebar
@@ -1226,10 +2060,90 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         });
         sessList.appendChild(subBtn);
       }
+      const otherSessions = (state?.recentSessions ?? []).filter(
+        (s) =>
+          s.conversationKey !== cp.binding.conversationKey ||
+          s.platform !== (cp.platform ?? 'gemini'),
+      );
+      if (otherSessions.length > 0) {
+        sessList.appendChild(el('div', 'wb-session-divider', '其他已记住会话'));
+        for (const hist of otherSessions) {
+          const histBtn = el('button', 'wb-session-item');
+          histBtn.type = 'button';
+          histBtn.dataset.testid = 'wb-recent-session-item';
+          const hTop = el('div', 'wb-session-top');
+          const convTag = formatConvShort(hist.conversationKey);
+          hTop.append(
+            el('span', undefined, `${hist.projectName} · ${convTag}`),
+            el(
+              'span',
+              'wb-muted',
+              `${hist.platform === 'aistudio' ? 'AI Studio · ' : ''}R${hist.round}`,
+            ),
+          );
+          histBtn.append(
+            hTop,
+            el('div', 'wb-session-sub', hist.summary || '点击切换并查看完整历史'),
+          );
+          histBtn.title = `切换到 ${hist.platform === 'aistudio' ? 'AI Studio' : 'Gemini'} 会话 (${hist.conversationKey})`;
+          histBtn.addEventListener('click', () => {
+            if (!controller.switchConversation) return;
+            if (isActiveRun) {
+              showToast('当前有任务正在运行，请先暂停或停止后再切换会话。');
+              return;
+            }
+            void controller
+              .switchConversation({
+                platform: hist.platform,
+                conversationKey: hist.conversationKey,
+                route: hist.route,
+              })
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          sessList.appendChild(histBtn);
+        }
+      }
     } else {
-      const empty = el('div', 'wb-muted', '发起任务后将在此记录会话线程。');
-      empty.style.padding = '8px 4px';
-      sessList.appendChild(empty);
+      const savedSessions = state?.recentSessions ?? [];
+      if (savedSessions.length > 0) {
+        const hint = el('div', 'wb-muted', '当前为空白会话，或点击恢复历史：');
+        hint.style.padding = '4px 4px 6px';
+        sessList.appendChild(hint);
+        for (const hist of savedSessions) {
+          const histBtn = el('button', 'wb-session-item');
+          histBtn.type = 'button';
+          histBtn.dataset.testid = 'wb-recent-session-item';
+          const hTop = el('div', 'wb-session-top');
+          const convTag = formatConvShort(hist.conversationKey);
+          hTop.append(
+            el('span', undefined, `${hist.projectName} · ${convTag}`),
+            el(
+              'span',
+              'wb-muted',
+              `${hist.platform === 'aistudio' ? 'AI Studio · ' : ''}R${hist.round}`,
+            ),
+          );
+          histBtn.append(
+            hTop,
+            el('div', 'wb-session-sub', hist.summary || '点击切换并查看完整历史'),
+          );
+          histBtn.addEventListener('click', () => {
+            if (!controller.switchConversation) return;
+            void controller
+              .switchConversation({
+                platform: hist.platform,
+                conversationKey: hist.conversationKey,
+                route: hist.route,
+              })
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          sessList.appendChild(histBtn);
+        }
+      } else {
+        const empty = el('div', 'wb-muted', '发起任务后将在此记录会话线程。');
+        empty.style.padding = '8px 4px';
+        sessList.appendChild(empty);
+      }
     }
     leftPane.appendChild(sessList);
 
@@ -1254,7 +2168,8 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     const topLeft = el('div', 'wb-topbar-left');
 
     const toggleLeftBtn = el('button', 'wb-btn wb-btn-ghost', showLeft ? '◧' : '☰');
-    toggleLeftBtn.title = '切换左侧栏';
+    toggleLeftBtn.type = 'button';
+    toggleLeftBtn.title = showLeft ? '收起左侧栏' : '展开左侧栏';
     toggleLeftBtn.addEventListener('click', () => {
       showLeft = !showLeft;
       render();
@@ -1270,12 +2185,14 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
             : feedback.actor === 'done'
               ? 'done'
               : '';
-      const statusPill = el('span', `wb-pill ${pillCls}`.trim());
-      statusPill.dataset.testid = 'wb-turn-pill';
-      statusPill.append(
-        el('span', `wb-dot ${feedback.isAnimating ? 'pulse' : ''}`.trim()),
-        el('span', undefined, feedback.actorLabel),
-      );
+      const statusPill = toolItem('span', `wb-pill ${pillCls}`.trim(), {
+        icon: feedback.isAnimating ? '◉' : '○',
+        label: feedback.actorLabel,
+        tip: `当前状态：${feedback.actorLabel}`,
+        testid: 'wb-turn-pill',
+        tier: 2,
+      });
+      statusPill.prepend(el('span', `wb-dot ${feedback.isAnimating ? 'pulse' : ''}`.trim()));
       topLeft.appendChild(statusPill);
     }
 
@@ -1293,13 +2210,14 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         : outFilter.enableBuiltinCompactor
           ? `语义降噪${savedSuffix}`
           : '输出降噪已关';
-      const filterPill = el('button', 'wb-pill clickable');
-      filterPill.type = 'button';
-      filterPill.dataset.testid = 'wb-topbar-output-filter-pill';
-      filterPill.append(
-        el('span', compActive ? 'wb-dot dot-ok' : 'wb-dot'),
-        el('span', undefined, filterText),
-      );
+      const filterPill = toolItem('button', 'wb-pill clickable', {
+        icon: compActive ? '≋' : '∅',
+        label: filterText,
+        tip: `输出降噪：${filterText}（点击打开降噪与 RTK 设置）`,
+        testid: 'wb-topbar-output-filter-pill',
+        tier: 3,
+      });
+      filterPill.prepend(el('span', compActive ? 'wb-dot dot-ok' : 'wb-dot'));
       filterPill.addEventListener('click', () => {
         showRight = true;
         rightTab = 'progress';
@@ -1311,13 +2229,15 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     const activeMcpToolCount = state?.mcpHub?.tools.length ?? 0;
     const mcpServerCount = state?.mcpHub?.servers.length ?? 0;
     if (mcpServerCount > 0 || state?.mcpHub?.projectMcpPath) {
-      const mcpPill = el('button', 'wb-pill clickable');
-      mcpPill.type = 'button';
-      mcpPill.dataset.testid = 'wb-topbar-mcp-pill';
-      mcpPill.append(
-        el('span', activeMcpToolCount > 0 ? 'wb-dot dot-ok' : 'wb-dot'),
-        el('span', undefined, `本地 MCP · ${activeMcpToolCount} 工具`),
-      );
+      const mcpLabel = `本地 MCP · ${activeMcpToolCount} 工具`;
+      const mcpPill = toolItem('button', 'wb-pill clickable', {
+        icon: '⧉',
+        label: mcpLabel,
+        tip: `${mcpLabel}（点击打开 MCP 面板）`,
+        testid: 'wb-topbar-mcp-pill',
+        tier: 3,
+      });
+      mcpPill.prepend(el('span', activeMcpToolCount > 0 ? 'wb-dot dot-ok' : 'wb-dot'));
       mcpPill.addEventListener('click', () => {
         showRight = true;
         rightTab = 'mcp';
@@ -1332,18 +2252,18 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       ).length;
       const doneCount = subagents.filter((s) => s.status === 'completed').length;
       const runningBg = bgJobs.filter((j) => j.status === 'running').length;
-      const fleetPill = el('button', 'wb-pill clickable');
-      fleetPill.type = 'button';
-      fleetPill.dataset.testid = 'wb-topbar-fleet-pill';
-      fleetPill.append(
+      const fleetLabel = `子代理 ${workingCount > 0 ? `${workingCount} 运行中 · ` : ''}${doneCount}/${subagents.length} 完成${
+        runningBg > 0 ? ` · ${runningBg} 后台作业` : ''
+      }`;
+      const fleetPill = toolItem('button', 'wb-pill clickable', {
+        icon: '⇶',
+        label: fleetLabel,
+        tip: `${fleetLabel}（点击打开并行与后台面板）`,
+        testid: 'wb-topbar-fleet-pill',
+        tier: 3,
+      });
+      fleetPill.prepend(
         el('span', workingCount > 0 || runningBg > 0 ? 'wb-dot dot-running pulse' : 'wb-dot dot-ok'),
-        el(
-          'span',
-          undefined,
-          `子代理 ${workingCount > 0 ? `${workingCount} 运行中 · ` : ''}${doneCount}/${subagents.length} 完成${
-            runningBg > 0 ? ` · ${runningBg} 后台作业` : ''
-          }`,
-        ),
       );
       fleetPill.addEventListener('click', () => {
         showRight = true;
@@ -1360,16 +2280,16 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     const platformSeg = el('div', 'wb-mode-seg');
     platformSeg.dataset.testid = 'wb-platform-switcher';
     for (const p of [
-      { id: 'gemini', label: 'Gemini Web' },
-      { id: 'aistudio', label: 'AI Studio' },
+      { id: 'gemini', label: 'Gemini Web', icon: '✦' },
+      { id: 'aistudio', label: 'AI Studio', icon: '◈' },
     ] as const) {
-      const pb = el(
-        'button',
-        `wb-mode-btn ${currentPlatform === p.id ? 'active' : ''}`.trim(),
-        p.label,
-      );
-      pb.type = 'button';
-      pb.dataset.testid = `wb-platform-btn-${p.id}`;
+      const pb = toolItem('button', `wb-mode-btn ${currentPlatform === p.id ? 'active' : ''}`.trim(), {
+        icon: p.icon,
+        label: p.label,
+        tip: `切换默认模型入口至 ${p.id === 'aistudio' ? 'Google AI Studio' : 'Gemini Web'}`,
+        testid: `wb-platform-btn-${p.id}`,
+        tier: 1,
+      });
       pb.addEventListener('click', () => {
         if (currentPlatform === p.id) return;
         if (isActiveRun) {
@@ -1388,26 +2308,91 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       platformSeg.appendChild(pb);
     }
 
-    const geminiPill = el('button', 'wb-pill clickable');
-    geminiPill.type = 'button';
-    geminiPill.dataset.testid = 'wb-gemini-channel-pill';
+    let geminiLabel: string;
+    let geminiTip: string;
+    let geminiCls = 'wb-pill clickable';
     const hasMatchingChannelTab =
       state?.activeTabGemini &&
       (state.activeTabGemini.platform ?? 'gemini') === currentPlatform;
-    geminiPill.textContent = hasMatchingChannelTab
-      ? `${currentPlatformShort} 通道 · ${state!.activeTabGemini!.generating ? '流式输出中' : '已就绪'} ↗`
-      : `${currentPlatformShort} 通道 · 点击打开 ↗`;
+    if (isEmbedded && state?.activeTabGemini) {
+      const convShort = formatConvShort(state.activeTabGemini.conversationKey);
+      if (isBoundConversationMismatch && boundConvKey) {
+        const boundShort = formatConvShort(boundConvKey);
+        geminiCls = 'wb-pill clickable need_user';
+        geminiLabel = `非绑定会话 · 当前 ${convShort} (原 ${boundShort})`;
+        geminiTip = `当前页面 (${state.activeTabGemini.conversationKey}) 与主任务绑定会话 (${boundConvKey}) 不一致，点击切换分屏或使用下方「切回原会话并继续」`;
+      } else {
+        geminiLabel = `当前页已绑定 · ${currentPlatformShort} (${convShort}) · ${
+          state.activeTabGemini.generating ? '输出中' : '就绪'
+        }`;
+        geminiTip = `已绑定当前标签页 (${state.activeTabGemini.conversationKey})，点击切换分屏查看原网页`;
+      }
+    } else {
+      geminiLabel = hasMatchingChannelTab
+        ? `${currentPlatformShort} 通道 · ${state!.activeTabGemini!.generating ? '流式输出中' : '已就绪'} ↗`
+        : `${currentPlatformShort} 通道 · 点击打开 ↗`;
+      geminiTip = `${geminiLabel}（点击打开或聚焦模型页面）`;
+    }
+    const geminiPill = toolItem('button', geminiCls, {
+      icon: '◉',
+      label: geminiLabel,
+      tip: geminiTip,
+      testid: 'wb-gemini-channel-pill',
+      tier: 2,
+    });
     geminiPill.addEventListener('click', () =>
       void controller.focusGeminiTab(undefined, currentPlatform),
     );
 
-    const toggleRightBtn = el('button', 'wb-btn wb-btn-ghost', showRight ? '收起检查器' : '展开检查器');
+    const toggleRightBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
+      icon: showRight ? '⇥' : '⇤',
+      label: showRight ? '收起检查器' : '展开检查器',
+      tip: showRight ? '收起右侧检查器' : '展开右侧检查器',
+      tier: 1,
+    });
     toggleRightBtn.addEventListener('click', () => {
       showRight = !showRight;
       render();
     });
 
-    topRight.append(platformSeg, geminiPill, toggleRightBtn);
+    if (isEmbedded) {
+      const inPageMode = state?.inPageWorkbenchMode ?? 'full';
+      const splitBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
+        icon: inPageMode === 'split' ? '▣' : '◫',
+        label: inPageMode === 'split' ? '全页' : '分屏',
+        tip: inPageMode === 'split' ? '展开为全页主工作台' : '右侧分屏停靠，同时查看原网页',
+        testid: 'wb-btn-toggle-split',
+        tier: 1,
+      });
+      splitBtn.addEventListener('click', () => {
+        const nextMode: InPageWorkbenchMode = inPageMode === 'split' ? 'full' : 'split';
+        if (nextMode === 'split') {
+          showLeft = false;
+          showRight = false;
+        } else {
+          showLeft = true;
+          showRight = true;
+        }
+        void controller.setInPageWorkbenchMode?.(nextMode);
+      });
+
+      const collapseBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
+        icon: '✕',
+        label: '收起',
+        tip: '收起页内工作台，返回原网页（Alt+Shift+G 可随时呼出）',
+        testid: 'wb-btn-collapse-inpage',
+        tier: 1,
+      });
+      collapseBtn.addEventListener('click', () => {
+        void controller.setInPageWorkbenchMode?.('hidden');
+      });
+
+      const toggleRightLabel = toggleRightBtn.querySelector('.wb-tool-label');
+      if (toggleRightLabel) toggleRightLabel.textContent = showRight ? '收起右栏' : '检查器';
+      topRight.append(geminiPill, toggleRightBtn, splitBtn, collapseBtn);
+    } else {
+      topRight.append(platformSeg, geminiPill, toggleRightBtn);
+    }
     topbar.append(topLeft, topRight);
     centerPane.appendChild(topbar);
 
@@ -1446,142 +2431,457 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       streamInner.appendChild(hero);
     } else {
       const msgPlatformShort = cp?.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
-      for (const msg of messages) {
-        if (msg.role === 'user') {
-          const wrap = el('div', 'wb-msg wb-msg-user');
-          for (const part of msg.parts) {
-            if (part.kind === 'steering') {
-              wrap.appendChild(el('div', 'wb-steer-bubble', `↳ 运行中纠偏：${part.text}`));
-            } else if (part.kind === 'text') {
-              const bubble = el('div', 'wb-user-bubble');
-              renderSafeMarkdown(bubble, part.text);
-              wrap.appendChild(bubble);
-            }
-          }
-          streamInner.appendChild(wrap);
-        } else {
-          const wrap = el('div', 'wb-msg wb-msg-assistant');
-          const head = el('div', 'wb-assistant-head');
-          head.append(
-            el('span', undefined, `${msgPlatformShort} · 第 ${msg.round} 轮`),
-            el('span', undefined, new Date(msg.timestampMs).toLocaleTimeString()),
-          );
-          const body = el('div', 'wb-assistant-body');
 
-          for (let pIdx = 0; pIdx < msg.parts.length; pIdx++) {
-            const part = msg.parts[pIdx]!;
-            if (part.kind === 'text') {
-              const mdHost = el('div');
-              renderSafeMarkdown(mdHost, part.text);
-              body.appendChild(mdHost);
-            } else if (part.kind === 'tool_chain') {
-              const chainKey = `${msg.id}-chain-${pIdx}`;
-              const isExpanded = expandedChains.has(chainKey);
-              const totalMs = part.items.reduce((acc, it) => acc + (it.durationMs ?? 0), 0);
-              const chainBox = el('div', 'wb-tool-chain');
-              chainBox.dataset.testid = 'wb-tool-chain';
+      const renderUserMessageBlock = (msg: ChatMessage, extraClass?: string): HTMLElement => {
+        const wrap = el('div', `wb-msg wb-msg-user ${extraClass ?? ''}`.trim());
+        const plainParts: string[] = [];
 
-              const toggle = el('button', 'wb-chain-toggle');
-              toggle.type = 'button';
-              toggle.append(
-                el(
-                  'span',
-                  undefined,
-                  `${isExpanded ? '▾' : '▸'} 已探索项目 · 执行 ${part.items.length} 项只读工具`,
+        for (let pIdx = 0; pIdx < msg.parts.length; pIdx += 1) {
+          const part = msg.parts[pIdx]!;
+          if (part.kind === 'steering') {
+            wrap.appendChild(el('div', 'wb-steer-bubble', `↳ 纠偏：${part.text}`));
+          } else if (part.kind === 'text') {
+            plainParts.push(part.text);
+            const collapsible = isLongUserPrompt(part.text);
+            const userMsgKey = `${msg.id}-u-${pIdx}`;
+            const isExpanded = !collapsible || expandedUserMsgs.has(userMsgKey);
+
+            const bubble = el(
+              'div',
+              `wb-user-bubble ${collapsible ? 'is-collapsible' : ''} ${isExpanded ? 'is-expanded' : 'is-collapsed'}`.trim(),
+            );
+            const content = el(
+              'div',
+              `wb-user-bubble-content md-body ${!isExpanded ? 'is-clamped' : ''}`.trim(),
+            );
+            renderSafeMarkdown(content, part.text);
+            bubble.appendChild(content);
+
+            if (collapsible) {
+              const toggleBtn = el('button', 'wb-user-bubble-toggle');
+              toggleBtn.type = 'button';
+              toggleBtn.dataset.testid = 'wb-user-msg-toggle';
+              toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+              toggleBtn.append(
+                el('span', undefined, isExpanded ? '收起' : '展开更多'),
+                createWorkbenchIcon(
+                  'chevron-down',
+                  `wb-svg-icon wb-user-toggle-chevron ${isExpanded ? 'rotated' : ''}`.trim(),
                 ),
-                el('span', 'wb-muted', totalMs > 0 ? formatDurationMs(totalMs) : '点击展开'),
               );
-              toggle.addEventListener('click', () => {
-                if (isExpanded) expandedChains.delete(chainKey);
-                else expandedChains.add(chainKey);
+              toggleBtn.addEventListener('click', () => {
+                if (expandedUserMsgs.has(userMsgKey)) expandedUserMsgs.delete(userMsgKey);
+                else expandedUserMsgs.add(userMsgKey);
                 render();
               });
-              chainBox.appendChild(toggle);
+              bubble.appendChild(toggleBtn);
 
-              if (isExpanded) {
-                const itemsWrap = el('div', 'wb-chain-items');
-                for (const it of part.items) {
-                  itemsWrap.appendChild(renderToolCard(it, cp?.logs ?? []));
-                }
-                chainBox.appendChild(itemsWrap);
-              }
-              body.appendChild(chainBox);
-            } else if (part.kind === 'subagent_group') {
-              body.appendChild(
-                renderSubagentGroupCard(
-                  `${msg.id}-sg-${pIdx}`,
-                  part.mode,
-                  part.subagentIds,
-                  subagents,
-                ),
-              );
-            } else if (part.kind === 'tool_card') {
-              body.appendChild(renderToolCard(part.item, cp?.logs ?? []));
-            } else if (part.kind === 'walkthrough') {
-              const wt = el('div', 'wb-walkthrough-card');
-              wt.dataset.testid = 'wb-walkthrough-card';
-              const wtHead = el('div', 'wb-row');
-              wtHead.append(
-                el('strong', undefined, `✓ 任务闭环完成 · 共 ${part.rounds} 轮`),
-                el(
-                  'span',
-                  part.testStatus === 'passed' ? 'wb-badge-ok' : 'wb-muted',
-                  part.testStatus === 'passed' ? 'Host 测试已通过' : `测试状态：${part.testStatus}`,
-                ),
-              );
-              const summaryDiv = el('div');
-              renderSafeMarkdown(summaryDiv, part.summary);
-              wt.append(wtHead, summaryDiv);
-
-              if (part.modifiedFiles.length > 0) {
-                const filesRow = el('div', 'wb-row');
-                const chips = el('div', 'wb-composer-left');
-                for (const f of part.modifiedFiles) {
-                  chips.appendChild(el('span', 'md-file-mention', f));
-                }
-                const reviewBtn = el('button', 'wb-btn wb-btn-primary', '审查全部 Diff →');
-                reviewBtn.addEventListener('click', () => {
-                  showRight = true;
-                  rightTab = 'diff';
-                  render();
+              if (!isExpanded) {
+                queueMicrotask(() => {
+                  if (!content.isConnected || content.clientHeight === 0) return;
+                  const actuallyOverflows = content.scrollHeight > content.clientHeight + 2;
+                  toggleBtn.hidden = !actuallyOverflows;
+                  if (!actuallyOverflows) {
+                    bubble.classList.remove('is-collapsible', 'is-collapsed');
+                  }
                 });
-                filesRow.append(chips, reviewBtn);
-                wt.appendChild(filesRow);
               }
-              body.appendChild(wt);
+            }
+            wrap.appendChild(bubble);
+          }
+        }
+
+        const fullUserText = plainParts.join('\n\n').trim();
+        if (fullUserText) {
+          const actions = el('div', 'wb-msg-actions user');
+          const timeText = formatShortTime(msg.timestampMs);
+          if (timeText) {
+            actions.appendChild(el('span', 'wb-msg-meta-time', timeText));
+          }
+          actions.appendChild(createCopyActionButton(() => fullUserText, '复制'));
+          wrap.appendChild(actions);
+        }
+        return wrap;
+      };
+
+      const renderArtifactFooter = (
+        artifacts: readonly TurnArtifactLink[],
+        testStatus?: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown',
+      ): HTMLElement | null => {
+        const showTest = testStatus === 'passed' || testStatus === 'failed';
+        if (artifacts.length === 0 && !showTest) return null;
+
+        const bar = el('div', 'wb-artifact-bar');
+        bar.dataset.testid = 'wb-artifact-links';
+
+        const appendSep = () => {
+          if (bar.childNodes.length > 0) {
+            bar.appendChild(el('span', 'wb-artifact-sep', '·'));
+          }
+        };
+
+        for (const art of artifacts) {
+          appendSep();
+          const link = el('button', 'wb-artifact-link');
+          link.type = 'button';
+          link.title = `查看 ${art.path} 变更 Diff`;
+          link.append(
+            createWorkbenchIcon(iconForArtifact(art.icon), 'wb-svg-icon wb-artifact-icon'),
+            el('span', undefined, art.label),
+          );
+          link.addEventListener('click', () => {
+            showRight = true;
+            rightTab = 'diff';
+            render();
+          });
+          bar.appendChild(link);
+        }
+
+        if (testStatus === 'passed') {
+          appendSep();
+          const tag = el('span', 'wb-verify-inline ok');
+          tag.append(
+            createWorkbenchIcon('check', 'wb-svg-icon wb-verify-icon'),
+            el('span', undefined, '测试已通过'),
+          );
+          bar.appendChild(tag);
+        } else if (testStatus === 'failed') {
+          appendSep();
+          bar.appendChild(el('span', 'wb-verify-inline err', '测试未通过'));
+        }
+
+        return bar;
+      };
+
+      const renderActiveMessage = (msg: ChatMessage): HTMLElement => {
+        if (msg.role === 'user') {
+          return renderUserMessageBlock(msg);
+        }
+        const wrap = el('div', 'wb-msg wb-msg-assistant wb-msg-live-step');
+        const body = el('div', 'wb-assistant-body');
+        for (let pIdx = 0; pIdx < msg.parts.length; pIdx += 1) {
+          const part = msg.parts[pIdx]!;
+          if (part.kind === 'text') {
+            const sanitized = sanitizeAssistantProse(part.text);
+            if (sanitized) {
+              const mdHost = el('div', 'md-body');
+              renderSafeMarkdown(mdHost, sanitized);
+              body.appendChild(mdHost);
+            }
+          } else if (part.kind === 'tool_chain') {
+            body.appendChild(
+              renderActivityGroup(`${msg.id}-chain-${pIdx}`, part.items, true, cp?.logs ?? []),
+            );
+          } else if (part.kind === 'subagent_group') {
+            body.appendChild(
+              renderSubagentGroupCard(
+                `${msg.id}-sg-${pIdx}`,
+                part.mode,
+                part.subagentIds,
+                subagents,
+              ),
+            );
+          } else if (part.kind === 'tool_card') {
+            const singleInfo = formatActivityGroupSummary([part.item]);
+            body.appendChild(
+              renderActivityItemRow(part.item, cp?.logs ?? [], {
+                standalone: true,
+                leadingVerb: singleInfo.label,
+              }),
+            );
+          } else if (part.kind === 'walkthrough') {
+            const wtHost = el('div', 'md-body wb-walkthrough-prose');
+            wtHost.dataset.testid = 'wb-walkthrough-card';
+            renderSafeMarkdown(wtHost, part.summary);
+            body.appendChild(wtHost);
+          }
+        }
+        wrap.appendChild(body);
+        return wrap;
+      };
+
+      const segments = groupChatTimelineSegments(messages);
+      for (const seg of segments) {
+        const turnEl = el(
+          'section',
+          `wb-turn ${seg.completed ? 'wb-turn-completed' : 'wb-turn-active'}`.trim(),
+        );
+        turnEl.dataset.testid = 'wb-turn';
+
+        if (seg.userMessage) {
+          turnEl.appendChild(renderUserMessageBlock(seg.userMessage));
+        }
+
+        if (seg.completed) {
+          // Codex rule: render borderless `Worked for ... >` disclosure ONLY when intermediate work exists.
+          // Pure direct single-round replies have ZERO banner/chrome!
+          if (seg.intermediateMessages.length > 0) {
+            const isProcExpanded = expandedProcessGroups.has(seg.key);
+            const procBox = el(
+              'div',
+              `wb-process-group ${isProcExpanded ? 'expanded' : ''}`.trim(),
+            );
+            procBox.dataset.testid = 'wb-process-group';
+
+            const worked = formatWorkedToggleLabel(seg.summary);
+            const toggle = el('button', 'wb-process-toggle');
+            toggle.type = 'button';
+            toggle.dataset.testid = 'wb-process-toggle';
+            toggle.setAttribute('aria-expanded', String(isProcExpanded));
+            toggle.title = worked.tooltip;
+            toggle.setAttribute('aria-label', worked.tooltip);
+
+            toggle.append(
+              el('span', 'wb-process-primary', worked.primary),
+              createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-process-chevron'),
+            );
+            if (worked.hoverMeta) {
+              toggle.appendChild(el('span', 'wb-process-hover-meta', worked.hoverMeta));
+            }
+            toggle.addEventListener('click', () => {
+              if (isProcExpanded) expandedProcessGroups.delete(seg.key);
+              else expandedProcessGroups.add(seg.key);
+              render();
+            });
+            procBox.appendChild(toggle);
+
+            if (isProcExpanded) {
+              const stepsWrap = el('div', 'wb-process-steps');
+              stepsWrap.dataset.testid = 'wb-process-steps';
+              const units = buildProcessNarrativeUnits(
+                seg.intermediateMessages,
+                sanitizeAssistantProse,
+              );
+              for (const unit of units) {
+                if (unit.kind === 'commentary') {
+                  const commentEl = el('div', 'wb-narrative-commentary md-body');
+                  const unitTime = formatShortTime(unit.timestampMs);
+                  commentEl.title = unitTime
+                    ? `第 ${unit.round} 轮 · ${unitTime}`
+                    : `第 ${unit.round} 轮`;
+                  renderSafeMarkdown(commentEl, unit.text);
+                  stepsWrap.appendChild(commentEl);
+                } else if (unit.kind === 'activity_group') {
+                  stepsWrap.appendChild(
+                    renderActivityGroup(unit.key, unit.items, unit.hasReadChain, cp?.logs ?? []),
+                  );
+                } else if (unit.kind === 'subagent_summary') {
+                  stepsWrap.appendChild(
+                    renderSubagentInlineRow(unit.key, unit.subagentIds, subagents),
+                  );
+                } else if (unit.kind === 'steering') {
+                  const steerWrap = el('div', 'wb-msg wb-msg-user');
+                  steerWrap.appendChild(el('div', 'wb-steer-bubble', `↳ 纠偏：${unit.text}`));
+                  stepsWrap.appendChild(steerWrap);
+                }
+              }
+              procBox.appendChild(stepsWrap);
+            }
+            turnEl.appendChild(procBox);
+          }
+
+          // Final Answer prose (flat, borderless, zero redundant walkthrough card when prose exists)
+          const finalWrap = el('div', 'wb-msg wb-msg-assistant wb-msg-final');
+          const finalBody = el('div', 'wb-assistant-body');
+          const hasPromotedReport = seg.finalMessages.length > 1;
+          const copyChunks: string[] = [];
+          let renderedProseCount = 0;
+
+          for (let fIdx = 0; fIdx < seg.finalMessages.length; fIdx += 1) {
+            const finalMsg = seg.finalMessages[fIdx]!;
+            const isDoneReceiptAfterReport =
+              hasPromotedReport && fIdx === seg.finalMessages.length - 1;
+
+            for (let pIdx = 0; pIdx < finalMsg.parts.length; pIdx += 1) {
+              const part = finalMsg.parts[pIdx]!;
+              if (part.kind === 'text') {
+                const sanitized = sanitizeAssistantProse(part.text);
+                if (
+                  sanitized &&
+                  !(isDoneReceiptAfterReport && isCompactReceiptText(sanitized))
+                ) {
+                  const mdHost = el('div', 'md-body');
+                  renderSafeMarkdown(mdHost, sanitized);
+                  finalBody.appendChild(mdHost);
+                  copyChunks.push(sanitized);
+                  renderedProseCount += 1;
+                }
+              } else if (part.kind === 'tool_chain') {
+                finalBody.appendChild(
+                  renderActivityGroup(
+                    `${finalMsg.id}-chain-${pIdx}`,
+                    part.items,
+                    true,
+                    cp?.logs ?? [],
+                  ),
+                );
+              } else if (part.kind === 'tool_card') {
+                const singleInfo = formatActivityGroupSummary([part.item]);
+                finalBody.appendChild(
+                  renderActivityItemRow(part.item, cp?.logs ?? [], {
+                    standalone: true,
+                    leadingVerb: singleInfo.label,
+                  }),
+                );
+              } else if (part.kind === 'subagent_group') {
+                finalBody.appendChild(
+                  renderSubagentInlineRow(
+                    `${finalMsg.id}-sg-${pIdx}`,
+                    part.subagentIds,
+                    subagents,
+                  ),
+                );
+              }
             }
           }
 
-          wrap.append(head, body);
-          streamInner.appendChild(wrap);
+          const wtMeta = getTurnWalkthroughMeta(seg.finalMessages);
+          if (renderedProseCount === 0 && wtMeta?.summary.trim()) {
+            const wtProse = el('div', 'md-body wb-walkthrough-prose');
+            wtProse.dataset.testid = 'wb-walkthrough-card';
+            renderSafeMarkdown(wtProse, wtMeta.summary.trim());
+            finalBody.appendChild(wtProse);
+            copyChunks.push(wtMeta.summary.trim());
+          }
+
+          const artifacts = extractTurnArtifactLinks(seg);
+          const artifactBar = renderArtifactFooter(artifacts, wtMeta?.testStatus);
+          if (artifactBar) {
+            finalBody.appendChild(artifactBar);
+          }
+
+          finalWrap.appendChild(finalBody);
+
+          const fullReplyText = copyChunks.join('\n\n').trim();
+          const lastFinalMsg = seg.finalMessages[seg.finalMessages.length - 1];
+          if (fullReplyText || lastFinalMsg) {
+            const actions = el('div', 'wb-msg-actions assistant');
+            if (fullReplyText) {
+              const copyBtn = createCopyActionButton(() => fullReplyText, '复制');
+              copyBtn.dataset.testid = 'wb-copy-reply-btn';
+              actions.appendChild(copyBtn);
+            }
+            const metaBits: string[] = [];
+            if (lastFinalMsg) {
+              const tStr = formatShortTime(lastFinalMsg.timestampMs);
+              if (tStr) metaBits.push(tStr);
+            }
+            metaBits.push(msgPlatformShort);
+            if (seg.intermediateMessages.length > 0 && seg.summary.roundCount > 0) {
+              metaBits.push(`共 ${seg.summary.roundCount + 1} 轮`);
+            }
+            if (metaBits.length > 0) {
+              actions.appendChild(el('span', 'wb-msg-meta-time', metaBits.join(' · ')));
+            }
+            finalWrap.appendChild(actions);
+          }
+
+          if (finalBody.childNodes.length > 0) {
+            turnEl.appendChild(finalWrap);
+          }
+
+          for (const extraMsg of seg.trailingMessages) {
+            turnEl.appendChild(renderActiveMessage(extraMsg));
+          }
+        } else {
+          // Active / paused turn: stay expanded and calm (zero forced round headers)
+          for (const activeMsg of seg.finalMessages) {
+            turnEl.appendChild(renderActiveMessage(activeMsg));
+          }
+          for (const extraMsg of seg.trailingMessages) {
+            turnEl.appendChild(renderActiveMessage(extraMsg));
+          }
         }
+
+        streamInner.appendChild(turnEl);
       }
     }
 
-    // Live Streaming Assistant Bubble (raw GCB fence stripped!)
-    if (cp && (cp.streamingText || cp.streamingInFence)) {
-      const livePlatformShort = cp.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
-      const liveWrap = el('div', 'wb-msg wb-msg-assistant');
+    // Live Streaming Assistant Bubble (raw GCB fence & inline DOM JSON stripped + structured action preview!)
+    const livePlatformShort = cp?.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
+    const liveStreamFiltered = cp?.streamingText ? filterStreamingGcbFence(cp.streamingText) : null;
+    const liveVisibleText = liveStreamFiltered?.visibleProse ?? '';
+    const liveInFence = Boolean(cp?.streamingInFence || liveStreamFiltered?.inGcbFence);
+    const livePreview =
+      cp?.streamingPreview ??
+      liveStreamFiltered?.preview ??
+      (liveStreamFiltered?.rawGcbFragment
+        ? extractStreamingGcbPreview(liveStreamFiltered.rawGcbFragment)
+        : undefined);
+
+    if (cp && (liveVisibleText || liveInFence)) {
+      const liveWrap = el('div', 'wb-msg wb-msg-assistant wb-msg-streaming');
       liveWrap.dataset.testid = 'wb-live-streaming';
-      liveWrap.appendChild(
-        el('div', 'wb-assistant-head', `${livePlatformShort} · 正在回复第 ${cp.round} 轮...`),
-      );
       const liveBody = el('div', 'wb-assistant-body');
-      if (cp.streamingText) {
-        const mdHost = el('div');
-        renderSafeMarkdown(mdHost, cp.streamingText);
+      if (liveVisibleText) {
+        const mdHost = el('div', 'md-body');
+        renderSafeMarkdown(mdHost, liveVisibleText);
         liveBody.appendChild(mdHost);
       }
-      if (cp.streamingInFence) {
-        const fencePill = el('div', 'wb-stream-fence-pill');
-        fencePill.append(
+      if (liveInFence) {
+        const previewCard = el('div', 'wb-stream-fence-card');
+        previewCard.dataset.testid = 'wb-stream-fence-card';
+        previewCard.title = '底层 GCB/1 协议信封已自动隐藏';
+
+        const headlineText =
+          livePreview?.envelopeType === 'done'
+            ? '正在整理最终回复…'
+            : livePreview?.envelopeType === 'ask'
+              ? '正在整理需要确认的问题…'
+              : '正在组装本地工具调用指令';
+
+        const topRow = el('div', 'wb-stream-fence-head');
+        const headLeft = el('div', 'wb-stream-fence-pill-inline');
+        headLeft.append(
           el('span', 'wb-dot dot-running pulse'),
-          el('span', undefined, '正在组装本地工具调用指令（底层协议已自动隐藏）...'),
+          el('span', 'is-shimmer', headlineText),
         );
-        liveBody.appendChild(fencePill);
+        topRow.appendChild(headLeft);
+        previewCard.appendChild(topRow);
+
+        if (livePreview && livePreview.actions.length > 0) {
+          const chips = el('div', 'wb-stream-action-chips');
+          for (const act of livePreview.actions) {
+            chips.appendChild(el('span', 'wb-stream-action-chip', act));
+          }
+          if (livePreview.fileCount && livePreview.fileCount > 0) {
+            chips.appendChild(
+              el('span', 'wb-stream-action-chip muted', `${livePreview.fileCount} 个文件`),
+            );
+          }
+          previewCard.appendChild(chips);
+        }
+
+        if (livePreview && livePreview.subagentTitles.length > 0) {
+          const subList = el('div', 'wb-activity-rail wb-stream-subagent-rail');
+          for (const title of livePreview.subagentTitles) {
+            subList.appendChild(el('div', 'wb-stream-subagent-item', `准备子代理：${title}`));
+          }
+          previewCard.appendChild(subList);
+        }
+
+        liveBody.appendChild(previewCard);
       }
       liveWrap.appendChild(liveBody);
       streamInner.appendChild(liveWrap);
+    } else if (
+      cp &&
+      ['WAIT_AI', 'PARSE', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS'].includes(cp.state) &&
+      !cp.pendingApproval &&
+      !cp.pendingOutboundText
+    ) {
+      const statusWrap = el('div', 'wb-live-status-row');
+      statusWrap.dataset.testid = 'wb-live-status';
+      const label =
+        cp.currentActivity ||
+        (cp.state === 'WAIT_AI'
+          ? `${livePlatformShort} 正在思考…`
+          : '正在执行本地操作…');
+      statusWrap.append(
+        el('span', 'wb-dot dot-running pulse'),
+        el('span', 'is-shimmer', label),
+      );
+      streamInner.appendChild(statusWrap);
     }
 
     // Never-Collapsed Inline Approval / Send-Confirm / Pause Decision Cards
@@ -1671,33 +2971,124 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       const card = el('div', 'wb-decision-card');
       card.dataset.testid = 'wb-inline-confirm-send';
       const targetName = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
-      card.append(
-        el('strong', undefined, `需要你确认 · 待发送下一轮至 ${targetName}`),
-        el('div', 'wb-muted', cp.currentActivity ?? cp.pauseReason ?? '本地工具已完成，等待确认发送。'),
-      );
-      const btns = el('div', 'wb-composer-left');
-      const sendBtn = el('button', 'wb-btn wb-btn-attention', `确认发送到 ${targetName} →`);
-      sendBtn.dataset.testid = 'wb-btn-confirm-send';
-      sendBtn.addEventListener('click', () => void controller.confirmSend());
-      const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止任务');
-      stopBtn.addEventListener('click', () => void controller.stop());
-      btns.append(sendBtn, stopBtn);
-      card.appendChild(btns);
+      if (isBoundConversationMismatch && boundConvKey) {
+        const boundShort = formatConvShort(boundConvKey);
+        card.append(
+          el(
+            'strong',
+            undefined,
+            viewingSubagent
+              ? `当前为子代理 @${viewingSubagent.subagentId} 会话 · 主任务待发结果已隔离`
+              : `当前不在绑定会话 · 待发送结果已暂存`,
+          ),
+          el(
+            'div',
+            'wb-muted',
+            cp.pauseReason ??
+              `为防止串话，本轮结果不会发送到当前页面 (${activeConvKey})。请先切回原绑定会话 (${boundConvKey})。`,
+          ),
+        );
+        const btns = el('div', 'wb-composer-left');
+        btns.style.flexWrap = 'wrap';
+        const returnBtn = el(
+          'button',
+          'wb-btn wb-btn-attention',
+          resumeInFlight ? '正在切回原会话...' : `切回原会话 (${boundShort}) 并继续 →`,
+        );
+        returnBtn.type = 'button';
+        returnBtn.disabled = resumeInFlight;
+        returnBtn.dataset.testid = 'wb-btn-resume';
+        returnBtn.addEventListener('click', () => void handleResumeClick(true));
+        btns.appendChild(returnBtn);
+        if (controller.resetSession) {
+          const resetBtn = el('button', 'wb-btn', '在此会话新建任务');
+          resetBtn.type = 'button';
+          resetBtn.dataset.testid = 'wb-btn-reset-to-current';
+          resetBtn.addEventListener('click', () => {
+            void controller
+              .resetSession!()
+              .then(() => showToast('已清空旧任务，可在当前会话发起新任务。'))
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          btns.appendChild(resetBtn);
+        }
+        const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止任务');
+        stopBtn.type = 'button';
+        stopBtn.addEventListener('click', () => {
+          void controller
+            .stop()
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        btns.appendChild(stopBtn);
+        card.appendChild(btns);
+      } else {
+        card.append(
+          el('strong', undefined, `需要你确认 · 待发送下一轮至 ${targetName}`),
+          el('div', 'wb-muted', cp.currentActivity ?? cp.pauseReason ?? '本地工具已完成，等待确认发送。'),
+        );
+        const btns = el('div', 'wb-composer-left');
+        btns.style.flexWrap = 'wrap';
+        const sendBtn = el('button', 'wb-btn wb-btn-attention', `确认发送到 ${targetName} →`);
+        sendBtn.type = 'button';
+        sendBtn.dataset.testid = 'wb-btn-confirm-send';
+        sendBtn.addEventListener('click', () => {
+          void controller
+            .confirmSend()
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        btns.appendChild(sendBtn);
+        if (!state?.preferences.autoSend) {
+          const sendAutoBtn = el('button', 'wb-btn wb-btn-primary', '发送并开启自动续轮 →');
+          sendAutoBtn.type = 'button';
+          sendAutoBtn.dataset.testid = 'wb-btn-confirm-send-auto';
+          sendAutoBtn.addEventListener('click', () => {
+            void controller
+              .confirmSend({ enableAutoSend: true })
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          btns.appendChild(sendAutoBtn);
+        }
+        const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止任务');
+        stopBtn.type = 'button';
+        stopBtn.addEventListener('click', () => {
+          void controller
+            .stop()
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        btns.appendChild(stopBtn);
+        card.appendChild(btns);
+      }
       streamInner.appendChild(card);
     } else if (cp?.state === 'PAUSED') {
       const card = el('div', 'wb-decision-card');
       card.dataset.testid = 'wb-inline-paused';
       const pausedHeadline = cp.aiQuestion
         ? 'AI 向你提问 · 需要决策'
-        : cp.platformBlockedPaused
-          ? '⚠ 当前模型通道触发限流或异常 · 可一键热备切换续跑'
-          : cp.driftPaused
-            ? '⚠ 协议漂移自动保护已暂停 · 可一键重置协议或切换通道'
-            : '任务已暂停 · 需要你介入';
+        : isBoundConversationMismatch
+          ? viewingSubagent
+            ? `当前正在查看子代理 @${viewingSubagent.subagentId} 会话 · 主任务已隔离暂停`
+            : '当前不在绑定会话 · 主任务已隔离暂停'
+          : cp.platformBlockedPaused
+            ? '⚠ 当前模型通道触发限流或异常 · 可一键热备切换续跑'
+            : cp.driftPaused
+              ? '⚠ 协议漂移自动保护已暂停 · 可一键重置协议或切换通道'
+              : '任务已暂停 · 需要你介入';
+      const hasUnsentDraftForRound = Boolean(
+        !isBoundConversationMismatch && state?.activeTabGemini?.hasUnsentCurrentRoundDraft,
+      );
       card.append(
         el('strong', undefined, pausedHeadline),
         el('div', 'wb-muted', cp.pauseReason ?? '请查看原因后决定是否继续。'),
       );
+      if (hasUnsentDraftForRound && !(cp.pauseReason ?? '').includes('输入框')) {
+        card.appendChild(
+          el(
+            'div',
+            'wb-muted',
+            `检测到第 ${cp.round} 轮消息仍停留在左侧输入框未发出，点击下方按钮将自动补发并恢复监听。`,
+          ),
+        );
+      }
       const btns = el('div', 'wb-composer-left');
       btns.style.flexWrap = 'wrap';
 
@@ -1706,7 +3097,46 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       const altPlatformLabel =
         altPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
 
-      if (cp.driftPaused && controller.sendProtocolReminder) {
+      if (isBoundConversationMismatch && boundConvKey) {
+        const boundShort = formatConvShort(boundConvKey);
+        const returnBtn = el(
+          'button',
+          'wb-btn wb-btn-attention',
+          resumeInFlight ? '正在切回原会话...' : `切回原会话 (${boundShort}) 并继续 →`,
+        );
+        returnBtn.type = 'button';
+        returnBtn.disabled = resumeInFlight;
+        returnBtn.dataset.testid = 'wb-btn-resume';
+        returnBtn.addEventListener('click', () => void handleResumeClick(true));
+        btns.appendChild(returnBtn);
+
+        if (viewingSubagent) {
+          const inspectSubBtn = el('button', 'wb-btn', `查看 @${viewingSubagent.subagentId} 轨迹`);
+          inspectSubBtn.type = 'button';
+          inspectSubBtn.addEventListener('click', () => {
+            showRight = true;
+            rightTab = 'fleet';
+            selectedSubagentId = viewingSubagent.subagentId;
+            render();
+          });
+          btns.appendChild(inspectSubBtn);
+        }
+
+        if (controller.resetSession) {
+          const resetBtn = el('button', 'wb-btn', '在此会话新建任务');
+          resetBtn.type = 'button';
+          resetBtn.dataset.testid = 'wb-btn-reset-to-current';
+          resetBtn.addEventListener('click', () => {
+            void controller
+              .resetSession!()
+              .then(() => showToast('已清空旧任务，可在当前会话发起新任务。'))
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          btns.appendChild(resetBtn);
+        }
+      }
+
+      if (cp.driftPaused && !isBoundConversationMismatch && controller.sendProtocolReminder) {
         const remindBtn = el('button', 'wb-btn wb-btn-attention', '一键发送完整协议重置 →');
         remindBtn.type = 'button';
         remindBtn.dataset.testid = 'wb-btn-protocol-reset';
@@ -1722,7 +3152,7 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       if (controller.failoverPlatform) {
         const failoverBtn = el(
           'button',
-          cp.platformBlockedPaused ? 'wb-btn wb-btn-attention' : 'wb-btn',
+          cp.platformBlockedPaused && !isBoundConversationMismatch ? 'wb-btn wb-btn-attention' : 'wb-btn',
           `一键切换至 ${altPlatformLabel} 续跑 →`,
         );
         failoverBtn.type = 'button';
@@ -1733,16 +3163,32 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         btns.appendChild(failoverBtn);
       }
 
-      const resumeBtn = el('button', 'wb-btn wb-btn-primary', '继续监听');
-      resumeBtn.type = 'button';
-      resumeBtn.addEventListener('click', () => void controller.resume());
+      if (!isBoundConversationMismatch) {
+        const resumeBtn = el(
+          'button',
+          hasUnsentDraftForRound ? 'wb-btn wb-btn-attention' : 'wb-btn wb-btn-primary',
+          resumeInFlight
+            ? hasUnsentDraftForRound
+              ? '正在补发...'
+              : '正在恢复...'
+            : hasUnsentDraftForRound
+              ? '补发输入框消息并继续 →'
+              : '继续监听',
+        );
+        resumeBtn.type = 'button';
+        resumeBtn.disabled = resumeInFlight;
+        resumeBtn.dataset.testid = 'wb-btn-resume';
+        resumeBtn.addEventListener('click', () => void handleResumeClick(false));
+        btns.appendChild(resumeBtn);
+      }
+
       const compactBtn = el('button', 'wb-btn', '生成 /compact 交接单');
       compactBtn.type = 'button';
       compactBtn.addEventListener('click', () => {
         draftText = '/compact';
         void handleSubmitComposer();
       });
-      btns.append(resumeBtn, compactBtn);
+      btns.appendChild(compactBtn);
       card.appendChild(btns);
       streamInner.appendChild(card);
     }
@@ -1758,10 +3204,14 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
         if (btn) btn.hidden = !showScrollBtn;
       }
     });
-    centerPane.appendChild(stream);
+    const streamWrap = el('div', 'wb-stream-wrap');
+    streamWrap.appendChild(stream);
 
-    const scrollBtn = el('button', 'wb-scroll-bottom-btn', '↓ 回到底部');
+    const scrollBtn = el('button', 'wb-scroll-bottom-btn');
     scrollBtn.type = 'button';
+    scrollBtn.title = '回到底部';
+    scrollBtn.setAttribute('aria-label', '回到底部');
+    scrollBtn.appendChild(createWorkbenchIcon('arrow-down', 'wb-svg-icon'));
     scrollBtn.hidden = !showScrollBtn;
     scrollBtn.addEventListener('click', () => {
       stickyBottom = true;
@@ -1769,7 +3219,8 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       stream.scrollTop = stream.scrollHeight;
       scrollBtn.hidden = true;
     });
-    centerPane.appendChild(scrollBtn);
+    streamWrap.appendChild(scrollBtn);
+    centerPane.appendChild(streamWrap);
 
     // Professional IME-Safe Composer
     const compWrap = el('div', 'wb-composer-wrap');
@@ -1829,10 +3280,19 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
       stopBtn.addEventListener('click', () => void controller.stop());
       compRight.appendChild(stopBtn);
     }
+    const selectedWsIdForContinue =
+      state?.preferences.selectedWorkspaceId ?? state?.workspaces[0]?.workspaceId ?? null;
+    const isContinuableThread = canContinueConversationThread({
+      checkpoint: cp,
+      isActiveRun,
+      hasContinueHandler: Boolean(controller.continueTask),
+      selectedWorkspaceId: selectedWsIdForContinue,
+      activeTab: state?.activeTabGemini,
+    });
     const submitBtn = el(
       'button',
       isActiveRun ? 'wb-btn wb-btn-attention' : 'wb-btn wb-btn-primary',
-      isActiveRun ? '插队纠偏 →' : '发送任务 →',
+      isActiveRun ? '插队纠偏 →' : isContinuableThread ? '继续对话 →' : '发送任务 →',
     );
     submitBtn.type = 'button';
     submitBtn.dataset.testid = 'wb-composer-submit';
@@ -2040,18 +3500,29 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
     }
 
     rightPane.appendChild(rBody);
-    layout.append(leftPane, centerPane, rightPane);
+    const leftResizer = createPaneResizer('left', layout, leftPane, rightPane);
+    const rightResizer = createPaneResizer('right', layout, rightPane, leftPane);
+    layout.append(leftPane, leftResizer, centerPane, rightResizer, rightPane);
     root.appendChild(layout);
+    applyPaneWidths(layout);
 
     if (toastMsg) {
       root.appendChild(el('div', 'wb-toast', toastMsg));
     }
 
-    // Restore Smart Sticky Scroll position
+    // Restore Smart Sticky Scroll position (and hide floating button if collapsing brought us to bottom)
     if (stickyBottom) {
       stream.scrollTop = stream.scrollHeight;
+      showScrollBtn = false;
+      scrollBtn.hidden = true;
     } else {
       stream.scrollTop = prevScrollTop;
+      const distAfter = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+      if (distAfter < 48) {
+        stickyBottom = true;
+        showScrollBtn = false;
+        scrollBtn.hidden = true;
+      }
     }
 
     // Restore active input focus & cursor if user was typing during live update
@@ -2073,11 +3544,28 @@ export function mountWorkbenchApp(root: HTMLElement, controller: WorkbenchContro
   }
 
   render();
+  loadPaneWidthsAsync((loaded) => {
+    if (hasLocalPaneWidthMutation || (wasConnected && !root.isConnected)) return;
+    savedPaneWidths = loaded;
+    const layout = root.querySelector<HTMLElement>('.wb-layout');
+    if (layout) {
+      applyPaneWidths(layout);
+    }
+  });
 
+  // Automatically keep split view focused on clean chat when switching into narrow iframe width
+  let prevInPageMode: InPageWorkbenchMode | undefined;
   return {
     updateState(next: BridgeDashboardState) {
       const hadNoSubagents = (state?.checkpoint?.subagents?.length ?? 0) === 0;
       const nowHasSubagents = (next.checkpoint?.subagents?.length ?? 0) > 0;
+      if (isEmbedded && next.inPageWorkbenchMode && next.inPageWorkbenchMode !== prevInPageMode) {
+        if (next.inPageWorkbenchMode === 'split' && window.innerWidth < 1080) {
+          showLeft = false;
+          showRight = false;
+        }
+        prevInPageMode = next.inPageWorkbenchMode;
+      }
       state = next;
       // Automatically switch right pane to Fleet Overview the first time subagents spin up!
       if (hadNoSubagents && nowHasSubagents && rightTab === 'diff' && (next.checkpoint?.modifiedFiles.length ?? 0) === 0) {

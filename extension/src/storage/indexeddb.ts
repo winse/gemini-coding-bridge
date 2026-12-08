@@ -1,6 +1,7 @@
 import { ConversationBinding } from '../adapter/types';
 import { PermissionMode, ToolPreviewInfo } from '../native/client';
 import { SubagentRoleName, ToolResultItem } from '../protocol/schemas';
+import { StreamingGcbPreview } from '../protocol/streaming-filter';
 import { WebModelPlatform } from './preferences';
 
 export type AgentStateName =
@@ -89,6 +90,7 @@ export interface SubagentSummaryRecord {
   worktreeApplied?: boolean;
   worktreeDiscarded?: boolean;
   workerTabId?: number;
+  conversationKey?: string;
   nativeConfirmationPending?: string | null;
   status: SubagentRunStatus;
   round: number;
@@ -145,6 +147,14 @@ export interface ChatMessage {
   round: number;
   timestampMs: number;
   parts: ChatMessagePart[];
+  /** True when this assistant text was preserved from a turn whose protocol envelope triggered drift recovery/error. */
+  isDriftRecoveryProse?: boolean;
+  /** Original GCB session ID that produced this message (preserved across multi-session merges). */
+  originSessionId?: string;
+  /** Original GCB round number within `originSessionId` (preserved across cumulative renumbering). */
+  originRound?: number;
+  /** Stable DOM message key when reconstructed/backfilled from the rendered page transcript. */
+  domMessageKey?: string;
 }
 
 export interface PendingApprovalEntry {
@@ -185,6 +195,7 @@ export interface TaskCheckpoint {
   modifiedFiles: string[];
   testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
   pauseReason: string | null;
+  routeMismatchPaused?: boolean;
   driftPaused?: boolean;
   platformBlockedPaused?: boolean;
   lastCompactionSavedPercent?: number;
@@ -202,8 +213,16 @@ export interface TaskCheckpoint {
   };
   streamingText?: string | null;
   streamingInFence?: boolean;
+  streamingPreview?: StreamingGcbPreview | null;
   nativeConfirmationPending?: string | null;
   steeringQueue?: string[];
+  waitBaselineCount?: number;
+  waitBaselineKey?: string | null;
+  lastProcessedTurnSignature?: string | null;
+  /** Session IDs from earlier split checkpoints already merged into this conversation checkpoint. */
+  mergedSessionIds?: string[];
+  /** False for pure pre-extension DOM-backfilled chats that have not received the GCB/1 tool prompt yet. */
+  protocolBootstrapped?: boolean;
   updatedAtMs: number;
 }
 
@@ -212,6 +231,17 @@ export interface CheckpointStore {
   loadLatestCheckpoint(): Promise<TaskCheckpoint | null>;
   loadCheckpoint(sessionId: string): Promise<TaskCheckpoint | null>;
   clearAll(): Promise<void>;
+  /** Optional: list all persisted checkpoints across conversations, newest first. */
+  listCheckpoints?(): Promise<TaskCheckpoint[]>;
+  /** Optional: list all persisted checkpoints bound to a specific non-new conversation, oldest first. */
+  loadCheckpointsForConversation?(
+    platform: WebModelPlatform,
+    conversationKey: string,
+  ): Promise<TaskCheckpoint[]>;
+  /** Optional: delete a single session checkpoint without clearing unrelated conversations. */
+  deleteCheckpoint?(sessionId: string): Promise<void>;
+  /** Optional: detach `__latest_session_id__` without wiping saved per-conversation history. */
+  clearLatestPointer?(): Promise<void>;
 }
 
 const DB_NAME = 'gcb_agent_db_v1';
@@ -274,6 +304,76 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
     });
     if (!latestId) return null;
     return this.loadCheckpoint(latestId);
+  }
+
+  async listCheckpoints(): Promise<TaskCheckpoint[]> {
+    const db = await this.openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const items: TaskCheckpoint[] = [];
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          items.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+          resolve(items);
+          return;
+        }
+        if (cursor.key !== META_KEY_LATEST) {
+          const val = cursor.value as Partial<TaskCheckpoint> | null | undefined;
+          if (val && typeof val === 'object' && typeof val.sessionId === 'string' && val.binding) {
+            items.push(val as TaskCheckpoint);
+          }
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB cursor read failed'));
+    });
+  }
+
+  async loadCheckpointsForConversation(
+    platform: WebModelPlatform,
+    conversationKey: string,
+  ): Promise<TaskCheckpoint[]> {
+    if (!conversationKey || conversationKey === 'conv:new') {
+      return [];
+    }
+    const all = await this.listCheckpoints();
+    return all
+      .filter(
+        (cp) =>
+          (cp.platform ?? 'gemini') === platform &&
+          cp.binding?.conversationKey === conversationKey,
+      )
+      .sort((a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0));
+  }
+
+  async deleteCheckpoint(sessionId: string): Promise<void> {
+    const db = await this.openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(sessionId);
+      const latestReq = store.get(META_KEY_LATEST);
+      latestReq.onsuccess = () => {
+        if (latestReq.result === sessionId) {
+          store.delete(META_KEY_LATEST);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+    });
+  }
+
+  async clearLatestPointer(): Promise<void> {
+    const db = await this.openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(META_KEY_LATEST);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB meta delete failed'));
+    });
   }
 
   async clearAll(): Promise<void> {

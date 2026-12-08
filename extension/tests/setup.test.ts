@@ -199,16 +199,49 @@ describe('One-Page Setup UI Component (DOM & XSS Safety)', () => {
     expect(codeBox.querySelector('img')).toBeNull();
     expect(codeBox.textContent).toContain('<img src=x onerror=alert(1)>');
 
+    // PowerShell tab: the .ps1 download action belongs to this tab only
+    expect(root.querySelector('[data-testid="btn-download-ps1"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="btn-copy-script"]')!.textContent).toContain(
+      '复制 PowerShell 脚本',
+    );
+
     // Switch to Agent mode -> reveals pre-approved command signatures box
     const agentCard = root.querySelector<HTMLButtonElement>('[data-testid="mode-option-agent"]')!;
     agentCard.click();
     expect(root.querySelector('[data-testid="input-agent-commands"]')).not.toBeNull();
 
-    // Switch script preview tabs (CLI & Manifest)
+    // Switch script preview tabs (CLI & Manifest) -> ps1 download must disappear, copy label must follow the tab
+    root.querySelector<HTMLButtonElement>('[data-testid="tab-cli"]')!.click();
+    expect(root.querySelector('[data-testid="btn-download-ps1"]')).toBeNull();
+    expect(root.querySelector('[data-testid="btn-copy-script"]')!.textContent).toContain(
+      '复制 CLI 单行命令',
+    );
+    expect(root.querySelector('[data-testid="generated-code-box"]')!.textContent).toContain(
+      `register --extension-id ${VALID_EXT_ID}`,
+    );
+
     root.querySelector<HTMLButtonElement>('[data-testid="tab-manifest"]')!.click();
+    expect(root.querySelector('[data-testid="btn-download-ps1"]')).toBeNull();
+    expect(root.querySelector('[data-testid="btn-copy-script"]')!.textContent).toContain(
+      '复制清单 JSON',
+    );
     expect(root.querySelector('[data-testid="generated-code-box"]')!.textContent).toContain(
       `"allowed_origins"`,
     );
+
+    // Step 2 is progressive: before the handshake only "1. 检测 Host 握手" is clickable
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-verify-handshake"]')!.disabled,
+    ).toBe(false);
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-setup-pick-workspace"]')!.disabled,
+    ).toBe(true);
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.disabled,
+    ).toBe(true);
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-and-open-gemini"]')!.disabled,
+    ).toBe(true);
 
     // Click live handshake verification -> all 4 steps become done!
     root.querySelector<HTMLButtonElement>('[data-testid="btn-verify-handshake"]')!.click();
@@ -218,11 +251,123 @@ describe('One-Page Setup UI Component (DOM & XSS Safety)', () => {
       expect(root.textContent).toContain('order-service');
     });
 
+    // Downstream buttons unlock only after the previous step succeeded
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-setup-pick-workspace"]')!.disabled,
+    ).toBe(false);
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.disabled,
+    ).toBe(false);
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-and-open-gemini"]')!.disabled,
+    ).toBe(false);
+
     // Save preferences
     root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.click();
     await vi.waitFor(() => {
       expect(savedPatch).toMatchObject({ mode: 'agent', autoSend: false });
     });
+
+    root.remove();
+  });
+
+  it('locks every step-2 button until the parameters are valid, then unlocks them one by one', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const baseState = (overrides: Partial<BridgeDashboardState> = {}): BridgeDashboardState => ({
+      hostConnected: false,
+      hostError: null,
+      hostInfo: null,
+      workspaces: [],
+      preferences: {
+        mode: 'edit',
+        autoSend: false,
+        selectedWorkspaceId: null,
+        agentAllowedCommands: [],
+      },
+      activeTabGemini: null,
+      checkpoint: null,
+      ...overrides,
+    });
+
+    const connectedNoWorkspace = baseState({
+      hostConnected: true,
+      hostInfo: {
+        hostName: NATIVE_HOST_ID,
+        hostVersion: '0.1.0',
+        protocolVersion: 1,
+        os: 'windows',
+        arch: 'x86_64',
+        maxFrameBytes: 972800,
+        capabilities: ['fs'],
+        privilegeNotice: 'Commands execute with current OS user privileges',
+      },
+    });
+
+    const connectedWithWorkspace = baseState({
+      hostConnected: true,
+      hostInfo: connectedNoWorkspace.hostInfo,
+      workspaces: [
+        {
+          workspaceId: 'ws_demo',
+          name: 'order-service',
+          displayHint: 'D:\\workspace\\order-service',
+          allowSendToGemini: true,
+          lastUsedAtMs: 1700000000000,
+        },
+      ],
+    });
+
+    const pickWorkspace = vi.fn(async () => connectedWithWorkspace);
+
+    mountSetupPageApp(root, {
+      // Invalid Extension ID -> step 2 of the chain ("参数已填妥") is not satisfied yet
+      detectedExtensionId: 'not-a-valid-id',
+      checkConnection: vi.fn(async () => connectedNoWorkspace),
+      pickWorkspace,
+      savePreferences: vi.fn(async () => connectedWithWorkspace),
+      openGeminiWeb: vi.fn(async () => undefined),
+    });
+
+    const btn = (id: string) => root.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
+
+    // Params invalid -> nothing in step 2 is clickable, and the reason is spelled out
+    expect(btn('btn-verify-handshake').disabled).toBe(true);
+    expect(btn('btn-setup-pick-workspace').disabled).toBe(true);
+    expect(btn('btn-save-preferences').disabled).toBe(true);
+    expect(btn('btn-save-and-open-gemini').disabled).toBe(true);
+    expect(btn('btn-copy-script').disabled).toBe(true);
+    expect(root.querySelector('[data-testid="form-error-list"]')!.textContent).toContain('32 位小写字母');
+    expect(root.querySelector('[data-testid="step-gate-hint"]')!.textContent).toContain('参数填妥');
+
+    // Fix the Extension ID -> only the handshake check unlocks
+    const extInput = root.querySelector<HTMLInputElement>('[data-testid="input-extension-id"]')!;
+    extInput.value = VALID_EXT_ID;
+    extInput.dispatchEvent(new Event('input'));
+    extInput.dispatchEvent(new Event('blur'));
+
+    expect(btn('btn-verify-handshake').disabled).toBe(false);
+    expect(btn('btn-setup-pick-workspace').disabled).toBe(true);
+    expect(btn('btn-save-preferences').disabled).toBe(true);
+    expect(root.querySelector('[data-testid="step-gate-hint"]')!.textContent).toContain('Host 握手');
+
+    // Handshake OK but no workspace yet -> only the picker unlocks
+    btn('btn-verify-handshake').click();
+    await vi.waitFor(() => {
+      expect(root.textContent).toContain('✓ 3. Host 已握手');
+    });
+    expect(btn('btn-setup-pick-workspace').disabled).toBe(false);
+    expect(btn('btn-save-preferences').disabled).toBe(true);
+    expect(root.querySelector('[data-testid="step-gate-hint"]')!.textContent).toContain('项目授权');
+
+    // Workspace authorized -> saving preferences finally unlocks
+    btn('btn-setup-pick-workspace').click();
+    await vi.waitFor(() => {
+      expect(pickWorkspace).toHaveBeenCalledTimes(1);
+      expect(btn('btn-save-preferences').disabled).toBe(false);
+    });
+    expect(root.textContent).toContain('✓ 4. 项目已授权');
 
     root.remove();
   });

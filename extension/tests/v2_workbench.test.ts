@@ -1,8 +1,23 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mountWorkbenchApp } from '../entrypoints/workbench/ui';
-import { AutonomousLoopGuard } from '../src/agent/loop-guard';
+import { AutonomousLoopGuard, isReadOnlyAnalysisTask } from '../src/agent/loop-guard';
 import { filterStreamingGcbFence } from '../src/protocol/streaming-filter';
 import { renderSafeMarkdown } from '../src/workbench/markdown';
+import {
+  buildProcessNarrativeUnits,
+  extractTurnArtifactLinks,
+  formatActivityGroupSummary,
+  formatSubagentInlineSummary,
+  groupChatTimelineSegments,
+  isLongUserPrompt,
+} from '../src/workbench/timeline';
+import {
+  MAX_LEFT_PANE_WIDTH_PX,
+  MIN_LEFT_PANE_WIDTH_PX,
+  MIN_RIGHT_PANE_WIDTH_PX,
+  resolveEffectivePaneWidths,
+  WORKBENCH_PANE_WIDTHS_STORAGE_KEY,
+} from '../src/workbench/pane-layout';
 
 describe('V2 Streaming GCB Fence Filter', () => {
   it('strips both unclosed streaming fences and completed fences while preserving clean prose', () => {
@@ -49,6 +64,152 @@ describe('V2 Autonomous Loop Guard (Doom-Loop, No-Progress & Verification Gate)'
     // Passed always allowed
     expect(new AutonomousLoopGuard().evaluateDoneGate(2, 'passed', true).allowDone).toBe(true);
   });
+
+  it('classifies read-only analysis tasks accurately without false-triggering on past-change references or suggestions', () => {
+    expect(isReadOnlyAnalysisTask('分析一下当前的代码库')).toBe(true);
+    expect(isReadOnlyAnalysisTask('审查最近修改的代码，检查潜在并发竞争或资源泄漏隐患')).toBe(true);
+    expect(isReadOnlyAnalysisTask('阅读后端模块并给出优化建议与重构方案')).toBe(true);
+    expect(isReadOnlyAnalysisTask('直接汇总当前已读取后端模块的问题与优化建议')).toBe(true);
+    expect(isReadOnlyAnalysisTask('Explain the adapter architecture and call chain')).toBe(true);
+    expect(isReadOnlyAnalysisTask('Review recent changes and summarize risks')).toBe(true);
+
+    expect(isReadOnlyAnalysisTask('分析并修复登录鉴权 bug')).toBe(false);
+    expect(isReadOnlyAnalysisTask('读取项目结构后重构 adapters 模块')).toBe(false);
+    expect(isReadOnlyAnalysisTask('Fix failing tests in src/calc.ts')).toBe(false);
+    expect(isReadOnlyAnalysisTask('新增导出 CSV 功能')).toBe(false);
+  });
+
+  it('allows continuous novel code reading in read-only context, soft-checks mutation tasks at 12 rounds, catches A-B re-read loops, and resets cleanly on user continue', () => {
+    // 1. Read-only analysis: 16 rounds of distinct files + distinct line ranges NEVER trip!
+    const roGuard = new AutonomousLoopGuard();
+    for (let i = 1; i <= 14; i += 1) {
+      const verdict = roGuard.recordToolBatch(
+        [{ id: `c${i}`, name: 'read_files', args: { files: [{ path: `src/mod_${i}.py` }] } }],
+        false,
+        [],
+        { readOnlyContext: true },
+      );
+      expect(verdict.tripped).toBe(false);
+    }
+    expect(
+      roGuard.recordToolBatch(
+        [{ id: 'r1', name: 'read_files', args: { files: [{ path: 'src/big.py', startLine: 1, endLine: 200 }] } }],
+        false,
+        [],
+        { readOnlyContext: true },
+      ).tripped,
+    ).toBe(false);
+    expect(
+      roGuard.recordToolBatch(
+        [{ id: 'r2', name: 'read_files', args: { files: [{ path: 'src/big.py', startLine: 201, endLine: 400 }] } }],
+        false,
+        [],
+        { readOnlyContext: true },
+      ).tripped,
+    ).toBe(false);
+
+    // 2. Real ping-pong re-read loop (A -> B -> A -> B ...) DOES trip `no_progress` at 6 stagnant rounds
+    for (let i = 0; i < 5; i += 1) {
+      const target = i % 2 === 0 ? 'src/mod_1.py' : 'src/mod_2.py';
+      expect(
+        roGuard.recordToolBatch(
+          [{ id: `dup${i}`, name: 'read_files', args: { files: [{ path: target }] } }],
+          false,
+          [],
+          { readOnlyContext: true },
+        ).tripped,
+      ).toBe(false);
+    }
+    const stagnantVerdict = roGuard.recordToolBatch(
+      [{ id: 'dup5', name: 'read_files', args: { files: [{ path: 'src/mod_2.py' }] } }],
+      false,
+      [],
+      { readOnlyContext: true },
+    );
+    expect(stagnantVerdict.tripped).toBe(true);
+    expect(stagnantVerdict.kind).toBe('no_progress');
+    expect(stagnantVerdict.reason).toContain('未获取到新的代码或检索进展');
+
+    // Empty searches also count as stagnant (never mask aimless searching)
+    const searchGuard = new AutonomousLoopGuard(3, 3, 3, 2, 12);
+    for (let i = 1; i <= 2; i += 1) {
+      expect(
+        searchGuard.recordToolBatch(
+          [{ id: `s${i}`, name: 'search', args: { query: `missing_${i}` } }],
+          false,
+          [],
+          { readOnlyContext: true, emptyResultCallIds: new Set([`s${i}`]) },
+        ).tripped,
+      ).toBe(false);
+    }
+    expect(
+      searchGuard.recordToolBatch(
+        [{ id: 's3', name: 'search', args: { query: 'missing_3' } }],
+        false,
+        [],
+        { readOnlyContext: true, emptyResultCallIds: new Set(['s3']) },
+      ).kind,
+    ).toBe('no_progress');
+
+    // 3. Mutation task: reading 11 distinct files does NOT interrupt at 6; soft check-in fires at 12;
+    // acknowledging user continue does NOT immediately re-trip on round 13!
+    const mutGuard = new AutonomousLoopGuard();
+    for (let i = 1; i <= 11; i += 1) {
+      expect(
+        mutGuard.recordToolBatch(
+          [{ id: `m${i}`, name: 'read_files', args: { files: [{ path: `pkg/f${i}.ts` }] } }],
+          false,
+          [],
+          { readOnlyContext: false },
+        ).tripped,
+      ).toBe(false);
+    }
+    const twelfth = mutGuard.recordToolBatch(
+      [{ id: 'm12', name: 'read_files', args: { files: [{ path: 'pkg/f12.ts' }] } }],
+      false,
+      [],
+      { readOnlyContext: false },
+    );
+    expect(twelfth.tripped).toBe(true);
+    expect(twelfth.kind).toBe('long_exploration');
+    expect(twelfth.reason).toContain('已连续阅读/探索 12 轮新代码');
+
+    mutGuard.acknowledgeUserContinue();
+    expect(
+      mutGuard.recordToolBatch(
+        [{ id: 'm13', name: 'read_files', args: { files: [{ path: 'pkg/f13.ts' }] } }],
+        false,
+        [],
+        { readOnlyContext: false },
+      ).tripped,
+    ).toBe(false);
+
+    // 4. Editing a file invalidates its prior read key and cached command keys
+    expect(
+      mutGuard.recordToolBatch(
+        [{ id: 'e1', name: 'edit_files', args: { edits: [{ path: 'pkg/f1.ts' }] } }],
+        true,
+        [],
+        { editedPaths: ['pkg/f1.ts'] },
+      ).tripped,
+    ).toBe(false);
+    // Re-reading edited pkg/f1.ts counts as novel progress (does not increment stagnantRounds)
+    for (let i = 0; i < 5; i += 1) {
+      const target = i % 2 === 0 ? 'pkg/f2.ts' : 'pkg/f3.ts';
+      mutGuard.recordToolBatch(
+        [{ id: `rdup${i}`, name: 'read_files', args: { files: [{ path: target }] } }],
+        false,
+        [],
+      );
+    }
+    expect(
+      mutGuard.recordToolBatch(
+        [{ id: 'rfresh', name: 'read_files', args: { files: [{ path: 'pkg/f1.ts' }] } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+  });
 });
 
 describe('V2 Pure Native DOM Safe Markdown Renderer (Zero XSS)', () => {
@@ -63,6 +224,388 @@ describe('V2 Pure Native DOM Safe Markdown Renderer (Zero XSS)', () => {
     expect(host.querySelector('.md-file-mention')?.textContent).toBe('@src/calc.ts');
     expect(host.querySelector('.md-code-lang')?.textContent).toBe('ts');
     expect(host.querySelector('code')?.textContent).toContain('add()');
+
+    // Supports h4-h6 headings cleanly without raw `#` leakage
+    const h4Host = document.createElement('div');
+    renderSafeMarkdown(h4Host, '#### 四级标题说明');
+    expect(h4Host.querySelector('h5.md-h3')?.textContent).toBe('四级标题说明');
+  });
+
+  it('collapses intermediate rounds into a toggleable summary once a turn completes, while keeping promoted drift reports expanded and active turns open', () => {
+    const baseTs = 1_700_000_000_000;
+    const fullReport =
+      'AgentVault 是一个面向 Windows 开发者的本地 AI Agent 存储优化与归档工具。\n\n## 1. 整体架构\n- 零强制第三方依赖，支持 Zstd 压缩与 FTS5 检索\n- 双入口 CLI 与 Web UI，便携单文件打包。';
+
+    const messages = [
+      // Turn 1: single-round completed turn (no intermediate rounds -> no collapse bar)
+      { id: 'u1', role: 'user' as const, round: 1, timestampMs: baseTs, parts: [{ kind: 'text' as const, text: 'hi' }] },
+      {
+        id: 'a1',
+        role: 'assistant' as const,
+        round: 1,
+        timestampMs: baseTs + 2000,
+        parts: [
+          { kind: 'text' as const, text: '你好！我已就绪。' },
+          { kind: 'walkthrough' as const, summary: '已回应问候', modifiedFiles: [], testStatus: 'not_run' as const, rounds: 1 },
+        ],
+      },
+      // Turn 2: multi-round completed turn with intermediate tools + subagents + promoted Round 14 report + Round 15 short receipt
+      { id: 'u2', role: 'user' as const, round: 2, timestampMs: baseTs + 10_000, parts: [{ kind: 'text' as const, text: '分析一下当前的代码库' }] },
+      {
+        id: 'a2',
+        role: 'assistant' as const,
+        round: 2,
+        timestampMs: baseTs + 15_000,
+        parts: [
+          { kind: 'text' as const, text: '先获取项目概览与目录结构。' },
+          {
+            kind: 'tool_chain' as const,
+            items: [
+              { id: 't1', toolName: 'project_info', summary: '项目概览', status: 'ok' as const },
+              { id: 't2', toolName: 'list_files', summary: '列出目录', status: 'ok' as const },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'a3',
+        role: 'assistant' as const,
+        round: 3,
+        timestampMs: baseTs + 30_000,
+        parts: [
+          { kind: 'text' as const, text: '派发 2 个子代理并行探索。' },
+          { kind: 'subagent_group' as const, mode: 'parallel' as const, subagentIds: ['sub_core', 'sub_app'] },
+        ],
+      },
+      {
+        id: 'a14',
+        role: 'assistant' as const,
+        round: 14,
+        timestampMs: baseTs + 180_000,
+        isDriftRecoveryProse: true,
+        parts: [{ kind: 'text' as const, text: fullReport }],
+      },
+      {
+        id: 'a15',
+        role: 'assistant' as const,
+        round: 15,
+        timestampMs: baseTs + 195_000,
+        parts: [
+          { kind: 'text' as const, text: '已完成 AgentVault 代码库分析（详见上一条回复中的架构拆解），以下补发本轮结束状态回执：' },
+          { kind: 'walkthrough' as const, summary: '已完成全库分析。', modifiedFiles: [], testStatus: 'not_run' as const, rounds: 15 },
+        ],
+      },
+    ];
+
+    const segs = groupChatTimelineSegments(messages);
+    expect(segs).toHaveLength(2);
+    expect(segs[0]?.intermediateMessages).toHaveLength(0);
+    expect(segs[1]?.completed).toBe(true);
+    expect(segs[1]?.intermediateMessages.map((m) => m.id)).toEqual(['a2', 'a3']);
+    expect(segs[1]?.finalMessages.map((m) => m.id)).toEqual(['a14', 'a15']);
+    expect(segs[1]?.summary.readToolCount).toBe(2);
+    expect(segs[1]?.summary.subagentCount).toBe(2);
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, {
+      openSetupPage: vi.fn(async () => undefined),
+      openActivityPage: vi.fn(async () => undefined),
+      focusGeminiTab: vi.fn(async () => undefined),
+      pickWorkspace: vi.fn(async () => undefined),
+      selectWorkspace: vi.fn(async () => undefined),
+      updatePreferences: vi.fn(async () => undefined),
+      startTask: vi.fn(async () => undefined),
+      enqueueSteering: vi.fn(async () => undefined),
+      confirmSend: vi.fn(async () => undefined),
+      decideApproval: vi.fn(async () => undefined),
+      pause: vi.fn(async () => undefined),
+      resume: vi.fn(async () => undefined),
+      stop: vi.fn(async () => undefined),
+      requestCompaction: vi.fn(async () => ''),
+      restoreLatestCheckpoint: vi.fn(async () => []),
+    });
+
+    ui.updateState({
+      hostConnected: true,
+      hostError: null,
+      hostInfo: null,
+      workspaces: [],
+      preferences: { mode: 'agent', autoSend: true, selectedWorkspaceId: 'ws-1', agentAllowedCommands: [] },
+      activeTabGemini: null,
+      checkpoint: {
+        sessionId: 's-fold',
+        projectName: 'AgentVault',
+        os: 'windows',
+        binding: { tabId: 1, documentId: 'd1', conversationKey: 'conv:1', workspaceId: 'ws-1' },
+        mode: 'agent',
+        autoSend: true,
+        state: 'COMPLETED',
+        round: 15,
+        maxRounds: 30,
+        requestId: 'r15',
+        pendingOutboundText: null,
+        pendingNextRequestId: null,
+        pendingNextRound: null,
+        pendingApproval: null,
+        activeJobId: null,
+        operations: [],
+        recentSummary: '已完成',
+        modifiedFiles: [],
+        testStatus: 'not_run',
+        pauseReason: null,
+        aiQuestion: null,
+        finalSummary: '已完成全库分析。',
+        logs: [],
+        messages,
+        updatedAtMs: baseTs + 195_000,
+      },
+    });
+
+    // Only Turn 2 renders a collapsed process group; Turn 1 direct reply has ZERO status banner or redundant walkthrough card!
+    const toggles = root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-process-toggle"]');
+    expect(toggles).toHaveLength(1);
+    expect(toggles[0]!.getAttribute('aria-expanded')).toBe('false');
+    expect(toggles[0]!.textContent).toContain('已耗时 3m 5s');
+    expect(toggles[0]!.textContent).toContain('2 轮');
+    expect(toggles[0]!.textContent).toContain('探索 2 项');
+    expect(toggles[0]!.textContent).toContain('子代理 2 个');
+    expect(root.querySelector('[data-testid="wb-process-direct-summary"]')).toBeNull();
+    expect(root.querySelector('[data-testid="wb-walkthrough-card"]')).toBeNull();
+    expect(root.querySelector('[data-testid="wb-process-steps"]')).toBeNull();
+    expect(root.querySelector('[data-testid="wb-tool-chain"]')).toBeNull();
+
+    // Promoted Round 14 full report is visible, short redundant receipt is omitted, and noisy round headers are gone!
+    const streamText = root.querySelector('[data-testid="wb-chat-stream"]')!.textContent!;
+    expect(streamText).toContain('零强制第三方依赖，支持 Zstd 压缩与 FTS5 检索');
+    expect(streamText).not.toContain('以下补发本轮结束状态回执');
+    expect(streamText).not.toContain('已完成 · 直接回复');
+
+    // Clicking toggle expands the flat interleaved narrative (commentary <-> grouped activity <-> subagent inline line)
+    toggles[0]!.click();
+    expect(root.querySelector('[data-testid="wb-process-toggle"]')?.getAttribute('aria-expanded')).toBe('true');
+    expect(root.querySelector('[data-testid="wb-process-steps"]')?.textContent).toContain('先获取项目概览与目录结构');
+    expect(root.querySelector('[data-testid="wb-tool-chain"]')?.textContent).toContain('已探索 2 项');
+    expect(root.querySelector('[data-testid="wb-subagent-group"]')?.textContent).toContain('sub_core 和 sub_app');
+
+    // Clicking again collapses back
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-process-toggle"]')!.click();
+    expect(root.querySelector('[data-testid="wb-process-steps"]')).toBeNull();
+
+    root.remove();
+  });
+
+  it('coalesces consecutive cross-round tool calls, truncates long user prompts, renders compact subagent names, and links turn artifacts', () => {
+    const baseTs = 1_700_000_000_000;
+    const longPrompt =
+      '继续完成 S11，从已封存的记录 284 接手。C 盘原归档可能已经清理，重新构建所需归档。先读本地约定，核对两份封存副本与下一个可用记录号。每个实验产物都需要完整校验 SHA-256 摘要、核验离线加载来源与 10 项拒绝用例，并补齐清理回执。';
+    expect(isLongUserPrompt('hi')).toBe(false);
+    expect(isLongUserPrompt('分析一下当前代码库')).toBe(false);
+    expect(isLongUserPrompt(longPrompt)).toBe(true);
+    expect(isLongUserPrompt('第一行\n第二行\n第三行\n第四行')).toBe(true);
+
+    const intermediate = [
+      {
+        id: 'm1',
+        role: 'assistant' as const,
+        round: 1,
+        timestampMs: baseTs + 1000,
+        parts: [
+          { kind: 'text' as const, text: '先检查环境并读取目录。' },
+          {
+            kind: 'tool_card' as const,
+            item: {
+              id: 'c1',
+              logId: 'log-cmd-1',
+              toolName: 'run_command',
+              summary: '执行命令 Get-Location',
+              commandLine: 'Get-Location; Get-ChildItem -Force',
+              status: 'ok' as const,
+              durationMs: 40,
+            },
+          },
+        ],
+      },
+      {
+        id: 'm2',
+        role: 'assistant' as const,
+        round: 2,
+        timestampMs: baseTs + 2000,
+        parts: [
+          {
+            kind: 'tool_card' as const,
+            item: {
+              id: 'c2',
+              logId: 'log-cmd-2',
+              toolName: 'run_command',
+              summary: '执行命令 rg --files',
+              commandLine: 'rg --files -g AGENTS.md',
+              status: 'ok' as const,
+              durationMs: 55,
+            },
+          },
+        ],
+      },
+      {
+        id: 'm3',
+        role: 'assistant' as const,
+        round: 3,
+        timestampMs: baseTs + 3000,
+        parts: [
+          { kind: 'text' as const, text: '目录已核验完成，继续核对归档。' },
+          {
+            kind: 'tool_card' as const,
+            item: {
+              id: 'c3',
+              toolName: 'edit_files',
+              summary: '写入修改：src/a/index.ts',
+              targetPaths: ['src/a/index.ts'],
+              status: 'ok' as const,
+              durationMs: 12,
+            },
+          },
+        ],
+      },
+    ];
+
+    const units = buildProcessNarrativeUnits(intermediate);
+    expect(units.map((u) => u.kind)).toEqual([
+      'commentary',
+      'activity_group',
+      'commentary',
+      'activity_group',
+    ]);
+    const cmdGroup = units[1]!;
+    expect(cmdGroup.kind).toBe('activity_group');
+    if (cmdGroup.kind === 'activity_group') {
+      expect(cmdGroup.items).toHaveLength(2);
+      expect(formatActivityGroupSummary(cmdGroup.items).label).toBe('已执行 2 条命令');
+    }
+
+    const subSummary = formatSubagentInlineSummary(
+      ['s1', 's2', 's3'],
+      [
+        { subagentId: 's1', role: 'explore', title: 'Handoff', status: 'completed', startedAtMs: 0, finishedAtMs: 1000 } as never,
+        { subagentId: 's2', role: 'coder', title: 'Preview', status: 'completed', startedAtMs: 0, finishedAtMs: 1200 } as never,
+        { subagentId: 's3', role: 'verifier', title: 'Cache', status: 'completed', startedAtMs: 0, finishedAtMs: 1500 } as never,
+      ],
+    );
+    expect(subSummary.label).toBe('Handoff、Preview 和 Cache 已完成');
+
+    const fullMsgs = [
+      { id: 'u-long', role: 'user' as const, round: 1, timestampMs: baseTs, parts: [{ kind: 'text' as const, text: longPrompt }] },
+      ...intermediate,
+      {
+        id: 'm-final',
+        role: 'assistant' as const,
+        round: 4,
+        timestampMs: baseTs + 65_000,
+        parts: [
+          { kind: 'text' as const, text: '已封存记录 285，两份副本校验一致。' },
+          {
+            kind: 'walkthrough' as const,
+            summary: '完成归档',
+            modifiedFiles: ['src/a/index.ts', 'src/b/index.ts', 'outputs/receipt.json'],
+            testStatus: 'passed' as const,
+            rounds: 4,
+          },
+        ],
+      },
+    ];
+    const segs = groupChatTimelineSegments(fullMsgs);
+    const artifacts = extractTurnArtifactLinks(segs[0]!);
+    expect(artifacts).toEqual([
+      { path: 'src/a/index.ts', label: 'a/index.ts', icon: 'code' },
+      { path: 'src/b/index.ts', label: 'b/index.ts', icon: 'code' },
+      { path: 'outputs/receipt.json', label: 'receipt.json', icon: 'json' },
+    ]);
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, {
+      openSetupPage: vi.fn(async () => undefined),
+      openActivityPage: vi.fn(async () => undefined),
+      focusGeminiTab: vi.fn(async () => undefined),
+      pickWorkspace: vi.fn(async () => undefined),
+      selectWorkspace: vi.fn(async () => undefined),
+      updatePreferences: vi.fn(async () => undefined),
+      startTask: vi.fn(async () => undefined),
+      enqueueSteering: vi.fn(async () => undefined),
+      confirmSend: vi.fn(async () => undefined),
+      decideApproval: vi.fn(async () => undefined),
+      pause: vi.fn(async () => undefined),
+      resume: vi.fn(async () => undefined),
+      stop: vi.fn(async () => undefined),
+      requestCompaction: vi.fn(async () => ''),
+      restoreLatestCheckpoint: vi.fn(async () => []),
+    });
+    ui.updateState({
+      hostConnected: true,
+      hostError: null,
+      hostInfo: null,
+      workspaces: [],
+      preferences: { mode: 'agent', autoSend: true, selectedWorkspaceId: 'ws-1', agentAllowedCommands: [] },
+      activeTabGemini: null,
+      checkpoint: {
+        sessionId: 's-codex',
+        projectName: 'CodexStyle',
+        os: 'windows',
+        binding: { tabId: 1, documentId: 'd1', conversationKey: 'conv:c', workspaceId: 'ws-1' },
+        mode: 'agent',
+        autoSend: true,
+        state: 'COMPLETED',
+        round: 4,
+        maxRounds: 30,
+        requestId: 'r4',
+        pendingOutboundText: null,
+        pendingNextRequestId: null,
+        pendingNextRound: null,
+        pendingApproval: null,
+        activeJobId: null,
+        operations: [],
+        recentSummary: '完成',
+        modifiedFiles: ['src/a/index.ts', 'src/b/index.ts', 'outputs/receipt.json'],
+        testStatus: 'passed',
+        pauseReason: null,
+        aiQuestion: null,
+        finalSummary: '完成归档',
+        logs: [
+          { id: 'log-info', timestampMs: baseTs + 500, round: 1, kind: 'info', summary: 'session started' },
+          { id: 'log-cmd-1', timestampMs: baseTs + 1000, round: 1, kind: 'tool', toolName: 'run_command', commandLine: 'Get-Location; Get-ChildItem -Force', summary: 'cmd1', stdout: 'FIRST_CMD_OUT' },
+          { id: 'log-cmd-2', timestampMs: baseTs + 2000, round: 2, kind: 'tool', toolName: 'run_command', commandLine: 'rg --files -g AGENTS.md', summary: 'cmd2', stdout: 'SECOND_CMD_OUT' },
+        ],
+        messages: fullMsgs,
+        updatedAtMs: baseTs + 65_000,
+      },
+    });
+
+    // Long user prompt starts clamped with toggle button
+    const userToggle = root.querySelector<HTMLButtonElement>('[data-testid="wb-user-msg-toggle"]')!;
+    expect(userToggle.textContent).toContain('展开更多');
+    expect(root.querySelector('.wb-user-bubble-content.is-clamped')).not.toBeNull();
+    userToggle.click();
+    expect(root.querySelector('[data-testid="wb-user-msg-toggle"]')?.textContent).toContain('收起');
+    expect(root.querySelector('.wb-user-bubble-content.is-clamped')).toBeNull();
+
+    // Artifact footer shows disambiguated links + inline passed verification status
+    const artBar = root.querySelector('[data-testid="wb-artifact-links"]')!;
+    expect(artBar.textContent).toContain('a/index.ts');
+    expect(artBar.textContent).toContain('b/index.ts');
+    expect(artBar.textContent).toContain('receipt.json');
+    expect(artBar.textContent).toContain('测试已通过');
+
+    // Expand process -> expand merged commands -> click FIRST command -> opens exact stdout despite info log!
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-process-toggle"]')!.click();
+    const actHead = root.querySelector<HTMLButtonElement>('[data-testid="wb-activity-group"] .wb-chain-toggle')!;
+    expect(actHead.textContent).toContain('已执行 2 条命令');
+    actHead.click();
+    const cmdRows = root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-tool-card-run_command"]');
+    expect(cmdRows).toHaveLength(2);
+    expect(cmdRows[0]!.textContent).toContain('Get-Location; Get-ChildItem -Force');
+    cmdRows[0]!.click();
+    expect(root.querySelector('[data-testid="wb-right-body"]')?.textContent).toContain('FIRST_CMD_OUT');
+
+    root.remove();
   });
 });
 
@@ -216,5 +759,143 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
     });
 
     root.remove();
+  });
+
+  it('supports dragging left and right pane dividers, clamping, mid-drag state deferral, double-click reset, keyboard adjust, and persistence', async () => {
+    window.localStorage.removeItem(WORKBENCH_PANE_WIDTHS_STORAGE_KEY);
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1400 });
+
+    const makePointer = (type: string, clientX: number, pointerId = 1, button = 0): Event => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, button });
+      Object.defineProperty(ev, 'pointerId', { value: pointerId });
+      return ev;
+    };
+
+    const makeController = () => ({
+      openSetupPage: vi.fn(async () => undefined),
+      openActivityPage: vi.fn(async () => undefined),
+      focusGeminiTab: vi.fn(async () => undefined),
+      pickWorkspace: vi.fn(async () => undefined),
+      selectWorkspace: vi.fn(async () => undefined),
+      updatePreferences: vi.fn(async () => undefined),
+      startTask: vi.fn(async () => undefined),
+      enqueueSteering: vi.fn(async () => undefined),
+      confirmSend: vi.fn(async () => undefined),
+      decideApproval: vi.fn(async () => undefined),
+      pause: vi.fn(async () => undefined),
+      resume: vi.fn(async () => undefined),
+      stop: vi.fn(async () => undefined),
+      requestCompaction: vi.fn(async () => ''),
+      restoreLatestCheckpoint: vi.fn(async () => []),
+    });
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    try {
+      const ui = mountWorkbenchApp(root, makeController());
+      const layout = root.querySelector<HTMLElement>('.wb-layout')!;
+      const leftResizer = root.querySelector<HTMLElement>('[data-testid="wb-resizer-left"]')!;
+      const rightResizer = root.querySelector<HTMLElement>('[data-testid="wb-resizer-right"]')!;
+
+      expect(leftResizer.getAttribute('role')).toBe('separator');
+      expect(rightResizer.getAttribute('role')).toBe('separator');
+      expect(layout.style.getPropertyValue('--wb-left-width')).toBe('');
+      expect(layout.style.getPropertyValue('--wb-right-width')).toBe('');
+
+      // Drag left divider +92px (248 -> 340); live updateState mid-drag must be deferred without losing handle
+      leftResizer.dispatchEvent(makePointer('pointerdown', 248));
+      expect(layout.classList.contains('is-resizing')).toBe(true);
+      expect(leftResizer.classList.contains('dragging')).toBe(true);
+
+      ui.updateState({
+        hostConnected: true,
+        hostError: null,
+        hostInfo: null,
+        workspaces: [],
+        preferences: { mode: 'edit', autoSend: false, selectedWorkspaceId: null, agentAllowedCommands: [] },
+        activeTabGemini: null,
+        checkpoint: null,
+      });
+      // Still same DOM node during drag
+      expect(root.querySelector('[data-testid="wb-resizer-left"]')).toBe(leftResizer);
+
+      window.dispatchEvent(makePointer('pointermove', 340));
+      expect(layout.style.getPropertyValue('--wb-left-width')).toBe('340px');
+      expect(leftResizer.getAttribute('aria-valuenow')).toBe('340');
+
+      // Clamp to MAX_LEFT_PANE_WIDTH_PX
+      window.dispatchEvent(makePointer('pointermove', 900));
+      expect(layout.style.getPropertyValue('--wb-left-width')).toBe(`${MAX_LEFT_PANE_WIDTH_PX}px`);
+
+      // Drag back to 320px and release -> flushes deferred render and persists
+      window.dispatchEvent(makePointer('pointermove', 320));
+      window.dispatchEvent(makePointer('pointerup', 320));
+
+      const afterFlushLayout = root.querySelector<HTMLElement>('.wb-layout')!;
+      expect(afterFlushLayout.classList.contains('is-resizing')).toBe(false);
+      expect(afterFlushLayout.style.getPropertyValue('--wb-left-width')).toBe('320px');
+      expect(afterFlushLayout.textContent).toContain('Rust Host 已连接');
+
+      // Drag right divider left by 104px (396 -> 500)
+      const rightResizer2 = root.querySelector<HTMLElement>('[data-testid="wb-resizer-right"]')!;
+      rightResizer2.dispatchEvent(makePointer('pointerdown', 1004));
+      window.dispatchEvent(makePointer('pointermove', 900));
+      expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe('500px');
+
+      // Clamp right divider to MIN_RIGHT_PANE_WIDTH_PX when dragged far right
+      window.dispatchEvent(makePointer('pointermove', 1390));
+      expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe(
+        `${MIN_RIGHT_PANE_WIDTH_PX}px`,
+      );
+
+      window.dispatchEvent(makePointer('pointermove', 920));
+      window.dispatchEvent(makePointer('pointerup', 920));
+      expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe('480px');
+
+      // Persisted values survive remount
+      const root2 = document.createElement('div');
+      document.body.appendChild(root2);
+      mountWorkbenchApp(root2, makeController());
+      const layout2 = root2.querySelector<HTMLElement>('.wb-layout')!;
+      expect(layout2.style.getPropertyValue('--wb-left-width')).toBe('320px');
+      expect(layout2.style.getPropertyValue('--wb-right-width')).toBe('480px');
+
+      // Keyboard adjustment on right divider (ArrowLeft widens right pane by 16px, Shift by 48px)
+      const rightResizerMounted = root2.querySelector<HTMLElement>('[data-testid="wb-resizer-right"]')!;
+      rightResizerMounted.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true }));
+      expect(layout2.style.getPropertyValue('--wb-right-width')).toBe('528px');
+
+      // Double-click resets each divider independently back to responsive defaults
+      const leftResizerMounted = root2.querySelector<HTMLElement>('[data-testid="wb-resizer-left"]')!;
+      leftResizerMounted.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      expect(layout2.style.getPropertyValue('--wb-left-width')).toBe('');
+      expect(layout2.style.getPropertyValue('--wb-right-width')).toBe('528px');
+
+      rightResizerMounted.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      expect(layout2.style.getPropertyValue('--wb-right-width')).toBe('');
+      expect(window.localStorage.getItem(WORKBENCH_PANE_WIDTHS_STORAGE_KEY)).toBeNull();
+      root2.remove();
+
+      // Responsive clamping keeps center >= 320px on narrow viewport while keeping min bounds
+      const narrowed = resolveEffectivePaneWidths(
+        { leftWidthPx: 420, rightWidthPx: 620 },
+        { containerWidth: 1000, viewportWidth: 1000, showLeft: true, showRight: true },
+      );
+      expect(narrowed.leftPx).toBeGreaterThanOrEqual(MIN_LEFT_PANE_WIDTH_PX);
+      expect(narrowed.rightPx).toBeGreaterThanOrEqual(MIN_RIGHT_PANE_WIDTH_PX);
+      expect(narrowed.leftPx + narrowed.rightPx).toBeLessThanOrEqual(1000 - 320);
+      expect(narrowed.leftWasShrunk).toBe(true);
+      expect(narrowed.rightWasShrunk).toBe(true);
+    } finally {
+      window.localStorage.removeItem(WORKBENCH_PANE_WIDTHS_STORAGE_KEY);
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: prevInnerWidth,
+      });
+      root.remove();
+    }
   });
 });

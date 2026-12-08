@@ -1,5 +1,6 @@
 import {
   BridgeDashboardState,
+  InPageWorkbenchMode,
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
@@ -20,18 +21,39 @@ function bootstrapWorkbench(): void {
   const root = document.getElementById('workbench-app');
   if (!root) return;
 
-  const port = chrome.runtime.connect({ name: SIDEPANEL_PORT_NAME });
+  const searchParams = new URLSearchParams(window.location.search);
+  const embedded = searchParams.get('embedded') === '1';
 
-  const app = mountWorkbenchApp(root, {
-    async openSetupPage() {
-      await sendAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
-    },
-    async openActivityPage() {
-      await sendAction({ channel: 'gcb:ui-action', action: 'openActivityPage' });
-    },
-    async focusGeminiTab(tabId?: number, platform?: WebModelPlatform) {
-      await sendAction({ channel: 'gcb:ui-action', action: 'focusGeminiTab', tabId, platform });
-    },
+  const app = mountWorkbenchApp(
+    root,
+    {
+      async openSetupPage() {
+        await sendAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
+      },
+      async openActivityPage() {
+        await sendAction({ channel: 'gcb:ui-action', action: 'openActivityPage' });
+      },
+      async focusGeminiTab(tabId?: number, platform?: WebModelPlatform) {
+        const r = await sendAction({
+          channel: 'gcb:ui-action',
+          action: 'focusGeminiTab',
+          tabId,
+          platform,
+        });
+        if (r.state) app.updateState(r.state);
+      },
+      async setInPageWorkbenchMode(mode: InPageWorkbenchMode | 'toggle') {
+        const r = await sendAction({
+          channel: 'gcb:ui-action',
+          action: 'setInPageWorkbenchMode',
+          mode,
+        });
+        if (r.state) app.updateState(r.state);
+      },
+      async bindCurrentTab() {
+        const r = await sendAction({ channel: 'gcb:ui-action', action: 'bindCurrentTab' });
+        if (r.state) app.updateState(r.state);
+      },
     async failoverPlatform(targetPlatform: WebModelPlatform) {
       const r = await sendAction({
         channel: 'gcb:ui-action',
@@ -108,6 +130,29 @@ function bootstrapWorkbench(): void {
       });
       if (r.state) app.updateState(r.state);
     },
+    async continueTask(userMessage, sendImmediately) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'continueTask',
+        userMessage,
+        sendImmediately,
+      });
+      if (r.state) app.updateState(r.state);
+    },
+    async resetSession() {
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'resetSession' });
+      if (r.state) app.updateState(r.state);
+    },
+    async switchConversation(params) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'switchConversation',
+        platform: params.platform,
+        conversationKey: params.conversationKey,
+        route: params.route,
+      });
+      if (r.state) app.updateState(r.state);
+    },
     async enqueueSteering(instruction) {
       const r = await sendAction({
         channel: 'gcb:ui-action',
@@ -162,8 +207,12 @@ function bootstrapWorkbench(): void {
       });
       if (r.state) app.updateState(r.state);
     },
-    async confirmSend() {
-      const r = await sendAction({ channel: 'gcb:ui-action', action: 'confirmSend' });
+    async confirmSend(opts?: { enableAutoSend?: boolean }) {
+      const r = await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'confirmSend',
+        enableAutoSend: opts?.enableAutoSend,
+      });
       if (r.state) app.updateState(r.state);
     },
     async decideApproval(decision) {
@@ -205,23 +254,79 @@ function bootstrapWorkbench(): void {
       if (r.state) app.updateState(r.state);
       return r.restoredFiles;
     },
-  });
+    },
+    { embedded },
+  );
 
-  port.onMessage.addListener((raw: unknown) => {
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      (raw as { channel?: string }).channel === 'gcb:dashboard-state'
-    ) {
-      app.updateState((raw as { state: BridgeDashboardState }).state);
+  let reconnectDelayMs = 400;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const syncStateNow = () => {
+    void sendAction({ channel: 'gcb:ui-action', action: 'getState' })
+      .then((r) => {
+        if (r.state) app.updateState(r.state);
+      })
+      .catch(() => undefined);
+  };
+
+  const connectPort = () => {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    let port: chrome.runtime.Port;
+    try {
+      port = chrome.runtime.connect({ name: SIDEPANEL_PORT_NAME });
+    } catch {
+      reconnectTimer = setTimeout(connectPort, reconnectDelayMs);
+      reconnectDelayMs = Math.min(3000, Math.round(reconnectDelayMs * 1.6));
+      return;
+    }
+
+    reconnectDelayMs = 400;
+    port.onMessage.addListener((raw: unknown) => {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        (raw as { channel?: string }).channel === 'gcb:dashboard-state'
+      ) {
+        app.updateState((raw as { state: BridgeDashboardState }).state);
+      }
+    });
+
+    pingTimer = setInterval(() => {
+      try {
+        port.postMessage({ channel: 'gcb:ping' });
+      } catch {
+        // Handled by onDisconnect
+      }
+    }, 20_000);
+
+    port.onDisconnect.addListener(() => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectPort();
+      }, reconnectDelayMs);
+      reconnectDelayMs = Math.min(3000, Math.round(reconnectDelayMs * 1.6));
+    });
+
+    syncStateNow();
+  };
+
+  window.addEventListener('focus', syncStateNow);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      syncStateNow();
     }
   });
 
-  void sendAction({ channel: 'gcb:ui-action', action: 'getState' })
-    .then((r) => {
-      if (r.state) app.updateState(r.state);
-    })
-    .catch(() => undefined);
+  connectPort();
 }
 
 bootstrapWorkbench();

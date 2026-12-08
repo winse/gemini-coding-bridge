@@ -15,3 +15,9 @@ test-results/
 *.log
 .DS_Store
 Thumbs.db
+
+# Vitest cache
+.vite/
+
+# WorkBuddy local workspace data
+.workbuddy/

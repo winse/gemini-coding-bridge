@@ -1,4 +1,10 @@
-import { AdapterEvent, ConversationBinding, PlatformAdapter } from '../adapter/types';
+import {
+  AdapterEvent,
+  ConversationBinding,
+  ConversationSnapshot,
+  ConversationTranscript,
+  PlatformAdapter,
+} from '../adapter/types';
 import { PermissionMode, ToolClient, ToolPreviewInfo } from '../native/client';
 import { extractCommandLineFromArgs, extractTargetPathsFromArgs } from '../activity/model';
 import { describeToolCallActivity } from '../sidepanel/feedback-model';
@@ -6,11 +12,16 @@ import { NativeRpcError } from '../native/transport';
 import { diagnoseProtocolDrift } from '../protocol/drift-detector';
 import { encodeResultsEnvelope } from '../protocol/encoder';
 import { parseGcbMessage } from '../protocol/parser';
-import { filterStreamingGcbFence } from '../protocol/streaming-filter';
+import {
+  extractStreamingGcbPreview,
+  filterStreamingGcbFence,
+  stripRenderedGcbBlocks,
+} from '../protocol/streaming-filter';
 import {
   buildInitialTaskPrompt,
   buildProtocolReminderPrompt,
   buildSubagentTaskPrompt,
+  isLikelyModelRefusal,
 } from '../protocol/prompt';
 import { McpCatalogRegistry } from '../mcp/catalog';
 import {
@@ -29,6 +40,7 @@ import {
 } from '../protocol/schemas';
 import {
   ActivityLogEntry,
+  AgentStateName,
   ChatMessage,
   ChatMessagePart,
   CheckpointStore,
@@ -38,6 +50,10 @@ import {
   ToolCallCardItem,
   TrackedOperation,
 } from '../storage/indexeddb';
+import {
+  mergeConversationCheckpoints,
+  reconcileCheckpointWithDomTranscript,
+} from '../storage/history-sync';
 import { WebModelPlatform } from '../storage/preferences';
 import {
   computeOperationId,
@@ -47,7 +63,7 @@ import {
   FailureRepeatTracker,
   READ_ONLY_CONCURRENCY,
 } from './turn-gate';
-import { AutonomousLoopGuard } from './loop-guard';
+import { AutonomousLoopGuard, isReadOnlyAnalysisTask } from './loop-guard';
 import { BackgroundJobReactor } from './job-reactor';
 import { DriftRecoveryBudget } from './recovery-budget';
 import { WorkerPoolStatus } from '../subagent/tab-pool';
@@ -85,10 +101,54 @@ export interface SubagentOrchestratorDelegate {
 export interface AgentRuntimeConfig {
   maxRounds?: number;
   aiTimeoutMs?: number;
+  aiPollIntervalMs?: number;
   jobPollIntervalMs?: number;
   enforceVerificationBeforeDone?: boolean;
   subagentContext?: SubagentRuntimeContext;
   mcpCatalog?: McpCatalogRegistry;
+}
+
+export interface ContinueConversationInput {
+  userMessage: string;
+  mode?: PermissionMode;
+  autoSend?: boolean;
+  agentAllowedCommands?: string[];
+  tabId?: number;
+  workspaceId?: string;
+  sendImmediately?: boolean;
+}
+
+export interface SyncConversationHistoryInput {
+  platform: WebModelPlatform;
+  conversationKey: string;
+  tabId: number;
+  documentId: string;
+  route?: string;
+  workspaceId: string;
+  projectName?: string;
+  os?: string;
+  mode?: PermissionMode;
+  autoSend?: boolean;
+  agentAllowedCommands?: string[];
+  transcript?: ConversationTranscript | null;
+  /** True only when the user explicitly clicks another thread in the sidebar. */
+  allowSwitchFromPaused?: boolean;
+}
+
+const ACTIVE_AGENT_STATES: ReadonlySet<AgentStateName> = new Set([
+  'BINDING',
+  'WAIT_AI',
+  'PARSE',
+  'APPROVAL',
+  'EXECUTE',
+  'WAIT_SUBAGENTS',
+  'WAIT_JOBS',
+  'CHECKPOINT',
+  'SEND_RESULT',
+]);
+
+export function isActiveAgentState(state: AgentStateName | undefined | null): boolean {
+  return Boolean(state && ACTIVE_AGENT_STATES.has(state));
 }
 
 export interface StartTaskInput {
@@ -117,6 +177,72 @@ function formatCompactionLabel(raw: unknown): string | undefined {
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
+export function matchesGcbOutboundIdentity(
+  rawText: string | undefined,
+  identity: { sessionId: string; requestId: string; round: number },
+): boolean {
+  if (!rawText) return false;
+  const normalized = rawText
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .trim();
+  if (!normalized || !normalized.includes(identity.sessionId)) {
+    return false;
+  }
+
+  // Case A: Prompt-style identity marker (`session="..."`, `request="..."`, `round=N`)
+  if (
+    normalized.includes(`session="${identity.sessionId}"`) &&
+    normalized.includes(`request="${identity.requestId}"`) &&
+    new RegExp(`\\bround\\s*=\\s*${identity.round}\\b`).test(normalized)
+  ) {
+    return true;
+  }
+
+  // Case B: GCB/1 results envelope JSON (even if Quill stripped newlines between `<p>` blocks)
+  const lastBrace = normalized.lastIndexOf('}');
+  if (lastBrace > 0 && normalized.includes('"results"')) {
+    const startRe = /\{\s*"v"\s*:\s*1\b/g;
+    let match: RegExpExecArray | null;
+    let attempts = 0;
+    while ((match = startRe.exec(normalized)) !== null && attempts < 16) {
+      attempts += 1;
+      if (match.index >= lastBrace) break;
+      const candidate = normalized.slice(match.index, lastBrace + 1);
+      try {
+        const obj = JSON.parse(candidate) as {
+          v?: unknown;
+          type?: unknown;
+          session?: unknown;
+          next?: { request?: unknown; round?: unknown };
+        };
+        if (
+          obj &&
+          typeof obj === 'object' &&
+          obj.v === PROTOCOL_VERSION &&
+          obj.type === 'results' &&
+          obj.session === identity.sessionId &&
+          obj.next?.request === identity.requestId &&
+          obj.next?.round === identity.round
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore non-envelope JSON candidates inside quoted tool output
+      }
+    }
+  }
+
+  return false;
+}
+
+export function isUnsentGcbDraftForRound(
+  draft: string | undefined,
+  identity: { sessionId: string; requestId: string; round: number },
+): boolean {
+  return matchesGcbOutboundIdentity(draft, identity);
+}
+
 export class AgentRuntime {
   private current: TaskCheckpoint | null = null;
   private readonly listeners = new Set<StateListener>();
@@ -126,6 +252,7 @@ export class AgentRuntime {
   private readonly enforceVerificationBeforeDone: boolean;
   private readonly maxRounds: number;
   private readonly aiTimeoutMs: number;
+  private readonly aiPollIntervalMs: number;
   private readonly jobPollIntervalMs: number;
   private readonly subagentContext?: SubagentRuntimeContext;
   private mcpCatalog: McpCatalogRegistry;
@@ -135,9 +262,19 @@ export class AgentRuntime {
 
   private uiPanelConnected = true;
   private pauseRequested = false;
+  private pausedByRouteSwitch = false;
+  private activeToolBatch = false;
+  private activeSubagentWait = false;
+  private activeJobWait = false;
   private stopRequested = false;
   private awaitingInitialRouteUpgrade = false;
+  private needsHostRebind = false;
+  private consecutivePollErrors = 0;
+  private unsentDraftPollHits = 0;
   private aiTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private aiPollTimer: ReturnType<typeof setInterval> | null = null;
+  private aiPollInFlight = false;
+  private pollCandidateSig: string | null = null;
   private approvalResolver: ((decision: 'allow_once' | 'reject') => void) | null = null;
   private unsubscribeAdapter: (() => void) | null = null;
 
@@ -149,6 +286,7 @@ export class AgentRuntime {
   ) {
     this.maxRounds = config.maxRounds ?? DEFAULT_MAX_ROUNDS;
     this.aiTimeoutMs = config.aiTimeoutMs ?? DEFAULT_AI_TIMEOUT_MS;
+    this.aiPollIntervalMs = config.aiPollIntervalMs ?? 1500;
     this.jobPollIntervalMs = config.jobPollIntervalMs ?? 800;
     this.enforceVerificationBeforeDone = config.enforceVerificationBeforeDone ?? false;
     this.subagentContext = config.subagentContext;
@@ -346,10 +484,27 @@ export class AgentRuntime {
     if (!saved) return null;
     this.current = saved;
 
+    if (this.current.subagents && this.current.subagents.length > 0) {
+      const liveIds = new Set((this.orchestrator?.getSubagents() ?? []).map((s) => s.subagentId));
+      for (const sub of this.current.subagents) {
+        if (
+          (sub.status === 'running' || sub.status === 'queued' || sub.status === 'waiting_approval') &&
+          !liveIds.has(sub.subagentId)
+        ) {
+          sub.status = 'paused';
+          sub.finishedAtMs = sub.finishedAtMs ?? Date.now();
+          sub.currentActivity = '扩展后台已重启，原后台子代理连接已中断';
+          sub.errorMessage = sub.errorMessage ?? '扩展后台已重启，原后台子代理连接已中断';
+        }
+      }
+    }
+
     if (saved.state === 'COMPLETED' || saved.state === 'IDLE') {
       this.emit();
       return this.current;
     }
+
+    this.needsHostRebind = true;
 
     try {
       const hello = await this.host.hello();
@@ -427,7 +582,14 @@ export class AgentRuntime {
       this.orchestrator.reset();
     }
     this.pauseRequested = false;
+    this.pausedByRouteSwitch = false;
+    this.activeToolBatch = false;
+    this.activeSubagentWait = false;
+    this.activeJobWait = false;
     this.stopRequested = false;
+    this.needsHostRebind = false;
+    this.consecutivePollErrors = 0;
+    this.unsentDraftPollHits = 0;
 
     const hello = await this.host.hello();
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
@@ -448,6 +610,7 @@ export class AgentRuntime {
       tabId: input.tabId,
       documentId: snap.documentId,
       conversationKey: snap.conversationKey,
+      route: snap.route,
       workspaceId: input.workspaceId,
     };
 
@@ -528,6 +691,7 @@ export class AgentRuntime {
       modifiedFiles: input.inheritedModifiedFiles ? [...input.inheritedModifiedFiles] : [],
       testStatus: input.inheritedTestStatus ?? 'not_run',
       pauseReason: null,
+      routeMismatchPaused: false,
       driftPaused: false,
       platformBlockedPaused: false,
       aiQuestion: null,
@@ -555,6 +719,9 @@ export class AgentRuntime {
       streamingText: null,
       streamingInFence: false,
       steeringQueue: [],
+      waitBaselineCount: snap.assistantTurnCount,
+      waitBaselineKey: snap.assistantMessageKey,
+      lastProcessedTurnSignature: null,
       updatedAtMs: Date.now(),
     };
 
@@ -580,7 +747,12 @@ export class AgentRuntime {
     if (!cp) return;
 
     this.pauseRequested = false;
+    this.pausedByRouteSwitch = false;
     this.stopRequested = false;
+    this.consecutivePollErrors = 0;
+    this.unsentDraftPollHits = 0;
+    this.loopGuard.acknowledgeUserContinue();
+    this.failureTracker.reset();
 
     await this.host.bindSession({
       sessionId: cp.sessionId,
@@ -589,11 +761,13 @@ export class AgentRuntime {
       mode: cp.mode,
       scopePaths: this.subagentContext?.scopePaths,
     });
+    this.needsHostRebind = false;
 
     const nextRound = cp.round + 1;
     const nextReq = `r${nextRound}`;
     cp.finalSummary = null;
     cp.pauseReason = null;
+    cp.routeMismatchPaused = false;
     cp.driftPaused = false;
     cp.platformBlockedPaused = false;
     cp.aiQuestion = null;
@@ -617,10 +791,450 @@ export class AgentRuntime {
     await this.confirmAndSendPending();
   }
 
-  async confirmAndSendPending(): Promise<void> {
+  /**
+   * Continues an existing root session (after `COMPLETED` or `PAUSED`) inside the same
+   * conversation thread without clearing chat history, diff logs, or re-sending the full system prompt.
+   */
+  async continueUserConversation(input: ContinueConversationInput): Promise<TaskCheckpoint> {
+    const cp = this.current;
+    if (!cp) {
+      throw new Error('当前无历史会话可继续，请直接发起新任务');
+    }
+
+    const trimmed = input.userMessage.trim();
+    if (!trimmed) {
+      throw new Error('请输入要发送的消息内容');
+    }
+
+    this.clearAiTimer();
+    this.failureTracker.reset();
+    this.loopGuard.reset();
+    this.driftBudget.reset();
+    this.pauseRequested = false;
+    this.pausedByRouteSwitch = false;
+    this.stopRequested = false;
+    this.consecutivePollErrors = 0;
+
+    const snap = await this.adapter.snapshot();
+    if (
+      cp.binding.conversationKey === 'conv:new' &&
+      snap.documentId === cp.binding.documentId &&
+      snap.conversationKey !== 'conv:new'
+    ) {
+      cp.binding.conversationKey = snap.conversationKey;
+      cp.binding.route = snap.route;
+      this.awaitingInitialRouteUpgrade = false;
+      this.appendLog('info', `新会话路由已锁定为 ${snap.conversationKey}`);
+    }
+
+    if (snap.conversationKey !== cp.binding.conversationKey) {
+      throw new Error(
+        `当前页面会话 (${snap.conversationKey}) 与历史会话 (${cp.binding.conversationKey}) 不一致，请切回原会话或点击「+ 新建会话」`,
+      );
+    }
+
+    cp.binding.route = snap.route;
+
+    if (snap.documentId !== cp.binding.documentId) {
+      if (snap.conversationKey === 'conv:new') {
+        throw new Error('新会话页面已刷新，请点击「+ 新建会话」重新发起');
+      }
+      cp.binding.documentId = snap.documentId;
+      this.appendLog('info', '检测到同会话页面已刷新，已重新绑定当前页面文档');
+    }
+
+    if (typeof input.tabId === 'number') {
+      cp.binding.tabId = input.tabId;
+    }
+    if (input.workspaceId && !cp.binding.workspaceId) {
+      cp.binding.workspaceId = input.workspaceId;
+    }
+    if (!cp.binding.workspaceId) {
+      throw new Error('请先点击「+ 授权」选择并授权一个本地项目目录');
+    }
+    if (input.mode) {
+      cp.mode = input.mode;
+    }
+    if (typeof input.autoSend === 'boolean') {
+      cp.autoSend = input.autoSend;
+    }
+    if (input.agentAllowedCommands) {
+      cp.agentAllowedCommands = input.agentAllowedCommands;
+    }
+
+    const bound = await this.host.bindSession({
+      sessionId: cp.sessionId,
+      parentSessionId: this.subagentContext?.parentSessionId,
+      workspaceId: cp.binding.workspaceId,
+      mode: cp.mode,
+      scopePaths: this.subagentContext?.scopePaths,
+      agentAllowedCommands: cp.agentAllowedCommands,
+    });
+    if (bound?.projectName) {
+      cp.projectName = bound.projectName;
+    }
+    this.needsHostRebind = false;
+    this.unsentDraftPollHits = 0;
+
+    const nextRound = cp.round + 1;
+    const nextReq = `r${nextRound}`;
+    if (nextRound > cp.maxRounds) {
+      cp.maxRounds = nextRound + this.maxRounds - 1;
+    }
+
+    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+    cp.finalSummary = null;
+    cp.pauseReason = null;
+    cp.routeMismatchPaused = false;
+    cp.driftPaused = false;
+    cp.platformBlockedPaused = false;
+    cp.aiQuestion = null;
+    cp.pendingApproval = null;
+    cp.pendingNextRound = nextRound;
+    cp.pendingNextRequestId = nextReq;
+
+    if (cp.protocolBootstrapped === false) {
+      if (!this.subagentContext && this.host.listMcpServers) {
+        try {
+          const mcpSnap = await this.host.listMcpServers(cp.binding.workspaceId);
+          this.mcpCatalog.updateSnapshot(mcpSnap);
+        } catch {
+          // Non-fatal if MCP catalog unavailable
+        }
+      }
+      const readOnlyMcpOnly = cp.mode === 'ask';
+      const activeMcpTools = this.mcpCatalog.getActiveTools({ readOnlyOnly: readOnlyMcpOnly });
+      const bootstrapPrompt = buildInitialTaskPrompt({
+        session: cp.sessionId,
+        request: nextReq,
+        round: nextRound,
+        projectName: cp.projectName,
+        os: cp.os || 'windows',
+        userTask: trimmed,
+        enableSubagents: Boolean(this.orchestrator),
+        mcpTools: activeMcpTools,
+        readOnlyMcpOnly,
+      });
+      cp.pendingOutboundText = `（请结合上方已有对话历史继续处理以下请求）\n${bootstrapPrompt}`;
+      cp.protocolBootstrapped = true;
+    } else {
+      cp.pendingOutboundText = [
+        '[用户追问 · 请在当前会话上下文基础上继续]',
+        trimmed,
+        '',
+        `[本轮标识] v=1 | session="${cp.sessionId}" | request="${nextReq}" | round=${nextRound}`,
+        '请继续在回复末尾输出一个独立完整的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识。',
+      ].join('\n');
+    }
+    cp.state = 'SEND_RESULT';
+    cp.phaseStartedAtMs = Date.now();
+    cp.currentActivity = `已准备第 ${nextRound} 轮追问，等待发送到 ${platformLabel}`;
+    this.pushMessage({
+      id: `msg-u-${Date.now().toString(36)}`,
+      role: 'user',
+      round: nextRound,
+      timestampMs: Date.now(),
+      parts: [{ kind: 'text', text: trimmed }],
+    });
+    this.adapter.markTurnBaseline(snap);
+    await this.persistAndEmit();
+
+    const shouldSendNow =
+      input.sendImmediately ??
+      (cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext)));
+    if (shouldSendNow) {
+      await this.confirmAndSendPending();
+    } else {
+      cp.pauseReason = `待人工确认发送第 ${nextRound} 轮追问至 ${platformLabel}`;
+      await this.persistAndEmit();
+    }
+
+    return cp;
+  }
+
+  async resetSession(): Promise<void> {
+    if (this.current && this.current.state !== 'COMPLETED' && this.current.state !== 'IDLE') {
+      await this.stop();
+    } else {
+      this.clearAiTimer();
+      await this.jobReactor.stopAll().catch(() => undefined);
+    }
+    this.current = null;
+    this.awaitingInitialRouteUpgrade = false;
+    this.pollCandidateSig = null;
+    this.pauseRequested = false;
+    this.pausedByRouteSwitch = false;
+    this.activeToolBatch = false;
+    this.activeSubagentWait = false;
+    this.activeJobWait = false;
+    this.stopRequested = false;
+    this.needsHostRebind = false;
+    this.consecutivePollErrors = 0;
+    this.unsentDraftPollHits = 0;
+    if (this.store.clearLatestPointer) {
+      await this.store.clearLatestPointer().catch(() => undefined);
+    } else {
+      await this.store.clearAll().catch(() => undefined);
+    }
+    this.emit();
+  }
+
+  /**
+   * Synchronizes the active Workbench checkpoint 1-to-1 with the currently viewed left-pane
+   * `(platform, conversationKey)` by merging any split IndexedDB sessions and non-destructively
+   * backfilling missing visible DOM turns.
+   *
+   * Strictly no-op during active runs or when switching away from a paused unfinished task
+   * so cross-conversation isolation is never disturbed.
+   */
+  async syncConversationHistory(
+    input: SyncConversationHistoryInput,
+  ): Promise<TaskCheckpoint | null> {
+    if (this.subagentContext) return this.current;
+
+    const cur = this.current;
+    if (cur && isActiveAgentState(cur.state)) {
+      return cur;
+    }
+
+    const curPlatform: WebModelPlatform = cur?.platform ?? 'gemini';
+    const isSameConv = Boolean(
+      cur &&
+        curPlatform === input.platform &&
+        (input.conversationKey !== 'conv:new'
+          ? cur.binding.conversationKey === input.conversationKey
+          : cur.binding.conversationKey === 'conv:new' &&
+            cur.binding.tabId === input.tabId &&
+            cur.binding.documentId === input.documentId),
+    );
+
+    if (cur && cur.state === 'PAUSED') {
+      if (!isSameConv && !input.allowSwitchFromPaused) {
+        return cur;
+      }
+      if (isSameConv && cur.routeMismatchPaused) {
+        return cur;
+      }
+    }
+
+    if (!input.conversationKey || input.conversationKey === 'conv:new') {
+      if (cur && isSameConv) {
+        return cur;
+      }
+      if (cur) {
+        this.current = null;
+        this.needsHostRebind = false;
+        this.emit();
+      }
+      return null;
+    }
+
+    const stored =
+      (await this.store
+        .loadCheckpointsForConversation?.(input.platform, input.conversationKey)
+        .catch(() => [])) ?? [];
+
+    const pool: TaskCheckpoint[] = [];
+    let includedCur = false;
+    for (const item of stored) {
+      if (cur && isSameConv && item.sessionId === cur.sessionId) {
+        pool.push(cur);
+        includedCur = true;
+      } else {
+        pool.push(item);
+      }
+    }
+    if (cur && isSameConv && !includedCur) {
+      pool.push(cur);
+    }
+
+    const merged = mergeConversationCheckpoints(pool);
+    const baseCp = merged?.checkpoint ?? null;
+    const mergeChanged = Boolean(merged?.changed);
+    const preserveRuntimeMeta = Boolean(baseCp && baseCp.state === 'PAUSED');
+
+    const matchingTranscript =
+      input.transcript && input.transcript.conversationKey === input.conversationKey
+        ? input.transcript
+        : null;
+
+    const reconciled = reconcileCheckpointWithDomTranscript(baseCp, matchingTranscript, {
+      platform: input.platform,
+      tabId: input.tabId,
+      workspaceId: input.workspaceId,
+      projectName: input.projectName?.trim() || '当前项目',
+      os: input.os || cur?.os || 'windows',
+      mode: input.mode ?? cur?.mode ?? 'edit',
+      autoSend: input.autoSend ?? cur?.autoSend ?? true,
+      agentAllowedCommands: input.agentAllowedCommands ?? cur?.agentAllowedCommands,
+      preserveRuntimeMeta,
+    });
+
+    const nextCp = reconciled.checkpoint;
+    if (!nextCp) {
+      if (cur && !isSameConv) {
+        this.current = null;
+        this.needsHostRebind = false;
+        this.emit();
+      }
+      return null;
+    }
+
+    if (!preserveRuntimeMeta) {
+      nextCp.binding.tabId = input.tabId;
+      if (input.documentId) {
+        nextCp.binding.documentId = input.documentId;
+      }
+      if (input.route) {
+        nextCp.binding.route = input.route;
+      }
+      if (!nextCp.binding.workspaceId && input.workspaceId) {
+        nextCp.binding.workspaceId = input.workspaceId;
+        if (input.projectName?.trim()) {
+          nextCp.projectName = input.projectName.trim();
+        }
+      }
+    }
+
+    const switchedConversation =
+      !cur ||
+      cur.sessionId !== nextCp.sessionId ||
+      cur.binding.conversationKey !== nextCp.binding.conversationKey ||
+      curPlatform !== (nextCp.platform ?? 'gemini');
+    const bindingUpdated = Boolean(
+      cur &&
+        !switchedConversation &&
+        (cur.binding.tabId !== nextCp.binding.tabId ||
+          cur.binding.documentId !== nextCp.binding.documentId ||
+          cur.binding.route !== nextCp.binding.route),
+    );
+    const contentChanged = mergeChanged || reconciled.changed;
+
+    if (!switchedConversation && !bindingUpdated && !contentChanged) {
+      return this.current;
+    }
+
+    if (switchedConversation) {
+      this.needsHostRebind = true;
+      this.pollCandidateSig = null;
+      this.unsentDraftPollHits = 0;
+    }
+
+    this.current = nextCp;
+    if (contentChanged || switchedConversation) {
+      await this.store.saveCheckpoint(nextCp).catch(() => undefined);
+    }
+    this.emit();
+    return this.current;
+  }
+
+  async confirmAndSendPending(options?: {
+    allowDocumentRebind?: boolean;
+    tabId?: number;
+  }): Promise<void> {
     const cp = this.current;
     const outboundText = cp?.pendingOutboundText;
     if (!cp || !outboundText) {
+      return;
+    }
+
+    if (typeof options?.tabId === 'number') {
+      cp.binding.tabId = options.tabId;
+    }
+
+    if (cp.state === 'PAUSED' || options?.allowDocumentRebind) {
+      this.loopGuard.acknowledgeUserContinue();
+      this.failureTracker.reset();
+    }
+
+    if (!(await this.ensureHostSessionBound(cp))) {
+      return;
+    }
+
+    const targetRound = cp.pendingNextRound ?? cp.round;
+    const targetRequestId = cp.pendingNextRequestId ?? cp.requestId;
+    const preSnap = await this.adapter.snapshot().catch(() => null);
+    if (preSnap && options?.allowDocumentRebind) {
+      if (
+        cp.binding.conversationKey === 'conv:new' &&
+        preSnap.documentId === cp.binding.documentId &&
+        preSnap.conversationKey !== 'conv:new'
+      ) {
+        cp.binding.conversationKey = preSnap.conversationKey;
+        cp.binding.route = preSnap.route;
+        this.awaitingInitialRouteUpgrade = false;
+        this.appendLog('info', `新会话路由已锁定为 ${preSnap.conversationKey}`);
+      }
+      if (
+        preSnap.conversationKey === cp.binding.conversationKey &&
+        preSnap.conversationKey !== 'conv:new' &&
+        preSnap.documentId !== cp.binding.documentId
+      ) {
+        cp.binding.documentId = preSnap.documentId;
+        cp.binding.route = preSnap.route;
+        this.appendLog('info', '检测到原会话页面已刷新，已确认重新绑定当前文档');
+      }
+    }
+
+    // If the user already clicked the native Send button on the web page manually,
+    // promote straight to WAIT_AI without duplicating the prompt!
+    if (
+      preSnap &&
+      preSnap.documentId === cp.binding.documentId &&
+      (cp.binding.conversationKey === 'conv:new' ||
+        preSnap.conversationKey === cp.binding.conversationKey) &&
+      preSnap.draft.length === 0 &&
+      matchesGcbOutboundIdentity(preSnap.lastUserText, {
+        sessionId: cp.sessionId,
+        requestId: targetRequestId,
+        round: targetRound,
+      })
+    ) {
+      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      if (cp.binding.conversationKey === 'conv:new' && preSnap.conversationKey !== 'conv:new') {
+        cp.binding.conversationKey = preSnap.conversationKey;
+        this.awaitingInitialRouteUpgrade = false;
+      }
+      cp.binding.route = preSnap.route;
+      this.pauseRequested = false;
+      this.pausedByRouteSwitch = false;
+      this.consecutivePollErrors = 0;
+      this.unsentDraftPollHits = 0;
+      this.pollCandidateSig = null;
+      cp.round = targetRound;
+      cp.requestId = targetRequestId;
+      cp.pendingOutboundText = null;
+      cp.pendingNextRequestId = null;
+      cp.pendingNextRound = null;
+      cp.pauseReason = null;
+      cp.routeMismatchPaused = false;
+      cp.driftPaused = false;
+      cp.platformBlockedPaused = false;
+      cp.aiQuestion = null;
+      this.clearStreamingPreview(cp);
+      if (this.isStaleHistoricalSnapshot(preSnap, cp)) {
+        cp.waitBaselineCount = preSnap.assistantTurnCount;
+        cp.waitBaselineKey = preSnap.assistantMessageKey;
+      }
+      cp.state = 'WAIT_AI';
+      cp.phaseStartedAtMs = Date.now();
+      cp.currentActivity = `检测到第 ${cp.round} 轮消息已在网页端发出，正在等待 ${platformLabel} 回复...`;
+      this.appendLog(
+        'protocol',
+        `检测到第 ${cp.round} 轮消息 (${cp.requestId}) 已在网页端发出，跳过重复发送并继续监听`,
+      );
+      await this.persistAndEmit();
+      if (this.isNewCompletedSnapshot(preSnap, cp)) {
+        cp.lastProcessedTurnSignature = this.computeTurnSignature(preSnap);
+        await this.processCompletedTurn(
+          preSnap.text,
+          preSnap.assistantMessageKey,
+          preSnap.gcbCodeBlocks,
+          preSnap.displayProse,
+        );
+        return;
+      }
+      this.armAiTimeout();
       return;
     }
 
@@ -643,22 +1257,34 @@ export class AgentRuntime {
       return;
     }
 
+    cp.waitBaselineCount = receipt.assistantBaselineCount;
+    cp.waitBaselineKey = receipt.assistantBaselineKey;
+    this.pollCandidateSig = null;
+    this.unsentDraftPollHits = 0;
+
     const postSendSnap = await this.adapter.snapshot();
     if (wasNewConversation && postSendSnap.conversationKey !== 'conv:new') {
       cp.binding.conversationKey = postSendSnap.conversationKey;
+      cp.binding.route = postSendSnap.route;
       this.awaitingInitialRouteUpgrade = false;
+    } else if (postSendSnap.conversationKey === cp.binding.conversationKey) {
+      cp.binding.route = postSendSnap.route;
     }
 
     const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
-    cp.round = cp.pendingNextRound ?? cp.round;
-    cp.requestId = cp.pendingNextRequestId ?? cp.requestId;
+    this.pausedByRouteSwitch = false;
+    this.consecutivePollErrors = 0;
+    cp.round = targetRound;
+    cp.requestId = targetRequestId;
     cp.pendingOutboundText = null;
     cp.pendingNextRequestId = null;
     cp.pendingNextRound = null;
     cp.pauseReason = null;
+    cp.routeMismatchPaused = false;
     cp.driftPaused = false;
     cp.platformBlockedPaused = false;
     cp.aiQuestion = null;
+    this.clearStreamingPreview(cp);
     cp.state = 'WAIT_AI';
     cp.phaseStartedAtMs = Date.now();
     cp.currentActivity = `已提交第 ${cp.round} 轮上下文，正在等待 ${platformLabel} 回复...`;
@@ -709,7 +1335,11 @@ export class AgentRuntime {
 
   async pause(reason = '用户已暂停任务'): Promise<void> {
     this.pauseRequested = true;
+    this.pausedByRouteSwitch = false;
     this.clearAiTimer();
+    if (this.current) {
+      this.current.routeMismatchPaused = false;
+    }
     if (this.current && this.current.state === 'WAIT_AI') {
       await this.transitionToPaused(reason);
     } else if (this.current) {
@@ -718,38 +1348,175 @@ export class AgentRuntime {
     }
   }
 
-  async resume(): Promise<void> {
+  async resume(options?: { deferImmediateTurnCheck?: boolean; tabId?: number }): Promise<void> {
     if (!this.current) return;
+    const cp = this.current;
     this.driftBudget.noteExplicitUserAction();
-    this.pauseRequested = false;
+    this.loopGuard.acknowledgeUserContinue();
+    this.failureTracker.reset();
     const snap = await this.adapter.snapshot();
+
     if (
-      snap.documentId !== this.current.binding.documentId ||
-      snap.conversationKey !== this.current.binding.conversationKey
+      cp.binding.conversationKey === 'conv:new' &&
+      snap.documentId === cp.binding.documentId &&
+      snap.conversationKey !== 'conv:new'
     ) {
+      cp.binding.conversationKey = snap.conversationKey;
+      cp.binding.route = snap.route;
+      this.awaitingInitialRouteUpgrade = false;
+      this.appendLog('info', `新会话路由已锁定为 ${snap.conversationKey}`);
+    }
+
+    if (snap.conversationKey !== cp.binding.conversationKey) {
+      this.pauseRequested = true;
+      this.pausedByRouteSwitch = true;
+      cp.routeMismatchPaused = true;
+      const matchedSub = (cp.subagents ?? []).find(
+        (s) => s.conversationKey === snap.conversationKey,
+      );
       await this.transitionToPaused(
-        `当前页面会话 (${snap.conversationKey}) 与绑定会话 (${this.current.binding.conversationKey}) 不一致，请切回原会话或重新开始`,
+        matchedSub
+          ? `当前页面会话 (${snap.conversationKey}) 是子代理 @${matchedSub.subagentId} 的后台会话，与主任务绑定会话 (${cp.binding.conversationKey}) 不一致，请切回原会话或重新开始`
+          : `当前页面会话 (${snap.conversationKey}) 与绑定会话 (${cp.binding.conversationKey}) 不一致，请切回原会话或重新开始`,
       );
       return;
     }
 
-    this.current.driftPaused = false;
-    this.current.platformBlockedPaused = false;
+    if (snap.documentId !== cp.binding.documentId) {
+      if (snap.conversationKey === 'conv:new') {
+        await this.transitionToPaused(
+          '当前新会话页面已刷新，无法自动续接，请重新发起任务或切回原会话',
+        );
+        return;
+      }
+      cp.binding.documentId = snap.documentId;
+      this.appendLog('info', '检测到原会话页面已刷新，已确认重新绑定当前文档');
+    }
 
-    if (this.current.pendingOutboundText) {
-      this.current.state = 'SEND_RESULT';
+    if (typeof options?.tabId === 'number') {
+      cp.binding.tabId = options.tabId;
+    }
+    cp.binding.route = snap.route;
+    if (!(await this.ensureHostSessionBound(cp))) {
+      return;
+    }
+    this.pauseRequested = false;
+    this.pausedByRouteSwitch = false;
+    this.consecutivePollErrors = 0;
+    this.unsentDraftPollHits = 0;
+    cp.routeMismatchPaused = false;
+    cp.driftPaused = false;
+    cp.platformBlockedPaused = false;
+
+    if (this.approvalResolver || cp.pendingApproval) {
+      cp.state = 'APPROVAL';
+      cp.phaseStartedAtMs = Date.now();
+      cp.pauseReason = null;
+      cp.currentActivity = cp.pendingApproval
+        ? `等待你审批：${cp.pendingApproval.preview.summary}`
+        : '等待你审批当前操作...';
       await this.persistAndEmit();
-      if (this.current.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
+      return;
+    }
+
+    if (cp.pendingOutboundText) {
+      cp.state = 'SEND_RESULT';
+      cp.phaseStartedAtMs = Date.now();
+      cp.pauseReason = null;
+      await this.persistAndEmit();
+      if (cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
         await this.confirmAndSendPending();
       }
       return;
     }
 
-    this.current.state = 'WAIT_AI';
-    this.current.phaseStartedAtMs = Date.now();
-    this.current.currentActivity = `继续监听第 ${this.current.round} 轮回复...`;
-    this.current.pauseReason = null;
+    if (this.activeSubagentWait) {
+      cp.state = 'WAIT_SUBAGENTS';
+      cp.phaseStartedAtMs = Date.now();
+      cp.pauseReason = null;
+      cp.currentActivity = '已切回原会话，继续等待后台子代理汇聚结论...';
+      await this.persistAndEmit();
+      return;
+    }
+
+    if (this.activeJobWait) {
+      cp.state = 'WAIT_JOBS';
+      cp.phaseStartedAtMs = Date.now();
+      cp.pauseReason = null;
+      cp.currentActivity = '已切回原会话，继续等待后台异步命令完成...';
+      await this.persistAndEmit();
+      return;
+    }
+
+    if (this.activeToolBatch) {
+      cp.state = 'EXECUTE';
+      cp.phaseStartedAtMs = Date.now();
+      cp.pauseReason = null;
+      cp.currentActivity = '已切回原会话，继续执行本地工具...';
+      await this.persistAndEmit();
+      return;
+    }
+
+    // Recover when a prior unconfirmed send left this exact round's GCB message unsent inside the composer.
+    if (
+      !snap.generating &&
+      isUnsentGcbDraftForRound(snap.draft, {
+        sessionId: cp.sessionId,
+        requestId: cp.requestId,
+        round: cp.round,
+      })
+    ) {
+      cp.pendingOutboundText = snap.draft;
+      cp.pendingNextRound = cp.round;
+      cp.pendingNextRequestId = cp.requestId;
+      cp.state = 'SEND_RESULT';
+      cp.phaseStartedAtMs = Date.now();
+      cp.pauseReason = null;
+      this.clearStreamingPreview(cp);
+      cp.currentActivity = `检测到第 ${cp.round} 轮消息仍滞留在输入框未发送，准备补发...`;
+      this.appendLog(
+        'protocol',
+        `恢复检测：第 ${cp.round} 轮消息 (${cp.requestId}) 仍滞留在输入框未发送，准备补发`,
+      );
+      await this.persistAndEmit();
+      if (cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext))) {
+        await this.confirmAndSendPending();
+      } else {
+        const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+        cp.pauseReason = `检测到第 ${cp.round} 轮消息仍滞留在输入框未发送，待你确认补发至 ${platformLabel}`;
+        await this.persistAndEmit();
+      }
+      return;
+    }
+
+    if (this.isStaleHistoricalSnapshot(snap, cp)) {
+      cp.waitBaselineCount = snap.assistantTurnCount;
+      cp.waitBaselineKey = snap.assistantMessageKey;
+    }
+    this.clearStreamingPreview(cp);
+    cp.state = 'WAIT_AI';
+    cp.phaseStartedAtMs = Date.now();
+    cp.currentActivity = `继续监听第 ${cp.round} 轮回复...`;
+    cp.pauseReason = null;
+    this.pollCandidateSig = null;
     await this.persistAndEmit();
+
+    // If the model already finished replying before resume, process immediately.
+    // After a cross-conversation SPA navigation, defer plain-text checks to the stability poll
+    // so momentary stale DOM from the previous conversation can never be consumed as this turn's reply!
+    const allowImmediate =
+      !options?.deferImmediateTurnCheck || this.hasMatchingGcbEnvelope(snap, cp);
+    if (allowImmediate && this.isNewCompletedSnapshot(snap, cp)) {
+      cp.lastProcessedTurnSignature = this.computeTurnSignature(snap);
+      await this.processCompletedTurn(
+        snap.text,
+        snap.assistantMessageKey,
+        snap.gcbCodeBlocks,
+        snap.displayProse,
+      );
+      return;
+    }
+
     this.armAiTimeout();
   }
 
@@ -811,6 +1578,7 @@ export class AgentRuntime {
     const trimmed = instruction.trim();
     if (!this.current || !trimmed) return;
     this.driftBudget.noteExplicitUserAction();
+    this.loopGuard.acknowledgeUserContinue();
 
     // Support `@subagent-id <message>` direct addressing (Pi Agent / codex-rs style)!
     const directSubMatch = trimmed.match(/^@([a-zA-Z0-9_-]+)\s+([\s\S]+)$/);
@@ -874,6 +1642,7 @@ export class AgentRuntime {
 
   private async onHostDisconnected(reason: string): Promise<void> {
     this.clearAiTimer();
+    this.needsHostRebind = true;
     if (!this.current) return;
     if (this.current.state === 'COMPLETED' || this.current.state === 'IDLE') return;
 
@@ -897,27 +1666,41 @@ export class AgentRuntime {
     const cp = this.current;
 
     if (event.type === 'route_changed') {
-      if (
-        this.awaitingInitialRouteUpgrade &&
-        cp.binding.conversationKey === 'conv:new' &&
-        event.currentKey !== 'conv:new'
-      ) {
-        cp.binding.conversationKey = event.currentKey;
-        this.awaitingInitialRouteUpgrade = false;
-        this.appendLog('info', `新会话路由已锁定为 ${event.currentKey}`);
-        await this.persistAndEmit();
+      if (await this.tryLockInitialRouteUpgrade(event.snapshot)) {
         return;
       }
 
-      if (
-        cp.state !== 'COMPLETED' &&
-        cp.state !== 'IDLE' &&
-        event.currentKey !== cp.binding.conversationKey
-      ) {
-        await this.transitionToPaused(
-          `检测到会话切换 (${cp.binding.conversationKey} → ${event.currentKey})，旧任务结果已隔离，绝不注入新会话`,
-        );
+      if (cp.state === 'COMPLETED' || cp.state === 'IDLE' || cp.state === 'STOPPING') {
+        return;
       }
+
+      if (event.currentKey === cp.binding.conversationKey) {
+        if (
+          cp.state === 'PAUSED' &&
+          (this.pausedByRouteSwitch || cp.routeMismatchPaused) &&
+          event.snapshot.documentId === cp.binding.documentId
+        ) {
+          await this.resume({ deferImmediateTurnCheck: true });
+        }
+        return;
+      }
+
+      if (cp.state === 'PAUSED' && !this.pausedByRouteSwitch && !cp.routeMismatchPaused) {
+        return;
+      }
+
+      this.pauseRequested = true;
+      this.pausedByRouteSwitch = true;
+      cp.routeMismatchPaused = true;
+      const matchedSub = (cp.subagents ?? []).find(
+        (s) => s.conversationKey === event.currentKey,
+      );
+      const reason = matchedSub
+        ? `检测到会话切换 (${cp.binding.conversationKey} → ${event.currentKey})：当前页为子代理 @${matchedSub.subagentId} 的后台会话，主任务结果已隔离，绝不注入当前会话（建议在右侧「并行与后台」查看子代理轨迹）`
+        : this.activeSubagentWait
+          ? `检测到会话切换 (${cp.binding.conversationKey} → ${event.currentKey})：后台子代理仍在隔离标签页运行，旧任务结果已隔离，绝不注入新会话`
+          : `检测到会话切换 (${cp.binding.conversationKey} → ${event.currentKey})，旧任务结果已隔离，绝不注入新会话`;
+      await this.transitionToPaused(reason);
       return;
     }
 
@@ -929,6 +1712,7 @@ export class AgentRuntime {
     }
 
     if (event.type === 'native_confirmation_pending') {
+      await this.tryLockInitialRouteUpgrade(event.snapshot);
       if (
         event.snapshot.documentId === cp.binding.documentId &&
         event.snapshot.conversationKey === cp.binding.conversationKey
@@ -941,6 +1725,7 @@ export class AgentRuntime {
     }
 
     if (event.type === 'snapshot') {
+      await this.tryLockInitialRouteUpgrade(event.snapshot);
       if (
         cp.nativeConfirmationPending &&
         !event.snapshot.nativeConfirmationPending &&
@@ -955,21 +1740,39 @@ export class AgentRuntime {
 
     if (event.type === 'turn_streaming') {
       if (cp.state !== 'WAIT_AI') return;
+      await this.tryLockInitialRouteUpgrade(event.snapshot);
       if (
         event.snapshot.documentId !== cp.binding.documentId ||
         event.snapshot.conversationKey !== cp.binding.conversationKey
       ) {
         return;
       }
-      const filtered = filterStreamingGcbFence(event.snapshot.text);
+      if (this.isStaleHistoricalSnapshot(event.snapshot, cp)) {
+        return;
+      }
+      const baseCount = cp.waitBaselineCount ?? 0;
+      const baseKey = cp.waitBaselineKey ?? null;
+      const hasNew =
+        this.hasMatchingGcbEnvelope(event.snapshot, cp) ||
+        event.snapshot.assistantTurnCount > baseCount ||
+        (event.snapshot.assistantMessageKey !== null &&
+          event.snapshot.assistantMessageKey !== baseKey &&
+          event.snapshot.assistantTurnCount >= Math.max(1, baseCount));
+      if (!hasNew) {
+        return;
+      }
+      const filtered = filterStreamingGcbFence(event.snapshot.displayProse ?? event.snapshot.text);
+      const rawFrag = event.snapshot.streamingGcbRaw || filtered.rawGcbFragment || '';
       cp.streamingText = filtered.visibleProse || null;
-      cp.streamingInFence = filtered.inGcbFence;
+      cp.streamingInFence = Boolean(event.snapshot.streamingGcbBlock || filtered.inGcbFence);
+      cp.streamingPreview = rawFrag ? (extractStreamingGcbPreview(rawFrag) ?? null) : null;
       this.emit();
       return;
     }
 
     if (event.type === 'turn_completed') {
       if (cp.state !== 'WAIT_AI') return;
+      await this.tryLockInitialRouteUpgrade(event.snapshot);
       if (
         event.snapshot.documentId !== cp.binding.documentId ||
         event.snapshot.conversationKey !== cp.binding.conversationKey
@@ -977,11 +1780,21 @@ export class AgentRuntime {
         return;
       }
 
+      const sig = this.computeTurnSignature(event.snapshot);
+      if (sig === cp.lastProcessedTurnSignature || this.isStaleHistoricalSnapshot(event.snapshot, cp)) {
+        if (this.clearStreamingPreview(cp)) {
+          this.emit();
+        }
+        return;
+      }
+      cp.lastProcessedTurnSignature = sig;
+
       this.clearAiTimer();
       await this.processCompletedTurn(
         event.snapshot.text,
         event.snapshot.assistantMessageKey,
         event.snapshot.gcbCodeBlocks,
+        event.snapshot.displayProse,
       );
     }
   }
@@ -990,6 +1803,7 @@ export class AgentRuntime {
     assistantText: string,
     assistantMessageKey: string | null,
     gcbCodeBlocks: string[],
+    displayProse?: string,
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
@@ -997,6 +1811,7 @@ export class AgentRuntime {
     cp.phaseStartedAtMs = Date.now();
     cp.streamingText = null;
     cp.streamingInFence = false;
+    cp.streamingPreview = null;
     cp.nativeConfirmationPending = null;
     cp.currentActivity = '已收到模型完整回复，正在解析工具调用指令...';
     await this.persistAndEmit();
@@ -1008,7 +1823,8 @@ export class AgentRuntime {
     };
 
     const parsed = parseGcbMessage(assistantText, expectedIdentity, gcbCodeBlocks);
-    const cleanProse = filterStreamingGcbFence(assistantText).visibleProse;
+    const baseProseSource = displayProse !== undefined ? displayProse : assistantText;
+    let cleanProse = stripRenderedGcbBlocks(baseProseSource, gcbCodeBlocks);
 
     let env: ParsedAiEnvelope | null = parsed.kind === 'envelope' ? parsed.envelope : null;
 
@@ -1019,16 +1835,40 @@ export class AgentRuntime {
         extraMcpTools.add(t.qualifiedName);
         extraMcpTools.add(t.rawName);
       }
-      const driftDiag = diagnoseProtocolDrift(assistantText, expectedIdentity, extraMcpTools);
+      const driftDiag = diagnoseProtocolDrift(
+        assistantText,
+        expectedIdentity,
+        extraMcpTools,
+        gcbCodeBlocks,
+      );
 
       if (driftDiag.kind === 'normalized_envelope') {
-        // Type A: Wrong fence tag (e.g. ```json or ```) around a 100% valid envelope with exact triple match -> zero-round lossless execution!
+        // Type A: Wrong fence tag (e.g. ```json or ```) or zero-side-effect bare done/ask with exact triple match -> zero-round lossless execution!
         env = driftDiag.envelope;
+        cleanProse = stripRenderedGcbBlocks(baseProseSource, [
+          ...gcbCodeBlocks,
+          driftDiag.rawJson,
+        ]);
         this.appendLog(
           'protocol',
           `fence_tag_normalized：自动归一化围栏标签 (${driftDiag.originalFenceTag} -> gcb)，零轮次无损执行`,
         );
       } else if (driftDiag.kind === 'recoverable_drift') {
+        // Always preserve visible assistant prose (e.g. a full codebase analysis report!) before auto-recovering or pausing
+        const preservedProse = stripRenderedGcbBlocks(
+          baseProseSource,
+          driftDiag.rawJson ? [...gcbCodeBlocks, driftDiag.rawJson] : gcbCodeBlocks,
+        );
+        if (preservedProse) {
+          this.pushMessage({
+            id: `msg-drift-r${cp.round}-${Date.now().toString(36)}`,
+            role: 'assistant',
+            round: cp.round,
+            timestampMs: Date.now(),
+            parts: [{ kind: 'text', text: preservedProse }],
+            isDriftRecoveryProse: true,
+          });
+        }
         const latestSnap = await this.adapter.snapshot().catch(() => null);
         const hasComposerDraft = Boolean(latestSnap && latestSnap.draft.trim().length > 0);
         const uiAvailable = this.uiPanelConnected || Boolean(this.subagentContext);
@@ -1109,8 +1949,13 @@ export class AgentRuntime {
         this.appendLog('info', '进入 WAIT_JOBS 零轮询挂起态，等待后台作业退出自动唤醒');
         await this.persistAndEmit();
 
-        await this.jobReactor.waitForJobOrActivity();
-        if (this.stopRequested) return;
+        this.activeJobWait = true;
+        try {
+          await this.jobReactor.waitForJobOrActivity();
+        } finally {
+          this.activeJobWait = false;
+        }
+        if (this.stopRequested || this.current !== cp) return;
 
         const nextRound = cp.round + 1;
         const nextReq = `r${nextRound}`;
@@ -1138,12 +1983,52 @@ export class AgentRuntime {
         }
         return;
       }
+      const refusalDetected = isLikelyModelRefusal(cleanProse);
+      if (this.subagentContext) {
+        if (refusalDetected) {
+          const excerpt = cleanProse.slice(0, 180);
+          cp.finalSummary = `[子代理触发模型拒答/能力限制] 模型回复：「${excerpt}」。请主代理改用 list_files / search / read_files 在当前主会话中直接完成该子任务，切勿重复派发相同子代理。`;
+          this.subagentContext.onPlatformBlocked?.();
+          this.appendLog('error', `子代理触发模型拒答/能力限制：${excerpt}`);
+          await this.transitionToFailed(`模型返回拒答/能力限制：${excerpt}`);
+          return;
+        }
+        if (cleanProse) {
+          cp.finalSummary = cleanProse.slice(0, 4000);
+        }
+        this.appendLog('info', '子代理返回普通文本回复（无 GCB 工具块），已暂停');
+        await this.transitionToPaused(
+          cleanProse
+            ? `模型返回普通文本回复（未输出 gcb 代码块）：${cleanProse.slice(0, 120)}`
+            : 'Gemini 返回普通文本回复（未请求工具），任务已暂停',
+        );
+        return;
+      }
+      if (refusalDetected) {
+        cp.driftPaused = true;
+        const excerpt = cleanProse.slice(0, 120);
+        this.appendLog('error', `模型返回拒答/能力限制：${excerpt}`);
+        await this.transitionToPaused(
+          `模型返回拒答/能力限制（「${excerpt}」），可点击「一键发送完整协议重置」重申由本地扩展执行 JSON 工具块，或切换至备用通道续跑`,
+        );
+        return;
+      }
       this.appendLog('info', 'Gemini 返回普通文本回复（无 GCB 工具块），已暂停');
       await this.transitionToPaused('Gemini 返回普通文本回复（未请求工具），任务已暂停');
       return;
     }
 
     if (!env && parsed.kind === 'error') {
+      if (cleanProse) {
+        this.pushMessage({
+          id: `msg-err-r${cp.round}-${Date.now().toString(36)}`,
+          role: 'assistant',
+          round: cp.round,
+          timestampMs: Date.now(),
+          parts: [{ kind: 'text', text: cleanProse }],
+          isDriftRecoveryProse: true,
+        });
+      }
       cp.driftPaused = true;
       this.appendLog(
         'error',
@@ -1159,6 +2044,15 @@ export class AgentRuntime {
     if (!env) return;
 
     if (env.type === 'ask') {
+      if (cleanProse && cleanProse.trim() !== env.question.trim()) {
+        this.pushMessage({
+          id: `msg-ask-r${cp.round}-${Date.now().toString(36)}`,
+          role: 'assistant',
+          round: cp.round,
+          timestampMs: Date.now(),
+          parts: [{ kind: 'text', text: cleanProse }],
+        });
+      }
       if (this.subagentContext) {
         cp.aiQuestion = env.question;
         cp.finalSummary = `[需要主代理补充决策] ${env.question}`;
@@ -1220,7 +2114,7 @@ export class AgentRuntime {
       cp.currentActivity = env.summary;
       cp.pauseReason = null;
       const doneParts: ChatMessagePart[] = [];
-      if (cleanProse) {
+      if (cleanProse && cleanProse.trim() !== env.summary.trim()) {
         doneParts.push({ kind: 'text', text: cleanProse });
       }
       doneParts.push({
@@ -1294,7 +2188,20 @@ export class AgentRuntime {
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
+    this.activeToolBatch = true;
+    try {
+      await this.executeToolBatchInner(cp, calls, assistantMessageKey, assistantProse);
+    } finally {
+      this.activeToolBatch = false;
+    }
+  }
 
+  private async executeToolBatchInner(
+    cp: TaskCheckpoint,
+    calls: ToolCallItem[],
+    assistantMessageKey: string | null,
+    assistantProse = '',
+  ): Promise<void> {
     const resultsById = new Map<string, ToolResultItem>();
     const failuresForGate: Array<{ toolName: string; code: string; message: string }> = [];
     const spawnedGroups: Array<{ mode: 'parallel' | 'chain'; ids: string[] }> = [];
@@ -1389,7 +2296,16 @@ export class AgentRuntime {
         cp.currentActivity = describeToolCallActivity(call);
         await this.persistAndEmit();
 
-        const orchRes = await this.orchestrator.handleOrchestrationCall(cp, call);
+        if (willWaitSubagents) {
+          this.activeSubagentWait = true;
+        }
+        let orchRes: Awaited<ReturnType<SubagentOrchestratorDelegate['handleOrchestrationCall']>>;
+        try {
+          orchRes = await this.orchestrator.handleOrchestrationCall(cp, call);
+        } finally {
+          this.activeSubagentWait = false;
+        }
+        if (this.stopRequested || this.current !== cp) return;
         if (cp.state === 'WAIT_SUBAGENTS') {
           cp.state = 'EXECUTE';
         }
@@ -1496,14 +2412,17 @@ export class AgentRuntime {
             diff: preview.diff,
             subagentId: this.subagentContext?.subagentId,
           });
+          const decisionPromise = this.subagentContext
+            ? null
+            : this.waitForUserApproval();
           await this.persistAndEmit();
 
           const decision = this.subagentContext
             ? await this.subagentContext.requestParentApproval(approvalEntry)
-            : await this.waitForUserApproval();
+            : await decisionPromise!;
           cp.pendingApproval = this.orchestrator?.hasPendingSubagentApproval() ?? null;
 
-          if (this.stopRequested) return;
+          if (this.stopRequested || this.current !== cp) return;
 
           if (decision === 'reject') {
             await this.host
@@ -1562,9 +2481,18 @@ export class AgentRuntime {
 
       let resultItem: ToolResultItem;
       if (reactorTargetJob) {
-        const waited = await this.jobReactor.waitForJobOrActivity(reactorTargetJob.jobId);
+        this.activeJobWait = true;
+        let waited: Awaited<ReturnType<BackgroundJobReactor['waitForJobOrActivity']>>;
+        try {
+          waited = await this.jobReactor.waitForJobOrActivity(reactorTargetJob.jobId);
+        } finally {
+          this.activeJobWait = false;
+        }
+        if (this.stopRequested || this.current !== cp) return;
         const snapJob = waited.job ?? this.jobReactor.getJob(reactorTargetJob.jobId) ?? reactorTargetJob;
-        cp.state = 'EXECUTE';
+        if (cp.state === 'WAIT_JOBS') {
+          cp.state = 'EXECUTE';
+        }
         resultItem = {
           id: call.id,
           ok: true,
@@ -1715,10 +2643,62 @@ export class AgentRuntime {
       });
     }
 
+    const failedCallIds = new Set<string>();
+    const emptyResultCallIds = new Set<string>();
+    const editedPaths: string[] = [];
+    let settledSubagentWait = false;
+    for (const c of calls) {
+      const r = resultsById.get(c.id);
+      const data = r?.data as Record<string, unknown> | undefined;
+      const exitCode = typeof data?.exitCode === 'number' ? data.exitCode : null;
+      if (!r?.ok || (exitCode !== null && exitCode !== 0)) {
+        failedCallIds.add(c.id);
+        continue;
+      }
+      if (c.name === 'search' && Array.isArray(data?.matches) && data.matches.length === 0) {
+        emptyResultCallIds.add(c.id);
+      } else if (
+        c.name === 'list_files' &&
+        Array.isArray(data?.entries) &&
+        data.entries.length === 0
+      ) {
+        emptyResultCallIds.add(c.id);
+      } else if (c.name === 'read_files' && Array.isArray(data?.files) && data.files.length === 0) {
+        emptyResultCallIds.add(c.id);
+      } else if (c.name === 'edit_files' || c.name === 'write_file') {
+        const appliedFiles = Array.isArray(data?.files)
+          ? (data.files as Array<{ path?: string }>)
+          : [];
+        for (const f of appliedFiles) {
+          if (f.path) editedPaths.push(f.path);
+        }
+        if (appliedFiles.length === 0) {
+          editedPaths.push(...extractTargetPathsFromArgs(c.args));
+        }
+      } else if (
+        (c.name === 'wait_subagents' && data?.timedOut !== true) ||
+        c.name === 'followup_subagent'
+      ) {
+        settledSubagentWait = true;
+      }
+    }
+
+    const readOnlyContext =
+      cp.mode === 'ask' ||
+      this.subagentContext?.role === 'explore' ||
+      this.subagentContext?.role === 'reviewer' ||
+      isReadOnlyAnalysisTask(this.getActiveUserTaskIntentText(cp));
+
     const doomVerdict = this.loopGuard.recordToolBatch(
       calls,
-      editCount > 0 || subCount > 0,
+      editCount > 0 || subCount > 0 || settledSubagentWait,
       failuresForGate.map((f) => `${f.toolName}:${f.code}:${f.message}`),
+      {
+        readOnlyContext,
+        failedCallIds,
+        emptyResultCallIds,
+        editedPaths,
+      },
     );
     const repeatedFailure = this.failureTracker.recordBatchFailures(failuresForGate);
     await this.stageNextRoundResults(
@@ -2017,10 +2997,15 @@ export class AgentRuntime {
     }
 
     if (this.pauseRequested || (!this.uiPanelConnected && !this.subagentContext)) {
+      if (this.pausedByRouteSwitch) {
+        cp.routeMismatchPaused = true;
+      }
       await this.transitionToPaused(
-        !this.uiPanelConnected
+        !this.uiPanelConnected && !this.subagentContext
           ? 'Side Panel 已断开，本轮结果已保存，重新打开面板确认后再发送'
-          : (cp.pauseReason ?? '任务已暂停，结果待发送'),
+          : this.pausedByRouteSwitch
+            ? `本轮执行已完成（${summaryLine}），因当前页面不在绑定会话 (${cp.binding.conversationKey})，结果已暂存，切回原会话后即可继续`
+            : (cp.pauseReason ?? '任务已暂停，结果待发送'),
       );
       return;
     }
@@ -2069,13 +3054,322 @@ export class AgentRuntime {
     });
   }
 
+  private computeTurnSignature(snap: ConversationSnapshot): string {
+    return `${snap.conversationKey}|${snap.assistantTurnCount}|${snap.assistantMessageKey ?? ''}|${snap.text}`;
+  }
+
+  private hasMatchingGcbEnvelope(snap: ConversationSnapshot, cp: TaskCheckpoint): boolean {
+    if (!snap.gcbCodeBlocks || snap.gcbCodeBlocks.length === 0) return false;
+    for (const raw of snap.gcbCodeBlocks) {
+      try {
+        const obj = JSON.parse(raw) as Record<string, unknown>;
+        if (
+          obj &&
+          typeof obj === 'object' &&
+          !Array.isArray(obj) &&
+          obj.v === 1 &&
+          obj.session === cp.sessionId &&
+          obj.request === cp.requestId &&
+          obj.round === cp.round &&
+          (obj.type === 'calls' || obj.type === 'ask' || obj.type === 'done')
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore malformed block here
+      }
+    }
+    return false;
+  }
+
+  private async ensureHostSessionBound(cp: TaskCheckpoint): Promise<boolean> {
+    if (!this.needsHostRebind) return true;
+    try {
+      await this.host.bindSession({
+        sessionId: cp.sessionId,
+        parentSessionId: this.subagentContext?.parentSessionId,
+        workspaceId: cp.binding.workspaceId,
+        mode: cp.mode,
+        scopePaths: this.subagentContext?.scopePaths,
+        agentAllowedCommands: cp.agentAllowedCommands,
+      });
+      this.needsHostRebind = false;
+      return true;
+    } catch (err) {
+      await this.transitionToPaused(
+        `恢复时无法重新绑定本地 Host 会话：${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  }
+
+  private clearStreamingPreview(cp: TaskCheckpoint): boolean {
+    if (!cp.streamingText && !cp.streamingInFence && !cp.streamingPreview) {
+      return false;
+    }
+    cp.streamingText = null;
+    cp.streamingInFence = false;
+    cp.streamingPreview = null;
+    return true;
+  }
+
+  private isStaleHistoricalSnapshot(snap: ConversationSnapshot, cp: TaskCheckpoint): boolean {
+    if (this.computeTurnSignature(snap) === cp.lastProcessedTurnSignature) {
+      return true;
+    }
+    if (snap.gcbCodeBlocks && snap.gcbCodeBlocks.length > 0) {
+      for (const raw of snap.gcbCodeBlocks) {
+        try {
+          const obj = JSON.parse(raw) as Record<string, unknown>;
+          if (
+            obj &&
+            typeof obj === 'object' &&
+            !Array.isArray(obj) &&
+            obj.v === PROTOCOL_VERSION &&
+            obj.session === cp.sessionId &&
+            typeof obj.round === 'number' &&
+            obj.round < cp.round &&
+            (obj.type === 'calls' || obj.type === 'ask' || obj.type === 'done')
+          ) {
+            // Never discard a brand-new `done` reply whose model echoed `round - 1` by mistake;
+            // only treat `done` as stale history if that earlier round already recorded a walkthrough!
+            if (obj.type === 'done') {
+              const priorRoundCompleted = (cp.messages ?? []).some(
+                (m) =>
+                  m.role === 'assistant' &&
+                  m.round === obj.round &&
+                  m.parts.some((p) => p.kind === 'walkthrough'),
+              );
+              if (!priorRoundCompleted) {
+                continue;
+              }
+            }
+            return true;
+          }
+        } catch {
+          // Ignore malformed block
+        }
+      }
+    }
+    return false;
+  }
+
+  private isNewCompletedSnapshot(snap: ConversationSnapshot, cp: TaskCheckpoint): boolean {
+    if (
+      snap.text.length === 0 ||
+      snap.generating ||
+      snap.cloudToolBusy ||
+      Boolean(snap.nativeConfirmationPending)
+    ) {
+      return false;
+    }
+    if (this.isStaleHistoricalSnapshot(snap, cp)) {
+      return false;
+    }
+    if (filterStreamingGcbFence(snap.text).inGcbFence && snap.gcbCodeBlocks.length === 0) {
+      return false;
+    }
+    if (this.hasMatchingGcbEnvelope(snap, cp)) {
+      return true;
+    }
+    const baseCount = cp.waitBaselineCount ?? 0;
+    const baseKey = cp.waitBaselineKey ?? null;
+    if (cp.platform === 'aistudio') {
+      return snap.assistantTurnCount > baseCount;
+    }
+    return (
+      snap.assistantTurnCount > baseCount ||
+      (snap.assistantMessageKey !== null &&
+        snap.assistantMessageKey !== baseKey &&
+        snap.assistantTurnCount >= Math.max(1, baseCount))
+    );
+  }
+
+  private async tryLockInitialRouteUpgrade(snap: ConversationSnapshot): Promise<boolean> {
+    const cp = this.current;
+    if (!cp) return false;
+    const canLock =
+      this.awaitingInitialRouteUpgrade ||
+      (cp.pendingOutboundText === null && (cp.state === 'WAIT_AI' || cp.state === 'PAUSED'));
+    if (
+      canLock &&
+      cp.binding.conversationKey === 'conv:new' &&
+      snap.documentId === cp.binding.documentId &&
+      snap.conversationKey !== 'conv:new'
+    ) {
+      cp.binding.conversationKey = snap.conversationKey;
+      cp.binding.route = snap.route;
+      this.awaitingInitialRouteUpgrade = false;
+      this.appendLog('info', `新会话路由已锁定为 ${snap.conversationKey}`);
+      await this.persistAndEmit();
+      return true;
+    }
+    return false;
+  }
+
+  private async pollWaitAiSnapshot(): Promise<void> {
+    if (this.aiPollInFlight) return;
+    if (!this.current || this.current.state !== 'WAIT_AI') return;
+
+    this.aiPollInFlight = true;
+    try {
+      let snap: ConversationSnapshot;
+      try {
+        snap = await this.adapter.snapshot();
+        this.consecutivePollErrors = 0;
+      } catch (err) {
+        this.consecutivePollErrors += 1;
+        if (this.consecutivePollErrors >= 3 && this.current && this.current.state === 'WAIT_AI') {
+          const msg = err instanceof Error ? err.message : String(err);
+          const reason = `绑定标签页不可用或已关闭：${msg}`;
+          if (this.subagentContext) {
+            await this.transitionToFailed(reason);
+          } else {
+            await this.transitionToPaused(reason);
+          }
+        }
+        return;
+      }
+      if (!this.current || this.current.state !== 'WAIT_AI') {
+        return;
+      }
+      const cp = this.current;
+      if (snap.documentId !== cp.binding.documentId) {
+        return;
+      }
+
+      await this.tryLockInitialRouteUpgrade(snap);
+
+      if (snap.conversationKey !== cp.binding.conversationKey) {
+        this.pauseRequested = true;
+        this.pausedByRouteSwitch = true;
+        cp.routeMismatchPaused = true;
+        await this.transitionToPaused(
+          `检测到会话切换 (${cp.binding.conversationKey} → ${snap.conversationKey})，旧任务结果已隔离，绝不注入新会话`,
+        );
+        return;
+      }
+
+      if (snap.platformBlocked) {
+        cp.platformBlockedPaused = true;
+        this.subagentContext?.onPlatformBlocked?.();
+        await this.transitionToPaused(`平台限制 [PLATFORM_BLOCKED]：${snap.error ?? 'Platform blocked'}`);
+        return;
+      }
+
+      if (snap.nativeConfirmationPending) {
+        this.pollCandidateSig = null;
+        if (cp.nativeConfirmationPending !== snap.nativeConfirmationPending) {
+          cp.nativeConfirmationPending = snap.nativeConfirmationPending;
+          cp.currentActivity = `等待你在 Gemini 网页端确认云端连接器操作：${snap.nativeConfirmationPending}`;
+          await this.persistAndEmit();
+        }
+        return;
+      } else if (cp.nativeConfirmationPending) {
+        cp.nativeConfirmationPending = null;
+        this.emit();
+      }
+
+      if (snap.generating || snap.cloudToolBusy) {
+        this.pollCandidateSig = null;
+        this.unsentDraftPollHits = 0;
+        if (this.isStaleHistoricalSnapshot(snap, cp)) {
+          return;
+        }
+        const baseCount = cp.waitBaselineCount ?? 0;
+        const baseKey = cp.waitBaselineKey ?? null;
+        const hasNew =
+          this.hasMatchingGcbEnvelope(snap, cp) ||
+          snap.assistantTurnCount > baseCount ||
+          (snap.assistantMessageKey !== null &&
+            snap.assistantMessageKey !== baseKey &&
+            snap.assistantTurnCount >= Math.max(1, baseCount));
+        if (hasNew && snap.text.length > 0) {
+          const filtered = filterStreamingGcbFence(snap.displayProse ?? snap.text);
+          const nextStreaming = filtered.visibleProse || null;
+          const nextInFence = Boolean(snap.streamingGcbBlock || filtered.inGcbFence);
+          const rawFrag = snap.streamingGcbRaw || filtered.rawGcbFragment || '';
+          const nextPreview = rawFrag ? (extractStreamingGcbPreview(rawFrag) ?? null) : null;
+          const previewChanged =
+            JSON.stringify(cp.streamingPreview ?? null) !== JSON.stringify(nextPreview);
+          if (
+            cp.streamingText !== nextStreaming ||
+            cp.streamingInFence !== nextInFence ||
+            previewChanged
+          ) {
+            cp.streamingText = nextStreaming;
+            cp.streamingInFence = nextInFence;
+            cp.streamingPreview = nextPreview;
+            this.emit();
+          }
+        }
+        return;
+      }
+
+      if (
+        isUnsentGcbDraftForRound(snap.draft, {
+          sessionId: cp.sessionId,
+          requestId: cp.requestId,
+          round: cp.round,
+        })
+      ) {
+        this.pollCandidateSig = null;
+        this.unsentDraftPollHits += 1;
+        if (this.unsentDraftPollHits >= 2) {
+          cp.pendingOutboundText = snap.draft;
+          cp.pendingNextRound = cp.round;
+          cp.pendingNextRequestId = cp.requestId;
+          this.appendLog(
+            'error',
+            `检测到第 ${cp.round} 轮消息 (${cp.requestId}) 仍滞留在输入框未发出，已暂停避免空等超时`,
+          );
+          await this.transitionToPaused(
+            `检测到第 ${cp.round} 轮消息仍滞留在输入框未发送，已暂停任务；请点击「确认发送」重试或在左侧页面手动点击发送`,
+          );
+        }
+        return;
+      }
+      this.unsentDraftPollHits = 0;
+
+      if (!this.isNewCompletedSnapshot(snap, cp)) {
+        this.pollCandidateSig = null;
+        if (this.clearStreamingPreview(cp)) {
+          this.emit();
+        }
+        return;
+      }
+
+      const sig = this.computeTurnSignature(snap);
+      if (this.pollCandidateSig === sig) {
+        cp.lastProcessedTurnSignature = sig;
+        this.clearAiTimer();
+        await this.processCompletedTurn(
+          snap.text,
+          snap.assistantMessageKey,
+          snap.gcbCodeBlocks,
+          snap.displayProse,
+        );
+      } else {
+        this.pollCandidateSig = sig;
+      }
+    } finally {
+      this.aiPollInFlight = false;
+    }
+  }
+
   private armAiTimeout(): void {
     this.clearAiTimer();
+    this.pollCandidateSig = null;
     this.aiTimeoutTimer = setTimeout(() => {
       void this.transitionToPaused(
         `等待模型回复超时 (${Math.round(this.aiTimeoutMs / 1000)} 秒)，已暂停任务`,
       );
     }, this.aiTimeoutMs);
+    if (this.aiPollIntervalMs > 0) {
+      this.aiPollTimer = setInterval(() => {
+        void this.pollWaitAiSnapshot();
+      }, this.aiPollIntervalMs);
+    }
   }
 
   private clearAiTimer(): void {
@@ -2083,11 +3377,20 @@ export class AgentRuntime {
       clearTimeout(this.aiTimeoutTimer);
       this.aiTimeoutTimer = null;
     }
+    if (this.aiPollTimer) {
+      clearInterval(this.aiPollTimer);
+      this.aiPollTimer = null;
+    }
+    this.pollCandidateSig = null;
+    this.unsentDraftPollHits = 0;
   }
 
   private async transitionToPaused(reason: string): Promise<void> {
     this.clearAiTimer();
     if (!this.current) return;
+    this.current.streamingText = null;
+    this.current.streamingInFence = false;
+    this.current.streamingPreview = null;
     this.current.state = 'PAUSED';
     this.current.phaseStartedAtMs = Date.now();
     this.current.currentActivity = reason;
@@ -2095,10 +3398,51 @@ export class AgentRuntime {
     await this.persistAndEmit();
   }
 
+  private async transitionToFailed(reason: string): Promise<void> {
+    this.clearAiTimer();
+    if (!this.current) return;
+    this.current.streamingText = null;
+    this.current.streamingInFence = false;
+    this.current.streamingPreview = null;
+    this.current.state = 'FAILED';
+    this.current.phaseStartedAtMs = Date.now();
+    this.current.currentActivity = reason;
+    this.current.pauseReason = reason;
+    await this.persistAndEmit();
+  }
+
+  private getActiveUserTaskIntentText(cp: TaskCheckpoint): string {
+    const messages = cp.messages ?? [];
+    let latestTask = '';
+    const trailingSteers: string[] = [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (!msg || msg.role !== 'user') continue;
+      for (let j = msg.parts.length - 1; j >= 0; j -= 1) {
+        const part = msg.parts[j];
+        if (!part) continue;
+        if (part.kind === 'steering' && part.text.trim()) {
+          trailingSteers.unshift(part.text.trim());
+        } else if (part.kind === 'text' && part.text.trim()) {
+          latestTask = part.text.trim();
+          break;
+        }
+      }
+      if (latestTask) break;
+    }
+    return [latestTask, ...trailingSteers].filter(Boolean).join('\n');
+  }
+
   private pushMessage(msg: ChatMessage): void {
     if (!this.current) return;
     if (!this.current.messages) {
       this.current.messages = [];
+    }
+    if (!msg.originSessionId) {
+      msg.originSessionId = this.current.sessionId;
+    }
+    if (msg.originRound === undefined) {
+      msg.originRound = msg.round;
     }
     this.current.messages.push(msg);
   }

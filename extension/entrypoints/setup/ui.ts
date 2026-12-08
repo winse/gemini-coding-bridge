@@ -12,6 +12,43 @@ import {
   validateSetupForm,
 } from '../../src/setup/generator';
 
+export type SetupScriptTabId = 'ps1' | 'cli' | 'manifest';
+
+/**
+ * Tab metadata for the generated-registration panel.
+ * Each tab owns its own copy label / usage hint, and only the PowerShell tab exposes the `.ps1` download,
+ * so the visible actions always match what the code box actually contains.
+ */
+const SCRIPT_TABS: ReadonlyArray<{
+  id: SetupScriptTabId;
+  label: string;
+  copyLabel: string;
+  copiedToast: string;
+  usageHint: string;
+}> = [
+  {
+    id: 'ps1',
+    label: 'PowerShell 脚本',
+    copyLabel: '复制 PowerShell 脚本',
+    copiedToast: '已复制 PowerShell 初始化脚本！在 Windows PowerShell 中粘贴回车即可一步完成注册。',
+    usageHint: '推荐方式：在 Windows PowerShell 中粘贴执行，自动完成 复制 gcb-host.exe → 注册 → 自检。',
+  },
+  {
+    id: 'cli',
+    label: 'CLI 单行命令',
+    copyLabel: '复制 CLI 单行命令',
+    copiedToast: '已复制 CLI 单行命令！在 PowerShell / CMD 中粘贴回车即可注册（需 exe 已在目标路径）。',
+    usageHint: '适用于 exe 已就位的场景：在 PowerShell / CMD 中粘贴这一行执行；不包含复制与自检步骤。',
+  },
+  {
+    id: 'manifest',
+    label: '清单 JSON',
+    copyLabel: '复制清单 JSON',
+    copiedToast: '已复制清单 JSON（仅供核对，无需手动创建）。',
+    usageHint: '仅供核对：注册脚本会自动写入该清单与 HKCU 注册表项，无需手动创建或粘贴。',
+  },
+];
+
 export interface SetupPageController {
   detectedExtensionId: string;
   checkConnection(): Promise<BridgeDashboardState>;
@@ -31,7 +68,7 @@ export interface SetupPageController {
  */
 export function mountSetupPageApp(root: HTMLElement, controller: SetupPageController) {
   let dashboard: BridgeDashboardState | null = null;
-  let activeScriptTab: 'ps1' | 'cli' | 'manifest' = 'ps1';
+  let activeScriptTab: SetupScriptTabId = 'ps1';
   let feedbackMsg: { text: string; isError?: boolean } | null = null;
   let prefsInitializedFromState = false;
 
@@ -79,8 +116,13 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
   function render(): void {
     root.replaceChildren();
     const validation = validateSetupForm(form);
+    // Progressive readiness: every later step requires all earlier steps to be satisfied.
+    const paramsReady = validation.valid;
     const hostConnected = Boolean(dashboard?.hostConnected);
-    const workspaceReady = (dashboard?.workspaces.length ?? 0) > 0;
+    const hasWorkspace = (dashboard?.workspaces.length ?? 0) > 0;
+    const hostReady = paramsReady && hostConnected;
+    const workspaceReady = hostReady && hasWorkspace;
+    const activeTabMeta = SCRIPT_TABS.find((t) => t.id === activeScriptTab) ?? SCRIPT_TABS[0]!;
 
     const shell = el('div', 'setup-shell');
 
@@ -95,8 +137,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     const stepsBar = el('div', 'setup-steps');
     const steps = [
       { label: '1. 扩展已就绪', done: true },
-      { label: '2. 参数已填妥', done: validation.valid },
-      { label: '3. Host 已握手', done: hostConnected },
+      { label: '2. 参数已填妥', done: paramsReady },
+      { label: '3. Host 已握手', done: hostReady },
       { label: '4. 项目已授权', done: workspaceReady },
     ];
     for (const s of steps) {
@@ -106,10 +148,14 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     const launchGeminiBtn = el(
       'button',
-      hostConnected && workspaceReady ? 'btn btn-primary' : 'btn',
-      '保存并打开 Gemini 网页端 →',
+      workspaceReady ? 'btn btn-primary' : 'btn',
+      workspaceReady ? '保存并打开 Gemini 网页端 →' : '保存并打开 Gemini 网页端（完成前 4 步后解锁）',
     );
     launchGeminiBtn.dataset.testid = 'btn-save-and-open-gemini';
+    launchGeminiBtn.disabled = !workspaceReady;
+    launchGeminiBtn.title = workspaceReady
+      ? '保存当前偏好并打开 Gemini 网页端'
+      : '需依次完成：参数填妥 → Host 握手 → 项目授权';
     launchGeminiBtn.addEventListener('click', () => {
       void (async () => {
         try {
@@ -161,6 +207,15 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       ),
     );
     formCard.appendChild(formHead);
+
+    if (!validation.valid) {
+      const errBox = el('div', 'error-list');
+      errBox.dataset.testid = 'form-error-list';
+      for (const msg of validation.errors) {
+        errBox.appendChild(el('div', 'error-item', `• ${msg}`));
+      }
+      formCard.appendChild(errBox);
+    }
 
     // Compact 3-column preparation status bar
     const prepList = el('div', 'prep-list');
@@ -342,11 +397,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     scriptHead.appendChild(el('h2', 'card-title', '第一步：执行自动生成的注册脚本'));
 
     const tabBar = el('div', 'tab-bar');
-    for (const t of [
-      { id: 'ps1', label: 'PowerShell 脚本' },
-      { id: 'cli', label: 'CLI 单行命令' },
-      { id: 'manifest', label: '清单 JSON' },
-    ] as const) {
+    for (const t of SCRIPT_TABS) {
       const tb = el('button', `tab-btn ${activeScriptTab === t.id ? 'active' : ''}`.trim(), t.label);
       tb.type = 'button';
       tb.dataset.testid = `tab-${t.id}`;
@@ -370,29 +421,42 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     codeBox.textContent = computeCurrentCodeText();
     scriptCard.appendChild(codeBox);
 
+    const usageHint = el('div', 'field-hint', activeTabMeta.usageHint);
+    usageHint.dataset.testid = 'script-usage-hint';
+    scriptCard.appendChild(usageHint);
+
     function updateDynamicCodePreview(): void {
       codeBox.textContent = computeCurrentCodeText();
     }
 
     const scriptActions = el('div', 'btn-row');
-    const copyScriptBtn = el('button', 'btn btn-primary', '复制当前初始化指令');
+    const copyScriptBtn = el('button', 'btn btn-primary', activeTabMeta.copyLabel);
     copyScriptBtn.dataset.testid = 'btn-copy-script';
-    copyScriptBtn.disabled = !validation.valid;
+    copyScriptBtn.disabled = !paramsReady;
+    copyScriptBtn.title = paramsReady ? activeTabMeta.usageHint : '请先补全左侧必填参数';
     copyScriptBtn.addEventListener('click', () => {
       const txt = computeCurrentCodeText();
       void navigator.clipboard?.writeText(txt);
-      setFeedback('已复制初始化注册指令！在 Windows PowerShell 中粘贴回车即可一步完成注册。');
+      setFeedback(activeTabMeta.copiedToast);
     });
 
-    const downloadPs1Btn = el('button', 'btn', '下载 gcb-init-setup.ps1');
-    downloadPs1Btn.dataset.testid = 'btn-download-ps1';
-    downloadPs1Btn.disabled = !validation.valid;
-    downloadPs1Btn.addEventListener('click', () => {
-      downloadPowerShellScript(buildPowerShellSetupScript(form));
-      setFeedback('已下载专属初始化脚本 gcb-init-setup.ps1。');
-    });
+    scriptActions.appendChild(copyScriptBtn);
 
-    scriptActions.append(copyScriptBtn, downloadPs1Btn);
+    // The `.ps1` download only makes sense for the PowerShell tab — hide it on CLI / manifest tabs.
+    if (activeScriptTab === 'ps1') {
+      const downloadPs1Btn = el('button', 'btn', '下载 gcb-init-setup.ps1');
+      downloadPs1Btn.dataset.testid = 'btn-download-ps1';
+      downloadPs1Btn.disabled = !paramsReady;
+      downloadPs1Btn.title = paramsReady
+        ? '下载脚本文件，双击或右键「使用 PowerShell 运行」'
+        : '请先补全左侧必填参数';
+      downloadPs1Btn.addEventListener('click', () => {
+        downloadPowerShellScript(buildPowerShellSetupScript(form));
+        setFeedback('已下载专属初始化脚本 gcb-init-setup.ps1。');
+      });
+      scriptActions.appendChild(downloadPs1Btn);
+    }
+
     scriptCard.appendChild(scriptActions);
     rightCol.appendChild(scriptCard);
 
@@ -401,9 +465,12 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     verifyCard.dataset.testid = 'card-live-verify';
     verifyCard.appendChild(el('h2', 'card-title', '第二步：同页检测握手与绑定项目'));
 
-    const verifyBox = el('div', `verify-box ${hostConnected ? 'connected' : ''}`.trim());
+    const verifyBox = el(
+      'div',
+      `verify-box ${hostReady ? 'connected' : hostConnected ? 'warn' : ''}`.trim(),
+    );
     verifyBox.dataset.testid = 'verify-status-box';
-    if (hostConnected && dashboard?.hostInfo) {
+    if (hostReady && dashboard?.hostInfo) {
       verifyBox.append(
         el(
           'div',
@@ -416,6 +483,15 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           `协议版本: GCB/${dashboard.hostInfo.protocolVersion} · 单帧上限: ${Math.round(dashboard.hostInfo.maxFrameBytes / 1024)} KiB · ${dashboard.hostInfo.privilegeNotice}`,
         ),
       );
+    } else if (hostConnected && !paramsReady) {
+      verifyBox.append(
+        el('div', 'badge-warn', '◐ 本地 Host 已响应，但左侧参数尚未通过校验'),
+        el(
+          'div',
+          'field-hint',
+          '当前注册的 Host 可能使用了旧参数：请先在左侧补全必填项，再继续后续步骤。',
+        ),
+      );
     } else {
       verifyBox.append(
         el('div', 'badge-err', '○ 尚未检测到本地 Host 响应'),
@@ -424,7 +500,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           'field-hint',
           dashboard?.hostError
             ? `最近诊断信息：${dashboard.hostError}`
-            : '请先在 PowerShell 运行上方生成的初始化指令（或双击 installer\\windows\\Launch-Setup.cmd），随后点击下方「检测 Host 握手」。',
+            : '请先在 PowerShell 运行上方生成的初始化指令（或双击 installer\\windows\\Launch-Setup.cmd），随后点击下方「1. 检测 Host 握手」。',
         ),
       );
     }
@@ -435,7 +511,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     wsBox.appendChild(
       el('span', 'field-label', `已授权本地工作区 (${dashboard?.workspaces.length ?? 0})`),
     );
-    if (workspaceReady && dashboard) {
+    if (hasWorkspace && dashboard) {
       const wsList = el('div', 'ws-list');
       for (const w of dashboard.workspaces) {
         wsList.appendChild(el('span', 'ws-tag', `✓ ${w.name} (${w.displayHint})`));
@@ -443,14 +519,28 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       wsBox.appendChild(wsList);
     } else {
       wsBox.appendChild(
-        el('span', 'field-hint', '握手成功后可点击「弹窗选择本地项目目录」完成工作区绑定。'),
+        el(
+          'span',
+          'field-hint',
+          hostReady
+            ? '握手已成功：请点击「2. 弹窗选择本地项目目录」完成工作区绑定。'
+            : '握手成功后可点击「2. 弹窗选择本地项目目录」完成工作区绑定。',
+        ),
       );
     }
     verifyCard.appendChild(wsBox);
 
     const verifyBtns = el('div', 'btn-row');
-    const pingBtn = el('button', 'btn btn-primary', '1. 检测 Host 握手');
+    const pingBtn = el(
+      'button',
+      'btn btn-primary',
+      hostReady ? '✓ 1. Host 握手已确认' : '1. 检测 Host 握手',
+    );
     pingBtn.dataset.testid = 'btn-verify-handshake';
+    pingBtn.disabled = !paramsReady;
+    pingBtn.title = paramsReady
+      ? '检测本地 Native Host 是否已注册并正常响应'
+      : '前置未完成：请先在左侧补全必填参数';
     pingBtn.addEventListener('click', () => {
       void (async () => {
         try {
@@ -466,8 +556,16 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       })();
     });
 
-    const pickWsBtn = el('button', 'btn', '2. 弹窗选择本地项目目录');
+    const pickWsBtn = el(
+      'button',
+      'btn',
+      workspaceReady ? '✓ 2. 项目目录已授权' : '2. 弹窗选择本地项目目录',
+    );
     pickWsBtn.dataset.testid = 'btn-setup-pick-workspace';
+    pickWsBtn.disabled = !hostReady;
+    pickWsBtn.title = hostReady
+      ? '弹出系统目录选择框，授权一个本地项目目录'
+      : '前置未完成：请先完成「1. 检测 Host 握手」';
     pickWsBtn.addEventListener('click', () => {
       void (async () => {
         try {
@@ -479,9 +577,16 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       })();
     });
 
-    const savePrefsBtn = el('button', 'btn btn-success', '3. 仅保存偏好配置');
+    const savePrefsBtn = el(
+      'button',
+      'btn btn-success',
+      workspaceReady ? '3. 保存偏好配置' : '3. 仅保存偏好配置',
+    );
     savePrefsBtn.dataset.testid = 'btn-save-preferences';
-    savePrefsBtn.disabled = !validation.consentValid;
+    savePrefsBtn.disabled = !workspaceReady;
+    savePrefsBtn.title = workspaceReady
+      ? '保存默认权限模式、自动回传与白名单命令'
+      : '前置未完成：请先完成「2. 弹窗选择本地项目目录」';
     savePrefsBtn.addEventListener('click', () => {
       void (async () => {
         try {
@@ -499,6 +604,22 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     verifyBtns.append(pingBtn, pickWsBtn, savePrefsBtn);
     verifyCard.appendChild(verifyBtns);
+
+    // Explicit "what is blocking the next step" explainer — keeps the progressive chain self-explanatory.
+    const gateHint = el(
+      'div',
+      `step-gate-hint ${workspaceReady ? 'done' : ''}`.trim(),
+      workspaceReady
+        ? '✓ 全部前置步骤已完成：可保存偏好配置，或点击右上角「保存并打开 Gemini 网页端」。'
+        : !paramsReady
+          ? '① 当前卡在「参数填妥」：请先在左侧补全扩展 ID / Host 路径并勾选云端知悉，后续按钮才会解锁。'
+          : !hostConnected
+            ? '② 当前卡在「Host 握手」：请先执行上方注册指令，再点击「1. 检测 Host 握手」。'
+            : '③ 当前卡在「项目授权」：请点击「2. 弹窗选择本地项目目录」完成授权。',
+    );
+    gateHint.dataset.testid = 'step-gate-hint';
+    verifyCard.appendChild(gateHint);
+
     rightCol.appendChild(verifyCard);
 
     grid.append(leftCol, rightCol);

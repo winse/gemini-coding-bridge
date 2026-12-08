@@ -1,9 +1,48 @@
-import { ToolCallItem } from '../protocol/schemas';
+import { LOCAL_MCP_PREFIX, ToolCallItem } from '../protocol/schemas';
 
 export interface DoomLoopVerdict {
   tripped: boolean;
-  kind?: 'identical_calls' | 'identical_error' | 'no_progress';
+  kind?: 'identical_calls' | 'identical_error' | 'no_progress' | 'long_exploration';
   reason?: string;
+}
+
+export interface ToolBatchProgressContext {
+  /** True for Ask mode, explore/reviewer subagents, or pure read-only code analysis tasks. */
+  readOnlyContext?: boolean;
+  /** Call IDs that failed (tool error or non-zero command exit code). */
+  failedCallIds?: ReadonlySet<string>;
+  /** Call IDs that succeeded with empty output (e.g. search with 0 hits, empty list_files). */
+  emptyResultCallIds?: ReadonlySet<string>;
+  /** Relative paths modified in this round so subsequent re-reads count as fresh evidence. */
+  editedPaths?: readonly string[];
+}
+
+const READ_ONLY_INTENT_RE =
+  /分析|了解|熟悉|梳理|总结|汇总|概括|概览|介绍|解释|说明|查看|阅读|读一下|读代码|浏览|巡检|审查|评审|复盘|架构|结构|原理|流程|调用链|依赖关系|对比|检索|查找|搜索|排查|诊断|看看.*代码|analyze|analyse|explain|review|inspect|explore|summarize|summarise|overview|understand|audit|architecture|walkthrough|investigate|diagnose|read\s+(?:the\s+)?code/i;
+
+const NON_MUTATING_REFERENCE_RE =
+  /(?:最近|已|刚|历史|上次|之前|本次|git\s*)(?:修改|改动|更改|变更|提交|新增|删除)(?:的|过|记录|历史|文件|内容|代码)?|(?:修改|改动|变更)(?:记录|历史|摘要|说明|建议)|(?:优化|改进|重构|修复)(?:建议|方案|思路|方向|计划)|(?:recent|existing|last|previous)\s+(?:changes?|edits?|modifications?)/gi;
+
+const MUTATION_INTENT_RE =
+  /修复|修一下|修改|改动|更改|改造|改一下|实现|新增|添加|加上|创建|编写|写一个|写单测|补测试|重构|删除|删掉|移除|清理|替换|重命名|升级|迁移|格式化|优化(?:代码|性能|实现|逻辑)|\b(?:fix|edit|modify|implement|add|create|write|refactor|delete|remove|rename|replace|migrate|upgrade|patch)\b/i;
+
+/**
+ * Classifies whether a user task prompt expresses a pure read-only exploration / analysis /
+ * code-review intent (without asking to modify files).
+ */
+export function isReadOnlyAnalysisTask(taskText: string | null | undefined): boolean {
+  const trimmed = (taskText ?? '').trim();
+  if (!trimmed) return false;
+  if (!READ_ONLY_INTENT_RE.test(trimmed)) return false;
+  const withoutPastRefs = trimmed.replace(NON_MUTATING_REFERENCE_RE, ' ');
+  return !MUTATION_INTENT_RE.test(withoutPastRefs);
+}
+
+function normalizePath(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .trim();
 }
 
 function stableStringify(val: unknown): string {
@@ -17,12 +56,65 @@ function stableStringify(val: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify((val as Record<string, unknown>)[k])}`).join(',')}}`;
 }
 
+function extractExplorationKeys(call: ToolCallItem): string[] {
+  const args = call.args ?? {};
+  switch (call.name) {
+    case 'read_files': {
+      if (!Array.isArray(args.files)) return [];
+      const keys: string[] = [];
+      for (const item of args.files) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as { path?: unknown; startLine?: unknown; endLine?: unknown };
+        const p = normalizePath(rec.path);
+        if (!p) continue;
+        const start = typeof rec.startLine === 'number' ? rec.startLine : '';
+        const end = typeof rec.endLine === 'number' ? rec.endLine : '';
+        keys.push(`read:${p}:${start}:${end}`);
+      }
+      return keys;
+    }
+    case 'list_files': {
+      const p = normalizePath(args.path ?? '.');
+      const depth = args.depth ?? '';
+      const limit = args.limit ?? '';
+      const cursor = args.cursor ?? '';
+      return [`list:${p}:${depth}:${limit}:${cursor}`];
+    }
+    case 'search': {
+      const query = String(args.query ?? '').trim();
+      const mode = String(args.mode ?? 'literal');
+      const glob = String(args.glob ?? '');
+      const cursor = String(args.cursor ?? '');
+      return query ? [`search:${mode}:${glob}:${query}:${cursor}`] : [];
+    }
+    case 'project_info':
+      return ['project_info'];
+    case 'run_command':
+    case 'start_job':
+      return [`cmd:${call.name}:${stableStringify(args)}`];
+    case 'tool_lookup':
+    case 'get_tool_schema':
+      return [`meta:${call.name}:${stableStringify(args)}`];
+    default:
+      if (call.name.startsWith(LOCAL_MCP_PREFIX)) {
+        return [`mcp:${call.name}:${stableStringify(args)}`];
+      }
+      return [];
+  }
+}
+
 /**
  * OpenCode-inspired Doom-Loop & No-Progress Circuit Breaker ("知进退").
- * Detects:
+ * Distinguishes productive forward exploration (reading new files, searching unseen queries,
+ * listing new directories, running passing diagnostic commands) from genuine spinning:
  * 1. 3 consecutive identical tool call batches (exact same tool + args)
- * 2. 3 consecutive rounds hitting the exact same error signature (e.g. same failing test/compile error)
- * 3. N consecutive rounds (default 6) with zero file modifications and zero task completion
+ * 2. 3 consecutive rounds hitting the exact same error signature
+ * 3. N consecutive stagnant rounds (default 6) with zero edits AND zero novel successful exploration
+ *    (catches A->B->A->B re-read loops, repeated empty searches, or failing retries)
+ * 4. For mutation tasks only: soft check-in after M consecutive rounds (default 12) of novel
+ *    read-only exploration with no file edits yet. Pure read-only contexts (Ask mode, explore/reviewer
+ *    subagents, or read-only analysis tasks like "分析一下当前的代码库") are never interrupted for
+ *    reading brand-new code.
  */
 export class AutonomousLoopGuard {
   private lastCallSignature: string | null = null;
@@ -31,14 +123,17 @@ export class AutonomousLoopGuard {
   private lastErrorSignature: string | null = null;
   private identicalErrorStreak = 0;
 
-  private roundsWithoutEdit = 0;
+  private stagnantRounds = 0;
+  private novelExplorationStreak = 0;
+  private readonly seenExplorationKeys = new Set<string>();
   private verificationRejectionCount = 0;
 
   constructor(
     private readonly maxIdenticalCalls = 3,
     private readonly maxIdenticalErrors = 3,
-    private readonly maxRoundsWithoutEdit = 6,
+    private readonly maxStagnantRounds = 6,
     private readonly maxVerificationRejections = 2,
+    private readonly maxNovelExplorationRounds = 12,
   ) {}
 
   reset(): void {
@@ -46,14 +141,50 @@ export class AutonomousLoopGuard {
     this.identicalCallStreak = 0;
     this.lastErrorSignature = null;
     this.identicalErrorStreak = 0;
-    this.roundsWithoutEdit = 0;
+    this.stagnantRounds = 0;
+    this.novelExplorationStreak = 0;
+    this.seenExplorationKeys.clear();
     this.verificationRejectionCount = 0;
+  }
+
+  /**
+   * Resets consecutive pause streak counters after explicit user confirmation to continue,
+   * while keeping `seenExplorationKeys` so already-read files are still recognized as duplicates.
+   */
+  acknowledgeUserContinue(): void {
+    this.identicalCallStreak = 0;
+    this.identicalErrorStreak = 0;
+    this.stagnantRounds = 0;
+    this.novelExplorationStreak = 0;
+  }
+
+  private invalidateAfterEdit(editedPaths?: readonly string[]): void {
+    const normalizedEdited = editedPaths
+      ? new Set(editedPaths.map(normalizePath).filter(Boolean))
+      : null;
+
+    for (const key of Array.from(this.seenExplorationKeys)) {
+      if (key.startsWith('cmd:')) {
+        this.seenExplorationKeys.delete(key);
+        continue;
+      }
+      if (normalizedEdited && normalizedEdited.size > 0 && key.startsWith('read:')) {
+        const rest = key.slice('read:'.length);
+        const lastColon = rest.lastIndexOf(':');
+        const prevColon = lastColon >= 0 ? rest.lastIndexOf(':', lastColon - 1) : -1;
+        const filePath = prevColon >= 0 ? rest.slice(0, prevColon) : rest;
+        if (normalizedEdited.has(filePath)) {
+          this.seenExplorationKeys.delete(key);
+        }
+      }
+    }
   }
 
   recordToolBatch(
     calls: ToolCallItem[],
     hadEffectiveEdit: boolean,
     errorSignatures: string[],
+    context?: ToolBatchProgressContext,
   ): DoomLoopVerdict {
     const batchSig = calls
       .map((c) => `${c.name}:${stableStringify(c.args)}`)
@@ -95,16 +226,49 @@ export class AutonomousLoopGuard {
     }
 
     if (hadEffectiveEdit) {
-      this.roundsWithoutEdit = 0;
-    } else {
-      this.roundsWithoutEdit += 1;
-      if (this.roundsWithoutEdit >= this.maxRoundsWithoutEdit) {
+      this.stagnantRounds = 0;
+      this.novelExplorationStreak = 0;
+      this.invalidateAfterEdit(context?.editedPaths);
+      return { tripped: false };
+    }
+
+    let novelCount = 0;
+    const assumeAllFailed = !context?.failedCallIds && errorSignatures.length > 0;
+    if (!assumeAllFailed) {
+      for (const call of calls) {
+        if (context?.failedCallIds?.has(call.id)) continue;
+        if (context?.emptyResultCallIds?.has(call.id)) continue;
+        for (const key of extractExplorationKeys(call)) {
+          if (!this.seenExplorationKeys.has(key)) {
+            this.seenExplorationKeys.add(key);
+            novelCount += 1;
+          }
+        }
+      }
+    }
+
+    if (novelCount > 0) {
+      this.stagnantRounds = 0;
+      this.novelExplorationStreak += 1;
+      if (!context?.readOnlyContext && this.novelExplorationStreak >= this.maxNovelExplorationRounds) {
         return {
           tripped: true,
-          kind: 'no_progress',
-          reason: `连续 ${this.roundsWithoutEdit} 轮未产生有效代码修改，已暂停避免空转；你可以用 @文件 直接指明修改位置`,
+          kind: 'long_exploration',
+          reason: `已连续阅读/探索 ${this.novelExplorationStreak} 轮新代码（累计 ${this.seenExplorationKeys.size} 项），暂未开始修改文件；若仍在调研点击「确认发送」即可继续，或直接输入 @文件 聚焦目标范围`,
         };
       }
+      return { tripped: false };
+    }
+
+    this.stagnantRounds += 1;
+    if (this.stagnantRounds >= this.maxStagnantRounds) {
+      return {
+        tripped: true,
+        kind: 'no_progress',
+        reason: context?.readOnlyContext
+          ? `连续 ${this.stagnantRounds} 轮未获取到新的代码或检索进展（重复读取/空检索/报错），已暂停避免空转；你可以指定重点文件或让 AI 先汇总当前结论`
+          : `连续 ${this.stagnantRounds} 轮未产生有效代码修改或新的有效探索进展，已暂停避免空转；你可以用 @文件 直接指明目标位置`,
+      };
     }
 
     return { tripped: false };

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DomGeminiAdapter } from '../src/adapter';
 import { AgentRuntime } from '../src/agent/loop';
 import {
@@ -178,8 +178,12 @@ describe('V4 External MCP Catalog, Dual-Channel Coexistence & Self-Healing', () 
     pre.textContent = '{"v":1,"type":"done","session":"s1","request":"r1","round":1,"summary":"All done"}';
     reply.appendChild(pre);
 
-    await new Promise((r) => setTimeout(r, 110));
-    expect(events).toContain('turn_completed');
+    await vi.waitFor(
+      () => {
+        expect(events).toContain('turn_completed');
+      },
+      { timeout: 600, interval: 15 },
+    );
     unsub();
   });
 

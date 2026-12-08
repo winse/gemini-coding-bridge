@@ -1,8 +1,18 @@
-import { PLATFORM_BLOCK_KEYWORDS } from './selectors';
+import {
+  extractAssistantDisplay,
+  extractUserTurnBlockText,
+  isStandaloneGcbV1Json,
+  normalizeCodeBlockText,
+} from './reader';
+import { classifyDomUserTurn } from '../storage/history-sync';
+import { isButtonInteractable, isElementVisible, isInsideGcbUi, PLATFORM_BLOCK_KEYWORDS } from './selectors';
+import { isSamePayloadText, userTurnMatchesPayload } from './sender';
 import {
   AdapterEvent,
   ConversationBinding,
   ConversationSnapshot,
+  ConversationTranscript,
+  DomTranscriptTurn,
   PlatformAdapter,
   SendReceipt,
 } from './types';
@@ -107,7 +117,9 @@ export function deriveAIStudioConversationKey(pathname: string, search = ''): st
 }
 
 function isInsideMonacoEditor(el: Element): boolean {
-  return Boolean(el.closest('.monaco-editor') || el.closest('.monaco-diff-editor'));
+  return Boolean(
+    isInsideGcbUi(el) || el.closest('.monaco-editor') || el.closest('.monaco-diff-editor'),
+  );
 }
 
 export function findAIStudioComposer(root: ParentNode): HTMLElement | null {
@@ -117,7 +129,7 @@ export function findAIStudioComposer(root: ParentNode): HTMLElement | null {
       if (isInsideMonacoEditor(el)) {
         continue;
       }
-      if (!el.hasAttribute('hidden') && el.getAttribute('aria-hidden') !== 'true') {
+      if (isElementVisible(el)) {
         return el;
       }
     }
@@ -130,7 +142,7 @@ function findVisibleButton(root: ParentNode, selectors: readonly string[]): HTML
     const matches = root.querySelectorAll<HTMLButtonElement>(sel);
     for (const btn of matches) {
       if (isInsideMonacoEditor(btn)) continue;
-      if (!btn.hasAttribute('hidden') && btn.getAttribute('aria-hidden') !== 'true') {
+      if (isElementVisible(btn)) {
         return btn;
       }
     }
@@ -158,12 +170,14 @@ function classifyAIStudioTurnRole(turnEl: HTMLElement): 'user' | 'model' | null 
 interface ParsedTurns {
   userEls: HTMLElement[];
   assistantEls: HTMLElement[];
+  orderedTurns: Array<{ role: 'user' | 'assistant'; el: HTMLElement; roleIdx: number }>;
   lastTurnRole: 'user' | 'model' | null;
 }
 
 function collectAIStudioTurns(doc: Document): ParsedTurns {
   const userEls: HTMLElement[] = [];
   const assistantEls: HTMLElement[] = [];
+  const orderedTurns: Array<{ role: 'user' | 'assistant'; el: HTMLElement; roleIdx: number }> = [];
   let lastTurnRole: 'user' | 'model' | null = null;
 
   let rawTurns: HTMLElement[] = [];
@@ -180,9 +194,11 @@ function collectAIStudioTurns(doc: Document): ParsedTurns {
       if (isInsideMonacoEditor(t)) continue;
       const role = classifyAIStudioTurnRole(t);
       if (role === 'user') {
+        orderedTurns.push({ role: 'user', el: t, roleIdx: userEls.length });
         userEls.push(t);
         lastTurnRole = 'user';
       } else if (role === 'model') {
+        orderedTurns.push({ role: 'assistant', el: t, roleIdx: assistantEls.length });
         assistantEls.push(t);
         lastTurnRole = 'model';
       }
@@ -197,16 +213,18 @@ function collectAIStudioTurns(doc: Document): ParsedTurns {
     for (const el of allFallback) {
       if (isInsideMonacoEditor(el)) continue;
       if (el.getAttribute('data-gcb-role') === 'user-message') {
+        orderedTurns.push({ role: 'user', el, roleIdx: userEls.length });
         userEls.push(el);
         lastTurnRole = 'user';
       } else {
+        orderedTurns.push({ role: 'assistant', el, roleIdx: assistantEls.length });
         assistantEls.push(el);
         lastTurnRole = 'model';
       }
     }
   }
 
-  return { userEls, assistantEls, lastTurnRole };
+  return { userEls, assistantEls, orderedTurns, lastTurnRole };
 }
 
 function computeAIStudioTurnKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
@@ -264,6 +282,116 @@ function extractRawGcbFences(markdown: string): string[] {
   return blocks;
 }
 
+function extractAIStudioAssistantGcbBlocks(el: HTMLElement, rawText: string): string[] {
+  const gcbCodeBlocks: string[] = [];
+  for (const sel of AISTUDIO_SELECTORS.gcbCodeBlocks) {
+    const blocks = Array.from(el.querySelectorAll<HTMLElement>(sel));
+    if (blocks.length > 0) {
+      for (const b of blocks) {
+        if (b.closest('blockquote')) continue;
+        const code = (b.textContent ?? '').trim();
+        if (code) gcbCodeBlocks.push(code);
+      }
+      break;
+    }
+  }
+  if (gcbCodeBlocks.length === 0 && rawText.includes('```')) {
+    gcbCodeBlocks.push(...extractRawGcbFences(rawText));
+  }
+  if (gcbCodeBlocks.length === 0) {
+    const seen = new Set<string>();
+    const genericBlocks = Array.from(
+      el.querySelectorAll<HTMLElement>('pre code, ms-code-block pre, pre'),
+    );
+    for (const b of genericBlocks) {
+      if (b.closest('blockquote') || b.closest('ms-thought-chunk')) continue;
+      if (b.tagName === 'PRE' && b.querySelector('code')) continue;
+      const code = normalizeCodeBlockText(b.textContent ?? '');
+      if (!code || seen.has(code)) continue;
+      if (isStandaloneGcbV1Json(code)) {
+        seen.add(code);
+        gcbCodeBlocks.push(code);
+      }
+    }
+  }
+  return gcbCodeBlocks;
+}
+
+export function readAIStudioTranscript(
+  doc: Document,
+  locationHref: string,
+  documentId: string,
+  maxTurns = 200,
+): ConversationTranscript {
+  const url = new URL(locationHref, 'https://aistudio.google.com');
+  const route = `${url.pathname}${url.search}`;
+  const conversationKey = deriveAIStudioConversationKey(url.pathname, url.search);
+
+  const { assistantEls, orderedTurns } = collectAIStudioTurns(doc);
+  const lastAssistant = assistantEls.length > 0 ? assistantEls[assistantEls.length - 1]! : null;
+  const activeStopBtn = isRunButtonInStopState(doc);
+  const busyNodes = Array.from(
+    doc.querySelectorAll(
+      'ms-chat-turn[aria-busy="true"], ms-chat-turn .thinking-indicator, ms-thought-chunk[data-streaming="true"]',
+    ),
+  );
+  const generating = Boolean(
+    activeStopBtn ||
+      busyNodes.some((n) => isElementVisible(n)) ||
+      (lastAssistant &&
+        (lastAssistant.getAttribute('data-streaming') === 'true' ||
+          lastAssistant.getAttribute('aria-busy') === 'true')),
+  );
+
+  const sliced =
+    orderedTurns.length > maxTurns ? orderedTurns.slice(orderedTurns.length - maxTurns) : orderedTurns;
+  const turns: DomTranscriptTurn[] = [];
+
+  for (const item of sliced) {
+    if (item.role === 'user') {
+      const rawText = extractUserTurnBlockText(item.el);
+      if (!rawText) continue;
+      const classified = classifyDomUserTurn(rawText);
+      turns.push({
+        role: 'user',
+        index: item.roleIdx,
+        messageKey: computeAIStudioTurnKey(item.el, 'u', item.roleIdx),
+        rawText,
+        isInternalGcbEnvelope: classified.isInternalGcbEnvelope,
+        extractedUserPrompt: classified.extractedUserPrompt,
+        extractedSteeringTexts: classified.extractedSteeringTexts,
+      });
+    } else {
+      if (generating && item.el === lastAssistant) continue;
+      const rawText = (item.el.textContent ?? '').trim();
+      const gcbCodeBlocks = extractAIStudioAssistantGcbBlocks(item.el, rawText);
+      const display = extractAssistantDisplay(
+        item.el,
+        false,
+        AISTUDIO_SELECTORS.gcbCodeBlocks,
+        gcbCodeBlocks,
+      );
+      if (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) continue;
+      turns.push({
+        role: 'assistant',
+        index: item.roleIdx,
+        messageKey: computeAIStudioTurnKey(item.el, 'a', item.roleIdx),
+        rawText,
+        displayProse: display.displayProse,
+        gcbCodeBlocks,
+      });
+    }
+  }
+
+  return {
+    route,
+    conversationKey,
+    documentId,
+    generating,
+    turns,
+  };
+}
+
 export function readAIStudioSnapshot(
   doc: Document,
   locationHref: string,
@@ -286,36 +414,31 @@ export function readAIStudioSnapshot(
 
   const text = lastAssistant ? (lastAssistant.textContent ?? '').trim() : '';
 
-  const gcbCodeBlocks: string[] = [];
-  if (lastAssistant) {
-    for (const sel of AISTUDIO_SELECTORS.gcbCodeBlocks) {
-      const blocks = Array.from(lastAssistant.querySelectorAll<HTMLElement>(sel));
-      if (blocks.length > 0) {
-        for (const b of blocks) {
-          if (b.closest('blockquote')) continue;
-          const code = (b.textContent ?? '').trim();
-          if (code) gcbCodeBlocks.push(code);
-        }
-        break;
-      }
-    }
-    if (gcbCodeBlocks.length === 0 && text.includes('```')) {
-      gcbCodeBlocks.push(...extractRawGcbFences(text));
-    }
-  }
+  const gcbCodeBlocks = lastAssistant ? extractAIStudioAssistantGcbBlocks(lastAssistant, text) : [];
 
   const activeStopBtn = isRunButtonInStopState(doc);
+  const busyNodes = Array.from(
+    doc.querySelectorAll(
+      'ms-chat-turn[aria-busy="true"], ms-chat-turn .thinking-indicator, ms-thought-chunk[data-streaming="true"]',
+    ),
+  );
   const spinnerBusy = Boolean(
-    doc.querySelector('[aria-busy="true"], ms-chat-turn .thinking-indicator, ms-thought-chunk[data-streaming="true"]') ||
-      (lastAssistant && lastAssistant.getAttribute('data-streaming') === 'true'),
+    busyNodes.some((n) => isElementVisible(n)) ||
+      (lastAssistant &&
+        (lastAssistant.getAttribute('data-streaming') === 'true' ||
+          lastAssistant.getAttribute('aria-busy') === 'true')),
   );
   const generating = Boolean(activeStopBtn) || spinnerBusy;
 
   const composer = findAIStudioComposer(doc);
+  const composerReady = Boolean(composer);
   const draft = composer
     ? composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement
       ? composer.value.trim()
-      : (composer.textContent ?? '').replace(/\u200B/g, '').trim()
+      : (composer.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+    : '';
+  const lastUserText = lastUser
+    ? (lastUser.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
     : '';
 
   let error: string | null = null;
@@ -323,6 +446,7 @@ export function readAIStudioSnapshot(
   for (const sel of AISTUDIO_SELECTORS.alertBanners) {
     const alerts = Array.from(doc.querySelectorAll<HTMLElement>(sel));
     for (const al of alerts) {
+      if (isInsideGcbUi(al) || !isElementVisible(al)) continue;
       const msg = (al.textContent ?? '').trim();
       if (!msg) continue;
       error = msg;
@@ -333,6 +457,15 @@ export function readAIStudioSnapshot(
     }
   }
 
+  const display = lastAssistant
+    ? extractAssistantDisplay(
+        lastAssistant,
+        generating,
+        AISTUDIO_SELECTORS.gcbCodeBlocks,
+        gcbCodeBlocks,
+      )
+    : { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
+
   return {
     route,
     conversationKey,
@@ -342,8 +475,13 @@ export function readAIStudioSnapshot(
     userTurnCount: userEls.length,
     text,
     gcbCodeBlocks,
+    displayProse: display.displayProse,
+    streamingGcbBlock: display.streamingGcbBlock,
+    streamingGcbRaw: display.streamingGcbRaw,
     generating,
     draft,
+    composerReady,
+    lastUserText,
     error,
     platformBlocked,
     documentId,
@@ -511,7 +649,8 @@ export class DomAIStudioAdapter implements PlatformAdapter {
       };
     }
 
-    if (preSnap.draft.length > 0) {
+    const alreadyPopulated = preSnap.draft.length > 0 && isSamePayloadText(preSnap.draft, text);
+    if (preSnap.draft.length > 0 && !alreadyPopulated) {
       return {
         ok: false,
         submittedAtMs: Date.now(),
@@ -540,37 +679,133 @@ export class DomAIStudioAdapter implements PlatformAdapter {
       };
     }
 
-    writeAIStudioInput(composer, text);
-    await new Promise((r) => setTimeout(r, 25));
-
-    const runBtn = findVisibleButton(this.doc, AISTUDIO_SELECTORS.runButtons);
-    if (runBtn && !runBtn.disabled) {
-      runBtn.click();
+    if (!alreadyPopulated) {
+      writeAIStudioInput(composer, text);
     } else {
+      composer.focus();
+    }
+    await Promise.resolve();
+
+    const isRunStopLabel = (btn: HTMLButtonElement): boolean => {
+      const label = `${btn.getAttribute('aria-label') ?? ''} ${btn.textContent ?? ''}`.toLowerCase();
+      return btn.classList.contains('stoppable') || /\bstop\b|停止|cancel/.test(label);
+    };
+
+    const isSubmitted = (snap: ConversationSnapshot, baseline: ConversationSnapshot): boolean => {
+      if (snap.documentId !== baseline.documentId) return false;
+      if (snap.composerReady !== false && snap.draft.length === 0) return true;
+      if (snap.generating && !isSamePayloadText(snap.draft, text)) return true;
+      if (
+        (snap.userTurnCount > baseline.userTurnCount ||
+          (snap.userMessageKey !== null && snap.userMessageKey !== baseline.userMessageKey)) &&
+        userTurnMatchesPayload(snap.lastUserText, text)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    let baseline: ConversationSnapshot = preSnap;
+    const deadline = Date.now() + 4000;
+    let clickAttempts = 0;
+    let confirmedSnap: ConversationSnapshot | null = null;
+
+    while (Date.now() < deadline && clickAttempts < 3) {
+      const activeComposer = composer.isConnected ? composer : findAIStudioComposer(this.doc);
+      if (!activeComposer) break;
+      const runBtn = findVisibleButton(this.doc, AISTUDIO_SELECTORS.runButtons);
+      if (runBtn && isButtonInteractable(runBtn) && !isRunStopLabel(runBtn)) {
+        const curBefore = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
+        if (!curBefore.generating && curBefore.assistantTurnCount > baseline.assistantTurnCount) {
+          baseline = curBefore;
+        }
+        if (clickAttempts > 0) {
+          activeComposer.focus();
+          activeComposer.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        runBtn.click();
+        clickAttempts += 1;
+        await Promise.resolve();
+
+        const immediate = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
+        if (isSubmitted(immediate, baseline)) {
+          confirmedSnap = immediate;
+          break;
+        }
+
+        const confirmEnd = Math.min(deadline, Date.now() + 650);
+        while (Date.now() < confirmEnd) {
+          await new Promise((r) => setTimeout(r, 50));
+          const check = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
+          if (isSubmitted(check, baseline)) {
+            confirmedSnap = check;
+            break;
+          }
+        }
+        if (confirmedSnap) break;
+      } else {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+
+    if (!confirmedSnap) {
       // Fallback: AI Studio supports Ctrl+Enter / Cmd+Enter prompt submission
-      composer.dispatchEvent(
-        new KeyboardEvent('keydown', {
-          key: 'Enter',
-          code: 'Enter',
-          ctrlKey: true,
-          metaKey: true,
-          bubbles: true,
-        }),
-      );
+      const activeComposer = composer.isConnected ? composer : findAIStudioComposer(this.doc);
+      if (activeComposer) {
+        activeComposer.focus();
+        activeComposer.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Enter',
+            code: 'Enter',
+            ctrlKey: true,
+            metaKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        const fallbackEnd = Date.now() + 450;
+        while (Date.now() < fallbackEnd) {
+          await new Promise((r) => setTimeout(r, 50));
+          const check = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
+          if (isSubmitted(check, baseline)) {
+            confirmedSnap = check;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!confirmedSnap) {
+      const latest = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
+      return {
+        ok: false,
+        submittedAtMs: Date.now(),
+        userMessageKey: latest.userMessageKey,
+        assistantBaselineKey: baseline.assistantMessageKey,
+        assistantBaselineCount: baseline.assistantTurnCount,
+        error: {
+          code: 'SEND_NOT_CONFIRMED',
+          message:
+            clickAttempts > 0
+              ? '消息已填入 AI Studio 输入框并触发发送，但未能确认发送生效；请点击重试或在左侧页面手动点击 Run'
+              : 'AI Studio Run 按钮不可用或仍处于禁用状态，未能发送消息',
+        },
+      };
     }
 
     // Arm Positive Turn Provenance for this active submission cycle!
-    this.recordMountedTurnsAsHistorical(preSnap);
-    this.baselineAssistantText = preSnap.text;
+    this.recordMountedTurnsAsHistorical(baseline);
+    this.baselineAssistantText = baseline.text;
     this.activeSubmissionCycle = true;
     this.sawLiveGenerationSinceBaseline = false;
 
     return {
       ok: true,
       submittedAtMs: Date.now(),
-      userMessageKey: preSnap.userMessageKey,
-      assistantBaselineKey: preSnap.assistantMessageKey,
-      assistantBaselineCount: preSnap.assistantTurnCount,
+      userMessageKey: confirmedSnap.userMessageKey,
+      assistantBaselineKey: baseline.assistantMessageKey,
+      assistantBaselineCount: baseline.assistantTurnCount,
     };
   }
 
@@ -683,11 +918,31 @@ export class DomAIStudioAdapter implements PlatformAdapter {
       stabilityTimer = setTimeout(() => {
         const recheckFull = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
         const { lastTurnRole: recheckRole, ...recheck } = recheckFull;
+        if (recheck.conversationKey !== this.lastKnownConversationKey) {
+          const prev = this.lastKnownConversationKey;
+          this.lastKnownConversationKey = recheck.conversationKey;
+          if (prev === 'conv:new' && this.activeSubmissionCycle) {
+            const migrated = new Set<string>();
+            for (const sig of this.deliveredTurnContentSignatures) {
+              migrated.add(sig.replace(/^conv:new\|\|/, `${recheck.conversationKey}||`));
+            }
+            this.deliveredTurnContentSignatures = migrated;
+          }
+          listener({
+            type: 'route_changed',
+            previousKey: prev,
+            currentKey: recheck.conversationKey,
+            snapshot: recheck,
+          });
+        }
+        const sameOrUpgradedConv =
+          recheck.conversationKey === snap.conversationKey ||
+          (snap.conversationKey === 'conv:new' && recheck.conversationKey !== 'conv:new');
         if (
           !recheck.generating &&
           recheckRole === 'model' &&
           recheck.text === candidateText &&
-          recheck.conversationKey === snap.conversationKey
+          sameOrUpgradedConv
         ) {
           const confirmedSig = this.contentSignature(recheck.conversationKey, recheck.text);
           if (!this.deliveredTurnContentSignatures.has(confirmedSig)) {
@@ -698,6 +953,8 @@ export class DomAIStudioAdapter implements PlatformAdapter {
             this.sawLiveGenerationSinceBaseline = false;
             listener({ type: 'turn_completed', snapshot: recheck });
           }
+        } else if (!recheck.generating && recheckRole === 'model' && recheck.text.length > 0) {
+          scheduleCheck();
         }
       }, this.stabilityCheckMs);
     };
@@ -707,7 +964,15 @@ export class DomAIStudioAdapter implements PlatformAdapter {
       debounceTimer = setTimeout(evaluateDom, this.debounceMs);
     };
 
-    const observer = new MutationObserver(scheduleCheck);
+    const observer = new MutationObserver((records) => {
+      const external = records.some((r) => {
+        const el = r.target.nodeType === 1 ? (r.target as Element) : r.target.parentElement;
+        return !isInsideGcbUi(el);
+      });
+      if (external) {
+        scheduleCheck();
+      }
+    });
     const rootNode = this.doc.body ?? this.doc.documentElement;
     if (rootNode) {
       observer.observe(rootNode, {
@@ -715,7 +980,16 @@ export class DomAIStudioAdapter implements PlatformAdapter {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['aria-busy', 'aria-label', 'disabled', 'data-streaming', 'class'],
+        attributeFilter: [
+          'aria-busy',
+          'aria-label',
+          'aria-hidden',
+          'hidden',
+          'disabled',
+          'data-streaming',
+          'class',
+          'style',
+        ],
       });
     }
 

@@ -1,0 +1,1188 @@
+import { ConversationTranscript, DomTranscriptTurn } from '../adapter/types';
+import { PermissionMode } from '../native/client';
+import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
+import { stripRenderedGcbBlocks } from '../protocol/streaming-filter';
+import { describeToolCallActivity } from '../sidepanel/feedback-model';
+import {
+  ActivityLogEntry,
+  BackgroundJobRecord,
+  ChatMessage,
+  ChatMessagePart,
+  SubagentSummaryRecord,
+  TaskCheckpoint,
+  ToolCallCardItem,
+} from './indexeddb';
+import { WebModelPlatform } from './preferences';
+
+export interface SessionThreadSummary {
+  sessionId: string;
+  platform: WebModelPlatform;
+  conversationKey: string;
+  route?: string;
+  workspaceId: string;
+  projectName: string;
+  round: number;
+  state: TaskCheckpoint['state'];
+  summary: string;
+  updatedAtMs: number;
+}
+
+export interface ClassifiedDomUserTurn {
+  isInternalGcbEnvelope: boolean;
+  extractedUserPrompt?: string;
+  extractedSteeringTexts?: string[];
+  hasGcbWrapper?: boolean;
+}
+
+const INTERNAL_ENVELOPE_MARKERS = [
+  '以下为本地工具执行结果（GCB/1',
+  '[协议自愈提醒',
+  '上一条回复中的 GCB/1 协议块缺失或格式无效',
+  '[后台异步作业/子代理完成事件通知]',
+  '[后台等待已唤醒]',
+];
+
+const STEERING_HEADER = '[用户在执行中补充的新指令，请优先遵循]';
+
+function normalizeRawTurnText(raw: string): string {
+  return raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\r\n/g, '\n')
+    .trim();
+}
+
+/**
+ * Classifies a rendered user turn from Gemini / AI Studio DOM:
+ * - Filters out machine-generated GCB tool results, protocol reminders, and mailbox notifications.
+ * - Extracts injected mid-run steering instructions if prepended to an internal envelope.
+ * - Unwraps clean user task / follow-up text from GCB prompt templates.
+ * - Keeps plain non-GCB user messages verbatim.
+ */
+export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
+  const text = normalizeRawTurnText(rawText);
+  if (!text) {
+    return { isInternalGcbEnvelope: true };
+  }
+
+  let body = text;
+  const steeringTexts: string[] = [];
+
+  if (body.startsWith(STEERING_HEADER)) {
+    const rest = body.slice(STEERING_HEADER.length).replace(/^\s*\n?/, '');
+    // Steering bullets end before the next internal marker (`[后台...]` or `以下为本地工具...`)
+    let splitIdx = -1;
+    for (const marker of INTERNAL_ENVELOPE_MARKERS) {
+      const idx = rest.indexOf(marker);
+      if (idx !== -1 && (splitIdx === -1 || idx < splitIdx)) {
+        splitIdx = idx;
+      }
+    }
+    const steerSection = splitIdx === -1 ? rest : rest.slice(0, splitIdx);
+    for (const line of steerSection.split('\n')) {
+      const cleaned = line.replace(/^\s*[-*]\s+/, '').trim();
+      if (cleaned) steeringTexts.push(cleaned);
+    }
+    body = splitIdx === -1 ? '' : rest.slice(splitIdx).trim();
+    if (!body) {
+      return {
+        isInternalGcbEnvelope: true,
+        extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+        hasGcbWrapper: true,
+      };
+    }
+  }
+
+  // Machine-generated tool results, drift reminders, protocol reminders, mailbox notifications
+  if (INTERNAL_ENVELOPE_MARKERS.some((marker) => body.startsWith(marker))) {
+    return {
+      isInternalGcbEnvelope: true,
+      extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+      hasGcbWrapper: true,
+    };
+  }
+
+  // Follow-up user prompt wrapper (`continueUserConversation`)
+  if (body.startsWith('[用户追问 ·')) {
+    const firstClose = body.indexOf(']');
+    const afterHeader = firstClose !== -1 ? body.slice(firstClose + 1) : body;
+    const idIdx = afterHeader.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
+    const tailIdx =
+      idIdx !== -1
+        ? idIdx
+        : afterHeader.search(/(?:\n|\s*)请继续在回复末尾输出一个独立完整的/);
+    const extracted = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+    return {
+      isInternalGcbEnvelope: false,
+      extractedUserPrompt: extracted || body,
+      extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+      hasGcbWrapper: true,
+    };
+  }
+
+  // Subagent follow-up prompt wrapper (`continueWithFollowup`)
+  if (body.startsWith('[主代理追加指令 ·')) {
+    const firstClose = body.indexOf(']');
+    const afterHeader = firstClose !== -1 ? body.slice(firstClose + 1) : body;
+    const tailIdx = afterHeader.search(/(?:\n|\s*)请继续使用\s*GCB\/1\s*的/);
+    const extracted = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+    return {
+      isInternalGcbEnvelope: false,
+      extractedUserPrompt: extracted || body,
+      extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+      hasGcbWrapper: true,
+    };
+  }
+
+  // Initial task prompt wrapper (`buildInitialTaskPrompt` / `buildSubagentTaskPrompt`)
+  const looksLikeSystemPrompt =
+    body.includes('你是当前用户授权本地项目「') ||
+    (body.includes('[本轮标识] v=1 | session=') && body.includes('[内置本地工具签名]')) ||
+    (body.includes('[本轮标识] v=1 | session=') && body.includes('[当前任务需求]'));
+  if (looksLikeSystemPrompt) {
+    const reqIdx = body.lastIndexOf('[用户需求]');
+    if (reqIdx !== -1) {
+      const extracted = body.slice(reqIdx + '[用户需求]'.length).trim();
+      if (extracted) {
+        return {
+          isInternalGcbEnvelope: false,
+          extractedUserPrompt: extracted,
+          hasGcbWrapper: true,
+        };
+      }
+    }
+    const subIdx = body.lastIndexOf('[当前任务需求]');
+    if (subIdx !== -1) {
+      const extracted = body.slice(subIdx + '[当前任务需求]'.length).trim();
+      if (extracted) {
+        return {
+          isInternalGcbEnvelope: false,
+          extractedUserPrompt: extracted,
+          hasGcbWrapper: true,
+        };
+      }
+    }
+  }
+
+  // Also guard against internal results envelope with stray leading whitespace/prefix
+  if (
+    body.includes('以下为本地工具执行结果（GCB/1 数据信封') &&
+    body.includes('"type":"results"')
+  ) {
+    return {
+      isInternalGcbEnvelope: true,
+      extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+      hasGcbWrapper: true,
+    };
+  }
+
+  return {
+    isInternalGcbEnvelope: false,
+    extractedUserPrompt: body,
+    extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+    hasGcbWrapper: false,
+  };
+}
+
+function normalizeComparable(text: string): string {
+  return text
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/```[\s\S]*?```/g, (m) => m.replace(/```[a-z0-9_+-]*/gi, ''))
+    .replace(/[`*_#>]/g, '')
+    .replace(/(?:^|\n)\s*(?:[-*•]|\d+\.)\s+/g, ' ')
+    .replace(/(?:^|\n)\s*[-*•]\s*(?=\n|$)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function extractMessageText(msg: ChatMessage): string {
+  return msg.parts
+    .filter((p): p is { kind: 'text'; text: string } => p.kind === 'text')
+    .map((p) => stripRenderedGcbBlocks(p.text).trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function extractWalkthroughSummary(msg: ChatMessage): string {
+  const wt = msg.parts.find(
+    (p): p is Extract<ChatMessagePart, { kind: 'walkthrough' }> => p.kind === 'walkthrough',
+  );
+  return wt?.summary?.trim() ?? '';
+}
+
+function hasLegacyOrphanBulletLines(text: string): boolean {
+  const matches = text.match(/(?:^|\n)[ \t]*[-*][ \t]*(?=\n\S)/g);
+  return Boolean(matches && matches.length >= 2);
+}
+
+interface ParsedGcbBlockMeta {
+  session?: string;
+  request?: string;
+  round?: number;
+  type: 'calls' | 'ask' | 'done';
+  summary?: string;
+  question?: string;
+  tests?: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
+  calls?: Array<{ id: string; name: string; args: Record<string, unknown> }>;
+}
+
+function parseFirstGcbBlock(blocks: readonly string[] | undefined): ParsedGcbBlockMeta | null {
+  if (!blocks || blocks.length === 0) return null;
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const raw = blocks[i]?.trim();
+    if (!raw || !raw.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+      if (obj.v !== PROTOCOL_VERSION) continue;
+      const type = obj.type;
+      if (type !== 'calls' && type !== 'ask' && type !== 'done') continue;
+      const session = typeof obj.session === 'string' ? obj.session : undefined;
+      const request = typeof obj.request === 'string' ? obj.request : undefined;
+      const round =
+        typeof obj.round === 'number' && Number.isFinite(obj.round) ? obj.round : undefined;
+      if (type === 'done') {
+        const testsRaw = obj.tests;
+        const tests =
+          testsRaw === 'passed' ||
+          testsRaw === 'failed' ||
+          testsRaw === 'not_run' ||
+          testsRaw === 'pending_retest' ||
+          testsRaw === 'unknown'
+            ? testsRaw
+            : 'not_run';
+        return {
+          session,
+          request,
+          round,
+          type,
+          summary: typeof obj.summary === 'string' ? obj.summary.trim() : undefined,
+          tests,
+        };
+      }
+      if (type === 'ask') {
+        return {
+          session,
+          request,
+          round,
+          type,
+          question: typeof obj.question === 'string' ? obj.question.trim() : undefined,
+        };
+      }
+      const calls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+      if (Array.isArray(obj.calls)) {
+        for (let cIdx = 0; cIdx < obj.calls.length; cIdx += 1) {
+          const item = obj.calls[cIdx] as Record<string, unknown> | null;
+          if (!item || typeof item !== 'object') continue;
+          const name = typeof item.name === 'string' ? item.name : '';
+          if (!name) continue;
+          const id = typeof item.id === 'string' ? item.id : `c${cIdx + 1}`;
+          const args =
+            item.args && typeof item.args === 'object' && !Array.isArray(item.args)
+              ? (item.args as Record<string, unknown>)
+              : {};
+          calls.push({ id, name, args });
+        }
+      }
+      return { session, request, round, type, calls };
+    } catch {
+      // Ignore unparseable block
+    }
+  }
+  return null;
+}
+
+function summarizeSynthesizedToolCall(name: string, args: Record<string, unknown>): string {
+  try {
+    return describeToolCallActivity({
+      id: 'dom',
+      name: name as ToolName,
+      args,
+    }).replace(/^正在/, '');
+  } catch {
+    return `执行 ${name}`;
+  }
+}
+
+function earliestTimestamp(cp: TaskCheckpoint): number {
+  const firstMsgTs = cp.messages?.[0]?.timestampMs;
+  if (typeof firstMsgTs === 'number' && Number.isFinite(firstMsgTs)) {
+    return firstMsgTs;
+  }
+  return cp.updatedAtMs ?? 0;
+}
+
+/**
+ * Merges multiple historical IndexedDB checkpoints belonging to the same `(platform, conversationKey)`
+ * into a single ordered timeline. Completely idempotent via `mergedSessionIds` + message ID deduplication.
+ */
+export function mergeConversationCheckpoints(
+  checkpoints: readonly TaskCheckpoint[],
+): { checkpoint: TaskCheckpoint; changed: boolean } | null {
+  if (checkpoints.length === 0) return null;
+
+  const sorted = [...checkpoints].sort((a, b) => {
+    const updDiff = (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0);
+    if (updDiff !== 0) return updDiff;
+    return earliestTimestamp(a) - earliestTimestamp(b);
+  });
+
+  if (sorted.length === 1) {
+    return { checkpoint: structuredClone(sorted[0]!), changed: false };
+  }
+
+  // Skip any older checkpoint whose sessionId is already recorded in a newer checkpoint's mergedSessionIds
+  const alreadyMergedIntoNewer = new Set<string>();
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const cp = sorted[i]!;
+    if (alreadyMergedIntoNewer.has(cp.sessionId)) continue;
+    for (const prevId of cp.mergedSessionIds ?? []) {
+      if (prevId !== cp.sessionId) {
+        alreadyMergedIntoNewer.add(prevId);
+      }
+    }
+  }
+
+  const activeChain = sorted.filter((cp) => !alreadyMergedIntoNewer.has(cp.sessionId));
+  if (activeChain.length <= 1) {
+    return {
+      checkpoint: structuredClone(activeChain[0] ?? sorted[sorted.length - 1]!),
+      changed: false,
+    };
+  }
+
+  const latest = structuredClone(activeChain[activeChain.length - 1]!);
+  const mergedMessages: ChatMessage[] = [];
+  const seenMsgIds = new Set<string>();
+  const mergedLogs: ActivityLogEntry[] = [];
+  const seenLogKeys = new Set<string>();
+  const subagentMap = new Map<string, SubagentSummaryRecord>();
+  const jobMap = new Map<string, BackgroundJobRecord>();
+  const modifiedFileSet = new Set<string>();
+  const mergedSessionIdSet = new Set<string>();
+
+  let roundOffset = 0;
+
+  for (const rawCp of activeChain) {
+    mergedSessionIdSet.add(rawCp.sessionId);
+    for (const id of rawCp.mergedSessionIds ?? []) {
+      mergedSessionIdSet.add(id);
+    }
+
+    let maxDisplayRoundInCp = 0;
+    const msgs = rawCp.messages ?? [];
+    for (const m of msgs) {
+      if (seenMsgIds.has(m.id)) continue;
+      seenMsgIds.add(m.id);
+      const clone = structuredClone(m);
+      clone.originSessionId = clone.originSessionId ?? rawCp.sessionId;
+      clone.originRound = clone.originRound ?? m.round;
+      const baseRound = Number.isFinite(m.round) && m.round > 0 ? m.round : 1;
+      clone.round = roundOffset + baseRound;
+      if (baseRound > maxDisplayRoundInCp) {
+        maxDisplayRoundInCp = baseRound;
+      }
+      mergedMessages.push(clone);
+    }
+
+    const cpRoundSpan = Math.max(
+      maxDisplayRoundInCp,
+      Number.isFinite(rawCp.round) && rawCp.round > 0 ? rawCp.round : 0,
+    );
+
+    for (const log of rawCp.logs ?? []) {
+      const key = log.id ?? `${log.timestampMs}|${log.round}|${log.kind}|${log.summary}`;
+      if (seenLogKeys.has(key)) continue;
+      seenLogKeys.add(key);
+      const clone = structuredClone(log);
+      clone.round = roundOffset + (Number.isFinite(log.round) ? log.round : 0);
+      mergedLogs.push(clone);
+    }
+
+    for (const sub of rawCp.subagents ?? []) {
+      subagentMap.set(sub.subagentId, structuredClone(sub));
+    }
+    for (const job of rawCp.backgroundJobs ?? []) {
+      jobMap.set(job.jobId, structuredClone(job));
+    }
+    for (const f of rawCp.modifiedFiles ?? []) {
+      modifiedFileSet.add(f);
+    }
+
+    roundOffset += cpRoundSpan;
+  }
+
+  latest.messages = mergedMessages;
+  latest.logs = mergedLogs.slice(-80);
+  latest.subagents = Array.from(subagentMap.values());
+  latest.backgroundJobs = Array.from(jobMap.values());
+  latest.modifiedFiles = Array.from(modifiedFileSet);
+  latest.mergedSessionIds = Array.from(mergedSessionIdSet);
+  latest.round = Math.max(latest.round, roundOffset);
+  if (latest.round >= latest.maxRounds) {
+    latest.maxRounds = latest.round + 30;
+  }
+  latest.protocolBootstrapped = activeChain.some((c) => c.protocolBootstrapped !== false);
+
+  return { checkpoint: latest, changed: true };
+}
+
+interface DomCandidate {
+  domIndex: number;
+  messageKey: string;
+  role: 'user' | 'assistant';
+  kind: 'user_text' | 'steering' | 'assistant';
+  text: string;
+  normText: string;
+  meta: ParsedGcbBlockMeta | null;
+  normSummary: string;
+  isDriftPrecedingReminder: boolean;
+  hasGcbSignal: boolean;
+  rawTurn: DomTranscriptTurn;
+}
+
+function buildDomCandidates(turns: readonly DomTranscriptTurn[]): {
+  candidates: DomCandidate[];
+  hasAnyGcbProtocol: boolean;
+  latestGcbSessionId: string | null;
+  assistantTurnCount: number;
+  lastAssistantKey: string | null;
+} {
+  const candidates: DomCandidate[] = [];
+  let hasAnyGcbProtocol = false;
+  let latestGcbSessionId: string | null = null;
+  let assistantTurnCount = 0;
+  let lastAssistantKey: string | null = null;
+
+  for (let i = 0; i < turns.length; i += 1) {
+    const turn = turns[i]!;
+    if (turn.role === 'user') {
+      const classified =
+        typeof turn.isInternalGcbEnvelope === 'boolean'
+          ? {
+              isInternalGcbEnvelope: turn.isInternalGcbEnvelope,
+              extractedUserPrompt: turn.extractedUserPrompt,
+              extractedSteeringTexts: turn.extractedSteeringTexts,
+              hasGcbWrapper:
+                turn.isInternalGcbEnvelope ||
+                (turn.extractedUserPrompt !== undefined &&
+                  turn.extractedUserPrompt.trim() !== normalizeRawTurnText(turn.rawText)),
+            }
+          : classifyDomUserTurn(turn.rawText);
+
+      if (classified.hasGcbWrapper) {
+        hasAnyGcbProtocol = true;
+      }
+
+      if (classified.extractedSteeringTexts && classified.extractedSteeringTexts.length > 0) {
+        for (let sIdx = 0; sIdx < classified.extractedSteeringTexts.length; sIdx += 1) {
+          const st = classified.extractedSteeringTexts[sIdx]!;
+          const norm = normalizeComparable(st);
+          if (!norm) continue;
+          candidates.push({
+            domIndex: i,
+            messageKey: `${turn.messageKey}:steer-${sIdx}`,
+            role: 'user',
+            kind: 'steering',
+            text: st,
+            normText: norm,
+            meta: null,
+            normSummary: '',
+            isDriftPrecedingReminder: false,
+            hasGcbSignal: true,
+            rawTurn: turn,
+          });
+        }
+      }
+
+      if (classified.isInternalGcbEnvelope) continue;
+      const cleanPrompt = (classified.extractedUserPrompt ?? turn.rawText).trim();
+      const norm = normalizeComparable(cleanPrompt);
+      if (!norm) continue;
+      candidates.push({
+        domIndex: i,
+        messageKey: turn.messageKey,
+        role: 'user',
+        kind: 'user_text',
+        text: cleanPrompt,
+        normText: norm,
+        meta: null,
+        normSummary: '',
+        isDriftPrecedingReminder: false,
+        hasGcbSignal: Boolean(classified.hasGcbWrapper),
+        rawTurn: turn,
+      });
+      continue;
+    }
+
+    // Assistant turn
+    assistantTurnCount += 1;
+    lastAssistantKey = turn.messageKey;
+    const meta = parseFirstGcbBlock(turn.gcbCodeBlocks);
+    if (meta) {
+      hasAnyGcbProtocol = true;
+      if (meta.session) {
+        latestGcbSessionId = meta.session;
+      }
+    }
+    const prose = stripRenderedGcbBlocks(turn.displayProse ?? turn.rawText ?? '')
+      .replace(/\s*(?:Code\s+snippet|代码片段)\s*$/gim, '')
+      .trim();
+    const norm = normalizeComparable(prose);
+    const normSummary = meta?.summary ? normalizeComparable(meta.summary) : '';
+
+    if (!norm && !meta) continue;
+
+    // Check if the immediately following user turn in the DOM was a protocol drift reminder
+    const nextTurn = turns[i + 1];
+    const nextRaw = nextTurn?.role === 'user' ? normalizeRawTurnText(nextTurn.rawText) : '';
+    const isDriftPrecedingReminder =
+      nextRaw.startsWith('[协议自愈提醒') ||
+      nextRaw.startsWith('上一条回复中的 GCB/1 协议块缺失或格式无效');
+
+    candidates.push({
+      domIndex: i,
+      messageKey: turn.messageKey,
+      role: 'assistant',
+      kind: 'assistant',
+      text: prose,
+      normText: norm,
+      meta,
+      normSummary,
+      isDriftPrecedingReminder,
+      hasGcbSignal: Boolean(meta),
+      rawTurn: turn,
+    });
+  }
+
+  return {
+    candidates,
+    hasAnyGcbProtocol,
+    latestGcbSessionId,
+    assistantTurnCount,
+    lastAssistantKey,
+  };
+}
+
+function assistantTextsMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const minLen = Math.min(a.length, b.length);
+  if (minLen >= 24) {
+    const headLen = Math.min(80, minLen);
+    if (a.slice(0, headLen) === b.slice(0, headLen)) return true;
+    const tailLen = Math.min(64, minLen);
+    if (minLen >= 60 && a.slice(-tailLen) === b.slice(-tailLen)) return true;
+    if (a.includes(b.slice(0, Math.min(60, b.length))) || b.includes(a.slice(0, Math.min(60, a.length)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function candidateMatchesMessage(
+  cand: DomCandidate,
+  msg: ChatMessage,
+  fallbackSessionId: string,
+): boolean {
+  if (msg.domMessageKey && msg.domMessageKey === cand.messageKey) {
+    return true;
+  }
+
+  if (cand.kind === 'steering') {
+    if (msg.role !== 'user') return false;
+    return msg.parts.some(
+      (p) => p.kind === 'steering' && normalizeComparable(p.text) === cand.normText,
+    );
+  }
+
+  if (cand.kind === 'user_text') {
+    if (msg.role !== 'user') return false;
+    const msgNorm = normalizeComparable(extractMessageText(msg));
+    if (!msgNorm) return false;
+    if (msgNorm === cand.normText) return true;
+    const minLen = Math.min(msgNorm.length, cand.normText.length);
+    if (minLen >= 32) {
+      const prefix = Math.min(80, minLen);
+      if (msgNorm.slice(0, prefix) === cand.normText.slice(0, prefix)) return true;
+    }
+    return false;
+  }
+
+  // Assistant match
+  if (msg.role !== 'assistant') return false;
+
+  // 1. Exact GCB envelope identity (session + round) when compatible part kind
+  if (cand.meta?.session && typeof cand.meta.round === 'number') {
+    const msgSession = msg.originSessionId ?? fallbackSessionId;
+    const msgRound = msg.originRound ?? msg.round;
+    if (msgSession === cand.meta.session && msgRound === cand.meta.round) {
+      const msgHasWalkthrough = msg.parts.some((p) => p.kind === 'walkthrough');
+      const msgHasTools = msg.parts.some(
+        (p) => p.kind === 'tool_chain' || p.kind === 'tool_card' || p.kind === 'subagent_group',
+      );
+      if (cand.meta.type === 'done' && (msgHasWalkthrough || msg.isDriftRecoveryProse)) {
+        return true;
+      }
+      if (cand.meta.type === 'calls' && msgHasTools) {
+        return true;
+      }
+      if (cand.meta.type === 'ask' && !msgHasWalkthrough && !msgHasTools) {
+        return true;
+      }
+    }
+  }
+
+  // 2. Walkthrough summary exact/prefix match
+  if (cand.normSummary) {
+    const msgWt = normalizeComparable(extractWalkthroughSummary(msg));
+    if (msgWt && assistantTextsMatch(cand.normSummary, msgWt)) {
+      return true;
+    }
+  }
+
+  // 3. Display prose match
+  const msgNorm = normalizeComparable(extractMessageText(msg));
+  if (cand.normText && msgNorm && assistantTextsMatch(cand.normText, msgNorm)) {
+    return true;
+  }
+
+  // 4. Tool call IDs match (for tool-only rounds with empty prose)
+  if (cand.meta?.type === 'calls' && cand.meta.calls && cand.meta.calls.length > 0 && !cand.normText && !msgNorm) {
+    const msgTools: string[] = [];
+    for (const p of msg.parts) {
+      if (p.kind === 'tool_chain') {
+        for (const it of p.items) msgTools.push(it.toolName);
+      } else if (p.kind === 'tool_card') {
+        msgTools.push(p.item.toolName);
+      }
+    }
+    if (
+      msgTools.length === cand.meta.calls.length &&
+      msgTools.every((n, idx) => n === cand.meta!.calls![idx]!.name)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function materializeCandidateMessage(
+  cand: DomCandidate,
+  displayRound: number,
+  timestampMs: number,
+  idSuffix: string,
+): ChatMessage {
+  if (cand.kind === 'steering') {
+    return {
+      id: `msg-dom-st-${idSuffix}`,
+      role: 'user',
+      round: displayRound,
+      timestampMs,
+      parts: [{ kind: 'steering', text: cand.text }],
+      domMessageKey: cand.messageKey,
+    };
+  }
+
+  if (cand.kind === 'user_text') {
+    return {
+      id: `msg-dom-u-${idSuffix}`,
+      role: 'user',
+      round: displayRound,
+      timestampMs,
+      parts: [{ kind: 'text', text: cand.text }],
+      domMessageKey: cand.messageKey,
+    };
+  }
+
+  const parts: ChatMessagePart[] = [];
+  if (cand.text) {
+    parts.push({ kind: 'text', text: cand.text });
+  }
+
+  const meta = cand.meta;
+  if (meta?.type === 'calls' && meta.calls && meta.calls.length > 0) {
+    const readItems: ToolCallCardItem[] = [];
+    const otherItems: ToolCallCardItem[] = [];
+    for (const call of meta.calls) {
+      const card: ToolCallCardItem = {
+        id: `${idSuffix}-${call.id}`,
+        toolName: call.name,
+        summary: summarizeSynthesizedToolCall(call.name, call.args),
+        status: 'ok',
+      };
+      if (READ_ONLY_TOOLS.has(call.name as ToolName)) {
+        readItems.push(card);
+      } else {
+        otherItems.push(card);
+      }
+    }
+    if (readItems.length > 0) {
+      parts.push({ kind: 'tool_chain', items: readItems });
+    }
+    for (const it of otherItems) {
+      parts.push({ kind: 'tool_card', item: it });
+    }
+  } else if (meta?.type === 'ask' && meta.question && !cand.text.includes(meta.question)) {
+    parts.push({ kind: 'text', text: meta.question });
+  } else if (meta?.type === 'done' && !cand.isDriftPrecedingReminder) {
+    parts.push({
+      kind: 'walkthrough',
+      summary: meta.summary || '已完成本轮回复。',
+      modifiedFiles: [],
+      testStatus: meta.tests ?? 'not_run',
+      rounds: meta.round ?? displayRound,
+    });
+  }
+
+  if (parts.length === 0) {
+    parts.push({ kind: 'text', text: meta?.summary || '（已同步历史回复）' });
+  }
+
+  return {
+    id: `msg-dom-a-${idSuffix}`,
+    role: 'assistant',
+    round: displayRound,
+    timestampMs,
+    parts,
+    isDriftRecoveryProse: cand.isDriftPrecedingReminder || undefined,
+    originSessionId: meta?.session,
+    originRound: meta?.round,
+    domMessageKey: cand.messageKey,
+  };
+}
+
+function interpolateTimestamp(
+  prevTs: number | null,
+  nextTs: number | null,
+  stepIndex: number,
+  totalSteps: number,
+  nowMs: number,
+): number {
+  if (prevTs !== null && nextTs !== null && nextTs > prevTs) {
+    const gap = nextTs - prevTs;
+    return Math.round(prevTs + (gap * (stepIndex + 1)) / (totalSteps + 1));
+  }
+  if (nextTs !== null) {
+    return Math.max(0, nextTs - (totalSteps - stepIndex) * 1000);
+  }
+  if (prevTs !== null) {
+    return prevTs + (stepIndex + 1) * 1000;
+  }
+  return Math.max(0, nowMs - (totalSteps - stepIndex) * 1000);
+}
+
+export interface DomReconcileFallback {
+  platform: WebModelPlatform;
+  tabId: number;
+  workspaceId: string;
+  projectName: string;
+  os: string;
+  mode: PermissionMode;
+  autoSend: boolean;
+  agentAllowedCommands?: string[];
+  nowMs?: number;
+  /** When true (e.g. active PAUSED task), never mutate cp.state/round/waitBaseline metadata. */
+  preserveRuntimeMeta?: boolean;
+}
+
+/**
+ * Non-destructively reconciles an optional IndexedDB checkpoint with the currently visible
+ * Gemini / AI Studio DOM transcript:
+ * - Never deletes already-saved IndexedDB messages (safe against virtual scrolling / lazy load).
+ * - Backfills missing earlier turns, dropped middle turns (e.g. R14 drift report between R13 and R15),
+ *   and manually-sent later turns in exact chronological position via monotone anchor alignment.
+ * - Repairs legacy orphan `"-"` bullet lines on matched stored assistant messages using fresh DOM prose.
+ * - Synthesizes a continuable `COMPLETED` checkpoint when opening an older conversation with no IndexedDB entry.
+ */
+export function reconcileCheckpointWithDomTranscript(
+  baseCp: TaskCheckpoint | null,
+  transcript: ConversationTranscript | null,
+  fallback: DomReconcileFallback,
+): { checkpoint: TaskCheckpoint | null; changed: boolean } {
+  const nowMs = fallback.nowMs ?? Date.now();
+  const turns = transcript?.turns ?? [];
+
+  if (turns.length === 0) {
+    return { checkpoint: baseCp ? structuredClone(baseCp) : null, changed: false };
+  }
+
+  const {
+    candidates,
+    hasAnyGcbProtocol,
+    latestGcbSessionId,
+    assistantTurnCount,
+    lastAssistantKey,
+  } = buildDomCandidates(turns);
+
+  if (candidates.length === 0) {
+    return { checkpoint: baseCp ? structuredClone(baseCp) : null, changed: false };
+  }
+
+  // Case A: No IndexedDB checkpoint exists yet -> synthesize one from DOM transcript
+  if (!baseCp) {
+    const convKey = transcript!.conversationKey;
+    const convTag = convKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(-8) || 'hist';
+    const sessionId = latestGcbSessionId ?? `s-dom-${convTag}-${nowMs.toString(36)}`;
+    const messages: ChatMessage[] = [];
+    let currentRound = 0;
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const cand = candidates[i]!;
+      if (cand.kind === 'assistant') {
+        currentRound += 1;
+      }
+      const displayRound = Math.max(1, cand.kind === 'user_text' ? currentRound + 1 : currentRound);
+      const ts = interpolateTimestamp(null, null, i, candidates.length, nowMs);
+      messages.push(materializeCandidateMessage(cand, displayRound, ts, `${convTag}-${i}`));
+    }
+
+    const totalRounds = Math.max(1, currentRound);
+    const lastAssistant = [...candidates].reverse().find((c) => c.kind === 'assistant');
+    const summaryRaw =
+      lastAssistant?.meta?.summary ||
+      lastAssistant?.text.split('\n').find((l) => l.trim().length > 0)?.trim() ||
+      `已同步左侧 ${totalRounds} 轮历史对话`;
+    const conciseSummary = summaryRaw.length > 120 ? `${summaryRaw.slice(0, 117)}...` : summaryRaw;
+
+    const synthesized: TaskCheckpoint = {
+      sessionId,
+      projectName: fallback.projectName,
+      os: fallback.os,
+      platform: fallback.platform,
+      binding: {
+        tabId: fallback.tabId,
+        documentId: transcript!.documentId,
+        conversationKey: convKey,
+        route: transcript!.route,
+        workspaceId: fallback.workspaceId,
+      },
+      mode: fallback.mode,
+      autoSend: fallback.autoSend,
+      agentAllowedCommands: fallback.agentAllowedCommands,
+      state: 'COMPLETED',
+      round: totalRounds,
+      maxRounds: Math.max(30, totalRounds + 30),
+      requestId: `r${totalRounds}`,
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      approvalQueueCount: 0,
+      activeJobId: null,
+      operations: [],
+      currentActivity: `已从当前页面同步 ${totalRounds} 轮历史对话`,
+      recentSummary: conciseSummary,
+      modifiedFiles: [],
+      testStatus: lastAssistant?.meta?.tests ?? 'not_run',
+      pauseReason: null,
+      routeMismatchPaused: false,
+      driftPaused: false,
+      platformBlockedPaused: false,
+      aiQuestion: null,
+      finalSummary: lastAssistant?.meta?.summary ?? null,
+      logs: [],
+      messages,
+      subagents: [],
+      backgroundJobs: [],
+      waitBaselineCount: assistantTurnCount,
+      waitBaselineKey: lastAssistantKey,
+      lastProcessedTurnSignature: null,
+      mergedSessionIds: [sessionId],
+      protocolBootstrapped: hasAnyGcbProtocol,
+      updatedAtMs: nowMs,
+    };
+
+    return { checkpoint: synthesized, changed: true };
+  }
+
+  // Case B: Existing IndexedDB checkpoint -> monotone anchor alignment (never delete stored messages!)
+  const cp = structuredClone(baseCp);
+  const existing = cp.messages ?? [];
+  let changed = false;
+
+  // Compute globally optimal monotone matching `(candIdx -> msgIdx)` via LCS DP
+  // so a repeated short message (e.g. "ok" / "继续") never greedily skips real earlier turns.
+  const n = candidates.length;
+  const m = existing.length;
+  const anchors: Array<{ candIdx: number; msgIdx: number }> = [];
+  if (n > 0 && m > 0) {
+    const matchGrid: Uint8Array = new Uint8Array(n * m);
+    const dp: Int32Array = new Int32Array((n + 1) * (m + 1));
+    const cols = m + 1;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      const cand = candidates[i]!;
+      for (let j = m - 1; j >= 0; j -= 1) {
+        if (candidateMatchesMessage(cand, existing[j]!, cp.sessionId)) {
+          matchGrid[i * m + j] = 1;
+          dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
+        } else {
+          const skipCand = dp[(i + 1) * cols + j]!;
+          const skipMsg = dp[i * cols + (j + 1)]!;
+          dp[i * cols + j] = skipCand >= skipMsg ? skipCand : skipMsg;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (
+        matchGrid[i * m + j] === 1 &&
+        dp[i * cols + j] === dp[(i + 1) * cols + (j + 1)]! + 1
+      ) {
+        anchors.push({ candIdx: i, msgIdx: j });
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
+        i += 1;
+      } else {
+        j += 1;
+      }
+    }
+  }
+
+  const countRichMarkers = (text: string): number => {
+    let score = 0;
+    const callouts = text.match(/^>\s*\[!(?:NOTE|INFO|TIP|IMPORTANT|WARNING|CAUTION|DANGER)\]/gim);
+    if (callouts) score += callouts.length * 3;
+    const steps = text.match(/^:::step\s+\d+/gm);
+    if (steps) score += steps.length * 2;
+    const tables = text.match(/^\|(?:\s*:?-{3,}:?\s*\|)+/gm);
+    if (tables) score += tables.length * 3;
+    const quotes = text.match(/^>\s+\S/gm);
+    if (quotes) score += quotes.length;
+    return score;
+  };
+
+  // Repair legacy orphan `-` bullet prose or upgrade flattened prose when fresh DOM extraction carries richer structure
+  for (const anchor of anchors) {
+    const cand = candidates[anchor.candIdx]!;
+    const msg = existing[anchor.msgIdx]!;
+    if (cand.kind === 'assistant' && cand.text && !hasLegacyOrphanBulletLines(cand.text)) {
+      const textPartIdx = msg.parts.findIndex((p) => p.kind === 'text');
+      if (textPartIdx !== -1) {
+        const storedText = (msg.parts[textPartIdx] as { kind: 'text'; text: string }).text;
+        const upgradesStructure =
+          cand.text.length >= storedText.length * 0.75 &&
+          countRichMarkers(cand.text) > countRichMarkers(storedText);
+        if (hasLegacyOrphanBulletLines(storedText) || upgradesStructure) {
+          msg.parts[textPartIdx] = { kind: 'text', text: cand.text };
+          changed = true;
+        }
+      }
+    }
+    if (!msg.domMessageKey) {
+      msg.domMessageKey = cand.messageKey;
+    }
+  }
+
+  const convTag = (transcript?.conversationKey ?? cp.binding.conversationKey)
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(-8) || 'hist';
+
+  const result: ChatMessage[] = [];
+  let prevCandIdx = -1;
+  let prevMsgIdx = -1;
+
+  const insertGapCandidates = (
+    startCand: number,
+    endCand: number,
+    prevMsg: ChatMessage | null,
+    nextMsg: ChatMessage | null,
+  ) => {
+    const count = endCand - startCand;
+    if (count <= 0) return;
+    changed = true;
+    const prevTs = prevMsg?.timestampMs ?? null;
+    const nextTs = nextMsg?.timestampMs ?? null;
+    const baseRound = prevMsg?.round ?? 0;
+
+    let assistantOffset = 0;
+    for (let k = 0; k < count; k += 1) {
+      const cIdx = startCand + k;
+      const cand = candidates[cIdx]!;
+      if (cand.kind === 'assistant') assistantOffset += 1;
+
+      let displayRound: number;
+      if (
+        cand.meta?.round &&
+        (!cand.meta.session || cand.meta.session === prevMsg?.originSessionId || cand.meta.session === nextMsg?.originSessionId) &&
+        prevMsg &&
+        nextMsg &&
+        cand.meta.round > prevMsg.round &&
+        cand.meta.round < nextMsg.round
+      ) {
+        displayRound = cand.meta.round;
+      } else if (prevMsg && nextMsg && nextMsg.round - prevMsg.round > assistantOffset) {
+        displayRound = prevMsg.round + Math.max(1, assistantOffset);
+      } else if (prevMsg) {
+        displayRound = baseRound + Math.max(1, cand.kind === 'user_text' ? assistantOffset + 1 : assistantOffset);
+      } else {
+        displayRound = Math.max(1, cand.kind === 'user_text' ? assistantOffset + 1 : assistantOffset);
+      }
+
+      const ts = interpolateTimestamp(prevTs, nextTs, k, count, nowMs);
+      result.push(
+        materializeCandidateMessage(cand, displayRound, ts, `${convTag}-${nowMs.toString(36)}-${cIdx}`),
+      );
+    }
+  };
+
+  if (anchors.length === 0) {
+    // No overlap found: prepend earlier DOM history ahead of existing messages when existing starts later
+    // (only insert if existing is empty or DOM has genuine distinct turns without matching existing)
+    if (existing.length === 0) {
+      insertGapCandidates(0, candidates.length, null, null);
+    } else {
+      // Check if latest existing message is clearly newer than all DOM turns or vice versa;
+      // safest default when user started a fresh session on an old conversation is DOM precedes existing.
+      insertGapCandidates(0, candidates.length, null, existing[0]!);
+      result.push(...existing);
+    }
+  } else {
+    for (const anchor of anchors) {
+      // Push any stored messages that appeared between previous anchor and this anchor
+      for (let m = prevMsgIdx + 1; m < anchor.msgIdx; m += 1) {
+        result.push(existing[m]!);
+      }
+      const prevMsg = result.length > 0 ? result[result.length - 1]! : null;
+      const nextMsg = existing[anchor.msgIdx]!;
+      insertGapCandidates(prevCandIdx + 1, anchor.candIdx, prevMsg, nextMsg);
+      result.push(nextMsg);
+      prevCandIdx = anchor.candIdx;
+      prevMsgIdx = anchor.msgIdx;
+    }
+
+    // Remaining stored messages after last anchor
+    for (let m = prevMsgIdx + 1; m < existing.length; m += 1) {
+      result.push(existing[m]!);
+    }
+    // Trailing new DOM turns after last anchor (e.g. user sent directly in left Gemini pane)
+    const lastExisting = result.length > 0 ? result[result.length - 1]! : null;
+    insertGapCandidates(prevCandIdx + 1, candidates.length, lastExisting, null);
+  }
+
+  if (changed) {
+    // Ensure round numbers stay monotonically non-decreasing if we prepended earlier history
+    let maxRoundSeen = 0;
+    let needsMonotonicBump = false;
+    for (const m of result) {
+      if (m.role === 'assistant') {
+        if (m.round < maxRoundSeen) {
+          needsMonotonicBump = true;
+          break;
+        }
+        maxRoundSeen = m.round;
+      }
+    }
+    if (needsMonotonicBump) {
+      let runningRound = 0;
+      for (const m of result) {
+        if (m.role === 'assistant') {
+          runningRound += 1;
+          m.originRound = m.originRound ?? m.round;
+          m.round = runningRound;
+        } else {
+          m.originRound = m.originRound ?? m.round;
+          m.round = Math.max(1, runningRound + 1);
+        }
+      }
+    }
+    cp.messages = result;
+
+    if (!fallback.preserveRuntimeMeta) {
+      const highestRound = result.reduce(
+        (acc, m) => (m.role === 'assistant' && m.round > acc ? m.round : acc),
+        cp.round,
+      );
+      cp.round = Math.max(cp.round, highestRound);
+      if (cp.round >= cp.maxRounds) {
+        cp.maxRounds = cp.round + 30;
+      }
+      if (assistantTurnCount > (cp.waitBaselineCount ?? 0)) {
+        cp.waitBaselineCount = assistantTurnCount;
+        cp.waitBaselineKey = lastAssistantKey;
+      }
+      if (hasAnyGcbProtocol && cp.protocolBootstrapped === false) {
+        cp.protocolBootstrapped = true;
+      }
+    }
+  }
+
+  // Always keep binding tab/document/route fresh when safe
+  if (!fallback.preserveRuntimeMeta && transcript) {
+    if (cp.binding.conversationKey === transcript.conversationKey) {
+      if (cp.binding.tabId !== fallback.tabId) {
+        cp.binding.tabId = fallback.tabId;
+      }
+      if (cp.binding.documentId !== transcript.documentId) {
+        cp.binding.documentId = transcript.documentId;
+      }
+      if (transcript.route && cp.binding.route !== transcript.route) {
+        cp.binding.route = transcript.route;
+      }
+    }
+  }
+
+  return { checkpoint: cp, changed };
+}
+
+/**
+ * Produces compact sidebar thread summaries grouped uniquely by `(platform, conversationKey)`
+ * sorted most-recently-updated first.
+ */
+export function summarizeRecentSessions(
+  checkpoints: readonly TaskCheckpoint[],
+  maxCount = 12,
+): SessionThreadSummary[] {
+  const byKey = new Map<string, TaskCheckpoint[]>();
+  for (const cp of checkpoints) {
+    const platform: WebModelPlatform = cp.platform ?? 'gemini';
+    const convKey = cp.binding?.conversationKey;
+    if (!convKey || convKey === 'conv:new') continue;
+    const mapKey = `${platform}::${convKey}`;
+    const list = byKey.get(mapKey);
+    if (list) list.push(cp);
+    else byKey.set(mapKey, [cp]);
+  }
+
+  const summaries: SessionThreadSummary[] = [];
+  for (const list of byKey.values()) {
+    const sorted = [...list].sort((a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0));
+    const mergedIntoNewer = new Set<string>();
+    for (let i = sorted.length - 1; i >= 0; i -= 1) {
+      const item = sorted[i]!;
+      if (mergedIntoNewer.has(item.sessionId)) continue;
+      for (const prevId of item.mergedSessionIds ?? []) {
+        if (prevId !== item.sessionId) mergedIntoNewer.add(prevId);
+      }
+    }
+    const activeChain = sorted.filter((item) => !mergedIntoNewer.has(item.sessionId));
+    const latest = activeChain[activeChain.length - 1] ?? sorted[sorted.length - 1]!;
+    const totalRound =
+      activeChain.length > 1
+        ? activeChain.reduce(
+            (sum, item) => sum + (Number.isFinite(item.round) && item.round > 0 ? item.round : 0),
+            0,
+          )
+        : latest.round;
+
+    summaries.push({
+      sessionId: latest.sessionId,
+      platform: latest.platform ?? 'gemini',
+      conversationKey: latest.binding.conversationKey,
+      route: latest.binding.route,
+      workspaceId: latest.binding.workspaceId,
+      projectName: latest.projectName,
+      round: Math.max(latest.round, totalRound),
+      state: latest.state,
+      summary: latest.currentActivity ?? latest.finalSummary ?? latest.recentSummary ?? '',
+      updatedAtMs: latest.updatedAtMs ?? 0,
+    });
+  }
+
+  summaries.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  return summaries.slice(0, maxCount);
+}

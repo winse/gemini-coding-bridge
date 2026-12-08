@@ -14,6 +14,12 @@ export default defineConfig({
     minimum_chrome_version: '116',
     permissions: ['nativeMessaging', 'storage', 'sidePanel'],
     host_permissions: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+    web_accessible_resources: [
+      {
+        resources: ['workbench.html', 'assets/*', 'chunks/*'],
+        matches: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+      },
+    ],
     action: {
       default_title: 'Gemini Coding Bridge',
     },

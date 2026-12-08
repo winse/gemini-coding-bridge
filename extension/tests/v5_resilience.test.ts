@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   detectTrustedModelPlatform,
   isTrustedGeminiTabSender,
@@ -494,7 +494,12 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
     // Run button returns from Stop -> Run
     runBtn.setAttribute('aria-label', 'Run');
     runBtn.classList.remove('stoppable');
-    await new Promise((r) => setTimeout(r, 65));
+    await vi.waitFor(
+      () => {
+        expect(events.filter((e) => e.type === 'turn_completed')).toHaveLength(1);
+      },
+      { timeout: 500, interval: 15 },
+    );
 
     const completed = events.filter((e) => e.type === 'turn_completed');
     expect(completed).toHaveLength(1);
@@ -542,5 +547,182 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
     expect(isTrustedModelTabSender(aiStudioSender)).toBe(true);
     expect(isTrustedModelTabSender(iframeSender)).toBe(false);
     expect(isTrustedModelTabSender(untrustedHostSender)).toBe(false);
+  });
+
+  it('normalizes exact-identity bare done envelopes (even after >32KiB report), keeps bare calls blocked, and preserves full prose across drift recovery', async () => {
+    // 1. Bare exact-identity `done` at the tail of a 36 KiB report normalizes losslessly in 0 extra rounds
+    const longPrefix = `# AgentVault 架构分析\n${'核心模块说明。'.repeat(6000)}\n`;
+    const bareDone = JSON.stringify({
+      v: 1,
+      type: 'done',
+      session: 's-long',
+      request: 'r14',
+      round: 14,
+      summary: '已完成全库分析',
+    });
+    const longDiag = diagnoseProtocolDrift(`${longPrefix}${bareDone}`, {
+      session: 's-long',
+      request: 'r14',
+      round: 14,
+    });
+    expect(longDiag.kind).toBe('normalized_envelope');
+    if (longDiag.kind === 'normalized_envelope') {
+      expect(longDiag.envelope.type).toBe('done');
+    }
+
+    // 2. Bare `calls` envelope MUST remain strictly blocked (never executed from unfenced text!)
+    const bareCalls = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: 's-long',
+      request: 'r14',
+      round: 14,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const callsDiag = diagnoseProtocolDrift(`我来执行：\n${bareCalls}`, {
+      session: 's-long',
+      request: 'r14',
+      round: 14,
+    });
+    expect(callsDiag.kind).toBe('recoverable_drift');
+
+    // 3. Real Gemini DOM Code snippet `done` with minor `request`/`round` echo slip (e.g. request:"r13", round:14,
+    //    or off-by-1 round:1) MUST finish immediately on the SAME round with full prose and ZERO extra recovery round!
+    const domSlipAdapter = new MockV5Adapter();
+    const domSlipHost = new MockV5Host();
+    const domSlipStore = new IndexedDbCheckpointStore();
+    await domSlipStore.clearAll();
+    const domSlipRuntime = new AgentRuntime(domSlipAdapter, domSlipHost, domSlipStore);
+    const slipCp0 = await domSlipRuntime.startTask({
+      tabId: 1,
+      workspaceId: 'ws-v5',
+      userTask: '分析一下当前的代码库',
+      mode: 'agent',
+      autoSend: true,
+    });
+    const fullReport =
+      'AgentVault 是一个面向 Windows 开发者的本地 AI Agent 存储优化工具。\n\n## 1. 整体架构\n- CLI 与 Web UI 双入口\n- SQLite FTS5 索引与 Zstd 压缩归档\n\n## 2. 潜在问题\n- 服务端并发锁与撤销状态标记需要加固。';
+    const slippedDone = JSON.stringify({
+      v: 1,
+      type: 'done',
+      session: slipCp0.sessionId,
+      request: 'r0',
+      round: 1,
+      summary: '已完成 AgentVault 全代码库分析。',
+    });
+    domSlipAdapter.emitRawReply(`${fullReport}\nCode snippet\n${slippedDone}`, [slippedDone]);
+    await vi.waitFor(() => {
+      expect(domSlipRuntime.getCheckpoint()?.state).toBe('COMPLETED');
+    });
+    expect(domSlipAdapter.sentMessages).toHaveLength(1); // ZERO extra self-heal round!
+    expect(domSlipRuntime.getCheckpoint()?.round).toBe(1);
+    const finalMsg = domSlipRuntime
+      .getCheckpoint()
+      ?.messages?.find((m) => m.role === 'assistant' && m.parts.some((p) => p.kind === 'walkthrough'));
+    const finalText = finalMsg?.parts.find((p) => p.kind === 'text');
+    expect(finalText && finalText.kind === 'text' ? finalText.text : '').toContain(
+      'SQLite FTS5 索引与 Zstd 压缩归档',
+    );
+    expect(finalText && finalText.kind === 'text' ? finalText.text : '').not.toContain(
+      '"type":"done"',
+    );
+    domSlipRuntime.dispose();
+
+    // Also verify DOM `<code-block>` `calls` with mismatched `request` reports DRIFT_METADATA_MISMATCH (not missing fence!)
+    const domMismatchedCalls = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: 's-long',
+      request: 'r13',
+      round: 14,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const domCallsDiag = diagnoseProtocolDrift(
+      `继续读取：\nCode snippet\n${domMismatchedCalls}`,
+      { session: 's-long', request: 'r14', round: 14 },
+      new Set(),
+      [domMismatchedCalls],
+    );
+    expect(domCallsDiag.kind).toBe('recoverable_drift');
+    if (domCallsDiag.kind === 'recoverable_drift') {
+      expect(domCallsDiag.buildRecoveryPrompt({ session: 's-long', request: 'r15', round: 15 })).toContain(
+        'DRIFT_METADATA_MISMATCH',
+      );
+    }
+
+    // 4. When a cross-session `done` drifts on `session`, it triggers recovery (never completes blindly)
+    //    AND still preserves the FULL report prose inside cp.messages!
+    const adapter = new MockV5Adapter();
+    const host = new MockV5Host();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store);
+    const cp0 = await runtime.startTask({
+      tabId: 1,
+      workspaceId: 'ws-v5',
+      userTask: '分析一下当前的代码库',
+      mode: 'agent',
+      autoSend: true,
+    });
+
+    const staleDone = JSON.stringify({
+      v: 1,
+      type: 'done',
+      session: 's-other-session',
+      request: 'r1',
+      round: 1,
+      summary: '跨会话标识漂移',
+    });
+    adapter.emitRawReply(`${fullReport}\n${staleDone}`, [staleDone]);
+
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(2);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+
+    // Recovery prompt asks for a `done` receipt rather than `calls`, and recognizes DOM block (DRIFT_METADATA_MISMATCH)
+    expect(adapter.sentMessages[1]).toContain('"type":"done"');
+    expect(adapter.sentMessages[1]).toContain('DRIFT_METADATA_MISMATCH');
+
+    // Full Round 1 report MUST still be inside cp.messages (never swallowed!)
+    const midMsgs = runtime.getCheckpoint()?.messages ?? [];
+    const preserved = midMsgs.find((m) => m.role === 'assistant' && m.round === 1);
+    expect(preserved?.isDriftRecoveryProse).toBe(true);
+    const preservedText = preserved?.parts.find((p) => p.kind === 'text');
+    expect(preservedText && preservedText.kind === 'text' ? preservedText.text : '').toContain(
+      'AgentVault 是一个面向 Windows 开发者的本地 AI Agent 存储优化工具',
+    );
+    expect(preservedText && preservedText.kind === 'text' ? preservedText.text : '').not.toContain(
+      's-other-session',
+    );
+
+    // Round 2 replies with short receipt + valid `done` -> completes cleanly with full report retained
+    const validDone = JSON.stringify({
+      v: 1,
+      type: 'done',
+      session: cp0.sessionId,
+      request: 'r2',
+      round: 2,
+      summary: '已完成 AgentVault 全代码库分析。',
+    });
+    adapter.emitRawReply(
+      `已完成分析（详见上一条回复中的架构拆解），以下补发本轮结束状态回执：\n\`\`\`gcb\n${validDone}\n\`\`\``,
+      [validDone],
+    );
+
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.state).toBe('COMPLETED');
+    });
+    expect(
+      runtime
+        .getCheckpoint()
+        ?.messages?.some(
+          (m) =>
+            m.role === 'assistant' &&
+            m.parts.some((p) => p.kind === 'text' && p.text.includes('SQLite FTS5 索引')),
+        ),
+    ).toBe(true);
+
+    runtime.dispose();
   });
 });

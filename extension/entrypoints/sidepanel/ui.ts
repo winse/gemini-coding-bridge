@@ -15,7 +15,7 @@ export interface SidePanelActions {
   revokeWorkspace(workspaceId: string): Promise<void>;
   updatePreferences(patch: { mode?: PermissionMode; autoSend?: boolean }): Promise<void>;
   startTask(userTask: string): Promise<void>;
-  confirmSend(): Promise<void>;
+  confirmSend(opts?: { enableAutoSend?: boolean }): Promise<void>;
   sendProtocolReminder(): Promise<void>;
   decideApproval(decision: 'allow_once' | 'reject'): Promise<void>;
   pause(): Promise<void>;
@@ -83,8 +83,9 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     const topActions = el('div', 'gcb-topbar-actions');
 
     if (actions.openWorkbenchPage) {
-      const wbBtn = el('button', 'gcb-btn gcb-btn-primary', '主工作台 ↗');
+      const wbBtn = el('button', 'gcb-btn gcb-btn-primary', '主工作台');
       wbBtn.dataset.testid = 'btn-open-workbench';
+      wbBtn.title = '在当前 Gemini / AI Studio 页面内直接打开主工作台（Alt+Shift+G）';
       wbBtn.addEventListener('click', () => {
         void runAction(() => actions.openWorkbenchPage!());
       });
@@ -382,6 +383,14 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         void runAction(() => actions.confirmSend());
       });
       controls.appendChild(sendNowBtn);
+      if (!state.preferences.autoSend) {
+        const sendAutoBtn = el('button', 'gcb-btn gcb-btn-primary', '发送并自动续轮');
+        sendAutoBtn.dataset.testid = 'btn-confirm-send-auto';
+        sendAutoBtn.addEventListener('click', () => {
+          void runAction(() => actions.confirmSend({ enableAutoSend: true }));
+        });
+        controls.appendChild(sendAutoBtn);
+      }
     }
 
     if (cp && ['WAIT_AI', 'EXECUTE', 'APPROVAL'].includes(cp.state)) {
@@ -394,7 +403,16 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     }
 
     if (cp && cp.state === 'PAUSED' && !cp.pendingOutboundText) {
-      const resumeBtn = el('button', 'gcb-btn gcb-btn-primary', '继续监听');
+      const isConvMismatch = Boolean(
+        state.activeTabGemini &&
+          cp.binding.conversationKey !== 'conv:new' &&
+          cp.binding.conversationKey !== state.activeTabGemini.conversationKey,
+      );
+      const resumeBtn = el(
+        'button',
+        isConvMismatch ? 'gcb-btn gcb-btn-attention' : 'gcb-btn gcb-btn-primary',
+        isConvMismatch ? '切回原会话并继续' : '继续监听',
+      );
       resumeBtn.dataset.testid = 'btn-resume';
       resumeBtn.addEventListener('click', () => {
         void runAction(() => actions.resume());

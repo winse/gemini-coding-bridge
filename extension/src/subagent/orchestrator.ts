@@ -168,6 +168,43 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
     this.callbacks.onStateChanged();
   }
 
+  async handleWorkerTabClosed(tabId: number): Promise<void> {
+    const matched = Array.from(this.instances.values()).filter(
+      (inst) =>
+        inst.record.workerTabId === tabId &&
+        (inst.record.status === 'running' ||
+          inst.record.status === 'queued' ||
+          inst.record.status === 'waiting_approval'),
+    );
+    for (const inst of matched) {
+      const subagentId = inst.record.subagentId;
+      for (let i = this.approvalQueue.length - 1; i >= 0; i--) {
+        if (this.approvalQueue[i]!.entry.sourceSubagentId === subagentId) {
+          const [removed] = this.approvalQueue.splice(i, 1);
+          removed!.resolve('reject');
+        }
+      }
+      if (inst.runtime) {
+        await inst.runtime.stop().catch(() => undefined);
+      }
+      if (inst.lease) {
+        await inst.lease.release(false).catch(() => undefined);
+        inst.lease = null;
+      }
+      inst.destroyParkedTab = null;
+      inst.record.status = 'stopped';
+      inst.record.finishedAtMs = Date.now();
+      inst.record.errorMessage = '后台工作标签页已被关闭';
+      inst.record.currentActivity = '后台工作标签页已关闭，子代理已终止';
+      inst.record.summary =
+        '[子代理中断] 后台工作标签页已被关闭，请主代理按需重试或直接完成该子任务。';
+    }
+    if (matched.length > 0) {
+      this.notifyActivity(false);
+      this.callbacks.onStateChanged();
+    }
+  }
+
   async applySubagentWorktree(subagentId: string): Promise<string[]> {
     const inst = this.instances.get(subagentId);
     if (!inst || !inst.record.worktreeWorkspaceId) {
@@ -454,6 +491,9 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
 
         childRuntime.subscribe((childCp) => {
           if (!childCp) return;
+          if (childCp.binding.conversationKey && childCp.binding.conversationKey !== 'conv:new') {
+            rec.conversationKey = childCp.binding.conversationKey;
+          }
           rec.round = childCp.round;
           rec.currentActivity = childCp.currentActivity ?? childCp.recentSummary;
           rec.modifiedFiles = [...childCp.modifiedFiles];
@@ -528,7 +568,9 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
       } finally {
         if (lease) {
           inst.lease = null;
-          await lease.release(true).catch(() => undefined);
+          // Discard dead worker tabs immediately when Round 1 failed outright (e.g. model refusal/startup error)
+          const keepTab = !(rec.status === 'failed' && rec.round <= 1);
+          await lease.release(keepTab).catch(() => undefined);
         }
         this.notifyActivity(false);
         this.callbacks.onStateChanged();

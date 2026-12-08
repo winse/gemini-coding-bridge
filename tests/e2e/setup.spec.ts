@@ -280,7 +280,13 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     hostBridge = new StdioNativeHostBridge(hostBinary, hostDataDir, workspaceDir);
     isRegisteredOnSystem = true;
 
-    // 3. Click "1. 检测 Host 握手" on the same page -> verify all 4 header pills turn green!
+    // 3. Step 2 is progressive: downstream actions stay locked until the handshake succeeds
+    await expect(page.getByTestId('btn-download-ps1')).toBeVisible();
+    await expect(page.getByTestId('btn-setup-pick-workspace')).toBeDisabled();
+    await expect(page.getByTestId('btn-save-preferences')).toBeDisabled();
+    await expect(page.getByTestId('btn-save-and-open-gemini')).toBeDisabled();
+
+    // Click "1. 检测 Host 握手" on the same page -> verify all 4 header pills turn green!
     await page.getByTestId('btn-verify-handshake').click();
     await expect(page.getByTestId('verify-status-box')).toContainText('本地 Host 握手成功 · v0.1.0');
     await expect(page.getByTestId('card-live-verify')).toContainText('order-service');
@@ -288,6 +294,11 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     await expect(page.locator('.setup-steps')).toContainText('✓ 2. 参数已填妥');
     await expect(page.locator('.setup-steps')).toContainText('✓ 3. Host 已握手');
     await expect(page.locator('.setup-steps')).toContainText('✓ 4. 项目已授权');
+
+    // Downstream buttons unlock only after the handshake + workspace authorization succeeded
+    await expect(page.getByTestId('btn-setup-pick-workspace')).toBeEnabled();
+    await expect(page.getByTestId('btn-save-preferences')).toBeEnabled();
+    await expect(page.getByTestId('btn-save-and-open-gemini')).toBeEnabled();
 
     // Capture Screenshot 2: All 4 Steps Ready & Verified with Live Rust Host!
     await page.screenshot({ path: join(screenshotDir, 'setup-02-verified-ready.png') });

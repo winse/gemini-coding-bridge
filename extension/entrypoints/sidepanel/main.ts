@@ -19,8 +19,6 @@ function bootstrap(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
-  const port = chrome.runtime.connect({ name: SIDEPANEL_PORT_NAME });
-
   const app = mountSidePanelApp(root, {
     async openSetupPage() {
       await sendUiAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
@@ -71,8 +69,12 @@ function bootstrap(): void {
       });
       if (r.state) app.updateState(r.state);
     },
-    async confirmSend() {
-      const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'confirmSend' });
+    async confirmSend(opts?: { enableAutoSend?: boolean }) {
+      const r = await sendUiAction({
+        channel: 'gcb:ui-action',
+        action: 'confirmSend',
+        enableAutoSend: opts?.enableAutoSend,
+      });
       if (r.state) app.updateState(r.state);
     },
     async sendProtocolReminder() {
@@ -115,21 +117,68 @@ function bootstrap(): void {
     },
   });
 
-  port.onMessage.addListener((raw: unknown) => {
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      (raw as { channel?: string }).channel === 'gcb:dashboard-state'
-    ) {
-      app.updateState((raw as { state: BridgeDashboardState }).state);
-    }
-  });
+  let reconnectDelayMs = 400;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-  void sendUiAction({ channel: 'gcb:ui-action', action: 'getState' })
-    .then((r) => {
-      if (r.state) app.updateState(r.state);
-    })
-    .catch(() => undefined);
+  const syncStateNow = () => {
+    void sendUiAction({ channel: 'gcb:ui-action', action: 'getState' })
+      .then((r) => {
+        if (r.state) app.updateState(r.state);
+      })
+      .catch(() => undefined);
+  };
+
+  const connectPort = () => {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    let port: chrome.runtime.Port;
+    try {
+      port = chrome.runtime.connect({ name: SIDEPANEL_PORT_NAME });
+    } catch {
+      reconnectTimer = setTimeout(connectPort, reconnectDelayMs);
+      reconnectDelayMs = Math.min(3000, Math.round(reconnectDelayMs * 1.6));
+      return;
+    }
+
+    reconnectDelayMs = 400;
+    port.onMessage.addListener((raw: unknown) => {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        (raw as { channel?: string }).channel === 'gcb:dashboard-state'
+      ) {
+        app.updateState((raw as { state: BridgeDashboardState }).state);
+      }
+    });
+
+    pingTimer = setInterval(() => {
+      try {
+        port.postMessage({ channel: 'gcb:ping' });
+      } catch {
+        // Handled by onDisconnect
+      }
+    }, 20_000);
+
+    port.onDisconnect.addListener(() => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectPort();
+      }, reconnectDelayMs);
+      reconnectDelayMs = Math.min(3000, Math.round(reconnectDelayMs * 1.6));
+    });
+
+    syncStateNow();
+  };
+
+  connectPort();
 }
 
 bootstrap();

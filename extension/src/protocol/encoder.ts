@@ -63,6 +63,7 @@ export function encodeResultsEnvelope(params: {
     '```gcb',
     jsonStr,
     '```',
+    `[下轮回显标识] v=${PROTOCOL_VERSION} | session="${params.session}" | request="${params.nextRequest}" | round=${params.nextRound}`,
   ].join('\n');
 
   return { formattedMessage, envelope };
