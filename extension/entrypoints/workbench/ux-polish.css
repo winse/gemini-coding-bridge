@@ -488,3 +488,137 @@ body,
     padding: 4px 8px;
   }
 }
+
+/* Flatter, sleeker buttons inside the bottom Composer bar */
+.wb-composer {
+  padding: 10px 13px 8px;
+  gap: 8px;
+}
+
+.wb-composer-bar .wb-btn {
+  min-height: 28px;
+  padding: 3px 12px;
+  font-size: 12.5px;
+  border-radius: 7px;
+}
+
+.wb-composer-bar .wb-mode-seg {
+  padding: 2px;
+  gap: 2px;
+}
+
+.wb-composer-bar .wb-mode-btn {
+  min-height: 24px;
+  min-width: 38px;
+  padding: 2px 9px;
+  font-size: 12.5px;
+  border-radius: 5px;
+}
+
+.wb-composer-bar .wb-composer-left > label {
+  min-height: 28px;
+  padding: 2px 7px;
+  font-size: 12.5px;
+}
+
+/* Synchronized Model Selector inside Workbench Composer */
+.wb-composer-model-btn {
+  color: var(--text-sub);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  max-width: 176px;
+}
+
+.wb-composer-model-btn:hover:not(:disabled) {
+  color: var(--text-main);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.wb-composer-model-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-composer-model-chevron {
+  font-size: 11px;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.wb-model-popover {
+  position: fixed;
+  z-index: 2147483001;
+  min-width: 216px;
+  max-width: 296px;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wb-model-popover-empty {
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+
+.wb-model-opt {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  border-radius: var(--radius-md);
+  padding: 7px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease;
+}
+
+.wb-model-opt:hover {
+  background: var(--bg-subtle);
+}
+
+.wb-model-opt.active {
+  background: var(--bg-active);
+}
+
+.wb-model-opt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-model-opt-label {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-main);
+}
+
+.wb-model-opt-check {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+.wb-model-opt-desc {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  line-height: 1.4;
+}

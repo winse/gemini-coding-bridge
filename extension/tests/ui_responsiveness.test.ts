@@ -9,6 +9,12 @@ import {
   findNewChatTriggerElement,
   mountConversationNavigationGuard,
 } from '../src/inpage/navigation-guard';
+import {
+  inspectModelPickerWithMenu,
+  readModelPickerSnapshot,
+  selectModelPickerOption,
+} from '../src/adapter/model-picker';
+import { mountWorkbenchModelPicker } from '../src/workbench/model-picker-ui';
 import { enhanceUiResponsiveness } from '../src/workbench/responsiveness';
 import {
   createBidirectionalNewChatSync,
@@ -459,5 +465,115 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     });
     expect(reloadMethod).toBe('reload');
     expect(updateTabUrl).toHaveBeenCalledWith(10, 'https://aistudio.google.com/prompts/new_chat');
+  });
+
+  it('reads & switches Gemini native model picker and keeps Workbench composer model selector synchronized', async () => {
+    // 1. Adapter DOM test: realistic Gemini model switcher button + CDK overlay menu
+    document.body.innerHTML = '';
+    const switcher = document.createElement('bard-mode-switcher');
+    const trigger = document.createElement('button');
+    trigger.setAttribute('aria-haspopup', 'menu');
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = 'Neon High';
+    const iconEl = document.createElement('mat-icon');
+    iconEl.textContent = 'keyboard_arrow_down';
+    trigger.append(labelSpan, iconEl);
+    switcher.appendChild(trigger);
+    document.body.appendChild(switcher);
+
+    const overlay = document.createElement('div');
+    overlay.className = 'cdk-overlay-container';
+    document.body.appendChild(overlay);
+
+    trigger.addEventListener('click', () => {
+      if (overlay.childElementCount > 0) {
+        overlay.innerHTML = '';
+        return;
+      }
+      for (const m of [
+        { name: 'Fast', desc: 'Answers quickly' },
+        { name: 'Neon High', desc: 'Advanced reasoning' },
+      ]) {
+        const opt = document.createElement('button');
+        opt.setAttribute('role', 'menuitemradio');
+        opt.setAttribute('aria-checked', String(labelSpan.textContent === m.name));
+        const t = document.createElement('span');
+        t.className = 'mode-title';
+        t.textContent = m.name;
+        const d = document.createElement('span');
+        d.className = 'mode-desc';
+        d.textContent = m.desc;
+        opt.append(t, d);
+        opt.addEventListener('click', () => {
+          labelSpan.textContent = m.name;
+          overlay.innerHTML = '';
+        });
+        overlay.appendChild(opt);
+      }
+    });
+
+    const initialSnap = readModelPickerSnapshot(document, 'gemini');
+    expect(initialSnap.currentLabel).toBe('Neon High');
+
+    const inspected = await inspectModelPickerWithMenu(document, 'gemini');
+    expect(inspected.options.map((o) => o.label)).toEqual(['Fast', 'Neon High']);
+
+    const switched = await selectModelPickerOption(document, 'gemini', 'Fast');
+    expect(switched.currentLabel).toBe('Fast');
+    expect(labelSpan.textContent).toBe('Fast');
+
+    // 2. Workbench composer model picker widget test
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const controller = makeStubController();
+    const wb = mountWorkbenchApp(root, controller);
+    wb.updateState(makeBaseState());
+
+    const selectModel = vi.fn(async (label: string) => ({
+      currentLabel: label,
+      options: [
+        { label: 'Fast', selected: label === 'Fast' },
+        { label: 'Neon High', selected: label === 'Neon High' },
+      ],
+    }));
+    const pickerUi = mountWorkbenchModelPicker(root, {
+      fetchModelPicker: vi.fn(async () => ({
+        currentLabel: 'Neon High',
+        options: [
+          { label: 'Fast', description: 'Answers quickly', selected: false },
+          { label: 'Neon High', description: 'Advanced reasoning', selected: true },
+        ],
+      })),
+      selectModel,
+    });
+
+    // Left -> Right update
+    pickerUi.updateSnapshot({ currentLabel: 'Neon High', options: [] });
+    const btn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]')!;
+    expect(btn.textContent).toContain('Neon High');
+
+    // Clicking opens menu & loads options; choosing 'Fast' updates label immediately and syncs to left
+    btn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="wb-composer-model-option"]').length).toBe(2);
+    });
+    const fastOpt = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'),
+    ).find((el) => el.textContent?.includes('Fast'))!;
+    fastOpt.click();
+
+    expect(btn.textContent).toContain('Fast');
+    expect(selectModel).toHaveBeenCalledWith('Fast');
+
+    // 3. Flatter composer button CSS rules present
+    const wbPolish = readFileSync(resolve(__dirname, '../entrypoints/workbench/ux-polish.css'), 'utf-8');
+    expect(wbPolish).toContain('.wb-composer-bar .wb-btn');
+    expect(wbPolish).toContain('min-height: 28px;');
+    expect(wbPolish).toContain('.wb-composer-bar .wb-mode-btn');
+    expect(wbPolish).toContain('min-height: 24px;');
+
+    pickerUi.dispose();
+    root.remove();
   });
 });

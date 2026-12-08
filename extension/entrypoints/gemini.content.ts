@@ -6,6 +6,11 @@ import {
   readConversationTranscript,
 } from '../src/adapter';
 import {
+  inspectModelPickerWithMenu,
+  readModelPickerSnapshot,
+  selectModelPickerOption,
+} from '../src/adapter/model-picker';
+import {
   findNewChatTriggerElement,
   mountConversationNavigationGuard,
 } from '../src/inpage/navigation-guard';
@@ -13,6 +18,7 @@ import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import {
   BackgroundToContentMessage,
   ContentToBackgroundMessage,
+  ModelPickerChangedMessage,
   NavGuardConfirmedMessage,
 } from '../src/runtime-messages';
 
@@ -39,6 +45,21 @@ export default defineContentScript({
         chrome.runtime.sendMessage(msg).catch(() => {});
       },
     });
+
+    let lastReportedModelLabel: string | null = null;
+    const emitModelPickerIfChanged = () => {
+      const mp = readModelPickerSnapshot(document, 'gemini');
+      if (mp.currentLabel && mp.currentLabel !== lastReportedModelLabel) {
+        lastReportedModelLabel = mp.currentLabel;
+        const mMsg: ModelPickerChangedMessage = {
+          channel: 'gcb:model-picker-changed',
+          modelPicker: mp,
+        };
+        chrome.runtime.sendMessage(mMsg).catch(() => {});
+      }
+    };
+    setInterval(emitModelPickerIfChanged, 1200);
+    setTimeout(emitModelPickerIfChanged, 400);
 
     adapter.observe((event) => {
       if (event.type === 'platform_blocked' || event.type === 'native_confirmation_pending') {
@@ -147,6 +168,16 @@ export default defineContentScript({
                 inPageWorkbench.scheduleReopenAfterReload();
                 sendResponse({ ok: true, method: 'reload' });
               }
+            } else if (msg.cmd === 'getModelPicker') {
+              const modelPicker = msg.openMenu
+                ? await inspectModelPickerWithMenu(document, 'gemini')
+                : readModelPickerSnapshot(document, 'gemini');
+              if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
+              sendResponse({ ok: true, modelPicker });
+            } else if (msg.cmd === 'selectModelOption' && typeof msg.label === 'string') {
+              const modelPicker = await selectModelPickerOption(document, 'gemini', msg.label);
+              if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
+              sendResponse({ ok: true, modelPicker });
             } else {
               sendResponse({ ok: false, error: 'Unsupported content command' });
             }

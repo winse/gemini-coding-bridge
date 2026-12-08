@@ -1,10 +1,13 @@
 import {
   BridgeDashboardState,
   InPageWorkbenchMode,
+  ModelPickerChangedMessage,
+  ModelPickerSnapshot,
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
 import { WebModelPlatform } from '../../src/storage/preferences';
+import { mountWorkbenchModelPicker } from '../../src/workbench/model-picker-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import {
   createBidirectionalNewChatSync,
@@ -272,6 +275,11 @@ function bootstrapWorkbench(): void {
   const applyState = (next: BridgeDashboardState) => {
     sessionSync.observeState(next);
     app.updateState(next);
+    const nextTabId = next.activeTabGemini?.tabId ?? next.checkpoint?.binding.tabId ?? null;
+    if (nextTabId !== null && nextTabId !== lastModelRefreshTabId) {
+      lastModelRefreshTabId = nextTabId;
+      modelPickerUi.refreshNow();
+    }
   };
 
   const sessionSync = createBidirectionalNewChatSync({
@@ -303,8 +311,54 @@ function bootstrapWorkbench(): void {
     },
   });
 
+  const resolveActiveModelTabId = (): number | null => {
+    const s = sessionSync.getLatestState();
+    return s?.activeTabGemini?.tabId ?? s?.checkpoint?.binding.tabId ?? null;
+  };
+
+  let lastModelRefreshTabId: number | null = null;
+  const modelPickerUi = mountWorkbenchModelPicker(root, {
+    async fetchModelPicker(openMenu) {
+      const tabId = resolveActiveModelTabId();
+      if (tabId === null) return null;
+      const resp = (await chrome.tabs
+        .sendMessage(
+          tabId,
+          { channel: 'gcb:content-cmd', cmd: 'getModelPicker', openMenu },
+          { frameId: 0 },
+        )
+        .catch(() => null)) as { ok?: boolean; modelPicker?: ModelPickerSnapshot } | null;
+      return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
+    },
+    async selectModel(label) {
+      const tabId = resolveActiveModelTabId();
+      if (tabId === null) return null;
+      const resp = (await chrome.tabs
+        .sendMessage(
+          tabId,
+          { channel: 'gcb:content-cmd', cmd: 'selectModelOption', label },
+          { frameId: 0 },
+        )
+        .catch(() => null)) as { ok?: boolean; modelPicker?: ModelPickerSnapshot } | null;
+      return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
+    },
+  });
+
   chrome.runtime.onMessage?.addListener((raw: unknown, sender) => {
     sessionSync.handleContentMessage(raw, sender?.tab?.id);
+    if (raw && typeof raw === 'object') {
+      const mMsg = raw as Partial<ModelPickerChangedMessage>;
+      if (mMsg.channel === 'gcb:model-picker-changed' && mMsg.modelPicker) {
+        const activeTabId = resolveActiveModelTabId();
+        if (
+          activeTabId === null ||
+          typeof sender?.tab?.id !== 'number' ||
+          sender.tab.id === activeTabId
+        ) {
+          modelPickerUi.updateSnapshot(mMsg.modelPicker);
+        }
+      }
+    }
     return false;
   });
 

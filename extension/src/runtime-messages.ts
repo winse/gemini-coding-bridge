@@ -36,6 +36,22 @@ export interface NavGuardConfirmedMessage {
   isNewChat: boolean;
 }
 
+export interface ModelPickerOptionInfo {
+  label: string;
+  description?: string;
+  selected?: boolean;
+}
+
+export interface ModelPickerSnapshot {
+  currentLabel: string | null;
+  options: ModelPickerOptionInfo[];
+}
+
+export interface ModelPickerChangedMessage {
+  channel: 'gcb:model-picker-changed';
+  modelPicker: ModelPickerSnapshot;
+}
+
 export type BackgroundToContentMessage =
   | { channel: 'gcb:content-cmd'; cmd: 'snapshot' }
   | { channel: 'gcb:content-cmd'; cmd: 'readTranscript' }
@@ -63,6 +79,16 @@ export type BackgroundToContentMessage =
       channel: 'gcb:content-cmd';
       cmd: 'setNavigationGuard';
       guard: ActiveTaskGuardState;
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'getModelPicker';
+      openMenu?: boolean;
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'selectModelOption';
+      label: string;
     };
 
 export interface BridgeDashboardState {
@@ -182,5 +208,6 @@ export type ContentCommandResponse =
   | { ok: true; receipt: SendReceipt }
   | { ok: true; mode: InPageWorkbenchMode }
   | { ok: true; method: 'spa' | 'reload' }
+  | { ok: true; modelPicker: ModelPickerSnapshot }
   | { ok: true }
   | { ok: false; error: string };
