@@ -830,7 +830,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(nudges).toBe(2);
 
     const eighteenth = guard.recordToolBatch(
-      [{ id: 'c18', name: 'read_files', args: { files: [{ path: 'src/f18.ts` }] } }],
+      [{ id: 'c18', name: 'read_files', args: { files: [{ path: 'src/f18.ts' }] } }],
       false,
       [],
       { readOnlyContext: false },
