@@ -5571,7 +5571,7 @@ export function mountWorkbenchApp(
 
     const toggleRightBtn = toolItem('button', 'wb-btn wb-btn-ghost wb-pane-toggle-btn', {
       icon: createWorkbenchIcon(
-        showRight ? 'bp-drawer-right' : 'bp-double-chevron-right',
+        showRight ? 'bp-double-chevron-left' : 'bp-double-chevron-right',
         'wb-svg-icon wb-bp-icon',
       ),
       label: showRight ? '收起检查器' : '展开检查器',

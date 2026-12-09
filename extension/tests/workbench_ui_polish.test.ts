@@ -1759,7 +1759,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     ).toBe('filter-remove');
     expect(
       expandedRightBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon'),
-    ).toBe('drawer-right');
+    ).toBe('double-chevron-left');
     expect(
       root.querySelector('[data-testid="wb-btn-toggle-split"] svg[data-bp-icon]')?.getAttribute('data-bp-icon'),
     ).toBe('split-columns');

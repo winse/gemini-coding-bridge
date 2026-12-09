@@ -60,6 +60,7 @@ export type WorkbenchIconName =
   | 'agent-reviewer'
   | 'bp-menu-open'
   | 'bp-menu-closed'
+  | 'bp-double-chevron-left'
   | 'bp-drawer-right'
   | 'bp-drawer-right-filled'
   | 'bp-filter'
@@ -75,6 +76,7 @@ export type WorkbenchIconName =
 export type BlueprintIconName =
   | 'bp-menu-open'
   | 'bp-menu-closed'
+  | 'bp-double-chevron-left'
   | 'bp-drawer-right'
   | 'bp-drawer-right-filled'
   | 'bp-filter'
@@ -90,6 +92,8 @@ const BLUEPRINT_ICON_PATHS: Record<BlueprintIconName, string> = {
     'M14.99 6.99h-9c-.55 0-1 .45-1 1s.45 1 1 1h9c.55 0 1-.45 1-1s-.45-1-1-1m-12-2c-.28 0-.53.11-.71.29l-2 2a1.014 1.014 0 0 0 0 1.42l2 2a1.003 1.003 0 0 0 1.71-.71v-4c0-.55-.45-1-1-1m3-1h9c.55 0 1-.45 1-1s-.45-1-1-1h-9c-.55 0-1 .45-1 1s.45 1 1 1m9 8h-9c-.55 0-1 .45-1 1s.45 1 1 1h9c.55 0 1-.45 1-1s-.45-1-1-1',
   'bp-drawer-right':
     'M15 0a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V1a1 1 0 0 1 1-1zm-1 2h-4v12h4zM8 7H3.41L4.7 5.71c.19-.18.3-.43.3-.71a1.003 1.003 0 0 0-1.71-.71l-3 3C.11 7.47 0 7.72 0 8s.11.53.29.71l3 3a1.003 1.003 0 0 0 1.42-1.42L3.41 9H8z',
+  'bp-double-chevron-left':
+    'M7 8c0 .28.11.53.29.71l4 4a1.003 1.003 0 0 0 1.42-1.42L9.41 8l3.29-3.29c.19-.18.3-.43.3-.71a1.003 1.003 0 0 0-1.71-.71l-4 4C7.11 7.47 7 7.72 7 8m-4.71.71 4 4a1.003 1.003 0 0 0 1.42-1.42L4.41 8l3.29-3.29c.19-.18.3-.43.3-.71a1.003 1.003 0 0 0-1.71-.71l-4 4c-.18.18-.29.43-.29.71s.11.53.29.71',
   'bp-drawer-right-filled':
     'M9 0h6a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V1a1 1 0 0 1 1-1M8 7H3.41L4.7 5.71c.19-.18.3-.43.3-.71a1.003 1.003 0 0 0-1.71-.71l-3 3C.11 7.47 0 7.72 0 8s.11.53.29.71l3 3a1.003 1.003 0 0 0 1.42-1.42L3.41 9H8z',
   'bp-filter':
