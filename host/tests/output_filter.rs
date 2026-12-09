@@ -166,16 +166,27 @@ async fn test_e2e_host_run_command_spills_log_readable_by_read_files_and_support
     )
     .unwrap();
 
+    let py_bin = ["python3", "python"]
+        .into_iter()
+        .find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .unwrap_or(if cfg!(windows) { "python" } else { "python3" });
+
     let host = HostServer::new(data_dir.path().to_path_buf()).unwrap();
-    let hello = host
+    let _hello = host
         .handle_request(rpc("hello", json!({ "protocolVersion": 1 })))
         .await
         .result
         .unwrap();
     #[cfg(unix)]
     {
-        assert_eq!(hello["outputFilter"]["rtk"]["available"], true);
-        assert_eq!(hello["outputFilter"]["rtk"]["version"], "rtk 0.49.2");
+        assert_eq!(_hello["outputFilter"]["rtk"]["available"], true);
+        assert_eq!(_hello["outputFilter"]["rtk"]["version"], "rtk 0.49.2");
     }
 
     let ws_id = host
@@ -200,7 +211,7 @@ async fn test_e2e_host_run_command_spills_log_readable_by_read_files_and_support
                 "sessionId": "s-v5-1",
                 "workspaceId": ws_id,
                 "mode": "agent",
-                "agentAllowedCommands": ["python3 emit_tests.py", "git status"]
+                "agentAllowedCommands": [format!("{py_bin} emit_tests.py"), "git status".to_string()]
             }),
         ))
         .await;
@@ -213,7 +224,7 @@ async fn test_e2e_host_run_command_spills_log_readable_by_read_files_and_support
                 "workspaceId": ws_id,
                 "operationId": "op-py-300",
                 "name": "run_command",
-                "args": { "program": "python3", "args": ["emit_tests.py"] }
+                "args": { "program": py_bin, "args": ["emit_tests.py"] }
             }),
         ))
         .await

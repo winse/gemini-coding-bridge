@@ -1,11 +1,10 @@
-# Gemini Coding Bridge CI / 自动打包
-# 来源：docs/ci-workflow.example.yml（在此基础上补充产物打包与上传）
+# Gemini Coding Bridge CI - cross-platform build, test, and packaging
+# Official GitHub Release publishing is handled by .github/workflows/release.yml (triggered by v* tags).
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -24,27 +23,62 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     defaults:
       run:
         working-directory: host
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ensure python3 shim on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $py = (Get-Command python).Source
+          $pyDir = Split-Path -Parent $py
+          if (-not (Test-Path (Join-Path $pyDir 'python3.exe'))) {
+            Copy-Item $py (Join-Path $pyDir 'python3.exe') -Force
+          }
+          python3 --version
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: host
-      - name: Build gcb-host
-        run: cargo build --release
+
+      - name: Build release binaries (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --bin gcb-host --bin gcb-setup
+
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
+        run: cargo build --release --bin gcb-host
+
       - name: Run unit, contract & integration tests
         run: cargo test
-      - name: Upload gcb-host binary
+
+      - name: Upload Windows binaries
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcb-host-windows-latest
+          path: |
+            host/target/release/gcb-host.exe
+            host/target/release/gcb-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Unix binary
+        if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: gcb-host-${{ matrix.os }}
-          path: |
-            host/target/release/gcb-host.exe
-            host/target/release/gcb-host
+          path: host/target/release/gcb-host
           if-no-files-found: error
           retention-days: 14
 
@@ -56,19 +90,28 @@ jobs:
         working-directory: extension
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+
       - name: Strict TypeScript check
         run: npm run typecheck
-      - name: Run Vitest unit & 10-round loop tests
+
+      - name: Run Vitest unit & integration tests
         run: npm test
+
       - name: Build WXT Chrome MV3 bundle
         run: npm run build
+
       - name: Package extension zip
         run: npm run zip
+
       - name: Upload unpacked extension
         uses: actions/upload-artifact@v4
         with:
@@ -76,12 +119,13 @@ jobs:
           path: extension/.output/chrome-mv3
           if-no-files-found: error
           retention-days: 14
+
       - name: Upload extension zip
         uses: actions/upload-artifact@v4
         with:
           name: gcb-extension-zip
           path: extension/.output/*.zip
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 14
 
   windows-installer:
@@ -90,19 +134,28 @@ jobs:
     needs: rust-host
     steps:
       - uses: actions/checkout@v4
-      - name: Download Windows gcb-host.exe
+
+      - name: Download Windows host & setup binaries
         uses: actions/download-artifact@v4
         with:
           name: gcb-host-windows-latest
           path: host/target/release
-      - name: Install Inno Setup 6
-        run: choco install innosetup --no-progress -y
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+
       - name: Compile installer
         shell: pwsh
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found: $iscc" }
-          & $iscc "installer\windows\installer.iss"
+          & $iscc 'installer\windows\installer.iss'
+
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:

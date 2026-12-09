@@ -3,7 +3,9 @@
 ; Registers HKCU\Software\Google\Chrome\NativeMessagingHosts\com.geminicoding.bridge without requiring Admin rights.
 
 #define MyAppName "Gemini Coding Bridge Host"
-#define MyAppVersion "0.1.1"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.1"
+#endif
 #define MyAppPublisher "Gemini Coding Bridge Contributors"
 #define MyHostName "com.geminicoding.bridge"
 

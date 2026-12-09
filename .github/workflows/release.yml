@@ -1,0 +1,306 @@
+# Gemini Coding Bridge Release - tag-triggered packaging and GitHub Release publishing
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.1). Defaults to ref name or host/Cargo.toml version.'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Verify Version & Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VER=$(sed -nE 's/^version = "([^"]+)"/\1/p' host/Cargo.toml | head -n 1)
+          PKG_VER=$(node -p "require('./extension/package.json').version")
+          WXT_VER=$(sed -nE "s/^[[:space:]]*version:[[:space:]]*'([^']+)'/\1/p" extension/wxt.config.ts | head -n 1)
+
+          echo "Detected versions -> Cargo: $CARGO_VER, package.json: $PKG_VER, wxt.config.ts: $WXT_VER"
+          if [ "$CARGO_VER" != "$PKG_VER" ] || [ "$CARGO_VER" != "$WXT_VER" ]; then
+            echo "::error::Version mismatch across Cargo.toml ($CARGO_VER), extension/package.json ($PKG_VER), and extension/wxt.config.ts ($WXT_VER)"
+            exit 1
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v${CARGO_VER}"
+          fi
+
+          VERSION="${TAG#v}"
+          BASE_VERSION="${VERSION%%-*}"
+          if [ "$BASE_VERSION" != "$CARGO_VER" ]; then
+            echo "::error::Tag '$TAG' (base $BASE_VERSION) does not match project version '$CARGO_VER'"
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [ "${{ inputs.prerelease }}" = "true" ] || [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+  build-extension:
+    name: Package Chrome MV3 Extension
+    runs-on: ubuntu-latest
+    needs: prepare
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & unit tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Build & zip extension
+        run: |
+          npm run build
+          npm run zip
+          mkdir -p ../release-assets
+          ZIP_FILE=$(ls .output/*.zip | head -n 1)
+          cp "$ZIP_FILE" "../release-assets/gemini-coding-bridge-extension-v${{ needs.prepare.outputs.version }}-chrome.zip"
+
+      - name: Upload extension release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-extension
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-host:
+    name: Build & Package Host (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_name: windows-x64
+          - os: ubuntu-latest
+            target_name: linux-x64
+          - os: macos-latest
+            target_name: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ensure python3 shim on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $py = (Get-Command python).Source
+          $pyDir = Split-Path -Parent $py
+          if (-not (Test-Path (Join-Path $pyDir 'python3.exe'))) {
+            Copy-Item $py (Join-Path $pyDir 'python3.exe') -Force
+          }
+          python3 --version
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+
+      - name: Build & test (Windows)
+        if: runner.os == 'Windows'
+        working-directory: host
+        run: |
+          cargo build --release --bin gcb-host --bin gcb-setup
+          cargo test
+
+      - name: Build & test (Unix)
+        if: runner.os != 'Windows'
+        working-directory: host
+        run: |
+          cargo build --release --bin gcb-host
+          cargo test
+
+      - name: Package Windows portable zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = '${{ needs.prepare.outputs.version }}'
+          $stage = "staging\gemini-coding-bridge-host-v$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage, 'release-assets' | Out-Null
+          Copy-Item 'host\target\release\gcb-host.exe' $stage
+          Copy-Item 'host\target\release\gcb-setup.exe' $stage
+          Copy-Item 'installer\windows\Launch-Setup.cmd' $stage
+          Copy-Item 'installer\windows\register-host.ps1' $stage
+          Copy-Item 'installer\windows\unregister-host.ps1' $stage
+          Copy-Item 'docs\INSTALL_WINDOWS.md' $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "release-assets\gemini-coding-bridge-host-v$ver-windows-x64.zip" -Force
+
+      - name: Package Unix tar.gz
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          NAME="gemini-coding-bridge-host-v${VER}-${{ matrix.target_name }}"
+          mkdir -p "staging/${NAME}" release-assets
+          cp host/target/release/gcb-host "staging/${NAME}/"
+          chmod +x "staging/${NAME}/gcb-host"
+          cp README.md "staging/${NAME}/"
+          tar -C staging -czf "release-assets/${NAME}.tar.gz" "${NAME}"
+
+      - name: Upload raw Windows binaries for installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-host-binaries
+          path: |
+            host/target/release/gcb-host.exe
+            host/target/release/gcb-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload host release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-host-${{ matrix.target_name }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows-installer:
+    name: Build Windows Installer (Inno Setup 6)
+    runs-on: windows-latest
+    needs: [prepare, build-host]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows host & setup binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: win-host-binaries
+          path: host/target/release
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found: $iscc" }
+          $ver = '${{ needs.prepare.outputs.version }}'
+          & $iscc "/DMyAppVersion=$ver" 'installer\windows\installer.iss'
+          New-Item -ItemType Directory -Force -Path 'release-assets' | Out-Null
+          Copy-Item 'installer\windows\dist\*.exe' 'release-assets' -Force
+
+      - name: Upload Windows installer asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-installer
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [prepare, build-extension, build-host, build-windows-installer]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create Release notes
+        shell: bash
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          cat <<'EOF' | sed "s/__VERSION__/${VER}/g" > release-notes.md
+          ## 下载与快速安装 (v__VERSION__)
+
+          ### 1. 安装 Chrome MV3 扩展
+          1. 下载 `gemini-coding-bridge-extension-v__VERSION__-chrome.zip` 并解压到本地目录。
+          2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
+          3. 打开扩展侧边栏右上角 **设置** 面板，复制 32 位 **Chrome 扩展固定 ID**。
+
+          ### 2. 安装并绑定本地助手（Rust Native Host）
+          - **Windows（推荐安装包）**：下载并运行 `GeminiCodingBridge-Host-Setup-v__VERSION__.exe`（免管理员权限），按向导粘贴 32 位扩展 ID 完成安装。
+          - **Windows（绿色便携版）**：下载并解压 `gemini-coding-bridge-host-v__VERSION__-windows-x64.zip`，双击 `gcb-setup.exe` 粘贴 32 位扩展 ID 一键绑定。
+          - **Linux / macOS**：下载对应平台 `.tar.gz` 解压后执行 `./gcb-host register --extension-id <32位扩展ID>`。
+
+          > 所有发布产物均附带 `SHA256SUMS.txt` 校验文件。
+          EOF
+          sed -i 's/^          //' release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Gemini Coding Bridge ${{ needs.prepare.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.prepare.outputs.prerelease }}
+          fail_on_unmatched_files: true
+          files: dist/*
