@@ -1175,4 +1175,229 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
       });
     }
   });
+
+  it('keeps the floating left overlay drawer and backdrop mounted without replaying enter animations across Gemini state refreshes', async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 760,
+    });
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    try {
+      const ui = mountWorkbenchApp(
+        root,
+        {
+          openSetupPage: vi.fn(async () => undefined),
+          openActivityPage: vi.fn(async () => undefined),
+          focusGeminiTab: vi.fn(async () => undefined),
+          pickWorkspace: vi.fn(async () => undefined),
+          selectWorkspace: vi.fn(async () => undefined),
+          updatePreferences: vi.fn(async () => undefined),
+          startTask: vi.fn(async () => undefined),
+          enqueueSteering: vi.fn(async () => undefined),
+          confirmSend: vi.fn(async () => undefined),
+          decideApproval: vi.fn(async () => undefined),
+          pause: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async () => undefined),
+          requestCompaction: vi.fn(async () => ''),
+          restoreLatestCheckpoint: vi.fn(async () => []),
+        },
+        { embedded: true },
+      );
+
+      const baseNow = Date.now();
+      const makeState = (opts: {
+        cpState: 'WAIT_AI' | 'COMPLETED';
+        streamingText?: string;
+        updatedAtMs: number;
+        extraSessionTitle?: string;
+      }) => ({
+        hostConnected: true,
+        hostError: null,
+        hostInfo: null,
+        workspaces: [
+          {
+            workspaceId: 'ws-1',
+            name: 'gemini-coding-bridge',
+            displayHint: 'E:\\winsegit\\gemini-coding-bridge',
+            allowSendToGemini: true,
+            lastUsedAtMs: baseNow,
+          },
+        ],
+        preferences: {
+          mode: 'agent' as const,
+          autoSend: true,
+          selectedWorkspaceId: 'ws-1',
+          agentAllowedCommands: [],
+        },
+        activeTabGemini: {
+          tabId: 1,
+          conversationKey: 'conv:1',
+          documentId: 'd1',
+          generating: opts.cpState === 'WAIT_AI',
+          hasDraft: false,
+          platform: 'gemini' as const,
+        },
+        recentSessions: [
+          {
+            sessionId: 's-other',
+            projectName: 'gemini-coding-bridge',
+            workspaceId: 'ws-1',
+            conversationKey: 'conv:2',
+            platform: 'gemini' as const,
+            state: 'IDLE' as const,
+            round: 2,
+            title: opts.extraSessionTitle ?? '另一个历史会话',
+            summary: '',
+            updatedAtMs: baseNow - 60_000,
+          },
+        ],
+        checkpoint: {
+          sessionId: 's-active',
+          projectName: 'gemini-coding-bridge',
+          os: 'windows',
+          platform: 'gemini' as const,
+          binding: {
+            tabId: 1,
+            workspaceId: 'ws-1',
+            conversationKey: 'conv:1',
+            documentId: 'd1',
+          },
+          mode: 'agent' as const,
+          autoSend: true,
+          state: opts.cpState,
+          round: 1,
+          maxRounds: 30,
+          requestId: 'r1',
+          pendingOutboundText: null,
+          pendingNextRequestId: null,
+          pendingNextRound: null,
+          pendingApproval: null,
+          activeJobId: null,
+          operations: [],
+          recentSummary: '排查悬浮列表闪烁',
+          modifiedFiles: [],
+          testStatus: 'not_run' as const,
+          pauseReason: null,
+          aiQuestion: null,
+          finalSummary: opts.cpState === 'COMPLETED' ? '已完成修复。' : null,
+          logs: [],
+          messages: [
+            {
+              id: 'm1',
+              role: 'user' as const,
+              round: 1,
+              timestampMs: baseNow - 120_000,
+              parts: [{ kind: 'text' as const, text: '修复悬浮列表闪烁' }],
+            },
+            ...(opts.cpState === 'COMPLETED'
+              ? [
+                  {
+                    id: 'm2',
+                    role: 'assistant' as const,
+                    round: 1,
+                    timestampMs: opts.updatedAtMs,
+                    parts: [{ kind: 'text' as const, text: '已完成修复。' }],
+                  },
+                ]
+              : []),
+          ],
+          streamingText: opts.streamingText,
+          streamingInFence: false,
+          steeringQueue: [],
+          updatedAtMs: opts.updatedAtMs,
+        },
+      });
+
+      ui.updateState(
+        makeState({
+          cpState: 'WAIT_AI',
+          streamingText: 'Checking current layout...',
+          updatedAtMs: baseNow - 5_000,
+        }),
+      );
+
+      // 1. Opening the floating overlay applies the one-shot entering class
+      root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')!.click();
+      const layoutEl = root.querySelector<HTMLElement>('.wb-layout')!;
+      const leftPaneEl = root.querySelector<HTMLElement>('.wb-left')!;
+      const backdropEl = root.querySelector<HTMLElement>('[data-testid="wb-left-backdrop"]')!;
+      const sessListEl = root.querySelector<HTMLElement>('.wb-session-list')!;
+      expect(layoutEl.classList.contains('left-overlay-open')).toBe(true);
+      expect(layoutEl.classList.contains('left-overlay-entering')).toBe(true);
+
+      // Simulate open animation completion
+      leftPaneEl.dispatchEvent(new Event('animationend'));
+      expect(layoutEl.classList.contains('left-overlay-entering')).toBe(false);
+
+      // 2. Streaming thought/text updates from Gemini do NOT recreate layout, backdrop, leftPane, or sessList
+      ui.updateState(
+        makeState({
+          cpState: 'WAIT_AI',
+          streamingText: 'Calculating responsive sidepanel layout widths...',
+          updatedAtMs: baseNow - 2_000,
+        }),
+      );
+      expect(root.querySelector('.wb-layout')).toBe(layoutEl);
+      expect(root.querySelector('.wb-left')).toBe(leftPaneEl);
+      expect(root.querySelector('[data-testid="wb-left-backdrop"]')).toBe(backdropEl);
+      expect(root.querySelector('.wb-session-list')).toBe(sessListEl);
+      expect(layoutEl.classList.contains('left-overlay-open')).toBe(true);
+      expect(layoutEl.classList.contains('left-overlay-entering')).toBe(false);
+
+      // 3. Request completion refresh (which DOES change sidebar status & items) still keeps
+      //    the overlay shell and backdrop mounted without re-triggering enter animation
+      ui.updateState(
+        makeState({
+          cpState: 'COMPLETED',
+          updatedAtMs: baseNow,
+          extraSessionTitle: '已同步的新标题',
+        }),
+      );
+      expect(root.querySelector('.wb-layout')).toBe(layoutEl);
+      expect(root.querySelector('.wb-left')).toBe(leftPaneEl);
+      expect(root.querySelector('[data-testid="wb-left-backdrop"]')).toBe(backdropEl);
+      expect(layoutEl.classList.contains('left-overlay-open')).toBe(true);
+      expect(layoutEl.classList.contains('left-overlay-entering')).toBe(false);
+      expect(leftPaneEl.textContent).toContain('已同步的新标题');
+
+      // 4. Closing and re-opening plays the enter animation again cleanly
+      backdropEl.click();
+      expect(layoutEl.classList.contains('left-overlay-open')).toBe(false);
+      expect(layoutEl.classList.contains('left-overlay-entering')).toBe(false);
+      expect(root.querySelector('[data-testid="wb-left-backdrop"]')).toBeNull();
+
+      root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')!.click();
+      expect(layoutEl.classList.contains('left-overlay-open')).toBe(true);
+      expect(layoutEl.classList.contains('left-overlay-entering')).toBe(true);
+
+      // 5. Verify ux-polish.css only attaches overlay enter animations under .left-overlay-entering
+      const { readFileSync } = await import('node:fs');
+      const { resolve } = await import('node:path');
+      const uxCss = readFileSync(
+        resolve(__dirname, '../entrypoints/workbench/ux-polish.css'),
+        'utf-8',
+      );
+      const steadyOverlayRule = uxCss.match(
+        /\.wb-layout\.left-overlay-open\s+\.wb-left,\s*\.wb-layout\.hide-left\.left-overlay-open\s+\.wb-left\s*\{[^}]*\}/,
+      )?.[0];
+      expect(steadyOverlayRule).toBeTruthy();
+      expect(steadyOverlayRule).not.toContain('animation:');
+      const steadyBackdropRule = uxCss.match(/\.wb-left-backdrop\s*\{[^}]*\}/)?.[0];
+      expect(steadyBackdropRule).toBeTruthy();
+      expect(steadyBackdropRule).not.toContain('animation:');
+      expect(uxCss).toContain('.wb-layout.left-overlay-open.left-overlay-entering .wb-left');
+      expect(uxCss).toContain('.wb-layout.left-overlay-open.left-overlay-entering .wb-left-backdrop');
+    } finally {
+      root.remove();
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: prevInnerWidth,
+      });
+    }
+  });
 });

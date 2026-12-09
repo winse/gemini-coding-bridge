@@ -41,6 +41,7 @@ export type WorkbenchIconName =
   | 'share'
   | 'mark-unread'
   | 'link'
+  | 'external-link'
   | 'lock'
   | 'notebook'
   | 'clock'
@@ -292,6 +293,14 @@ const ICON_SHAPES: Record<LinearIconName, readonly SvgPrimitive[]> = {
       tag: 'path',
       d: 'M7 5.4L8.4 4a2.4 2.4 0 0 1 3.4 3.4L10.4 8.8',
     },
+  ],
+  'external-link': [
+    {
+      tag: 'path',
+      d: 'M12.6 8.8v3a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 11.8V4.6a1.2 1.2 0 0 1 1.2-1.2h3',
+    },
+    { tag: 'path', d: 'M9.6 3h3.4v3.4' },
+    { tag: 'line', x1: '7.4', y1: '8.6', x2: '13', y2: '3' },
   ],
   notebook: [
     { tag: 'rect', x: '3.4', y: '2.5', width: '9.4', height: '11', rx: '1.2' },

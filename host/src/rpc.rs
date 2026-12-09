@@ -138,6 +138,8 @@ impl HostServer {
                 Ok(json!({ "workspaces": list }))
             }
             "workspace.revoke" => self.handle_workspace_revoke(params).await,
+            "projects.get" => self.handle_projects_get(),
+            "projects.set" => self.handle_projects_set(params),
             "workspace.list_checkpoints" => self.handle_list_checkpoints(params),
             "workspace.restore_checkpoint" => self.handle_restore_checkpoint(params),
             "worktree.create" => self.handle_worktree_create(params).await,
@@ -1519,6 +1521,41 @@ impl HostServer {
             .snapshots
             .restore_checkpoint(session_id, checkpoint_id, &root)?;
         Ok(json!({ "ok": true, "restoredFiles": restored }))
+    }
+
+    /// Cross-browser shared project definitions (multi-folder projects). The extension stores these
+    /// in `chrome.storage.local`, which is per browser profile; the host mirrors them so that every
+    /// browser connected to the same host sees identical projects.
+    fn projects_file(&self) -> PathBuf {
+        self.inner.data_dir.join("projects.json")
+    }
+
+    fn handle_projects_get(&self) -> HostResult<Value> {
+        let path = self.projects_file();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Ok(json!({ "exists": false, "projects": [] }));
+        };
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!([]));
+        let projects = if parsed.is_array() { parsed } else { json!([]) };
+        Ok(json!({ "exists": true, "projects": projects }))
+    }
+
+    fn handle_projects_set(&self, params: &Value) -> HostResult<Value> {
+        let projects = params
+            .get("projects")
+            .filter(|v| v.is_array())
+            .ok_or_else(|| HostError::invalid_args("projects.set requires a 'projects' array"))?;
+        let serialized = serde_json::to_string_pretty(projects)
+            .map_err(|e| HostError::invalid_args(format!("serialize projects: {e}")))?;
+        let path = self.projects_file();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serialized).map_err(|e| {
+            HostError::invalid_args(format!("write projects file failed: {e}"))
+        })?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            HostError::invalid_args(format!("commit projects file failed: {e}"))
+        })?;
+        Ok(json!({ "ok": true }))
     }
 
     fn handle_logs_clear(&self) -> HostResult<Value> {

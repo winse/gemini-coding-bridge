@@ -895,5 +895,57 @@ describe('sidebar conversation switching and tab grouping', () => {
       expect(env.tabsGroup).not.toHaveBeenCalled();
       expect(env.tabs.get(10)?.active).toBe(true);
     });
+
+    it('Case 4: openInNewTab=true always opens a fresh foreground tab even if the conversation is already open or current tab is blank', async () => {
+      const env = createFakeChromeEnv([
+        {
+          id: 1,
+          url: 'https://gemini.google.com/u/1/app',
+          windowId: 1,
+          index: 0,
+          active: true,
+          groupId: TAB_GROUP_ID_NONE,
+        },
+        {
+          id: 2,
+          url: 'https://gemini.google.com/u/1/app/alpha123',
+          windowId: 1,
+          index: 1,
+          active: false,
+          groupId: TAB_GROUP_ID_NONE,
+        },
+      ]);
+
+      const resp = await env.dispatchUiAction<{
+        ok: boolean;
+        tabId: number;
+        openedNewTab: boolean;
+        switchedTab: boolean;
+      }>(
+        {
+          channel: 'gcb:ui-action',
+          action: 'switchConversation',
+          platform: 'gemini',
+          conversationKey: 'conv:alpha123',
+          openInNewTab: true,
+        },
+        { tab: { id: 1, url: 'https://gemini.google.com/u/1/app' } as chrome.tabs.Tab },
+      );
+
+      expect(resp.ok).toBe(true);
+      expect(resp.tabId).toBe(3);
+      expect(resp.openedNewTab).toBe(true);
+      expect(resp.switchedTab).toBe(true);
+      expect(env.tabsCreate).toHaveBeenCalledWith({
+        url: 'https://gemini.google.com/u/1/app/alpha123',
+        active: true,
+        windowId: 1,
+        index: 1,
+        openerTabId: 1,
+      });
+      expect(env.tabsGroup).not.toHaveBeenCalled();
+      expect(env.tabs.get(1)?.url).toBe('https://gemini.google.com/u/1/app');
+      expect(env.tabs.get(2)?.url).toBe('https://gemini.google.com/u/1/app/alpha123');
+    });
   });
 });

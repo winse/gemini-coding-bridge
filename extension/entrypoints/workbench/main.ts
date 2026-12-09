@@ -357,6 +357,7 @@ function bootstrapWorkbench(): void {
         conversationKey: params.conversationKey,
         route: params.route,
         ...(typeof params.sessionTabId === 'number' ? { sessionTabId: params.sessionTabId } : {}),
+        ...(params.openInNewTab ? { openInNewTab: true } : {}),
       });
       if (!embedded && typeof r.tabId === 'number') setFocusedModelTab(r.tabId);
       if (r.state) applyState(r.state);

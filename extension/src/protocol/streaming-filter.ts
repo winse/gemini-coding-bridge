@@ -1,5 +1,5 @@
 export interface StreamingGcbPreview {
-  envelopeType: 'calls' | 'done' | 'ask' | null;
+  envelopeType: 'calls' | 'done' | 'ask' | 'results' | null;
   /** Compact human-readable labels for tool calls detected in the partial JSON stream */
   actions: string[];
   /** Titles of subagents currently being drafted inside `spawn_subagents` */
@@ -22,14 +22,30 @@ export interface StreamingFilterResult {
 }
 
 const GCB_FENCE_OPEN_RE = /^[ \t]*```[ \t]*gcb\b[^\n]*$/i;
+const GENERIC_JSON_OR_PLAIN_FENCE_OPEN_RE = /^[ \t]*```[ \t]*(?:json)?[ \t]*$/i;
+const ANY_FENCE_OPEN_RE = /^[ \t]*```/;
 const FENCE_CLOSE_RE = /^[ \t]*```[ \t]*$/;
-const LEADING_SR_PREFIX_RE = /^(?:Gemini\s+said|Gemini\s*说|Model\s+said|You\s+said)(?:[:：])?\s*/i;
+const LEADING_SR_PREFIX_RE = /^(?:Gemini\s+said|Gemini\s*说|Model\s+said|You\s+said|你说|你說)(?:[:：])?\s*/i;
 const CODE_CHROME_LINE_RE =
   /^(?:code\s+snippet|json|gcb|代码片段|copy\s+code|download|复制代码|下载)\s*$/i;
 const INLINE_CODE_CHROME_BEFORE_RE =
   /(?:[ \t]*(?:Code\s+snippet|代码片段)(?:[ \t]*(?:Copy\s+code|Download|复制代码|下载))*[ \t]*)$/i;
 const TRAILING_CODE_CHROME_RE =
   /[ \t]*(?:Code\s+snippet|代码片段)(?:[ \t]*(?:Copy\s+code|Download|复制代码|下载))*[ \t]*$/i;
+
+// Standalone machine-generated GCB/1 internal prompt wrapper lines that Gemini occasionally echoes verbatim.
+const ECHOED_RESULTS_HEADER_LINE_RE =
+  /^[ \t]*以下(?:为|是)本地工具的?执行结果[（(](?:GCB\/1|仅以系统提供)[^）)\n]*[）)][：:]?(?:[ \t]*(?:```[ \t]*gcb|Code\s+snippet|代码片段))?[ \t]*$/i;
+const ECHOED_ROUND_IDENTITY_LINE_RE =
+  /^[ \t]*\[(?:下轮回显标识|本轮标识|内部回传标记)\][ \t]+v=1[ \t]*\|[ \t]*session="[^"\n]+"[ \t]*\|[ \t]*request="[^"\n]+"[ \t]*\|[ \t]*round=\d+[ \t]*$/i;
+const ECHOED_TAIL_INSTRUCTION_LINE_RE =
+  /^[ \t]*请(?:继续|基于最新指令)?在(?:同一条)?回复末尾(?:立即)?输出(?:唯一\s*1\s*个|一个独立)完整(?:闭合)?的\s*`{0,3}gcb`{0,3}\s*代码块[（(]calls\s*\/\s*ask\s*\/\s*done[）)]并(?:严格)?回显(?:上述|本轮)标识[；;。.]?(?:切勿仅输出[^\n]*)?[ \t]*$/i;
+const ECHOED_SUBAGENT_TAIL_LINE_RE =
+  /^[ \t]*请(?:继续使用|基于上述最新完成结果继续输出)\s*GCB\/1\s*的\s*`{0,3}gcb`{0,3}\s*代码块[^\n]*回显标识[：:]\s*v=1,\s*session="[^"\n]+"[^\n]*$/i;
+const ECHOED_LOOP_NUDGE_LINE_RE =
+  /^[ \t]*\[系统节奏提醒\][ \t]+本次任务已连续只读探索\s*\d+\s*轮[^\n]*$/i;
+const ECHOED_RESULTS_RECOVERY_BOUNDARY_RE =
+  /\r?\n(?=[ \t]*(?:\[(?:下轮回显标识|本轮标识|内部回传标记)\][ \t]+v=1\b|请(?:继续|基于最新指令)?在(?:同一条)?回复末尾(?:立即)?输出|\[系统节奏提醒\][ \t]+本次任务已连续只读探索|```[ \t]*(?:\r?\n|$)))/i;
 
 const KNOWN_TOOL_LABELS: Record<string, string> = {
   project_info: '项目概览',
@@ -50,13 +66,24 @@ const KNOWN_TOOL_LABELS: Record<string, string> = {
   get_tool_schema: '查看 MCP 参数',
 };
 
+export function isLikelyGcbResultsJsonPrefix(raw: string): boolean {
+  const s = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
+  if (!s.startsWith('{')) return false;
+  const head = s.slice(0, 200);
+  if (/^\{\s*"type"\s*:\s*"results"/.test(head)) return true;
+  return /"v"\s*:\s*1\b/.test(head) && /"type"\s*:\s*"results"/.test(head);
+}
+
 export function isLikelyGcbProtocolJsonPrefix(raw: string, allowEarlyBrace = false): boolean {
   const s = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
   if (!s.startsWith('{')) return false;
   if (/^\{\s*"v"\s*:\s*1(?:\s*,|\s*\}|\s*$)/.test(s)) return true;
-  if (/^\{\s*"type"\s*:\s*"(?:calls|ask|done)"/.test(s)) return true;
-  const head = s.slice(0, 140);
-  if (/"v"\s*:\s*1\b/.test(head) && (/"type"\s*:\s*"(?:calls|ask|done)"/.test(head) || /"session"\s*:/.test(head))) {
+  if (/^\{\s*"type"\s*:\s*"(?:calls|ask|done|results)"/.test(s)) return true;
+  const head = s.slice(0, 200);
+  if (
+    /"v"\s*:\s*1\b/.test(head) &&
+    (/"type"\s*:\s*"(?:calls|ask|done|results)"/.test(head) || /"session"\s*:/.test(head))
+  ) {
     return true;
   }
   if (allowEarlyBrace) {
@@ -84,8 +111,13 @@ export function extractStreamingGcbPreview(rawFragment: string): StreamingGcbPre
   const s = rawFragment.trim();
   if (!s) return undefined;
 
-  const typeMatch = s.match(/"type"\s*:\s*"(calls|done|ask)"/);
+  const typeMatch = s.slice(0, 220).match(/"type"\s*:\s*"(calls|done|ask|results)"/);
   const envelopeType = (typeMatch?.[1] as StreamingGcbPreview['envelopeType']) ?? null;
+
+  // Never scan echoed `results` payload file contents for fake `"name"` / `"path"` tool-call chips.
+  if (envelopeType === 'results') {
+    return { envelopeType: 'results', actions: [], subagentTitles: [] };
+  }
 
   const actions: string[] = [];
   const seenTools = new Set<string>();
@@ -135,9 +167,54 @@ export function extractStreamingGcbPreview(rawFragment: string): StreamingGcbPre
   return { envelopeType, actions, subagentTitles, fileCount };
 }
 
+function isEchoedInternalWrapperLine(line: string): boolean {
+  return (
+    ECHOED_RESULTS_HEADER_LINE_RE.test(line) ||
+    ECHOED_ROUND_IDENTITY_LINE_RE.test(line) ||
+    ECHOED_TAIL_INSTRUCTION_LINE_RE.test(line) ||
+    ECHOED_SUBAGENT_TAIL_LINE_RE.test(line) ||
+    ECHOED_LOOP_NUDGE_LINE_RE.test(line)
+  );
+}
+
+/**
+ * Removes standalone machine-generated GCB/1 wrapper lines (results header, `[下轮回显标识]`,
+ * trailing `请在同一条回复末尾...` prompt instruction, and loop-guard nudges) when echoed
+ * outside normal non-GCB fenced code blocks.
+ */
+function stripEchoedInternalGcbWrappers(input: string): { text: string; strippedAny: boolean } {
+  const lines = input.split(/\r?\n/);
+  const out: string[] = [];
+  let inCodeFence = false;
+  let strippedAny = false;
+
+  for (const line of lines) {
+    if (!inCodeFence && ANY_FENCE_OPEN_RE.test(line)) {
+      inCodeFence = true;
+      out.push(line);
+      continue;
+    }
+    if (inCodeFence) {
+      if (FENCE_CLOSE_RE.test(line)) {
+        inCodeFence = false;
+      }
+      out.push(line);
+      continue;
+    }
+    if (isEchoedInternalWrapperLine(line)) {
+      strippedAny = true;
+      continue;
+    }
+    out.push(line);
+  }
+
+  return { text: out.join('\n'), strippedAny };
+}
+
 /**
  * Finds and strips inline DOM-rendered GCB/1 JSON envelopes (both complete and still-streaming
- * unclosed fragments) along with Gemini's preceding "Code snippet" chrome label.
+ * unclosed fragments, including echoed `type:"results"` envelopes) along with Gemini's preceding
+ * "Code snippet" chrome label.
  */
 function stripInlineRenderedGcbJson(input: string): {
   text: string;
@@ -146,13 +223,14 @@ function stripInlineRenderedGcbJson(input: string): {
   lastFragment: string;
 } {
   const startRe =
-    /\{\s*"v"\s*:\s*1(?:\s*,\s*"type"\s*:\s*"(?:calls|ask|done)"|\s*,\s*"session"\s*:|\s*$|\s*,\s*"[a-z]*"?$)/gi;
+    /\{\s*(?:"v"\s*:\s*1(?:\s*,\s*"type"\s*:\s*"(?:calls|ask|done|results)"|\s*,\s*"session"\s*:|\s*$|\s*,\s*"[a-z]*"?$)|"type"\s*:\s*"(?:calls|ask|done|results)"\s*,\s*"v"\s*:\s*1\b)/gi;
 
   let output = '';
   let cursor = 0;
   let hasUnclosed = false;
   let hasCompleted = false;
   let lastFragment = '';
+  let lastNonResultsFragment = '';
 
   while (cursor < input.length) {
     startRe.lastIndex = cursor;
@@ -165,6 +243,8 @@ function stripInlineRenderedGcbJson(input: string): {
     const braceStart = match.index;
     const before = input.slice(cursor, braceStart);
     const cleanedBefore = before.replace(INLINE_CODE_CHROME_BEFORE_RE, '');
+    const headProbe = input.slice(braceStart, braceStart + 200);
+    const startsAsResults = /"type"\s*:\s*"results"/.test(headProbe);
 
     // Scan for matching closing brace accounting for JSON strings & escapes
     let depth = 0;
@@ -198,24 +278,54 @@ function stripInlineRenderedGcbJson(input: string): {
 
     output += cleanedBefore;
     if (endIdx === -1) {
+      // Defensive boundary recovery: if an echoed `type:"results"` JSON was truncated or had a
+      // mangled quote before `[下轮回显标识]` / closing fence, cut only up to that boundary so
+      // real assistant prose appearing afterward is never swallowed.
+      if (startsAsResults) {
+        const rest = input.slice(braceStart);
+        const boundary = ECHOED_RESULTS_RECOVERY_BOUNDARY_RE.exec(rest);
+        if (boundary && boundary.index > 0) {
+          hasCompleted = true;
+          if (cleanedBefore.length > 0 && !cleanedBefore.endsWith('\n')) {
+            output += '\n';
+          }
+          cursor = braceStart + boundary.index;
+          continue;
+        }
+      }
       // Unclosed mid-stream GCB JSON object: hide everything from `Code snippet{"v":1...` onward!
       lastFragment = input.slice(braceStart);
+      if (!startsAsResults) {
+        lastNonResultsFragment = lastFragment;
+      }
       hasUnclosed = true;
       cursor = input.length;
       break;
     }
 
     const candidate = input.slice(braceStart, endIdx + 1);
+    const candHead = candidate.slice(0, 200);
     const looksGcb =
-      /"v"\s*:\s*1\b/.test(candidate.slice(0, 120)) &&
-      /"type"\s*:\s*"(?:calls|ask|done)"/.test(candidate.slice(0, 160));
+      /"v"\s*:\s*1\b/.test(candHead) &&
+      /"type"\s*:\s*"(?:calls|ask|done|results)"/.test(candHead);
     if (looksGcb) {
-      lastFragment = candidate;
+      const isResults = /"type"\s*:\s*"results"/.test(candHead);
+      if (!isResults) {
+        lastNonResultsFragment = candidate;
+        lastFragment = candidate;
+      }
       hasCompleted = true;
+      let nextCursor = endIdx + 1;
+      if (/```[ \t]*(?:gcb|json)?[ \t]*$/i.test(cleanedBefore)) {
+        const trailingClose = input.slice(nextCursor).match(/^[ \t]*```/);
+        if (trailingClose) {
+          nextCursor += trailingClose[0].length;
+        }
+      }
       if (cleanedBefore.length > 0 && !cleanedBefore.endsWith('\n')) {
         output += '\n';
       }
-      cursor = endIdx + 1;
+      cursor = nextCursor;
     } else {
       // Not a GCB envelope; preserve original slice verbatim
       output += before.slice(cleanedBefore.length) + candidate;
@@ -223,13 +333,20 @@ function stripInlineRenderedGcbJson(input: string): {
     }
   }
 
-  return { text: output, hasUnclosed, hasCompleted, lastFragment };
+  return {
+    text: output,
+    hasUnclosed,
+    hasCompleted,
+    lastFragment: lastNonResultsFragment || lastFragment,
+  };
 }
 
 /**
- * Strips ```gcb ... ``` protocol fences AND DOM-rendered inline `Code snippet{"v":1,...`
- * JSON envelopes (both complete and currently streaming unclosed blocks) from Gemini's raw
- * response so the primary Workbench chat shows only clean human-readable prose.
+ * Strips ```gcb ... ``` protocol fences, echoed internal `type:"results"` data envelopes
+ * (fenced or bare), echoed internal GCB/1 wrapper lines, AND DOM-rendered inline
+ * `Code snippet{"v":1,...` JSON envelopes (both complete and currently streaming unclosed
+ * blocks) from Gemini's raw response so the primary Workbench chat shows only clean
+ * human-readable prose.
  */
 export function filterStreamingGcbFence(rawText: string): StreamingFilterResult {
   const normalized = stripLeadingAccessibilityChrome(
@@ -237,28 +354,117 @@ export function filterStreamingGcbFence(rawText: string): StreamingFilterResult 
   );
   const lines = normalized.split(/\r?\n/);
   const visibleLines: string[] = [];
-  const gcbLines: string[] = [];
-  let inGcbFence = false;
+  let fenceState: 'none' | 'gcb' | 'candidate_json' | 'other' = 'none';
+  let candidateFenceOpenLine = '';
+  let candidateFenceLines: string[] = [];
+  let currentGcbLines: string[] = [];
+  let lastGcbFenceRaw = '';
+  let lastNonResultsGcbFenceRaw = '';
   let hasCompletedFence = false;
+
+  const commitGcbBlock = (rawBlock: string) => {
+    const trimmed = rawBlock.trim();
+    if (!trimmed) return;
+    lastGcbFenceRaw = trimmed;
+    if (!isLikelyGcbResultsJsonPrefix(trimmed)) {
+      lastNonResultsGcbFenceRaw = trimmed;
+    }
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (!inGcbFence) {
-      if (GCB_FENCE_OPEN_RE.test(line)) {
-        inGcbFence = true;
-        continue;
+    if (fenceState === 'gcb') {
+      if (FENCE_CLOSE_RE.test(line)) {
+        commitGcbBlock(currentGcbLines.join('\n'));
+        currentGcbLines = [];
+        fenceState = 'none';
+        hasCompletedFence = true;
+      } else {
+        currentGcbLines.push(line);
       }
-      // Also hide partial opening marker at the very end of stream like "```g" or "```gc"
-      if (/^[ \t]*```[ \t]*g?c?$/i.test(line) && i === lines.length - 1) {
-        inGcbFence = true;
-        continue;
-      }
+      continue;
+    }
+
+    if (fenceState === 'other') {
       visibleLines.push(line);
-    } else if (FENCE_CLOSE_RE.test(line)) {
-      inGcbFence = false;
-      hasCompletedFence = true;
+      if (FENCE_CLOSE_RE.test(line)) {
+        fenceState = 'none';
+      }
+      continue;
+    }
+
+    if (fenceState === 'candidate_json') {
+      if (FENCE_CLOSE_RE.test(line)) {
+        const joined = candidateFenceLines.join('\n').trim();
+        if (isLikelyGcbProtocolJsonPrefix(joined)) {
+          commitGcbBlock(joined);
+          hasCompletedFence = true;
+        } else {
+          visibleLines.push(candidateFenceOpenLine, ...candidateFenceLines, line);
+        }
+        fenceState = 'none';
+        candidateFenceOpenLine = '';
+        candidateFenceLines = [];
+      } else {
+        candidateFenceLines.push(line);
+        // Once the first non-empty line is available, immediately decide whether this is a GCB
+        // envelope (so streaming echoed `results` inside ```json hides in real time) or a normal
+        // code block (flushed immediately so normal code still streams cleanly).
+        const firstNonEmpty = candidateFenceLines.find((l) => l.trim().length > 0);
+        if (firstNonEmpty !== undefined) {
+          const trimmedFirst = firstNonEmpty.trim();
+          if (isLikelyGcbProtocolJsonPrefix(trimmedFirst, false)) {
+            fenceState = 'gcb';
+            currentGcbLines = [...candidateFenceLines];
+            candidateFenceOpenLine = '';
+            candidateFenceLines = [];
+          } else if (trimmedFirst.length >= 2 && !/^\{\s*(?:"(?:v|t)?)?$/.test(trimmedFirst)) {
+            visibleLines.push(candidateFenceOpenLine, ...candidateFenceLines);
+            fenceState = 'other';
+            candidateFenceOpenLine = '';
+            candidateFenceLines = [];
+          }
+        }
+      }
+      continue;
+    }
+
+    if (GCB_FENCE_OPEN_RE.test(line)) {
+      fenceState = 'gcb';
+      currentGcbLines = [];
+      continue;
+    }
+    if (GENERIC_JSON_OR_PLAIN_FENCE_OPEN_RE.test(line)) {
+      fenceState = 'candidate_json';
+      candidateFenceOpenLine = line;
+      candidateFenceLines = [];
+      continue;
+    }
+    // Also hide partial opening marker at the very end of stream like "```g" or "```gc"
+    if (/^[ \t]*```[ \t]*g?c?$/i.test(line) && i === lines.length - 1) {
+      fenceState = 'gcb';
+      currentGcbLines = [];
+      continue;
+    }
+    if (ANY_FENCE_OPEN_RE.test(line)) {
+      fenceState = 'other';
+      visibleLines.push(line);
+      continue;
+    }
+    visibleLines.push(line);
+  }
+
+  let inGcbFence = fenceState === 'gcb';
+  if (inGcbFence && currentGcbLines.length > 0) {
+    commitGcbBlock(currentGcbLines.join('\n'));
+  }
+  if (fenceState === 'candidate_json') {
+    const joined = candidateFenceLines.join('\n').trim();
+    if (isLikelyGcbProtocolJsonPrefix(joined, true)) {
+      inGcbFence = true;
+      commitGcbBlock(joined);
     } else {
-      gcbLines.push(line);
+      visibleLines.push(candidateFenceOpenLine, ...candidateFenceLines);
     }
   }
 
@@ -266,9 +472,18 @@ export function filterStreamingGcbFence(rawText: string): StreamingFilterResult 
   const inline = stripInlineRenderedGcbJson(fenceStripped);
 
   let cleaned = inline.text;
-  const anyStripped = inGcbFence || hasCompletedFence || inline.hasUnclosed || inline.hasCompleted;
+  const wrapperCleaned = stripEchoedInternalGcbWrappers(cleaned);
+  cleaned = wrapperCleaned.text;
+
+  const anyStripped =
+    inGcbFence ||
+    hasCompletedFence ||
+    inline.hasUnclosed ||
+    inline.hasCompleted ||
+    wrapperCleaned.strippedAny;
   if (anyStripped) {
     cleaned = cleaned
+      .replace(/^[ \t]*```[ \t]*(?:json|gcb)?[ \t]*\r?\n[ \t]*```[ \t]*$/gim, '')
       .split(/\r?\n/)
       .map((l) => l.replace(TRAILING_CODE_CHROME_RE, '').trimEnd())
       .filter((l) => !CODE_CHROME_LINE_RE.test(l.trim()))
@@ -288,13 +503,18 @@ export function filterStreamingGcbFence(rawText: string): StreamingFilterResult 
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  const rawGcbFragment = (inline.lastFragment || gcbLines.join('\n')).trim() || undefined;
+  const rawGcbFragment =
+    (
+      inline.lastFragment ||
+      lastNonResultsGcbFenceRaw ||
+      lastGcbFenceRaw
+    ).trim() || undefined;
   const preview = rawGcbFragment ? extractStreamingGcbPreview(rawGcbFragment) : undefined;
 
   return {
     visibleProse: cleaned,
     inGcbFence: inGcbFence || inline.hasUnclosed,
-    hasCompletedFence: hasCompletedFence || inline.hasCompleted,
+    hasCompletedFence: hasCompletedFence || inline.hasCompleted || wrapperCleaned.strippedAny,
     rawGcbFragment,
     preview,
   };

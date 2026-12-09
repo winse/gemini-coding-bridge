@@ -292,8 +292,42 @@ export async function loadStoredProjects(): Promise<LocalProjectRecord[]> {
   return structuredClone(memoryFallbackProjects);
 }
 
+/**
+ * Cross-browser project sync.
+ *
+ * Projects live in `chrome.storage.local`, which is scoped to a single browser profile. A second
+ * browser connected to the same native host would therefore only see auto-generated 1:1 projects
+ * (one per authorized folder) and multi-folder projects would appear "split". To fix this, the
+ * user-defined (non-auto) projects are mirrored into the native host, which is shared by all
+ * browsers. Auto 1:1 wrappers are always re-derived from the host workspace list, so they are
+ * never mirrored.
+ */
+export function selectExplicitProjects(projects: readonly LocalProjectRecord[]): LocalProjectRecord[] {
+  return normalizeStoredProjects(projects).filter((p) => !p.autoFromWorkspace);
+}
+
+export function serializeExplicitProjects(projects: readonly LocalProjectRecord[]): string {
+  return JSON.stringify(selectExplicitProjects(projects));
+}
+
+let hostPushFn: ((explicit: LocalProjectRecord[]) => Promise<void>) | null = null;
+/** Serialized explicit projects as last known to be persisted on the host (`null` = unknown). */
+let lastHostSyncedJson: string | null = null;
+
+export function configureProjectsHostSync(
+  push: ((explicit: LocalProjectRecord[]) => Promise<void>) | null,
+): void {
+  hostPushFn = push;
+  lastHostSyncedJson = null;
+}
+
+export function noteHostProjectsSynced(explicit: readonly LocalProjectRecord[]): void {
+  lastHostSyncedJson = serializeExplicitProjects(explicit);
+}
+
 export async function saveStoredProjects(
   projects: readonly LocalProjectRecord[],
+  opts: { skipHost?: boolean } = {},
 ): Promise<LocalProjectRecord[]> {
   const normalized = normalizeStoredProjects(projects);
   memoryFallbackProjects = structuredClone(normalized);
@@ -303,6 +337,20 @@ export async function saveStoredProjects(
     }
   } catch {
     // ignore storage errors in tests / invalidated contexts
+  }
+  if (!opts.skipHost && hostPushFn) {
+    const explicit = selectExplicitProjects(normalized);
+    const json = JSON.stringify(explicit);
+    // Never create an empty host file from an unknown baseline (e.g. a fresh browser profile).
+    const skip = json === lastHostSyncedJson || (lastHostSyncedJson === null && explicit.length === 0);
+    if (!skip) {
+      try {
+        await hostPushFn(explicit);
+        lastHostSyncedJson = json;
+      } catch {
+        // Older host without `projects.set` or transient transport error: stay local-only.
+      }
+    }
   }
   return normalized;
 }

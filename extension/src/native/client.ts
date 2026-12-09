@@ -218,6 +218,19 @@ export class NativeHostClient implements ToolClient {
     return (res.workspaces as WorkspaceSummary[]) ?? [];
   }
 
+  /** Reads host-persisted shared projects (cross-browser). `exists=false` when never written. */
+  async getProjects(): Promise<{ exists: boolean; projects: unknown[] }> {
+    const res = await this.transport.request('projects.get', {}, 10_000);
+    return {
+      exists: res.exists === true,
+      projects: Array.isArray(res.projects) ? (res.projects as unknown[]) : [],
+    };
+  }
+
+  async setProjects(projects: unknown[]): Promise<void> {
+    await this.transport.request('projects.set', { projects }, 10_000);
+  }
+
   async revokeWorkspace(workspaceId: string): Promise<void> {
     await this.transport.request('workspace.revoke', { workspaceId }, 10_000);
   }

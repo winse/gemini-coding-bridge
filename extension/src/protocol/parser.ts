@@ -81,6 +81,21 @@ export function parseGcbMessage(
   }
 
   if (candidateBlocks.length > 1) {
+    // Ignore echoed `type:"results"` tool-output envelopes when a real AI command block is also present.
+    const nonResultsBlocks = candidateBlocks.filter((raw) => {
+      try {
+        const obj = JSON.parse(raw) as Record<string, unknown>;
+        return !(obj && typeof obj === 'object' && !Array.isArray(obj) && obj.v === 1 && obj.type === 'results');
+      } catch {
+        return true;
+      }
+    });
+    if (nonResultsBlocks.length > 0 && nonResultsBlocks.length < candidateBlocks.length) {
+      candidateBlocks = nonResultsBlocks;
+    }
+  }
+
+  if (candidateBlocks.length > 1) {
     return {
       kind: 'error',
       error: {

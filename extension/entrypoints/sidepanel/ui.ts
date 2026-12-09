@@ -13,6 +13,7 @@ import {
   resolveCheckpointStatusVisual,
   resolveTaskStatusVisual,
 } from '../../src/sidepanel/feedback-model';
+import { renderUsageCard } from '../../src/sidepanel/usage-card';
 import { PermissionMode } from '../../src/native/client';
 import { BridgeDashboardState, LiveTaskSummary } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
@@ -25,6 +26,8 @@ export interface SidePanelActions {
   openWorkbenchPage?(): Promise<void>;
   switchTask?(task: LiveTaskSummary): Promise<void>;
   checkConnection(): Promise<void>;
+  refreshUsage?(): Promise<void>;
+  openUsagePage?(): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
   revokeWorkspace(workspaceId: string): Promise<void>;
@@ -65,6 +68,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
   let taskDraft = '';
   let uiError: string | null = null;
   let copyFeedback: string | null = null;
+  let localUsageRefreshing = false;
   let exportedJsonText: string | null = null;
   let elapsedTimerHandle: ReturnType<typeof setInterval> | null = null;
 
@@ -564,6 +568,32 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       taskBar.append(head, taskList);
       shell.appendChild(taskBar);
     }
+
+    const usageCard = renderUsageCard({
+      usage: state.geminiUsage ?? null,
+      refreshing: localUsageRefreshing || Boolean(state.geminiUsageRefreshing),
+      onRefresh: actions.refreshUsage
+        ? () => {
+            if (localUsageRefreshing || state?.geminiUsageRefreshing) return;
+            localUsageRefreshing = true;
+            render();
+            void runAction(async () => {
+              try {
+                await actions.refreshUsage!();
+              } finally {
+                localUsageRefreshing = false;
+                render();
+              }
+            });
+          }
+        : undefined,
+      onOpenUsagePage: actions.openUsagePage
+        ? () => {
+            void runAction(() => actions.openUsagePage!());
+          }
+        : undefined,
+    });
+    shell.appendChild(usageCard);
 
     const statusCard = el('section', 'gcb-card');
     statusCard.dataset.testid = 'card-status';

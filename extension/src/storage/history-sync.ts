@@ -56,6 +56,7 @@ export interface ClassifiedDomUserTurn {
 
 const INTERNAL_ENVELOPE_MARKERS = [
   '以下为本地工具执行结果（GCB/1',
+  '以下为本地工具执行结果(GCB/1',
   '[系统节奏提醒]',
   '[协议自愈提醒',
   '[格式提醒]',
@@ -65,7 +66,14 @@ const INTERNAL_ENVELOPE_MARKERS = [
   '[文件锁冲突处理确认]',
 ];
 
-const STEERING_HEADER = '[用户在执行中补充的新指令，请优先遵循]';
+const STEERING_HEADERS = [
+  '[用户在执行中补充的新指令，请优先遵循并继续处理]',
+  '[用户在执行中补充的新指令，请优先遵循]',
+  '[用户在执行中直接插队的新指令，请优先遵循]',
+];
+
+const LEADING_USER_SR_PREFIX_RE =
+  /^(?:You\s+said|你说|你說)(?:[:：])?(?:[ \t]*\n+|[ \t]*(?=(?:以下为本地工具|\[(?:用户|主代理|系统节奏|协议自愈|格式提醒|后台|文件锁)|你是当前用户授权|（请结合上方)))/i;
 
 function normalizeRawTurnText(raw: string): string {
   return raw
@@ -88,12 +96,13 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
     return { isInternalGcbEnvelope: true };
   }
 
-  let body = text;
+  let body = text.replace(LEADING_USER_SR_PREFIX_RE, '').trim();
   const steeringTexts: string[] = [];
 
-  if (body.startsWith(STEERING_HEADER)) {
-    const rest = body.slice(STEERING_HEADER.length).replace(/^\s*\n?/, '');
-    // Steering bullets end before the next internal marker (`[后台...]` or `以下为本地工具...`)
+  const matchedSteerHeader = STEERING_HEADERS.find((hdr) => body.startsWith(hdr));
+  if (matchedSteerHeader) {
+    const rest = body.slice(matchedSteerHeader.length).replace(/^\s*\n?/, '');
+    // Steering bullets end before the next internal marker (`[后台...]`, `以下为本地工具...`, or `[本轮标识]`)
     let splitIdx = -1;
     for (const marker of INTERNAL_ENVELOPE_MARKERS) {
       const idx = rest.indexOf(marker);
@@ -101,13 +110,17 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
         splitIdx = idx;
       }
     }
+    const idMarkerIdx = rest.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
+    if (idMarkerIdx !== -1 && (splitIdx === -1 || idMarkerIdx < splitIdx)) {
+      splitIdx = idMarkerIdx;
+    }
     const steerSection = splitIdx === -1 ? rest : rest.slice(0, splitIdx);
     for (const line of steerSection.split('\n')) {
       const cleaned = line.replace(/^\s*[-*]\s+/, '').trim();
       if (cleaned) steeringTexts.push(cleaned);
     }
     body = splitIdx === -1 ? '' : rest.slice(splitIdx).trim();
-    if (!body) {
+    if (!body || /^\[本轮标识\]\s*v=1\s*\|/.test(body)) {
       return {
         isInternalGcbEnvelope: true,
         extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
@@ -211,8 +224,8 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
 
   // Also guard against internal results envelope with stray leading whitespace/prefix
   if (
-    body.includes('以下为本地工具执行结果（GCB/1 数据信封') &&
-    body.includes('"type":"results"')
+    /以下为本地工具执行结果[（(]GCB\/1/.test(body) &&
+    (/"type"\s*:\s*"results"/.test(body) || /\[下轮回显标识\]\s*v=1\s*\|/.test(body))
   ) {
     return {
       isInternalGcbEnvelope: true,

@@ -3171,6 +3171,10 @@ body,
   box-shadow:
     0 14px 36px rgba(15, 23, 42, 0.2),
     0 2px 10px rgba(15, 23, 42, 0.08);
+}
+
+.wb-layout.left-overlay-open.left-overlay-entering .wb-left,
+.wb-layout.hide-left.left-overlay-open.left-overlay-entering .wb-left {
   animation: wb-left-overlay-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -3183,6 +3187,9 @@ body,
   background: rgba(15, 23, 42, 0.24);
   backdrop-filter: blur(1px);
   -webkit-backdrop-filter: blur(1px);
+}
+
+.wb-layout.left-overlay-open.left-overlay-entering .wb-left-backdrop {
   animation: wb-left-backdrop-in 0.14s ease-out;
 }
 
@@ -3208,7 +3215,10 @@ body,
 
 @media (prefers-reduced-motion: reduce) {
   .wb-layout.left-overlay-open .wb-left,
-  .wb-left-backdrop {
+  .wb-layout.left-overlay-open.left-overlay-entering .wb-left,
+  .wb-layout.hide-left.left-overlay-open.left-overlay-entering .wb-left,
+  .wb-left-backdrop,
+  .wb-layout.left-overlay-open.left-overlay-entering .wb-left-backdrop {
     animation: none;
   }
 }

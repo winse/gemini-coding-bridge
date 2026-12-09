@@ -98,8 +98,32 @@ export interface ChatTimelineSegment {
 const RECEIPT_REFERENCE_RE =
   /详见上一条|上一条回复|前一条回复|补发.*回执|结束状态回执|见上文|previous\s+(?:message|reply|response)|see\s+above/i;
 
+function isLeakedInternalEnvelopeText(raw: string): boolean {
+  const text = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
+  if (!text) return false;
+  return (
+    /以下(?:为|是)本地工具的?执行结果[（(](?:GCB\/1|仅以系统提供)/.test(text) &&
+    (/"type"\s*:\s*"results"/.test(text) || /\[下轮回显标识\]\s*v=1\s*\|/.test(text))
+  );
+}
+
+function isLeakedInternalUserMessage(msg: ChatMessage): boolean {
+  if (msg.role !== 'user' || msg.parts.length === 0) return false;
+  let hasText = false;
+  for (const part of msg.parts) {
+    if (part.kind !== 'text') return false;
+    hasText = true;
+    if (!isLeakedInternalEnvelopeText(part.text)) return false;
+  }
+  return hasText;
+}
+
 function isTriggeringUserMessage(msg: ChatMessage): boolean {
-  return msg.role === 'user' && msg.parts.some((p) => p.kind === 'text');
+  return (
+    msg.role === 'user' &&
+    !isLeakedInternalUserMessage(msg) &&
+    msg.parts.some((p) => p.kind === 'text')
+  );
 }
 
 function isWalkthroughMessage(msg: Pick<ChatMessage, 'role' | 'parts'>): boolean {
@@ -377,6 +401,9 @@ export function groupChatTimelineSegments(
   const buckets: Array<{ userMessage: ChatMessage | null; body: ChatMessage[] }> = [];
 
   for (const msg of messages) {
+    if (isLeakedInternalUserMessage(msg)) {
+      continue;
+    }
     if (isTriggeringUserMessage(msg)) {
       buckets.push({ userMessage: msg, body: [] });
       continue;

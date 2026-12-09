@@ -53,6 +53,14 @@ function bootstrap(): void {
       const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'checkConnection' });
       if (r.state) app.updateState(r.state);
     },
+    async refreshUsage() {
+      const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'refreshUsage' });
+      if (r.state) app.updateState(r.state);
+    },
+    async openUsagePage() {
+      const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'openUsagePage' });
+      if (r.state) app.updateState(r.state);
+    },
     async pickWorkspace() {
       const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'pickWorkspace' });
       if (r.state) app.updateState(r.state);

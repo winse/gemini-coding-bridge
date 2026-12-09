@@ -1,6 +1,7 @@
 import {
   filterStreamingGcbFence,
   isLikelyGcbProtocolJsonPrefix,
+  isLikelyGcbResultsJsonPrefix,
   stripRenderedGcbBlocks,
 } from '../protocol/streaming-filter';
 import {
@@ -780,6 +781,17 @@ export function extractAssistantDisplay(
       headerLabel === 'json';
     const isLastBox = i === codeContainers.length - 1;
 
+    const isCompleteResults = isStandaloneGcbResultsJson(codeText);
+    const isPartialResults = !isCompleteResults && isLikelyGcbResultsJsonPrefix(codeText);
+    if (isCompleteResults || isPartialResults) {
+      if (generating && isPartialResults) {
+        if (!streamingGcbRaw && codeText) streamingGcbRaw = codeText;
+        streamingGcbBlock = true;
+      }
+      box.remove();
+      continue;
+    }
+
     const isCompleteGcb = exactGcbSet.has(codeText) || isStandaloneGcbV1Json(codeText);
     const isPartialGcb =
       isExplicitGcb ||
@@ -811,6 +823,17 @@ export function extractAssistantDisplay(
     const codeEl = pre.querySelector<HTMLElement>('code') ?? pre;
     const codeText = normalizeCodeBlockText(codeEl.textContent ?? '');
     const isExplicitGcb = explicitGcbSelectors.some((sel) => pre.matches(sel) || Boolean(pre.querySelector(sel)));
+    const isCompleteResults = isStandaloneGcbResultsJson(codeText);
+    const isPartialResults = !isCompleteResults && isLikelyGcbResultsJsonPrefix(codeText);
+    if (isCompleteResults || isPartialResults) {
+      if (generating && isPartialResults) {
+        if (!streamingGcbRaw && codeText) streamingGcbRaw = codeText;
+        streamingGcbBlock = true;
+      }
+      pre.remove();
+      continue;
+    }
+
     const isCompleteGcb = exactGcbSet.has(codeText) || isStandaloneGcbV1Json(codeText);
     const isPartialGcb = isExplicitGcb || isLikelyGcbProtocolJsonPrefix(codeText, generating);
 
@@ -868,6 +891,25 @@ export function isStandaloneGcbV1Json(raw: string): boolean {
         !Array.isArray(parsed) &&
         parsed.v === 1 &&
         (parsed.type === 'calls' || parsed.type === 'ask' || parsed.type === 'done'),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isStandaloneGcbResultsJson(raw: string): boolean {
+  const normalized = normalizeCodeBlockText(raw);
+  if (!normalized.startsWith('{') || !normalized.endsWith('}')) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(normalized) as Record<string, unknown>;
+    return Boolean(
+      parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed.v === 1 &&
+        parsed.type === 'results',
     );
   } catch {
     return false;
@@ -1000,7 +1042,7 @@ function extractGeminiAssistantGcbBlocks(el: HTMLElement): string[] {
           continue;
         }
         const codeText = normalizeCodeBlockText(block.textContent ?? '');
-        if (codeText && !seenExplicit.has(codeText)) {
+        if (codeText && !isStandaloneGcbResultsJson(codeText) && !seenExplicit.has(codeText)) {
           seenExplicit.add(codeText);
           gcbCodeBlocks.push(codeText);
         }

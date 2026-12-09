@@ -32,6 +32,7 @@ import {
   WorkspaceSummary,
 } from '../src/native/client';
 import { NativeTransport } from '../src/native/transport';
+import { GeminiUsageService } from '../src/background/gemini-usage-service';
 import {
   ActiveTaskGuardState,
   BackgroundToContentMessage,
@@ -40,6 +41,7 @@ import {
   InPageWorkbenchMode,
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
+  UsageObservedMessage,
 } from '../src/runtime-messages';
 import {
   deriveAggregateBadge,
@@ -50,12 +52,17 @@ import { IndexedDbCheckpointStore, TaskCheckpoint } from '../src/storage/indexed
 import { SessionThreadSummary, summarizeRecentSessions } from '../src/storage/history-sync';
 import { loadPreferences, savePreferences, WebModelPlatform } from '../src/storage/preferences';
 import {
+  configureProjectsHostSync,
   createCustomProjectId,
   findProjectForWorkspaceOrId,
   loadStoredProjects,
   LocalProjectRecord,
+  noteHostProjectsSynced,
+  normalizeStoredProjects,
   ProjectFolderRef,
   reconcileProjectsWithWorkspaces,
+  selectExplicitProjects,
+  serializeExplicitProjects,
   resolveProjectFolders,
   sanitizeProjectName,
   sanitizeSectionName,
@@ -1001,10 +1008,50 @@ export default defineBackground({
     let mcpHub: McpHubSnapshot = mcpCatalog.getSnapshot();
     let mcpImportCandidates: McpImportCandidate[] = [];
 
-    async function syncProjectsWithWorkspaces(): Promise<LocalProjectRecord[]> {
+    configureProjectsHostSync(async (explicit) => {
+      await hostClient.setProjects(explicit);
+    });
+
+    /**
+     * Pulls user-defined (multi-folder) projects from the native host so every browser profile
+     * connected to the same host shows identical projects. The host is authoritative once its
+     * `projects.json` exists; before that, this browser's local projects are migrated up.
+     */
+    async function pullProjectsFromHost(): Promise<void> {
       if (!projectsLoaded) {
         projects = await loadStoredProjects();
         projectsLoaded = true;
+      }
+      try {
+        const res = await hostClient.getProjects();
+        const localExplicit = selectExplicitProjects(projects);
+        if (!res.exists) {
+          if (localExplicit.length > 0) {
+            await hostClient.setProjects(localExplicit);
+            noteHostProjectsSynced(localExplicit);
+          }
+          return;
+        }
+        const hostExplicit = selectExplicitProjects(normalizeStoredProjects(res.projects));
+        noteHostProjectsSynced(hostExplicit);
+        if (serializeExplicitProjects(hostExplicit) !== serializeExplicitProjects(localExplicit)) {
+          const autos = projects.filter((p) => p.autoFromWorkspace);
+          projects = await saveStoredProjects([...hostExplicit, ...autos], { skipHost: true });
+        }
+      } catch {
+        // Older host without `projects.get`/`projects.set`: keep browser-local projects only.
+      }
+    }
+
+    async function syncProjectsWithWorkspaces(
+      opts: { pullFromHost?: boolean } = {},
+    ): Promise<LocalProjectRecord[]> {
+      if (!projectsLoaded) {
+        projects = await loadStoredProjects();
+        projectsLoaded = true;
+      }
+      if (opts.pullFromHost) {
+        await pullProjectsFromHost();
       }
       const visibleWorkspaces = workspaces.filter(
         (w) => !pendingDraftWorkspaceIds.has(w.workspaceId),
@@ -1059,6 +1106,15 @@ export default defineBackground({
     let lastRecentCacheSig = '';
     const cachedSidebarByTab = new Map<number, NativeSidebarConversation[]>();
     const backfilledTitleCache = new Map<string, string>();
+    const usageService = new GeminiUsageService({
+      sendTopFrameContentCmd,
+      activateTabAndWindow,
+      onStateChanged: () => {
+        if (uiPorts.size > 0) {
+          void broadcastDashboardState();
+        }
+      },
+    });
 
     function probeReady(tabId: number, platform: WebModelPlatform, timeoutMs = 15_000): Promise<void> {
       const probe = new TabMessagingAdapter();
@@ -1096,7 +1152,7 @@ export default defineBackground({
     }
 
     async function resolveModelTabById(tabId: number): Promise<ModelTabRef | null> {
-      if (workerAdaptersByTabId.has(tabId)) return null;
+      if (workerAdaptersByTabId.has(tabId) || usageService.isProbeTab(tabId)) return null;
       const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
       if (!tabInfo || typeof tabInfo.id !== 'number') return null;
       const platform = detectPlatformFromUrl(tabInfo.url);
@@ -1107,7 +1163,9 @@ export default defineBackground({
     async function resolveActiveModelTabAnyPlatform(): Promise<ModelTabRef | null> {
       const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
       for (const t of activeTabs) {
-        if (typeof t.id !== 'number' || workerAdaptersByTabId.has(t.id)) continue;
+        if (typeof t.id !== 'number' || workerAdaptersByTabId.has(t.id) || usageService.isProbeTab(t.id)) {
+          continue;
+        }
         const p = detectPlatformFromUrl(t.url);
         if (p) return { tabId: t.id, platform: p };
       }
@@ -1121,6 +1179,7 @@ export default defineBackground({
       const isEligible = (id: number | undefined): id is number =>
         typeof id === 'number' &&
         !workerAdaptersByTabId.has(id) &&
+        !usageService.isProbeTab(id) &&
         (!opts?.preferIdle || !sessionManager.isTabRunning(id));
 
       const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
@@ -1518,7 +1577,7 @@ export default defineBackground({
           hostInfo.outputFilter ??
           (await hostClient.getOutputFilterConfig().catch(() => null));
         workspaces = await hostClient.listWorkspaces();
-        await syncProjectsWithWorkspaces();
+        await syncProjectsWithWorkspaces({ pullFromHost: true });
         const prefs = await loadPreferences();
         const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
         try {
@@ -1553,6 +1612,9 @@ export default defineBackground({
       .catch(() => undefined);
 
     chrome.tabs.onRemoved?.addListener((closedTabId) => {
+      if (usageService.handleTabRemoved(closedTabId)) {
+        return;
+      }
       const wasWorker = workerAdaptersByTabId.delete(closedTabId);
       const ownerTabId = workerOwnerByTabId.get(closedTabId);
       workerOwnerByTabId.delete(closedTabId);
@@ -1591,7 +1653,7 @@ export default defineBackground({
     });
 
     chrome.tabs.onUpdated?.addListener((updatedTabId, changeInfo) => {
-      if (workerAdaptersByTabId.has(updatedTabId)) {
+      if (workerAdaptersByTabId.has(updatedTabId) || usageService.isProbeTab(updatedTabId)) {
         return;
       }
       if (changeInfo.status === 'complete') {
@@ -1621,7 +1683,11 @@ export default defineBackground({
     });
 
     chrome.tabs.onActivated?.addListener((activeInfo) => {
-      if (uiPorts.size === 0 || workerAdaptersByTabId.has(activeInfo.tabId)) {
+      if (
+        uiPorts.size === 0 ||
+        workerAdaptersByTabId.has(activeInfo.tabId) ||
+        usageService.isProbeTab(activeInfo.tabId)
+      ) {
         return;
       }
       void chrome.tabs
@@ -1795,6 +1861,8 @@ export default defineBackground({
         activeTasks,
         recentSessions,
         ...(sidebarConversations ? { sidebarConversations } : {}),
+        geminiUsage: usageService.getSnapshot(),
+        geminiUsageRefreshing: usageService.isRefreshing(),
       };
     }
 
@@ -1931,6 +1999,15 @@ export default defineBackground({
       if (!raw || typeof raw !== 'object') return false;
       const channel = (raw as { channel?: string }).channel;
 
+      if (channel === 'gcb:usage-observed') {
+        if (!isTrustedGeminiTabSender(sender)) {
+          return false;
+        }
+        const uMsg = raw as UsageObservedMessage;
+        void usageService.recordObservedUsage(uMsg.usage);
+        return false;
+      }
+
       if (channel === 'gcb:adapter-event') {
         const senderPlatform = detectTrustedModelPlatform(sender);
         if (!senderPlatform || !isTrustedModelTabSender(sender)) {
@@ -1938,6 +2015,9 @@ export default defineBackground({
         }
         const msg = raw as ContentToBackgroundMessage;
         const tabId = sender.tab.id;
+        if (usageService.isProbeTab(tabId)) {
+          return false;
+        }
         const workerTarget = workerAdaptersByTabId.get(tabId);
         if (workerTarget) {
           workerTarget.dispatchFromTrustedTab(tabId, sender.documentId, msg.event, senderPlatform);
@@ -2303,6 +2383,16 @@ export default defineBackground({
                 sendResponse({ ok: true, state: await stateFor() });
                 break;
               }
+              case 'refreshUsage': {
+                const usage = await usageService.refresh();
+                sendResponse({ ok: true, usage, state: await stateFor() });
+                break;
+              }
+              case 'openUsagePage': {
+                await usageService.openUsagePage();
+                sendResponse({ ok: true, state: await stateFor() });
+                break;
+              }
               case 'pickWorkspace': {
                 const ws = await hostClient.pickWorkspace(true);
                 pendingDraftWorkspaceIds.delete(ws.workspaceId);
@@ -2400,10 +2490,7 @@ export default defineBackground({
                 for (const id of orderedIds) {
                   pendingDraftWorkspaceIds.delete(id);
                 }
-                if (!projectsLoaded) {
-                  projects = await loadStoredProjects();
-                  projectsLoaded = true;
-                }
+                await pullProjectsFromHost();
                 const now = Date.now();
                 const section = sanitizeSectionName(msg.section);
                 const created: LocalProjectRecord = {
@@ -2448,10 +2535,7 @@ export default defineBackground({
                 break;
               }
               case 'updateProject': {
-                if (!projectsLoaded) {
-                  projects = await loadStoredProjects();
-                  projectsLoaded = true;
-                }
+                await pullProjectsFromHost();
                 const idx = projects.findIndex((p) => p.projectId === msg.projectId);
                 if (idx < 0) {
                   throw new Error('未找到要编辑的项目');
@@ -2647,6 +2731,7 @@ export default defineBackground({
                 break;
               }
               case 'deleteProject': {
+                await pullProjectsFromHost();
                 const prevWorkspaces = [...workspaces];
                 const prevProjects = [...projects];
                 const rawProjId = msg.projectId?.trim() || null;
@@ -3288,22 +3373,27 @@ export default defineBackground({
                     ? await readTabWorkbenchMode(senderHostTab.tabId)
                     : null;
 
-                // 1. If the target conversation is already open in any non-worker browser tab, switch to it.
-                const existingTabId = await resolveExistingConversationTabId({
-                  targetPlatform,
-                  targetConvKey,
-                  sessionTabId: msg.sessionTabId,
-                  callerWindowId: callerTabInfo?.windowId,
-                  isWorkerTab: (id) => workerAdaptersByTabId.has(id),
-                  getTab: (id) => chrome.tabs.get(id).catch(() => null),
-                  queryPlatformTabs: (platform) =>
-                    chrome.tabs.query({ url: getPlatformUrlPattern(platform) }).catch(() => []),
-                  findSlotTabIdByConversation: (platform, convKey) =>
-                    sessionManager.findSlotByConversation(platform, convKey)?.tabId ?? null,
-                  listTrackedSlotTabIds: () => sessionManager.getAllSlots().map((s) => s.tabId),
-                  isTabRunning: (id) => sessionManager.isTabRunning(id),
-                  getSlotPlatform: (id) => sessionManager.getSlot(id)?.platform ?? null,
-                });
+                const forceNewTab = Boolean(msg.openInNewTab);
+
+                // 1. If the target conversation is already open in any non-worker browser tab, switch to it
+                // (unless the user explicitly requested opening in a brand-new tab).
+                const existingTabId = forceNewTab
+                  ? null
+                  : await resolveExistingConversationTabId({
+                      targetPlatform,
+                      targetConvKey,
+                      sessionTabId: msg.sessionTabId,
+                      callerWindowId: callerTabInfo?.windowId,
+                      isWorkerTab: (id) => workerAdaptersByTabId.has(id),
+                      getTab: (id) => chrome.tabs.get(id).catch(() => null),
+                      queryPlatformTabs: (platform) =>
+                        chrome.tabs.query({ url: getPlatformUrlPattern(platform) }).catch(() => []),
+                      findSlotTabIdByConversation: (platform, convKey) =>
+                        sessionManager.findSlotByConversation(platform, convKey)?.tabId ?? null,
+                      listTrackedSlotTabIds: () => sessionManager.getAllSlots().map((s) => s.tabId),
+                      isTabRunning: (id) => sessionManager.isTabRunning(id),
+                      getSlotPlatform: (id) => sessionManager.getSlot(id)?.platform ?? null,
+                    });
 
                 let targetTabId: number;
                 let createdNewTab = false;
@@ -3324,7 +3414,7 @@ export default defineBackground({
                   }
                 } else {
                   let canReuseCaller = false;
-                  if (callerTab) {
+                  if (!forceNewTab && callerTab) {
                     const callerRunning = sessionManager.isTabRunning(callerTab.tabId);
                     if (!callerRunning) {
                       const snapResp = await sendTopFrameContentCmd<{
@@ -3364,7 +3454,7 @@ export default defineBackground({
                     const created = await chrome.tabs.create(
                       buildNewConversationTabCreateProperties(
                         initialUrl,
-                        isEmbedded || isSidePanel,
+                        forceNewTab || isEmbedded || isSidePanel,
                         callerTab?.tabId ?? null,
                         callerTabInfo,
                       ),

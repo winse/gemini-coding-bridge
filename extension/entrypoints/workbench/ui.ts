@@ -182,6 +182,7 @@ export interface WorkbenchController {
     conversationKey: string;
     route?: string;
     sessionTabId?: number;
+    openInNewTab?: boolean;
   }): Promise<{
     openedNewTab?: boolean;
     switchedTab?: boolean;
@@ -342,8 +343,24 @@ export function mountWorkbenchApp(
       ? (persistedUi.splitShowRight ?? persistedUi.showRight ?? true)
       : (persistedUi.showRight ?? true);
   let leftOverlayOpen = false;
+  let wasLeftOverlayActive = false;
+  let leftOverlayEnterTimer: ReturnType<typeof setTimeout> | null = null;
+  let persistentLayoutEl: HTMLElement | null = null;
+  let persistentLeftPaneEl: HTMLElement | null = null;
+  let persistentLeftBackdropEl: HTMLElement | null = null;
+  let persistentToastEl: HTMLElement | null = null;
+  let lastLeftPaneSignature: string | null = null;
+  let latestIsActiveRun = false;
   let lastLeftAutoCollapsed =
     (window.innerWidth || document.documentElement?.clientWidth || 1280) <= HIDE_LEFT_BREAKPOINT_PX;
+
+  function clearLeftOverlayEntering(layoutEl: HTMLElement | null = persistentLayoutEl): void {
+    if (leftOverlayEnterTimer !== null) {
+      clearTimeout(leftOverlayEnterTimer);
+      leftOverlayEnterTimer = null;
+    }
+    layoutEl?.classList.remove('left-overlay-entering');
+  }
   let savedPaneWidths: PersistedPaneWidths = loadPaneWidthsSync();
   let hasLocalPaneWidthMutation = false;
   let pendingRenderAfterResize = false;
@@ -1852,6 +1869,26 @@ export function mountWorkbenchApp(
           },
         }),
       );
+      menu.appendChild(
+        mkItem('external-link', '在新页面打开', {
+          testid: 'wb-sidebar-menu-open-new-tab',
+          onClick: () => {
+            closeSidebarMenu();
+            if (controller.switchConversation) {
+              void controller
+                .switchConversation({
+                  platform: item.platform,
+                  conversationKey: item.conversationKey,
+                  route: item.route,
+                  openInNewTab: true,
+                })
+                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            } else {
+              window.open(shareUrl, '_blank', 'noopener');
+            }
+          },
+        }),
+      );
       if (item.platform === 'gemini' && item.hasNativeEntry && controller.nativeSidebarAction) {
         menu.appendChild(
           mkItem('notebook', '添加到 Notebook', {
@@ -2588,6 +2625,7 @@ export function mountWorkbenchApp(
 
   const onDocPopoverClick = (e: MouseEvent) => {
     if (wasConnected && !root.isConnected) {
+      clearLeftOverlayEntering();
       closeModePopover();
       closeApprovalPopover();
       closeQueueMoreMenu();
@@ -2643,6 +2681,7 @@ export function mountWorkbenchApp(
 
   const onDocPopoverKeyDown = (e: KeyboardEvent) => {
     if (wasConnected && !root.isConnected) {
+      clearLeftOverlayEntering();
       closeModePopover();
       closeApprovalPopover();
       closeQueueMoreMenu();
@@ -2705,6 +2744,7 @@ export function mountWorkbenchApp(
 
   const onWindowResize = () => {
     if (wasConnected && !root.isConnected) {
+      clearLeftOverlayEntering();
       finishPaneResize();
       closeModePopover();
       closeApprovalPopover();
@@ -3163,7 +3203,7 @@ export function mountWorkbenchApp(
     container: HTMLElement,
     list: readonly ChatMessage[],
     isRecoveredAt: (idx: number) => boolean,
-    renderOne: (msg: ChatMessage, isRecovered: boolean) => HTMLElement,
+    renderOne: (msg: ChatMessage, isRecovered: boolean) => HTMLElement | null,
   ): void {
     let pendingFolded: CollapsedDriftFoldEntry[] = [];
     const flushFolded = () => {
@@ -3185,7 +3225,10 @@ export function mountWorkbenchApp(
         continue;
       }
       flushFolded();
-      container.appendChild(renderOne(msg, recovered));
+      const rendered = renderOne(msg, recovered);
+      if (rendered) {
+        container.appendChild(rendered);
+      }
     }
     flushFolded();
   }
@@ -4345,7 +4388,6 @@ export function mountWorkbenchApp(
     const selStart = activeEl && 'selectionStart' in activeEl ? activeEl.selectionStart : null;
     const selEnd = activeEl && 'selectionEnd' in activeEl ? activeEl.selectionEnd : null;
 
-    root.replaceChildren();
     const cp = state?.checkpoint ?? null;
     const subagents = cp?.subagents ?? [];
     const bgJobs = cp?.backgroundJobs ?? [];
@@ -4356,6 +4398,7 @@ export function mountWorkbenchApp(
           cp.state,
         ),
     );
+    latestIsActiveRun = isActiveRun;
     const currentPlatform: WebModelPlatform =
       (isEmbedded ? state?.activeTabGemini?.platform : undefined) ??
       (isActiveRun ? cp?.platform : undefined) ??
@@ -4387,12 +4430,56 @@ export function mountWorkbenchApp(
       leftOverlayOpen = false;
     }
     const isLeftOverlayActive = leftAutoCollapsed && leftOverlayOpen;
+    const isLeftOverlayEntering = isLeftOverlayActive && !wasLeftOverlayActive;
+    wasLeftOverlayActive = isLeftOverlayActive;
     const leftEffectivelyOpen = leftAutoCollapsed ? leftOverlayOpen : showLeft;
 
-    const layout = el(
-      'div',
-      `wb-layout ${!showLeft ? 'hide-left' : ''} ${!showRight ? 'hide-right' : ''} ${isLeftOverlayActive ? 'left-overlay-open' : ''}`.trim(),
-    );
+    let layout = persistentLayoutEl;
+    let leftPane = persistentLeftPaneEl;
+    let layoutFreshlyMounted = false;
+    if (
+      !layout ||
+      layout.parentElement !== root ||
+      !leftPane ||
+      leftPane.parentElement !== layout
+    ) {
+      clearLeftOverlayEntering(layout);
+      layout = el('div', 'wb-layout');
+      leftPane = el('aside', 'wb-left');
+      const boundLayout = layout;
+      const boundLeftPane = leftPane;
+      boundLeftPane.addEventListener('animationend', (e) => {
+        if (
+          e.target === boundLeftPane &&
+          (!e.animationName || e.animationName === 'wb-left-overlay-in')
+        ) {
+          clearLeftOverlayEntering(boundLayout);
+        }
+      });
+      layout.appendChild(leftPane);
+      root.replaceChildren(layout);
+      persistentLayoutEl = layout;
+      persistentLeftPaneEl = leftPane;
+      persistentLeftBackdropEl = null;
+      persistentToastEl = null;
+      lastLeftPaneSignature = null;
+      layoutFreshlyMounted = true;
+    }
+
+    layout.classList.toggle('hide-left', !showLeft);
+    layout.classList.toggle('hide-right', !showRight);
+    layout.classList.toggle('left-overlay-open', isLeftOverlayActive);
+    if (isLeftOverlayEntering) {
+      clearLeftOverlayEntering(layout);
+      layout.classList.add('left-overlay-entering');
+      const activeLayout = layout;
+      leftOverlayEnterTimer = setTimeout(() => {
+        leftOverlayEnterTimer = null;
+        activeLayout.classList.remove('left-overlay-entering');
+      }, 220);
+    } else if (!isLeftOverlayActive) {
+      clearLeftOverlayEntering(layout);
+    }
 
     const toggleLeftBtn = toolItem('button', 'wb-btn wb-btn-ghost wb-pane-toggle-btn', {
       icon: createWorkbenchIcon(
@@ -4423,20 +4510,13 @@ export function mountWorkbenchApp(
     });
 
     // ================= LEFT PANE =================
-    const leftPane = el('aside', 'wb-left');
     if (isLeftOverlayActive) {
       leftPane.dataset.overlay = 'true';
       leftPane.setAttribute('aria-label', '左侧导航栏（浮层）');
+    } else {
+      delete leftPane.dataset.overlay;
+      leftPane.removeAttribute('aria-label');
     }
-    const brandBar = el('div', 'wb-brand-bar');
-    if (leftEffectivelyOpen) {
-      brandBar.appendChild(toggleLeftBtn);
-    }
-    brandBar.append(
-      el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
-      el('span', 'wb-pill', 'V5'),
-    );
-    leftPane.appendChild(brandBar);
 
     const workspaces = state?.workspaces ?? [];
     const selectedWsId =
@@ -4478,6 +4558,45 @@ export function mountWorkbenchApp(
     }
     latestSidebarProjects = new Map(sidebarTree.projects.map((g) => [g.projectKey, g]));
     latestArchivedCount = sidebarTree.archivedCount;
+
+    let leftPaneSignature: string | null = null;
+    try {
+      leftPaneSignature = JSON.stringify(
+        {
+          leftEffectivelyOpen,
+          isActiveRun,
+          hasResetSession: Boolean(controller.resetSession),
+          sidebarTree,
+          subagents: subagents.map((s) => [s.subagentId, s.status]),
+          activeFleetSubagentId: rightTab === 'fleet' ? selectedSubagentId : null,
+          renamingSessionKey,
+          sidebarSort,
+          showArchivedSessions,
+          expandedMoreProjects: Array.from(expandedMoreProjects).sort(),
+          hostConnected: Boolean(state?.hostConnected),
+          hostError: state?.hostError ?? null,
+          hostVersion: state?.hostInfo?.hostVersion ?? null,
+        },
+        (key, val) => (key === 'updatedAtMs' || key === 'latestUpdatedAtMs' ? undefined : val),
+      );
+    } catch {
+      leftPaneSignature = null;
+    }
+    const shouldRebuildLeftPane =
+      layoutFreshlyMounted ||
+      leftPaneSignature === null ||
+      leftPaneSignature !== lastLeftPaneSignature;
+    let rebuiltSessList: HTMLElement | null = null;
+
+    if (shouldRebuildLeftPane) {
+    const brandBar = el('div', 'wb-brand-bar');
+    if (leftEffectivelyOpen) {
+      brandBar.appendChild(toggleLeftBtn);
+    }
+    brandBar.append(
+      el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
+      el('span', 'wb-pill', 'V5'),
+    );
 
     const makeFilterIconBtn = (): HTMLButtonElement => {
       const btn = el(
@@ -4666,7 +4785,7 @@ export function mountWorkbenchApp(
           return;
         }
         if (closedOverlay) render();
-        const wasRunningHere = isActiveRun;
+        const wasRunningHere = latestIsActiveRun;
         void controller
           .switchConversation({
             platform: item.platform,
@@ -4894,8 +5013,9 @@ export function mountWorkbenchApp(
       }
       folderToggle.addEventListener('click', () => {
         if (!isConn) {
+          const liveCp = state?.checkpoint ?? null;
           const hasBoundConversation = Boolean(
-            cp && cp.state !== 'IDLE' && cp.binding.workspaceId,
+            liveCp && liveCp.state !== 'IDLE' && liveCp.binding.workspaceId,
           );
           const switchingWs = Boolean(
             !hasBoundConversation &&
@@ -5097,8 +5217,6 @@ export function mountWorkbenchApp(
       sessList.appendChild(archNote);
     }
 
-    leftPane.appendChild(sessList);
-
     const leftFooter = el('div', 'wb-left-footer');
     const hostLine = el('div', 'wb-row wb-host-line');
     const isHostConnected = Boolean(state?.hostConnected);
@@ -5132,7 +5250,10 @@ export function mountWorkbenchApp(
     actNavBtn.addEventListener('click', () => void controller.openActivityPage());
     navRow.append(setupNavBtn, actNavBtn);
     leftFooter.append(hostLine, navRow);
-    leftPane.appendChild(leftFooter);
+    leftPane.replaceChildren(brandBar, sessList, leftFooter);
+    rebuiltSessList = sessList;
+    lastLeftPaneSignature = leftPaneSignature;
+    }
 
     // ================= CENTER MAIN CHAT =================
     const centerPane = el('main', 'wb-center');
@@ -5687,7 +5808,7 @@ export function mountWorkbenchApp(
           isAutoSendingCheckpoint(cp) ||
           cp!.state === 'COMPLETED');
 
-      const renderActiveMessage = (msg: ChatMessage, isRecovered = false): HTMLElement => {
+      const renderActiveMessage = (msg: ChatMessage, isRecovered = false): HTMLElement | null => {
         if (msg.role === 'user') {
           return renderUserMessageBlock(msg);
         }
@@ -5752,7 +5873,10 @@ export function mountWorkbenchApp(
             renderedCount += 1;
           }
         }
-        if (renderedCount > 0 && renderedCount === foldedCount) {
+        if (renderedCount === 0) {
+          return null;
+        }
+        if (renderedCount === foldedCount) {
           wrap.classList.add('is-drift-folded');
         }
         wrap.appendChild(body);
@@ -6054,7 +6178,9 @@ export function mountWorkbenchApp(
             ? '正在整理最终回复…'
             : livePreview?.envelopeType === 'ask'
               ? '正在整理需要确认的问题…'
-              : '正在组装本地工具调用指令';
+              : livePreview?.envelopeType === 'results'
+                ? '正在整理回复…'
+                : '正在组装本地工具调用指令';
 
         const topRow = el('div', 'wb-stream-fence-head');
         const headLeft = el('div', 'wb-stream-fence-pill-inline');
@@ -7424,28 +7550,45 @@ export function mountWorkbenchApp(
     const leftResizer = createPaneResizer('left', layout, leftPane, rightPane);
     const rightResizer = createPaneResizer('right', layout, rightPane, leftPane);
     if (isLeftOverlayActive) {
-      const leftBackdrop = el('div', 'wb-left-backdrop');
-      leftBackdrop.dataset.testid = 'wb-left-backdrop';
-      leftBackdrop.setAttribute('aria-hidden', 'true');
-      leftBackdrop.addEventListener('click', () => {
-        leftOverlayOpen = false;
-        closeSidebarMenu();
-        hideSessionTip();
-        render();
-      });
-      layout.append(leftBackdrop, leftPane, leftResizer, centerPane, rightResizer, rightPane);
-    } else {
-      layout.append(leftPane, leftResizer, centerPane, rightResizer, rightPane);
+      if (!persistentLeftBackdropEl) {
+        const leftBackdrop = el('div', 'wb-left-backdrop');
+        leftBackdrop.dataset.testid = 'wb-left-backdrop';
+        leftBackdrop.setAttribute('aria-hidden', 'true');
+        leftBackdrop.addEventListener('click', () => {
+          leftOverlayOpen = false;
+          closeSidebarMenu();
+          hideSessionTip();
+          render();
+        });
+        persistentLeftBackdropEl = leftBackdrop;
+      }
+      if (persistentLeftBackdropEl.parentElement !== layout) {
+        layout.insertBefore(persistentLeftBackdropEl, leftPane);
+      }
+    } else if (persistentLeftBackdropEl) {
+      persistentLeftBackdropEl.remove();
+      persistentLeftBackdropEl = null;
     }
-    root.appendChild(layout);
+    while (leftPane.nextSibling) {
+      leftPane.nextSibling.remove();
+    }
+    layout.append(leftResizer, centerPane, rightResizer, rightPane);
     applyPaneWidths(layout);
     resizeComposerTextarea();
-    if (prevSessScrollTop > 0) {
-      sessList.scrollTop = prevSessScrollTop;
+    if (rebuiltSessList && prevSessScrollTop > 0) {
+      rebuiltSessList.scrollTop = prevSessScrollTop;
     }
 
     if (toastMsg) {
-      root.appendChild(el('div', 'wb-toast', toastMsg));
+      if (!persistentToastEl || persistentToastEl.parentElement !== root) {
+        persistentToastEl = el('div', 'wb-toast', toastMsg);
+        root.appendChild(persistentToastEl);
+      } else {
+        persistentToastEl.textContent = toastMsg;
+      }
+    } else if (persistentToastEl) {
+      persistentToastEl.remove();
+      persistentToastEl = null;
     }
 
     // Keep open floating popovers anchored cleanly across background state pushes
@@ -7486,8 +7629,13 @@ export function mountWorkbenchApp(
             root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-sidebar-item-more"]'),
           ).find((b) => b.dataset.sessionKey === sk) ?? null;
       }
-      if (anchor) renderSidebarMenuPopover(anchor);
-      else closeSidebarMenu();
+      if (anchor) {
+        if (shouldRebuildLeftPane || !sidebarMenuPopoverEl || !sidebarMenuPopoverEl.isConnected) {
+          renderSidebarMenuPopover(anchor);
+        }
+      } else {
+        closeSidebarMenu();
+      }
     }
 
     activeStreamEl = stream;
@@ -7536,7 +7684,7 @@ export function mountWorkbenchApp(
       const restored = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
         `[data-testid="${activeTestId}"]`,
       );
-      if (restored) {
+      if (restored && document.activeElement !== restored) {
         restored.focus({ preventScroll: true });
         if (typeof selStart === 'number' && typeof selEnd === 'number') {
           try {

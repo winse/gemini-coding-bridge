@@ -438,6 +438,167 @@ function preprocessLegacyStructuredBlocks(lines: readonly string[]): string[] {
   return out;
 }
 
+const LONG_CODE_COLLAPSE_LINES = 18;
+const LONG_CODE_COLLAPSE_CHARS = 1800;
+const RAW_OUTPUT_PARAGRAPH_MIN_CHARS = 900;
+
+function formatCompactCharCount(chars: number): string {
+  if (chars >= 1000) {
+    const k = Math.round(chars / 100) / 10;
+    return `${k}k 字符`;
+  }
+  return `${chars} 字符`;
+}
+
+/**
+ * Detects giant unfenced raw JSON or raw tool/log dump paragraphs so they render inside a
+ * compact collapsible monospace card instead of flooding the chat viewport, while never
+ * collapsing ordinary Chinese or English prose paragraphs.
+ */
+function classifyLongRawOutputParagraph(
+  rawPara: string,
+): { lang: string; metaLabel: string } | null {
+  const trimmed = rawPara.trim();
+  if (trimmed.length < RAW_OUTPUT_PARAGRAPH_MIN_CHARS) return null;
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const jsonKeyMatches = trimmed.match(/"[^"\n]{1,48}"\s*:/g);
+    if (jsonKeyMatches && jsonKeyMatches.length >= 3) {
+      return { lang: 'json', metaLabel: '原始 JSON 输出' };
+    }
+  }
+
+  const lines = trimmed.split('\n');
+  const escapedNewlineCount = (trimmed.match(/\\n/g) ?? []).length;
+  const escapedQuoteCount = (trimmed.match(/\\"/g) ?? []).length;
+  if (escapedNewlineCount >= 6 || escapedQuoteCount >= 8) {
+    return { lang: 'output', metaLabel: '长段原始输出' };
+  }
+
+  const syntaxChars = (trimmed.match(/[{}[\]"\\:;=<>/|]/g) ?? []).length;
+  const syntaxRatio = syntaxChars / trimmed.length;
+  const maxSingleLineLen = lines.reduce((acc, l) => (l.length > acc ? l.length : acc), 0);
+  if (maxSingleLineLen >= RAW_OUTPUT_PARAGRAPH_MIN_CHARS && syntaxRatio >= 0.12) {
+    return { lang: 'output', metaLabel: '长段原始输出' };
+  }
+
+  if (lines.length >= 16 && syntaxRatio >= 0.08) {
+    return { lang: 'output', metaLabel: '长段日志输出' };
+  }
+
+  return null;
+}
+
+function createCodeBlockElement(
+  lang: string,
+  codeText: string,
+  options: {
+    softWrap?: boolean;
+    metaLabel?: string;
+    collapsedByDefault?: boolean;
+    isRawOutput?: boolean;
+  } = {},
+): HTMLElement {
+  const lineCount = codeText ? codeText.split('\n').length : 0;
+  const charCount = codeText.length;
+  const collapsible = Boolean(
+    options.collapsedByDefault ||
+      lineCount > LONG_CODE_COLLAPSE_LINES ||
+      charCount > LONG_CODE_COLLAPSE_CHARS,
+  );
+
+  const wrap = document.createElement('div');
+  wrap.className = [
+    'md-code-wrap',
+    collapsible ? 'is-collapsible is-collapsed' : '',
+    options.isRawOutput ? 'is-raw-output' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (options.isRawOutput) {
+    wrap.dataset.testid = 'md-raw-output-block';
+  }
+
+  const head = document.createElement('div');
+  head.className = 'md-code-head';
+
+  const headLeft = document.createElement('div');
+  headLeft.className = 'md-code-head-left';
+
+  const langBadge = document.createElement('span');
+  langBadge.className = 'md-code-lang';
+  langBadge.textContent = lang;
+  headLeft.appendChild(langBadge);
+
+  if (collapsible || options.metaLabel) {
+    const sizeText =
+      lineCount <= 2 && charCount >= 400
+        ? formatCompactCharCount(charCount)
+        : `${lineCount} 行`;
+    const metaText = options.metaLabel ? `${options.metaLabel} · ${sizeText}` : sizeText;
+    const metaEl = document.createElement('span');
+    metaEl.className = 'md-code-meta';
+    metaEl.textContent = metaText;
+    headLeft.appendChild(metaEl);
+  }
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'md-copy-btn';
+  copyBtn.textContent = '复制';
+  copyBtn.addEventListener('click', () => {
+    void navigator.clipboard?.writeText(codeText);
+    copyBtn.textContent = '已复制';
+    setTimeout(() => {
+      copyBtn.textContent = '复制';
+    }, 1200);
+  });
+
+  head.append(headLeft, copyBtn);
+
+  const body = document.createElement('div');
+  body.className = 'md-code-body';
+
+  const pre = document.createElement('pre');
+  pre.className = options.softWrap ? 'md-code-pre is-soft-wrap' : 'md-code-pre';
+  const codeEl = document.createElement('code');
+  codeEl.textContent = codeText;
+  pre.appendChild(codeEl);
+  body.appendChild(pre);
+
+  wrap.append(head, body);
+
+  if (collapsible) {
+    const expandLabel =
+      lineCount <= 2 && charCount >= 400
+        ? `展开全部（${formatCompactCharCount(charCount)}）`
+        : `展开全部（共 ${lineCount} 行）`;
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'md-code-toggle';
+    toggleBtn.dataset.testid = 'md-code-toggle';
+    toggleBtn.setAttribute('aria-expanded', 'false');
+
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = expandLabel;
+    const chevron = createWorkbenchIcon('chevron-down', 'wb-svg-icon md-code-toggle-chevron');
+    toggleBtn.append(labelSpan, chevron);
+
+    toggleBtn.addEventListener('click', () => {
+      const nowExpanded = wrap.classList.contains('is-collapsed');
+      wrap.classList.toggle('is-collapsed', !nowExpanded);
+      wrap.classList.toggle('is-expanded', nowExpanded);
+      toggleBtn.setAttribute('aria-expanded', String(nowExpanded));
+      labelSpan.textContent = nowExpanded ? '收起' : expandLabel;
+      chevron.classList.toggle('rotated', nowExpanded);
+    });
+
+    wrap.appendChild(toggleBtn);
+  }
+
+  return wrap;
+}
+
 export function renderSafeMarkdown(
   container: HTMLElement,
   markdownText: string,
@@ -464,35 +625,7 @@ export function renderSafeMarkdown(
       if (i < lines.length) i += 1; // skip closing fence
 
       const codeText = codeLines.join('\n');
-      const wrap = document.createElement('div');
-      wrap.className = 'md-code-wrap';
-
-      const head = document.createElement('div');
-      head.className = 'md-code-head';
-      const langBadge = document.createElement('span');
-      langBadge.className = 'md-code-lang';
-      langBadge.textContent = lang;
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'md-copy-btn';
-      copyBtn.textContent = '复制';
-      copyBtn.addEventListener('click', () => {
-        void navigator.clipboard?.writeText(codeText);
-        copyBtn.textContent = '已复制';
-        setTimeout(() => {
-          copyBtn.textContent = '复制';
-        }, 1200);
-      });
-      head.append(langBadge, copyBtn);
-
-      const pre = document.createElement('pre');
-      pre.className = 'md-code-pre';
-      const codeEl = document.createElement('code');
-      codeEl.textContent = codeText;
-      pre.appendChild(codeEl);
-
-      wrap.append(head, pre);
-      container.appendChild(wrap);
+      container.appendChild(createCodeBlockElement(lang, codeText));
       continue;
     }
 
@@ -840,6 +973,18 @@ export function renderSafeMarkdown(
       continue;
     }
     const rawPara = paraLines.join('\n');
+    const rawDumpMeta = !opts.nested ? classifyLongRawOutputParagraph(rawPara) : null;
+    if (rawDumpMeta) {
+      container.appendChild(
+        createCodeBlockElement(rawDumpMeta.lang, rawPara.trim(), {
+          softWrap: true,
+          metaLabel: rawDumpMeta.metaLabel,
+          collapsedByDefault: true,
+          isRawOutput: true,
+        }),
+      );
+      continue;
+    }
     const p = document.createElement('p');
     const verifyMatch = rawPara.match(VERIFY_PREFIX_RE);
     if (verifyMatch) {

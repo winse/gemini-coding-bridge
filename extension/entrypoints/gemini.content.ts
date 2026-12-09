@@ -24,8 +24,10 @@ import {
 } from '../src/adapter/sidebar-conversations';
 import {
   isLiveModelPageSupported,
+  normalizeGeminiPathname,
   watchSupportedModelPage,
 } from '../src/adapter/supported-pages';
+import { readGeminiUsageFromDocument } from '../src/adapter/usage-reader';
 import {
   findNewChatTriggerElement,
   mountConversationNavigationGuard,
@@ -36,6 +38,7 @@ import {
   ContentToBackgroundMessage,
   ModelPickerChangedMessage,
   NavGuardConfirmedMessage,
+  UsageObservedMessage,
 } from '../src/runtime-messages';
 
 export default defineContentScript({
@@ -106,6 +109,26 @@ export default defineContentScript({
     setInterval(emitModelPickerIfChanged, 1200);
     setTimeout(emitModelPickerIfChanged, 400);
 
+    let lastObservedUsageSig = '';
+    const emitUsageIfOnUsagePage = () => {
+      const normPath = normalizeGeminiPathname(window.location.pathname);
+      if (normPath !== '/usage' && !normPath.startsWith('/usage/')) return;
+      const res = readGeminiUsageFromDocument(document, window.location.href);
+      if (!res.ready || res.snapshot.status !== 'ok' || res.snapshot.items.length === 0) return;
+      const sig = JSON.stringify(
+        res.snapshot.items.map((item) => [item.id, item.remainingPercent, item.resetText]),
+      );
+      if (sig === lastObservedUsageSig) return;
+      lastObservedUsageSig = sig;
+      const uMsg: UsageObservedMessage = {
+        channel: 'gcb:usage-observed',
+        usage: res.snapshot,
+      };
+      chrome.runtime.sendMessage(uMsg).catch(() => {});
+    };
+    setInterval(emitUsageIfOnUsagePage, 2500);
+    setTimeout(emitUsageIfOnUsagePage, 900);
+
     adapter.observe((event) => {
       if (event.type === 'platform_blocked' || event.type === 'native_confirmation_pending') {
         inPageWorkbench.setStatusDot('warn');
@@ -159,6 +182,9 @@ export default defineContentScript({
                 window.location.href,
               );
               sendResponse({ ok: true, conversations, activeTitle });
+            } else if (msg.cmd === 'readUsage') {
+              const usageResult = readGeminiUsageFromDocument(document, window.location.href);
+              sendResponse({ ok: true, ...usageResult });
             } else if (
               msg.cmd === 'sidebarAction' &&
               typeof msg.conversationKey === 'string' &&

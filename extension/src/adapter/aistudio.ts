@@ -1,6 +1,7 @@
 import {
   extractAssistantDisplay,
   extractUserTurnBlockText,
+  isStandaloneGcbResultsJson,
   isStandaloneGcbV1Json,
   measureAssistantThoughtsLength,
   normalizeCodeBlockText,
@@ -323,7 +324,7 @@ function extractAIStudioAssistantGcbBlocks(el: HTMLElement, rawText: string): st
       for (const b of blocks) {
         if (b.closest('blockquote') || isInsideThoughts(b) || isHiddenWithinTurn(b, el)) continue;
         const code = normalizeCodeBlockText(b.textContent ?? '');
-        if (code && !seenExplicit.has(code)) {
+        if (code && !isStandaloneGcbResultsJson(code) && !seenExplicit.has(code)) {
           seenExplicit.add(code);
           gcbCodeBlocks.push(code);
         }
@@ -334,7 +335,9 @@ function extractAIStudioAssistantGcbBlocks(el: HTMLElement, rawText: string): st
     }
   }
   if (gcbCodeBlocks.length === 0 && rawText.includes('```')) {
-    gcbCodeBlocks.push(...extractRawGcbFences(rawText));
+    gcbCodeBlocks.push(
+      ...extractRawGcbFences(rawText).filter((block) => !isStandaloneGcbResultsJson(block)),
+    );
   }
   if (gcbCodeBlocks.length === 0) {
     const seen = new Set<string>();

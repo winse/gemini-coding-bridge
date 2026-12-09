@@ -579,10 +579,23 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(menu.textContent).toContain('置顶整个项目');
     expect(menu.textContent).toContain('标为未读');
     expect(menu.textContent).toContain('分享会话');
+    expect(menu.textContent).toContain('复制链接');
+    expect(menu.textContent).toContain('在新页面打开');
     expect(menu.textContent).toContain('添加到 Notebook');
     expect(menu.textContent).toContain('归档');
     expect(menu.textContent).toContain('删除');
 
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="wb-sidebar-menu-open-new-tab"]')!
+      .click();
+    expect(controller.switchConversation).toHaveBeenCalledWith({
+      platform: 'gemini',
+      conversationKey: 'conv:c0',
+      route: '/app/c0',
+      openInNewTab: true,
+    });
+
+    moreBtn.click();
     document.querySelector<HTMLButtonElement>('[data-testid="wb-sidebar-menu-pin"]')!.click();
     expect(root.querySelector('[data-testid="wb-sidebar-pinned-section"]')?.textContent).toContain(
       '工作台UI调整',
