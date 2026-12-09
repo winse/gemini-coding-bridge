@@ -4,6 +4,8 @@
 
 由 **Chrome MV3 扩展** 与轻量 **Rust Native Host** 组成，无需额外 API 费用或本地代理服务，在授权范围内完成从提需求到改代码、跑测试、审 Diff 与一键回滚的完整闭环。
 
+![Gemini Coding Bridge 工作台预览](./docs/assets/workbench-preview.png)
+
 ## 核心能力
 
 - **网页内嵌分屏工作台**：在 `gemini.google.com` 与 `aistudio.google.com` 页面一键呼出分屏，直接同步切换原生模型与 Thinking 等级，支持粘贴图片、历史行内重跑、后续消息排队与插队纠偏。
