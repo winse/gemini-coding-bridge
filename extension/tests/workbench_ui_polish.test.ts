@@ -421,6 +421,28 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     root.remove();
   });
 
+  it('5b. places setup and activity audit buttons inside the right control panel instead of the left footer', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const controller = makeController();
+    const ui = mountWorkbenchApp(root, controller);
+    ui.updateState(makeState({ hostConnected: true }));
+
+    const leftFooter = root.querySelector('.wb-left-footer')!;
+    expect(leftFooter.textContent).not.toContain('初始化配置');
+    expect(leftFooter.textContent).not.toContain('活动审计');
+
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-progress"]')!.click();
+    const toolsCard = root.querySelector<HTMLElement>('[data-testid="wb-system-tools-card"]')!;
+    expect(toolsCard).toBeTruthy();
+
+    toolsCard.querySelector<HTMLButtonElement>('[data-testid="wb-btn-open-setup"]')!.click();
+    toolsCard.querySelector<HTMLButtonElement>('[data-testid="wb-btn-open-activity"]')!.click();
+    expect(controller.openSetupPage).toHaveBeenCalledTimes(1);
+    expect(controller.openActivityPage).toHaveBeenCalledTimes(1);
+    root.remove();
+  });
+
   it('6a. resolves real conversation titles, formats relative time, groups by project, pins, and folds >6 items', () => {
     const now = 1_700_000_000_000;
     expect(formatRelativeTimeCompact(now - 20_000, now)).toBe('刚刚');

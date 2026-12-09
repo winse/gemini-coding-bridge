@@ -5233,7 +5233,7 @@ export function mountWorkbenchApp(
     } else {
       hostStatus.title = isHostConnected
         ? '本地 Rust Host 连接正常'
-        : '本地 Rust Host 未连接，请点击「初始化配置」检查';
+        : '本地 Rust Host 未连接，请在右侧「进度与交接」控制面板打开「初始化配置」';
     }
     const hostDot = el('span', 'wb-host-status-dot');
     hostDot.setAttribute('aria-hidden', 'true');
@@ -5245,12 +5245,6 @@ export function mountWorkbenchApp(
       hostStatus,
       el('span', 'wb-muted wb-host-version', state?.hostInfo ? `v${state.hostInfo.hostVersion}` : ''),
     );
-    const navRow = el('div', 'wb-row');
-    const setupNavBtn = el('button', 'wb-btn', '初始化配置');
-    setupNavBtn.addEventListener('click', () => void controller.openSetupPage());
-    const actNavBtn = el('button', 'wb-btn', '活动审计 ↗');
-    actNavBtn.addEventListener('click', () => void controller.openActivityPage());
-    navRow.append(setupNavBtn, actNavBtn);
     if (state?.account?.accountKey) {
       const acctLine = el('div', 'wb-account-db-line');
       acctLine.dataset.testid = 'wb-account-db-badge';
@@ -5260,9 +5254,9 @@ export function mountWorkbenchApp(
         el('span', 'wb-account-db-dot', ''),
         el('span', 'wb-account-db-text', acctName),
       );
-      leftFooter.append(acctLine, hostLine, navRow);
+      leftFooter.append(acctLine, hostLine);
     } else {
-      leftFooter.append(hostLine, navRow);
+      leftFooter.append(hostLine);
     }
     leftPane.replaceChildren(brandBar, sessList, leftFooter);
     rebuiltSessList = sessList;
@@ -7558,6 +7552,30 @@ export function mountWorkbenchApp(
         handoffCard.appendChild(el('pre', 'wb-pre', compactionText));
       }
       rBody.appendChild(handoffCard);
+
+      // System Setup & Activity Audit Console Card (moved out of left sidebar footer for a cleaner workbench)
+      const toolsCard = el('div', 'wb-fleet-card');
+      toolsCard.dataset.testid = 'wb-system-tools-card';
+      toolsCard.appendChild(el('strong', undefined, '系统配置与活动审计'));
+      toolsCard.appendChild(
+        el(
+          'div',
+          'wb-muted',
+          '管理本地 Rust Host 绑定配置、默认权限偏好，或打开全屏调用审计台查看历史日志与 Diff。',
+        ),
+      );
+      const toolsActions = el('div', 'wb-row');
+      const setupNavBtn = el('button', 'wb-btn', '初始化配置');
+      setupNavBtn.type = 'button';
+      setupNavBtn.dataset.testid = 'wb-btn-open-setup';
+      setupNavBtn.addEventListener('click', () => void controller.openSetupPage());
+      const actNavBtn = el('button', 'wb-btn', '活动审计 ↗');
+      actNavBtn.type = 'button';
+      actNavBtn.dataset.testid = 'wb-btn-open-activity';
+      actNavBtn.addEventListener('click', () => void controller.openActivityPage());
+      toolsActions.append(setupNavBtn, actNavBtn);
+      toolsCard.appendChild(toolsActions);
+      rBody.appendChild(toolsCard);
     }
 
     rightPane.appendChild(rBody);
