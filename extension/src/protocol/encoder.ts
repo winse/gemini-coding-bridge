@@ -1,4 +1,5 @@
 import { consumePendingLoopGuardNudge } from '../agent/loop-guard';
+import { buildTurnProtocolFooter } from './prompt';
 import {
   MAX_TURN_PAYLOAD_BYTES,
   PROTOCOL_VERSION,
@@ -38,15 +39,36 @@ export function encodeResultsEnvelope(params: {
   let envelope = buildEnvelope(candidateResults);
   let jsonStr = JSON.stringify(envelope);
 
-  if (utf8ByteLength(jsonStr) > MAX_TURN_PAYLOAD_BYTES) {
-    candidateResults = candidateResults.map((item) => compactSingleResult(item, 8192));
+  // Progressive per-item compaction: shrink only oversized items first so healthy sibling calls stay intact.
+  const fieldCharBudgets = [8192, 4096, 2048];
+  for (const charBudget of fieldCharBudgets) {
+    if (utf8ByteLength(jsonStr) <= MAX_TURN_PAYLOAD_BYTES) {
+      break;
+    }
+    candidateResults = candidateResults.map((item) => compactSingleResult(item, charBudget));
     envelope = buildEnvelope(candidateResults);
     jsonStr = JSON.stringify(envelope);
   }
 
-  if (utf8ByteLength(jsonStr) > MAX_TURN_PAYLOAD_BYTES) {
-    candidateResults = candidateResults.map((item) => ({
-      id: item.id,
+  // If still over budget, degrade ONLY the largest remaining result item at a time instead of wiping the whole batch.
+  while (utf8ByteLength(jsonStr) > MAX_TURN_PAYLOAD_BYTES) {
+    let largestIdx = -1;
+    let largestBytes = -1;
+    for (let i = 0; i < candidateResults.length; i++) {
+      const item = candidateResults[i]!;
+      if (!item.ok && item.error?.code === 'OUTPUT_LIMIT') continue;
+      const itemBytes = utf8ByteLength(JSON.stringify(item));
+      if (itemBytes > largestBytes) {
+        largestBytes = itemBytes;
+        largestIdx = i;
+      }
+    }
+    if (largestIdx === -1) {
+      break;
+    }
+    const target = candidateResults[largestIdx]!;
+    candidateResults[largestIdx] = {
+      id: target.id,
       ok: false,
       error: {
         code: 'OUTPUT_LIMIT',
@@ -54,7 +76,7 @@ export function encodeResultsEnvelope(params: {
           'Single-turn result payload exceeded 48 KiB budget; narrow line range or query filter',
         retryable: true,
       },
-    }));
+    };
     envelope = buildEnvelope(candidateResults);
     jsonStr = JSON.stringify(envelope);
   }
@@ -66,8 +88,12 @@ export function encodeResultsEnvelope(params: {
     jsonStr,
     '```',
     ...(nudge ? ['', nudge] : []),
-    `[下轮回显标识] v=${PROTOCOL_VERSION} | session="${params.session}" | request="${params.nextRequest}" | round=${params.nextRound}`,
-    '请在同一条回复末尾立即输出唯一 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并回显上述标识；切勿仅输出“接下来读取/修改…”等纯文本预告而不附带代码块。',
+    buildTurnProtocolFooter({
+      session: params.session,
+      request: params.nextRequest,
+      round: params.nextRound,
+      label: '下轮回显标识',
+    }),
   ].join('\n');
 
   return { formattedMessage, envelope };
