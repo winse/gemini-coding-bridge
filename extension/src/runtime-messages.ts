@@ -12,7 +12,6 @@ import {
   RetryLastTurnResult,
   SendReceipt,
 } from './adapter/types';
-import { GeminiUsageSnapshot } from './adapter/usage-reader';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import type { FileLockDecisionAction } from './agent/file-lock';
 import { HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
@@ -72,11 +71,6 @@ export interface ModelPickerSnapshot {
 export interface ModelPickerChangedMessage {
   channel: 'gcb:model-picker-changed';
   modelPicker: ModelPickerSnapshot;
-}
-
-export interface UsageObservedMessage {
-  channel: 'gcb:usage-observed';
-  usage: GeminiUsageSnapshot;
 }
 
 export interface ComposerImageAttachment {
@@ -165,7 +159,6 @@ export type BackgroundToContentMessage =
       targetSessionId?: string;
     }
   | { channel: 'gcb:content-cmd'; cmd: 'getSidebarConversations' }
-  | { channel: 'gcb:content-cmd'; cmd: 'readUsage' }
   | {
       channel: 'gcb:content-cmd';
       cmd: 'sidebarAction';
@@ -227,10 +220,6 @@ export interface BridgeDashboardState {
   recentSessions?: SessionThreadSummary[];
   /** Compact metadata snapshot of conversations visible in the native Gemini / AI Studio sidebar. */
   sidebarConversations?: NativeSidebarConversation[];
-  /** Latest cached Gemini usage limits snapshot scraped from https://gemini.google.com/usage. */
-  geminiUsage?: GeminiUsageSnapshot | null;
-  /** Whether a background refresh of Gemini usage limits is currently in progress. */
-  geminiUsageRefreshing?: boolean;
 }
 
 export type SidePanelActionPayload =
@@ -274,7 +263,6 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'requestCompaction' }
   | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
-  | { channel: 'gcb:ui-action'; action: 'refreshUsage' }
   | { channel: 'gcb:ui-action'; action: 'openUsagePage' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
   | { channel: 'gcb:ui-action'; action: 'pickFolderOnly' }
@@ -439,7 +427,6 @@ export type ContentCommandResponse =
   | ({ ok: true } & EditUserTurnResult)
   | { ok: true; retryResult: RetryLastTurnResult }
   | { ok: true; conversations: NativeSidebarConversation[]; activeTitle?: string | null }
-  | { ok: true; ready: boolean; snapshot: GeminiUsageSnapshot }
   | ({ ok: true } & NativeSidebarActionResult)
   | { ok: true }
   | { ok: false; error: string };

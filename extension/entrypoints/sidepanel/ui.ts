@@ -26,7 +26,6 @@ export interface SidePanelActions {
   openWorkbenchPage?(): Promise<void>;
   switchTask?(task: LiveTaskSummary): Promise<void>;
   checkConnection(): Promise<void>;
-  refreshUsage?(): Promise<void>;
   openUsagePage?(): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
@@ -68,7 +67,6 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
   let taskDraft = '';
   let uiError: string | null = null;
   let copyFeedback: string | null = null;
-  let localUsageRefreshing = false;
   let exportedJsonText: string | null = null;
   let elapsedTimerHandle: ReturnType<typeof setInterval> | null = null;
 
@@ -392,8 +390,8 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         cmdArea.style.fontFamily = 'var(--font-mono)';
         cmdArea.style.fontSize = '12px';
         cmdArea.dataset.testid = 'settings-agent-commands';
-        cmdArea.value = (state.preferences.agentAllowedCommands ?? []).join('\n');
-        cmdArea.placeholder = 'git status --short\nmvn.cmd test';
+        cmdArea.value = (state.preferences.agentAllowedCommands ?? []).join('\r\n');
+        cmdArea.placeholder = 'git status --short\r\nmvn.cmd test';
         cmdArea.addEventListener('change', () => {
           const parsed = cmdArea.value
             .split(/[\r\n,]+/)
@@ -570,23 +568,6 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     }
 
     const usageCard = renderUsageCard({
-      usage: state.geminiUsage ?? null,
-      refreshing: localUsageRefreshing || Boolean(state.geminiUsageRefreshing),
-      onRefresh: actions.refreshUsage
-        ? () => {
-            if (localUsageRefreshing || state?.geminiUsageRefreshing) return;
-            localUsageRefreshing = true;
-            render();
-            void runAction(async () => {
-              try {
-                await actions.refreshUsage!();
-              } finally {
-                localUsageRefreshing = false;
-                render();
-              }
-            });
-          }
-        : undefined,
       onOpenUsagePage: actions.openUsagePage
         ? () => {
             void runAction(() => actions.openUsagePage!());
@@ -1081,7 +1062,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         const filesBox = el(
           'pre',
           'gcb-code-preview',
-          cp.modifiedFiles.map((p) => `M  ${p}`).join('\n'),
+          cp.modifiedFiles.map((p) => `M  ${p}`).join('\r\n'),
         );
         filesBox.dataset.testid = 'modified-files-list';
         drawer.appendChild(filesBox);

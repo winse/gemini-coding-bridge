@@ -583,6 +583,11 @@ async fn isolates_parallel_edits_in_git_worktree_and_applies_patch_with_parent_r
         .output()
         .unwrap();
     StdCommand::new("git")
+        .args(["config", "core.autocrlf", "false"])
+        .current_dir(ws_dir.path())
+        .output()
+        .unwrap();
+    StdCommand::new("git")
         .args(["config", "user.email", "test@example.com"])
         .current_dir(ws_dir.path())
         .output()

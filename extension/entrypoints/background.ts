@@ -41,7 +41,6 @@ import {
   InPageWorkbenchMode,
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
-  UsageObservedMessage,
 } from '../src/runtime-messages';
 import {
   deriveAggregateBadge,
@@ -1106,15 +1105,7 @@ export default defineBackground({
     let lastRecentCacheSig = '';
     const cachedSidebarByTab = new Map<number, NativeSidebarConversation[]>();
     const backfilledTitleCache = new Map<string, string>();
-    const usageService = new GeminiUsageService({
-      sendTopFrameContentCmd,
-      activateTabAndWindow,
-      onStateChanged: () => {
-        if (uiPorts.size > 0) {
-          void broadcastDashboardState();
-        }
-      },
-    });
+    const usageService = new GeminiUsageService({ activateTabAndWindow });
 
     function probeReady(tabId: number, platform: WebModelPlatform, timeoutMs = 15_000): Promise<void> {
       const probe = new TabMessagingAdapter();
@@ -1152,7 +1143,7 @@ export default defineBackground({
     }
 
     async function resolveModelTabById(tabId: number): Promise<ModelTabRef | null> {
-      if (workerAdaptersByTabId.has(tabId) || usageService.isProbeTab(tabId)) return null;
+      if (workerAdaptersByTabId.has(tabId)) return null;
       const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
       if (!tabInfo || typeof tabInfo.id !== 'number') return null;
       const platform = detectPlatformFromUrl(tabInfo.url);
@@ -1163,7 +1154,7 @@ export default defineBackground({
     async function resolveActiveModelTabAnyPlatform(): Promise<ModelTabRef | null> {
       const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
       for (const t of activeTabs) {
-        if (typeof t.id !== 'number' || workerAdaptersByTabId.has(t.id) || usageService.isProbeTab(t.id)) {
+        if (typeof t.id !== 'number' || workerAdaptersByTabId.has(t.id)) {
           continue;
         }
         const p = detectPlatformFromUrl(t.url);
@@ -1179,7 +1170,6 @@ export default defineBackground({
       const isEligible = (id: number | undefined): id is number =>
         typeof id === 'number' &&
         !workerAdaptersByTabId.has(id) &&
-        !usageService.isProbeTab(id) &&
         (!opts?.preferIdle || !sessionManager.isTabRunning(id));
 
       const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
@@ -1612,9 +1602,6 @@ export default defineBackground({
       .catch(() => undefined);
 
     chrome.tabs.onRemoved?.addListener((closedTabId) => {
-      if (usageService.handleTabRemoved(closedTabId)) {
-        return;
-      }
       const wasWorker = workerAdaptersByTabId.delete(closedTabId);
       const ownerTabId = workerOwnerByTabId.get(closedTabId);
       workerOwnerByTabId.delete(closedTabId);
@@ -1653,7 +1640,7 @@ export default defineBackground({
     });
 
     chrome.tabs.onUpdated?.addListener((updatedTabId, changeInfo) => {
-      if (workerAdaptersByTabId.has(updatedTabId) || usageService.isProbeTab(updatedTabId)) {
+      if (workerAdaptersByTabId.has(updatedTabId)) {
         return;
       }
       if (changeInfo.status === 'complete') {
@@ -1683,11 +1670,7 @@ export default defineBackground({
     });
 
     chrome.tabs.onActivated?.addListener((activeInfo) => {
-      if (
-        uiPorts.size === 0 ||
-        workerAdaptersByTabId.has(activeInfo.tabId) ||
-        usageService.isProbeTab(activeInfo.tabId)
-      ) {
+      if (uiPorts.size === 0 || workerAdaptersByTabId.has(activeInfo.tabId)) {
         return;
       }
       void chrome.tabs
@@ -1861,8 +1844,6 @@ export default defineBackground({
         activeTasks,
         recentSessions,
         ...(sidebarConversations ? { sidebarConversations } : {}),
-        geminiUsage: usageService.getSnapshot(),
-        geminiUsageRefreshing: usageService.isRefreshing(),
       };
     }
 
@@ -1999,15 +1980,6 @@ export default defineBackground({
       if (!raw || typeof raw !== 'object') return false;
       const channel = (raw as { channel?: string }).channel;
 
-      if (channel === 'gcb:usage-observed') {
-        if (!isTrustedGeminiTabSender(sender)) {
-          return false;
-        }
-        const uMsg = raw as UsageObservedMessage;
-        void usageService.recordObservedUsage(uMsg.usage);
-        return false;
-      }
-
       if (channel === 'gcb:adapter-event') {
         const senderPlatform = detectTrustedModelPlatform(sender);
         if (!senderPlatform || !isTrustedModelTabSender(sender)) {
@@ -2015,9 +1987,6 @@ export default defineBackground({
         }
         const msg = raw as ContentToBackgroundMessage;
         const tabId = sender.tab.id;
-        if (usageService.isProbeTab(tabId)) {
-          return false;
-        }
         const workerTarget = workerAdaptersByTabId.get(tabId);
         if (workerTarget) {
           workerTarget.dispatchFromTrustedTab(tabId, sender.documentId, msg.event, senderPlatform);
@@ -2381,11 +2350,6 @@ export default defineBackground({
               case 'checkConnection': {
                 await refreshHostConnection();
                 sendResponse({ ok: true, state: await stateFor() });
-                break;
-              }
-              case 'refreshUsage': {
-                const usage = await usageService.refresh();
-                sendResponse({ ok: true, usage, state: await stateFor() });
                 break;
               }
               case 'openUsagePage': {
