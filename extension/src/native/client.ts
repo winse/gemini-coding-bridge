@@ -1,6 +1,10 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
 import { PROTOCOL_VERSION, ToolName } from '../protocol/schemas';
+import type { TaskCheckpoint } from '../storage/indexeddb';
 import { NativeTransport } from './transport';
+
+/** Code points per `history.put` / `history.get` chunk (must stay below the 256 KiB frame cap). */
+export const HISTORY_CHUNK_CHARS = 32_000;
 
 export type PermissionMode = 'ask' | 'edit' | 'agent';
 
@@ -229,6 +233,130 @@ export class NativeHostClient implements ToolClient {
 
   async setProjects(projects: unknown[]): Promise<void> {
     await this.transport.request('projects.set', { projects }, 10_000);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Durable per-Google-account conversation history (host `accounts/<accountKey>/` database).
+  // Native Messaging frames are capped at 256 KiB, so documents travel in ordered chunks.
+  // ---------------------------------------------------------------------------------------------
+
+  async listHistoryAccounts(): Promise<
+    Array<{
+      accountKey: string;
+      label: string;
+      sessionCount: number;
+      lastSeenAtMs: number;
+      latestUpdatedAtMs: number;
+    }>
+  > {
+    const res = await this.transport.request('history.accounts', {}, 10_000);
+    return Array.isArray(res.accounts)
+      ? (res.accounts as Array<{
+          accountKey: string;
+          label: string;
+          sessionCount: number;
+          lastSeenAtMs: number;
+          latestUpdatedAtMs: number;
+        }>)
+      : [];
+  }
+
+  async listHistory(accountKey: string): Promise<{
+    exists: boolean;
+    label?: string;
+    items: Array<{
+      sessionId: string;
+      updatedAtMs: number;
+      platform?: string;
+      conversationKey?: string;
+      title?: string;
+      projectName?: string;
+      round?: number;
+      state?: string;
+      messageCount?: number;
+      logCount?: number;
+      bytes?: number;
+    }>;
+    total: number;
+    truncated: boolean;
+  }> {
+    const res = await this.transport.request('history.list', { accountKey }, 15_000);
+    return {
+      exists: res.exists === true,
+      ...(typeof res.label === 'string' && res.label ? { label: res.label } : {}),
+      items: Array.isArray(res.items)
+        ? (res.items as Array<{ sessionId: string; updatedAtMs: number }>).filter(
+            (i) => i && typeof i.sessionId === 'string' && typeof i.updatedAtMs === 'number',
+          )
+        : [],
+      total: typeof res.total === 'number' ? res.total : 0,
+      truncated: res.truncated === true,
+    };
+  }
+
+  /** Downloads one stored checkpoint (all chunks); `null` when absent. Retries once if it changed mid-download. */
+  async getHistory<T = TaskCheckpoint>(accountKey: string, sessionId: string): Promise<T | null> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let offset = 0;
+      let etag: string | null = null;
+      let text = '';
+      let changed = false;
+      for (;;) {
+        const res = await this.transport.request(
+          'history.get',
+          { accountKey, sessionId, offset },
+          20_000,
+        );
+        if (res.exists !== true) return null;
+        const chunkEtag = typeof res.etag === 'string' ? res.etag : '';
+        if (etag !== null && chunkEtag !== etag) {
+          changed = true;
+          break;
+        }
+        etag = chunkEtag;
+        const data = typeof res.data === 'string' ? res.data : '';
+        text += data;
+        offset += Array.from(data).length;
+        if (res.done === true || data.length === 0) break;
+      }
+      if (changed) continue;
+      try {
+        return JSON.parse(text) as T;
+      } catch {
+        if (attempt === 1) throw new Error(`history.get returned corrupt JSON for ${sessionId}`);
+      }
+    }
+    return null;
+  }
+
+  async putHistory(params: {
+    accountKey: string;
+    accountLabel?: string;
+    sessionId: string;
+    json: string;
+  }): Promise<void> {
+    const chars = Array.from(params.json);
+    const total = Math.max(1, Math.ceil(chars.length / HISTORY_CHUNK_CHARS));
+    const uploadId = `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    for (let i = 0; i < total; i += 1) {
+      await this.transport.request(
+        'history.put',
+        {
+          accountKey: params.accountKey,
+          ...(params.accountLabel ? { accountLabel: params.accountLabel } : {}),
+          sessionId: params.sessionId,
+          uploadId,
+          index: i,
+          count: total,
+          data: chars.slice(i * HISTORY_CHUNK_CHARS, (i + 1) * HISTORY_CHUNK_CHARS).join(''),
+        },
+        20_000,
+      );
+    }
+  }
+
+  async deleteHistory(accountKey: string, sessionId: string): Promise<void> {
+    await this.transport.request('history.delete', { accountKey, sessionId }, 10_000);
   }
 
   async revokeWorkspace(workspaceId: string): Promise<void> {

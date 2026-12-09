@@ -31,6 +31,7 @@ import {
   findNewChatTriggerElement,
   mountConversationNavigationGuard,
 } from '../src/inpage/navigation-guard';
+import { readAccountIdentity } from '../src/adapter/account';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import {
   BackgroundToContentMessage,
@@ -224,6 +225,8 @@ export default defineContentScript({
               }
               const mode = inPageWorkbench.setMode(msg.mode);
               sendResponse({ ok: true, mode });
+            } else if (msg.cmd === 'getAccountIdentity') {
+              sendResponse({ ok: true, identity: readAccountIdentity(document, window.location.href) });
             } else if (msg.cmd === 'getWorkbenchMode') {
               sendResponse({ ok: true, mode: inPageWorkbench.getMode() });
             } else if (msg.cmd === 'suppressLauncher') {

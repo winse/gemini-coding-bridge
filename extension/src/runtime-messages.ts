@@ -2,6 +2,7 @@ import {
   NativeSidebarActionKind,
   NativeSidebarActionResult,
 } from './adapter/sidebar-conversations';
+import type { AccountIdentity } from './adapter/account';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -100,6 +101,7 @@ export type BackgroundToContentMessage =
       mode: InPageWorkbenchMode | 'toggle' | 'open';
     }
   | { channel: 'gcb:content-cmd'; cmd: 'getWorkbenchMode' }
+  | { channel: 'gcb:content-cmd'; cmd: 'getAccountIdentity' }
   | { channel: 'gcb:content-cmd'; cmd: 'suppressLauncher'; suppressed: boolean }
   | {
       channel: 'gcb:content-cmd';
@@ -171,6 +173,7 @@ export type BackgroundToContentMessage =
 export interface LiveTaskSummary {
   tabId: number;
   sessionId: string;
+  accountKey?: string;
   platform: WebModelPlatform;
   conversationKey: string;
   route?: string;
@@ -213,6 +216,8 @@ export interface BridgeDashboardState {
     boundToCurrentTab?: boolean;
   } | null;
   inPageWorkbenchMode?: InPageWorkbenchMode;
+  /** Google account whose durable history database backs this view (per-account sessions). */
+  account?: AccountIdentity | null;
   checkpoint: TaskCheckpoint | null;
   /** Live in-memory task sessions currently running or needing attention across all open tabs. */
   activeTasks?: LiveTaskSummary[];

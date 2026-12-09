@@ -9,7 +9,7 @@ export default defineConfig({
   outDir: '.output',
   manifest: {
     name: 'Gemini Coding Bridge',
-    version: '0.1.3',
+    version: '0.2.0',
     description: 'Local coding workbench for Gemini Web & Google AI Studio via Rust Native Host',
     minimum_chrome_version: '116',
     permissions: ['nativeMessaging', 'storage', 'sidePanel'],

@@ -4576,6 +4576,8 @@ export function mountWorkbenchApp(
           hostConnected: Boolean(state?.hostConnected),
           hostError: state?.hostError ?? null,
           hostVersion: state?.hostInfo?.hostVersion ?? null,
+          accountKey: state?.account?.accountKey ?? null,
+          accountLabel: state?.account?.label ?? null,
         },
         (key, val) => (key === 'updatedAtMs' || key === 'latestUpdatedAtMs' ? undefined : val),
       );
@@ -5249,7 +5251,19 @@ export function mountWorkbenchApp(
     const actNavBtn = el('button', 'wb-btn', '活动审计 ↗');
     actNavBtn.addEventListener('click', () => void controller.openActivityPage());
     navRow.append(setupNavBtn, actNavBtn);
-    leftFooter.append(hostLine, navRow);
+    if (state?.account?.accountKey) {
+      const acctLine = el('div', 'wb-account-db-line');
+      acctLine.dataset.testid = 'wb-account-db-badge';
+      acctLine.title = `当前账号独立历史库：accounts/${state.account.accountKey}/（自动持久备份到本地 Host）`;
+      const acctName = state.account.email ?? state.account.label;
+      acctLine.append(
+        el('span', 'wb-account-db-dot', ''),
+        el('span', 'wb-account-db-text', acctName),
+      );
+      leftFooter.append(acctLine, hostLine, navRow);
+    } else {
+      leftFooter.append(hostLine, navRow);
+    }
     leftPane.replaceChildren(brandBar, sessList, leftFooter);
     rebuiltSessList = sessList;
     lastLeftPaneSignature = leftPaneSignature;

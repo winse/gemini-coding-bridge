@@ -928,11 +928,12 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
     return parts.join(';');
   }
 
-  listLiveTaskSummaries(): LiveTaskSummary[] {
+  listLiveTaskSummaries(accountKey?: string | null): LiveTaskSummary[] {
     const items: LiveTaskSummary[] = [];
     for (const slot of this.slotsByTabId.values()) {
       const cp = slot.runtime.getCheckpoint();
       if (!cp) continue;
+      if (accountKey && cp.accountKey && cp.accountKey !== accountKey) continue;
       const isRunning = isActiveAgentState(cp.state) || cp.state === 'STOPPING';
       const needsAttention = isAttentionPausedCheckpoint(cp);
       if (!isRunning && !needsAttention) continue;
@@ -944,6 +945,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
       items.push({
         tabId: slot.tabId,
         sessionId: cp.sessionId,
+        ...(cp.accountKey ? { accountKey: cp.accountKey } : {}),
         platform: cp.platform ?? slot.platform,
         conversationKey: cp.binding.conversationKey,
         route: cp.binding.route,
@@ -985,6 +987,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
   mergeLiveSlotsIntoRecentSessions(
     persistedCheckpoints: readonly TaskCheckpoint[],
     maxCount = 50,
+    accountKey?: string | null,
   ): SessionThreadSummary[] {
     const base = summarizeRecentSessions(persistedCheckpoints, maxCount);
     const byKey = new Map<string, SessionThreadSummary>();
@@ -1007,6 +1010,8 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
       if (!convKey || convKey === 'conv:new') continue;
       const key = `${platform}::${convKey}`;
       const existing = byKey.get(key);
+      // Never surface another Google account's live conversation in this account's list.
+      if (accountKey && cp.accountKey && cp.accountKey !== accountKey) continue;
       const liveTitle = extractFallbackTitle(cp) ?? existing?.title;
       const pendingApproval = Boolean(cp.pendingApproval) || cp.state === 'APPROVAL';
       const pendingFileLock = Boolean(cp.pendingFileLock);

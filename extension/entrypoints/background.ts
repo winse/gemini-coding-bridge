@@ -1,4 +1,10 @@
 import { defineBackground } from 'wxt/sandbox';
+import {
+  AccountIdentity,
+  accountIndexFromUrl,
+  buildAccountLabel,
+  fallbackAccountKey,
+} from '../src/adapter/account';
 import { deriveAIStudioConversationKey } from '../src/adapter/aistudio';
 import { deriveConversationKey } from '../src/adapter/reader';
 import {
@@ -47,6 +53,7 @@ import {
   deriveBadgeForCheckpoint,
   isAutoSendingCheckpoint,
 } from '../src/sidepanel/feedback-model';
+import { HostMirroredCheckpointStore } from '../src/storage/host-mirror-store';
 import { IndexedDbCheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 import { SessionThreadSummary, summarizeRecentSessions } from '../src/storage/history-sync';
 import { loadPreferences, savePreferences, WebModelPlatform } from '../src/storage/preferences';
@@ -808,8 +815,160 @@ export default defineBackground({
 
     const transport = new NativeTransport();
     const hostClient = new NativeHostClient(transport);
-    // Single shared IndexedDB database (`gcb_agent_db_v1`) used across ALL concurrent tabs/tasks!
-    const store = new IndexedDbCheckpointStore();
+    // IndexedDB (`gcb_agent_db_v1`) is the fast local working cache; every checkpoint is mirrored
+    // to a durable per-Google-account database on the local Rust Host (`accounts/<accountKey>/`).
+    const ACCOUNT_INDEX_MAP_STORAGE_KEY = 'gcb_account_index_map_v1';
+    const tabAccountCache = new Map<number, { urlIndex: number; identity: AccountIdentity }>();
+    const urlIndexAccountCache = new Map<number, AccountIdentity>();
+    let urlIndexMapLoaded = false;
+    let urlIndexMapLoadPromise: Promise<void> | null = null;
+
+    const ensureUrlIndexMapLoaded = (): Promise<void> => {
+      if (urlIndexMapLoaded) return Promise.resolve();
+      if (urlIndexMapLoadPromise) return urlIndexMapLoadPromise;
+      urlIndexMapLoadPromise = (async () => {
+        try {
+          if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+            const data = await chrome.storage.local.get(ACCOUNT_INDEX_MAP_STORAGE_KEY);
+            const raw = data?.[ACCOUNT_INDEX_MAP_STORAGE_KEY];
+            if (raw && typeof raw === 'object') {
+              for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+                const idx = Number(k);
+                if (!Number.isInteger(idx) || idx < 0 || !v || typeof v !== 'object') continue;
+                const rec = v as Partial<AccountIdentity>;
+                if (typeof rec.accountKey === 'string' && rec.accountKey && rec.source === 'dom') {
+                  urlIndexAccountCache.set(idx, {
+                    accountKey: rec.accountKey,
+                    ...(typeof rec.email === 'string' ? { email: rec.email } : {}),
+                    ...(typeof rec.displayName === 'string'
+                      ? { displayName: rec.displayName }
+                      : {}),
+                    label: typeof rec.label === 'string' ? rec.label : rec.accountKey,
+                    source: 'dom',
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          // ignore storage errors
+        } finally {
+          urlIndexMapLoaded = true;
+        }
+      })();
+      return urlIndexMapLoadPromise;
+    };
+
+    const persistUrlIndexAccountCache = (): void => {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+          const obj: Record<string, AccountIdentity> = {};
+          for (const [idx, id] of urlIndexAccountCache.entries()) {
+            if (id.source === 'dom') {
+              obj[String(idx)] = id;
+            }
+          }
+          void Promise.resolve(
+            chrome.storage.local.set({ [ACCOUNT_INDEX_MAP_STORAGE_KEY]: obj }),
+          ).catch(() => undefined);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const resolveTabAccount = async (
+      tabId: number,
+      opts?: { waitForEmail?: boolean },
+    ): Promise<AccountIdentity | null> => {
+      await ensureUrlIndexMapLoaded();
+      const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+      const tabUrl = tabInfo?.url ?? '';
+      const urlIndex = tabUrl ? accountIndexFromUrl(tabUrl) : 0;
+
+      const probe = async (): Promise<AccountIdentity | null> => {
+        const resp = await sendTopFrameContentCmd<{
+          ok: boolean;
+          identity?: AccountIdentity;
+        }>(tabId, { channel: 'gcb:content-cmd', cmd: 'getAccountIdentity' }).catch(() => null);
+        return resp?.ok && resp.identity?.accountKey ? resp.identity : null;
+      };
+
+      let identity = await probe();
+      if (opts?.waitForEmail && (!identity || identity.source !== 'dom')) {
+        for (const delayMs of [250, 450, 700]) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          const retry = await probe();
+          if (retry) {
+            identity = retry;
+            if (retry.source === 'dom') break;
+          }
+        }
+      }
+
+      if (identity && identity.source === 'dom') {
+        tabAccountCache.set(tabId, { urlIndex, identity });
+        if (urlIndexAccountCache.get(urlIndex)?.accountKey !== identity.accountKey) {
+          urlIndexAccountCache.set(urlIndex, identity);
+          persistUrlIndexAccountCache();
+        }
+        return identity;
+      }
+
+      const prevTab = tabAccountCache.get(tabId);
+      if (prevTab && prevTab.urlIndex === urlIndex && prevTab.identity.source === 'dom') {
+        return prevTab.identity;
+      }
+
+      const cachedByIndex = urlIndexAccountCache.get(urlIndex);
+      if (cachedByIndex && cachedByIndex.source === 'dom') {
+        tabAccountCache.set(tabId, { urlIndex, identity: cachedByIndex });
+        return cachedByIndex;
+      }
+
+      if (identity) {
+        tabAccountCache.set(tabId, { urlIndex, identity });
+        return identity;
+      }
+
+      if (tabUrl && detectPlatformFromUrl(tabUrl)) {
+        const synth: AccountIdentity = {
+          accountKey: fallbackAccountKey(tabUrl),
+          label: buildAccountLabel(undefined, undefined, tabUrl),
+          source: 'url-index',
+        };
+        tabAccountCache.set(tabId, { urlIndex, identity: synth });
+        return synth;
+      }
+
+      return null;
+    };
+
+    const localStore = new IndexedDbCheckpointStore();
+    const store = new HostMirroredCheckpointStore(localStore, hostClient, {
+      resolveAccount: async (cp) => {
+        if (cp.accountKey) {
+          return { accountKey: cp.accountKey };
+        }
+        const tabId = cp.binding?.tabId;
+        if (typeof tabId === 'number') {
+          const acct = await resolveTabAccount(tabId).catch(() => null);
+          if (acct) {
+            return { accountKey: acct.accountKey, label: acct.label, source: acct.source };
+          }
+        }
+        return null;
+      },
+      onRestored: (_accountKey, restored) => {
+        if (restored > 0) {
+          recentSessionsDirty = true;
+          void broadcastDashboardState();
+        }
+      },
+    });
+    chrome.runtime.onSuspend?.addListener(() => {
+      void store.flushPending();
+    });
     const mcpCatalog = new McpCatalogRegistry();
 
     // Registry of background subagent worker tabs (`tabId -> TabMessagingAdapter`)
@@ -1418,7 +1577,26 @@ export default defineBackground({
       }
     }
 
-    async function getRecentSessionsCached(): Promise<SessionThreadSummary[]> {
+    async function ensureAccountHydrated(
+      tabId: number,
+      opts?: { waitForEmail?: boolean; force?: boolean },
+    ): Promise<AccountIdentity | null> {
+      const acct = await resolveTabAccount(tabId, { waitForEmail: opts?.waitForEmail }).catch(
+        () => null,
+      );
+      if (!acct) return null;
+      await store
+        .hydrateAccount(
+          { accountKey: acct.accountKey, label: acct.label, source: acct.source },
+          { force: opts?.force },
+        )
+        .catch(() => undefined);
+      return acct;
+    }
+
+    async function getRecentSessionsCached(
+      accountKey?: string | null,
+    ): Promise<SessionThreadSummary[]> {
       const sig = sessionManager.buildLiveStateSignature();
       if (recentSessionsDirty || sig !== lastRecentCacheSig) {
         try {
@@ -1429,7 +1607,10 @@ export default defineBackground({
           // Keep last good persisted list on transient IDB error
         }
       }
-      return sessionManager.mergeLiveSlotsIntoRecentSessions(cachedPersistedCheckpoints, 50);
+      const scoped = accountKey
+        ? cachedPersistedCheckpoints.filter((cp) => !cp.accountKey || cp.accountKey === accountKey)
+        : cachedPersistedCheckpoints;
+      return sessionManager.mergeLiveSlotsIntoRecentSessions(scoped, 50, accountKey);
     }
 
     async function syncTabConversationHistory(
@@ -1482,6 +1663,10 @@ export default defineBackground({
           return slot.runtime.getCheckpoint();
         }
 
+        // Hydrate this Google account's durable Host DB BEFORE DOM reconciliation so a wiped
+        // IndexedDB is restored with full messages, modifiedFiles, and activity logs.
+        const tabAccount = await ensureAccountHydrated(resolved.tabId, { waitForEmail: true });
+
         let transcript: ConversationTranscript | null = null;
         if (snap.conversationKey !== 'conv:new') {
           const trResp = await sendTopFrameContentCmd<{
@@ -1514,6 +1699,7 @@ export default defineBackground({
           route: snap.route,
           conversationTitle: snap.conversationTitle ?? null,
           workspaceId: wsId,
+          ...(tabAccount ? { accountKey: tabAccount.accountKey } : {}),
           projectName: wsName,
           os: hostInfo?.os ?? 'windows',
           mode: prefs.mode,
@@ -1578,6 +1764,42 @@ export default defineBackground({
         }
         hostConnected = true;
         hostError = null;
+        // Re-hydrate connected tabs' per-account Host DBs and flush any queued offline uploads.
+        const tabIdsToHydrate = new Set<number>();
+        for (const h of portHostTabs.values()) tabIdsToHydrate.add(h.tabId);
+        for (const s of sessionManager.getAllSlots()) tabIdsToHydrate.add(s.tabId);
+        if (sidePanelFocusTabId !== null) tabIdsToHydrate.add(sidePanelFocusTabId);
+        for (const focusedId of standaloneTabFocus.values()) tabIdsToHydrate.add(focusedId);
+        if (tabIdsToHydrate.size > 0) {
+          let restoredAny = false;
+          await Promise.all(
+            Array.from(tabIdsToHydrate).map(async (tid) => {
+              const acct = await resolveTabAccount(tid).catch(() => null);
+              if (!acct) return;
+              const res = await store
+                .hydrateAccount(
+                  { accountKey: acct.accountKey, label: acct.label, source: acct.source },
+                  { force: true },
+                )
+                .catch(() => null);
+              if (res && res.restored > 0) {
+                restoredAny = true;
+                if (!sessionManager.isTabRunning(tid)) {
+                  const ref = await resolveModelTabById(tid);
+                  if (ref) {
+                    await syncTabConversationHistory(ref, { retryIfEmpty: false }).catch(
+                      () => undefined,
+                    );
+                  }
+                }
+              }
+            }),
+          );
+          if (restoredAny) {
+            recentSessionsDirty = true;
+          }
+        }
+        void store.flushPending();
       } catch (err) {
         hostConnected = false;
         hostInfo = null;
@@ -1629,6 +1851,7 @@ export default defineBackground({
         deferredSyncTimers.delete(closedTabId);
       }
       cachedSidebarByTab.delete(closedTabId);
+      tabAccountCache.delete(closedTabId);
 
       void sessionManager.handleTabClosed(closedTabId).then((hadSlot) => {
         if (hadSlot) {
@@ -1706,8 +1929,17 @@ export default defineBackground({
       let activeTabGemini: BridgeDashboardState['activeTabGemini'] = null;
       let inPageWorkbenchMode: InPageWorkbenchMode | undefined;
       let sidebarConversations: NativeSidebarConversation[] | undefined;
+      let account: AccountIdentity | null = null;
 
       if (target) {
+        account = await resolveTabAccount(target.tabId).catch(() => null);
+        if (account && hostConnected) {
+          void store.hydrateAccount({
+            accountKey: account.accountKey,
+            label: account.label,
+            source: account.source,
+          });
+        }
         try {
           const resp = await sendTopFrameContentCmd<{
             ok: boolean;
@@ -1824,8 +2056,8 @@ export default defineBackground({
           : {}),
       };
 
-      const recentSessions = await getRecentSessionsCached();
-      const activeTasks = sessionManager.listLiveTaskSummaries();
+      const recentSessions = await getRecentSessionsCached(account?.accountKey);
+      const activeTasks = sessionManager.listLiveTaskSummaries(account?.accountKey);
       backfillMatchedNativeTitles(sidebarConversations, recentSessions, cp, activeTabGemini);
 
       return {
@@ -1840,6 +2072,7 @@ export default defineBackground({
         mcpImportCandidates,
         activeTabGemini,
         inPageWorkbenchMode,
+        account,
         checkpoint: cp,
         activeTasks,
         recentSessions,
@@ -2192,9 +2425,11 @@ export default defineBackground({
                 recordClientFocus(sender, targetTabId);
 
                 if (prevCp && wsId && handoff) {
+                  const failoverAccount = await resolveTabAccount(targetTabId).catch(() => null);
                   await newSlot.runtime.startTask({
                     tabId: targetTabId,
                     workspaceId: wsId,
+                    ...(failoverAccount ? { accountKey: failoverAccount.accountKey } : {}),
                     userTask: handoff,
                     mode: prevCp.mode ?? prefs.mode,
                     approvalPolicy: prevCp.approvalPolicy ?? prefs.approvalPolicy,
@@ -3070,9 +3305,11 @@ export default defineBackground({
 
                 if (!continuedExisting) {
                   slot.suppressedAutoSyncKey = null;
+                  const startAccount = await resolveTabAccount(targetTabId).catch(() => null);
                   await slot.runtime.startTask({
                     tabId: targetTabId,
                     workspaceId: wsId,
+                    ...(startAccount ? { accountKey: startAccount.accountKey } : {}),
                     ...projMetaForStart,
                     userTask: msg.userTask,
                     mode: prefs.mode,
@@ -3527,6 +3764,7 @@ export default defineBackground({
                     workspaces.find((w) => w.workspaceId === wsId)?.name ??
                     workspaces[0]?.name ??
                     '当前项目';
+                  const destAccount = await resolveTabAccount(targetTabId).catch(() => null);
                   const synced = await destSlot.runtime.syncConversationHistory({
                     platform: targetPlatform,
                     conversationKey: targetConvKey,
@@ -3534,6 +3772,7 @@ export default defineBackground({
                     documentId: currentDocId,
                     route: msg.route,
                     workspaceId: wsId,
+                    ...(destAccount ? { accountKey: destAccount.accountKey } : {}),
                     projectName: wsName,
                     os: hostInfo?.os ?? 'windows',
                     mode: prefs.mode,

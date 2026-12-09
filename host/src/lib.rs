@@ -1,5 +1,6 @@
 pub mod error;
 pub mod filesystem;
+pub mod history;
 pub mod jobs;
 pub mod journal;
 pub mod leases;

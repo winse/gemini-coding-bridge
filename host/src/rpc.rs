@@ -5,6 +5,7 @@ use crate::filesystem::read::{
     execute_list_files, execute_project_info, execute_read_files, execute_search,
 };
 use crate::filesystem::safe_path::resolve_workspace_path;
+use crate::history::AccountHistoryStore;
 use crate::jobs::{
     parse_and_validate_command, JobFilterOptions, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS,
     SHELL_RETURN_BUDGET_BYTES,
@@ -52,6 +53,7 @@ struct HostInner {
     policy: Mutex<PolicyEngine>,
     journal: Mutex<OperationJournal>,
     snapshots: SnapshotStore,
+    history: AccountHistoryStore,
     leases: Mutex<PathLeaseRegistry>,
     worktrees: RwLock<HashMap<String, WorktreeRecord>>,
     jobs: JobManager,
@@ -71,6 +73,7 @@ impl HostServer {
         let workspaces = WorkspaceRegistry::load(&data_dir)?;
         let journal = OperationJournal::load(&data_dir)?;
         let snapshots = SnapshotStore::new(&data_dir)?;
+        let history = AccountHistoryStore::new(data_dir.join("accounts"));
         let mcp = McpHubManager::new(data_dir.clone())?;
         let output_filter = OutputFilterManager::new(data_dir.clone());
         Ok(Self {
@@ -80,6 +83,7 @@ impl HostServer {
                 policy: Mutex::new(PolicyEngine::new()),
                 journal: Mutex::new(journal),
                 snapshots,
+                history,
                 leases: Mutex::new(PathLeaseRegistry::new()),
                 worktrees: RwLock::new(HashMap::new()),
                 jobs: JobManager::new(),
@@ -140,6 +144,11 @@ impl HostServer {
             "workspace.revoke" => self.handle_workspace_revoke(params).await,
             "projects.get" => self.handle_projects_get(),
             "projects.set" => self.handle_projects_set(params),
+            "history.put" => self.inner.history.put_chunk(params),
+            "history.get" => self.inner.history.get_chunk(params),
+            "history.list" => self.inner.history.list(params),
+            "history.delete" => self.inner.history.delete(params),
+            "history.accounts" => self.inner.history.list_accounts(),
             "workspace.list_checkpoints" => self.handle_list_checkpoints(params),
             "workspace.restore_checkpoint" => self.handle_restore_checkpoint(params),
             "worktree.create" => self.handle_worktree_create(params).await,
@@ -203,6 +212,7 @@ impl HostServer {
                 "rpc.asyncMultiplexed",
                 "jobs.boundedProcessTree",
                 "journal.durableReplayGuard",
+                "history.perAccountStore",
                 "policy.threeTier"
             ]
         }))

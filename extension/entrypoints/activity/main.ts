@@ -1,4 +1,8 @@
 import {
+  buildActivityLogsFromHostJournal,
+  HostExportLogsPayload,
+} from '../../src/activity/model';
+import {
   BridgeDashboardState,
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
@@ -32,11 +36,65 @@ function bootstrapActivity(): void {
     }
   }
 
+  const journalFallbackCache = new Map<
+    string,
+    ReturnType<typeof buildActivityLogsFromHostJournal>
+  >();
+
+  async function hydrateFromHostJournalIfEmpty(
+    next: BridgeDashboardState,
+    forceRefresh = false,
+  ): Promise<BridgeDashboardState> {
+    const cp = next.checkpoint;
+    if (!cp || !next.hostConnected || (cp.logs?.length ?? 0) > 0 || !cp.sessionId) {
+      return next;
+    }
+    let fallback = forceRefresh ? undefined : journalFallbackCache.get(cp.sessionId);
+    if (!fallback) {
+      try {
+        const r = await sendAction<{ ok: boolean; exported?: HostExportLogsPayload }>({
+          channel: 'gcb:ui-action',
+          action: 'exportLogs',
+          ...targetField,
+        });
+        fallback = buildActivityLogsFromHostJournal(r.exported);
+        journalFallbackCache.set(cp.sessionId, fallback);
+      } catch {
+        return next;
+      }
+    }
+    if (fallback.logs.length === 0) {
+      return next;
+    }
+    return {
+      ...next,
+      checkpoint: {
+        ...cp,
+        logs: fallback.logs,
+        modifiedFiles:
+          cp.modifiedFiles.length > 0 ? cp.modifiedFiles : fallback.modifiedFiles,
+      },
+    };
+  }
+
+  let applySeq = 0;
+  const applyDashboardState = (next: BridgeDashboardState, forceRefresh = false): void => {
+    const seq = ++applySeq;
+    app.updateState(next);
+    if (next.checkpoint && (next.checkpoint.logs?.length ?? 0) === 0 && next.hostConnected) {
+      void hydrateFromHostJournalIfEmpty(next, forceRefresh).then((enriched) => {
+        if (seq === applySeq && enriched !== next) {
+          app.updateState(enriched);
+        }
+      });
+    }
+  };
+
   const app = mountActivityPageApp(root, {
     async refreshState() {
       const r = await sendAction({ channel: 'gcb:ui-action', action: 'getState', ...targetField });
       if (!r.state) throw new Error('未能读取当前会话状态');
-      return r.state;
+      return hydrateFromHostJournalIfEmpty(r.state, true);
     },
     async exportHostLogs() {
       const r = await sendAction<{ ok: boolean; exported: unknown }>({
@@ -54,13 +112,13 @@ function bootstrapActivity(): void {
       typeof raw === 'object' &&
       (raw as { channel?: string }).channel === 'gcb:dashboard-state'
     ) {
-      app.updateState((raw as { state: BridgeDashboardState }).state);
+      applyDashboardState((raw as { state: BridgeDashboardState }).state);
     }
   });
 
   void sendAction({ channel: 'gcb:ui-action', action: 'getState', ...targetField })
     .then((r) => {
-      if (r.state) app.updateState(r.state);
+      if (r.state) applyDashboardState(r.state);
     })
     .catch(() => undefined);
 }

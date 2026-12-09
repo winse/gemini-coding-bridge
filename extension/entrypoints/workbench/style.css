@@ -319,6 +319,29 @@ body,
   flex-shrink: 0;
 }
 
+.wb-account-db-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.wb-account-db-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.wb-account-db-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* CENTER MAIN CHAT WORKSPACE */
 .wb-center {
   grid-column: 3;

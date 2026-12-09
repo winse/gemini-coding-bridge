@@ -180,6 +180,11 @@ export interface QueuedFollowUpMessage {
 
 export interface TaskCheckpoint {
   sessionId: string;
+  /**
+   * Google (Gemini) account that owns this conversation. Every account has its own durable
+   * database on the native host; unset only for legacy checkpoints created before account tagging.
+   */
+  accountKey?: string;
   /** Optional multi-folder project identifier owning this conversation thread. */
   projectId?: string;
   projectName: string;
@@ -254,6 +259,8 @@ export interface TaskCheckpoint {
   mergedSessionIds?: string[];
   /** False for pure pre-extension DOM-backfilled chats that have not received the GCB/1 tool prompt yet. */
   protocolBootstrapped?: boolean;
+  /** True when this checkpoint was synthesized purely from page DOM (no tool logs/modifiedFiles yet). */
+  domSynthesized?: boolean;
   updatedAtMs: number;
 }
 
@@ -312,7 +319,7 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
     const shouldUpdateLatest = options?.updateLatest !== false;
     const bounded: TaskCheckpoint = {
       ...cp,
-      logs: cp.logs.slice(-80),
+      logs: cp.logs.slice(-500),
       updatedAtMs:
         options?.preserveUpdatedAt && typeof cp.updatedAtMs === 'number' && cp.updatedAtMs > 0
           ? cp.updatedAtMs

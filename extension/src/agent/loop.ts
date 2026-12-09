@@ -253,6 +253,7 @@ export interface SyncConversationHistoryInput {
   route?: string;
   conversationTitle?: string | null;
   workspaceId: string;
+  accountKey?: string;
   projectName?: string;
   os?: string;
   mode?: PermissionMode;
@@ -282,6 +283,7 @@ export function isActiveAgentState(state: AgentStateName | undefined | null): bo
 export interface StartTaskInput {
   tabId: number;
   workspaceId: string;
+  accountKey?: string;
   projectId?: string;
   projectNameOverride?: string;
   projectFolders?: ProjectFolderRef[];
@@ -1020,6 +1022,7 @@ export class AgentRuntime {
 
     this.current = {
       sessionId,
+      ...(input.accountKey ? { accountKey: input.accountKey } : {}),
       ...(input.projectId ? { projectId: input.projectId } : {}),
       projectName: resolvedProjectName,
       ...(resolvedFolders ? { projectFolders: resolvedFolders } : {}),
@@ -1281,6 +1284,7 @@ export class AgentRuntime {
     cp.aiQuestion = null;
     cp.pendingApproval = null;
     cp.pendingFileLock = null;
+    delete cp.domSynthesized;
     this.pendingFileLockBatch = null;
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextReq;
@@ -2184,22 +2188,35 @@ export class AgentRuntime {
       return null;
     }
 
-    const stored =
+    const storedRaw =
       (await this.store
         .loadCheckpointsForConversation?.(input.platform, input.conversationKey)
         .catch(() => [])) ?? [];
+    const stored = input.accountKey
+      ? storedRaw.filter((item) => !item.accountKey || item.accountKey === input.accountKey)
+      : storedRaw;
 
     const pool: TaskCheckpoint[] = [];
     let includedCur = false;
+    let replacedLossyCur = false;
     for (const item of stored) {
-      if (cur && isSameConv && item.sessionId === cur.sessionId) {
+      const curIsLossy = Boolean(
+        cur &&
+          isSameConv &&
+          item.sessionId === cur.sessionId &&
+          (cur.logs?.length ?? 0) === 0 &&
+          (item.logs?.length ?? 0) > 0 &&
+          (cur.domSynthesized === true || (cur.round ?? 0) <= (item.round ?? 0)),
+      );
+      if (cur && isSameConv && item.sessionId === cur.sessionId && !curIsLossy) {
         pool.push(cur);
         includedCur = true;
       } else {
+        if (curIsLossy) replacedLossyCur = true;
         pool.push(item);
       }
     }
-    if (cur && isSameConv && !includedCur) {
+    if (cur && isSameConv && !includedCur && !replacedLossyCur) {
       pool.push(cur);
     }
 
@@ -2217,6 +2234,7 @@ export class AgentRuntime {
       platform: input.platform,
       tabId: input.tabId,
       workspaceId: input.workspaceId,
+      ...(input.accountKey ? { accountKey: input.accountKey } : {}),
       projectName: input.projectName?.trim() || '当前项目',
       os: input.os || cur?.os || 'windows',
       mode: input.mode ?? cur?.mode ?? 'edit',
@@ -2233,6 +2251,11 @@ export class AgentRuntime {
         this.emit();
       }
       return null;
+    }
+
+    const accountTagged = Boolean(input.accountKey && !nextCp.accountKey);
+    if (accountTagged && input.accountKey) {
+      nextCp.accountKey = input.accountKey;
     }
 
     if (!preserveRuntimeMeta) {
@@ -2268,7 +2291,12 @@ export class AgentRuntime {
           cur.binding.documentId !== nextCp.binding.documentId ||
           cur.binding.route !== nextCp.binding.route),
     );
-    const contentChanged = mergeChanged || reconciled.changed || (titleUpdated && !cur?.title);
+    const contentChanged =
+      mergeChanged ||
+      reconciled.changed ||
+      replacedLossyCur ||
+      accountTagged ||
+      (titleUpdated && !cur?.title);
 
     if (!switchedConversation && !bindingUpdated && !contentChanged) {
       return this.current;
@@ -2283,7 +2311,9 @@ export class AgentRuntime {
     this.normalizeCheckpointRoundLimit(nextCp);
     this.current = nextCp;
     if (contentChanged || switchedConversation) {
-      await this.store.saveCheckpoint(nextCp).catch(() => undefined);
+      await this.store
+        .saveCheckpoint(nextCp, replacedLossyCur ? { preserveUpdatedAt: true } : undefined)
+        .catch(() => undefined);
     }
     this.emit();
     return this.current;

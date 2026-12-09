@@ -115,3 +115,134 @@ export function extractCommandLineFromArgs(args: Record<string, unknown>): strin
   }
   return undefined;
 }
+
+export interface HostJournalOperationLike {
+  operationId?: string;
+  sessionId?: string;
+  workspaceId?: string;
+  toolName?: string;
+  state?: string;
+  updatedAtMs?: number;
+  beforeHashes?: Record<string, string | null>;
+  afterHashes?: Record<string, string>;
+  cachedResult?: Record<string, unknown> | null;
+  error?: { code?: string; message?: string } | null;
+}
+
+export interface HostExportLogsPayload {
+  session?: { modifiedFiles?: string[] } | null;
+  operations?: HostJournalOperationLike[];
+}
+
+function parseRoundFromOperationId(opId: string | undefined): number {
+  if (!opId) return 0;
+  const m = /:r(\d+)(?::|$)/.exec(opId);
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * Converts durable Rust Host `journal.jsonl` operations (`logs.export`) into UI `ActivityLogEntry[]`
+ * so the Activity Audit Console still shows tool history even when a checkpoint was reconstructed
+ * from DOM without local `cp.logs`.
+ */
+export function buildActivityLogsFromHostJournal(
+  exported: HostExportLogsPayload | null | undefined,
+): { logs: ActivityLogEntry[]; modifiedFiles: string[] } {
+  const ops = Array.isArray(exported?.operations) ? exported.operations : [];
+  if (ops.length === 0) {
+    return { logs: [], modifiedFiles: [] };
+  }
+
+  // Keep the latest state per operationId (journal.jsonl records PREPARED -> STARTED -> SUCCEEDED/FAILED).
+  const byOpId = new Map<string, HostJournalOperationLike>();
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i];
+    if (!op || typeof op !== 'object') continue;
+    const key = typeof op.operationId === 'string' && op.operationId ? op.operationId : `op-${i}`;
+    byOpId.set(key, op);
+  }
+
+  const ordered = Array.from(byOpId.entries()).sort(
+    (a, b) => (a[1].updatedAtMs ?? 0) - (b[1].updatedAtMs ?? 0),
+  );
+  const modifiedSet = new Set<string>(
+    Array.isArray(exported?.session?.modifiedFiles) ? exported.session.modifiedFiles : [],
+  );
+
+  const logs: ActivityLogEntry[] = ordered.map(([opId, op], idx) => {
+    const stateUpper = (op.state ?? '').toUpperCase();
+    const status: ActivityLogEntry['status'] =
+      stateUpper === 'SUCCEEDED'
+        ? 'ok'
+        : stateUpper === 'FAILED' || stateUpper === 'UNKNOWN'
+          ? 'error'
+          : 'pending';
+    const toolName = op.toolName || 'tool';
+    const round = parseRoundFromOperationId(op.operationId);
+    const cached =
+      op.cachedResult && typeof op.cachedResult === 'object' ? op.cachedResult : undefined;
+
+    const targetPathSet = new Set<string>();
+    for (const p of Object.keys(op.afterHashes ?? {})) {
+      targetPathSet.add(p);
+      modifiedSet.add(p);
+    }
+    for (const p of Object.keys(op.beforeHashes ?? {})) {
+      targetPathSet.add(p);
+    }
+    if (typeof cached?.path === 'string' && cached.path.trim()) {
+      targetPathSet.add(cached.path.trim());
+    }
+    if (Array.isArray(cached?.modifiedFiles)) {
+      for (const f of cached.modifiedFiles) {
+        if (typeof f === 'string' && f.trim()) {
+          targetPathSet.add(f.trim());
+          modifiedSet.add(f.trim());
+        }
+      }
+    }
+    const targetPaths = Array.from(targetPathSet);
+
+    const stdout = typeof cached?.stdout === 'string' ? cached.stdout : undefined;
+    const stderr = typeof cached?.stderr === 'string' ? cached.stderr : undefined;
+    const diff = typeof cached?.diff === 'string' ? cached.diff : undefined;
+    const exitCode = typeof cached?.exitCode === 'number' ? cached.exitCode : undefined;
+    const durationMs = typeof cached?.durationMs === 'number' ? cached.durationMs : undefined;
+    const commandLine =
+      typeof cached?.commandLine === 'string' && cached.commandLine.trim()
+        ? cached.commandLine.trim()
+        : undefined;
+
+    const pathHint = targetPaths.length > 0 ? ` · ${targetPaths.slice(0, 3).join(', ')}` : '';
+    const errHint = op.error?.message ? ` · ${op.error.message}` : '';
+    const summary = `[Host 审计日志] ${toolName}${pathHint}${errHint}`;
+
+    let rawOutputJson: string | undefined;
+    try {
+      rawOutputJson = JSON.stringify(cached ?? op.error ?? op, null, 2);
+    } catch {
+      rawOutputJson = undefined;
+    }
+
+    return {
+      id: `journal-${opId}-${idx}`,
+      timestampMs: typeof op.updatedAtMs === 'number' ? op.updatedAtMs : Date.now(),
+      round,
+      kind: status === 'error' ? 'error' : 'tool',
+      summary,
+      ...(op.error?.message ? { detail: op.error.message } : {}),
+      toolName,
+      status,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(commandLine ? { commandLine } : {}),
+      ...(targetPaths.length > 0 ? { targetPaths } : {}),
+      ...(stdout ? { stdout } : {}),
+      ...(stderr ? { stderr } : {}),
+      ...(diff ? { diff } : {}),
+      ...(rawOutputJson ? { rawOutputJson } : {}),
+    };
+  });
+
+  return { logs, modifiedFiles: Array.from(modifiedSet) };
+}

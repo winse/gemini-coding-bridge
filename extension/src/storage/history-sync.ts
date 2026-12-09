@@ -472,12 +472,24 @@ export function mergeConversationCheckpoints(
   }
 
   latest.messages = mergedMessages;
-  latest.logs = mergedLogs.slice(-80);
+  latest.logs = mergedLogs.slice(-500);
   latest.subagents = Array.from(subagentMap.values());
   latest.backgroundJobs = Array.from(jobMap.values());
   latest.modifiedFiles = Array.from(modifiedFileSet);
   latest.mergedSessionIds = Array.from(mergedSessionIdSet);
   latest.round = Math.max(latest.round, roundOffset);
+  if (!latest.accountKey) {
+    for (let i = activeChain.length - 1; i >= 0; i -= 1) {
+      const candidateAccount = activeChain[i]?.accountKey?.trim();
+      if (candidateAccount) {
+        latest.accountKey = candidateAccount;
+        break;
+      }
+    }
+  }
+  if (!activeChain.every((c) => c.domSynthesized === true)) {
+    delete latest.domSynthesized;
+  }
   if (!hasRoundLimit(DEFAULT_MAX_ROUNDS)) {
     latest.maxRounds = DEFAULT_MAX_ROUNDS;
   } else if (hasRoundLimit(latest.maxRounds) && latest.round >= latest.maxRounds) {
@@ -848,6 +860,7 @@ export interface DomReconcileFallback {
   platform: WebModelPlatform;
   tabId: number;
   workspaceId: string;
+  accountKey?: string;
   projectId?: string;
   projectName: string;
   os: string;
@@ -920,6 +933,8 @@ export function reconcileCheckpointWithDomTranscript(
 
     const synthesized: TaskCheckpoint = {
       sessionId,
+      ...(fallback.accountKey ? { accountKey: fallback.accountKey } : {}),
+      ...(fallback.projectId ? { projectId: fallback.projectId } : {}),
       projectName: fallback.projectName,
       os: fallback.os,
       platform: fallback.platform,
@@ -965,6 +980,7 @@ export function reconcileCheckpointWithDomTranscript(
       lastProcessedTurnSignature: null,
       mergedSessionIds: [sessionId],
       protocolBootstrapped: hasAnyGcbProtocol,
+      domSynthesized: true,
       updatedAtMs: nowMs,
     };
 
