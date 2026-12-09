@@ -5233,7 +5233,7 @@ export function mountWorkbenchApp(
     } else {
       hostStatus.title = isHostConnected
         ? '本地 Rust Host 连接正常'
-        : '本地 Rust Host 未连接，请在右侧「进度与交接」控制面板打开「初始化配置」';
+        : '本地 Rust Host 未连接，请在右侧「配置项」控制面板打开「初始化配置」';
     }
     const hostDot = el('span', 'wb-host-status-dot');
     hostDot.setAttribute('aria-hidden', 'true');
@@ -5373,7 +5373,7 @@ export function mountWorkbenchApp(
       const fleetPill = toolItem('button', 'wb-pill clickable', {
         icon: '⇶',
         label: fleetLabel,
-        tip: `${fleetLabel}（点击打开并行与后台面板）`,
+        tip: `${fleetLabel}（点击打开「任务」面板）`,
         testid: 'wb-topbar-fleet-pill',
         tier: 3,
       });
@@ -5569,7 +5569,7 @@ export function mountWorkbenchApp(
 
     const toggleRightBtn = toolItem('button', 'wb-btn wb-btn-ghost wb-pane-toggle-btn', {
       icon: createWorkbenchIcon(
-        showRight ? 'bp-drawer-right-filled' : 'bp-drawer-right',
+        showRight ? 'bp-double-chevron-right' : 'bp-drawer-right',
         'wb-svg-icon wb-bp-icon',
       ),
       label: showRight ? '收起检查器' : '展开检查器',
@@ -5619,7 +5619,7 @@ export function mountWorkbenchApp(
       });
 
       const collapseBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
-        icon: createWorkbenchIcon('bp-double-chevron-right', 'wb-svg-icon wb-bp-icon'),
+        icon: createWorkbenchIcon('bp-drawer-right-filled', 'wb-svg-icon wb-bp-icon'),
         label: '收起',
         tip: '收起页内工作台，返回原网页（Alt+Shift+G 可随时呼出）',
         testid: 'wb-btn-collapse-inpage',
@@ -7305,11 +7305,11 @@ export function mountWorkbenchApp(
     const rTabs = el('div', 'wb-right-tabs');
     const fleetCount = subagents.length + bgJobs.length;
     for (const t of [
-      { id: 'diff', label: `变更 Diff (${cp?.modifiedFiles.length ?? 0})` },
-      { id: 'fleet', label: fleetCount > 0 ? `并行与后台 (${fleetCount})` : '并行与后台' },
+      { id: 'diff', label: `Diff (${cp?.modifiedFiles.length ?? 0})` },
+      { id: 'fleet', label: fleetCount > 0 ? `任务 (${fleetCount})` : '任务' },
       { id: 'mcp', label: activeMcpToolCount > 0 ? `MCP (${activeMcpToolCount})` : 'MCP' },
       { id: 'terminal', label: '终端与调用' },
-      { id: 'progress', label: '进度与交接' },
+      { id: 'progress', label: '配置项' },
     ] as const) {
       const tb = el('button', `wb-rtab ${rightTab === t.id ? 'active' : ''}`.trim(), t.label);
       tb.type = 'button';

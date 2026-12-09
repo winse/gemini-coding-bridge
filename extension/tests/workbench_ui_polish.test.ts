@@ -1726,7 +1726,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(splitBtn.classList.contains('wb-tool-icon-only')).toBe(true);
     expect(splitBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('fullscreen');
     expect(collapseBtn.classList.contains('wb-tool-icon-only')).toBe(true);
-    expect(collapseBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('double-chevron-right');
+    expect(collapseBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('drawer-right-filled');
 
     // Toggle left/right panes and switch to full mode + disabled filter -> icons reflect state and buttons move to panel left
     leftBtn.click();
@@ -1759,7 +1759,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     ).toBe('filter-remove');
     expect(
       expandedRightBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon'),
-    ).toBe('drawer-right-filled');
+    ).toBe('double-chevron-right');
     expect(
       root.querySelector('[data-testid="wb-btn-toggle-split"] svg[data-bp-icon]')?.getAttribute('data-bp-icon'),
     ).toBe('split-columns');

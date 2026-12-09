@@ -243,8 +243,61 @@ body,
 }
 
 .wb-rtab:active {
-  background: var(--bg-active);
-  transform: scale(0.98);
+  background: transparent;
+  transform: none;
+}
+
+/* Right inspector underline tab bar */
+.wb-right > .wb-right-header > .wb-right-tabs {
+  align-items: stretch;
+  gap: 2px;
+  padding: 0 10px 0 4px;
+}
+
+.wb-right > .wb-right-header > .wb-right-tabs .wb-rtab {
+  position: relative;
+  height: 100%;
+  min-height: 100%;
+  padding: 0 10px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-sub);
+  font-weight: 500;
+}
+
+.wb-right > .wb-right-header > .wb-right-tabs .wb-rtab::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: transparent;
+  transition: background 0.15s ease;
+}
+
+.wb-right > .wb-right-header > .wb-right-tabs .wb-rtab:hover {
+  color: var(--text-main);
+  background: transparent;
+}
+
+.wb-right > .wb-right-header > .wb-right-tabs .wb-rtab:hover::after {
+  background: var(--border-strong, rgba(15, 23, 42, 0.18));
+}
+
+.wb-right > .wb-right-header > .wb-right-tabs .wb-rtab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent, #1a73e8);
+  font-weight: 600;
+}
+
+.wb-right > .wb-right-header > .wb-right-tabs .wb-rtab.active::after {
+  background: var(--accent, #1a73e8);
 }
 
 /* Session list items */

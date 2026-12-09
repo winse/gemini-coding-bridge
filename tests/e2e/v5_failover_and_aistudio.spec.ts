@@ -273,7 +273,7 @@ test.describe('V5 Dual-Platform Hot-Standby Failover, Output Compactor / RTK & D
     await expect(page.getByTestId('wb-platform-btn-aistudio')).toHaveClass(/active/);
     await expect(page.getByTestId('wb-gemini-channel-pill')).toContainText('AI Studio 通道 · 已就绪');
     // Preserved modifiedFiles count (1) across live platform failover!
-    await expect(page.getByTestId('wb-rtab-diff')).toContainText('变更 Diff (1)');
+    await expect(page.getByTestId('wb-rtab-diff')).toContainText('Diff (1)');
 
     const calls = await page.evaluate(
       () => (window as unknown as { __v5Calls: Array<Record<string, unknown>> }).__v5Calls,
