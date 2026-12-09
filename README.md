@@ -66,42 +66,39 @@
 | 指令 | 作用 |
 | :--- | :--- |
 | `/undo` | 一键把本地文件回滚到最近一次修改前的状态 |
-| `/review` | 切到右侧「变更 Diff」面板，集中审阅所有代码改动 |
-| `/agents` | 切到右侧「并行与后台」面板，查看子代理进度、轨迹与后台命令输出 |
-| `/mcp` | 切到右侧「MCP」面板，导入或管理本地 `stdio` / 内网 `HTTP` MCP 工具服务 |
-| `/compact` | 将当前进展打包成精炼交接摘要，或在右侧面板一键热备接力到另一平台 |
+| `/review` | 切到右侧「Diff」页签，集中审阅所有代码改动 |
+| `/agents` | 切到右侧「任务」页签，查看子代理进度、轨迹与后台命令输出 |
+| `/mcp` | 切到右侧「MCP」页签，导入或管理本地 `stdio` / 内网 `HTTP` MCP 工具服务 |
+| `/compact` | 将当前进展打包成精炼交接摘要，或在右侧「配置项」一键热备接力到另一平台 |
 | `@子代理ID 指令` | 直接向正在运行或已暂停的子代理发送定向补充指令 |
 
 ## 写给开发者的技术速览
 
-如果你关心底层实现、安全边界或想参与二次开发，这里是最核心的工程设计：
+如果你想了解底层怎么做、为什么安全、或者参与二次开发，核心就这 5 件事：
 
-- **零端口 Native Messaging 架构（ADR-05）**：扩展仅声明 `gemini.google.com` 与 `aistudio.google.com` 最小宿主权限，基于 `connectNative` 与 Rust `gcb-host` 通过长度前缀 JSON-RPC 通信，本机零开放监听端口；Host 侧支持 `projects.get` / `projects.set` 跨浏览器多目录项目持久化，Windows 侧提供独立 Rust GUI 工具 `gcb-setup` 完成免提权 HKCU 注册与自检。
-- **内嵌分屏宿主与页面同步机制**：`inpage/workbench-host` 与 `navigation-guard` 实现无刷新 SPA 级会话同步、分屏宽度持久化与运行中防误切保护；`adapter/model-picker` 静默探测并镜像原生模型与 Thinking 菜单；`adapter/usage-reader` 与 `gemini-usage-service` 通过后台探针安全缓存账户用量。
-- **多任务调度、并发锁与容错策略**：`SessionManager` 协调多会话并发，结合 Host 文件级路径租约与工作台 `file-lock` 交互确认防止并发写冲突；持久化 `journal.jsonl` 支持断线对账，未确认副作用绝不盲目重放。
-- **原生双通道 MCP 客户端中枢（ADR-10）**：`gcb-host` 原生实现 MCP `2025-03-26` JSON-RPC 传输（子进程 `stdio` 与内网 `Streamable HTTP / SSE`），支持 `${ENV_VAR}` 注入、项目级 `.mcp.json` 信任门禁、渐进式工具目录（`tool_lookup` / `get_tool_schema`）以及大体积响应自动落盘防爆窗。
-- **双层终端输出降噪、协议漂移自愈与双平台适配器（ADR-11）**：
-  - **双轨输出管道**：内置 ANSI/CR 清洗与测试框架语义折叠器 + 本机 `rtk` 白名单安全重写（拦截重定向、管道与写操作），大模型接收高信噪比摘要与 `.gcb/logs/` 指针，人类工作台保留完整本地终端缓冲。
-  - **四分类漂移自愈**：区分围栏标签误写（零轮次无损归一化）、协议头漏写、裸 JSON 简写与超长截断，严格执行每条失败链最多 1 次自动校准预算，杜绝死循环重试；流式过滤器同步剥离模型回显的 `type:"results"` 内部包裹块。
-  - **AI Studio 虚拟滚动防重放**：针对 Angular 虚拟列表重挂载特性设计正向溯源门禁（Positive Provenance Gate）并严格排除 `.monaco-editor` 代码区，确保长会话滚动零误触发。
+- **不开放任何本地端口**：浏览器扩展只通过 Chrome 官方 `Native Messaging` 管道与本机 Rust 进程 `gcb-host` 通信，没有本地 HTTP 服务、不用担心局域网或恶意网页扫端口；Windows 上还自带图形化绑定工具 `gcb-setup`，无需管理员权限即可完成配置。
+- **直接嵌在原网页里，不打断原对话**：工作台通过无刷新内嵌分屏挂在 Gemini / AI Studio 页面上，切换历史会话、模型或 Thinking 档位都会实时同步；同时把每个账号的对话历史落盘到本机数据库，换浏览器或重装扩展也不丢记录。
+- **多任务并发不打架**：同时跑多个标签页或子代理时，Host 层会给正在修改的文件加锁，遇到冲突会弹窗让你确认；每一步操作都记在本地日志里，断线重连后只对账、不盲目重复执行。
+- **本地 MCP 密钥不出本机**：`gcb-host` 内置 MCP 客户端，直接托管本机命令行（`stdio`）和内网 HTTP 工具，凭据只通过本地环境变量注入；工具太多时自动按需检索，返回结果过大时自动落盘，避免撑爆对话上下文。
+- **长任务不卡死、不乱跑**：终端输出会先做降噪折叠（可选配合 `rtk` 进一步省流），把精炼摘要发给模型、完整日志留在本地给你看；如果模型偶尔漏写协议块或格式写偏，扩展会自动纠偏 1 次再继续，避免死循环。
 
 ### 项目结构
 
 ```text
 gemini-coding-bridge/
-├── extension/          # Chrome MV3 扩展（WXT + TypeScript：内嵌/独立工作台、侧边栏、审计台、双平台适配器、模型/图片/用量与多任务调度）
-├── host/               # Rust 本地守护进程与工具（gcb-host / gcb-setup：路径沙箱、审批、租约、Worktree、MCP Hub 与输出降噪/RTK）
+├── extension/          # Chrome MV3 扩展（WXT + TypeScript：内嵌/独立工作台、侧边栏、审计台、双平台适配器与多任务调度）
+├── host/               # Rust 本地助手与绑定工具（gcb-host / gcb-setup：路径沙箱、审批、文件锁、Worktree、MCP 与日志降噪）
 ├── shared/             # 协议与 RPC Schema 定义及跨语言一致性样例
-├── installer/windows/  # Windows Inno Setup 安装脚本与免提权配置脚本（Launch-Setup.cmd）
+├── installer/windows/  # Windows Inno Setup 安装脚本与免提权配置脚本
 ├── .github/workflows/  # CI 自动校验与跨平台 GitHub Release 打包流水线
-├── tests/e2e/          # Playwright 端到端测试（工作台、多子代理、外部 MCP、双平台切换与 RTK 降噪）
-└── docs/               # 产品规范、架构决策（ADR）与 V2/V3/V4/V5 演进设计文档
+├── tests/e2e/          # Playwright 端到端测试
+└── docs/               # 产品规范、架构决策（ADR）与各版本演进设计文档
 ```
 
 ### 运行完整测试
 
 ```bash
-# Rust 本地助手单元测试、MCP Hub、并发/Worktree 与输出压缩/RTK 集成测试
+# Rust 本地助手单元测试、MCP、并发/Worktree 与输出压缩集成测试
 cd host && cargo test
 
 # 扩展类型检查、单元测试、构建与 Playwright 端到端测试
