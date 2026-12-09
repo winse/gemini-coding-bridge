@@ -4387,6 +4387,8 @@ export function mountWorkbenchApp(
     const activeTestId = activeEl?.dataset?.testid ?? null;
     const selStart = activeEl && 'selectionStart' in activeEl ? activeEl.selectionStart : null;
     const selEnd = activeEl && 'selectionEnd' in activeEl ? activeEl.selectionEnd : null;
+    const prevRightTabs = root.querySelector('.wb-right-tabs') as HTMLElement | null;
+    const prevRightTabsScrollLeft = prevRightTabs ? prevRightTabs.scrollLeft : 0;
 
     const cp = state?.checkpoint ?? null;
     const subagents = cp?.subagents ?? [];
@@ -5569,7 +5571,7 @@ export function mountWorkbenchApp(
 
     const toggleRightBtn = toolItem('button', 'wb-btn wb-btn-ghost wb-pane-toggle-btn', {
       icon: createWorkbenchIcon(
-        showRight ? 'bp-double-chevron-right' : 'bp-drawer-right',
+        showRight ? 'bp-drawer-right' : 'bp-double-chevron-right',
         'wb-svg-icon wb-bp-icon',
       ),
       label: showRight ? '收起检查器' : '展开检查器',
@@ -7609,6 +7611,21 @@ export function mountWorkbenchApp(
     resizeComposerTextarea();
     if (rebuiltSessList && prevSessScrollTop > 0) {
       rebuiltSessList.scrollTop = prevSessScrollTop;
+    }
+    if (prevRightTabsScrollLeft > 0) {
+      rTabs.scrollLeft = prevRightTabsScrollLeft;
+    }
+    const activeRightTabEl = rTabs.querySelector('.wb-rtab.active') as HTMLElement | null;
+    if (activeRightTabEl && rTabs.clientWidth > 0) {
+      const tabsRect = rTabs.getBoundingClientRect();
+      const tabRect = activeRightTabEl.getBoundingClientRect();
+      if (tabsRect.width > 0 && tabRect.width > 0) {
+        if (tabRect.left < tabsRect.left) {
+          rTabs.scrollLeft = Math.max(0, rTabs.scrollLeft - (tabsRect.left - tabRect.left) - 8);
+        } else if (tabRect.right > tabsRect.right) {
+          rTabs.scrollLeft += tabRect.right - tabsRect.right + 8;
+        }
+      }
     }
 
     if (toastMsg) {

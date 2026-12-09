@@ -1722,7 +1722,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(filterPill.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('filter');
     expect(rightBtn.classList.contains('wb-tool-icon-only')).toBe(true);
     expect(rightBtn.closest('.wb-topbar-right')).not.toBeNull();
-    expect(rightBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('drawer-right');
+    expect(rightBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('double-chevron-right');
     expect(splitBtn.classList.contains('wb-tool-icon-only')).toBe(true);
     expect(splitBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('fullscreen');
     expect(collapseBtn.classList.contains('wb-tool-icon-only')).toBe(true);
@@ -1759,7 +1759,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     ).toBe('filter-remove');
     expect(
       expandedRightBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon'),
-    ).toBe('double-chevron-right');
+    ).toBe('drawer-right');
     expect(
       root.querySelector('[data-testid="wb-btn-toggle-split"] svg[data-bp-icon]')?.getAttribute('data-bp-icon'),
     ).toBe('split-columns');
@@ -2115,6 +2115,34 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(styleCss).toMatch(/\.wb-pill \.wb-channel-name \{[^}]*font-weight: 700;/s);
 
     standaloneRoot.remove();
+    root.remove();
+  });
+
+  it('preserves right inspector tab bar horizontal scroll position when switching to the rightmost tab', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, makeController());
+    ui.updateState(makeState());
+
+    const toggleRightBtn = root.querySelector('[data-testid="wb-btn-toggle-right"]') as HTMLButtonElement | null;
+    expect(toggleRightBtn).not.toBeNull();
+    toggleRightBtn!.click();
+
+    const rightTabsBefore = root.querySelector('.wb-right-tabs') as HTMLElement | null;
+    expect(rightTabsBefore).not.toBeNull();
+    rightTabsBefore!.scrollLeft = 180;
+
+    const progressTab = root.querySelector('[data-testid="wb-rtab-progress"]') as HTMLButtonElement | null;
+    expect(progressTab).not.toBeNull();
+    progressTab!.click();
+
+    const rightTabsAfter = root.querySelector('.wb-right-tabs') as HTMLElement | null;
+    expect(rightTabsAfter).not.toBeNull();
+    expect(rightTabsAfter!.scrollLeft).toBe(180);
+    expect(
+      root.querySelector('[data-testid="wb-rtab-progress"]')?.classList.contains('active'),
+    ).toBe(true);
+
     root.remove();
   });
 });
