@@ -6,6 +6,7 @@ import {
 import {
   GEMINI_SELECTORS,
   isElementVisible,
+  isHiddenWithinTurn,
   isInsideGcbUi,
   isInsideThoughts,
   PLATFORM_BLOCK_KEYWORDS,
@@ -873,7 +874,7 @@ export function isStandaloneGcbV1Json(raw: string): boolean {
   }
 }
 
-function extractAssistantText(el: HTMLElement): string {
+export function extractAssistantText(el: HTMLElement): string {
   if (!el.querySelector(THOUGHTS_CONTAINER_SELECTOR)) {
     return (el.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   }
@@ -902,7 +903,7 @@ export function deriveConversationKey(pathname: string, search = ''): string {
   return 'conv:new';
 }
 
-function computeStableMessageKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
+export function computeStableMessageKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
   const explicitId =
     el.getAttribute('data-message-id') ||
     el.getAttribute('id') ||
@@ -989,12 +990,18 @@ function extractGeminiAssistantGcbBlocks(el: HTMLElement): string[] {
   for (const sel of GEMINI_SELECTORS.gcbCodeBlocks) {
     const blocks = Array.from(el.querySelectorAll<HTMLElement>(sel));
     if (blocks.length > 0) {
+      const seenExplicit = new Set<string>();
       for (const block of blocks) {
-        if (block.closest('blockquote') || isInsideThoughts(block)) {
+        if (
+          block.closest('blockquote') ||
+          isInsideThoughts(block) ||
+          isHiddenWithinTurn(block, el)
+        ) {
           continue;
         }
         const codeText = normalizeCodeBlockText(block.textContent ?? '');
-        if (codeText) {
+        if (codeText && !seenExplicit.has(codeText)) {
+          seenExplicit.add(codeText);
           gcbCodeBlocks.push(codeText);
         }
       }
@@ -1011,7 +1018,13 @@ function extractGeminiAssistantGcbBlocks(el: HTMLElement): string[] {
       el.querySelectorAll<HTMLElement>('pre code, code-block pre, code-block code, pre'),
     );
     for (const block of genericBlocks) {
-      if (block.closest('blockquote') || isInsideThoughts(block)) continue;
+      if (
+        block.closest('blockquote') ||
+        isInsideThoughts(block) ||
+        isHiddenWithinTurn(block, el)
+      ) {
+        continue;
+      }
       if (block.tagName === 'PRE' && block.querySelector('code')) continue;
       const codeText = normalizeCodeBlockText(block.textContent ?? '');
       if (!codeText || seen.has(codeText)) {
@@ -1127,6 +1140,47 @@ export function readComposerDraft(doc: Document): string {
   return (input.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
 }
 
+const RESPONSE_ACTIONS_SELECTOR =
+  'message-actions, response-actions, .response-footer, .actions-container-v2';
+
+function hasVisibleResponseActions(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const containers = Array.from(el.querySelectorAll<HTMLElement>(RESPONSE_ACTIONS_SELECTOR));
+  for (const container of containers) {
+    if (isInsideThoughts(container) || isHiddenWithinTurn(container, el)) continue;
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
+    if (
+      buttons.some(
+        (b) =>
+          !isHiddenWithinTurn(b, el) &&
+          !b.disabled &&
+          b.getAttribute('aria-disabled') !== 'true',
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Measures raw character length of reasoning/thought containers inside an assistant turn.
+ * Used strictly as a monotonic progress signal for the stream idle watchdog so deep-reasoning
+ * turns (e.g. Neon High / Deep Think) do not time out while thought tokens are actively streaming.
+ */
+export function measureAssistantThoughtsLength(el: HTMLElement | null): number {
+  if (!el) return 0;
+  const nodes = Array.from(el.querySelectorAll<HTMLElement>(THOUGHTS_CONTAINER_SELECTOR));
+  if (nodes.length === 0) return 0;
+  let total = 0;
+  for (const node of nodes) {
+    // Avoid double-counting nested thought containers
+    if (node.parentElement?.closest(THOUGHTS_CONTAINER_SELECTOR)) continue;
+    total += (node.textContent ?? '').replace(/[\u200B-\u200D\uFEFF\s]+/g, '').length;
+  }
+  return total;
+}
+
 export function readDomSnapshot(
   doc: Document,
   locationHref: string,
@@ -1230,6 +1284,8 @@ export function readDomSnapshot(
   const display = lastAssistant
     ? extractAssistantDisplay(lastAssistant, generating, GEMINI_SELECTORS.gcbCodeBlocks, gcbCodeBlocks)
     : { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
+  const hasResponseActions = hasVisibleResponseActions(lastAssistant);
+  const thinkingTextLength = measureAssistantThoughtsLength(lastAssistant);
 
   return {
     route,
@@ -1241,8 +1297,10 @@ export function readDomSnapshot(
     text,
     gcbCodeBlocks,
     displayProse: display.displayProse,
+    hasResponseActions,
     streamingGcbBlock: display.streamingGcbBlock,
     streamingGcbRaw: display.streamingGcbRaw,
+    thinkingTextLength,
     generating,
     cloudToolBusy,
     nativeConfirmationPending,

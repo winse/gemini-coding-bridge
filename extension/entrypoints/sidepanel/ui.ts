@@ -1,23 +1,45 @@
 import { formatDurationMs } from '../../src/activity/model';
+import {
+  FileLockDecisionAction,
+  formatLockDisplayPath,
+  groupFileLocksByOwner,
+  ResolveFileLockResult,
+} from '../../src/agent/file-lock';
 import { buildApprovalCardModel } from '../../src/approval/policy-view';
-import { deriveTurnFeedback, formatElapsedDuration } from '../../src/sidepanel/feedback-model';
+import {
+  deriveTurnFeedback,
+  formatElapsedDuration,
+  isAutoSendingCheckpoint,
+  resolveCheckpointStatusVisual,
+  resolveTaskStatusVisual,
+} from '../../src/sidepanel/feedback-model';
 import { PermissionMode } from '../../src/native/client';
-import { BridgeDashboardState } from '../../src/runtime-messages';
+import { BridgeDashboardState, LiveTaskSummary } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
+import { ApprovalPolicy, FollowUpBehavior } from '../../src/storage/preferences';
 
 export interface SidePanelActions {
+  extensionId?: string;
   openSetupPage?(): Promise<void>;
   openActivityPage?(): Promise<void>;
   openWorkbenchPage?(): Promise<void>;
+  switchTask?(task: LiveTaskSummary): Promise<void>;
   checkConnection(): Promise<void>;
   pickWorkspace(): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
   revokeWorkspace(workspaceId: string): Promise<void>;
-  updatePreferences(patch: { mode?: PermissionMode; autoSend?: boolean }): Promise<void>;
+  updatePreferences(patch: {
+    mode?: PermissionMode;
+    approvalPolicy?: ApprovalPolicy;
+    followUpBehavior?: FollowUpBehavior;
+    autoSend?: boolean;
+    agentAllowedCommands?: string[];
+  }): Promise<void>;
   startTask(userTask: string): Promise<void>;
   confirmSend(opts?: { enableAutoSend?: boolean }): Promise<void>;
   sendProtocolReminder(): Promise<void>;
   decideApproval(decision: 'allow_once' | 'reject'): Promise<void>;
+  resolveFileLock?(decision: FileLockDecisionAction): Promise<ResolveFileLockResult | void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   stop(): Promise<void>;
@@ -42,8 +64,19 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
   let showChangesOnly = false;
   let taskDraft = '';
   let uiError: string | null = null;
+  let copyFeedback: string | null = null;
   let exportedJsonText: string | null = null;
   let elapsedTimerHandle: ReturnType<typeof setInterval> | null = null;
+
+  function resolveExtensionId(): string {
+    if (actions.extensionId && actions.extensionId.trim()) {
+      return actions.extensionId.trim();
+    }
+    if (typeof chrome !== 'undefined' && chrome.runtime?.id) {
+      return chrome.runtime.id;
+    }
+    return '';
+  }
 
   function clearElapsedTimer(): void {
     if (elapsedTimerHandle !== null) {
@@ -92,15 +125,6 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       topActions.appendChild(wbBtn);
     }
 
-    if (actions.openSetupPage) {
-      const setupBtn = el('button', 'gcb-btn gcb-btn-ghost', '初始化向导');
-      setupBtn.dataset.testid = 'btn-open-setup';
-      setupBtn.addEventListener('click', () => {
-        void runAction(() => actions.openSetupPage!());
-      });
-      topActions.appendChild(setupBtn);
-    }
-
     const switchWsBtn = el('button', 'gcb-btn gcb-btn-ghost', '切换项目');
     switchWsBtn.dataset.testid = 'btn-switch-project';
     switchWsBtn.addEventListener('click', () => {
@@ -108,8 +132,13 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       render();
     });
 
-    const settingsBtn = el('button', 'gcb-btn gcb-btn-ghost', '设置');
+    const settingsBtn = el(
+      'button',
+      showSettings ? 'gcb-btn gcb-btn-primary' : 'gcb-btn gcb-btn-ghost',
+      '设置',
+    );
     settingsBtn.dataset.testid = 'btn-settings';
+    settingsBtn.title = '查看扩展固定 ID、本地 Host 连接、项目授权与权限设置';
     settingsBtn.addEventListener('click', () => {
       showSettings = !showSettings;
       render();
@@ -136,14 +165,25 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       banner.appendChild(
         el('div', undefined, uiError ?? `本地连接异常：${state.hostError}`),
       );
-      if (!state.hostConnected && actions.openSetupPage) {
-        const openWizBtn = el('button', 'gcb-btn gcb-btn-primary', '打开一站式初始化注册页');
-        openWizBtn.style.marginTop = '6px';
-        openWizBtn.dataset.testid = 'btn-banner-open-setup';
-        openWizBtn.addEventListener('click', () => {
-          void runAction(() => actions.openSetupPage!());
+      if (!state.hostConnected) {
+        const hintActions = el('div', 'gcb-actions');
+        hintActions.style.marginTop = '6px';
+        const openSettingsBtn = el('button', 'gcb-btn gcb-btn-primary', '打开设置复制 ID 并绑定');
+        openSettingsBtn.dataset.testid = 'btn-banner-open-settings';
+        openSettingsBtn.addEventListener('click', () => {
+          showSettings = true;
+          render();
         });
-        banner.appendChild(openWizBtn);
+        hintActions.appendChild(openSettingsBtn);
+        if (actions.openSetupPage) {
+          const openWizBtn = el('button', 'gcb-btn', '完整绑定指引 ↗');
+          openWizBtn.dataset.testid = 'btn-banner-open-setup';
+          openWizBtn.addEventListener('click', () => {
+            void runAction(() => actions.openSetupPage!());
+          });
+          hintActions.appendChild(openWizBtn);
+        }
+        banner.appendChild(hintActions);
       }
       shell.appendChild(banner);
     }
@@ -151,10 +191,166 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     if (showSettings) {
       const settingsCard = el('section', 'gcb-card');
       settingsCard.dataset.testid = 'panel-settings';
+
+      const idSection = el('div', 'gcb-settings-section');
+      const idHead = el('div', 'gcb-row');
+      idHead.appendChild(el('strong', undefined, 'Chrome 扩展固定 ID'));
+      const extId = resolveExtensionId();
+      idHead.appendChild(
+        el('span', extId ? 'gcb-pill passed' : 'gcb-pill warn', extId ? '已自动识别' : '未获取'),
+      );
+      idSection.appendChild(idHead);
+
+      const idRow = el('div', 'gcb-id-row');
+      const idCode = el('code', 'gcb-id-code', extId || '未检测到扩展 ID');
+      idCode.dataset.testid = 'settings-extension-id';
+      idCode.title = extId || '';
+      const copyIdBtn = el('button', 'gcb-btn', '复制 ID');
+      copyIdBtn.type = 'button';
+      copyIdBtn.dataset.testid = 'btn-copy-extension-id';
+      copyIdBtn.disabled = !extId;
+      copyIdBtn.addEventListener('click', () => {
+        if (!extId) return;
+        void navigator.clipboard?.writeText(extId);
+        copyFeedback = '已复制扩展 ID，打开 gcb-setup.exe 粘贴并点击「一键绑定」即可';
+        render();
+      });
+      idRow.append(idCode, copyIdBtn);
+      idSection.appendChild(idRow);
+      if (copyFeedback) {
+        const toast = el('div', 'gcb-copy-toast', copyFeedback);
+        toast.dataset.testid = 'settings-copy-toast';
+        idSection.appendChild(toast);
+      } else {
+        idSection.appendChild(
+          el(
+            'div',
+            'gcb-muted',
+            '打开本地 gcb-setup.exe（Rust 桌面初始化工具），粘贴此 ID 点击「一键绑定」即可完成全部配置。',
+          ),
+        );
+      }
+      settingsCard.appendChild(idSection);
+
+      const hostSection = el('div', 'gcb-settings-section');
+      const hostHead = el('div', 'gcb-row');
+      hostHead.appendChild(el('strong', undefined, '本地 Host 连接'));
+      const hostActions = el('div', 'gcb-actions');
+      const hostPingBtn = el('button', 'gcb-btn', '检测连接');
+      hostPingBtn.type = 'button';
+      hostPingBtn.dataset.testid = 'btn-settings-check-host';
+      hostPingBtn.addEventListener('click', () => {
+        void runAction(() => actions.checkConnection());
+      });
+      hostActions.appendChild(hostPingBtn);
+      if (actions.openSetupPage) {
+        const setupLinkBtn = el('button', 'gcb-btn gcb-btn-ghost', '独立配置页 ↗');
+        setupLinkBtn.type = 'button';
+        setupLinkBtn.dataset.testid = 'btn-open-setup';
+        setupLinkBtn.addEventListener('click', () => {
+          void runAction(() => actions.openSetupPage!());
+        });
+        hostActions.appendChild(setupLinkBtn);
+      }
+      hostHead.appendChild(hostActions);
+      hostSection.appendChild(hostHead);
+
+      const hostMeta = el(
+        'div',
+        `gcb-host-meta ${state.hostConnected ? 'connected' : 'disconnected'}`,
+      );
+      hostMeta.dataset.testid = 'settings-host-meta';
+      if (state.hostConnected && state.hostInfo) {
+        hostMeta.append(
+          el(
+            'div',
+            undefined,
+            `● 已握手 · v${state.hostInfo.hostVersion} (${state.hostInfo.os}/${state.hostInfo.arch})`,
+          ),
+          el(
+            'div',
+            'gcb-muted',
+            `协议 GCB/${state.hostInfo.protocolVersion} · 单帧上限 ${Math.round(state.hostInfo.maxFrameBytes / 1024)} KiB · stdio 零监听端口`,
+          ),
+        );
+      } else {
+        hostMeta.append(
+          el('div', undefined, '○ 本地 Host 未连接'),
+          el(
+            'div',
+            'gcb-muted',
+            state.hostError ??
+              '请运行 gcb-setup.exe 粘贴上方扩展 ID 完成一键绑定，然后点击「检测连接」。',
+          ),
+        );
+      }
+      hostSection.appendChild(hostMeta);
+      settingsCard.appendChild(hostSection);
+
+      const wsSection = el('div', 'gcb-settings-section');
+      const wsHead = el('div', 'gcb-row');
+      wsHead.appendChild(
+        el('strong', undefined, `项目授权 (${state.workspaces.length})`),
+      );
+      const addWsBtn = el('button', 'gcb-btn gcb-btn-primary', '+ 授权目录');
+      addWsBtn.type = 'button';
+      addWsBtn.dataset.testid = 'btn-settings-pick-workspace';
+      addWsBtn.disabled = !state.hostConnected;
+      addWsBtn.title = state.hostConnected
+        ? '弹出系统目录选择框授权新的本地项目'
+        : '请先绑定并连接本地 Host';
+      addWsBtn.addEventListener('click', () => {
+        void runAction(() => actions.pickWorkspace());
+      });
+      wsHead.appendChild(addWsBtn);
+      wsSection.appendChild(wsHead);
+
+      if (state.workspaces.length === 0) {
+        wsSection.appendChild(
+          el(
+            'div',
+            'gcb-muted',
+            state.hostConnected
+              ? '尚未授权任何本地项目目录，点击「+ 授权目录」添加。'
+              : '连接本地 Host 后可在此管理已授权的项目目录。',
+          ),
+        );
+      } else {
+        for (const ws of state.workspaces) {
+          const wsRow = el('div', 'gcb-ws-chip-row');
+          wsRow.dataset.testid = 'settings-workspace-item';
+          const wsInfo = el('div', 'gcb-ws-chip-info');
+          const isActive = ws.workspaceId === selectedWs?.workspaceId;
+          wsInfo.append(
+            el('span', 'gcb-ws-chip-name', `${isActive ? '✓ ' : ''}${ws.name}`),
+            el('span', 'gcb-ws-chip-hint', ws.displayHint),
+          );
+          const wsBtns = el('div', 'gcb-actions');
+          if (!isActive) {
+            const useBtn = el('button', 'gcb-btn', '切换');
+            useBtn.type = 'button';
+            useBtn.addEventListener('click', () => {
+              void runAction(() => actions.selectWorkspace(ws.workspaceId));
+            });
+            wsBtns.appendChild(useBtn);
+          }
+          const revBtn = el('button', 'gcb-btn gcb-btn-danger', '撤销');
+          revBtn.type = 'button';
+          revBtn.addEventListener('click', () => {
+            void runAction(() => actions.revokeWorkspace(ws.workspaceId));
+          });
+          wsBtns.appendChild(revBtn);
+          wsRow.append(wsInfo, wsBtns);
+          wsSection.appendChild(wsRow);
+        }
+      }
+      settingsCard.appendChild(wsSection);
+
+      const prefSection = el('div', 'gcb-settings-section');
       const titleRow = el('div', 'gcb-row');
       titleRow.appendChild(el('strong', undefined, '权限与交互设置'));
       titleRow.appendChild(el('span', 'gcb-pill warn', '当前用户权限运行'));
-      settingsCard.appendChild(titleRow);
+      prefSection.appendChild(titleRow);
 
       const modeRow = el('div', 'gcb-row');
       modeRow.appendChild(el('span', 'gcb-muted', '权限模式 (Host 强制执行)'));
@@ -176,7 +372,57 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         );
       });
       modeRow.appendChild(modeSelect);
-      settingsCard.appendChild(modeRow);
+      prefSection.appendChild(modeRow);
+
+      if (state.preferences.mode === 'agent') {
+        const cmdBoxWrap = el('div');
+        cmdBoxWrap.style.display = 'flex';
+        cmdBoxWrap.style.flexDirection = 'column';
+        cmdBoxWrap.style.gap = '4px';
+        cmdBoxWrap.appendChild(
+          el('span', 'gcb-muted', 'Agent 预批准精确命令签名（每行一条，失焦自动保存）'),
+        );
+        const cmdArea = el('textarea', 'gcb-textarea') as HTMLTextAreaElement;
+        cmdArea.rows = 2;
+        cmdArea.style.minHeight = '52px';
+        cmdArea.style.fontFamily = 'var(--font-mono)';
+        cmdArea.style.fontSize = '12px';
+        cmdArea.dataset.testid = 'settings-agent-commands';
+        cmdArea.value = (state.preferences.agentAllowedCommands ?? []).join('\n');
+        cmdArea.placeholder = 'git status --short\nmvn.cmd test';
+        cmdArea.addEventListener('change', () => {
+          const parsed = cmdArea.value
+            .split(/[\r\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          void runAction(() => actions.updatePreferences({ agentAllowedCommands: parsed }));
+        });
+        cmdBoxWrap.appendChild(cmdArea);
+        prefSection.appendChild(cmdBoxWrap);
+      }
+
+      const policyRow = el('div', 'gcb-row');
+      policyRow.appendChild(el('span', 'gcb-muted', '操作审批方式'));
+      const policySelect = el('select', 'gcb-select');
+      policySelect.dataset.testid = 'select-approval-policy';
+      const activePolicy: ApprovalPolicy = state.preferences.approvalPolicy ?? 'ask';
+      for (const opt of [
+        { value: 'ask', label: '每次询问（默认）' },
+        { value: 'smart', label: '智能放行（仅潜在风险弹窗）' },
+        { value: 'full_access', label: 'Full access（自动放行全部工作区操作）' },
+      ] as const) {
+        const o = el('option', undefined, opt.label);
+        o.value = opt.value;
+        if (activePolicy === opt.value) o.selected = true;
+        policySelect.appendChild(o);
+      }
+      policySelect.addEventListener('change', () => {
+        void runAction(() =>
+          actions.updatePreferences({ approvalPolicy: policySelect.value as ApprovalPolicy }),
+        );
+      });
+      policyRow.appendChild(policySelect);
+      prefSection.appendChild(policyRow);
 
       const autoRow = el('label', 'gcb-row');
       autoRow.appendChild(el('span', 'gcb-muted', '自动回传工具结果（默认关闭）'));
@@ -188,9 +434,9 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         void runAction(() => actions.updatePreferences({ autoSend: autoCheck.checked }));
       });
       autoRow.appendChild(autoCheck);
-      settingsCard.appendChild(autoRow);
+      prefSection.appendChild(autoRow);
 
-      settingsCard.appendChild(
+      prefSection.appendChild(
         el(
           'div',
           'gcb-muted',
@@ -198,6 +444,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
             '所有发送到 Gemini 的代码片段与日志均属于云端传输；本地进程以当前用户权限运行。',
         ),
       );
+      settingsCard.appendChild(prefSection);
       shell.appendChild(settingsCard);
     }
 
@@ -244,6 +491,78 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         }
       }
       shell.appendChild(wsCard);
+    }
+
+    if (state.activeTasks && state.activeTasks.length > 1 && actions.switchTask) {
+      const taskBar = el('section', 'gcb-card');
+      taskBar.dataset.testid = 'sp-parallel-tasks';
+      const head = el('div', 'gcb-row');
+      head.append(
+        el('strong', undefined, `并行任务 (${state.activeTasks.length})`),
+        el('span', 'gcb-muted', '点击切换监控页签'),
+      );
+      const taskList = el('div', 'gcb-parallel-list');
+      const curTabId = state.activeTabGemini?.tabId ?? cp?.binding.tabId ?? null;
+      for (const task of state.activeTasks) {
+        const isCurrent =
+          (cp && task.sessionId === cp.sessionId) ||
+          (curTabId !== null && task.tabId === curTabId);
+        const fullTitle = task.title || task.projectName || `页签 ${task.tabId}`;
+        const statusVisual = resolveTaskStatusVisual({
+          state: task.state,
+          hasPendingApproval: task.hasPendingApproval,
+          hasPendingFileLock: task.hasPendingFileLock,
+          hasPendingOutbound: task.hasPendingOutbound,
+          isAutoSending: task.isAutoSending,
+          needsAttention:
+            task.needsAttention ??
+            (task.state === 'FAILED' ||
+              (task.state === 'PAUSED' &&
+                !task.hasPendingApproval &&
+                !task.hasPendingFileLock &&
+                !task.hasPendingOutbound)),
+        });
+        const btn = el(
+          'button',
+          `gcb-btn gcb-parallel-task-btn tone-${statusVisual.tone}${isCurrent ? ' is-current' : ''}`,
+        ) as HTMLButtonElement;
+        btn.type = 'button';
+        btn.dataset.testid = 'sp-parallel-task-btn';
+        btn.dataset.statusTone = statusVisual.tone;
+        if (isCurrent) {
+          btn.dataset.current = 'true';
+        }
+        const roundText = task.round > 0 ? `R${task.round}` : '';
+        btn.title = [fullTitle, statusVisual.tagLabel, roundText].filter(Boolean).join(' · ');
+
+        const dotEl = el(
+          'span',
+          `gcb-task-dot tone-${statusVisual.tone}${statusVisual.pulse ? ' pulse' : ''}`,
+        );
+        dotEl.dataset.testid = 'sp-parallel-task-dot';
+        dotEl.dataset.statusTone = statusVisual.tone;
+        dotEl.setAttribute('aria-hidden', 'true');
+
+        const titleEl = el('span', 'gcb-parallel-task-name', fullTitle);
+        titleEl.dataset.testid = 'sp-parallel-task-name';
+
+        const metaEl = el('span', 'gcb-parallel-task-meta');
+        if (roundText) {
+          metaEl.appendChild(el('span', 'gcb-parallel-task-round', roundText));
+        }
+        const tagEl = el('span', `gcb-task-tag tone-${statusVisual.tone}`, statusVisual.tagLabel);
+        tagEl.dataset.testid = 'sp-parallel-task-tag';
+        tagEl.dataset.statusTone = statusVisual.tone;
+        metaEl.appendChild(tagEl);
+
+        btn.append(dotEl, titleEl, metaEl);
+        btn.addEventListener('click', () => {
+          void runAction(() => actions.switchTask!(task));
+        });
+        taskList.appendChild(btn);
+      }
+      taskBar.append(head, taskList);
+      shell.appendChild(taskBar);
     }
 
     const statusCard = el('section', 'gcb-card');
@@ -293,9 +612,14 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     statusCard.appendChild(metaGrid);
 
     const feedback = deriveTurnFeedback(state);
-    const turnBanner = el('div', `gcb-turn-banner actor-${feedback.actor}`);
+    const bannerTone = !state.hostConnected ? 'error' : resolveCheckpointStatusVisual(cp).tone;
+    const turnBanner = el(
+      'div',
+      `gcb-turn-banner actor-${feedback.actor}${feedback.actor === 'need_user' && bannerTone === 'error' ? ' tone-error' : ''}`,
+    );
     turnBanner.dataset.testid = 'turn-feedback-banner';
     turnBanner.dataset.actor = feedback.actor;
+    turnBanner.dataset.statusTone = bannerTone;
 
     const turnTop = el('div', 'gcb-turn-top');
     const actorPill = el('span', 'gcb-actor-pill');
@@ -376,7 +700,11 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         cp.state,
       );
 
-    if (cp && cp.pendingOutboundText && (cp.state === 'SEND_RESULT' || cp.state === 'PAUSED')) {
+    if (
+      cp &&
+      cp.pendingOutboundText &&
+      (cp.state === 'PAUSED' || (cp.state === 'SEND_RESULT' && !isAutoSendingCheckpoint(cp)))
+    ) {
       const sendNowBtn = el('button', 'gcb-btn gcb-btn-attention', '确认发送到 Gemini →');
       sendNowBtn.dataset.testid = 'btn-confirm-send';
       sendNowBtn.addEventListener('click', () => {
@@ -402,16 +730,23 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       controls.appendChild(pauseBtn);
     }
 
-    if (cp && cp.state === 'PAUSED' && !cp.pendingOutboundText) {
+    if (cp && cp.state === 'PAUSED' && !cp.pendingOutboundText && !cp.pendingFileLock) {
       const isConvMismatch = Boolean(
         state.activeTabGemini &&
           cp.binding.conversationKey !== 'conv:new' &&
           cp.binding.conversationKey !== state.activeTabGemini.conversationKey,
       );
+      const timeoutRetryMax = cp.aiTimeoutMaxRetries ?? 6;
       const resumeBtn = el(
         'button',
-        isConvMismatch ? 'gcb-btn gcb-btn-attention' : 'gcb-btn gcb-btn-primary',
-        isConvMismatch ? '切回原会话并继续' : '继续监听',
+        isConvMismatch || cp.timeoutPaused ? 'gcb-btn gcb-btn-attention' : 'gcb-btn gcb-btn-primary',
+        isConvMismatch
+          ? '切回原会话并继续'
+          : cp.timeoutPaused
+            ? timeoutRetryMax > 0
+              ? `确认继续重试（重置 ${timeoutRetryMax} 次）`
+              : '确认继续重试'
+            : '继续监听',
       );
       resumeBtn.dataset.testid = 'btn-resume';
       resumeBtn.addEventListener('click', () => {
@@ -535,6 +870,108 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       }
 
       shell.appendChild(appCard);
+    }
+
+    if (cp?.pendingFileLock) {
+      const lock = cp.pendingFileLock;
+      const lockCard = el('section', 'gcb-card gcb-card-approval gcb-card-file-lock');
+      lockCard.dataset.testid = 'card-file-lock';
+      lockCard.appendChild(el('strong', undefined, '🔒 文件被并行会话锁定 · 已暂停等待确认'));
+      lockCard.appendChild(
+        el(
+          'div',
+          'gcb-muted',
+          '已暂停本轮写入与自动回传，避免并行覆盖冲突或空转重试，请确认接下来操作：',
+        ),
+      );
+
+      const groups = groupFileLocksByOwner(lock.locks, {
+        activeTasks: state.activeTasks,
+        recentSessions: state.recentSessions,
+        currentSubagents: cp.subagents,
+      });
+      for (const group of groups) {
+        const row = el('div', 'gcb-lock-owner-block');
+        const ownerLine = el(
+          'div',
+          'gcb-muted',
+          `占用会话：${group.owner.displayName}（${group.owner.statusLabel}）`,
+        );
+        row.appendChild(ownerLine);
+        const pathsEl = el(
+          'div',
+          'gcb-lock-paths',
+          group.entries.map(formatLockDisplayPath).join('，'),
+        );
+        row.appendChild(pathsEl);
+        if (group.owner.switchTarget && actions.switchTask) {
+          const target = group.owner.switchTarget;
+          const liveTask = (state.activeTasks ?? []).find(
+            (t) =>
+              t.sessionId === group.owner.baseSessionId ||
+              (target.sessionTabId !== undefined && t.tabId === target.sessionTabId),
+          );
+          if (liveTask) {
+            const inspectBtn = el('button', 'gcb-btn', '查看占用会话 ↗');
+            inspectBtn.dataset.testid = 'btn-lock-inspect-owner';
+            inspectBtn.addEventListener('click', () => {
+              void runAction(() => actions.switchTask!(liveTask));
+            });
+            row.appendChild(inspectBtn);
+          }
+        }
+        lockCard.appendChild(row);
+      }
+
+      if (lock.lastRetryMessage) {
+        lockCard.appendChild(el('div', 'gcb-notice', lock.lastRetryMessage));
+      }
+
+      const lockActions = el('div', 'gcb-actions');
+      lockActions.style.flexWrap = 'wrap';
+
+      const retryBtn = el('button', 'gcb-btn gcb-btn-attention', '重试写入并继续');
+      retryBtn.dataset.testid = 'btn-lock-retry';
+      retryBtn.addEventListener('click', () => {
+        void runAction(async () => {
+          if (actions.resolveFileLock) {
+            await actions.resolveFileLock('retry');
+          } else {
+            await actions.resume();
+          }
+        });
+      });
+      lockActions.appendChild(retryBtn);
+
+      if (actions.resolveFileLock) {
+        const forceBtn = el('button', 'gcb-btn', '强制解锁并重试');
+        forceBtn.dataset.testid = 'btn-lock-force-unlock';
+        forceBtn.addEventListener('click', () => {
+          void runAction(async () => {
+            await actions.resolveFileLock!('force_unlock');
+          });
+        });
+        lockActions.appendChild(forceBtn);
+
+        const skipBtn = el('button', 'gcb-btn', '跳过并告知 AI');
+        skipBtn.dataset.testid = 'btn-lock-skip';
+        skipBtn.addEventListener('click', () => {
+          void runAction(async () => {
+            await actions.resolveFileLock!('skip_to_ai');
+          });
+        });
+        lockActions.appendChild(skipBtn);
+      }
+
+      const stopLockBtn = el('button', 'gcb-btn gcb-btn-danger', '停止');
+      stopLockBtn.dataset.testid = 'btn-lock-stop';
+      stopLockBtn.addEventListener('click', () => {
+        void runAction(() => actions.stop());
+      });
+      lockActions.appendChild(stopLockBtn);
+
+      lockCard.appendChild(lockActions);
+      shell.appendChild(lockCard);
     }
 
     const summaryCard = el('section', 'gcb-card');

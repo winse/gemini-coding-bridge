@@ -1,8 +1,10 @@
 import { ConversationBinding } from '../adapter/types';
+import type { PendingFileLockConflict } from '../agent/file-lock';
 import { PermissionMode, ToolPreviewInfo } from '../native/client';
 import { SubagentRoleName, ToolResultItem } from '../protocol/schemas';
 import { StreamingGcbPreview } from '../protocol/streaming-filter';
-import { WebModelPlatform } from './preferences';
+import { ApprovalPolicy, WebModelPlatform } from './preferences';
+import { ProjectFolderRef } from './projects';
 
 export type AgentStateName =
   | 'IDLE'
@@ -169,13 +171,27 @@ export interface PendingApprovalEntry {
   sourceSubagentRole?: SubagentRoleName;
 }
 
+export interface QueuedFollowUpMessage {
+  id: string;
+  text: string;
+  createdAtMs: number;
+  updatedAtMs?: number;
+}
+
 export interface TaskCheckpoint {
   sessionId: string;
+  /** Optional multi-folder project identifier owning this conversation thread. */
+  projectId?: string;
   projectName: string;
+  /** Ordered source folders (primary first) authorized for this task's project. */
+  projectFolders?: ProjectFolderRef[];
+  /** Human-readable conversation title (synced from native Gemini/AI Studio sidebar or user rename). */
+  title?: string;
   os: string;
   platform?: WebModelPlatform;
   binding: ConversationBinding;
   mode: PermissionMode;
+  approvalPolicy?: ApprovalPolicy;
   autoSend: boolean;
   agentAllowedCommands?: string[];
   state: AgentStateName;
@@ -185,8 +201,12 @@ export interface TaskCheckpoint {
   pendingOutboundText: string | null;
   pendingNextRequestId: string | null;
   pendingNextRound: number | null;
+  /** True while an automatic or user-confirmed outbound send is actively in flight (no manual confirmation needed). */
+  sendingOutbound?: boolean;
   pendingApproval: PendingApprovalEntry | null;
   approvalQueueCount?: number;
+  /** Set when execution paused due to one or more files locked by a parallel session lease. */
+  pendingFileLock?: PendingFileLockConflict | null;
   activeJobId: string | null;
   operations: TrackedOperation[];
   currentActivity?: string | null;
@@ -198,6 +218,16 @@ export interface TaskCheckpoint {
   routeMismatchPaused?: boolean;
   driftPaused?: boolean;
   platformBlockedPaused?: boolean;
+  /** True when `PAUSED` specifically because model reply timed out after exhausting all automatic retries and requires user confirmation. */
+  timeoutPaused?: boolean;
+  /** Number of automatic model-reply timeout/stream retries consumed in the current round (`0..aiTimeoutMaxRetries`). */
+  aiTimeoutRetryCount?: number;
+  /** Configured automatic retry budget for the current round (default 6). */
+  aiTimeoutMaxRetries?: number;
+  /** Epoch timestamp when the next scheduled retry backoff expires (`null` when not sleeping in backoff). */
+  aiTimeoutNextRetryAtMs?: number | null;
+  /** Last submitted outbound text for the active round (used only to safely recover dropped/timed-out turns; cleared once parsed). */
+  lastSubmittedOutboundText?: string | null;
   lastCompactionSavedPercent?: number;
   aiQuestion: string | null;
   finalSummary: string | null;
@@ -216,6 +246,7 @@ export interface TaskCheckpoint {
   streamingPreview?: StreamingGcbPreview | null;
   nativeConfirmationPending?: string | null;
   steeringQueue?: string[];
+  followUpQueue?: QueuedFollowUpMessage[];
   waitBaselineCount?: number;
   waitBaselineKey?: string | null;
   lastProcessedTurnSignature?: string | null;
@@ -226,8 +257,15 @@ export interface TaskCheckpoint {
   updatedAtMs: number;
 }
 
+export interface SaveCheckpointOptions {
+  /** Whether to update `__latest_session_id__` (default `true`). Set `false` during bulk recovery. */
+  updateLatest?: boolean;
+  /** Whether to keep the checkpoint's existing `updatedAtMs` instead of stamping `Date.now()` (default `false`). */
+  preserveUpdatedAt?: boolean;
+}
+
 export interface CheckpointStore {
-  saveCheckpoint(cp: TaskCheckpoint): Promise<void>;
+  saveCheckpoint(cp: TaskCheckpoint, options?: SaveCheckpointOptions): Promise<void>;
   loadLatestCheckpoint(): Promise<TaskCheckpoint | null>;
   loadCheckpoint(sessionId: string): Promise<TaskCheckpoint | null>;
   clearAll(): Promise<void>;
@@ -238,6 +276,8 @@ export interface CheckpointStore {
     platform: WebModelPlatform,
     conversationKey: string,
   ): Promise<TaskCheckpoint[]>;
+  /** Optional: update a saved checkpoint's title in place without changing `updatedAtMs` or `__latest_session_id__`. */
+  updateCheckpointTitle?(sessionId: string, title: string): Promise<void>;
   /** Optional: delete a single session checkpoint without clearing unrelated conversations. */
   deleteCheckpoint?(sessionId: string): Promise<void>;
   /** Optional: detach `__latest_session_id__` without wiping saved per-conversation history. */
@@ -267,18 +307,24 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
     return this.dbPromise;
   }
 
-  async saveCheckpoint(cp: TaskCheckpoint): Promise<void> {
+  async saveCheckpoint(cp: TaskCheckpoint, options?: SaveCheckpointOptions): Promise<void> {
     const db = await this.openDb();
+    const shouldUpdateLatest = options?.updateLatest !== false;
     const bounded: TaskCheckpoint = {
       ...cp,
       logs: cp.logs.slice(-80),
-      updatedAtMs: Date.now(),
+      updatedAtMs:
+        options?.preserveUpdatedAt && typeof cp.updatedAtMs === 'number' && cp.updatedAtMs > 0
+          ? cp.updatedAtMs
+          : Date.now(),
     };
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       store.put(bounded, bounded.sessionId);
-      store.put(bounded.sessionId, META_KEY_LATEST);
+      if (shouldUpdateLatest) {
+        store.put(bounded.sessionId, META_KEY_LATEST);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
     });
@@ -347,6 +393,23 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
           cp.binding?.conversationKey === conversationKey,
       )
       .sort((a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0));
+  }
+
+  async updateCheckpointTitle(sessionId: string, title: string): Promise<void> {
+    const db = await this.openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(sessionId);
+      req.onsuccess = () => {
+        const existing = req.result as TaskCheckpoint | undefined;
+        if (existing && typeof existing === 'object') {
+          store.put({ ...existing, title }, sessionId);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB title update failed'));
+    });
   }
 
   async deleteCheckpoint(sessionId: string): Promise<void> {

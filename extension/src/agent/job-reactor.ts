@@ -35,7 +35,7 @@ export class BackgroundJobReactor {
 
   async waitForJobOrActivity(
     targetJobId?: string,
-    timeoutMs = 180_000,
+    timeoutMs = 300_000,
   ): Promise<{ interrupted: boolean; job?: BackgroundJobRecord }> {
     const checkDone = (): BackgroundJobRecord | null => {
       if (targetJobId) {

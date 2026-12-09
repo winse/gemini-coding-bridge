@@ -107,10 +107,11 @@ export function enhanceUiResponsiveness(
 
     // Brief tactile pending marker for async action buttons (cleared on next state push or timeout)
     if (
-      btn.classList.contains('wb-btn') ||
-      btn.classList.contains('gcb-btn') ||
-      btn.classList.contains('wb-mode-btn') ||
-      btn.classList.contains('wb-pill')
+      btn.dataset.testid !== 'wb-composer-model-btn' &&
+      (btn.classList.contains('wb-btn') ||
+        btn.classList.contains('gcb-btn') ||
+        btn.classList.contains('wb-mode-btn') ||
+        btn.classList.contains('wb-pill'))
     ) {
       btn.classList.add('gcb-ux-pending');
       btn.setAttribute('aria-busy', 'true');

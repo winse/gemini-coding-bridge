@@ -1,7 +1,7 @@
 export const GCB_UI_ROOT_SELECTOR = '#gcb-inpage-workbench-host, [data-gcb-ui="true"]';
 
 export const THOUGHTS_CONTAINER_SELECTOR =
-  'model-thoughts, .thoughts-container, [data-test-id="model-thoughts"], [data-test-id="thoughts-content"]';
+  'model-thoughts, thoughts-container, thinking-process, .thoughts-container, .model-thoughts, [data-test-id="model-thoughts"], [data-test-id="thoughts-content"], [data-test-id="thought-block"], ms-thought-chunk';
 
 export function isInsideGcbUi(el: Element | null): boolean {
   return Boolean(el && el.closest(GCB_UI_ROOT_SELECTOR));
@@ -9,6 +9,31 @@ export function isInsideGcbUi(el: Element | null): boolean {
 
 export function isInsideThoughts(el: Element | null): boolean {
   return Boolean(el && el.closest(THOUGHTS_CONTAINER_SELECTOR));
+}
+
+/**
+ * Checks whether `node` sits inside a hidden/screen-reader subtree strictly within `turnRoot`
+ * (stopping before `turnRoot` so outer pane hiding such as Workbench full-page mode never suppresses extraction).
+ */
+export function isHiddenWithinTurn(node: Element, turnRoot: Element): boolean {
+  let cur: Element | null = node;
+  while (cur && cur !== turnRoot) {
+    if (
+      cur.hasAttribute('hidden') ||
+      cur.getAttribute('aria-hidden') === 'true' ||
+      cur.classList.contains('cdk-visually-hidden') ||
+      cur.classList.contains('sr-only') ||
+      cur.classList.contains('visually-hidden')
+    ) {
+      return true;
+    }
+    const htmlEl = cur as HTMLElement;
+    if (htmlEl.style && (htmlEl.style.display === 'none' || htmlEl.style.visibility === 'hidden')) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
 }
 
 export function isElementVisible(el: Element): boolean {

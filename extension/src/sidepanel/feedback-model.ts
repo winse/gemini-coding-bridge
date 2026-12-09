@@ -1,3 +1,5 @@
+import { buildFileLockPauseReason } from '../agent/file-lock';
+import { formatRoundLabel } from '../agent/turn-gate';
 import { ToolCallItem } from '../protocol/schemas';
 import { BridgeDashboardState } from '../runtime-messages';
 import { AgentStateName, TaskCheckpoint } from '../storage/indexeddb';
@@ -15,6 +17,7 @@ export interface RoundProgressStep {
 export interface ActionBadgeSpec {
   text: string;
   color: string;
+  textColor: string;
 }
 
 export interface TurnFeedbackModel {
@@ -32,6 +35,15 @@ export interface TurnFeedbackModel {
 }
 
 export function describeToolCallActivity(call: ToolCallItem): string {
+  const folderTag =
+    typeof call.args.folder === 'string' && call.args.folder.trim()
+      ? `[${call.args.folder.trim()}] `
+      : '';
+  const desc = describeToolCallActivityBase(call);
+  return folderTag ? `${folderTag}${desc}` : desc;
+}
+
+function describeToolCallActivityBase(call: ToolCallItem): string {
   switch (call.name) {
     case 'read_files': {
       const files = Array.isArray(call.args.files)
@@ -113,21 +125,257 @@ export function formatElapsedDuration(elapsedMs: number): string {
   return `${mins}m ${secs.toString().padStart(2, '0')}s`;
 }
 
+/**
+ * Returns true when `SEND_RESULT` represents an automatic or already in-flight outbound
+ * submission that does not require manual user confirmation.
+ */
+export function isAutoSendingCheckpoint(cp: TaskCheckpoint | null): boolean {
+  if (!cp || cp.state !== 'SEND_RESULT' || !cp.pendingOutboundText) {
+    return false;
+  }
+  if (typeof cp.sendingOutbound === 'boolean') {
+    return cp.sendingOutbound;
+  }
+  return Boolean(cp.autoSend && !cp.pauseReason && !cp.driftPaused && !cp.routeMismatchPaused);
+}
+
+/**
+ * Returns true when a checkpoint is waiting for explicit manual send confirmation
+ * (either parked in `SEND_RESULT` without auto-send in flight, or `PAUSED` with queued outbound text).
+ */
+export function isPendingManualSendCheckpoint(cp: TaskCheckpoint | null | undefined): boolean {
+  if (!cp) return false;
+  if (cp.state === 'SEND_RESULT') {
+    return !isAutoSendingCheckpoint(cp);
+  }
+  return cp.state === 'PAUSED' && Boolean(cp.pendingOutboundText);
+}
+
+/**
+ * Returns true when a `PAUSED` or `FAILED` checkpoint actively needs user attention
+ * (as opposed to an idle or manually stopped historical session).
+ */
+export function isAttentionPausedCheckpoint(cp: TaskCheckpoint | null | undefined): boolean {
+  if (!cp || (cp.state !== 'PAUSED' && cp.state !== 'FAILED')) return false;
+  return Boolean(
+    cp.pendingApproval ||
+      cp.pendingFileLock ||
+      cp.pendingOutboundText ||
+      cp.aiQuestion ||
+      cp.timeoutPaused ||
+      cp.driftPaused ||
+      cp.platformBlockedPaused ||
+      cp.state === 'FAILED',
+  );
+}
+
+const BADGE_TEXT_COLOR = '#ffffff';
+const BADGE_COLOR_IDLE = '#64748b';
+const BADGE_COLOR_RUNNING = '#2563eb';
+const BADGE_COLOR_WARN = '#d97706';
+const BADGE_COLOR_ERROR = '#dc2626';
+const BADGE_COLOR_SUCCESS = '#16a34a';
+
+export type TaskStatusTone = 'running' | 'warn' | 'error' | 'success' | 'idle';
+
+export interface TaskStatusInput {
+  state?: AgentStateName | null;
+  hasPendingApproval?: boolean;
+  hasPendingFileLock?: boolean;
+  hasPendingOutbound?: boolean;
+  isAutoSending?: boolean;
+  needsAttention?: boolean;
+}
+
+export interface TaskStatusVisual {
+  tone: TaskStatusTone;
+  tagLabel: string;
+  tooltip: string;
+  color: string;
+  pulse: boolean;
+  showListDot: boolean;
+}
+
+export const TASK_STATUS_COLORS: Record<TaskStatusTone, string> = {
+  idle: BADGE_COLOR_IDLE,
+  running: BADGE_COLOR_RUNNING,
+  warn: BADGE_COLOR_WARN,
+  error: BADGE_COLOR_ERROR,
+  success: BADGE_COLOR_SUCCESS,
+};
+
+const ACTIVE_RUNNING_STATES = new Set<AgentStateName>([
+  'BINDING',
+  'WAIT_AI',
+  'PARSE',
+  'EXECUTE',
+  'WAIT_SUBAGENTS',
+  'WAIT_JOBS',
+  'CHECKPOINT',
+]);
+
+/**
+ * Single source of truth for task status dot color, animation, and concise tag label
+ * across Chrome toolbar badge, Workbench sidebar/topbar, and Side Panel task manager.
+ */
+export function resolveTaskStatusVisual(
+  input: TaskStatusInput | null | undefined,
+): TaskStatusVisual {
+  if (!input) {
+    return {
+      tone: 'idle',
+      tagLabel: '空闲',
+      tooltip: '空闲待命',
+      color: BADGE_COLOR_IDLE,
+      pulse: false,
+      showListDot: false,
+    };
+  }
+
+  if (input.hasPendingApproval || input.state === 'APPROVAL') {
+    return {
+      tone: 'warn',
+      tagLabel: '待审批',
+      tooltip: '等待安全审批',
+      color: BADGE_COLOR_WARN,
+      pulse: true,
+      showListDot: true,
+    };
+  }
+
+  if (input.hasPendingFileLock) {
+    return {
+      tone: 'warn',
+      tagLabel: '文件锁定',
+      tooltip: '文件被并行会话锁定，等待确认',
+      color: BADGE_COLOR_WARN,
+      pulse: true,
+      showListDot: true,
+    };
+  }
+
+  if (
+    input.hasPendingOutbound === true ||
+    (input.state === 'SEND_RESULT' &&
+      input.isAutoSending !== true &&
+      input.hasPendingOutbound !== false)
+  ) {
+    return {
+      tone: 'warn',
+      tagLabel: '待发送',
+      tooltip: '等待确认发送',
+      color: BADGE_COLOR_WARN,
+      pulse: true,
+      showListDot: true,
+    };
+  }
+
+  if (input.state === 'STOPPING') {
+    return {
+      tone: 'running',
+      tagLabel: '停止中',
+      tooltip: '正在停止任务',
+      color: BADGE_COLOR_RUNNING,
+      pulse: true,
+      showListDot: true,
+    };
+  }
+
+  if (
+    (input.state && ACTIVE_RUNNING_STATES.has(input.state)) ||
+    (input.state === 'SEND_RESULT' &&
+      (input.isAutoSending === true || input.hasPendingOutbound === false))
+  ) {
+    return {
+      tone: 'running',
+      tagLabel: '运行中',
+      tooltip: '任务运行中',
+      color: BADGE_COLOR_RUNNING,
+      pulse: true,
+      showListDot: true,
+    };
+  }
+
+  if (input.state === 'FAILED') {
+    return {
+      tone: 'error',
+      tagLabel: '失败',
+      tooltip: '执行失败 · 需要处理',
+      color: BADGE_COLOR_ERROR,
+      pulse: false,
+      showListDot: true,
+    };
+  }
+
+  if (input.state === 'PAUSED') {
+    return {
+      tone: 'error',
+      tagLabel: input.needsAttention ? '需介入' : '已暂停',
+      tooltip: input.needsAttention ? '需要你介入 · 任务已暂停' : '任务已暂停',
+      color: BADGE_COLOR_ERROR,
+      pulse: false,
+      showListDot: Boolean(input.needsAttention),
+    };
+  }
+
+  if (input.state === 'COMPLETED') {
+    return {
+      tone: 'success',
+      tagLabel: '已完成',
+      tooltip: '任务已完成',
+      color: BADGE_COLOR_SUCCESS,
+      pulse: false,
+      showListDot: false,
+    };
+  }
+
+  return {
+    tone: 'idle',
+    tagLabel: '空闲',
+    tooltip: '空闲待命',
+    color: BADGE_COLOR_IDLE,
+    pulse: false,
+    showListDot: false,
+  };
+}
+
+export function resolveCheckpointStatusVisual(
+  cp: TaskCheckpoint | null | undefined,
+): TaskStatusVisual {
+  if (!cp) return resolveTaskStatusVisual(null);
+  return resolveTaskStatusVisual({
+    state: cp.state,
+    hasPendingApproval: Boolean(cp.pendingApproval) || cp.state === 'APPROVAL',
+    hasPendingFileLock: Boolean(cp.pendingFileLock),
+    hasPendingOutbound: isPendingManualSendCheckpoint(cp),
+    isAutoSending: isAutoSendingCheckpoint(cp),
+    needsAttention: isAttentionPausedCheckpoint(cp),
+  });
+}
+
 export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadgeSpec {
   if (!cp || cp.state === 'IDLE') {
-    return { text: '', color: '#6c7589' };
+    return { text: '', color: BADGE_COLOR_IDLE, textColor: BADGE_TEXT_COLOR };
   }
   if (cp.pendingApproval) {
-    return { text: '审批', color: '#f0a830' };
+    return { text: '审批', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
+  }
+  if (cp.pendingFileLock) {
+    return { text: '锁定', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
   }
   switch (cp.state) {
     case 'APPROVAL':
-      return { text: '审批', color: '#f0a830' };
+      return { text: '审批', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
     case 'SEND_RESULT':
-      return { text: '待发', color: '#f0a830' };
+      return isAutoSendingCheckpoint(cp)
+        ? { text: '···', color: BADGE_COLOR_RUNNING, textColor: BADGE_TEXT_COLOR }
+        : { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
     case 'PAUSED':
+      return isPendingManualSendCheckpoint(cp)
+        ? { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR }
+        : { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR };
     case 'FAILED':
-      return { text: '介入', color: '#eb5757' };
+      return { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR };
     case 'WAIT_AI':
     case 'BINDING':
     case 'PARSE':
@@ -136,10 +384,81 @@ export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadge
     case 'WAIT_JOBS':
     case 'CHECKPOINT':
     case 'STOPPING':
-      return { text: '···', color: '#4f7cff' };
+      return { text: '···', color: BADGE_COLOR_RUNNING, textColor: BADGE_TEXT_COLOR };
     case 'COMPLETED':
-      return { text: '✓', color: '#28c780' };
+      return { text: '✓', color: BADGE_COLOR_SUCCESS, textColor: BADGE_TEXT_COLOR };
   }
+}
+
+/**
+ * Computes a single extension toolbar badge across multiple concurrent task checkpoints.
+ * Priority: pending approval > manual outbound confirmation > active running tasks > paused/failed > completed.
+ */
+export function deriveAggregateBadge(
+  checkpoints: readonly (TaskCheckpoint | null | undefined)[],
+): ActionBadgeSpec {
+  const valid = checkpoints.filter(
+    (cp): cp is TaskCheckpoint => Boolean(cp && cp.state !== 'IDLE'),
+  );
+  if (valid.length === 0) {
+    return { text: '', color: BADGE_COLOR_IDLE, textColor: BADGE_TEXT_COLOR };
+  }
+
+  const approvalCount = valid.filter(
+    (cp) => Boolean(cp.pendingApproval) || cp.state === 'APPROVAL',
+  ).length;
+  if (approvalCount > 0) {
+    return {
+      text: approvalCount > 1 ? `审${approvalCount}` : '审批',
+      color: BADGE_COLOR_WARN,
+      textColor: BADGE_TEXT_COLOR,
+    };
+  }
+
+  const fileLockCount = valid.filter((cp) => Boolean(cp.pendingFileLock)).length;
+  if (fileLockCount > 0) {
+    return {
+      text: fileLockCount > 1 ? `锁${fileLockCount}` : '锁定',
+      color: BADGE_COLOR_WARN,
+      textColor: BADGE_TEXT_COLOR,
+    };
+  }
+
+  const manualSendCount = valid.filter((cp) => isPendingManualSendCheckpoint(cp)).length;
+  if (manualSendCount > 0) {
+    return { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
+  }
+
+  const runningCount = valid.filter((cp) => {
+    if (cp.state === 'SEND_RESULT') return isAutoSendingCheckpoint(cp);
+    return (
+      cp.state === 'WAIT_AI' ||
+      cp.state === 'BINDING' ||
+      cp.state === 'PARSE' ||
+      cp.state === 'EXECUTE' ||
+      cp.state === 'WAIT_SUBAGENTS' ||
+      cp.state === 'WAIT_JOBS' ||
+      cp.state === 'CHECKPOINT' ||
+      cp.state === 'STOPPING'
+    );
+  }).length;
+  if (runningCount > 1) {
+    return {
+      text: `${Math.min(runningCount, 99)}··`,
+      color: BADGE_COLOR_RUNNING,
+      textColor: BADGE_TEXT_COLOR,
+    };
+  }
+  if (runningCount === 1) {
+    return { text: '···', color: BADGE_COLOR_RUNNING, textColor: BADGE_TEXT_COLOR };
+  }
+
+  const hasPausedOrFailed = valid.some((cp) => cp.state === 'PAUSED' || cp.state === 'FAILED');
+  if (hasPausedOrFailed) {
+    return { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR };
+  }
+
+  return { text: '✓', color: BADGE_COLOR_SUCCESS, textColor: BADGE_TEXT_COLOR };
 }
 
 const STATE_HEADLINES: Record<AgentStateName, string> = {
@@ -208,7 +527,11 @@ function buildRoundSteps(cp: TaskCheckpoint | null): RoundProgressStep[] {
         { key: 'ai', label: 'AI 思考', status: cp.round === 1 && cp.operations.length === 0 ? 'pending' : 'done' },
         { key: 'approve', label: '安全审批', status: cp.round === 1 && cp.operations.length === 0 ? 'skipped' : 'done' },
         { key: 'exec', label: '本地执行', status: cp.round === 1 && cp.operations.length === 0 ? 'skipped' : 'done' },
-        { key: 'reply', label: '回传继续', status: 'waiting_user' },
+        {
+          key: 'reply',
+          label: '回传继续',
+          status: isAutoSendingCheckpoint(cp) ? 'active' : 'waiting_user',
+        },
       ];
     case 'PAUSED':
     case 'FAILED':
@@ -258,7 +581,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
       elapsedPrefix: '',
       phaseStartedAtMs: null,
       roundSteps: buildRoundSteps(null),
-      badge: { text: '!', color: '#eb5757' },
+      badge: { text: '!', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR },
     };
   }
 
@@ -279,7 +602,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
       elapsedPrefix: '',
       phaseStartedAtMs: null,
       roundSteps: buildRoundSteps(null),
-      badge: { text: '', color: '#6c7589' },
+      badge: { text: '', color: BADGE_COLOR_IDLE, textColor: BADGE_TEXT_COLOR },
     };
   }
 
@@ -291,14 +614,31 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
       actor: 'need_user',
       actorLabel: '需要你介入 · 安全审批',
       isAnimating: false,
-      headline: `状态：等待你的审批 · 第 ${cp.round}/${cp.maxRounds} 轮`,
+      headline: `状态：等待你的审批 · ${formatRoundLabel(cp.round, cp.maxRounds)}`,
       activityLine: `${srcLabel}${cp.pendingApproval.preview.summary}`,
       nextActionHint: '请查看对话流下方统一审批卡，点击「允许一次」或「拒绝」继续。',
       showElapsedTimer: true,
       elapsedPrefix: '已等待确认',
       phaseStartedAtMs: cp.phaseStartedAtMs ?? cp.updatedAtMs,
       roundSteps: buildRoundSteps({ ...cp, state: 'APPROVAL' }),
-      badge: { text: '审批', color: '#f0a830' },
+      badge: { text: '审批', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR },
+    };
+  }
+
+  if (cp.pendingFileLock) {
+    return {
+      actor: 'need_user',
+      actorLabel: '需要你确认 · 文件被锁定',
+      isAnimating: false,
+      headline: `状态：文件被并行会话锁定（已暂停）· ${formatRoundLabel(cp.round, cp.maxRounds)}`,
+      activityLine: cp.pauseReason ?? buildFileLockPauseReason(cp.pendingFileLock),
+      nextActionHint:
+        '请查看提示面板确认接下来操作：重试写入、查看占用会话、强制解锁并重试、跳过锁定文件或停止任务。',
+      showElapsedTimer: false,
+      elapsedPrefix: '',
+      phaseStartedAtMs: cp.phaseStartedAtMs ?? cp.updatedAtMs,
+      roundSteps: buildRoundSteps({ ...cp, state: 'PAUSED' }),
+      badge: { text: '锁定', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR },
     };
   }
 
@@ -316,7 +656,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
           .join(' + ')}）`
       : '';
 
-  const roundSuffix = ` · 第 ${cp.round}/${cp.maxRounds} 轮`;
+  const roundSuffix = ` · ${formatRoundLabel(cp.round, cp.maxRounds)}`;
   const headline = `状态：${STATE_HEADLINES[cp.state]}${roundSuffix}`;
   const phaseStartedAtMs = cp.phaseStartedAtMs ?? cp.updatedAtMs;
   const roundSteps = buildRoundSteps(cp);
@@ -326,19 +666,29 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
     case 'BINDING':
     case 'WAIT_AI': {
       const geminiStreaming = Boolean(state.activeTabGemini?.generating);
+      const retryCount = cp.aiTimeoutRetryCount ?? 0;
+      const retryMax = cp.aiTimeoutMaxRetries ?? 6;
+      const retrySuffix =
+        retryCount > 0 && retryMax > 0 ? ` · 自动重试 ${retryCount}/${retryMax}` : '';
       return {
         actor: 'busy_ai',
-        actorLabel: `自动进行中 · AI 思考中${parallelBadgeSuffix || '（无需操作）'}`,
+        actorLabel:
+          retryCount > 0 && retryMax > 0
+            ? `自动重试中 (${retryCount}/${retryMax})${parallelBadgeSuffix}`
+            : `自动进行中 · AI 思考中${parallelBadgeSuffix || '（无需操作）'}`,
         isAnimating: true,
-        headline,
+        headline: `${headline}${retrySuffix}`,
         activityLine:
           cp.currentActivity ??
           (geminiStreaming
             ? `Gemini 网页端正在流式输出第 ${cp.round} 轮回复...`
             : `已发送第 ${cp.round} 轮上下文，正在等待 Gemini 回复`),
-        nextActionHint: '当前在自动对话轮次中，无需你操作；收到完整回复后会自动解析并执行。',
+        nextActionHint:
+          retryCount > 0 && retryMax > 0
+            ? `空闲超时看门狗已自动重试 ${retryCount}/${retryMax} 次（输出/思考推进会自动续期）；若全部超时将暂停请你确认。`
+            : '当前在自动对话轮次中，无需你操作；收到完整回复后会自动解析并执行。',
         showElapsedTimer: true,
-        elapsedPrefix: '已等待',
+        elapsedPrefix: retryCount > 0 ? '重试已等待' : '已等待',
         phaseStartedAtMs,
         roundSteps,
         badge,
@@ -433,6 +783,28 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
 
     case 'SEND_RESULT': {
       const isInitialTask = cp.round === 1 && cp.operations.length === 0;
+      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      if (isAutoSendingCheckpoint(cp)) {
+        return {
+          actor: 'busy_local',
+          actorLabel: '自动进行中 · 正在发送下一轮',
+          isAnimating: true,
+          headline: `状态：正在发送至 ${platformLabel}${roundSuffix}`,
+          activityLine:
+            cp.currentActivity ??
+            (isInitialTask
+              ? `初始任务提示词已生成，正在自动发送至 ${platformLabel}...`
+              : `本轮本地工具已执行完毕（${cp.recentSummary}），正在自动发送至 ${platformLabel}...`),
+          nextActionHint: cp.autoSend
+            ? `已开启自动续轮，正在自动发送至 ${platformLabel}，无需手动确认。`
+            : `正在提交至 ${platformLabel}，请稍候。`,
+          showElapsedTimer: true,
+          elapsedPrefix: '正在发送',
+          phaseStartedAtMs,
+          roundSteps,
+          badge,
+        };
+      }
       return {
         actor: 'need_user',
         actorLabel: '需要你介入 · 待发送下一轮',
@@ -445,7 +817,9 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
             : `本轮本地工具已执行完毕（${cp.recentSummary}），结果尚未发回 Gemini`),
         nextActionHint: isInitialTask
           ? '请点击下方「确认发送到 Gemini」正式发起第 1 轮对话。'
-          : '当前未开启自动回传（autoSend=关），请点击「确认发送到 Gemini」继续下一轮。',
+          : cp.autoSend
+            ? '本轮结果待确认发送，请点击「确认发送到 Gemini」继续下一轮。'
+            : '当前未开启自动回传（autoSend=关），请点击「确认发送到 Gemini」继续下一轮。',
         showElapsedTimer: true,
         elapsedPrefix: '等待发送',
         phaseStartedAtMs,
@@ -478,6 +852,29 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
           headline,
           activityLine: cp.pauseReason ?? '本轮结果已暂存，等待确认发送',
           nextActionHint: '核对状态无误后，点击「确认发送到 Gemini」继续对话，或点击「停止」结束任务。',
+          showElapsedTimer: false,
+          elapsedPrefix: '',
+          phaseStartedAtMs,
+          roundSteps,
+          badge,
+        };
+      }
+      if (cp.timeoutPaused) {
+        const retryCount = cp.aiTimeoutRetryCount ?? 0;
+        const retryMax = cp.aiTimeoutMaxRetries ?? 6;
+        return {
+          actor: 'need_user',
+          actorLabel:
+            retryMax > 0
+              ? `需要你确认 · 连续超时 (${retryCount}/${retryMax})`
+              : '需要你确认 · 回复超时',
+          isAnimating: false,
+          headline,
+          activityLine: cp.pauseReason ?? '等待模型回复连续超时，已暂停任务等待确认',
+          nextActionHint:
+            retryMax > 0
+              ? `已自动重试 ${retryCount}/${retryMax} 次仍超时；请确认点击「继续重试（重置 ${retryMax} 次）」、切换模型通道、压缩上下文或停止任务。`
+              : '请确认点击「继续监听」、切换模型通道或停止任务。',
           showElapsedTimer: false,
           elapsedPrefix: '',
           phaseStartedAtMs,

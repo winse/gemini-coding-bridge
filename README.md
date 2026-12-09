@@ -45,12 +45,13 @@
    ```
 3. 打开 Chrome 浏览器，访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序**，选择 `extension/.output/chrome-mv3` 目录。
 
-### 第二步：一页式完成连接配置
+### 第二步：使用 `gcb-setup.exe` 一键绑定
 
-首次安装扩展后会自动打开 **初始化配置页**（也可以随时在工作台左下角点击「初始化配置」打开）：
+不再需要在扩展页拷贝并粘贴命令行脚本：
 
-- **Windows 用户**：直接双击 `installer/windows/Launch-Setup.cmd`，按图形向导点几下即可免管理员权限完成注册；也可在配置页一键复制注册命令执行。详细步骤见 [Windows 安装与连接指南](./docs/INSTALL_WINDOWS.md)。
-- 在配置页选好本地助手路径和你要授权的项目文件夹，点击测试连接，看到 **Rust Host 已连接** 即可开始使用。
+- 在 Chrome 扩展侧边栏右上角打开 **设置** 管理面板，复制自动识别的 32 位 **Chrome 扩展固定 ID**。
+- 双击运行 Rust 编译生成的 `host/target/release/gcb-setup.exe`（或 `installer/windows/Launch-Setup.cmd`），粘贴 ID 后点击 **一键绑定并初始化**，即可自动完成 Host 部署、清单生成、HKCU 免提权注册表写入与自检。详细步骤见 [Windows 安装与连接指南](./docs/INSTALL_WINDOWS.md)。
+- 回到扩展侧边栏 **设置** 面板点击 **检测连接** 并授权本地项目目录，看到 **本地已连接** 即可开始使用。
 
 ### 第三步：打开工作台，开始写代码
 

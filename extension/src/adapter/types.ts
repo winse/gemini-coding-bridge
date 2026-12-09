@@ -1,6 +1,8 @@
 export interface ConversationSnapshot {
   route: string;
   conversationKey: string;
+  /** Human-readable active conversation title extracted from native sidebar/header/document title. */
+  conversationTitle?: string | null;
   assistantMessageKey: string | null;
   userMessageKey: string | null;
   assistantTurnCount: number;
@@ -9,10 +11,14 @@ export interface ConversationSnapshot {
   gcbCodeBlocks: string[];
   /** Clean DOM-extracted human-readable prose with GCB code blocks, thoughts, and SR chrome removed */
   displayProse?: string;
+  /** True when the latest assistant turn displays visible completion action controls (e.g. feedback/redo/copy toolbar). */
+  hasResponseActions?: boolean;
   /** True when the latest assistant turn DOM contains an active/in-progress GCB protocol code block */
   streamingGcbBlock?: boolean;
   /** Raw content of the latest GCB code block (even partial mid-stream) for structured UI preview */
   streamingGcbRaw?: string;
+  /** Total character length of rendered reasoning/thought blocks inside the latest assistant turn (for idle watchdog progress). */
+  thinkingTextLength?: number;
   generating: boolean;
   /** True when Gemini Web is actively invoking a native Cloud Extension / Customize -> Connector */
   cloudToolBusy?: boolean;
@@ -81,10 +87,67 @@ export type AdapterEvent =
   | { type: 'platform_blocked'; reason: string; snapshot: ConversationSnapshot }
   | { type: 'native_confirmation_pending'; summary: string; snapshot: ConversationSnapshot };
 
+export interface SendMessageOptions {
+  /** Allow replacing an existing draft inside the composer (used when editing an unsent turn). */
+  replaceDraft?: boolean;
+}
+
+export interface EditUserTurnParams {
+  originalText: string;
+  newText: string;
+  userTurnIndex: number;
+  domMessageKey?: string;
+  targetSessionId?: string;
+}
+
+export interface EditUserTurnResult {
+  method: 'native-edit' | 'not-found';
+  reason?: string;
+  /** Number of assistant turns strictly preceding the edited user turn in DOM order. */
+  baselineAssistantCount?: number;
+  /** Stable messageKey of the assistant turn immediately preceding the edited user turn. */
+  baselineAssistantKey?: string | null;
+  /** Exact turn signature of the assistant turn directly after the edited turn prior to editing. */
+  replacedAssistantSignature?: string | null;
+  /** Exact turn signature of the last assistant turn in the DOM prior to editing. */
+  preEditTailSignature?: string | null;
+  /** Raw text of the replaced / tail assistant turns prior to editing (for AI Studio provenance). */
+  replacedAssistantTexts?: string[];
+  /** Stable DOM message key of the edited user turn after submission, if resolvable. */
+  editedDomMessageKey?: string;
+  /** GCB/1 identity embedded inside the submitted prompt text (if GCB-wrapped). */
+  gcbIdentity?: {
+    sessionId: string;
+    requestId: string;
+    round: number;
+  };
+}
+
+export interface RetryLastTurnOptions {
+  /** Assistant turn count prior to the current round's outbound prompt (guards against regenerating older turns). */
+  baselineAssistantCount?: number;
+  /** Assistant message key prior to the current round's outbound prompt. */
+  baselineAssistantKey?: string | null;
+}
+
+export interface RetryLastTurnResult {
+  ok: boolean;
+  method: 'error-retry' | 'regenerate' | 'rerun-user' | 'not-found';
+  reason?: string;
+}
+
 export interface PlatformAdapter {
   snapshot(): Promise<ConversationSnapshot>;
-  send(text: string, expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>): Promise<SendReceipt>;
+  send(
+    text: string,
+    expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
+    options?: SendMessageOptions,
+  ): Promise<SendReceipt>;
   observe(listener: (event: AdapterEvent) => void): () => void;
   stopGeneration(): Promise<void>;
   markTurnBaseline(snapshot: ConversationSnapshot): void;
+  readTranscript?(): Promise<ConversationTranscript>;
+  editUserTurn?(params: EditUserTurnParams): Promise<EditUserTurnResult>;
+  /** Safely clicks a native Retry / Regenerate / Rerun button for the active failed or stopped turn without touching historical rounds. */
+  retryLastTurn?(options?: RetryLastTurnOptions): Promise<RetryLastTurnResult>;
 }

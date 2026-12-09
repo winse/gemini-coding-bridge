@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import {
   AskEnvelopeSchema,
   CallsEnvelopeSchema,
@@ -9,6 +10,27 @@ import {
   ToolCallItem,
   ToolName,
 } from './schemas';
+
+export function formatZodIssues(issues: readonly z.ZodIssue[], maxIssues = 3): string {
+  if (!issues || issues.length === 0) return 'schema error';
+  const rendered = issues.slice(0, maxIssues).map((issue) => {
+    const pathStr = issue.path
+      .map((seg, idx) => (typeof seg === 'number' ? `[${seg}]` : idx === 0 ? String(seg) : `.${String(seg)}`))
+      .join('');
+    return pathStr ? `${pathStr}: ${issue.message}` : issue.message;
+  });
+  return issues.length > maxIssues
+    ? `${rendered.join('; ')} (+${issues.length - maxIssues} more)`
+    : rendered.join('; ');
+}
+
+function formatIdentityToken(actual: unknown, expected: string | number): string {
+  if (actual === undefined) return 'undefined';
+  if (typeof actual !== typeof expected) {
+    return `${JSON.stringify(actual)}(${typeof actual})`;
+  }
+  return typeof actual === 'string' && actual !== expected ? JSON.stringify(actual) : String(actual);
+}
 
 export interface ExpectedTurnIdentity {
   session: string;
@@ -101,7 +123,7 @@ export function parseGcbMessage(
       kind: 'error',
       error: {
         code: 'VERSION_MISMATCH',
-        message: `Unsupported GCB protocol version '${String(record.v)}'; expected 1`,
+        message: `Unsupported GCB protocol version ${formatIdentityToken(record.v, 1)}; expected 1`,
         retryable: false,
       },
     };
@@ -113,11 +135,14 @@ export function parseGcbMessage(
     record.request !== expected.request ||
     record.round !== expected.round
   ) {
+    const gotSession = formatIdentityToken(record.session, expected.session);
+    const gotRequest = formatIdentityToken(record.request, expected.request);
+    const gotRound = formatIdentityToken(record.round, expected.round);
     return {
       kind: 'error',
       error: {
         code: 'SESSION_MISMATCH',
-        message: `Turn identity mismatch (expected ${expected.session}/${expected.request}#${expected.round}, got ${String(record.session)}/${String(record.request)}#${String(record.round)})`,
+        message: `Turn identity mismatch (expected ${expected.session}/${expected.request}#${expected.round}, got ${gotSession}/${gotRequest}#${gotRound})`,
         retryable: false,
       },
     };
@@ -131,7 +156,7 @@ export function parseGcbMessage(
           kind: 'error',
           error: {
             code: 'INVALID_PROTOCOL',
-            message: `Invalid 'calls' envelope: ${envRes.error.issues[0]?.message ?? 'schema error'}`,
+            message: `Invalid 'calls' envelope: ${formatZodIssues(envRes.error.issues)}`,
             retryable: false,
           },
         };
@@ -159,7 +184,7 @@ export function parseGcbMessage(
               kind: 'error',
               error: {
                 code: 'INVALID_ARGS',
-                message: `Invalid arguments for '${call.name}': ${argsRes.error.issues[0]?.message ?? 'invalid args'}`,
+                message: `Invalid arguments for '${call.name}': ${formatZodIssues(argsRes.error.issues)}`,
                 retryable: false,
               },
             };
@@ -209,7 +234,7 @@ export function parseGcbMessage(
           kind: 'error',
           error: {
             code: 'INVALID_PROTOCOL',
-            message: `Invalid 'done' envelope: ${doneRes.error.issues[0]?.message ?? 'schema error'}`,
+            message: `Invalid 'done' envelope: ${formatZodIssues(doneRes.error.issues)}`,
             retryable: false,
           },
         };
@@ -224,7 +249,7 @@ export function parseGcbMessage(
           kind: 'error',
           error: {
             code: 'INVALID_PROTOCOL',
-            message: `Invalid 'ask' envelope: ${askRes.error.issues[0]?.message ?? 'schema error'}`,
+            message: `Invalid 'ask' envelope: ${formatZodIssues(askRes.error.issues)}`,
             retryable: false,
           },
         };

@@ -2,8 +2,10 @@ use crate::error::{HostError, HostResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +61,13 @@ impl From<&WorkspaceRecord> for WorkspacePublicSummary {
 pub struct WorkspaceRegistry {
     state_file: PathBuf,
     records: HashMap<String, WorkspaceRecord>,
+    last_disk_stamp: Option<(Option<SystemTime>, u64)>,
+}
+
+fn read_disk_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.modified().ok(), meta.len()))
 }
 
 impl WorkspaceRegistry {
@@ -68,6 +77,7 @@ impl WorkspaceRegistry {
         restrict_dir_permissions(data_dir);
 
         let state_file = data_dir.join("workspaces.json");
+        let last_disk_stamp = read_disk_stamp(&state_file);
         let records = if state_file.exists() {
             let content = fs::read_to_string(&state_file).map_err(|e| {
                 HostError::invalid_protocol(format!("Failed reading workspaces.json: {e}"))
@@ -84,19 +94,57 @@ impl WorkspaceRegistry {
         Ok(Self {
             state_file,
             records,
+            last_disk_stamp,
         })
     }
 
-    pub fn save(&self) -> HostResult<()> {
+    pub fn needs_reload(&self) -> bool {
+        read_disk_stamp(&self.state_file) != self.last_disk_stamp
+    }
+
+    /// Reloads persisted non-ephemeral workspaces from `workspaces.json` so multiple concurrent
+    /// browser host processes sharing one data directory observe each other's authorizations and
+    /// revocations without dropping in-memory ephemeral Git worktrees.
+    pub fn reload_from_disk(&mut self) -> HostResult<()> {
+        let stamp = read_disk_stamp(&self.state_file);
+        if self.state_file.exists() {
+            let content = fs::read_to_string(&self.state_file).map_err(|e| {
+                HostError::invalid_protocol(format!("Failed reading workspaces.json: {e}"))
+            })?;
+            if let Ok(list) = serde_json::from_str::<Vec<WorkspaceRecord>>(&content) {
+                self.records.retain(|_, r| r.ephemeral);
+                for rec in list.into_iter().filter(|r| !r.ephemeral) {
+                    self.records.insert(rec.workspace_id.clone(), rec);
+                }
+            }
+        }
+        self.last_disk_stamp = stamp;
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> HostResult<()> {
         let mut list: Vec<&WorkspaceRecord> =
             self.records.values().filter(|r| !r.ephemeral).collect();
         list.sort_by_key(|r| r.created_at_ms);
         let serialized = serde_json::to_string_pretty(&list)
             .map_err(|e| HostError::invalid_protocol(format!("Serialize workspaces failed: {e}")))?;
-        fs::write(&self.state_file, serialized).map_err(|e| {
-            HostError::permission_denied(format!("Failed writing workspaces.json: {e}"))
+        let parent = self
+            .state_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp = NamedTempFile::new_in(parent).map_err(|e| {
+            HostError::permission_denied(format!("Failed creating temp workspaces file: {e}"))
+        })?;
+        tmp.write_all(serialized.as_bytes()).map_err(|e| {
+            HostError::permission_denied(format!("Failed writing temp workspaces file: {e}"))
+        })?;
+        let _ = tmp.as_file().sync_data();
+        tmp.persist(&self.state_file).map_err(|e| {
+            HostError::permission_denied(format!("Failed persisting workspaces.json: {}", e.error))
         })?;
         restrict_file_permissions(&self.state_file);
+        self.last_disk_stamp = read_disk_stamp(&self.state_file);
         Ok(())
     }
 
@@ -105,6 +153,7 @@ impl WorkspaceRegistry {
         selected_dir: &Path,
         allow_send_to_gemini: bool,
     ) -> HostResult<WorkspacePublicSummary> {
+        let _ = self.reload_from_disk();
         let canonical = fs::canonicalize(selected_dir).map_err(|e| {
             HostError::invalid_path(format!("Selected directory does not exist or is inaccessible: {e}"))
         })?;
@@ -211,6 +260,7 @@ impl WorkspaceRegistry {
     }
 
     pub fn revoke(&mut self, workspace_id: &str) -> HostResult<bool> {
+        let _ = self.reload_from_disk();
         if let Some(rec) = self.records.get_mut(workspace_id) {
             rec.revoked = true;
             if !rec.ephemeral {

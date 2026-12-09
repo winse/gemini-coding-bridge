@@ -1,45 +1,159 @@
 import { PermissionMode } from '../native/client';
+import {
+  clampPreferenceAiTimeoutMs,
+  clampRetryCount,
+  DEFAULT_AI_TIMEOUT_MAX_RETRIES,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+  MAX_STREAM_MAX_RETRIES,
+} from '../agent/retry-policy';
 
 export type WebModelPlatform = 'gemini' | 'aistudio';
 
+export interface PersistedModelSelection {
+  /** Display label shown on the model picker trigger (e.g. "Neon High", "Auto"). */
+  currentLabel: string;
+  /** Primary menu option label to click when restoring (e.g. "Deeper analysis", "Auto"). */
+  primaryLabel?: string;
+  /** Optional submenu group label (e.g. "Thinking level"). */
+  submenuParent?: string;
+  /** Optional submenu option label (e.g. "Medium", "High"). */
+  submenuLabel?: string;
+  /** Timestamp (ms) of the last model update. */
+  updatedAtMs?: number;
+}
+
+export type SelectedModelByPlatform = Partial<Record<WebModelPlatform, PersistedModelSelection>>;
+
+export function normalizePersistedModelSelection(raw: unknown): PersistedModelSelection | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const clean = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined;
+    const s = v.replace(/\s+/g, ' ').trim().slice(0, 120);
+    return s || undefined;
+  };
+  const currentLabel = clean(obj.currentLabel);
+  const primaryLabel = clean(obj.primaryLabel);
+  const submenuParent = clean(obj.submenuParent);
+  const submenuLabel = clean(obj.submenuLabel);
+  const resolvedCurrent = currentLabel ?? primaryLabel;
+  if (!resolvedCurrent) return null;
+  const out: PersistedModelSelection = { currentLabel: resolvedCurrent };
+  if (primaryLabel) out.primaryLabel = primaryLabel;
+  if (submenuParent && submenuLabel) {
+    out.submenuParent = submenuParent;
+    out.submenuLabel = submenuLabel;
+  }
+  if (typeof obj.updatedAtMs === 'number' && Number.isFinite(obj.updatedAtMs) && obj.updatedAtMs > 0) {
+    out.updatedAtMs = Math.round(obj.updatedAtMs);
+  }
+  return out;
+}
+
+export function normalizeSelectedModelByPlatform(raw: unknown): SelectedModelByPlatform | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: SelectedModelByPlatform = {};
+  for (const platform of ['gemini', 'aistudio'] as const) {
+    const normalized = normalizePersistedModelSelection(obj[platform]);
+    if (normalized) {
+      out[platform] = normalized;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Codex-style tool execution approval policy:
+ * - `'ask'`: Always prompt according to the active `PermissionMode` (safe default).
+ * - `'smart'`: Auto-approve routine edits/commands; prompt only when potentially unsafe risks are detected.
+ * - `'full_access'`: Auto-approve all approval-gated workspace edits, commands, and MCP calls (audit log & host hard guards remain active).
+ */
+export type ApprovalPolicy = 'ask' | 'smart' | 'full_access';
+
+/**
+ * Codex-style follow-up submission behavior while a task is actively running:
+ * - `'queue'`: Enqueue follow-up messages into the docked tray and run them sequentially once the active task finishes.
+ * - `'steer'`: Immediately steer the running task (interrupting `WAIT_AI` or injecting at the next boundary).
+ */
+export type FollowUpBehavior = 'queue' | 'steer';
+
 export interface BridgePreferences {
   mode: PermissionMode;
+  /**
+   * Default is `'ask'` so approval cards remain visible unless the user opts into `'smart'` or `'full_access'`.
+   */
+  approvalPolicy?: ApprovalPolicy;
+  /**
+   * Default is `'queue'` (press Ctrl+Enter to temporarily invert between Queue and Steer).
+   */
+  followUpBehavior?: FollowUpBehavior;
   /**
    * Default is strictly `false` (manual confirmation before submitting to web model)
    * per SPEC 1.2 & 14.2.
    */
   autoSend: boolean;
   selectedWorkspaceId: string | null;
+  selectedProjectId?: string | null;
   agentAllowedCommands: string[];
   /**
-   * Maximum concurrent background worker tabs for V3 Subagent orchestration (`1..4`, default `3`).
+   * Maximum concurrent background worker tabs for V3 Subagent orchestration (`1..16`, default `3`).
    */
   maxConcurrentWorkers?: number;
   /**
    * Active primary inference web channel (`'gemini'` = Gemini Web, `'aistudio'` = Google AI Studio).
    */
   preferredPlatform?: WebModelPlatform;
+  /**
+   * Stream idle timeout in milliseconds when awaiting model reply (`30_000..1_800_000`, default `300_000` / 5 min).
+   */
+  aiTimeoutMs?: number;
+  /**
+   * Maximum automatic retries on model-reply timeout before pausing for user confirmation (`0..100`, default `6`).
+   */
+  aiTimeoutMaxRetries?: number;
+  /**
+   * Last selected web model per platform (`gemini` / `aistudio`), restored on initialization
+   * and synced before each outgoing agent request.
+   */
+  selectedModelByPlatform?: SelectedModelByPlatform;
 }
+
+export const MIN_WORKER_CONCURRENCY = 1;
+export const MAX_WORKER_CONCURRENCY = 16;
 
 export const DEFAULT_PREFERENCES: BridgePreferences = {
   mode: 'edit',
+  approvalPolicy: 'ask',
+  followUpBehavior: 'queue',
   autoSend: false,
   selectedWorkspaceId: null,
   agentAllowedCommands: [],
   maxConcurrentWorkers: 3,
   preferredPlatform: 'gemini',
+  aiTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+  aiTimeoutMaxRetries: DEFAULT_AI_TIMEOUT_MAX_RETRIES,
 };
 
 const STORAGE_KEY = 'gcb_preferences_v1';
 let memoryFallback: BridgePreferences = { ...DEFAULT_PREFERENCES };
 
-function clampConcurrency(val: unknown): number {
+export function clampConcurrency(val: unknown): number {
   const n = typeof val === 'number' && Number.isFinite(val) ? Math.round(val) : 3;
-  return Math.max(1, Math.min(4, n));
+  return Math.max(MIN_WORKER_CONCURRENCY, Math.min(MAX_WORKER_CONCURRENCY, n));
 }
 
 function normalizePlatform(val: unknown): WebModelPlatform {
   return val === 'aistudio' ? 'aistudio' : 'gemini';
+}
+
+export function normalizeApprovalPolicy(val: unknown): ApprovalPolicy {
+  if (val === 'smart' || val === 'full_access') return val;
+  return 'ask';
+}
+
+export function normalizeFollowUpBehavior(val: unknown): FollowUpBehavior {
+  return val === 'steer' ? 'steer' : 'queue';
 }
 
 export async function loadPreferences(): Promise<BridgePreferences> {
@@ -50,8 +164,22 @@ export async function loadPreferences(): Promise<BridgePreferences> {
       ...DEFAULT_PREFERENCES,
       ...stored,
     };
+    merged.approvalPolicy = normalizeApprovalPolicy(merged.approvalPolicy);
+    merged.followUpBehavior = normalizeFollowUpBehavior(merged.followUpBehavior);
     merged.maxConcurrentWorkers = clampConcurrency(merged.maxConcurrentWorkers);
     merged.preferredPlatform = normalizePlatform(merged.preferredPlatform);
+    merged.aiTimeoutMs = clampPreferenceAiTimeoutMs(merged.aiTimeoutMs);
+    merged.aiTimeoutMaxRetries = clampRetryCount(
+      merged.aiTimeoutMaxRetries,
+      DEFAULT_AI_TIMEOUT_MAX_RETRIES,
+      MAX_STREAM_MAX_RETRIES,
+    );
+    const normSelectedModels = normalizeSelectedModelByPlatform(merged.selectedModelByPlatform);
+    if (normSelectedModels) {
+      merged.selectedModelByPlatform = normSelectedModels;
+    } else {
+      delete merged.selectedModelByPlatform;
+    }
     return merged;
   }
   return { ...memoryFallback };
@@ -59,12 +187,33 @@ export async function loadPreferences(): Promise<BridgePreferences> {
 
 export async function savePreferences(patch: Partial<BridgePreferences>): Promise<BridgePreferences> {
   const current = await loadPreferences();
+  const mergedSelectedModels =
+    patch.selectedModelByPlatform !== undefined
+      ? {
+          ...(current.selectedModelByPlatform ?? {}),
+          ...patch.selectedModelByPlatform,
+        }
+      : current.selectedModelByPlatform;
   const next: BridgePreferences = {
     ...current,
     ...patch,
   };
+  next.approvalPolicy = normalizeApprovalPolicy(next.approvalPolicy);
+  next.followUpBehavior = normalizeFollowUpBehavior(next.followUpBehavior);
   next.maxConcurrentWorkers = clampConcurrency(next.maxConcurrentWorkers);
   next.preferredPlatform = normalizePlatform(next.preferredPlatform);
+  next.aiTimeoutMs = clampPreferenceAiTimeoutMs(next.aiTimeoutMs);
+  next.aiTimeoutMaxRetries = clampRetryCount(
+    next.aiTimeoutMaxRetries,
+    DEFAULT_AI_TIMEOUT_MAX_RETRIES,
+    MAX_STREAM_MAX_RETRIES,
+  );
+  const normSelectedModels = normalizeSelectedModelByPlatform(mergedSelectedModels);
+  if (normSelectedModels) {
+    next.selectedModelByPlatform = normSelectedModels;
+  } else {
+    delete next.selectedModelByPlatform;
+  }
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     await chrome.storage.local.set({ [STORAGE_KEY]: next });
   } else {

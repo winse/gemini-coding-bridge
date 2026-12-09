@@ -10,6 +10,7 @@ import {
   ConversationBinding,
   ConversationSnapshot,
   DomAIStudioAdapter,
+  DomGeminiAdapter,
   deriveAIStudioConversationKey,
   findAIStudioComposer,
   PlatformAdapter,
@@ -26,7 +27,12 @@ import {
   ToolPreviewInfo,
   WorkspaceSummary,
 } from '../src/native/client';
-import { diagnoseProtocolDrift } from '../src/protocol/drift-detector';
+import { readDomSnapshot } from '../src/adapter/reader';
+import {
+  diagnoseProtocolDrift,
+  isMissingEnvelopeActionNarration,
+} from '../src/protocol/drift-detector';
+import { classifyDomUserTurn } from '../src/storage/history-sync';
 import { IndexedDbCheckpointStore } from '../src/storage/indexeddb';
 
 class MockV5Adapter implements PlatformAdapter {
@@ -97,14 +103,24 @@ class MockV5Adapter implements PlatformAdapter {
     return () => this.listeners.delete(listener);
   }
 
-  async stopGeneration(): Promise<void> {}
+  stopCalls = 0;
+
+  async stopGeneration(): Promise<void> {
+    this.stopCalls += 1;
+  }
   markTurnBaseline(_snapshot: ConversationSnapshot): void {}
 
-  emitRawReply(rawText: string, gcbCodeBlocks: string[] = []): void {
+  emitRawReply(
+    rawText: string,
+    gcbCodeBlocks: string[] = [],
+    opts?: { displayProse?: string; hasResponseActions?: boolean },
+  ): void {
     this.currentSnapshot.assistantTurnCount += 1;
     this.currentSnapshot.assistantMessageKey = `a:${this.currentSnapshot.assistantTurnCount}`;
     this.currentSnapshot.text = rawText;
     this.currentSnapshot.gcbCodeBlocks = gcbCodeBlocks;
+    this.currentSnapshot.displayProse = opts?.displayProse;
+    this.currentSnapshot.hasResponseActions = opts?.hasResponseActions;
     for (const cb of this.listeners) {
       cb({ type: 'turn_completed', snapshot: structuredClone(this.currentSnapshot) });
     }
@@ -724,5 +740,624 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
     ).toBe(true);
 
     runtime.dispose();
+  });
+
+  it('never misclassifies exact-identity schema/arg/tool/multi-block failures as TYPE_B_METADATA_MISMATCH and self-heals with tool signatures', async () => {
+    const expected = { session: 's-mxek1bx1-omkt', request: 'r2', round: 2 };
+    const next = { session: 's-mxek1bx1-omkt', request: 'r3', round: 3 };
+
+    // 1. Exact identity DOM `calls` with invalid args across multiple calls -> TYPE_E_SCHEMA_ERROR with ALL errors & signatures
+    const badArgsBlock = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: expected.session,
+      request: expected.request,
+      round: expected.round,
+      calls: [
+        { id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } },
+        { id: 'c2', name: 'list_files', args: { path: 'extension', maxDepth: 3 } },
+      ],
+    });
+    const badArgsDiag = diagnoseProtocolDrift(
+      `先定位顶部 header：\nCode snippet\n${badArgsBlock}`,
+      expected,
+      new Set(),
+      [badArgsBlock],
+    );
+    expect(badArgsDiag.kind).toBe('recoverable_drift');
+    if (badArgsDiag.kind === 'recoverable_drift') {
+      expect(badArgsDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+      expect(badArgsDiag.reason).toContain('INVALID_ARGS');
+      expect(badArgsDiag.reason).toContain('path');
+      expect(badArgsDiag.reason).not.toContain('信封标识漏写或轮号过期');
+      const prompt = badArgsDiag.buildRecoveryPrompt(next);
+      expect(prompt).toContain('DRIFT_SCHEMA_ERROR: INVALID_ARGS');
+      expect(prompt).toContain('轮次标识正确');
+      expect(prompt).toContain('maxDepth');
+      expect(prompt).toContain('search({query');
+      expect(prompt).toContain('list_files({path?');
+      expect(classifyDomUserTurn(prompt).isInternalGcbEnvelope).toBe(true);
+    }
+
+    // 2. Unknown tool name -> TYPE_E_SCHEMA_ERROR listing valid built-in tools
+    const unknownToolBlock = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      ...expected,
+      calls: [{ id: 'c1', name: 'find_files', args: { query: 'header' } }],
+    });
+    const unknownToolDiag = diagnoseProtocolDrift('', expected, new Set(), [unknownToolBlock]);
+    expect(unknownToolDiag.kind).toBe('recoverable_drift');
+    if (unknownToolDiag.kind === 'recoverable_drift') {
+      expect(unknownToolDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+      expect(unknownToolDiag.reason).toContain('TOOL_NOT_FOUND');
+      expect(unknownToolDiag.buildRecoveryPrompt(next)).toContain('list_files');
+    }
+
+    // 3. Too many calls (>4) & extra envelope key & `arguments` instead of `args`
+    const overBatchBlock = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      ...expected,
+      thought: 'extra key',
+      calls: [
+        { id: 'c1', name: 'project_info', arguments: {} },
+        { id: 'c2', name: 'project_info', args: {} },
+        { id: 'c3', name: 'project_info', args: {} },
+        { id: 'c4', name: 'project_info', args: {} },
+        { id: 'c5', name: 'project_info', args: {} },
+      ],
+    });
+    const overBatchDiag = diagnoseProtocolDrift('', expected, new Set(), [overBatchBlock]);
+    expect(overBatchDiag.kind).toBe('recoverable_drift');
+    if (overBatchDiag.kind === 'recoverable_drift') {
+      expect(overBatchDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+      const prompt = overBatchDiag.buildRecoveryPrompt(next);
+      expect(prompt).toContain('超过单轮上限 4');
+      expect(prompt).toContain('thought');
+      expect(prompt).toContain('"args"，而非 "arguments"');
+    }
+
+    // 4. Duplicate call id & extra key on `done`
+    const dupIdBlock = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      ...expected,
+      calls: [
+        { id: 'c1', name: 'project_info', args: {} },
+        { id: 'c1', name: 'list_files', args: {} },
+      ],
+    });
+    const dupIdDiag = diagnoseProtocolDrift('', expected, new Set(), [dupIdBlock]);
+    expect(dupIdDiag.kind === 'recoverable_drift' && dupIdDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+
+    const badDoneBlock = JSON.stringify({
+      v: 1,
+      type: 'done',
+      ...expected,
+      summary: 'done',
+      files: ['a.ts'],
+    });
+    const badDoneDiag = diagnoseProtocolDrift('', expected, new Set(), [badDoneBlock]);
+    expect(badDoneDiag.kind).toBe('recoverable_drift');
+    if (badDoneDiag.kind === 'recoverable_drift') {
+      expect(badDoneDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+      expect(badDoneDiag.reason).toContain('files');
+    }
+
+    // 5. Multiple DOM blocks / multiple ```gcb fences -> TYPE_E_SCHEMA_ERROR (not metadata mismatch!)
+    const validCallA = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      ...expected,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const validCallB = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      ...expected,
+      calls: [{ id: 'c2', name: 'list_files', args: {} }],
+    });
+    const multiDomDiag = diagnoseProtocolDrift('', expected, new Set(), [validCallA, validCallB]);
+    expect(multiDomDiag.kind).toBe('recoverable_drift');
+    if (multiDomDiag.kind === 'recoverable_drift') {
+      expect(multiDomDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+      expect(multiDomDiag.reason).toContain('2 个独立 GCB 代码块');
+    }
+
+    // 6. Non-gcb fence (```json) with exact identity but INVALID_ARGS -> TYPE_E_SCHEMA_ERROR + fence hint
+    const wrongFenceBadArgs = `\`\`\`json\n${badArgsBlock}\n\`\`\``;
+    const wrongFenceDiag = diagnoseProtocolDrift(wrongFenceBadArgs, expected);
+    expect(wrongFenceDiag.kind).toBe('recoverable_drift');
+    if (wrongFenceDiag.kind === 'recoverable_drift') {
+      expect(wrongFenceDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+      expect(wrongFenceDiag.buildRecoveryPrompt(next)).toContain('改为 ```gcb');
+    }
+
+    // 7. Invalid JSON syntax vs truncated DOM block
+    const badJsonDiag = diagnoseProtocolDrift('', expected, new Set(), [
+      `{"v":1,"type":"calls","session":"${expected.session}",}`,
+    ]);
+    expect(badJsonDiag.kind === 'recoverable_drift' && badJsonDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
+
+    const truncatedDomDiag = diagnoseProtocolDrift('', expected, new Set(), [
+      `{"v":1,"type":"calls","session":"${expected.session}","calls":[`,
+    ]);
+    expect(truncatedDomDiag.kind === 'recoverable_drift' && truncatedDomDiag.driftType).toBe('TYPE_D_TRUNCATED_FENCE');
+
+    // 8. Stringified integer `round` ("2" vs 2) with exact session & request -> zero-round normalization when body is valid
+    const strRoundValid = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: expected.session,
+      request: expected.request,
+      round: '2',
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const strRoundDiag = diagnoseProtocolDrift('', expected, new Set(), [strRoundValid]);
+    expect(strRoundDiag.kind).toBe('normalized_envelope');
+    if (strRoundDiag.kind === 'normalized_envelope') {
+      expect(strRoundDiag.envelope.round).toBe(2);
+    }
+
+    // Stale string `round` ("1" vs 2) -> TYPE_B_METADATA_MISMATCH showing explicit string type
+    const staleStrRound = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: expected.session,
+      request: expected.request,
+      round: '1',
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const staleStrDiag = diagnoseProtocolDrift('', expected, new Set(), [staleStrRound]);
+    expect(staleStrDiag.kind).toBe('recoverable_drift');
+    if (staleStrDiag.kind === 'recoverable_drift') {
+      expect(staleStrDiag.driftType).toBe('TYPE_B_METADATA_MISMATCH');
+      expect(staleStrDiag.reason).toContain('round="1" (string，应为 number)');
+    }
+
+    // 9. Version mismatch, confusable hyphen, and combined identity + arg error show exact differences
+    const badVersion = JSON.stringify({
+      v: '1',
+      type: 'calls',
+      ...expected,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const badVerDiag = diagnoseProtocolDrift('', expected, new Set(), [badVersion]);
+    expect(badVerDiag.kind).toBe('recoverable_drift');
+    if (badVerDiag.kind === 'recoverable_drift') {
+      expect(badVerDiag.driftType).toBe('TYPE_B_METADATA_MISMATCH');
+      expect(badVerDiag.reason).toContain('v="1" (string，应为 number)');
+    }
+
+    const badHyphen = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: 's\u2011mxek1bx1-omkt',
+      request: 'r2',
+      round: 2,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const badHyphenDiag = diagnoseProtocolDrift('', expected, new Set(), [badHyphen]);
+    expect(badHyphenDiag.kind).toBe('recoverable_drift');
+    if (badHyphenDiag.kind === 'recoverable_drift') {
+      expect(badHyphenDiag.driftType).toBe('TYPE_B_METADATA_MISMATCH');
+      expect(badHyphenDiag.reason).toContain('非 ASCII 连字符');
+    }
+
+    const combinedDrift = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: expected.session,
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } }],
+    });
+    const combinedDiag = diagnoseProtocolDrift('', expected, new Set(), [combinedDrift]);
+    expect(combinedDiag.kind).toBe('recoverable_drift');
+    if (combinedDiag.kind === 'recoverable_drift') {
+      expect(combinedDiag.driftType).toBe('TYPE_B_METADATA_MISMATCH');
+      const prompt = combinedDiag.buildRecoveryPrompt(next);
+      expect(prompt).toContain('DRIFT_METADATA_MISMATCH');
+      expect(prompt).toContain("Unrecognized key(s) in object: 'path'");
+      expect(prompt).toContain('search({query');
+    }
+
+    // 10. End-to-end AgentRuntime: Round 1 invalid args -> auto-heals with signature -> Round 2 succeeds!
+    const adapter = new MockV5Adapter();
+    const host = new MockV5Host();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store);
+    const cp0 = await runtime.startTask({
+      tabId: 1,
+      workspaceId: 'ws-v5',
+      userTask: '优化顶部 header 高度',
+      mode: 'agent',
+      autoSend: true,
+    });
+
+    const r1Bad = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: cp0.sessionId,
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } }],
+    });
+    adapter.emitRawReply(`先定位顶部 header：\n${r1Bad}`, [r1Bad]);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(2);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    expect(adapter.sentMessages[1]).toContain('DRIFT_SCHEMA_ERROR: INVALID_ARGS');
+    expect(adapter.sentMessages[1]).not.toContain('DRIFT_METADATA_MISMATCH');
+    expect(adapter.sentMessages[1]).toContain('search({query');
+    expect(runtime.getCheckpoint()?.logs.some((l) => l.detail?.includes('"path":"extension"'))).toBe(true);
+
+    // Model repeats invalid args on Round 2 -> circuit-breaks showing REAL TYPE_E_SCHEMA_ERROR reason
+    const r2Bad = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: cp0.sessionId,
+      request: 'r2',
+      round: 2,
+      calls: [{ id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } }],
+    });
+    adapter.emitRawReply(`再次检索：\n${r2Bad}`, [r2Bad]);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    });
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('TYPE_E_SCHEMA_ERROR');
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('INVALID_ARGS');
+    expect(runtime.getCheckpoint()?.pauseReason).not.toContain('TYPE_B_METADATA_MISMATCH');
+
+    // Manual full protocol reset includes tool signatures, last error, and stays recognized as internal turn
+    await runtime.sendProtocolReminder();
+    const resetMsg = adapter.sentMessages[2] ?? '';
+    expect(classifyDomUserTurn(resetMsg).isInternalGcbEnvelope).toBe(true);
+    expect(resetMsg).toContain('[内置本地工具签名]');
+    expect(resetMsg).toContain('INVALID_ARGS');
+
+    runtime.dispose();
+  });
+
+  it('deduplicates identical DOM gcb blocks and skips hidden/thought code blocks even when outer host pane is hidden', () => {
+    const payload = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: 's-dom-1',
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    const draftInThought = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: 's-dom-1',
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c0', name: 'list_files', args: {} }],
+    });
+
+    document.body.innerHTML = `
+      <div id="outer-fullpage-hidden" style="display: none;">
+        <model-response id="resp-1">
+          <thinking-process>
+            <code-block><pre><code class="language-gcb">${draftInThought}</code></pre></code-block>
+          </thinking-process>
+          <div hidden>
+            <code-block><pre><code class="language-gcb">${draftInThought}</code></pre></code-block>
+          </div>
+          <div class="cdk-visually-hidden">
+            <code-block><pre><code class="language-gcb">${draftInThought}</code></pre></code-block>
+          </div>
+          <p>开始检查项目。</p>
+          <code-block><pre><code class="language-gcb">${payload}</code></pre></code-block>
+          <code-block><pre><code class="language-gcb">${payload}</code></pre></code-block>
+        </model-response>
+      </div>
+    `;
+
+    const snap = readDomSnapshot(document, 'https://gemini.google.com/app/test-conv', 'doc-1');
+    expect(snap.gcbCodeBlocks).toEqual([payload]);
+  });
+
+  it('auto-recovers TYPE_F_MISSING_ENVELOPE plain-text action narration without false positives, and handles idle continuation & protocol reset cleanly', async () => {
+    const expected = { session: 's-missing-1', request: 'r2', round: 2 };
+    const next = { session: 's-missing-1', request: 'r3', round: 3 };
+
+    // 1. Positive narration cases (Chinese & English, including exact reported Neon replies)
+    const r2Narration =
+      '已定位到 extension/entrypoints/workbench/ui.ts 第 5002 行。接下来读取该处上下文、检查扩展的本地持久化习惯以及 extension/package.json 的验证脚本。';
+    const r3Narration =
+      '继续读取 extension/entrypoints/workbench/ui.ts 中 placeholder 上下文、持久化存储方式及发送入口。';
+    const r2Diag = diagnoseProtocolDrift(r2Narration, expected);
+    expect(r2Diag.kind).toBe('recoverable_drift');
+    if (r2Diag.kind === 'recoverable_drift') {
+      expect(r2Diag.driftType).toBe('TYPE_F_MISSING_ENVELOPE');
+      expect(r2Diag.detectedTool).toBe('read_files');
+      const prompt = r2Diag.buildRecoveryPrompt(next);
+      expect(prompt).toContain('DRIFT_MISSING_ENVELOPE');
+      expect(prompt).toContain('read_files({files:');
+      expect(prompt).toContain('```gcb');
+      expect(classifyDomUserTurn(prompt).isInternalGcbEnvelope).toBe(true);
+    }
+
+    expect(diagnoseProtocolDrift(r3Narration, expected).kind).toBe('recoverable_drift');
+    expect(
+      isMissingEnvelopeActionNarration("I'll read extension/entrypoints/workbench/ui.ts around line 5002 next."),
+    ).toBe(true);
+    expect(isMissingEnvelopeActionNarration('Let me inspect package.json and run the tests.')).toBe(true);
+    expect(isMissingEnvelopeActionNarration('Reading src/agent/loop.ts now.')).toBe(true);
+
+    // Background job option suppresses TYPE_F_MISSING_ENVELOPE so WAIT_JOBS still works
+    expect(
+      diagnoseProtocolDrift(r2Narration, expected, new Set(), [], undefined, {
+        skipMissingEnvelopeCheck: true,
+      }).kind,
+    ).toBe('no_drift');
+
+    // 2. Negative guards: refusals, questions, user-directed advice, completed past-tense, code examples, long prose
+    const nonDriftCases = [
+      '我只是一个AI语言模型，暂时无法读取你的本地文件。',
+      '请问接下来需要先修改 ui.ts 吗？',
+      'Should I read package.json next?',
+      '已完成修改。接下来你可以运行 npm test 验证。',
+      'You can run npm test to verify.',
+      '我先读取了 ui.ts。修改已经全部完成，测试通过。',
+      'Running tests passed.',
+      '下面是示例说明，不需要执行：',
+      '后台编译任务仍在运行，继续等待退出通知。',
+      '请先参考下面写法：\n```ts\nconst x = 1;\n```',
+      `接下来读取文件：${'说明'.repeat(500)}`,
+    ];
+    for (const text of nonDriftCases) {
+      expect(diagnoseProtocolDrift(text, expected).kind, `should be no_drift: ${text.slice(0, 40)}`).toBe(
+        'no_drift',
+      );
+    }
+
+    // 3. End-to-end runtime: R1 succeeds -> R2 prose narration auto-heals 1/1 -> R3 repeats -> pauses with driftPaused=true
+    const adapter = new MockV5Adapter();
+    const host = new MockV5Host();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store);
+    const cp0 = await runtime.startTask({
+      tabId: 1,
+      workspaceId: 'ws-v5',
+      userTask: '优化 placeholder 提示词',
+      mode: 'agent',
+      autoSend: true,
+    });
+
+    const validR1 = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: cp0.sessionId,
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    adapter.emitRawReply(`正在定位输入框 placeholder。\n\`\`\`gcb\n${validR1}\n\`\`\``, [validR1]);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(2);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    // Tool result envelope reminds model not to stop at prose-only narration
+    expect(adapter.sentMessages[1]).toContain('切勿仅输出');
+
+    // Round 2: Model drops ```gcb block after announcing next reads -> 1/2 targeted auto-reminder fires
+    // Also verify chrome-polluted raw text (`Gemini said ... Good response`) still matches via cleanDisplayProse!
+    adapter.emitRawReply(`Gemini said\n${r2Narration}\nGood response Bad response`, [], {
+      displayProse: r2Narration,
+      hasResponseActions: true,
+    });
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(3);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    expect(adapter.sentMessages[2]).toContain('DRIFT_MISSING_ENVELOPE 1/2');
+    expect(adapter.sentMessages[2]).toContain('read_files');
+    expect(classifyDomUserTurn(adapter.sentMessages[2]!).isInternalGcbEnvelope).toBe(true);
+
+    // Round 3: Model returns a completely empty reply (chrome-only `Gemini said` + action toolbar, displayProse='')
+    // -> 2/2 escalated full protocol reminder fires automatically!
+    adapter.emitRawReply('Gemini said\nthumb_up thumb_down refresh', [], {
+      displayProse: '',
+      hasResponseActions: true,
+    });
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(4);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    expect(adapter.sentMessages[3]).toContain('DRIFT_EMPTY_REPLY 2/2');
+    expect(adapter.sentMessages[3]).toContain('[内置本地工具签名]');
+    expect(classifyDomUserTurn(adapter.sentMessages[3]!).isInternalGcbEnvelope).toBe(true);
+
+    // Round 4: Model drops ```gcb block a 3rd consecutive time -> circuit breaker pauses cleanly with driftPaused=true
+    adapter.emitRawReply(r3Narration, []);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    });
+    expect(runtime.getCheckpoint()?.driftPaused).toBe(true);
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('TYPE_F_MISSING_ENVELOPE');
+    expect(adapter.sentMessages).toHaveLength(4);
+
+    // 4. User clicks `继续监听` (resume into idle WAIT_AI) and then types `继续` via steerImmediately:
+    //    MUST NOT call stopGeneration(), MUST NOT lie "请立即停止上轮未完成思路", MUST attach protocol reminder!
+    await runtime.resume();
+    expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    const stopCallsBefore = adapter.stopCalls;
+    const outcome = await runtime.steerImmediately('继续');
+    expect(outcome).toBe('continued');
+    expect(adapter.stopCalls).toBe(stopCallsBefore);
+    const idleContinueMsg = adapter.sentMessages[4] ?? '';
+    expect(idleContinueMsg).toContain('[用户追问 ·');
+    expect(idleContinueMsg).not.toContain('请立即停止上轮未完成思路');
+    expect(idleContinueMsg).toContain('[协议提醒]');
+    expect(idleContinueMsg).toContain('read_files');
+    expect(idleContinueMsg).toContain('```gcb');
+    const classifiedContinue = classifyDomUserTurn(idleContinueMsg);
+    expect(classifiedContinue.isInternalGcbEnvelope).toBe(false);
+    expect(classifiedContinue.extractedUserPrompt).toBe('继续');
+
+    // 5. General non-question plain-text & completed prose summary auto-remind instead of getting stuck paused!
+    adapter.emitRawReply('当前说明到此为止。', []);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(6);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    expect(adapter.sentMessages[5]).toContain('DRIFT_MISSING_ENVELOPE 1/2');
+
+    // Clarifying question from model pauses politely WITHOUT auto-reminding, and user's `继续` still gets protocol guidance
+    adapter.emitRawReply('请问你想把配置存在 localStorage 还是 chrome.storage.local？', []);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    });
+    expect(runtime.getCheckpoint()?.driftPaused).toBe(false);
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('普通文本提问');
+    await runtime.continueUserConversation({
+      userMessage: '继续',
+      autoSend: true,
+      sendImmediately: true,
+    });
+    const followUpMsg = adapter.sentMessages[6] ?? '';
+    expect(followUpMsg).toContain('[协议提醒]');
+    expect(followUpMsg).toContain('```gcb');
+    expect(classifyDomUserTurn(followUpMsg).extractedUserPrompt).toBe('继续');
+
+    // 6. Completed summary without `type="done"` asks specifically for a `type="done"` receipt without repeating prose
+    adapter.emitRawReply('已完成全部修改，所有单元测试均已通过。', []);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(8);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    expect(adapter.sentMessages[7]).toContain('"type":"done"');
+
+    // 7. Explicit pause() followed by sendProtocolReminder() clears pauseRequested so next valid tool batch auto-sends
+    //    AND resets the 2/2 missing-envelope budget back to full!
+    await runtime.pause('手动暂停');
+    await runtime.sendProtocolReminder({ tabId: 1 });
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    const curRound = runtime.getCheckpoint()!.round;
+    const validAfterReset = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: cp0.sessionId,
+      request: `r${curRound}`,
+      round: curRound,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    adapter.emitRawReply(`\`\`\`gcb\n${validAfterReset}\n\`\`\``, [validAfterReset]);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(curRound + 1);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+
+    // Empty reply on attempt 1 after tool success fires DRIFT_EMPTY_REPLY 1/2 (inferred hints + concrete ```gcb)
+    const sentBeforeEmpty = adapter.sentMessages.length;
+    adapter.emitRawReply('', [], { displayProse: '', hasResponseActions: true });
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.round).toBe(curRound + 2);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    expect(adapter.sentMessages[sentBeforeEmpty]).toContain('DRIFT_EMPTY_REPLY 1/2');
+    expect(adapter.sentMessages[sentBeforeEmpty]).toContain('```gcb');
+
+    // 8. Alternating drift guard: Type C consumes driftBudget (1/1), capping subsequent empty reply to 1 extra remind
+    const altAdapter = new MockV5Adapter();
+    const altStore = new IndexedDbCheckpointStore();
+    await altStore.clearAll();
+    const altRuntime = new AgentRuntime(altAdapter, new MockV5Host(), altStore);
+    await altRuntime.startTask({
+      tabId: 2,
+      workspaceId: 'ws-v5',
+      userTask: '交替漂移测试',
+      mode: 'agent',
+      autoSend: true,
+    });
+    altAdapter.emitRawReply('{"tool":"project_info","args":{}}', []);
+    await vi.waitFor(() => expect(altRuntime.getCheckpoint()?.round).toBe(2));
+    altAdapter.emitRawReply('Gemini said', [], { displayProse: '', hasResponseActions: true });
+    await vi.waitFor(() => expect(altRuntime.getCheckpoint()?.round).toBe(3));
+    expect(altAdapter.sentMessages[2]).toContain('DRIFT_EMPTY_REPLY 1/1');
+    altAdapter.emitRawReply('Gemini said', [], { displayProse: '', hasResponseActions: true });
+    await vi.waitFor(() => expect(altRuntime.getCheckpoint()?.state).toBe('PAUSED'));
+    expect(altRuntime.getCheckpoint()?.pauseReason).toContain('DRIFT_EMPTY_REPLY');
+    expect(altAdapter.sentMessages).toHaveLength(3);
+    altRuntime.dispose();
+
+    // 9. Mid-generation steer wrapper is unwrapped cleanly by DOM history sync
+    const steerRaw = [
+      '[用户在生成中直接插队纠偏 · 请立即停止上轮未完成思路并优先遵循]',
+      '改用最小实现',
+      '',
+      '[本轮标识] v=1 | session="s1" | request="r4" | round=4',
+      '请基于最新指令继续输出。',
+    ].join('\n');
+    const classifiedSteer = classifyDomUserTurn(steerRaw);
+    expect(classifiedSteer.isInternalGcbEnvelope).toBe(true);
+    expect(classifiedSteer.extractedSteeringTexts).toEqual(['改用最小实现']);
+
+    runtime.dispose();
+  });
+
+  it('detects empty completed Gemini DOM turns with visible action bar (including pure SVG / full-page hidden pane) after grace delay without premature trigger', async () => {
+    window.history.replaceState({}, '', '/app/empty-turn-conv');
+    document.body.innerHTML = `
+      <div id="outer-fullpage-hidden" style="display: none;">
+        <main id="chat">
+          <user-query>R1</user-query>
+          <model-response id="resp-0"><p>初始回复</p></model-response>
+        </main>
+      </div>
+    `;
+
+    const domAdapter = new DomGeminiAdapter({
+      debounceMs: 10,
+      stabilityCheckMs: 25,
+      emptyReplyGraceMs: 90,
+    });
+    const completed: ConversationSnapshot[] = [];
+    const unsub = domAdapter.observe((ev) => {
+      if (ev.type === 'turn_completed') {
+        completed.push(ev.snapshot);
+      }
+    });
+
+    const chat = document.getElementById('chat')!;
+    // Mount an emerging empty shell with only SR chrome; text arrives before emptyReplyGraceMs -> MUST NOT emit empty completion!
+    const resp1 = document.createElement('model-response');
+    resp1.id = 'resp-1';
+    resp1.innerHTML = '<span class="cdk-visually-hidden">Gemini said</span><div class="markdown"></div>';
+    chat.appendChild(resp1);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(completed).toHaveLength(0);
+
+    resp1.querySelector('.markdown')!.innerHTML = '<p>正常流出的正文</p>';
+    await vi.waitFor(() => {
+      expect(completed).toHaveLength(1);
+    });
+    expect(completed[0]!.displayProse).toBe('正常流出的正文');
+
+    // Next turn finishes genuinely empty with pure-SVG action toolbar (textContent === '') -> emits turn_completed after grace!
+    const resp2 = document.createElement('model-response');
+    resp2.id = 'resp-2';
+    resp2.innerHTML =
+      '<div class="markdown"></div><message-actions><button aria-label="Redo"><svg></svg></button></message-actions>';
+    chat.appendChild(resp2);
+
+    await vi.waitFor(() => {
+      expect(completed).toHaveLength(2);
+    });
+    expect(completed[1]!.text).toBe('');
+    expect(completed[1]!.displayProse).toBe('');
+    expect(completed[1]!.hasResponseActions).toBe(true);
+
+    unsub();
   });
 });

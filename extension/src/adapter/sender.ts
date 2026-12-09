@@ -14,6 +14,8 @@ export interface SendOptions {
   sendWaitTimeoutMs?: number;
   clickConfirmTimeoutMs?: number;
   pollIntervalMs?: number;
+  /** When true, overwrite an existing text draft in the composer instead of rejecting with USER_REJECTED. */
+  replaceDraft?: boolean;
 }
 
 const DEFAULT_COMPOSER_WAIT_TIMEOUT_MS = 3000;
@@ -152,7 +154,7 @@ function insertContentEditableText(doc: Document, inputEl: HTMLElement, text: st
   }
 }
 
-function populateComposer(doc: Document, inputEl: HTMLElement, text: string): void {
+export function populateComposer(doc: Document, inputEl: HTMLElement, text: string): void {
   inputEl.focus();
   if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
     const proto =
@@ -410,8 +412,10 @@ export async function sendMessageToGemini(
 
   // If the composer already holds the exact same payload from a prior unconfirmed attempt,
   // reuse it instead of blocking retry as a foreign user draft.
+  // When `replaceDraft` is set (explicit inline edit of an unsent turn), replace the text in place
+  // without touching uploaded image preview chips outside the textbox.
   const alreadyPopulated = before.draft.length > 0 && isSamePayloadText(before.draft, text);
-  if (before.draft.length > 0 && !alreadyPopulated) {
+  if (before.draft.length > 0 && !alreadyPopulated && !opts.replaceDraft) {
     return {
       ok: false,
       submittedAtMs: Date.now(),

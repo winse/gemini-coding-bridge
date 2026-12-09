@@ -1,5 +1,15 @@
 import { PlatformAdapter } from '../adapter/types';
+import {
+  MAX_WORKER_CONCURRENCY,
+  MIN_WORKER_CONCURRENCY,
+  WebModelPlatform,
+} from '../storage/preferences';
 import { DEFAULT_WORKER_CONCURRENCY } from './roles';
+
+export interface WorkerAcquireContext {
+  platform?: WebModelPlatform;
+  ownerTabId?: number;
+}
 
 export interface WorkerLease {
   slotId: string;
@@ -25,7 +35,7 @@ export interface WorkerPoolStatus {
 }
 
 export interface WorkerTabPool {
-  acquire(subagentId: string): Promise<WorkerLease>;
+  acquire(subagentId: string, context?: WorkerAcquireContext): Promise<WorkerLease>;
   getStatus(): WorkerPoolStatus;
   setMaxConcurrency(limit: number): void;
   degradeToSerial(): void;
@@ -33,7 +43,7 @@ export interface WorkerTabPool {
 }
 
 /**
- * Bounded concurrency worker pool (`MAX_CONCURRENCY = 3` by default, inspired by Pi Agent & codex-rs ResidencySlot).
+ * Bounded concurrency worker pool (`MAX_CONCURRENCY = 3` by default, configurable `1..16`, inspired by Pi Agent & codex-rs ResidencySlot).
  * Supports both real Chrome background Gemini tabs (`createSlot` backed by `chrome.tabs.create({ active: false })`)
  * and deterministic in-memory adapters for automated Vitest tests.
  */
@@ -53,7 +63,11 @@ export class ManagedWorkerTabPool implements WorkerTabPool {
   private slotSeq = 0;
 
   constructor(
-    private readonly createSlot: (slotId: string, subagentId: string) => Promise<{
+    private readonly createSlot: (
+      slotId: string,
+      subagentId: string,
+      context?: WorkerAcquireContext,
+    ) => Promise<{
       tabId: number;
       adapter: PlatformAdapter;
       destroy: () => Promise<void>;
@@ -61,7 +75,10 @@ export class ManagedWorkerTabPool implements WorkerTabPool {
     initialMaxConcurrency = DEFAULT_WORKER_CONCURRENCY,
     private readonly onStatusChange?: (status: WorkerPoolStatus) => void,
   ) {
-    this.maxConcurrency = Math.max(1, Math.min(4, initialMaxConcurrency));
+    this.maxConcurrency = Math.max(
+      MIN_WORKER_CONCURRENCY,
+      Math.min(MAX_WORKER_CONCURRENCY, Math.round(initialMaxConcurrency)),
+    );
   }
 
   get effectiveLimit(): number {
@@ -78,7 +95,10 @@ export class ManagedWorkerTabPool implements WorkerTabPool {
   }
 
   setMaxConcurrency(limit: number): void {
-    this.maxConcurrency = Math.max(1, Math.min(4, limit));
+    this.maxConcurrency = Math.max(
+      MIN_WORKER_CONCURRENCY,
+      Math.min(MAX_WORKER_CONCURRENCY, Math.round(limit)),
+    );
     this.pumpQueue();
     this.emitStatus();
   }
@@ -90,7 +110,7 @@ export class ManagedWorkerTabPool implements WorkerTabPool {
     }
   }
 
-  async acquire(subagentId: string): Promise<WorkerLease> {
+  async acquire(subagentId: string, context?: WorkerAcquireContext): Promise<WorkerLease> {
     if (this.activeCount >= this.effectiveLimit) {
       await new Promise<void>((resolve) => {
         this.waitQueue.push(resolve);
@@ -104,7 +124,7 @@ export class ManagedWorkerTabPool implements WorkerTabPool {
     try {
       this.slotSeq += 1;
       const slotId = `worker-${this.slotSeq}`;
-      const created = await this.createSlot(slotId, subagentId);
+      const created = await this.createSlot(slotId, subagentId, context);
       const slot = {
         slotId,
         tabId: created.tabId,
@@ -170,5 +190,68 @@ export class ManagedWorkerTabPool implements WorkerTabPool {
 
   private emitStatus(): void {
     this.onStatusChange?.(this.getStatus());
+  }
+}
+
+/**
+ * Per-task scoped view over a shared `WorkerTabPool`.
+ * Shares the global concurrency semaphore across simultaneous root tasks, attaches the owning
+ * root task's `platform` / `ownerTabId` when acquiring worker tabs, and ensures `disposeAll()`
+ * ONLY tears down leases acquired by this root task without disrupting sibling tasks.
+ */
+export class ScopedWorkerTabPool implements WorkerTabPool {
+  private readonly ownedLeases = new Set<WorkerLease>();
+
+  constructor(
+    private readonly sharedPool: WorkerTabPool,
+    private readonly resolveContext: () => WorkerAcquireContext,
+  ) {}
+
+  async acquire(subagentId: string, context?: WorkerAcquireContext): Promise<WorkerLease> {
+    const merged: WorkerAcquireContext = {
+      ...this.resolveContext(),
+      ...context,
+    };
+    const inner = await this.sharedPool.acquire(subagentId, merged);
+    const wrapped: WorkerLease = {
+      slotId: inner.slotId,
+      tabId: inner.tabId,
+      adapter: inner.adapter,
+      release: async (keepTabForFollowup = true) => {
+        await inner.release(keepTabForFollowup);
+        if (!keepTabForFollowup) {
+          this.ownedLeases.delete(wrapped);
+        }
+      },
+      destroyTab: async () => {
+        this.ownedLeases.delete(wrapped);
+        await inner.destroyTab();
+      },
+    };
+    this.ownedLeases.add(wrapped);
+    return wrapped;
+  }
+
+  getStatus(): WorkerPoolStatus {
+    return this.sharedPool.getStatus();
+  }
+
+  setMaxConcurrency(limit: number): void {
+    this.sharedPool.setMaxConcurrency(limit);
+  }
+
+  degradeToSerial(): void {
+    this.sharedPool.degradeToSerial();
+  }
+
+  async disposeAll(): Promise<void> {
+    const mine = Array.from(this.ownedLeases);
+    this.ownedLeases.clear();
+    await Promise.all(
+      mine.map(async (lease) => {
+        await lease.release(false).catch(() => undefined);
+        await lease.destroyTab().catch(() => undefined);
+      }),
+    );
   }
 }

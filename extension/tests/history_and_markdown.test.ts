@@ -1025,9 +1025,11 @@ describe('Cross-tab continuation, AgentRuntime.syncConversationHistory, and Work
     expect(continueSpy).toHaveBeenCalledWith('落地 P0 修复');
     expect(startSpy).not.toHaveBeenCalled();
 
-    // Other remembered session shows in left sidebar and triggers switchConversation on click
+    // Other remembered session shows grouped under its project folder in left sidebar and triggers switchConversation on click
+    const leftText = root.querySelector('.wb-session-list')?.textContent ?? '';
+    expect(leftText).toContain('OtherRepo');
     const recentBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-recent-session-item"]')!;
-    expect(recentBtn.textContent).toContain('OtherRepo');
+    expect(recentBtn.textContent).toContain('排查构建失败');
     recentBtn.click();
     await Promise.resolve();
     expect(switchSpy).toHaveBeenCalledWith({

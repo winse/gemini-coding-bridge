@@ -3,7 +3,8 @@ import { WebModelPlatform } from '../storage/preferences';
 
 export const INPAGE_WORKBENCH_HOST_ID = 'gcb-inpage-workbench-host';
 
-const STORAGE_KEY_LAYOUT = 'gcb_inpage_workbench_layout_v1';
+export const INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY = 'gcb_inpage_workbench_layout_v1';
+const STORAGE_KEY_LAYOUT = INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY;
 const SESSION_KEY_REOPEN_MODE = 'gcb_inpage_reopen_mode_v1';
 const REOPEN_TTL_MS = 20_000;
 const MIN_SPLIT_WIDTH_PX = 420;
@@ -11,6 +12,7 @@ const MIN_HOST_PAGE_WIDTH_PX = 320;
 const DEFAULT_SPLIT_RATIO = 0.58;
 
 interface PersistedLayout {
+  mode?: InPageWorkbenchMode;
   lastOpenMode?: 'full' | 'split';
   splitWidthPx?: number;
   launcherTopPercent?: number;
@@ -21,11 +23,15 @@ export interface InPageWorkbenchHostOptions {
   doc?: Document;
   win?: Window;
   resolveIframeUrl?: () => string;
+  /** Whether the current host page is a supported chat page with a usable composer (default: true). */
+  initialPageSupported?: boolean;
 }
 
 export interface InPageWorkbenchHostHandle {
   getMode(): InPageWorkbenchMode;
-  setMode(mode: InPageWorkbenchMode | 'toggle'): InPageWorkbenchMode;
+  setMode(mode: InPageWorkbenchMode | 'toggle' | 'open'): InPageWorkbenchMode;
+  isPageSupported(): boolean;
+  setPageSupported(supported: boolean): void;
   scheduleReopenAfterReload(): void;
   setLauncherSuppressed(suppressed: boolean): void;
   setStatusDot(kind: 'idle' | 'busy' | 'warn'): void;
@@ -125,30 +131,50 @@ const HOST_SHADOW_CSS = `
   right: 0;
   bottom: 0;
   height: 100vh;
+  overflow: visible;
   border-left: 1px solid #d4d7dc;
   box-shadow: -10px 0 32px rgba(0, 0, 0, 0.22);
 }
 
 .gcb-resize-handle {
   position: absolute;
-  left: 0;
+  left: -4px;
   top: 0;
   bottom: 0;
-  width: 10px;
+  width: 8px;
   cursor: col-resize;
   z-index: 3;
   display: none;
+  touch-action: none;
   background: transparent;
-  transition: background 0.14s ease;
+  outline: none;
 }
 
 .gcb-overlay[data-mode="split"] .gcb-resize-handle {
   display: block;
 }
 
-.gcb-resize-handle:hover,
-.gcb-resize-handle.dragging {
-  background: rgba(37, 99, 235, 0.32);
+.gcb-resize-handle::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background 0.14s ease, width 0.14s ease;
+  pointer-events: none;
+}
+
+.gcb-resize-handle:hover::after,
+.gcb-resize-handle:focus-visible::after {
+  background: rgba(37, 99, 235, 0.42);
+}
+
+.gcb-resize-handle.dragging::after {
+  width: 3px;
+  background: #2563eb;
 }
 
 .gcb-drag-shield {
@@ -248,7 +274,11 @@ export function mountInPageWorkbenchHost(
   const resizeHandle = doc.createElement('div');
   resizeHandle.className = 'gcb-resize-handle';
   resizeHandle.dataset.testid = 'gcb-inpage-resize';
-  resizeHandle.title = '拖动调整工作台分屏宽度';
+  resizeHandle.setAttribute('role', 'separator');
+  resizeHandle.setAttribute('aria-orientation', 'vertical');
+  resizeHandle.setAttribute('aria-label', '调整工作台分屏宽度');
+  resizeHandle.tabIndex = 0;
+  resizeHandle.title = '拖动调整工作台分屏宽度（双击重置）';
 
   const dragShield = doc.createElement('div');
   dragShield.className = 'gcb-drag-shield';
@@ -269,8 +299,17 @@ export function mountInPageWorkbenchHost(
   );
   let launcherTopPercent = 46;
   let launcherSuppressed = false;
+  let pageSupported = options.initialPageSupported !== false;
+  let savedPersistedMode: InPageWorkbenchMode | null = null;
+  let modeBeforeUnsupported: InPageWorkbenchMode | null = null;
+  let hasLocalModeMutation = false;
+  let restoredFromSessionReopen = false;
+  let disposed = false;
   let iframeEl: HTMLIFrameElement | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isHostInteractive = (): boolean => !launcherSuppressed && pageSupported;
+  launcherBtn.hidden = !isHostInteractive();
 
   // Save original inline styles on <html> so restoring split layout leaves the host page clean.
   let savedHtmlStyles: {
@@ -289,14 +328,18 @@ export function mountInPageWorkbenchHost(
   }
 
   function persistLayout(): void {
+    if (!isHostInteractive()) return;
     try {
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         const payload: PersistedLayout = {
+          mode,
           lastOpenMode,
           splitWidthPx,
           launcherTopPercent,
         };
-        void chrome.storage.local.set({ [STORAGE_KEY_LAYOUT]: payload }).catch(() => undefined);
+        void Promise.resolve(chrome.storage.local.set({ [STORAGE_KEY_LAYOUT]: payload })).catch(
+          () => undefined,
+        );
       }
     } catch {
       // Extension context may be invalidated after reload
@@ -306,10 +349,12 @@ export function mountInPageWorkbenchHost(
   function loadPersistedLayout(): void {
     try {
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        void chrome.storage.local
-          .get(STORAGE_KEY_LAYOUT)
+        void Promise.resolve(chrome.storage.local.get(STORAGE_KEY_LAYOUT))
           .then((data) => {
-            const saved = data?.[STORAGE_KEY_LAYOUT] as PersistedLayout | undefined;
+            if (disposed) return;
+            const saved = (data as Record<string, unknown> | undefined)?.[STORAGE_KEY_LAYOUT] as
+              | PersistedLayout
+              | undefined;
             if (!saved) return;
             if (saved.lastOpenMode === 'full' || saved.lastOpenMode === 'split') {
               lastOpenMode = saved.lastOpenMode;
@@ -324,7 +369,19 @@ export function mountInPageWorkbenchHost(
               launcherTopPercent = Math.max(12, Math.min(88, saved.launcherTopPercent));
               launcherBtn.style.top = `${launcherTopPercent}%`;
             }
-            if (mode === 'split') {
+            if (saved.mode === 'full' || saved.mode === 'split' || saved.mode === 'hidden') {
+              savedPersistedMode = saved.mode;
+            }
+            if (
+              isHostInteractive() &&
+              !hasLocalModeMutation &&
+              !restoredFromSessionReopen &&
+              savedPersistedMode !== null
+            ) {
+              if (savedPersistedMode !== mode) {
+                applyMode(savedPersistedMode, { persist: false });
+              }
+            } else if (mode === 'split') {
               applyHostPageSplitShift(splitWidthPx);
               overlay.style.width = `${splitWidthPx}px`;
             }
@@ -387,8 +444,15 @@ export function mountInPageWorkbenchHost(
     return true;
   }
 
-  function applyMode(next: InPageWorkbenchMode): InPageWorkbenchMode {
+  function applyMode(
+    next: InPageWorkbenchMode,
+    opts: { persist?: boolean } = {},
+  ): InPageWorkbenchMode {
+    const shouldPersist = opts.persist !== false;
     if (next !== 'hidden') {
+      if (!pageSupported) {
+        return mode;
+      }
       if (!ensureIframe()) {
         return mode;
       }
@@ -400,7 +464,7 @@ export function mountInPageWorkbenchHost(
     if (mode === 'hidden') {
       overlay.style.width = '';
       restoreHostPageSplitShift();
-      launcherBtn.hidden = launcherSuppressed;
+      launcherBtn.hidden = !isHostInteractive();
     } else if (mode === 'split') {
       splitWidthPx = clampSplitWidth(splitWidthPx, win.innerWidth || 1280);
       overlay.style.width = `${splitWidthPx}px`;
@@ -412,15 +476,28 @@ export function mountInPageWorkbenchHost(
       launcherBtn.hidden = true;
     }
 
-    persistLayout();
+    if (shouldPersist) {
+      persistLayout();
+    }
     return mode;
   }
 
-  function setMode(requested: InPageWorkbenchMode | 'toggle'): InPageWorkbenchMode {
-    if (requested === 'toggle') {
-      return applyMode(mode === 'hidden' ? lastOpenMode : 'hidden');
+  function setMode(requested: InPageWorkbenchMode | 'toggle' | 'open'): InPageWorkbenchMode {
+    const target: InPageWorkbenchMode =
+      requested === 'toggle'
+        ? mode === 'hidden'
+          ? lastOpenMode
+          : 'hidden'
+        : requested === 'open'
+          ? mode === 'hidden'
+            ? lastOpenMode
+            : mode
+          : requested;
+    if (target !== 'hidden' && !pageSupported) {
+      return mode;
     }
-    return applyMode(requested);
+    hasLocalModeMutation = true;
+    return applyMode(target);
   }
 
   // Launcher vertical drag vs click
@@ -510,9 +587,35 @@ export function mountInPageWorkbenchHost(
     persistLayout();
   };
 
+  const onResizeDblClick = (e: MouseEvent) => {
+    if (mode !== 'split') return;
+    e.preventDefault();
+    const vw = win.innerWidth || 1280;
+    splitWidthPx = clampSplitWidth(vw * DEFAULT_SPLIT_RATIO, vw);
+    overlay.style.width = `${splitWidthPx}px`;
+    applyHostPageSplitShift(splitWidthPx);
+    persistLayout();
+  };
+
+  const onResizeKeyDown = (e: KeyboardEvent) => {
+    if (mode !== 'split') return;
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const step = e.shiftKey ? 40 : 16;
+    const delta = e.key === 'ArrowLeft' ? step : -step;
+    const vw = win.innerWidth || 1280;
+    splitWidthPx = clampSplitWidth(splitWidthPx + delta, vw);
+    overlay.style.width = `${splitWidthPx}px`;
+    applyHostPageSplitShift(splitWidthPx);
+    persistLayout();
+  };
+
   resizeHandle.addEventListener('pointerdown', onResizePointerDown);
   resizeHandle.addEventListener('pointermove', onResizePointerMove);
   resizeHandle.addEventListener('pointerup', onResizePointerUp);
+  resizeHandle.addEventListener('pointercancel', onResizePointerUp);
+  resizeHandle.addEventListener('dblclick', onResizeDblClick);
+  resizeHandle.addEventListener('keydown', onResizeKeyDown);
 
   const onWindowResize = () => {
     if (mode === 'split') {
@@ -524,6 +627,7 @@ export function mountInPageWorkbenchHost(
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.altKey && e.shiftKey && (e.key === 'G' || e.key === 'g')) {
+      if (!isHostInteractive()) return;
       e.preventDefault();
       setMode('toggle');
     }
@@ -544,23 +648,26 @@ export function mountInPageWorkbenchHost(
     }
   }
 
-  function tryConsumePendingReopen(): void {
+  function tryConsumePendingReopen(): boolean {
+    if (!isHostInteractive()) return false;
     try {
       const raw = win.sessionStorage?.getItem(SESSION_KEY_REOPEN_MODE);
-      if (!raw) return;
+      if (!raw) return false;
       win.sessionStorage?.removeItem(SESSION_KEY_REOPEN_MODE);
       const parsed = JSON.parse(raw) as { mode?: unknown; expiresAtMs?: unknown };
       if (
-        !launcherSuppressed &&
         typeof parsed.expiresAtMs === 'number' &&
         parsed.expiresAtMs > Date.now() &&
         (parsed.mode === 'full' || parsed.mode === 'split')
       ) {
-        applyMode(parsed.mode);
+        restoredFromSessionReopen = true;
+        applyMode(parsed.mode, { persist: false });
+        return true;
       }
     } catch {
       // Ignore malformed or blocked sessionStorage
     }
+    return false;
   }
 
   loadPersistedLayout();
@@ -569,13 +676,51 @@ export function mountInPageWorkbenchHost(
   return {
     getMode: () => mode,
     setMode,
+    isPageSupported: () => pageSupported,
+    setPageSupported(supported: boolean) {
+      if (supported === pageSupported) {
+        launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
+        return;
+      }
+      pageSupported = supported;
+      if (!supported) {
+        if (mode !== 'hidden') {
+          modeBeforeUnsupported = mode;
+          applyMode('hidden', { persist: false });
+        } else {
+          launcherBtn.hidden = true;
+        }
+        return;
+      }
+      if (tryConsumePendingReopen()) {
+        modeBeforeUnsupported = null;
+        return;
+      }
+      if (modeBeforeUnsupported && modeBeforeUnsupported !== 'hidden' && isHostInteractive()) {
+        const restoreMode = modeBeforeUnsupported;
+        modeBeforeUnsupported = null;
+        applyMode(restoreMode, { persist: false });
+        return;
+      }
+      modeBeforeUnsupported = null;
+      if (
+        isHostInteractive() &&
+        !hasLocalModeMutation &&
+        !restoredFromSessionReopen &&
+        (savedPersistedMode === 'full' || savedPersistedMode === 'split')
+      ) {
+        applyMode(savedPersistedMode, { persist: false });
+        return;
+      }
+      launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
+    },
     scheduleReopenAfterReload,
     setLauncherSuppressed(suppressed: boolean) {
       launcherSuppressed = suppressed;
       if (suppressed && mode !== 'hidden') {
-        applyMode('hidden');
+        applyMode('hidden', { persist: false });
       } else {
-        launcherBtn.hidden = suppressed || mode !== 'hidden';
+        launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
       }
     },
     setStatusDot(kind: 'idle' | 'busy' | 'warn') {
@@ -587,6 +732,7 @@ export function mountInPageWorkbenchHost(
             : 'gcb-launcher-dot';
     },
     dispose() {
+      disposed = true;
       restoreHostPageSplitShift();
       if (toastTimer) clearTimeout(toastTimer);
       win.removeEventListener('resize', onWindowResize);

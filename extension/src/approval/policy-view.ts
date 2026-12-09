@@ -1,4 +1,7 @@
 import { ToolPreviewInfo } from '../native/client';
+import { ApprovalPolicy } from '../storage/preferences';
+
+export type { ApprovalPolicy };
 
 export interface ApprovalCardModel {
   operationId: string;
@@ -8,6 +11,95 @@ export interface ApprovalCardModel {
   privilegeNotice: string;
   expandableDetailTitle: string;
   expandableDetailBody: string;
+}
+
+export interface ApprovalPolicyOptionMeta {
+  id: ApprovalPolicy;
+  label: string;
+  shortLabel: string;
+  description: string;
+  danger?: boolean;
+}
+
+export const APPROVAL_POLICY_OPTIONS: readonly ApprovalPolicyOptionMeta[] = [
+  {
+    id: 'ask',
+    label: '每次询问',
+    shortLabel: '每次询问',
+    description: '按权限模式对受控编辑、命令与外部 MCP 请求审批',
+  },
+  {
+    id: 'smart',
+    label: '智能放行',
+    shortLabel: '智能放行',
+    description: '自动放行常规操作，仅对检测到潜在风险的操作请求审批',
+  },
+  {
+    id: 'full_access',
+    label: 'Full access',
+    shortLabel: 'Full access',
+    description: '自动放行工作区内所有编辑、命令与 MCP 工具（仍保留敏感文件保护与审计日志）',
+    danger: true,
+  },
+];
+
+const GENERIC_SHELL_INTERPRETER_RISK_RE = /^使用脚本解释器\s*\([^)]+\)\s*执行任意脚本$/;
+
+const HIGH_RISK_COMMAND_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\s;&|()])(?:rm|del|erase|rmdir|remove-item|rd)(?=\s|$)/i,
+  /\bgit\s+(?:clean|reset\s+--hard|checkout\s+--|push)\b/i,
+  /(?:^|[\s;&|()])(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|ssh|scp)(?=\s|$)/i,
+  /\b(?:npm|pnpm|yarn|cargo)\s+publish\b/i,
+  /\b(?:npm\s+(?:install|i|ci)|pnpm\s+(?:add|install)|yarn\s+add|pip\s+install|cargo\s+install)\b/i,
+  /(?:^|[\s;&|()])(?:sudo|chmod\s+777|chown|reg\s+delete|shutdown|restart-computer|format|diskpart|killall|taskkill\s+\/f)(?=\s|$)/i,
+];
+
+/**
+ * Returns non-generic risks worth highlighting on approval cards and gating under `'smart'` policy.
+ */
+export function extractSignificantRisks(preview: Pick<ToolPreviewInfo, 'risks' | 'command' | 'tool'>): string[] {
+  const significant = (preview.risks ?? [])
+    .map((r) => r.trim())
+    .filter((r) => r.length > 0 && !GENERIC_SHELL_INTERPRETER_RISK_RE.test(r));
+  return significant;
+}
+
+/**
+ * Determines whether a tool preview exhibits potentially unsafe risks (deletion, hard reset,
+ * network/publish, dependency install, system privilege change, or destructive/external MCP call).
+ */
+export function isHighRiskToolPreview(preview: Pick<ToolPreviewInfo, 'risks' | 'command' | 'tool'>): boolean {
+  if (extractSignificantRisks(preview).length > 0) {
+    return true;
+  }
+  const cmd = (preview.command ?? '').trim();
+  if (cmd && HIGH_RISK_COMMAND_PATTERNS.some((re) => re.test(cmd))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Decides whether a tool call whose host preview returned `requiresApproval: true` should be
+ * auto-approved under the user's selected Codex-style `ApprovalPolicy`.
+ */
+export function shouldAutoApprovePreview(
+  policy: ApprovalPolicy | undefined,
+  preview: Pick<ToolPreviewInfo, 'risks' | 'command' | 'tool'>,
+): boolean {
+  if (policy === 'full_access') {
+    return true;
+  }
+  if (policy === 'smart') {
+    return !isHighRiskToolPreview(preview);
+  }
+  return false;
+}
+
+export function getApprovalPolicyMeta(policy: ApprovalPolicy | undefined): ApprovalPolicyOptionMeta {
+  return (
+    APPROVAL_POLICY_OPTIONS.find((item) => item.id === policy) ?? APPROVAL_POLICY_OPTIONS[0]!
+  );
 }
 
 export function buildApprovalCardModel(preview: ToolPreviewInfo): ApprovalCardModel {

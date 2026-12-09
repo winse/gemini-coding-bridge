@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mountWorkbenchApp } from '../entrypoints/workbench/ui';
+import { TaskCheckpoint } from '../src/storage/indexeddb';
 import { AutonomousLoopGuard, isReadOnlyAnalysisTask } from '../src/agent/loop-guard';
 import { filterStreamingGcbFence } from '../src/protocol/streaming-filter';
 import { renderSafeMarkdown } from '../src/workbench/markdown';
@@ -896,6 +897,282 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
         value: prevInnerWidth,
       });
       root.remove();
+    }
+  });
+
+  it('hides inline send-confirmation card during auto-send SEND_RESULT, keeping live status and manual/paused/mismatch cards', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    try {
+      const ui = mountWorkbenchApp(root, {
+        openSetupPage: vi.fn(async () => undefined),
+        openActivityPage: vi.fn(async () => undefined),
+        focusGeminiTab: vi.fn(async () => undefined),
+        pickWorkspace: vi.fn(async () => undefined),
+        selectWorkspace: vi.fn(async () => undefined),
+        updatePreferences: vi.fn(async () => undefined),
+        startTask: vi.fn(async () => undefined),
+        enqueueSteering: vi.fn(async () => undefined),
+        confirmSend: vi.fn(async () => undefined),
+        decideApproval: vi.fn(async () => undefined),
+        pause: vi.fn(async () => undefined),
+        resume: vi.fn(async () => undefined),
+        stop: vi.fn(async () => undefined),
+        requestCompaction: vi.fn(async () => ''),
+        restoreLatestCheckpoint: vi.fn(async () => []),
+      });
+
+      const baseCp: TaskCheckpoint = {
+        sessionId: 's-auto-card',
+        projectName: 'gemini-coding-bridge',
+        os: 'windows',
+        binding: { tabId: 1, documentId: 'd1', conversationKey: 'conv:1', workspaceId: 'ws-1' },
+        mode: 'agent',
+        autoSend: true,
+        state: 'SEND_RESULT',
+        round: 3,
+        maxRounds: 30,
+        requestId: 'r3',
+        pendingOutboundText: '```gcb\n{"v":1,"type":"results"}\n```',
+        pendingNextRequestId: 'r4',
+        pendingNextRound: 4,
+        sendingOutbound: true,
+        pendingApproval: null,
+        activeJobId: null,
+        operations: [],
+        currentActivity: '第 3 轮本地工具已完成（读取/搜索 3 项），正在自动发送至 Gemini...',
+        recentSummary: '读取/搜索 3 项',
+        modifiedFiles: [],
+        testStatus: 'not_run',
+        pauseReason: null,
+        aiQuestion: null,
+        finalSummary: null,
+        logs: [],
+        messages: [],
+        updatedAtMs: Date.now(),
+      };
+
+      const makeDash = (
+        cpOverrides: Partial<TaskCheckpoint>,
+        opts?: { autoSendPref?: boolean; activeConvKey?: string },
+      ) => ({
+        hostConnected: true,
+        hostError: null,
+        hostInfo: null,
+        workspaces: [
+          {
+            workspaceId: 'ws-1',
+            name: 'gemini-coding-bridge',
+            displayHint: 'E:\\winsegit\\gemini-coding-bridge',
+            allowSendToGemini: true,
+            lastUsedAtMs: Date.now(),
+          },
+        ],
+        preferences: {
+          mode: 'agent' as const,
+          autoSend: opts?.autoSendPref ?? true,
+          selectedWorkspaceId: 'ws-1',
+          agentAllowedCommands: [],
+        },
+        activeTabGemini: {
+          tabId: 1,
+          conversationKey: opts?.activeConvKey ?? 'conv:1',
+          documentId: 'd1',
+          generating: true,
+          hasDraft: false,
+        },
+        checkpoint: { ...baseCp, ...cpOverrides },
+      });
+
+      // 1. Auto-sending SEND_RESULT: hide confirm card and render subtle live status row
+      ui.updateState(makeDash({}));
+      expect(root.querySelector('[data-testid="wb-inline-confirm-send"]')).toBeNull();
+      expect(root.querySelector('[data-testid="wb-live-status"]')?.textContent).toContain(
+        '正在自动发送至 Gemini',
+      );
+      expect(root.querySelector('[data-testid="wb-turn-pill"]')?.classList.contains('busy')).toBe(
+        true,
+      );
+
+      // 2. Manual SEND_RESULT (autoSend=false): show confirm card
+      ui.updateState(
+        makeDash(
+          {
+            autoSend: false,
+            sendingOutbound: false,
+            currentActivity: '第 3 轮本地工具已完成，等待确认发送至 Gemini',
+          },
+          { autoSendPref: false },
+        ),
+      );
+      expect(root.querySelector('[data-testid="wb-inline-confirm-send"]')).not.toBeNull();
+      expect(root.querySelector('[data-testid="wb-btn-confirm-send"]')).not.toBeNull();
+
+      // 3. PAUSED with autoSend=true (e.g. SEND_NOT_CONFIRMED): keep confirm/retry card visible
+      ui.updateState(
+        makeDash({
+          state: 'PAUSED',
+          autoSend: true,
+          sendingOutbound: false,
+          pauseReason: '发送失败 (SEND_NOT_CONFIRMED)',
+        }),
+      );
+      expect(root.querySelector('[data-testid="wb-inline-confirm-send"]')).not.toBeNull();
+
+      // 4. Route mismatch during SEND_RESULT even with autoSend=true: keep mismatch card visible
+      ui.updateState(makeDash({ state: 'SEND_RESULT', sendingOutbound: true }, { activeConvKey: 'conv:other' }));
+      expect(root.querySelector('[data-testid="wb-inline-confirm-send"]')).not.toBeNull();
+      expect(root.querySelector('[data-testid="wb-btn-resume"]')).not.toBeNull();
+    } finally {
+      root.remove();
+    }
+  });
+
+  it('expands the left sidebar as an overlay drawer when viewport width is <= 960px and closes via backdrop, Escape, session click, or widening', async () => {
+    const prevInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 820,
+    });
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    try {
+      const switchConversation = vi.fn(async () => ({ openedNewTab: false }));
+      const ui = mountWorkbenchApp(
+        root,
+        {
+          openSetupPage: vi.fn(async () => undefined),
+          openActivityPage: vi.fn(async () => undefined),
+          focusGeminiTab: vi.fn(async () => undefined),
+          pickWorkspace: vi.fn(async () => undefined),
+          selectWorkspace: vi.fn(async () => undefined),
+          updatePreferences: vi.fn(async () => undefined),
+          startTask: vi.fn(async () => undefined),
+          enqueueSteering: vi.fn(async () => undefined),
+          confirmSend: vi.fn(async () => undefined),
+          decideApproval: vi.fn(async () => undefined),
+          pause: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async () => undefined),
+          requestCompaction: vi.fn(async () => ''),
+          restoreLatestCheckpoint: vi.fn(async () => []),
+          switchConversation,
+        },
+        { embedded: true },
+      );
+
+      ui.updateState({
+        hostConnected: true,
+        hostError: null,
+        hostInfo: null,
+        workspaces: [
+          {
+            workspaceId: 'ws-1',
+            name: 'gemini-coding-bridge',
+            displayHint: 'E:\\winsegit\\gemini-coding-bridge',
+            allowSendToGemini: true,
+            lastUsedAtMs: Date.now(),
+          },
+        ],
+        preferences: {
+          mode: 'agent',
+          autoSend: true,
+          selectedWorkspaceId: 'ws-1',
+          agentAllowedCommands: [],
+        },
+        activeTabGemini: {
+          tabId: 1,
+          conversationKey: 'conv:1',
+          documentId: 'd1',
+          generating: false,
+          hasDraft: false,
+          platform: 'gemini',
+        },
+        recentSessions: [
+          {
+            sessionId: 's-other',
+            projectName: 'gemini-coding-bridge',
+            workspaceId: 'ws-1',
+            conversationKey: 'conv:2',
+            platform: 'gemini',
+            state: 'IDLE',
+            round: 2,
+            title: '另一个历史会话',
+            summary: '',
+            updatedAtMs: Date.now() - 1000,
+          },
+        ],
+        checkpoint: null,
+      });
+
+      // 1. At <= 960px, left sidebar is auto-collapsed so toggle button renders in topbar
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(false);
+      const topToggle = root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]');
+      expect(topToggle).not.toBeNull();
+      expect(topToggle?.getAttribute('aria-expanded')).toBe('false');
+      expect(root.querySelector('[data-testid="wb-left-backdrop"]')).toBeNull();
+
+      // 2. Clicking topbar toggle opens overlay drawer with backdrop and moves toggle into brand bar
+      topToggle!.click();
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(true);
+      expect(root.querySelector<HTMLElement>('.wb-left')!.dataset.overlay).toBe('true');
+      expect(root.querySelector('[data-testid="wb-left-backdrop"]')).not.toBeNull();
+      const overlayToggle = root.querySelector<HTMLButtonElement>('.wb-left [data-testid="wb-btn-toggle-left"]');
+      expect(overlayToggle).not.toBeNull();
+      expect(overlayToggle?.getAttribute('aria-expanded')).toBe('true');
+
+      // 3. Clicking backdrop closes overlay drawer
+      root.querySelector<HTMLElement>('[data-testid="wb-left-backdrop"]')!.click();
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(false);
+      expect(root.querySelector('[data-testid="wb-left-backdrop"]')).toBeNull();
+
+      // 4. Pressing Escape closes overlay drawer
+      root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')!.click();
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(true);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(false);
+
+      // 5. Clicking a sidebar session item switches conversation and auto-closes overlay drawer
+      root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')!.click();
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(true);
+      const sessionItem = root.querySelector<HTMLButtonElement>('[data-testid="wb-recent-session-item"]');
+      expect(sessionItem).not.toBeNull();
+      sessionItem!.click();
+      expect(switchConversation).toHaveBeenCalledTimes(1);
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(false);
+
+      // 6. Widening viewport past 960px exits overlay mode back to docked sidebar
+      root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')!.click();
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(true);
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: 1280,
+      });
+      window.dispatchEvent(new Event('resize'));
+      expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(false);
+      expect(root.querySelector('[data-testid="wb-left-backdrop"]')).toBeNull();
+      expect(root.querySelector('.wb-left [data-testid="wb-btn-toggle-left"]')).not.toBeNull();
+
+      // 7. Verify overlay CSS rules break out of 0px grid column with high z-index
+      const { readFileSync } = await import('node:fs');
+      const { resolve } = await import('node:path');
+      const uxCss = readFileSync(
+        resolve(__dirname, '../entrypoints/workbench/ux-polish.css'),
+        'utf-8',
+      );
+      expect(uxCss).toContain('.wb-layout.left-overlay-open .wb-left');
+      expect(uxCss).toContain('grid-column: auto;');
+      expect(uxCss).toContain('pointer-events: auto;');
+      expect(uxCss).toContain('.wb-left-backdrop');
+    } finally {
+      root.remove();
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: prevInnerWidth,
+      });
     }
   });
 });

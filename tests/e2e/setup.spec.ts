@@ -224,16 +224,12 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     await page.addScriptTag({ content: setupBundleJs });
     await page.evaluate(() => (window as unknown as { __bootSetupWizard: () => void }).__bootSetupWizard());
 
-    // 1. Verify auto-detected 32-char Extension ID & fill initial workspace path on the single page
+    // 1. Verify auto-detected 32-char Extension ID & desktop gcb-setup.exe binding card (no script copy)
     await expect(page.getByTestId('input-extension-id')).toHaveValue(TEST_EXT_ID);
-    await page.getByTestId('btn-preset-dev-exe').click();
-    await page.getByTestId('input-initial-workspace').fill('D:\\workspace\\order-service');
+    await expect(page.getByTestId('card-desktop-bind')).toContainText('gcb-setup.exe');
+    await expect(page.getByTestId('generated-code-box')).toHaveCount(0);
 
-    // Verify generated PowerShell script reflects both the Extension ID and initial workspace
-    await expect(page.getByTestId('generated-code-box')).toContainText(`'--extension-id' '${TEST_EXT_ID}'`);
-    await expect(page.getByTestId('generated-code-box')).toContainText('D:\\workspace\\order-service');
-
-    // Capture Screenshot 1: Unregistered Overview State (Steps 1 & 2 green, Steps 3 & 4 amber pending)
+    // Capture Screenshot 1: Unregistered Overview State
     await page.screenshot({ path: join(screenshotDir, 'setup-01-wizard-overview.png') });
 
     // 2. Execute the real `gcb-host register` & `gcb-host doctor` CLI against the temp install/data dirs
@@ -250,7 +246,10 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
         '--workspace',
         workspaceDir,
       ],
-      { encoding: 'utf-8' },
+      {
+        encoding: 'utf-8',
+        env: { ...process.env, GCB_SKIP_WIN_REG_CHECK: '1' },
+      },
     );
     const registerReport = JSON.parse(registerStdout) as {
       ok: boolean;
@@ -280,20 +279,18 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     hostBridge = new StdioNativeHostBridge(hostBinary, hostDataDir, workspaceDir);
     isRegisteredOnSystem = true;
 
-    // 3. Step 2 is progressive: downstream actions stay locked until the handshake succeeds
-    await expect(page.getByTestId('btn-download-ps1')).toBeVisible();
+    // 3. Downstream actions stay locked until the handshake succeeds
     await expect(page.getByTestId('btn-setup-pick-workspace')).toBeDisabled();
     await expect(page.getByTestId('btn-save-preferences')).toBeDisabled();
     await expect(page.getByTestId('btn-save-and-open-gemini')).toBeDisabled();
 
-    // Click "1. 检测 Host 握手" on the same page -> verify all 4 header pills turn green!
+    // Click "1. 检测 Host 握手" on the same page -> verify all 3 header pills turn green!
     await page.getByTestId('btn-verify-handshake').click();
-    await expect(page.getByTestId('verify-status-box')).toContainText('本地 Host 握手成功 · v0.1.0');
+    await expect(page.getByTestId('verify-status-box')).toContainText('本地 Host 握手成功 · v0.1.1');
     await expect(page.getByTestId('card-live-verify')).toContainText('order-service');
-    await expect(page.locator('.setup-steps')).toContainText('✓ 1. 扩展已就绪');
-    await expect(page.locator('.setup-steps')).toContainText('✓ 2. 参数已填妥');
-    await expect(page.locator('.setup-steps')).toContainText('✓ 3. Host 已握手');
-    await expect(page.locator('.setup-steps')).toContainText('✓ 4. 项目已授权');
+    await expect(page.locator('.setup-steps')).toContainText('✓ 1. 复制扩展 ID');
+    await expect(page.locator('.setup-steps')).toContainText('✓ 2. gcb-setup.exe 绑定握手');
+    await expect(page.locator('.setup-steps')).toContainText('✓ 3. 项目已授权');
 
     // Downstream buttons unlock only after the handshake + workspace authorization succeeded
     await expect(page.getByTestId('btn-setup-pick-workspace')).toBeEnabled();

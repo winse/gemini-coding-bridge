@@ -1,6 +1,6 @@
 [package]
 name = "gcb-host"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Gemini Coding Bridge native messaging host"
 license = "MIT"
@@ -8,6 +8,10 @@ license = "MIT"
 [[bin]]
 name = "gcb-host"
 path = "src/main.rs"
+
+[[bin]]
+name = "gcb-setup"
+path = "src/bin/gcb_setup.rs"
 
 [lib]
 name = "gcb_host"
@@ -43,10 +47,17 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
+  "Win32_System_DataExchange",
   "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
   "Win32_System_Threading",
-  "Win32_UI_Shell"
+  "Win32_UI_Controls",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging"
 ] }

@@ -1,6 +1,69 @@
 import { META_TOOLS } from '../protocol/schemas';
 
 export const MAX_DRIFT_RECOVERY_PER_CHAIN = 1;
+export const MAX_MISSING_ENVELOPE_AUTO_REMINDS = 2;
+
+/**
+ * Tracks bounded automatic reminders when the web model returns an empty reply or plain-text
+ * message without any ` ```gcb ` envelope (up to 2 consecutive reminders: attempt 1 sends a
+ * concise targeted reminder; attempt 2 escalates to full tool-signature protocol reset).
+ * Resets ONLY on substantive non-meta tool progress or explicit user action.
+ */
+export class MissingEnvelopeReminderBudget {
+  private usedInChain = 0;
+
+  constructor(private readonly maxPerChain = MAX_MISSING_ENVELOPE_AUTO_REMINDS) {}
+
+  reset(): void {
+    this.usedInChain = 0;
+  }
+
+  getMax(priorDriftConsumed = false): number {
+    // Prevent alternating `Type B/C/D/E -> Empty/PlainText -> ...` from exceeding 2 total auto-sends.
+    return priorDriftConsumed ? Math.max(1, this.maxPerChain - 1) : this.maxPerChain;
+  }
+
+  getUsed(): number {
+    return this.usedInChain;
+  }
+
+  getRemaining(priorDriftConsumed = false): number {
+    return Math.max(0, this.getMax(priorDriftConsumed) - this.usedInChain);
+  }
+
+  canAutoRemind(opts: {
+    autoSend: boolean;
+    hasComposerDraft: boolean;
+    uiAvailable: boolean;
+    priorDriftConsumed?: boolean;
+  }): boolean {
+    return (
+      opts.autoSend &&
+      !opts.hasComposerDraft &&
+      opts.uiAvailable &&
+      this.getRemaining(Boolean(opts.priorDriftConsumed)) > 0
+    );
+  }
+
+  consume(priorDriftConsumed = false): { attempt: number; max: number } | null {
+    const max = this.getMax(priorDriftConsumed);
+    if (this.usedInChain >= max) {
+      return null;
+    }
+    this.usedInChain += 1;
+    return { attempt: this.usedInChain, max };
+  }
+
+  noteToolBatchOutcome(succeededToolNames: readonly string[]): void {
+    if (succeededToolNames.some((name) => !META_TOOLS.has(name))) {
+      this.usedInChain = 0;
+    }
+  }
+
+  noteExplicitUserAction(): void {
+    this.usedInChain = 0;
+  }
+}
 
 /**
  * V5 Phase 2 Failure-Chain Drift Recovery Budget (inspired by MCP-SuperAssistant-G `geminiRecoveryBudget.ts`).

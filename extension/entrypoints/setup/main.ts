@@ -30,6 +30,9 @@ function bootstrapSetup(): void {
     async pickWorkspace() {
       return sendAction({ channel: 'gcb:ui-action', action: 'pickWorkspace' });
     },
+    async revokeWorkspace(workspaceId) {
+      return sendAction({ channel: 'gcb:ui-action', action: 'revokeWorkspace', workspaceId });
+    },
     async savePreferences(patch) {
       return sendAction({
         channel: 'gcb:ui-action',

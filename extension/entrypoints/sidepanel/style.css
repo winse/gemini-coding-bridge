@@ -25,6 +25,11 @@
   --danger: #b91c1c;
   --danger-bg: #fef2f2;
   --danger-border: #fecaca;
+  --dot-running: #2563eb;
+  --dot-warn: #d97706;
+  --dot-error: #dc2626;
+  --dot-success: #16a34a;
+  --dot-idle: #64748b;
   --radius-md: 10px;
   --radius-sm: 6px;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03);
@@ -94,6 +99,28 @@ body {
   background: var(--bg-surface);
 }
 
+.gcb-card-file-lock {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gcb-lock-owner-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.gcb-lock-paths {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
 /* Turn Feedback Hero Banner — unmistakably separates "Auto Running" vs "Need Your Action" */
 .gcb-turn-banner {
   border-radius: 8px;
@@ -114,6 +141,11 @@ body {
 .gcb-turn-banner.actor-need_user {
   border-color: var(--warning-border);
   background: var(--warning-bg);
+}
+
+.gcb-turn-banner.actor-need_user.tone-error {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
 }
 
 .gcb-turn-banner.actor-done {
@@ -152,6 +184,12 @@ body {
   border: 1px solid var(--warning-border);
 }
 
+.actor-need_user.tone-error .gcb-actor-pill {
+  background: #fee2e2;
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+
 .actor-done .gcb-actor-pill {
   background: #dcfce7;
   color: var(--success);
@@ -170,6 +208,23 @@ body {
   border-radius: 999px;
   background: currentColor;
   flex-shrink: 0;
+}
+
+.actor-busy_ai .gcb-pulse-dot,
+.actor-busy_local .gcb-pulse-dot {
+  background: var(--dot-running);
+}
+
+.actor-need_user .gcb-pulse-dot {
+  background: var(--dot-warn);
+}
+
+.actor-need_user.tone-error .gcb-pulse-dot {
+  background: var(--dot-error);
+}
+
+.actor-done .gcb-pulse-dot {
+  background: var(--dot-success);
 }
 
 .gcb-pulse-dot.animating {
@@ -210,6 +265,10 @@ body {
 .actor-need_user .gcb-next-hint {
   color: var(--warning);
   font-weight: 500;
+}
+
+.actor-need_user.tone-error .gcb-next-hint {
+  color: var(--danger);
 }
 
 /* 4-step Current Round Progress Strip */
@@ -531,4 +590,295 @@ body {
 .gcb-muted {
   color: var(--text-muted);
   font-size: 12.5px;
+}
+
+.gcb-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.gcb-settings-section:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.gcb-id-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gcb-id-code {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.gcb-host-meta {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gcb-host-meta.connected {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.gcb-host-meta.disconnected {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+
+.gcb-ws-chip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.gcb-ws-chip-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.gcb-ws-chip-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.gcb-ws-chip-hint {
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gcb-copy-toast {
+  font-size: 12px;
+  color: var(--success);
+  font-weight: 500;
+}
+
+/* Parallel Task Manager List with Unified Status Dots & Status Tags */
+.gcb-parallel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.gcb-parallel-task-btn {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 5px 9px;
+  justify-content: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.gcb-parallel-task-btn.tone-warn:not(.is-current) {
+  border-color: #fcd34d;
+  background: #fffdf7;
+}
+
+.gcb-parallel-task-btn.tone-warn:not(.is-current):hover:not(:disabled) {
+  border-color: #f59e0b;
+  background: var(--warning-bg);
+}
+
+.gcb-parallel-task-btn.tone-error:not(.is-current) {
+  border-color: var(--danger-border);
+  background: #fffafa;
+}
+
+.gcb-parallel-task-btn.tone-error:not(.is-current):hover:not(:disabled) {
+  border-color: #f87171;
+  background: var(--danger-bg);
+}
+
+.gcb-parallel-task-btn.is-current {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.gcb-parallel-task-btn.is-current:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.gcb-task-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--dot-idle);
+  flex-shrink: 0;
+}
+
+.gcb-task-dot.tone-running {
+  background: var(--dot-running);
+}
+
+.gcb-task-dot.tone-warn {
+  background: var(--dot-warn);
+}
+
+.gcb-task-dot.tone-error {
+  background: var(--dot-error);
+}
+
+.gcb-task-dot.tone-success {
+  background: var(--dot-success);
+}
+
+.gcb-task-dot.pulse {
+  animation: gcb-pulse 1.3s ease-in-out infinite;
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-dot.tone-running {
+  background: #60a5fa;
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-dot.tone-warn {
+  background: #fbbf24;
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-dot.tone-error {
+  background: #f87171;
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-dot.tone-success {
+  background: #4ade80;
+}
+
+.gcb-parallel-task-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+
+.gcb-parallel-task-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.gcb-parallel-task-round {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.gcb-parallel-task-btn.is-current .gcb-parallel-task-round {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.gcb-task-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.gcb-task-tag.tone-running {
+  color: #1d4ed8;
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+
+.gcb-task-tag.tone-warn {
+  color: var(--warning);
+  background: var(--warning-bg);
+  border-color: #fcd34d;
+}
+
+.gcb-task-tag.tone-error {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.gcb-task-tag.tone-success {
+  color: var(--success);
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-tag.tone-running {
+  color: #bfdbfe;
+  background: rgba(37, 99, 235, 0.28);
+  border-color: rgba(96, 165, 250, 0.45);
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-tag.tone-warn {
+  color: #fde68a;
+  background: rgba(217, 119, 6, 0.28);
+  border-color: rgba(251, 191, 36, 0.5);
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-tag.tone-error {
+  color: #fecaca;
+  background: rgba(220, 38, 38, 0.28);
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-tag.tone-success {
+  color: #bbf7d0;
+  background: rgba(22, 163, 74, 0.28);
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
+.gcb-parallel-task-btn.is-current .gcb-task-tag.tone-idle {
+  color: #d4d4d8;
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.22);
 }

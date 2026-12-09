@@ -397,7 +397,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
       .getByTestId('input-task')
       .fill('运行 src/calculator.test.mjs 定位失败原因，修复 calculator.mjs 并重新运行单测验证。');
     await page.getByTestId('btn-start-task').click();
-    await expect(page.getByTestId('status-headline')).toContainText('等待 Gemini 回复 · 第 1/30 轮');
+    await expect(page.getByTestId('status-headline')).toContainText('等待 Gemini 回复 · 第 1 轮');
 
     const sessionId = await page.evaluate(() => {
       const queries = Array.from(document.querySelectorAll('user-query'));
@@ -433,7 +433,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
         },
       ],
     });
-    await expect(page.getByTestId('status-headline')).toContainText('第 2/30 轮');
+    await expect(page.getByTestId('status-headline')).toContainText('第 2 轮');
 
     const calcHash = await page.evaluate(() => {
       const queries = Array.from(document.querySelectorAll('user-query'));
@@ -460,7 +460,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
     });
     await expect(page.getByTestId('card-approval')).toBeVisible();
     await page.getByTestId('btn-approve-once').click();
-    await expect(page.getByTestId('status-headline')).toContainText('第 3/30 轮');
+    await expect(page.getByTestId('status-headline')).toContainText('第 3 轮');
     await expect(page.getByTestId('test-status')).toContainText('尚未通过');
 
     await emitGeminiReply({
@@ -493,7 +493,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
     await page.screenshot({ path: join(screenshotDir, '02-approval-diff-preview.png') });
 
     await page.getByTestId('btn-approve-once').click();
-    await expect(page.getByTestId('status-headline')).toContainText('第 4/30 轮');
+    await expect(page.getByTestId('status-headline')).toContainText('第 4 轮');
 
     const updatedDiskContent = readFileSync(join(workspaceDir, 'src/calculator.mjs'), 'utf-8');
     expect(updatedDiskContent).toContain('return a + b;');
@@ -514,7 +514,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
     });
     await expect(page.getByTestId('card-approval')).toBeVisible();
     await page.getByTestId('btn-approve-once').click();
-    await expect(page.getByTestId('status-headline')).toContainText('第 5/30 轮');
+    await expect(page.getByTestId('status-headline')).toContainText('第 5 轮');
     await expect(page.getByTestId('test-status')).toContainText('已通过');
 
     await emitGeminiReply({

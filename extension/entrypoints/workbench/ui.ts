@@ -1,6 +1,18 @@
 import { formatDurationMs } from '../../src/activity/model';
-import { buildApprovalCardModel } from '../../src/approval/policy-view';
-import { PermissionMode } from '../../src/native/client';
+import {
+  FileLockDecisionAction,
+  formatLockDisplayPath,
+  groupFileLocksByOwner,
+  ResolveFileLockResult,
+} from '../../src/agent/file-lock';
+import { NativeSidebarActionKind } from '../../src/adapter/sidebar-conversations';
+import {
+  APPROVAL_POLICY_OPTIONS,
+  buildApprovalCardModel,
+  extractSignificantRisks,
+  getApprovalPolicyMeta,
+} from '../../src/approval/policy-view';
+import { PermissionMode, WorkspaceSummary } from '../../src/native/client';
 import { SubagentRoleName } from '../../src/protocol/schemas';
 import {
   extractStreamingGcbPreview,
@@ -8,22 +20,44 @@ import {
   stripRenderedGcbBlocks,
 } from '../../src/protocol/streaming-filter';
 import { BridgeDashboardState, InPageWorkbenchMode } from '../../src/runtime-messages';
-import { deriveTurnFeedback } from '../../src/sidepanel/feedback-model';
+import {
+  deriveTurnFeedback,
+  isAutoSendingCheckpoint,
+  resolveCheckpointStatusVisual,
+  resolveTaskStatusVisual,
+  TaskStatusTone,
+} from '../../src/sidepanel/feedback-model';
 import {
   ActivityLogEntry,
   BackgroundJobRecord,
   ChatMessage,
+  QueuedFollowUpMessage,
   SubagentRunStatus,
   SubagentSummaryRecord,
   ToolCallCardItem,
 } from '../../src/storage/indexeddb';
-import { WebModelPlatform } from '../../src/storage/preferences';
-import { createWorkbenchIcon, WorkbenchIconName } from '../../src/workbench/icons';
+import {
+  ApprovalPolicy,
+  clampConcurrency,
+  FollowUpBehavior,
+  MAX_WORKER_CONCURRENCY,
+  MIN_WORKER_CONCURRENCY,
+  WebModelPlatform,
+} from '../../src/storage/preferences';
+import { LocalProjectRecord } from '../../src/storage/projects';
+import {
+  createGeminiThinkingLoader,
+  createWorkbenchIcon,
+  WorkbenchIconName,
+} from '../../src/workbench/icons';
 import { renderSafeMarkdown } from '../../src/workbench/markdown';
+import { openProjectModal, ProjectModalHandle } from '../../src/workbench/project-modal';
 import {
   buildProcessNarrativeUnits,
   canContinueConversationThread,
+  classifyCollapsedAssistantReply,
   classifyToolActivity,
+  CollapsedAssistantReplyInfo,
   extractTurnArtifactLinks,
   formatActivityGroupSummary,
   formatActivityItemPreview,
@@ -38,6 +72,7 @@ import {
 } from '../../src/workbench/timeline';
 import {
   clampResizedPaneWidth,
+  HIDE_LEFT_BREAKPOINT_PX,
   loadPaneWidthsAsync,
   loadPaneWidthsSync,
   MIN_LEFT_PANE_WIDTH_PX,
@@ -47,12 +82,35 @@ import {
   savePaneWidths,
   WorkbenchPaneSide,
 } from '../../src/workbench/pane-layout';
+import {
+  buildConversationShareUrl,
+  buildSidebarTreeModel,
+  DEFAULT_VISIBLE_SESSIONS_PER_PROJECT,
+  formatSessionUpdatedLabel,
+  normalizeProjectKey,
+  SidebarProjectGroup,
+  SidebarSessionItem,
+} from '../../src/workbench/sidebar-model';
+import {
+  autoResizeTextarea,
+  COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+  COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
+} from '../../src/workbench/textarea-autosize';
+import {
+  loadWorkbenchUiStateAsync,
+  loadWorkbenchUiStateSync,
+  PersistedWorkbenchUiState,
+  saveWorkbenchUiState,
+  SidebarOrganizeMode,
+  SidebarSortMode,
+  WorkbenchRightTab,
+} from '../../src/workbench/workbench-state';
 
 export interface WorkbenchController {
   openSetupPage(): Promise<void>;
   openActivityPage(): Promise<void>;
   focusGeminiTab(tabId?: number, platform?: WebModelPlatform): Promise<void>;
-  setInPageWorkbenchMode?(mode: InPageWorkbenchMode | 'toggle'): Promise<void>;
+  setInPageWorkbenchMode?(mode: InPageWorkbenchMode | 'toggle' | 'open'): Promise<void>;
   bindCurrentTab?(): Promise<void>;
   failoverPlatform?(targetPlatform: WebModelPlatform): Promise<void>;
   updateOutputFilter?(patch: {
@@ -73,29 +131,102 @@ export interface WorkbenchController {
   }): Promise<void>;
   setProjectMcpTrust?(workspaceId: string, trusted: boolean): Promise<void>;
   pickWorkspace(): Promise<void>;
+  pickFolderOnly?(): Promise<{ workspace: WorkspaceSummary; alreadyAuthorized: boolean }>;
+  cancelUncommittedFolders?(workspaceIds: string[]): Promise<void>;
+  createProject?(params: {
+    name: string;
+    folderWorkspaceIds: string[];
+    primaryWorkspaceId?: string;
+    section?: string;
+  }): Promise<LocalProjectRecord | void>;
+  updateProject?(params: {
+    projectId: string;
+    name: string;
+    folderWorkspaceIds: string[];
+    primaryWorkspaceId: string;
+    section?: string | null;
+  }): Promise<LocalProjectRecord | void>;
+  selectProject?(projectId: string): Promise<void>;
   selectWorkspace(workspaceId: string): Promise<void>;
+  revokeWorkspace?(workspaceId: string): Promise<void>;
+  deleteProject?(params: {
+    projectKey: string;
+    projectId?: string | null;
+    workspaceId?: string | null;
+    removeLocalSessions?: boolean;
+  }): Promise<{
+    revokedWorkspace?: boolean;
+    deletedSessionKeys?: string[];
+    deletedCheckpointCount?: number;
+  } | void>;
   updatePreferences(patch: {
     mode?: PermissionMode;
+    approvalPolicy?: ApprovalPolicy;
+    followUpBehavior?: FollowUpBehavior;
     autoSend?: boolean;
     maxConcurrentWorkers?: number;
     preferredPlatform?: WebModelPlatform;
+    aiTimeoutMs?: number;
+    aiTimeoutMaxRetries?: number;
   }): Promise<void>;
   startTask(userTask: string): Promise<void>;
   continueTask?(userMessage: string, sendImmediately?: boolean): Promise<void>;
-  resetSession?(): Promise<void>;
+  resetSession?(opts?: {
+    workspaceId?: string;
+    projectId?: string;
+    openInNewTab?: boolean;
+    forceInPlace?: boolean;
+  }): Promise<{ openedNewTab?: boolean } | void>;
   switchConversation?(params: {
     platform: WebModelPlatform;
     conversationKey: string;
     route?: string;
-  }): Promise<void>;
+    sessionTabId?: number;
+  }): Promise<{
+    openedNewTab?: boolean;
+    switchedTab?: boolean;
+  } | void>;
+  renameSession?(params: {
+    platform: WebModelPlatform;
+    conversationKey: string;
+    newTitle: string;
+    titleHint?: string;
+    syncNative?: boolean;
+  }): Promise<{ syncedNative: boolean } | void>;
+  deleteSession?(params: {
+    platform: WebModelPlatform;
+    conversationKey: string;
+    titleHint?: string;
+    deleteNative?: boolean;
+  }): Promise<{ syncedNative: boolean } | void>;
+  nativeSidebarAction?(params: {
+    platform: WebModelPlatform;
+    conversationKey: string;
+    action: NativeSidebarActionKind;
+    titleHint?: string;
+    newTitle?: string;
+  }): Promise<{ syncedNative: boolean; reason?: string } | void>;
   enqueueSteering(instruction: string): Promise<void>;
+  steerNow?(
+    instruction: string,
+  ): Promise<'subagent' | 'interrupted' | 'injected' | 'continued' | 'noop' | void>;
+  enqueueFollowUp?(message: string): Promise<void>;
+  editQueuedFollowUp?(id: string, message: string): Promise<void>;
+  deleteQueuedFollowUp?(id: string): Promise<void>;
+  steerQueuedFollowUp?(
+    id: string,
+  ): Promise<'subagent' | 'interrupted' | 'injected' | 'continued' | 'noop' | void>;
   steerSubagent?(subagentId: string, instruction: string): Promise<void>;
   stopSubagent?(subagentId: string): Promise<void>;
   applySubagentWorktree?(subagentId: string): Promise<string[]>;
   discardSubagentWorktree?(subagentId: string): Promise<void>;
   stopBackgroundJob?(jobId: string): Promise<void>;
   confirmSend(opts?: { enableAutoSend?: boolean }): Promise<void>;
-  decideApproval(decision: 'allow_once' | 'reject'): Promise<void>;
+  decideApproval(
+    decision: 'allow_once' | 'reject',
+    opts?: { setApprovalPolicy?: ApprovalPolicy },
+  ): Promise<void>;
+  resolveFileLock?(decision: FileLockDecisionAction): Promise<ResolveFileLockResult | void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
   stop(): Promise<void>;
@@ -103,7 +234,45 @@ export interface WorkbenchController {
   restoreLatestCheckpoint(): Promise<string[]>;
 }
 
-type RightTab = 'diff' | 'fleet' | 'mcp' | 'terminal' | 'progress';
+type RightTab = WorkbenchRightTab;
+
+interface ComposerModeOption {
+  id: PermissionMode;
+  label: string;
+  hint: string;
+  description: string;
+  icon: WorkbenchIconName;
+}
+
+const COMPOSER_MODE_OPTIONS: readonly ComposerModeOption[] = [
+  {
+    id: 'agent',
+    label: 'Agent',
+    hint: '自主代理',
+    description: '自主读取、编辑代码并按策略执行本地命令与子代理',
+    icon: 'infinity',
+  },
+  {
+    id: 'edit',
+    label: 'Edit',
+    hint: '编辑模式',
+    description: '读取代码并按审批策略修改工作区文件',
+    icon: 'pencil',
+  },
+  {
+    id: 'ask',
+    label: 'Ask',
+    hint: '只读问答',
+    description: '仅只读检索与问答分析，不修改文件或执行命令',
+    icon: 'message-square',
+  },
+];
+
+function getComposerModeOption(mode: PermissionMode): ComposerModeOption {
+  return (
+    COMPOSER_MODE_OPTIONS.find((opt) => opt.id === mode) ?? COMPOSER_MODE_OPTIONS[1]!
+  );
+}
 
 const ROLE_LABELS: Record<SubagentRoleName, string> = {
   explore: 'explore',
@@ -159,8 +328,22 @@ export function mountWorkbenchApp(
 ) {
   const isEmbedded = Boolean(options.embedded);
   let state: BridgeDashboardState | null = null;
-  let showLeft = true;
-  let showRight = true;
+  let persistedUi: PersistedWorkbenchUiState = loadWorkbenchUiStateSync();
+  let hasLocalUiStateMutation = false;
+
+  const initialInPageBucket: 'full' | 'split' =
+    isEmbedded && persistedUi.lastInPageMode === 'split' ? 'split' : 'full';
+  let showLeft =
+    initialInPageBucket === 'split'
+      ? (persistedUi.splitShowLeft ?? persistedUi.showLeft ?? true)
+      : (persistedUi.showLeft ?? true);
+  let showRight =
+    initialInPageBucket === 'split'
+      ? (persistedUi.splitShowRight ?? persistedUi.showRight ?? true)
+      : (persistedUi.showRight ?? true);
+  let leftOverlayOpen = false;
+  let lastLeftAutoCollapsed =
+    (window.innerWidth || document.documentElement?.clientWidth || 1280) <= HIDE_LEFT_BREAKPOINT_PX;
   let savedPaneWidths: PersistedPaneWidths = loadPaneWidthsSync();
   let hasLocalPaneWidthMutation = false;
   let pendingRenderAfterResize = false;
@@ -178,10 +361,26 @@ export function mountWorkbenchApp(
     layout: HTMLElement;
     handle: HTMLElement;
   } | null = null;
-  let rightTab: RightTab = 'diff';
+  let rightTab: RightTab = persistedUi.rightTab ?? 'diff';
+  let collapsedProjects = new Set<string>(persistedUi.collapsedProjects ?? []);
+  let expandedMoreProjects = new Set<string>(persistedUi.expandedMoreProjects ?? []);
+  let pinnedProjects = new Set<string>(persistedUi.pinnedProjects ?? []);
+  let pinnedOverrides: Record<string, boolean> = { ...(persistedUi.pinnedOverrides ?? {}) };
+  let unreadOverrides: Record<string, boolean> = { ...(persistedUi.unreadOverrides ?? {}) };
+  let archivedSessions = new Set<string>(persistedUi.archivedSessions ?? []);
+  let customTitles: Record<string, string> = { ...(persistedUi.customTitles ?? {}) };
+  let showArchivedSessions = Boolean(persistedUi.showArchivedSessions);
+  let sidebarOrganize: SidebarOrganizeMode = persistedUi.sidebarOrganize ?? 'project';
+  let sidebarSort: SidebarSortMode = persistedUi.sidebarSort ?? 'recent';
+  let projectOrder: string[] = [...(persistedUi.projectOrder ?? [])];
+  let sessionOrder: string[] = [...(persistedUi.sessionOrder ?? [])];
+  let projectSections: string[] = [...(persistedUi.projectSections ?? [])];
+  let projectSectionMap: Record<string, string> = { ...(persistedUi.projectSectionMap ?? {}) };
+  let composerIntroPlaceholderUsed = Boolean(persistedUi.composerIntroPlaceholderUsed);
   let expandedChains = new Set<string>();
   let expandedProcessGroups = new Set<string>();
   let expandedUserMsgs = new Set<string>();
+  let expandedDriftReplies = new Set<string>();
   let expandedSubagentInline = new Set<string>();
   let collapsedSubagentGroups = new Set<string>();
   let selectedLogIdx: number | null = null;
@@ -191,13 +390,152 @@ export function mountWorkbenchApp(
   let mcpJsonDraft = '';
   let showMcpAddForm = false;
   let draftText = '';
+  let attachedImageCount = 0;
   let stickyBottom = true;
   let showScrollBtn = false;
+  let lastStickySessionKey: string | null = null;
+  let activeStreamEl: HTMLElement | null = null;
+  let activeScrollBtnEl: HTMLElement | null = null;
+  let lastStreamScrollTop = 0;
+  let isProgrammaticStreamScroll = false;
+  let streamResizeObserver: ResizeObserver | null = null;
+  let streamMutationObserver: MutationObserver | null = null;
+  let streamPinRafId: number | null = null;
   let compactionText: string | null = null;
+
+  function teardownStreamPinObservers(): void {
+    if (streamPinRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(streamPinRafId);
+    }
+    streamPinRafId = null;
+    if (streamResizeObserver) {
+      streamResizeObserver.disconnect();
+      streamResizeObserver = null;
+    }
+    if (streamMutationObserver) {
+      streamMutationObserver.disconnect();
+      streamMutationObserver = null;
+    }
+  }
+
+  function pinStreamToBottom(
+    targetStream: HTMLElement | null = activeStreamEl,
+    targetBtn: HTMLElement | null = activeScrollBtnEl,
+  ): void {
+    if (!targetStream || !root.contains(targetStream)) return;
+    isProgrammaticStreamScroll = true;
+    try {
+      targetStream.scrollTop = targetStream.scrollHeight;
+      lastStreamScrollTop = targetStream.scrollTop;
+    } finally {
+      isProgrammaticStreamScroll = false;
+    }
+    showScrollBtn = false;
+    if (targetBtn) targetBtn.hidden = true;
+  }
+
+  function schedulePinStreamToBottom(targetStream: HTMLElement, targetBtn: HTMLElement): void {
+    pinStreamToBottom(targetStream, targetBtn);
+    queueMicrotask(() => {
+      if (stickyBottom && activeStreamEl === targetStream && root.contains(targetStream)) {
+        pinStreamToBottom(targetStream, targetBtn);
+      }
+    });
+    if (typeof requestAnimationFrame === 'function') {
+      if (streamPinRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(streamPinRafId);
+      }
+      streamPinRafId = requestAnimationFrame(() => {
+        streamPinRafId = null;
+        if (stickyBottom && activeStreamEl === targetStream && root.contains(targetStream)) {
+          pinStreamToBottom(targetStream, targetBtn);
+        }
+      });
+    }
+  }
   let toastMsg: string | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let resumeInFlight = false;
-  let concScrollLeft = 0;
+  let protocolResetInFlight = false;
+  let fileLockActionInFlight: FileLockDecisionAction | null = null;
+  let modeMenuOpen = false;
+  let modePopoverEl: HTMLDivElement | null = null;
+  let optimisticMode: PermissionMode | null = null;
+  let modePending = false;
+  let approvalMenuOpen = false;
+  let approvalPopoverEl: HTMLDivElement | null = null;
+  let openQueueMenuId: string | null = null;
+  let queueMenuPopoverEl: HTMLDivElement | null = null;
+  let editingQueueId: string | null = null;
+  let editingQueueDraft = '';
+  let openSidebarMenu:
+    | { kind: 'session'; compositeKey: string; confirmDelete?: boolean }
+    | { kind: 'project'; projectKey: string; confirmDelete?: boolean; openSubmenu?: 'section' }
+    | { kind: 'filter'; openSubmenu?: 'organize' | 'sort' }
+    | null = null;
+  let sidebarMenuPopoverEl: HTMLDivElement | null = null;
+  let sidebarSubmenuEl: HTMLDivElement | null = null;
+  let activeProjectModal: ProjectModalHandle | null = null;
+  let draggedProjectKey: string | null = null;
+  let draggedSessionKey: string | null = null;
+  let renamingSessionKey: string | null = null;
+  let renamingSessionDraft = '';
+  let latestSidebarSessionItems = new Map<string, SidebarSessionItem>();
+  let latestSidebarProjects = new Map<string, SidebarProjectGroup>();
+  let latestArchivedCount = 0;
+
+  function activeLayoutBucket(): 'full' | 'split' {
+    if (!isEmbedded) return 'full';
+    if (state?.inPageWorkbenchMode === 'split') return 'split';
+    if (state?.inPageWorkbenchMode === 'full') return 'full';
+    return persistedUi.lastInPageMode === 'split' ? 'split' : 'full';
+  }
+
+  function persistUiState(opts: { saveVisibility?: boolean } = {}): void {
+    hasLocalUiStateMutation = true;
+    const bucket = activeLayoutBucket();
+    const next: PersistedWorkbenchUiState = {
+      ...persistedUi,
+      rightTab,
+      collapsedProjects: Array.from(collapsedProjects),
+      expandedMoreProjects: Array.from(expandedMoreProjects),
+      pinnedProjects: Array.from(pinnedProjects),
+      pinnedOverrides: { ...pinnedOverrides },
+      unreadOverrides: { ...unreadOverrides },
+      archivedSessions: Array.from(archivedSessions),
+      customTitles: { ...customTitles },
+      showArchivedSessions,
+      sidebarOrganize,
+      sidebarSort,
+      projectOrder: [...projectOrder],
+      sessionOrder: [...sessionOrder],
+      projectSections: [...projectSections],
+      projectSectionMap: { ...projectSectionMap },
+      composerIntroPlaceholderUsed,
+    };
+    if (isEmbedded && (state?.inPageWorkbenchMode === 'full' || state?.inPageWorkbenchMode === 'split')) {
+      next.lastInPageMode = state.inPageWorkbenchMode;
+    }
+    if (opts.saveVisibility !== false) {
+      if (bucket === 'split') {
+        next.splitShowLeft = showLeft;
+        next.splitShowRight = showRight;
+      } else {
+        next.showLeft = showLeft;
+        next.showRight = showRight;
+      }
+    }
+    persistedUi = next;
+    saveWorkbenchUiState(next);
+  }
+
+  function setRightTabPersisted(nextTab: RightTab, opts: { showInspector?: boolean } = {}): void {
+    rightTab = nextTab;
+    if (opts.showInspector) {
+      showRight = true;
+    }
+    persistUiState({ saveVisibility: Boolean(opts.showInspector) });
+  }
 
   function el<K extends keyof HTMLElementTagNameMap>(
     tag: K,
@@ -218,14 +556,32 @@ export function mountWorkbenchApp(
   function toolItem(
     tag: 'button' | 'span',
     className: string,
-    opts: { icon: string; label: string; tip: string; testid?: string; tier?: 1 | 2 | 3 },
+    opts: {
+      icon: string | Node;
+      label: string | Node;
+      tip: string;
+      testid?: string;
+      tier?: 1 | 2 | 3;
+      iconOnly?: boolean;
+    },
   ): HTMLElementTagNameMap[typeof tag] {
-    const node = el(tag, `${className} wb-tool`.trim());
+    const extraCls = opts.iconOnly ? 'wb-tool wb-tool-icon-only' : 'wb-tool';
+    const node = el(tag, `${className} ${extraCls}`.trim());
     if (tag === 'button') (node as HTMLButtonElement).type = 'button';
     if (opts.testid) node.dataset.testid = opts.testid;
-    const icon = el('span', 'wb-tool-icon', opts.icon);
+    const icon = el('span', 'wb-tool-icon');
+    if (typeof opts.icon === 'string') {
+      icon.textContent = opts.icon;
+    } else {
+      icon.appendChild(opts.icon);
+    }
     icon.setAttribute('aria-hidden', 'true');
-    const label = el('span', 'wb-tool-label', opts.label);
+    const label = el('span', 'wb-tool-label');
+    if (typeof opts.label === 'string') {
+      label.textContent = opts.label;
+    } else {
+      label.appendChild(opts.label);
+    }
     node.append(icon, label);
     node.dataset.tip = opts.tip;
     node.dataset.tier = String(opts.tier ?? 2);
@@ -260,19 +616,132 @@ export function mountWorkbenchApp(
   function hideTip(): void {
     if (tipNode) tipNode.style.display = 'none';
   }
+
+  // Rich floating tooltip card for left sidebar session rows (positioned to the right of the row).
+  let sessionTipNode: HTMLDivElement | null = null;
+  let activeSessionTipKey: string | null = null;
+  function hideSessionTip(remove = false): void {
+    activeSessionTipKey = null;
+    if (!sessionTipNode) return;
+    if (remove) {
+      sessionTipNode.remove();
+      sessionTipNode = null;
+    } else {
+      sessionTipNode.style.display = 'none';
+    }
+  }
+  function showSessionTip(row: HTMLElement): void {
+    const key = row.dataset.sessionKey;
+    if (!key || openSidebarMenu !== null || renamingSessionKey === key) {
+      hideSessionTip();
+      return;
+    }
+    const item = latestSidebarSessionItems.get(key);
+    if (!item) {
+      hideSessionTip();
+      return;
+    }
+    if (!sessionTipNode || !sessionTipNode.isConnected) {
+      sessionTipNode = document.createElement('div');
+      sessionTipNode.className = 'wb-sidebar-session-tip';
+      sessionTipNode.setAttribute('role', 'tooltip');
+      sessionTipNode.dataset.testid = 'wb-sidebar-session-tooltip';
+      document.body.appendChild(sessionTipNode);
+    }
+    if (activeSessionTipKey !== key || sessionTipNode.style.display !== 'block') {
+      activeSessionTipKey = key;
+      sessionTipNode.dataset.sessionKey = key;
+      sessionTipNode.textContent = '';
+      sessionTipNode.appendChild(el('div', 'wb-sidebar-session-tip-title', item.title));
+
+      const metaRows: HTMLElement[] = [];
+      if (item.projectName) {
+        const projRow = el('div', 'wb-sidebar-session-tip-row');
+        projRow.append(
+          createWorkbenchIcon('folder', 'wb-svg-icon wb-sidebar-session-tip-icon'),
+          el('span', 'wb-sidebar-session-tip-text', item.projectName),
+        );
+        metaRows.push(projRow);
+      }
+      const updatedLabel =
+        formatSessionUpdatedLabel(item.updatedAtMs) ||
+        (item.relativeTime ? `Updated ${item.relativeTime}` : '');
+      if (updatedLabel) {
+        const timeRow = el('div', 'wb-sidebar-session-tip-row');
+        timeRow.append(
+          createWorkbenchIcon('clock', 'wb-svg-icon wb-sidebar-session-tip-icon'),
+          el('span', 'wb-sidebar-session-tip-text', updatedLabel),
+        );
+        metaRows.push(timeRow);
+      }
+      if (metaRows.length > 0) {
+        const metaWrap = el('div', 'wb-sidebar-session-tip-meta');
+        metaWrap.append(...metaRows);
+        sessionTipNode.appendChild(metaWrap);
+      }
+      sessionTipNode.style.display = 'block';
+    }
+    const r = row.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+    const tw = sessionTipNode.offsetWidth || 240;
+    const th = sessionTipNode.offsetHeight || 84;
+    let left = r.right + 10;
+    if (left + tw > vw - 8) {
+      left = r.left - tw - 10;
+    }
+    left = Math.max(8, Math.min(left, Math.max(8, vw - tw - 8)));
+    let top = r.top - 4;
+    if (top + th > vh - 8) {
+      top = vh - th - 8;
+    }
+    top = Math.max(8, top);
+    sessionTipNode.style.left = `${Math.round(left)}px`;
+    sessionTipNode.style.top = `${Math.round(top)}px`;
+  }
+
   root.addEventListener('mouseover', (e) => {
-    const t = (e.target as HTMLElement | null)?.closest?.('.wb-tool') as HTMLElement | null;
-    if (t) showTip(t);
+    const target = e.target as HTMLElement | null;
+    const tool = target?.closest?.('.wb-tool') as HTMLElement | null;
+    if (tool) showTip(tool);
+    const actionBtn = target?.closest?.('.wb-sidebar-row-icon-btn') as HTMLElement | null;
+    if (actionBtn) {
+      hideSessionTip();
+      return;
+    }
+    const sessionRow = target?.closest?.('.wb-sidebar-item') as HTMLElement | null;
+    if (sessionRow) {
+      showSessionTip(sessionRow);
+    } else if (activeSessionTipKey !== null) {
+      hideSessionTip();
+    }
   });
   root.addEventListener('mouseout', (e) => {
-    const t = (e.target as HTMLElement | null)?.closest?.('.wb-tool') as HTMLElement | null;
-    if (t) hideTip();
+    const target = e.target as HTMLElement | null;
+    const tool = target?.closest?.('.wb-tool') as HTMLElement | null;
+    if (tool) hideTip();
+    const sessionRow = target?.closest?.('.wb-sidebar-item') as HTMLElement | null;
+    if (sessionRow) {
+      const related = (e as MouseEvent).relatedTarget as Node | null;
+      if (!related || !sessionRow.contains(related)) {
+        hideSessionTip();
+      }
+    }
   });
   root.addEventListener('focusin', (e) => {
-    const t = (e.target as HTMLElement | null)?.closest?.('.wb-tool') as HTMLElement | null;
-    if (t) showTip(t);
+    const target = e.target as HTMLElement | null;
+    const tool = target?.closest?.('.wb-tool') as HTMLElement | null;
+    if (tool) showTip(tool);
+    const sessionBtn = target?.closest?.('.wb-sidebar-item-btn') as HTMLElement | null;
+    const sessionRow = sessionBtn?.closest?.('.wb-sidebar-item') as HTMLElement | null;
+    if (sessionRow) showSessionTip(sessionRow);
   });
-  root.addEventListener('focusout', () => hideTip());
+  root.addEventListener('focusout', () => {
+    hideTip();
+    hideSessionTip();
+  });
+  root.addEventListener('mousedown', () => hideSessionTip());
+  root.addEventListener('scroll', () => hideSessionTip(), true);
 
   function showToast(msg: string): void {
     toastMsg = msg;
@@ -547,9 +1016,1703 @@ export function mountWorkbenchApp(
     return handle;
   }
 
+  function closeModePopover(): void {
+    modeMenuOpen = false;
+    if (modePopoverEl) {
+      modePopoverEl.remove();
+      modePopoverEl = null;
+    }
+    const btn = root.querySelector<HTMLButtonElement>('[data-testid="wb-mode-picker-btn"]');
+    if (btn) {
+      btn.setAttribute('aria-expanded', 'false');
+      btn.classList.remove('open');
+    }
+  }
+
+  function closeSidebarSubmenu(): void {
+    if (sidebarSubmenuEl) {
+      sidebarSubmenuEl.remove();
+      sidebarSubmenuEl = null;
+    }
+    if (sidebarMenuPopoverEl) {
+      for (const n of Array.from(sidebarMenuPopoverEl.querySelectorAll('.has-sub-open'))) {
+        n.classList.remove('has-sub-open');
+      }
+    }
+  }
+
+  function closeSidebarMenu(): void {
+    openSidebarMenu = null;
+    closeSidebarSubmenu();
+    if (sidebarMenuPopoverEl) {
+      sidebarMenuPopoverEl.remove();
+      sidebarMenuPopoverEl = null;
+    }
+    for (const node of Array.from(root.querySelectorAll<HTMLElement>('.menu-open'))) {
+      node.classList.remove('menu-open');
+    }
+    for (const btn of Array.from(
+      root.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="wb-sidebar-item-more"], [data-testid="wb-sidebar-project-more"], [data-testid="wb-sidebar-filter-btn"]',
+      ),
+    )) {
+      btn.setAttribute('aria-expanded', 'false');
+      btn.classList.remove('active');
+    }
+  }
+
+  function selectComposerMode(nextMode: PermissionMode): void {
+    closeModePopover();
+    const curEffective = optimisticMode ?? state?.preferences.mode ?? 'edit';
+    if (curEffective === nextMode && !modePending) return;
+    optimisticMode = nextMode;
+    modePending = true;
+    render();
+    void controller
+      .updatePreferences({ mode: nextMode })
+      .then(() => {
+        modePending = false;
+        if (state?.preferences.mode === nextMode) {
+          optimisticMode = null;
+        }
+        render();
+      })
+      .catch((err) => {
+        modePending = false;
+        optimisticMode = null;
+        showToast(err instanceof Error ? err.message : String(err));
+      });
+  }
+
+  function renderModePopover(anchorBtn: HTMLButtonElement): void {
+    if (modePopoverEl) {
+      modePopoverEl.remove();
+      modePopoverEl = null;
+    }
+    if (!modeMenuOpen || !anchorBtn.isConnected) return;
+
+    const currentMode: PermissionMode = optimisticMode ?? state?.preferences.mode ?? 'edit';
+    const pop = el('div', 'wb-mode-popover') as HTMLDivElement;
+    pop.dataset.testid = 'wb-mode-picker-menu';
+    pop.setAttribute('role', 'menu');
+    pop.setAttribute('aria-label', '选择工作模式');
+
+    for (const opt of COMPOSER_MODE_OPTIONS) {
+      const isSelected = currentMode === opt.id;
+      const row = el(
+        'button',
+        `wb-mode-popover-opt ${isSelected ? 'active' : ''}`.trim(),
+      ) as HTMLButtonElement;
+      row.type = 'button';
+      row.dataset.testid = `wb-mode-opt-${opt.id}`;
+      row.dataset.mode = opt.id;
+      row.setAttribute('role', 'menuitemradio');
+      row.setAttribute('aria-checked', String(isSelected));
+      row.title = opt.description;
+
+      const iconWrap = el('span', 'wb-mode-popover-icon');
+      iconWrap.appendChild(createWorkbenchIcon(opt.icon, 'wb-svg-icon'));
+
+      const labelWrap = el('span', 'wb-mode-popover-main');
+      labelWrap.append(
+        el('span', 'wb-mode-popover-label', opt.label),
+        el('span', 'wb-mode-popover-hint', opt.hint),
+      );
+
+      const checkWrap = el('span', 'wb-mode-popover-check');
+      if (isSelected) {
+        checkWrap.appendChild(createWorkbenchIcon('check', 'wb-svg-icon'));
+      }
+
+      row.append(iconWrap, labelWrap, checkWrap);
+      row.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectComposerMode(opt.id);
+      });
+      pop.appendChild(row);
+    }
+
+    document.body.appendChild(pop);
+    modePopoverEl = pop;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+    anchorBtn.classList.add('open');
+
+    const r = anchorBtn.getBoundingClientRect();
+    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const popW = pop.offsetWidth || 196;
+    const popH = pop.offsetHeight || 128;
+    const left = Math.max(8, Math.min(r.left, winW - popW - 8));
+    const top = Math.max(8, r.top - popH - 6);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function startInlineSessionRename(item: SidebarSessionItem): void {
+    closeSidebarMenu();
+    renamingSessionKey = item.compositeKey;
+    renamingSessionDraft = item.title;
+    render();
+    const input = root.querySelector<HTMLInputElement>('[data-testid="wb-sidebar-rename-input"]');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  function commitInlineSessionRename(item: SidebarSessionItem): void {
+    const nextTitle = renamingSessionDraft.replace(/\s+/g, ' ').trim().slice(0, 160);
+    const prevTitle = item.title;
+    renamingSessionKey = null;
+    renamingSessionDraft = '';
+    if (!nextTitle || nextTitle === prevTitle) {
+      render();
+      return;
+    }
+    customTitles = { ...customTitles, [item.compositeKey]: nextTitle };
+    persistUiState({ saveVisibility: false });
+    render();
+    if (controller.renameSession) {
+      void controller
+        .renameSession({
+          platform: item.platform,
+          conversationKey: item.conversationKey,
+          newTitle: nextTitle,
+          titleHint: prevTitle,
+          syncNative: item.hasNativeEntry,
+        })
+        .then((res) => {
+          showToast(
+            res?.syncedNative
+              ? `已重命名为「${nextTitle}」（已同步原网页）。`
+              : `已重命名为「${nextTitle}」。`,
+          );
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    } else {
+      showToast(`已重命名为「${nextTitle}」。`);
+    }
+  }
+
+  function togglePinSession(item: SidebarSessionItem): void {
+    const nextPinned = !item.isPinned;
+    pinnedOverrides = { ...pinnedOverrides, [item.compositeKey]: nextPinned };
+    persistUiState({ saveVisibility: false });
+    render();
+    if (item.hasNativeEntry && controller.nativeSidebarAction) {
+      void controller
+        .nativeSidebarAction({
+          platform: item.platform,
+          conversationKey: item.conversationKey,
+          action: 'pin',
+          titleHint: item.title,
+        })
+        .catch(() => undefined);
+    }
+    showToast(nextPinned ? `已置顶「${item.title}」。` : `已取消置顶「${item.title}」。`);
+  }
+
+  function toggleUnreadSession(item: SidebarSessionItem): void {
+    const nextUnread = !item.isUnread;
+    unreadOverrides = { ...unreadOverrides, [item.compositeKey]: nextUnread };
+    persistUiState({ saveVisibility: false });
+    render();
+    if (item.hasNativeEntry && controller.nativeSidebarAction) {
+      void controller
+        .nativeSidebarAction({
+          platform: item.platform,
+          conversationKey: item.conversationKey,
+          action: 'mark_unread',
+          titleHint: item.title,
+        })
+        .catch(() => undefined);
+    }
+    showToast(nextUnread ? '已标为未读。' : '已标为已读。');
+  }
+
+  function toggleArchiveSession(item: SidebarSessionItem): void {
+    const nextArchived = !item.isArchived;
+    if (nextArchived) {
+      archivedSessions.add(item.compositeKey);
+    } else {
+      archivedSessions.delete(item.compositeKey);
+    }
+    persistUiState({ saveVisibility: false });
+    render();
+    showToast(
+      nextArchived
+        ? `已归档「${item.title}」（可在顶部筛选图标中查看）。`
+        : `已取消归档「${item.title}」。`,
+    );
+  }
+
+  function togglePinProject(projectKey: string, projectName: string): void {
+    const nextPinned = !pinnedProjects.has(projectKey);
+    if (nextPinned) pinnedProjects.add(projectKey);
+    else pinnedProjects.delete(projectKey);
+    persistUiState({ saveVisibility: false });
+    render();
+    showToast(nextPinned ? `已置顶项目「${projectName}」。` : `已取消置顶项目「${projectName}」。`);
+  }
+
+  async function createNewSessionForProject(group?: SidebarProjectGroup): Promise<void> {
+    const curState = state?.checkpoint?.state;
+    const runningNow = Boolean(
+      curState &&
+        [
+          'BINDING',
+          'WAIT_AI',
+          'PARSE',
+          'APPROVAL',
+          'EXECUTE',
+          'WAIT_SUBAGENTS',
+          'WAIT_JOBS',
+          'CHECKPOINT',
+          'SEND_RESULT',
+        ].includes(curState),
+    );
+    if (runningNow && controller.resetSession) {
+      const hasCustomProjectId = Boolean(group?.projectId && !group.projectId.startsWith('ws:'));
+      const res = await controller.resetSession({
+        ...(group?.workspaceId ? { workspaceId: group.workspaceId } : {}),
+        ...(hasCustomProjectId && group?.projectId ? { projectId: group.projectId } : {}),
+        openInNewTab: true,
+      });
+      if (res && typeof res === 'object' && res.openedNewTab) {
+        showToast(
+          group
+            ? `已在「${group.name}」新开并行会话，原任务仍在后台继续运行。`
+            : '已新开并行空白会话，原任务仍在后台继续运行。',
+        );
+      } else {
+        showToast(group ? `已在「${group.name}」新建空白会话。` : '已新建空白会话线程。');
+      }
+      return;
+    }
+    if (controller.resetSession) {
+      const hasCustomProjectId = Boolean(group?.projectId && !group.projectId.startsWith('ws:'));
+      const resetOpts =
+        group?.workspaceId || hasCustomProjectId
+          ? {
+              ...(group?.workspaceId ? { workspaceId: group.workspaceId } : {}),
+              ...(hasCustomProjectId && group?.projectId ? { projectId: group.projectId } : {}),
+            }
+          : undefined;
+      const res = await controller.resetSession(resetOpts);
+      if (res && typeof res === 'object' && res.openedNewTab) {
+        showToast(
+          group
+            ? `已在「${group.name}」新开并行会话，原任务仍在后台继续运行。`
+            : '已新开并行空白会话，原任务仍在后台继续运行。',
+        );
+      } else {
+        showToast(group ? `已在「${group.name}」新建空白会话。` : '已新建空白会话线程。');
+      }
+    } else {
+      if (group?.workspaceId && group.workspaceId !== state?.preferences.selectedWorkspaceId) {
+        await controller.selectWorkspace(group.workspaceId);
+      }
+      showToast(group ? `已切换至项目「${group.name}」。` : '已就绪。');
+    }
+  }
+
+  function performDeleteSession(item: SidebarSessionItem, deleteNative: boolean): void {
+    closeSidebarMenu();
+    delete customTitles[item.compositeKey];
+    delete pinnedOverrides[item.compositeKey];
+    delete unreadOverrides[item.compositeKey];
+    archivedSessions.delete(item.compositeKey);
+    persistUiState({ saveVisibility: false });
+
+    if (controller.deleteSession) {
+      void controller
+        .deleteSession({
+          platform: item.platform,
+          conversationKey: item.conversationKey,
+          titleHint: item.title,
+          deleteNative,
+        })
+        .then((res) => {
+          showToast(
+            deleteNative && res?.syncedNative
+              ? `已删除「${item.title}」（含原网页会话）。`
+              : `已移除「${item.title}」的本地记录。`,
+          );
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    } else if (deleteNative && controller.nativeSidebarAction) {
+      void controller
+        .nativeSidebarAction({
+          platform: item.platform,
+          conversationKey: item.conversationKey,
+          action: 'delete',
+          titleHint: item.title,
+        })
+        .then(() => showToast(`已请求删除「${item.title}」。`))
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    } else {
+      archivedSessions.add(item.compositeKey);
+      persistUiState({ saveVisibility: false });
+      render();
+      showToast(`已从列表隐藏「${item.title}」。`);
+    }
+  }
+
+  function migrateProjectUiKey(oldKey: string, newKey: string): void {
+    if (!oldKey || !newKey || oldKey === newKey) return;
+    if (pinnedProjects.delete(oldKey)) pinnedProjects.add(newKey);
+    if (collapsedProjects.delete(oldKey)) collapsedProjects.add(newKey);
+    if (expandedMoreProjects.delete(oldKey)) expandedMoreProjects.add(newKey);
+    if (oldKey in projectSectionMap) {
+      projectSectionMap[newKey] = projectSectionMap[oldKey]!;
+      delete projectSectionMap[oldKey];
+    }
+    const idx = projectOrder.indexOf(oldKey);
+    if (idx >= 0) {
+      projectOrder = projectOrder.filter((k, i) => i === idx || k !== newKey);
+      projectOrder[projectOrder.indexOf(oldKey)] = newKey;
+    }
+    persistUiState({ saveVisibility: false });
+  }
+
+  function reorderProjectKeys(sourceKey: string, targetKey: string): void {
+    if (!sourceKey || !targetKey || sourceKey === targetKey) return;
+    const currentKeys = Array.from(latestSidebarProjects.keys());
+    const merged = [
+      ...projectOrder.filter((k) => currentKeys.includes(k)),
+      ...currentKeys.filter((k) => !projectOrder.includes(k)),
+    ];
+    const fromIdx = merged.indexOf(sourceKey);
+    const toIdx = merged.indexOf(targetKey);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    merged.splice(fromIdx, 1);
+    merged.splice(toIdx, 0, sourceKey);
+    projectOrder = merged;
+    persistUiState({ saveVisibility: false });
+    render();
+  }
+
+  function reorderSessionKeys(sourceKey: string, targetKey: string, scopeKeys: string[]): void {
+    if (!sourceKey || !targetKey || sourceKey === targetKey) return;
+    const merged = [
+      ...sessionOrder.filter((k) => latestSidebarSessionItems.has(k) || scopeKeys.includes(k)),
+      ...scopeKeys.filter((k) => !sessionOrder.includes(k)),
+    ];
+    const fromIdx = merged.indexOf(sourceKey);
+    const toIdx = merged.indexOf(targetKey);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    merged.splice(fromIdx, 1);
+    merged.splice(toIdx, 0, sourceKey);
+    sessionOrder = merged;
+    persistUiState({ saveVisibility: false });
+    render();
+  }
+
+  function archiveAllChatsInProject(group: SidebarProjectGroup): void {
+    let count = 0;
+    for (const it of latestSidebarSessionItems.values()) {
+      if (it.projectKey !== group.projectKey) continue;
+      if (
+        it.isRunning ||
+        it.hasPendingApproval ||
+        it.hasPendingFileLock ||
+        it.hasPendingOutbound ||
+        it.needsAttention ||
+        it.isArchived
+      ) {
+        continue;
+      }
+      archivedSessions.add(it.compositeKey);
+      count += 1;
+    }
+    if (count === 0) {
+      showToast(`「${group.name}」中没有可归档的非运行中会话。`);
+      return;
+    }
+    persistUiState({ saveVisibility: false });
+    render();
+    showToast(`已归档「${group.name}」下的 ${count} 条会话（可在筛选菜单查看已归档）。`);
+  }
+
+  function assignProjectSection(group: SidebarProjectGroup, sectionName: string | null): void {
+    const cleaned = sectionName ? sectionName.replace(/\s+/g, ' ').trim().slice(0, 48) : '';
+    if (cleaned) {
+      if (!projectSections.includes(cleaned)) {
+        projectSections = [...projectSections, cleaned];
+      }
+      projectSectionMap[group.projectKey] = cleaned;
+    } else {
+      delete projectSectionMap[group.projectKey];
+    }
+    persistUiState({ saveVisibility: false });
+
+    if (group.isAuthorized && group.projectId && controller.updateProject && group.folders.length > 0) {
+      const primaryId =
+        group.folders.find((f) => f.isPrimary)?.workspaceId ??
+        group.workspaceId ??
+        group.folders[0]!.workspaceId;
+      void controller
+        .updateProject({
+          projectId: group.projectId,
+          name: group.name,
+          folderWorkspaceIds: group.folders.map((f) => f.workspaceId),
+          primaryWorkspaceId: primaryId,
+          section: cleaned || null,
+        })
+        .catch(() => undefined);
+    }
+    render();
+    showToast(
+      cleaned
+        ? `已将「${group.name}」移入分组「${cleaned}」。`
+        : `已将「${group.name}」移出自定义分组。`,
+    );
+  }
+
+  function openCreateProjectDialog(): void {
+    closeSidebarMenu();
+    if (!controller.createProject || !controller.pickFolderOnly) {
+      void controller.pickWorkspace();
+      return;
+    }
+    activeProjectModal?.close();
+    activeProjectModal = openProjectModal(
+      { mode: 'create' },
+      {
+        getAvailableWorkspaces: () => state?.workspaces ?? [],
+        pickFolderOnly: () => controller.pickFolderOnly!(),
+        cancelUncommittedFolders: controller.cancelUncommittedFolders,
+        async onCreate({ name, folderWorkspaceIds, primaryWorkspaceId }) {
+          const created = await controller.createProject!({
+            name,
+            folderWorkspaceIds,
+            primaryWorkspaceId,
+          });
+          const nextKey = normalizeProjectKey(created?.name ?? name);
+          if (!projectOrder.includes(nextKey)) {
+            const currentKeys = Array.from(latestSidebarProjects.keys());
+            projectOrder = [
+              ...projectOrder.filter((k) => currentKeys.includes(k)),
+              ...currentKeys.filter((k) => !projectOrder.includes(k)),
+              nextKey,
+            ];
+            persistUiState({ saveVisibility: false });
+          }
+          showToast(
+            folderWorkspaceIds.length > 1
+              ? `已创建多文件夹项目「${name}」（共 ${folderWorkspaceIds.length} 个源文件夹）。`
+              : `已创建项目「${name}」。`,
+          );
+        },
+        async onUpdate() {},
+        onClosed() {
+          activeProjectModal = null;
+        },
+      },
+      document,
+    );
+  }
+
+  function openEditProjectDialog(group: SidebarProjectGroup): void {
+    closeSidebarMenu();
+    if (!group.isAuthorized || !group.projectId || !controller.updateProject || !controller.pickFolderOnly) {
+      showToast('当前项目暂不支持编辑源文件夹。');
+      return;
+    }
+    const existingFolders =
+      group.folders.length > 0
+        ? group.folders
+        : group.workspaceId
+          ? [
+              {
+                workspaceId: group.workspaceId,
+                name: group.name,
+                displayHint: group.displayHint,
+                isPrimary: true,
+              },
+            ]
+          : [];
+    activeProjectModal?.close();
+    activeProjectModal = openProjectModal(
+      {
+        mode: 'edit',
+        projectId: group.projectId,
+        projectKey: group.projectKey,
+        name: group.name,
+        folders: existingFolders,
+        localSessionCount: group.localSessionCount,
+        section: group.section,
+      },
+      {
+        getAvailableWorkspaces: () => state?.workspaces ?? [],
+        pickFolderOnly: () => controller.pickFolderOnly!(),
+        cancelUncommittedFolders: controller.cancelUncommittedFolders,
+        async onCreate() {},
+        async onUpdate({ projectId, name, folderWorkspaceIds, primaryWorkspaceId }) {
+          await controller.updateProject!({
+            projectId,
+            name,
+            folderWorkspaceIds,
+            primaryWorkspaceId,
+          });
+          const nextKey = normalizeProjectKey(name);
+          if (nextKey !== group.projectKey) {
+            migrateProjectUiKey(group.projectKey, nextKey);
+          }
+          showToast(
+            folderWorkspaceIds.length > 1
+              ? `已保存项目「${name}」（${folderWorkspaceIds.length} 个源文件夹）。`
+              : `已保存项目「${name}」。`,
+          );
+        },
+        async onRemoveProject({ removeLocalSessions }) {
+          await executeDeleteProject(group, removeLocalSessions);
+        },
+        onClosed() {
+          activeProjectModal = null;
+        },
+      },
+      document,
+    );
+  }
+
+  async function executeDeleteProject(
+    group: SidebarProjectGroup,
+    removeLocalSessions: boolean,
+  ): Promise<void> {
+    const cleanupLocalUi = (deletedKeys?: readonly string[]) => {
+      if (removeLocalSessions || group.localSessionCount === 0) {
+        pinnedProjects.delete(group.projectKey);
+        collapsedProjects.delete(group.projectKey);
+        expandedMoreProjects.delete(group.projectKey);
+        delete projectSectionMap[group.projectKey];
+        projectOrder = projectOrder.filter((k) => k !== group.projectKey);
+      }
+      if (removeLocalSessions) {
+        const keys = new Set<string>(deletedKeys ?? []);
+        for (const it of group.items) keys.add(it.compositeKey);
+        for (const it of latestSidebarSessionItems.values()) {
+          if (it.projectKey === group.projectKey) keys.add(it.compositeKey);
+        }
+        for (const ck of keys) {
+          delete customTitles[ck];
+          delete pinnedOverrides[ck];
+          delete unreadOverrides[ck];
+          archivedSessions.delete(ck);
+        }
+        sessionOrder = sessionOrder.filter((k) => !keys.has(k));
+      }
+      persistUiState({ saveVisibility: false });
+      render();
+    };
+
+    if (controller.deleteProject) {
+      const hasCustomProjectId = Boolean(
+        group.isAuthorized && group.projectId && !group.projectId.startsWith('ws:'),
+      );
+      const res = await controller.deleteProject({
+        projectKey: group.projectKey,
+        ...(hasCustomProjectId && group.projectId ? { projectId: group.projectId } : {}),
+        workspaceId: group.isAuthorized ? group.workspaceId : null,
+        removeLocalSessions,
+      });
+      cleanupLocalUi(res?.deletedSessionKeys);
+      if (group.isAuthorized && !removeLocalSessions && group.localSessionCount > 0) {
+        showToast(
+          `已撤销「${group.name}」的本地授权（保留 ${group.localSessionCount} 条本地会话记录，未删硬盘文件）。`,
+        );
+      } else if (group.isAuthorized) {
+        showToast(`已移除项目「${group.name}」（未删除硬盘文件与原网页会话）。`);
+      } else {
+        showToast(`已移除「${group.name}」的本地会话记录（未删除原网页会话）。`);
+      }
+    } else if (group.isAuthorized && group.workspaceId && controller.revokeWorkspace) {
+      await controller.revokeWorkspace(group.workspaceId);
+      cleanupLocalUi();
+      showToast(`已撤销项目「${group.name}」的本地授权（未删除硬盘文件）。`);
+    } else {
+      throw new Error('当前环境暂不支持删除项目文件夹。');
+    }
+  }
+
+  function performDeleteProject(group: SidebarProjectGroup, removeLocalSessions: boolean): void {
+    closeSidebarMenu();
+    void executeDeleteProject(group, removeLocalSessions).catch((err) =>
+      showToast(err instanceof Error ? err.message : String(err)),
+    );
+  }
+
+  function positionFloatingMenu(
+    menu: HTMLDivElement,
+    anchorBtn: HTMLElement,
+    opts: { fallbackW?: number; fallbackH?: number; preferRightEdge?: boolean } = {},
+  ): void {
+    const r = anchorBtn.getBoundingClientRect();
+    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const winH = window.innerHeight || document.documentElement?.clientHeight || 800;
+    const menuW = menu.offsetWidth || opts.fallbackW || 196;
+    const menuH = menu.offsetHeight || opts.fallbackH || 220;
+    const rawLeft = opts.preferRightEdge ? r.right - menuW : r.left;
+    const left = Math.max(8, Math.min(rawLeft, winW - menuW - 8));
+    const preferBelow = r.bottom + 6 + menuH <= winH - 8;
+    const top = preferBelow ? r.bottom + 6 : Math.max(8, r.top - menuH - 6);
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  function positionFloatingSubmenu(submenu: HTMLDivElement, parentItemEl: HTMLElement): void {
+    const r = parentItemEl.getBoundingClientRect();
+    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const winH = window.innerHeight || document.documentElement?.clientHeight || 800;
+    const subW = submenu.offsetWidth || 184;
+    const subH = submenu.offsetHeight || 136;
+    const preferRight = r.right + 6 + subW <= winW - 8;
+    const left = preferRight ? r.right + 6 : Math.max(8, r.left - subW - 6);
+    const top = Math.max(8, Math.min(r.top - 4, winH - subH - 8));
+    submenu.style.left = `${Math.round(left)}px`;
+    submenu.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderSidebarMenuPopover(anchorBtn: HTMLButtonElement): void {
+    closeSidebarSubmenu();
+    if (sidebarMenuPopoverEl) {
+      sidebarMenuPopoverEl.remove();
+      sidebarMenuPopoverEl = null;
+    }
+    if (!openSidebarMenu || !anchorBtn.isConnected) return;
+
+    const menu = el('div', 'wb-sidebar-menu') as HTMLDivElement;
+    menu.setAttribute('role', 'menu');
+
+    const mkItem = (
+      icon: WorkbenchIconName,
+      label: string,
+      opts: {
+        testid?: string;
+        danger?: boolean;
+        checked?: boolean;
+        shortcut?: string;
+        hasSubmenu?: boolean;
+        subOpen?: boolean;
+        onClick: () => void;
+      },
+    ): HTMLButtonElement => {
+      const btn = el(
+        'button',
+        `wb-sidebar-menu-item ${opts.danger ? 'is-danger' : ''} ${opts.subOpen ? 'has-sub-open' : ''}`.trim(),
+      ) as HTMLButtonElement;
+      btn.type = 'button';
+      if (opts.testid) btn.dataset.testid = opts.testid;
+      btn.setAttribute('role', opts.checked !== undefined ? 'menuitemcheckbox' : 'menuitem');
+      if (opts.checked !== undefined) btn.setAttribute('aria-checked', String(opts.checked));
+      if (opts.hasSubmenu) {
+        btn.setAttribute('aria-haspopup', 'menu');
+        btn.setAttribute('aria-expanded', String(Boolean(opts.subOpen)));
+      }
+      btn.append(
+        createWorkbenchIcon(icon, 'wb-svg-icon wb-sidebar-menu-icon'),
+        el('span', 'wb-sidebar-menu-label', label),
+      );
+      if (opts.shortcut) {
+        btn.appendChild(el('span', 'wb-sidebar-menu-kbd', opts.shortcut));
+      }
+      if (opts.checked) {
+        btn.appendChild(createWorkbenchIcon('check', 'wb-svg-icon wb-sidebar-menu-check'));
+      }
+      if (opts.hasSubmenu) {
+        btn.appendChild(createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-sidebar-menu-arrow'));
+      }
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        opts.onClick();
+      });
+      return btn;
+    };
+
+    const showSubmenu = (
+      triggerBtn: HTMLButtonElement,
+      testid: string,
+      populate: (sub: HTMLDivElement) => void,
+    ): void => {
+      closeSidebarSubmenu();
+      const sub = el('div', 'wb-sidebar-menu wb-sidebar-submenu') as HTMLDivElement;
+      sub.setAttribute('role', 'menu');
+      sub.dataset.testid = testid;
+      populate(sub);
+      document.body.appendChild(sub);
+      sidebarSubmenuEl = sub;
+      triggerBtn.classList.add('has-sub-open');
+      triggerBtn.setAttribute('aria-expanded', 'true');
+      positionFloatingSubmenu(sub, triggerBtn);
+    };
+
+    let deferredSubmenu: (() => void) | null = null;
+
+    const addDivider = () => menu.appendChild(el('div', 'wb-sidebar-menu-divider'));
+
+    if (openSidebarMenu.kind === 'session') {
+      const sessionMenuState = openSidebarMenu;
+      const item = latestSidebarSessionItems.get(sessionMenuState.compositeKey);
+      if (!item) {
+        closeSidebarMenu();
+        return;
+      }
+      menu.dataset.testid = 'wb-sidebar-item-menu';
+
+      menu.appendChild(
+        mkItem('pencil', '重命名', {
+          testid: 'wb-sidebar-menu-rename',
+          onClick: () => startInlineSessionRename(item),
+        }),
+      );
+      menu.appendChild(
+        mkItem('pin', item.isPinned ? '取消置顶' : '置顶此会话', {
+          testid: 'wb-sidebar-menu-pin',
+          onClick: () => {
+            closeSidebarMenu();
+            togglePinSession(item);
+          },
+        }),
+      );
+      if (item.projectKey && item.projectName) {
+        const projKey = item.projectKey;
+        const projName = item.projectName;
+        const projPinned = pinnedProjects.has(projKey);
+        menu.appendChild(
+          mkItem('pin', projPinned ? '取消置顶项目' : '置顶整个项目', {
+            testid: 'wb-sidebar-menu-pin-project',
+            onClick: () => {
+              closeSidebarMenu();
+              togglePinProject(projKey, projName);
+            },
+          }),
+        );
+      }
+      menu.appendChild(
+        mkItem('mark-unread', item.isUnread ? '标为已读' : '标为未读', {
+          testid: 'wb-sidebar-menu-unread',
+          onClick: () => {
+            closeSidebarMenu();
+            toggleUnreadSession(item);
+          },
+        }),
+      );
+
+      addDivider();
+
+      const shareUrl = buildConversationShareUrl(item.platform, item.conversationKey, item.route);
+      menu.appendChild(
+        mkItem('share', '分享会话', {
+          testid: 'wb-sidebar-menu-share',
+          onClick: () => {
+            closeSidebarMenu();
+            if (item.hasNativeEntry && controller.nativeSidebarAction) {
+              void controller
+                .nativeSidebarAction({
+                  platform: item.platform,
+                  conversationKey: item.conversationKey,
+                  action: 'share',
+                  titleHint: item.title,
+                })
+                .then((res) => {
+                  if (res?.syncedNative) {
+                    showToast('已在原网页打开分享对话窗口。');
+                  } else {
+                    void navigator.clipboard?.writeText(shareUrl);
+                    showToast('已复制会话链接到剪贴板。');
+                  }
+                })
+                .catch(() => {
+                  void navigator.clipboard?.writeText(shareUrl);
+                  showToast('已复制会话链接到剪贴板。');
+                });
+            } else {
+              void navigator.clipboard?.writeText(shareUrl);
+              showToast('已复制会话链接到剪贴板。');
+            }
+          },
+        }),
+      );
+      menu.appendChild(
+        mkItem('copy', '复制标题', {
+          testid: 'wb-sidebar-menu-copy-title',
+          onClick: () => {
+            closeSidebarMenu();
+            void navigator.clipboard?.writeText(item.title);
+            showToast('已复制会话标题。');
+          },
+        }),
+      );
+      menu.appendChild(
+        mkItem('link', '复制链接', {
+          testid: 'wb-sidebar-menu-copy-link',
+          onClick: () => {
+            closeSidebarMenu();
+            void navigator.clipboard?.writeText(shareUrl);
+            showToast('已复制会话链接。');
+          },
+        }),
+      );
+      if (item.platform === 'gemini' && item.hasNativeEntry && controller.nativeSidebarAction) {
+        menu.appendChild(
+          mkItem('notebook', '添加到 Notebook', {
+            testid: 'wb-sidebar-menu-notebook',
+            onClick: () => {
+              closeSidebarMenu();
+              void controller
+                .nativeSidebarAction!({
+                  platform: item.platform,
+                  conversationKey: item.conversationKey,
+                  action: 'add_to_notebook',
+                  titleHint: item.title,
+                })
+                .then((res) => {
+                  showToast(
+                    res?.syncedNative
+                      ? '已在 Gemini 网页触发「添加到 Notebook」。'
+                      : (res?.reason ?? '当前页面未找到「添加到 Notebook」菜单项。'),
+                  );
+                })
+                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            },
+          }),
+        );
+      }
+
+      addDivider();
+
+      menu.appendChild(
+        mkItem('archive', item.isArchived ? '取消归档' : '归档', {
+          testid: 'wb-sidebar-menu-archive',
+          onClick: () => {
+            closeSidebarMenu();
+            toggleArchiveSession(item);
+          },
+        }),
+      );
+
+      if (sessionMenuState.confirmDelete) {
+        const confirmBox = el('div', 'wb-sidebar-delete-confirm');
+        confirmBox.dataset.testid = 'wb-sidebar-delete-confirm';
+        confirmBox.appendChild(
+          el(
+            'div',
+            'wb-sidebar-delete-hint',
+            item.hasLocalCheckpoint && item.hasNativeEntry
+              ? '确认删除此会话？'
+              : item.hasNativeEntry && !item.hasLocalCheckpoint
+                ? '将在原网页删除此会话'
+                : '确认移除本地会话记录？',
+          ),
+        );
+        const btnRow = el('div', 'wb-sidebar-delete-btns');
+        if (item.hasLocalCheckpoint) {
+          const localBtn = el(
+            'button',
+            'wb-sidebar-confirm-btn danger',
+            item.hasNativeEntry ? '仅删本地' : '确认删除',
+          ) as HTMLButtonElement;
+          localBtn.type = 'button';
+          localBtn.dataset.testid = 'wb-sidebar-confirm-delete-local';
+          localBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            performDeleteSession(item, false);
+          });
+          btnRow.appendChild(localBtn);
+        }
+        if (item.hasNativeEntry) {
+          const nativeBtn = el(
+            'button',
+            'wb-sidebar-confirm-btn danger',
+            item.hasLocalCheckpoint ? '同步删网页' : '确认删除',
+          ) as HTMLButtonElement;
+          nativeBtn.type = 'button';
+          nativeBtn.dataset.testid = 'wb-sidebar-confirm-delete-native';
+          nativeBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            performDeleteSession(item, true);
+          });
+          btnRow.appendChild(nativeBtn);
+        }
+        const cancelBtn = el('button', 'wb-sidebar-confirm-btn', '取消') as HTMLButtonElement;
+        cancelBtn.type = 'button';
+        cancelBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openSidebarMenu = { kind: 'session', compositeKey: item.compositeKey, confirmDelete: false };
+          renderSidebarMenuPopover(anchorBtn);
+        });
+        btnRow.appendChild(cancelBtn);
+        confirmBox.appendChild(btnRow);
+        menu.appendChild(confirmBox);
+      } else {
+        menu.appendChild(
+          mkItem('trash', '删除', {
+            testid: 'wb-sidebar-menu-delete',
+            danger: true,
+            onClick: () => {
+              openSidebarMenu = {
+                kind: 'session',
+                compositeKey: item.compositeKey,
+                confirmDelete: true,
+              };
+              renderSidebarMenuPopover(anchorBtn);
+            },
+          }),
+        );
+      }
+    } else if (openSidebarMenu.kind === 'project') {
+      const projectMenuState = openSidebarMenu;
+      const group = latestSidebarProjects.get(projectMenuState.projectKey);
+      if (!group) {
+        closeSidebarMenu();
+        return;
+      }
+      menu.dataset.testid = 'wb-sidebar-project-menu';
+      const pinItem = mkItem('pin', group.isPinned ? '取消置顶' : '置顶', {
+        testid: 'wb-sidebar-project-menu-pin',
+        shortcut: 'P',
+        onClick: () => {
+          closeSidebarMenu();
+          togglePinProject(group.projectKey, group.name);
+        },
+      });
+      pinItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
+      menu.appendChild(pinItem);
+
+      if (group.isAuthorized && group.projectId && controller.updateProject && controller.pickFolderOnly) {
+        const editItem = mkItem('settings', '编辑项目', {
+          testid: 'wb-sidebar-project-menu-edit',
+          shortcut: 'E',
+          onClick: () => openEditProjectDialog(group),
+        });
+        editItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
+        menu.appendChild(editItem);
+      }
+
+      addDivider();
+
+      const openSectionSub = (secBtn: HTMLButtonElement) => {
+        const allSectionNames = Array.from(
+          new Set<string>([
+            ...projectSections,
+            ...Array.from(latestSidebarProjects.values())
+              .map((g) => g.section)
+              .filter((s): s is string => Boolean(s)),
+          ]),
+        );
+        showSubmenu(secBtn, 'wb-sidebar-section-submenu', (sub) => {
+          sub.appendChild(
+            mkItem('folder', '无分组', {
+              testid: 'wb-sidebar-section-none',
+              checked: !group.section,
+              onClick: () => {
+                closeSidebarMenu();
+                assignProjectSection(group, null);
+              },
+            }),
+          );
+          for (const secName of allSectionNames) {
+            sub.appendChild(
+              mkItem('list', secName, {
+                checked: group.section === secName,
+                onClick: () => {
+                  closeSidebarMenu();
+                  assignProjectSection(group, secName);
+                },
+              }),
+            );
+          }
+          sub.appendChild(el('div', 'wb-sidebar-menu-divider'));
+          const createRow = el('div', 'wb-sidebar-section-add');
+          const secInput = el('input', 'wb-sidebar-section-input') as HTMLInputElement;
+          secInput.type = 'text';
+          secInput.dataset.testid = 'wb-sidebar-section-input';
+          secInput.placeholder = '新建分组名…';
+          secInput.maxLength = 48;
+          secInput.addEventListener('click', (e) => e.stopPropagation());
+          const commitNewSec = () => {
+            const val = secInput.value.replace(/\s+/g, ' ').trim();
+            if (!val) return;
+            closeSidebarMenu();
+            assignProjectSection(group, val);
+          };
+          secInput.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter' && !e.isComposing) {
+              e.preventDefault();
+              commitNewSec();
+            } else if (e.key === 'Escape') {
+              closeSidebarSubmenu();
+            }
+          });
+          const okBtn = el('button', 'wb-sidebar-confirm-btn', '添加') as HTMLButtonElement;
+          okBtn.type = 'button';
+          okBtn.dataset.testid = 'wb-sidebar-section-add-btn';
+          okBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            commitNewSec();
+          });
+          createRow.append(secInput, okBtn);
+          sub.appendChild(createRow);
+        });
+      };
+
+      const sectionBtn = mkItem('list', '分组', {
+        testid: 'wb-sidebar-project-menu-section',
+        hasSubmenu: true,
+        subOpen: projectMenuState.openSubmenu === 'section',
+        onClick: () => {
+          openSidebarMenu = {
+            kind: 'project',
+            projectKey: group.projectKey,
+            openSubmenu: 'section',
+          };
+          openSectionSub(sectionBtn);
+        },
+      });
+      sectionBtn.addEventListener('mouseenter', () => {
+        if (openSidebarMenu?.kind === 'project') {
+          openSidebarMenu.openSubmenu = 'section';
+        }
+        openSectionSub(sectionBtn);
+      });
+      menu.appendChild(sectionBtn);
+      if (projectMenuState.openSubmenu === 'section') {
+        deferredSubmenu = () => openSectionSub(sectionBtn);
+      }
+
+      addDivider();
+
+      const archiveAllItem = mkItem('archive', '归档会话', {
+        testid: 'wb-sidebar-project-menu-archive-all',
+        shortcut: 'A',
+        onClick: () => {
+          closeSidebarMenu();
+          archiveAllChatsInProject(group);
+        },
+      });
+      archiveAllItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
+      menu.appendChild(archiveAllItem);
+
+      addDivider();
+
+      if (projectMenuState.confirmDelete) {
+        const confirmBox = el('div', 'wb-sidebar-delete-confirm');
+        confirmBox.dataset.testid = 'wb-sidebar-project-delete-confirm';
+        const localCount = group.localSessionCount;
+        confirmBox.appendChild(
+          el(
+            'div',
+            'wb-sidebar-delete-hint',
+            group.isAuthorized && localCount > 0
+              ? `含 ${localCount} 条本地记录（不删硬盘文件与网页会话）`
+              : group.isAuthorized
+                ? '确认移除此项目？（不删硬盘文件）'
+                : `确认清理 ${localCount} 条本地记录？（不删网页会话）`,
+          ),
+        );
+        const btnRow = el('div', 'wb-sidebar-delete-btns');
+        const confirmAllBtn = el(
+          'button',
+          'wb-sidebar-confirm-btn danger',
+          group.isAuthorized && localCount > 0 ? '删除并清记录' : '确认移除',
+        ) as HTMLButtonElement;
+        confirmAllBtn.type = 'button';
+        confirmAllBtn.dataset.testid = 'wb-sidebar-project-confirm-delete-all';
+        confirmAllBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          performDeleteProject(group, true);
+        });
+        btnRow.appendChild(confirmAllBtn);
+
+        if (group.isAuthorized && localCount > 0) {
+          const revokeOnlyBtn = el(
+            'button',
+            'wb-sidebar-confirm-btn',
+            '仅撤销授权',
+          ) as HTMLButtonElement;
+          revokeOnlyBtn.type = 'button';
+          revokeOnlyBtn.dataset.testid = 'wb-sidebar-project-confirm-revoke-only';
+          revokeOnlyBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            performDeleteProject(group, false);
+          });
+          btnRow.appendChild(revokeOnlyBtn);
+        }
+
+        const cancelBtn = el('button', 'wb-sidebar-confirm-btn', '取消') as HTMLButtonElement;
+        cancelBtn.type = 'button';
+        cancelBtn.dataset.testid = 'wb-sidebar-project-confirm-cancel';
+        cancelBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openSidebarMenu = {
+            kind: 'project',
+            projectKey: group.projectKey,
+            confirmDelete: false,
+          };
+          renderSidebarMenuPopover(anchorBtn);
+        });
+        btnRow.appendChild(cancelBtn);
+        confirmBox.appendChild(btnRow);
+        menu.appendChild(confirmBox);
+      } else {
+        const delItem = mkItem('x', group.isAuthorized ? '移除项目' : '移除本地记录', {
+          testid: 'wb-sidebar-project-menu-delete',
+          danger: true,
+          onClick: () => {
+            openSidebarMenu = {
+              kind: 'project',
+              projectKey: group.projectKey,
+              confirmDelete: true,
+            };
+            renderSidebarMenuPopover(anchorBtn);
+          },
+        });
+        delItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
+        menu.appendChild(delItem);
+      }
+    } else {
+      const filterState = openSidebarMenu;
+      menu.dataset.testid = 'wb-sidebar-filter-menu';
+
+      const openOrganizeSub = (trigger: HTMLButtonElement) => {
+        showSubmenu(trigger, 'wb-sidebar-organize-submenu', (sub) => {
+          sub.appendChild(
+            mkItem('folder', '按项目分组', {
+              testid: 'wb-sidebar-org-project',
+              checked: sidebarOrganize === 'project',
+              onClick: () => {
+                sidebarOrganize = 'project';
+                persistUiState({ saveVisibility: false });
+                closeSidebarMenu();
+                render();
+              },
+            }),
+          );
+          sub.appendChild(
+            mkItem('monitor', '按通道分组', {
+              testid: 'wb-sidebar-org-connection',
+              checked: sidebarOrganize === 'connection',
+              onClick: () => {
+                sidebarOrganize = 'connection';
+                persistUiState({ saveVisibility: false });
+                closeSidebarMenu();
+                render();
+              },
+            }),
+          );
+          sub.appendChild(
+            mkItem('list', '单一列表', {
+              testid: 'wb-sidebar-org-list',
+              checked: sidebarOrganize === 'list',
+              onClick: () => {
+                sidebarOrganize = 'list';
+                persistUiState({ saveVisibility: false });
+                closeSidebarMenu();
+                render();
+              },
+            }),
+          );
+        });
+      };
+
+      const openSortSub = (trigger: HTMLButtonElement) => {
+        showSubmenu(trigger, 'wb-sidebar-sort-submenu', (sub) => {
+          sub.appendChild(
+            mkItem('calendar', '最近更新', {
+              testid: 'wb-sidebar-sort-recent',
+              checked: sidebarSort === 'recent',
+              onClick: () => {
+                sidebarSort = 'recent';
+                persistUiState({ saveVisibility: false });
+                closeSidebarMenu();
+                render();
+              },
+            }),
+          );
+          sub.appendChild(
+            mkItem('grip-vertical', '手动排序', {
+              testid: 'wb-sidebar-sort-manual',
+              checked: sidebarSort === 'manual',
+              onClick: () => {
+                sidebarSort = 'manual';
+                persistUiState({ saveVisibility: false });
+                closeSidebarMenu();
+                render();
+                showToast('已切换为手动排序，可拖动会话调整顺序。');
+              },
+            }),
+          );
+        });
+      };
+
+      const orgBtn = mkItem('sidebar-panel', '侧边栏分组', {
+        testid: 'wb-sidebar-menu-organize',
+        hasSubmenu: true,
+        subOpen: filterState.openSubmenu === 'organize',
+        onClick: () => {
+          openSidebarMenu = { kind: 'filter', openSubmenu: 'organize' };
+          openOrganizeSub(orgBtn);
+        },
+      });
+      orgBtn.addEventListener('mouseenter', () => {
+        if (openSidebarMenu?.kind === 'filter') openSidebarMenu.openSubmenu = 'organize';
+        openOrganizeSub(orgBtn);
+      });
+      menu.appendChild(orgBtn);
+
+      const sortBtn = mkItem('arrow-up-down', '会话排序', {
+        testid: 'wb-sidebar-menu-sort',
+        hasSubmenu: true,
+        subOpen: filterState.openSubmenu === 'sort',
+        onClick: () => {
+          openSidebarMenu = { kind: 'filter', openSubmenu: 'sort' };
+          openSortSub(sortBtn);
+        },
+      });
+      sortBtn.addEventListener('mouseenter', () => {
+        if (openSidebarMenu?.kind === 'filter') openSidebarMenu.openSubmenu = 'sort';
+        openSortSub(sortBtn);
+      });
+      menu.appendChild(sortBtn);
+
+      if (filterState.openSubmenu === 'organize') {
+        deferredSubmenu = () => openOrganizeSub(orgBtn);
+      } else if (filterState.openSubmenu === 'sort') {
+        deferredSubmenu = () => openSortSub(sortBtn);
+      }
+
+      addDivider();
+      const archivedItem = mkItem(
+        'archive',
+        latestArchivedCount > 0 ? `显示已归档 (${latestArchivedCount})` : '显示已归档',
+        {
+          testid: 'wb-sidebar-filter-archived',
+          checked: showArchivedSessions,
+          onClick: () => {
+            showArchivedSessions = !showArchivedSessions;
+            persistUiState({ saveVisibility: false });
+            closeSidebarMenu();
+            render();
+          },
+        },
+      );
+      archivedItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
+      menu.appendChild(archivedItem);
+
+      if (sidebarOrganize !== 'list') {
+        addDivider();
+        const expAll = mkItem('chevron-down', '展开全部', {
+          onClick: () => {
+            collapsedProjects.clear();
+            persistUiState({ saveVisibility: false });
+            closeSidebarMenu();
+            render();
+          },
+        });
+        expAll.addEventListener('mouseenter', () => closeSidebarSubmenu());
+        menu.appendChild(expAll);
+
+        const colAll = mkItem('chevron-right', '收起全部', {
+          onClick: () => {
+            if (sidebarOrganize === 'connection') {
+              collapsedProjects.add('conn:gemini');
+              collapsedProjects.add('conn:aistudio');
+            } else {
+              for (const pk of latestSidebarProjects.keys()) {
+                collapsedProjects.add(pk);
+              }
+            }
+            persistUiState({ saveVisibility: false });
+            closeSidebarMenu();
+            render();
+          },
+        });
+        colAll.addEventListener('mouseenter', () => closeSidebarSubmenu());
+        menu.appendChild(colAll);
+      }
+    }
+
+    document.body.appendChild(menu);
+    sidebarMenuPopoverEl = menu;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+    anchorBtn.classList.add('active');
+    anchorBtn.closest('.wb-sidebar-item, .wb-sidebar-project-head')?.classList.add('menu-open');
+
+    positionFloatingMenu(menu, anchorBtn, {
+      fallbackW: 204,
+      fallbackH:
+        openSidebarMenu.kind === 'session'
+          ? 300
+          : openSidebarMenu.kind === 'project'
+            ? openSidebarMenu.confirmDelete
+              ? 260
+              : 210
+            : 184,
+      preferRightEdge: false,
+    });
+    if (deferredSubmenu) {
+      deferredSubmenu();
+    }
+  }
+
+  function closeApprovalPopover(): void {
+    approvalMenuOpen = false;
+    if (approvalPopoverEl) {
+      approvalPopoverEl.remove();
+      approvalPopoverEl = null;
+    }
+    const btn = root.querySelector<HTMLButtonElement>('[data-testid="wb-approval-policy-btn"]');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function closeQueueMoreMenu(): void {
+    openQueueMenuId = null;
+    if (queueMenuPopoverEl) {
+      queueMenuPopoverEl.remove();
+      queueMenuPopoverEl = null;
+    }
+    for (const btn of Array.from(
+      root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-queued-msg-more"]'),
+    )) {
+      btn.setAttribute('aria-expanded', 'false');
+      btn.classList.remove('active');
+    }
+  }
+
+  function iconForApprovalPolicy(policy: ApprovalPolicy): WorkbenchIconName {
+    if (policy === 'full_access') return 'shield-alert';
+    if (policy === 'smart') return 'shield-check';
+    return 'hand';
+  }
+
+  function selectApprovalPolicy(policy: ApprovalPolicy): void {
+    closeApprovalPopover();
+    const curMode = state?.preferences.mode ?? 'edit';
+    const hadPending = Boolean(state?.checkpoint?.pendingApproval);
+    void controller
+      .updatePreferences({ approvalPolicy: policy })
+      .then(() => {
+        if (policy === 'full_access') {
+          if (curMode === 'ask') {
+            showToast('已切换为 Full access（当前为 Ask 只读模式，写入与命令仍受限）。');
+          } else if (hadPending) {
+            showToast('已开启 Full access，正在自动放行当前及后续受控操作。');
+          } else {
+            showToast('已开启 Full access：将自动放行工作区内编辑、命令与 MCP 工具。');
+          }
+        } else if (policy === 'smart') {
+          showToast('已切换为智能放行：常规操作自动执行，潜在风险仍会弹窗审批。');
+        } else {
+          showToast('已切换为每次询问：按权限模式请求人工审批。');
+        }
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+  }
+
+  function renderApprovalPopover(anchorBtn: HTMLButtonElement): void {
+    if (approvalPopoverEl) {
+      approvalPopoverEl.remove();
+      approvalPopoverEl = null;
+    }
+    if (!approvalMenuOpen || !anchorBtn.isConnected) return;
+
+    const currentPolicy: ApprovalPolicy = state?.preferences.approvalPolicy ?? 'ask';
+    const currentMode: PermissionMode = state?.preferences.mode ?? 'edit';
+
+    const pop = el('div', 'wb-approval-popover') as HTMLDivElement;
+    pop.dataset.testid = 'wb-approval-policy-menu';
+    pop.setAttribute('role', 'menu');
+
+    const header = el('div', 'wb-approval-popover-head');
+    header.append(
+      el('span', 'wb-approval-popover-title', '如何审批本地操作？'),
+      el('span', 'wb-approval-popover-hint', '保留审计日志'),
+    );
+    pop.appendChild(header);
+
+    for (const opt of APPROVAL_POLICY_OPTIONS) {
+      const isSelected = currentPolicy === opt.id;
+      const row = el(
+        'button',
+        `wb-approval-opt ${opt.danger ? 'is-danger' : ''} ${isSelected ? 'active' : ''}`.trim(),
+      ) as HTMLButtonElement;
+      row.type = 'button';
+      row.dataset.testid = `wb-approval-policy-opt-${opt.id}`;
+      row.setAttribute('role', 'menuitemradio');
+      row.setAttribute('aria-checked', String(isSelected));
+
+      const iconWrap = el('span', 'wb-approval-opt-icon');
+      iconWrap.appendChild(createWorkbenchIcon(iconForApprovalPolicy(opt.id), 'wb-svg-icon'));
+
+      const textWrap = el('span', 'wb-approval-opt-body');
+      textWrap.append(
+        el('span', 'wb-approval-opt-label', opt.label),
+        el('span', 'wb-approval-opt-desc', opt.description),
+      );
+
+      const checkWrap = el('span', 'wb-approval-opt-check');
+      if (isSelected) {
+        checkWrap.appendChild(createWorkbenchIcon('check', 'wb-svg-icon'));
+      }
+
+      row.append(iconWrap, textWrap, checkWrap);
+      row.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectApprovalPolicy(opt.id);
+      });
+      pop.appendChild(row);
+    }
+
+    if (currentMode === 'ask') {
+      pop.appendChild(
+        el(
+          'div',
+          'wb-approval-popover-foot',
+          '当前为 Ask 只读模式：如需修改文件或执行命令，请同时切换至 Edit / Agent。',
+        ),
+      );
+    }
+
+    document.body.appendChild(pop);
+    approvalPopoverEl = pop;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+
+    const r = anchorBtn.getBoundingClientRect();
+    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const popW = pop.offsetWidth || 318;
+    const popH = pop.offsetHeight || 200;
+    const left = Math.max(8, Math.min(r.left, winW - popW - 8));
+    const top = Math.max(8, r.top - popH - 8);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderQueueMoreMenu(item: QueuedFollowUpMessage, anchorBtn: HTMLButtonElement): void {
+    if (queueMenuPopoverEl) {
+      queueMenuPopoverEl.remove();
+      queueMenuPopoverEl = null;
+    }
+    if (openQueueMenuId !== item.id || !anchorBtn.isConnected) return;
+
+    const currentBehavior: FollowUpBehavior = state?.preferences.followUpBehavior ?? 'queue';
+    const menu = el('div', 'wb-queue-more-menu') as HTMLDivElement;
+    menu.dataset.testid = 'wb-queued-more-menu';
+    menu.setAttribute('role', 'menu');
+
+    const mkItem = (
+      icon: WorkbenchIconName,
+      label: string,
+      testid: string,
+      onClick: () => void,
+    ): HTMLButtonElement => {
+      const btn = el('button', 'wb-queue-menu-item') as HTMLButtonElement;
+      btn.type = 'button';
+      btn.dataset.testid = testid;
+      btn.setAttribute('role', 'menuitem');
+      btn.append(createWorkbenchIcon(icon, 'wb-svg-icon'), el('span', undefined, label));
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeQueueMoreMenu();
+        onClick();
+      });
+      return btn;
+    };
+
+    menu.appendChild(
+      mkItem('pencil', '编辑消息', 'wb-queued-menu-edit', () => {
+        editingQueueId = item.id;
+        editingQueueDraft = item.text;
+        render();
+        const editInput = root.querySelector<HTMLInputElement>(
+          '[data-testid="wb-queued-edit-input"]',
+        );
+        if (editInput) {
+          editInput.focus();
+          editInput.setSelectionRange(editInput.value.length, editInput.value.length);
+        }
+      }),
+    );
+
+    menu.appendChild(
+      mkItem('arrow-down', '移回输入框', 'wb-queued-menu-to-draft', () => {
+        draftText = draftText.trim() ? `${item.text}\n${draftText}` : item.text;
+        void controller
+          .deleteQueuedFollowUp?.(item.id)
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        render();
+        const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+      }),
+    );
+
+    const nextBehavior: FollowUpBehavior = currentBehavior === 'queue' ? 'steer' : 'queue';
+    menu.appendChild(
+      mkItem(
+        'list-return',
+        currentBehavior === 'queue' ? '关闭排队' : '开启排队',
+        'wb-queued-menu-toggle-queue',
+        () => {
+          void controller
+            .updatePreferences({ followUpBehavior: nextBehavior })
+            .then(() =>
+              showToast(
+                nextBehavior === 'steer'
+                  ? '已关闭默认排队：运行中 Enter 将直接插队（Ctrl+Enter 可临时排队）。'
+                  : '已开启默认排队：运行中 Enter 将加入队列（Ctrl+Enter 可直接插队）。',
+              ),
+            )
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        },
+      ),
+    );
+
+    document.body.appendChild(menu);
+    queueMenuPopoverEl = menu;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+    anchorBtn.classList.add('active');
+
+    const r = anchorBtn.getBoundingClientRect();
+    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const winH = window.innerHeight || document.documentElement?.clientHeight || 800;
+    const menuW = menu.offsetWidth || 168;
+    const menuH = menu.offsetHeight || 116;
+    const left = Math.max(8, Math.min(r.right - menuW, winW - menuW - 8));
+    const preferBelow = r.bottom + 6 + menuH <= winH - 8;
+    const top = preferBelow ? r.bottom + 6 : Math.max(8, r.top - menuH - 6);
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  const onDocPopoverClick = (e: MouseEvent) => {
+    if (wasConnected && !root.isConnected) {
+      closeModePopover();
+      closeApprovalPopover();
+      closeQueueMoreMenu();
+      closeSidebarMenu();
+      document.removeEventListener('click', onDocPopoverClick);
+      document.removeEventListener('keydown', onDocPopoverKeyDown);
+      return;
+    }
+    const target = e.target as Node | null;
+    if (modeMenuOpen) {
+      const mBtn = root.querySelector('[data-testid="wb-mode-picker-btn"]');
+      if (
+        !(modePopoverEl && target && modePopoverEl.contains(target)) &&
+        !(mBtn && target && mBtn.contains(target))
+      ) {
+        closeModePopover();
+      }
+    }
+    if (approvalMenuOpen) {
+      const btn = root.querySelector('[data-testid="wb-approval-policy-btn"]');
+      if (
+        !(approvalPopoverEl && target && approvalPopoverEl.contains(target)) &&
+        !(btn && target && btn.contains(target))
+      ) {
+        closeApprovalPopover();
+      }
+    }
+    if (openQueueMenuId !== null) {
+      const hitMore =
+        target instanceof HTMLElement &&
+        Boolean(target.closest('[data-testid="wb-queued-msg-more"]'));
+      if (!(queueMenuPopoverEl && target && queueMenuPopoverEl.contains(target)) && !hitMore) {
+        closeQueueMoreMenu();
+      }
+    }
+    if (openSidebarMenu !== null) {
+      const hitTrigger =
+        target instanceof HTMLElement &&
+        Boolean(
+          target.closest(
+            '[data-testid="wb-sidebar-item-more"], [data-testid="wb-sidebar-project-more"], [data-testid="wb-sidebar-filter-btn"]',
+          ),
+        );
+      if (
+        !(sidebarMenuPopoverEl && target && sidebarMenuPopoverEl.contains(target)) &&
+        !(sidebarSubmenuEl && target && sidebarSubmenuEl.contains(target)) &&
+        !hitTrigger
+      ) {
+        closeSidebarMenu();
+      }
+    }
+  };
+
+  const onDocPopoverKeyDown = (e: KeyboardEvent) => {
+    if (wasConnected && !root.isConnected) {
+      closeModePopover();
+      closeApprovalPopover();
+      closeQueueMoreMenu();
+      closeSidebarMenu();
+      activeProjectModal?.close();
+      hideSessionTip(true);
+      document.removeEventListener('click', onDocPopoverClick);
+      document.removeEventListener('keydown', onDocPopoverKeyDown);
+      return;
+    }
+    if (e.key === 'Escape') {
+      hideSessionTip();
+      const hadPopover =
+        modeMenuOpen || approvalMenuOpen || openQueueMenuId !== null || openSidebarMenu !== null;
+      if (modeMenuOpen) closeModePopover();
+      if (approvalMenuOpen) closeApprovalPopover();
+      if (openQueueMenuId !== null) closeQueueMoreMenu();
+      if (openSidebarMenu !== null) closeSidebarMenu();
+      if (!hadPopover && leftOverlayOpen) {
+        leftOverlayOpen = false;
+        render();
+      }
+      return;
+    }
+    if (
+      openSidebarMenu?.kind === 'project' &&
+      !openSidebarMenu.confirmDelete &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey
+    ) {
+      const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
+      if (activeTag === 'input' || activeTag === 'textarea') return;
+      const grp = latestSidebarProjects.get(openSidebarMenu.projectKey);
+      if (!grp) return;
+      const lower = e.key.toLowerCase();
+      if (lower === 'p') {
+        e.preventDefault();
+        closeSidebarMenu();
+        togglePinProject(grp.projectKey, grp.name);
+      } else if (
+        lower === 'e' &&
+        grp.isAuthorized &&
+        grp.projectId &&
+        controller.updateProject &&
+        controller.pickFolderOnly
+      ) {
+        e.preventDefault();
+        openEditProjectDialog(grp);
+      } else if (lower === 'a') {
+        e.preventDefault();
+        closeSidebarMenu();
+        archiveAllChatsInProject(grp);
+      }
+    }
+  };
+
+  document.addEventListener('click', onDocPopoverClick);
+  document.addEventListener('keydown', onDocPopoverKeyDown);
+
   const onWindowResize = () => {
     if (wasConnected && !root.isConnected) {
       finishPaneResize();
+      closeModePopover();
+      closeApprovalPopover();
+      closeQueueMoreMenu();
+      closeSidebarMenu();
+      hideSessionTip(true);
+      document.removeEventListener('click', onDocPopoverClick);
+      document.removeEventListener('keydown', onDocPopoverKeyDown);
       window.removeEventListener('resize', onWindowResize);
       return;
     }
@@ -562,6 +2725,32 @@ export function mountWorkbenchApp(
       activeResize.containerWidth = getLayoutContainerWidth(layout);
     }
     applyPaneWidths(layout);
+    const compTa = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+    if (compTa) {
+      autoResizeTextarea(compTa, {
+        minHeightPx: COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
+        maxHeightPx: COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+      });
+    }
+    if (modeMenuOpen) {
+      const mBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-mode-picker-btn"]');
+      if (mBtn) renderModePopover(mBtn);
+    }
+    if (approvalMenuOpen) {
+      const aBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-approval-policy-btn"]');
+      if (aBtn) renderApprovalPopover(aBtn);
+    }
+    if (openSidebarMenu) {
+      closeSidebarMenu();
+    }
+    const nextLeftAutoCollapsed = getViewportWidth() <= HIDE_LEFT_BREAKPOINT_PX;
+    if (nextLeftAutoCollapsed !== lastLeftAutoCollapsed) {
+      lastLeftAutoCollapsed = nextLeftAutoCollapsed;
+      if (!nextLeftAutoCollapsed && leftOverlayOpen) {
+        leftOverlayOpen = false;
+      }
+      render();
+    }
   };
   window.addEventListener('resize', onWindowResize);
 
@@ -672,7 +2861,9 @@ export function mountWorkbenchApp(
     };
     const idx = findIdx();
     selectedLogIdx = idx >= 0 ? idx : 0;
-    rightTab = classifyToolActivity(item.toolName) === 'edit' ? 'diff' : 'terminal';
+    setRightTabPersisted(classifyToolActivity(item.toolName) === 'edit' ? 'diff' : 'terminal', {
+      showInspector: true,
+    });
     render();
   }
 
@@ -805,6 +2996,198 @@ export function mountWorkbenchApp(
       box.appendChild(rail);
     }
     return box;
+  }
+
+  function renderCollapsedDriftReply(
+    foldKey: string,
+    timestampMs: number,
+    sanitizedText: string,
+    info: CollapsedAssistantReplyInfo,
+  ): HTMLElement {
+    const isExpanded = expandedDriftReplies.has(foldKey);
+    const box = el(
+      'div',
+      `wb-activity-group wb-drift-fold ${info.tone === 'warn' ? 'is-warn' : ''} ${isExpanded ? 'expanded' : ''}`.trim(),
+    );
+    box.dataset.testid = 'wb-drift-reply-fold';
+    box.dataset.driftCategory = info.category;
+
+    const toggle = el('button', 'wb-activity-head wb-drift-fold-head');
+    toggle.type = 'button';
+    toggle.dataset.testid = 'wb-drift-reply-toggle';
+    toggle.setAttribute('aria-expanded', String(isExpanded));
+    const timeText = formatShortTime(timestampMs);
+    toggle.title = timeText ? `${info.tooltip} · ${timeText}` : info.tooltip;
+
+    const iconName: WorkbenchIconName =
+      info.category === 'capability_refusal' || info.tone === 'warn'
+        ? 'alert-triangle'
+        : 'list-return';
+    toggle.append(
+      createWorkbenchIcon(iconName, 'wb-svg-icon wb-activity-icon wb-drift-fold-icon'),
+      el('span', 'wb-activity-label', info.label),
+      el('span', 'wb-activity-detail', info.detail),
+      createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-activity-chevron'),
+    );
+
+    toggle.addEventListener('click', () => {
+      if (isExpanded) expandedDriftReplies.delete(foldKey);
+      else expandedDriftReplies.add(foldKey);
+      render();
+    });
+    box.appendChild(toggle);
+
+    if (isExpanded) {
+      const rail = el('div', 'wb-activity-rail wb-drift-fold-rail');
+      rail.dataset.testid = 'wb-drift-reply-body';
+      const captionText = timeText ? `${info.caption} · ${timeText}` : info.caption;
+      rail.appendChild(el('div', 'wb-drift-fold-caption', captionText));
+      const proseHost = el('div', 'md-body wb-drift-fold-prose');
+      renderSafeMarkdown(proseHost, sanitizedText);
+      rail.appendChild(proseHost);
+      box.appendChild(rail);
+    }
+
+    return box;
+  }
+
+  interface CollapsedDriftFoldEntry {
+    foldKey: string;
+    round: number;
+    timestampMs: number;
+    sanitizedText: string;
+    info: CollapsedAssistantReplyInfo;
+  }
+
+  function renderCollapsedDriftReplyGroup(entries: readonly CollapsedDriftFoldEntry[]): HTMLElement {
+    if (entries.length === 1) {
+      const only = entries[0]!;
+      return renderCollapsedDriftReply(
+        only.foldKey,
+        only.timestampMs,
+        only.sanitizedText,
+        only.info,
+      );
+    }
+
+    const groupKey = `group:${entries[0]!.foldKey}:${entries.length}`;
+    const isExpanded = expandedDriftReplies.has(groupKey);
+    const hasWarn = entries.some((e) => e.info.tone === 'warn');
+    const refusalCount = entries.filter((e) => e.info.category === 'capability_refusal').length;
+    const driftCount = entries.length - refusalCount;
+
+    const breakdownParts: string[] = [];
+    if (driftCount > 0) breakdownParts.push(`${driftCount} 次未附带工具块`);
+    if (refusalCount > 0) breakdownParts.push(`${refusalCount} 次能力限制`);
+    const label = hasWarn
+      ? `已折起 ${entries.length} 条异常回复`
+      : refusalCount > 0
+        ? `已折起 ${entries.length} 条异常回复`
+        : `已自动自愈 ${entries.length} 次`;
+    const detail = `${breakdownParts.join(' · ')} · 点击展开原文`;
+
+    const box = el(
+      'div',
+      `wb-activity-group wb-drift-fold ${hasWarn ? 'is-warn' : ''} ${isExpanded ? 'expanded' : ''}`.trim(),
+    );
+    box.dataset.testid = 'wb-drift-reply-fold';
+    box.dataset.driftCategory = refusalCount > 0 ? 'capability_refusal' : 'protocol_drift';
+    box.dataset.driftCount = String(entries.length);
+
+    const toggle = el('button', 'wb-activity-head wb-drift-fold-head');
+    toggle.type = 'button';
+    toggle.dataset.testid = 'wb-drift-reply-toggle';
+    toggle.setAttribute('aria-expanded', String(isExpanded));
+    toggle.title = `${label}（${detail}）`;
+
+    const iconName: WorkbenchIconName =
+      hasWarn || refusalCount > 0 ? 'alert-triangle' : 'list-return';
+    toggle.append(
+      createWorkbenchIcon(iconName, 'wb-svg-icon wb-activity-icon wb-drift-fold-icon'),
+      el('span', 'wb-activity-label', label),
+      el('span', 'wb-activity-detail', detail),
+      createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-activity-chevron'),
+    );
+
+    toggle.addEventListener('click', () => {
+      if (isExpanded) expandedDriftReplies.delete(groupKey);
+      else expandedDriftReplies.add(groupKey);
+      render();
+    });
+    box.appendChild(toggle);
+
+    if (isExpanded) {
+      const rail = el('div', 'wb-activity-rail wb-drift-fold-rail');
+      rail.dataset.testid = 'wb-drift-reply-body';
+      for (const entry of entries) {
+        const itemEl = el('div', 'wb-drift-fold-entry');
+        const timeText = formatShortTime(entry.timestampMs);
+        const captionText = timeText ? `${entry.info.caption} · ${timeText}` : entry.info.caption;
+        itemEl.appendChild(el('div', 'wb-drift-fold-caption', captionText));
+        const proseHost = el('div', 'md-body wb-drift-fold-prose');
+        renderSafeMarkdown(proseHost, entry.sanitizedText);
+        itemEl.appendChild(proseHost);
+        rail.appendChild(itemEl);
+      }
+      box.appendChild(rail);
+    }
+
+    return box;
+  }
+
+  function extractPureFoldedReply(
+    msg: ChatMessage,
+    isRecovered: boolean,
+  ): CollapsedDriftFoldEntry | null {
+    if (msg.role !== 'assistant' || msg.parts.length === 0) return null;
+    const textChunks: string[] = [];
+    for (const part of msg.parts) {
+      if (part.kind !== 'text') return null;
+      const sanitized = sanitizeAssistantProse(part.text);
+      if (sanitized) textChunks.push(sanitized);
+    }
+    const mergedText = textChunks.join('\n\n').trim();
+    if (!mergedText) return null;
+    const info = classifyCollapsedAssistantReply(msg, mergedText, { isRecovered });
+    if (!info) return null;
+    return {
+      foldKey: `${msg.id}-drift-0`,
+      round: msg.round,
+      timestampMs: msg.timestampMs,
+      sanitizedText: mergedText,
+      info,
+    };
+  }
+
+  function appendActiveMessagesCoalesced(
+    container: HTMLElement,
+    list: readonly ChatMessage[],
+    isRecoveredAt: (idx: number) => boolean,
+    renderOne: (msg: ChatMessage, isRecovered: boolean) => HTMLElement,
+  ): void {
+    let pendingFolded: CollapsedDriftFoldEntry[] = [];
+    const flushFolded = () => {
+      if (pendingFolded.length === 0) return;
+      const wrap = el('div', 'wb-msg wb-msg-assistant wb-msg-live-step is-drift-folded');
+      const body = el('div', 'wb-assistant-body');
+      body.appendChild(renderCollapsedDriftReplyGroup(pendingFolded));
+      wrap.appendChild(body);
+      container.appendChild(wrap);
+      pendingFolded = [];
+    };
+
+    for (let i = 0; i < list.length; i += 1) {
+      const msg = list[i]!;
+      const recovered = isRecoveredAt(i);
+      const folded = extractPureFoldedReply(msg, recovered);
+      if (folded) {
+        pendingFolded.push(folded);
+        continue;
+      }
+      flushFolded();
+      container.appendChild(renderOne(msg, recovered));
+    }
+    flushFolded();
   }
 
   function renderSubagentInlineRow(
@@ -1046,7 +3429,19 @@ export function mountWorkbenchApp(
     }
   }
 
-  async function handleSubmitComposer(): Promise<void> {
+  function markComposerIntroPlaceholderUsed(isActiveRun = false): void {
+    if (composerIntroPlaceholderUsed) return;
+    composerIntroPlaceholderUsed = true;
+    persistUiState({ saveVisibility: false });
+    if (!isActiveRun) {
+      const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+      if (ta) {
+        ta.placeholder = 'Ask Gemini';
+      }
+    }
+  }
+
+  async function handleSubmitComposer(overrideBehavior?: FollowUpBehavior): Promise<void> {
     const text = draftText.trim();
     if (!text) return;
 
@@ -1055,6 +3450,7 @@ export function mountWorkbenchApp(
       draftText = '';
       try {
         compactionText = await controller.requestCompaction();
+        markComposerIntroPlaceholderUsed();
         showRight = true;
         rightTab = 'progress';
         showToast('已生成跨会话交接摘要，可直接复制到新会话续跑。');
@@ -1067,6 +3463,7 @@ export function mountWorkbenchApp(
       draftText = '';
       try {
         const restored = await controller.restoreLatestCheckpoint();
+        markComposerIntroPlaceholderUsed();
         showToast(`已回滚 ${restored.length} 个文件至修改前快照。`);
       } catch (err) {
         showToast(`回滚失败：${err instanceof Error ? err.message : String(err)}`);
@@ -1075,6 +3472,7 @@ export function mountWorkbenchApp(
     }
     if (text === '/review') {
       draftText = '';
+      markComposerIntroPlaceholderUsed();
       showRight = true;
       rightTab = 'diff';
       render();
@@ -1082,6 +3480,7 @@ export function mountWorkbenchApp(
     }
     if (text === '/agents') {
       draftText = '';
+      markComposerIntroPlaceholderUsed();
       showRight = true;
       rightTab = 'fleet';
       selectedSubagentId = null;
@@ -1090,6 +3489,7 @@ export function mountWorkbenchApp(
     }
     if (text === '/mcp') {
       draftText = '';
+      markComposerIntroPlaceholderUsed();
       showRight = true;
       rightTab = 'mcp';
       render();
@@ -1113,6 +3513,7 @@ export function mountWorkbenchApp(
       draftText = '';
       try {
         await controller.steerSubagent(directSubMatch[1]!, directSubMatch[2]!.trim());
+        markComposerIntroPlaceholderUsed(Boolean(isActiveRun));
         showToast(`已向子代理 @${directSubMatch[1]} 发送定向指令。`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err));
@@ -1133,15 +3534,35 @@ export function mountWorkbenchApp(
     };
 
     draftText = '';
+    stickyBottom = true;
+    showScrollBtn = false;
+    pinStreamToBottom();
     try {
       if (isActiveRun) {
-        await controller.enqueueSteering(text);
-        showToast('已加入运行中纠偏队列，下一轮回传时自动注入给 AI。');
+        const effectiveBehavior: FollowUpBehavior =
+          overrideBehavior ?? state?.preferences.followUpBehavior ?? 'queue';
+        if (effectiveBehavior === 'queue' && controller.enqueueFollowUp) {
+          await controller.enqueueFollowUp(text);
+          showToast('已加入发送队列，当前任务完成后自动发送。');
+        } else if (controller.steerNow) {
+          const outcome = await controller.steerNow(text);
+          if (outcome === 'interrupted') {
+            showToast('已中断当前生成并直接插队发送。');
+          } else if (outcome === 'continued') {
+            showToast('已直接发送后续指令。');
+          } else {
+            showToast('已直接插队，将在最近轮次边界优先注入给 AI。');
+          }
+        } else {
+          await controller.enqueueSteering(text);
+          showToast('已加入运行中纠偏队列，下一轮回传时自动注入给 AI。');
+        }
       } else if (canContinueExisting()) {
         await controller.continueTask!(text);
       } else {
         await controller.startTask(text);
       }
+      markComposerIntroPlaceholderUsed(Boolean(isActiveRun));
     } catch (err) {
       draftText = text;
       showToast(err instanceof Error ? err.message : String(err));
@@ -1386,84 +3807,81 @@ export function mountWorkbenchApp(
     limitPos.dataset.testid = 'wb-concurrency-pos';
     limitRow.appendChild(limitPos);
 
-    const limitScroll = el('div', 'wb-conc-scroll');
-    limitScroll.dataset.testid = 'wb-concurrency-scroll';
-    const limitSeg = el('div', 'wb-mode-seg wb-conc-seg');
-    const currentLimit = state?.preferences.maxConcurrentWorkers ?? pool?.maxConcurrency ?? 3;
-    const limitButtons: HTMLButtonElement[] = [];
-    for (const n of [1, 2, 3, 4] as const) {
-      const nb = el(
-        'button',
-        `wb-mode-btn ${currentLimit === n ? 'active' : ''}`.trim(),
-        String(n),
+    const currentLimit = clampConcurrency(
+      state?.preferences.maxConcurrentWorkers ?? pool?.maxConcurrency ?? 3,
+    );
+    const sliderWrap = el('div', 'wb-conc-slider-wrap');
+    sliderWrap.dataset.testid = 'wb-concurrency-slider-wrap';
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.className = 'wb-conc-slider';
+    slider.min = String(MIN_WORKER_CONCURRENCY);
+    slider.max = String(MAX_WORKER_CONCURRENCY);
+    slider.step = '1';
+    slider.value = String(currentLimit);
+    slider.dataset.testid = 'wb-concurrency-slider';
+    slider.setAttribute('aria-label', '后台并发标签上限');
+
+    const ticksRow = el('div', 'wb-conc-ticks');
+    const tickValues = [1, 4, 8, 12, 16] as const;
+    const tickButtons: Array<{ value: number; btn: HTMLButtonElement }> = [];
+
+    const syncSliderVisual = (val: number): void => {
+      const clamped = clampConcurrency(val);
+      const ratio =
+        (clamped - MIN_WORKER_CONCURRENCY) / (MAX_WORKER_CONCURRENCY - MIN_WORKER_CONCURRENCY);
+      slider.style.setProperty(
+        '--wb-slider-pct',
+        `calc(7px + (100% - 14px) * ${ratio.toFixed(6)})`,
       );
-      nb.type = 'button';
-      nb.dataset.testid = `wb-concurrency-btn-${n}`;
-      nb.title = `后台并发标签上限 ${n}`;
-      nb.addEventListener('click', () => {
-        void controller.updatePreferences({ maxConcurrentWorkers: n });
-      });
-      limitSeg.appendChild(nb);
-      limitButtons.push(nb);
-    }
-    limitScroll.appendChild(limitSeg);
-
-    // Keep the active option visible when the strip overflows into a scrollbar
-    const activeLimitBtn = limitButtons.find((b) => b.classList.contains('active'));
-    if (activeLimitBtn && limitScroll.scrollWidth > limitScroll.clientWidth) {
-      const box = limitScroll.getBoundingClientRect();
-      const r = activeLimitBtn.getBoundingClientRect();
-      const offsetWithin = r.left - box.left + limitScroll.scrollLeft;
-      const targetLeft = offsetWithin - (limitScroll.clientWidth - r.width) / 2;
-      limitScroll.scrollLeft = Math.max(0, Math.round(targetLeft));
-    }
-    concScrollLeft = limitScroll.scrollLeft;
-
-    const updateLimitPos = (): void => {
-      const maxScroll = limitScroll.scrollWidth - limitScroll.clientWidth;
-      if (maxScroll <= 1) {
-        limitScroll.classList.remove('scrollable');
-        limitPos.textContent = `当前 ${currentLimit} / 4`;
-        return;
+      slider.title = `后台并发标签上限 ${clamped} / ${MAX_WORKER_CONCURRENCY}`;
+      limitPos.textContent = `当前 ${clamped} / ${MAX_WORKER_CONCURRENCY}`;
+      for (const item of tickButtons) {
+        item.btn.classList.toggle('active', item.value === clamped);
       }
-      limitScroll.classList.add('scrollable');
-      const box = limitScroll.getBoundingClientRect();
-      const viewLeft = box.left;
-      const viewRight = box.right;
-      let first = 0;
-      let last = limitButtons.length - 1;
-      for (let i = 0; i < limitButtons.length; i += 1) {
-        const r = limitButtons[i]!.getBoundingClientRect();
-        if (r.right > viewLeft + 1) {
-          first = i;
-          break;
-        }
-      }
-      for (let i = limitButtons.length - 1; i >= 0; i -= 1) {
-        const r = limitButtons[i]!.getBoundingClientRect();
-        if (r.left < viewRight - 1) {
-          last = i;
-          break;
-        }
-      }
-      const total = limitButtons.length;
-      limitPos.textContent =
-        first === last ? `滑动 ${first + 1} / ${total}` : `滑动 ${first + 1}–${last + 1} / ${total}`;
     };
 
-    limitScroll.addEventListener(
-      'scroll',
-      () => {
-        concScrollLeft = limitScroll.scrollLeft;
-        updateLimitPos();
-      },
-      { passive: true },
-    );
-    limitScroll.dataset.ready = '1';
+    for (const n of tickValues) {
+      const tb = el('button', 'wb-conc-tick', String(n));
+      tb.type = 'button';
+      tb.dataset.testid = `wb-concurrency-tick-${n}`;
+      tb.title = `后台并发标签上限 ${n}`;
+      const ratio =
+        (n - MIN_WORKER_CONCURRENCY) / (MAX_WORKER_CONCURRENCY - MIN_WORKER_CONCURRENCY);
+      if (n === MIN_WORKER_CONCURRENCY) {
+        tb.dataset.edge = 'start';
+        tb.style.left = '0%';
+      } else if (n === MAX_WORKER_CONCURRENCY) {
+        tb.dataset.edge = 'end';
+        tb.style.left = '100%';
+      } else {
+        tb.style.left = `calc(7px + (100% - 14px) * ${ratio.toFixed(6)})`;
+      }
+      tb.addEventListener('click', () => {
+        slider.value = String(n);
+        syncSliderVisual(n);
+        void controller.updatePreferences({ maxConcurrentWorkers: n });
+      });
+      ticksRow.appendChild(tb);
+      tickButtons.push({ value: n, btn: tb });
+    }
 
-    summaryStrip.append(sumTop, metricsRow, limitRow, limitScroll);
+    slider.addEventListener('input', () => {
+      syncSliderVisual(Number(slider.value));
+    });
+    slider.addEventListener('change', () => {
+      const nextLimit = clampConcurrency(Number(slider.value));
+      slider.value = String(nextLimit);
+      syncSliderVisual(nextLimit);
+      void controller.updatePreferences({ maxConcurrentWorkers: nextLimit });
+    });
+
+    syncSliderVisual(currentLimit);
+    sliderWrap.append(slider, ticksRow);
+
+    summaryStrip.append(sumTop, metricsRow, limitRow, sliderWrap);
     container.appendChild(summaryStrip);
-    queueMicrotask(updateLimitPos);
 
     // Section 1: Subagents
     const subSecLabel = el('div', 'wb-sec-label');
@@ -1907,8 +4325,19 @@ export function mountWorkbenchApp(
       wasConnected = true;
     }
 
+    teardownStreamPinObservers();
+    const nextStickySessionKey =
+      state?.checkpoint?.sessionId ?? state?.checkpoint?.binding.conversationKey ?? '__empty__';
+    if (lastStickySessionKey !== null && nextStickySessionKey !== lastStickySessionKey) {
+      stickyBottom = true;
+      showScrollBtn = false;
+    }
+    lastStickySessionKey = nextStickySessionKey;
+
     const prevStream = root.querySelector<HTMLElement>('.wb-stream');
     const prevScrollTop = prevStream ? prevStream.scrollTop : 0;
+    const prevSessList = root.querySelector<HTMLElement>('.wb-session-list');
+    const prevSessScrollTop = prevSessList ? prevSessList.scrollTop : 0;
 
     // Preserve active input focus & cursor across background poller re-renders
     const activeEl = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
@@ -1952,93 +4381,370 @@ export function mountWorkbenchApp(
       ? (subagents.find((s) => s.conversationKey === activeConvKey) ?? null)
       : null;
 
+    const leftAutoCollapsed = getViewportWidth() <= HIDE_LEFT_BREAKPOINT_PX;
+    lastLeftAutoCollapsed = leftAutoCollapsed;
+    if (!leftAutoCollapsed && leftOverlayOpen) {
+      leftOverlayOpen = false;
+    }
+    const isLeftOverlayActive = leftAutoCollapsed && leftOverlayOpen;
+    const leftEffectivelyOpen = leftAutoCollapsed ? leftOverlayOpen : showLeft;
+
     const layout = el(
       'div',
-      `wb-layout ${!showLeft ? 'hide-left' : ''} ${!showRight ? 'hide-right' : ''}`.trim(),
+      `wb-layout ${!showLeft ? 'hide-left' : ''} ${!showRight ? 'hide-right' : ''} ${isLeftOverlayActive ? 'left-overlay-open' : ''}`.trim(),
     );
+
+    const toggleLeftBtn = toolItem('button', 'wb-btn wb-btn-ghost wb-pane-toggle-btn', {
+      icon: createWorkbenchIcon(
+        leftEffectivelyOpen ? 'bp-menu-closed' : 'bp-menu-open',
+        'wb-svg-icon wb-bp-icon',
+      ),
+      label: leftEffectivelyOpen ? '收起左侧栏' : '展开左侧栏',
+      tip: leftEffectivelyOpen ? '收起左侧栏' : '展开左侧栏',
+      testid: 'wb-btn-toggle-left',
+      tier: 1,
+      iconOnly: true,
+    });
+    toggleLeftBtn.setAttribute('aria-expanded', leftEffectivelyOpen ? 'true' : 'false');
+    toggleLeftBtn.addEventListener('click', () => {
+      hideTip();
+      if (getViewportWidth() <= HIDE_LEFT_BREAKPOINT_PX) {
+        leftOverlayOpen = !leftOverlayOpen;
+        if (!leftOverlayOpen) {
+          closeSidebarMenu();
+          hideSessionTip();
+        }
+        render();
+        return;
+      }
+      showLeft = !showLeft;
+      persistUiState({ saveVisibility: true });
+      render();
+    });
 
     // ================= LEFT PANE =================
     const leftPane = el('aside', 'wb-left');
+    if (isLeftOverlayActive) {
+      leftPane.dataset.overlay = 'true';
+      leftPane.setAttribute('aria-label', '左侧导航栏（浮层）');
+    }
     const brandBar = el('div', 'wb-brand-bar');
+    if (leftEffectivelyOpen) {
+      brandBar.appendChild(toggleLeftBtn);
+    }
     brandBar.append(
       el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
       el('span', 'wb-pill', 'V5'),
     );
     leftPane.appendChild(brandBar);
 
-    const wsSec = el('div', 'wb-left-section');
-    const wsHead = el('div', 'wb-sec-label');
-    wsHead.append(el('span', undefined, '当前项目工作区'));
-    const addWsBtn = el('button', 'wb-btn wb-btn-ghost', '+ 授权');
-    addWsBtn.style.padding = '1px 5px';
-    addWsBtn.style.fontSize = '11px';
-    addWsBtn.addEventListener('click', () => void controller.pickWorkspace());
-    wsHead.appendChild(addWsBtn);
-    wsSec.appendChild(wsHead);
-
-    const wsSelect = el('select', 'wb-select') as HTMLSelectElement;
-    wsSelect.dataset.testid = 'wb-workspace-select';
     const workspaces = state?.workspaces ?? [];
-    if (workspaces.length === 0) {
-      const opt = el('option', undefined, '未授权项目目录');
-      opt.value = '';
-      wsSelect.appendChild(opt);
-    } else {
-      for (const w of workspaces) {
-        const opt = el('option', undefined, w.name);
-        opt.value = w.workspaceId;
-        if (w.workspaceId === state?.preferences.selectedWorkspaceId) {
-          opt.selected = true;
-        }
-        wsSelect.appendChild(opt);
-      }
-      wsSelect.addEventListener('change', () => {
-        if (wsSelect.value) void controller.selectWorkspace(wsSelect.value);
-      });
-    }
-    wsSec.appendChild(wsSelect);
-    leftPane.appendChild(wsSec);
+    const selectedWsId =
+      state?.preferences.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+    const selectedProjId = state?.preferences.selectedProjectId ?? null;
+    const sidebarTree = buildSidebarTreeModel({
+      workspaces,
+      projects: state?.projects,
+      selectedWorkspaceId: selectedWsId,
+      selectedProjectId: selectedProjId,
+      checkpoint: cp,
+      recentSessions: state?.recentSessions ?? [],
+      activeTasks: state?.activeTasks ?? [],
+      activeTabId: state?.activeTabGemini?.tabId ?? cp?.binding.tabId ?? null,
+      nativeConversations: state?.sidebarConversations ?? [],
+      activeTabPlatform: state?.activeTabGemini?.platform,
+      activeTabConversationKey: state?.activeTabGemini?.conversationKey ?? null,
+      activeTabTitle: state?.activeTabGemini?.conversationTitle ?? null,
+      pinnedProjects,
+      collapsedProjects,
+      expandedMoreProjects,
+      pinnedOverrides,
+      unreadOverrides,
+      archivedSessions,
+      customTitles,
+      showArchivedSessions,
+      organizeMode: sidebarOrganize,
+      sortMode: sidebarSort,
+      projectOrder,
+      sessionOrder,
+      projectSectionMap,
+      maxVisiblePerProject: DEFAULT_VISIBLE_SESSIONS_PER_PROJECT,
+    });
 
-    const sessSecHead = el('div', 'wb-left-section');
-    const sessHeadRow = el('div', 'wb-sec-label');
-    sessHeadRow.append(el('span', undefined, '会话线程'));
-    if (controller.resetSession && cp) {
-      const newSessBtn = el('button', 'wb-btn wb-btn-ghost', '+ 新建');
-      newSessBtn.type = 'button';
-      newSessBtn.dataset.testid = 'wb-btn-new-session';
-      newSessBtn.style.padding = '1px 5px';
-      newSessBtn.style.fontSize = '11px';
-      newSessBtn.title = '清空当前线程，发起全新会话';
-      newSessBtn.addEventListener('click', () => {
+    latestSidebarSessionItems = new Map<string, SidebarSessionItem>();
+    for (const it of sidebarTree.pinnedItems) latestSidebarSessionItems.set(it.compositeKey, it);
+    for (const grp of sidebarTree.projects) {
+      for (const it of grp.items) latestSidebarSessionItems.set(it.compositeKey, it);
+    }
+    latestSidebarProjects = new Map(sidebarTree.projects.map((g) => [g.projectKey, g]));
+    latestArchivedCount = sidebarTree.archivedCount;
+
+    const makeFilterIconBtn = (): HTMLButtonElement => {
+      const btn = el(
+        'button',
+        `wb-sidebar-hdr-btn ${showArchivedSessions || sidebarOrganize !== 'project' || sidebarSort !== 'recent' ? 'is-filtered' : ''} ${openSidebarMenu?.kind === 'filter' ? 'active' : ''}`.trim(),
+      ) as HTMLButtonElement;
+      btn.type = 'button';
+      btn.dataset.testid = 'wb-sidebar-filter-btn';
+      btn.title = '排序与筛选会话';
+      btn.setAttribute('aria-label', '排序与筛选会话');
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', String(openSidebarMenu?.kind === 'filter'));
+      btn.appendChild(createWorkbenchIcon('sliders', 'wb-svg-icon'));
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (openSidebarMenu?.kind === 'filter' && sidebarMenuPopoverEl) {
+          closeSidebarMenu();
+        } else {
+          closeModePopover();
+          closeApprovalPopover();
+          closeQueueMoreMenu();
+          openSidebarMenu = { kind: 'filter' };
+          renderSidebarMenuPopover(btn);
+        }
+      });
+      return btn;
+    };
+
+    const renderSidebarSessionRow = (
+      item: SidebarSessionItem,
+      opts: { indented?: boolean; inPinnedSection?: boolean; scopeKeys?: string[] } = {},
+    ): HTMLElement => {
+      const isMenuOpen =
+        openSidebarMenu?.kind === 'session' && openSidebarMenu.compositeKey === item.compositeKey;
+      const isRenaming = renamingSessionKey === item.compositeKey;
+      const isManualDraggable = sidebarSort === 'manual' && !isRenaming;
+
+      const row = el(
+        'div',
+        `wb-sidebar-item ${opts.indented ? 'is-indented' : ''} ${item.isActive ? 'active' : ''} ${item.isUnread ? 'is-unread' : ''} ${item.isArchived ? 'is-archived' : ''} ${isMenuOpen ? 'menu-open' : ''} ${isManualDraggable ? 'is-draggable' : ''}`.trim(),
+      );
+      row.dataset.sessionKey = item.compositeKey;
+      if (isManualDraggable) {
+        row.draggable = true;
+        row.addEventListener('dragstart', (e) => {
+          draggedSessionKey = item.compositeKey;
+          draggedProjectKey = null;
+          row.classList.add('is-dragging');
+          try {
+            e.dataTransfer?.setData('text/plain', item.compositeKey);
+            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+          } catch {
+            // ignore in jsdom
+          }
+        });
+        row.addEventListener('dragover', (e) => {
+          if (!draggedSessionKey || draggedSessionKey === item.compositeKey) return;
+          e.preventDefault();
+          row.classList.add('is-drag-over');
+        });
+        row.addEventListener('dragleave', () => {
+          row.classList.remove('is-drag-over');
+        });
+        row.addEventListener('drop', (e) => {
+          row.classList.remove('is-drag-over');
+          if (!draggedSessionKey || draggedSessionKey === item.compositeKey) return;
+          e.preventDefault();
+          const src = draggedSessionKey;
+          draggedSessionKey = null;
+          reorderSessionKeys(src, item.compositeKey, opts.scopeKeys ?? [src, item.compositeKey]);
+        });
+        row.addEventListener('dragend', () => {
+          draggedSessionKey = null;
+          row.classList.remove('is-dragging', 'is-drag-over');
+        });
+      }
+
+      if (isRenaming) {
+        const input = el('input', 'wb-sidebar-rename-input') as HTMLInputElement;
+        input.type = 'text';
+        input.dataset.testid = 'wb-sidebar-rename-input';
+        input.value = renamingSessionDraft;
+        input.setAttribute('aria-label', '重命名会话');
+        let finished = false;
+        const finishCommit = () => {
+          if (finished) return;
+          finished = true;
+          commitInlineSessionRename(item);
+        };
+        const finishCancel = () => {
+          if (finished) return;
+          finished = true;
+          renamingSessionKey = null;
+          renamingSessionDraft = '';
+          render();
+        };
+        input.addEventListener('input', () => {
+          renamingSessionDraft = input.value;
+        });
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.isComposing) {
+            e.preventDefault();
+            finishCommit();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            finishCancel();
+          }
+        });
+        input.addEventListener('blur', finishCommit);
+        row.appendChild(input);
+        return row;
+      }
+
+      const mainBtn = el('button', 'wb-sidebar-item-btn') as HTMLButtonElement;
+      mainBtn.type = 'button';
+      mainBtn.dataset.testid = item.isActive
+        ? 'wb-active-session-item'
+        : 'wb-recent-session-item';
+      mainBtn.dataset.sessionKey = item.compositeKey;
+
+      const statusVisual = resolveTaskStatusVisual({
+        state: item.state,
+        hasPendingApproval: item.hasPendingApproval,
+        hasPendingFileLock: item.hasPendingFileLock,
+        hasPendingOutbound: item.hasPendingOutbound,
+        isAutoSending: item.isAutoSending,
+        needsAttention: item.needsAttention,
+      });
+
+      const tipParts = [item.title];
+      if (statusVisual.showListDot) tipParts.push(statusVisual.tagLabel);
+      if (item.projectName) tipParts.push(item.projectName);
+      if (typeof item.round === 'number' && item.round > 0) tipParts.push(`R${item.round}`);
+      if (item.platform === 'aistudio') tipParts.push('AI Studio');
+      if (item.isArchived) tipParts.push('已归档');
+      mainBtn.setAttribute('aria-label', tipParts.join(' · '));
+
+      if (statusVisual.showListDot) {
+        const toneDotClass =
+          statusVisual.tone === 'warn'
+            ? 'dot-warn'
+            : statusVisual.tone === 'error'
+              ? 'dot-err'
+              : statusVisual.tone === 'success'
+                ? 'dot-ok'
+                : statusVisual.tone === 'running'
+                  ? 'dot-running'
+                  : '';
+        const stateDot = el(
+          'span',
+          `wb-dot ${toneDotClass} ${statusVisual.pulse ? 'pulse' : ''} wb-sidebar-state-dot`.trim(),
+        );
+        stateDot.dataset.testid = 'wb-sidebar-state-dot';
+        stateDot.dataset.statusTone = statusVisual.tone;
+        stateDot.title = statusVisual.tooltip;
+        mainBtn.appendChild(stateDot);
+      } else if (item.isUnread) {
+        const unreadDot = el('span', 'wb-sidebar-unread-dot');
+        unreadDot.title = '未读';
+        mainBtn.appendChild(unreadDot);
+      }
+
+      const titleSpan = el('span', 'wb-sidebar-item-title', item.title);
+      mainBtn.appendChild(titleSpan);
+
+      mainBtn.addEventListener('click', () => {
+        if (item.isUnread) {
+          unreadOverrides = { ...unreadOverrides, [item.compositeKey]: false };
+          persistUiState({ saveVisibility: false });
+        }
+        const closedOverlay = leftOverlayOpen;
+        if (leftOverlayOpen) {
+          leftOverlayOpen = false;
+          closeSidebarMenu();
+          hideSessionTip();
+        }
+        if (item.isActive) {
+          if (selectedSubagentId !== null) {
+            selectedSubagentId = null;
+          }
+          render();
+          return;
+        }
+        if (!controller.switchConversation) {
+          if (closedOverlay) render();
+          return;
+        }
+        if (closedOverlay) render();
+        const wasRunningHere = isActiveRun;
         void controller
-          .resetSession!()
-          .then(() => showToast('已新建空白会话线程。'))
+          .switchConversation({
+            platform: item.platform,
+            conversationKey: item.conversationKey,
+            route: item.route,
+            ...(typeof item.tabId === 'number' ? { sessionTabId: item.tabId } : {}),
+          })
+          .then((res) => {
+            if (wasRunningHere && res && typeof res === 'object' && res.openedNewTab) {
+              showToast('已在新页签打开会话，原任务仍在后台继续运行。');
+            }
+          })
           .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
       });
-      sessHeadRow.appendChild(newSessBtn);
-    }
-    sessSecHead.appendChild(sessHeadRow);
-    leftPane.appendChild(sessSecHead);
 
-    const sessList = el('div', 'wb-session-list');
-    if (cp) {
-      const item = el('button', 'wb-session-item active');
-      item.type = 'button';
-      const top = el('div', 'wb-session-top');
-      top.append(
-        el('span', undefined, cp.projectName),
-        el('span', 'wb-muted', `${cp.platform === 'aistudio' ? 'AI Studio · ' : ''}R${cp.round}`),
-      );
-      item.append(top, el('div', 'wb-session-sub', cp.currentActivity ?? cp.recentSummary));
-      item.addEventListener('click', () => {
-        if (selectedSubagentId !== null) {
-          selectedSubagentId = null;
-          render();
+      const meta = el('span', 'wb-sidebar-item-meta');
+      if (item.relativeTime) {
+        meta.appendChild(el('span', 'wb-sidebar-item-time', item.relativeTime));
+      } else if (item.isPinned) {
+        const pinBadge = el('span', 'wb-sidebar-pin-mark');
+        pinBadge.title = '已置顶';
+        pinBadge.appendChild(createWorkbenchIcon('pin', 'wb-svg-icon'));
+        meta.appendChild(pinBadge);
+      } else if (opts.inPinnedSection) {
+        const pinBadge = el('span', 'wb-sidebar-pin-mark');
+        pinBadge.appendChild(createWorkbenchIcon('pin', 'wb-svg-icon'));
+        meta.appendChild(pinBadge);
+      }
+
+      const actions = el('span', 'wb-sidebar-item-actions');
+      const archiveBtn = el('button', 'wb-sidebar-row-icon-btn') as HTMLButtonElement;
+      archiveBtn.type = 'button';
+      archiveBtn.dataset.testid = 'wb-sidebar-item-archive';
+      archiveBtn.title = item.isArchived ? '取消归档' : '归档会话';
+      archiveBtn.setAttribute('aria-label', item.isArchived ? '取消归档' : '归档会话');
+      archiveBtn.appendChild(createWorkbenchIcon('archive', 'wb-svg-icon'));
+      archiveBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeSidebarMenu();
+        toggleArchiveSession(item);
+      });
+
+      const moreBtn = el(
+        'button',
+        `wb-sidebar-row-icon-btn wb-sidebar-more-btn ${isMenuOpen ? 'active' : ''}`.trim(),
+      ) as HTMLButtonElement;
+      moreBtn.type = 'button';
+      moreBtn.dataset.testid = 'wb-sidebar-item-more';
+      moreBtn.dataset.sessionKey = item.compositeKey;
+      moreBtn.title = '更多操作';
+      moreBtn.setAttribute('aria-label', '更多操作');
+      moreBtn.setAttribute('aria-haspopup', 'menu');
+      moreBtn.setAttribute('aria-expanded', String(isMenuOpen));
+      moreBtn.appendChild(createWorkbenchIcon('more-vertical', 'wb-svg-icon'));
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (
+          openSidebarMenu?.kind === 'session' &&
+          openSidebarMenu.compositeKey === item.compositeKey &&
+          sidebarMenuPopoverEl
+        ) {
+          closeSidebarMenu();
+        } else {
+          closeModePopover();
+          closeApprovalPopover();
+          closeQueueMoreMenu();
+          openSidebarMenu = { kind: 'session', compositeKey: item.compositeKey };
+          renderSidebarMenuPopover(moreBtn);
         }
       });
-      sessList.appendChild(item);
 
-      // Compact sub-tree of active/completed subagents in left thread sidebar
+      actions.append(archiveBtn, moreBtn);
+      row.append(mainBtn, meta, actions);
+      return row;
+    };
+
+    const appendActiveSubagentTree = (container: HTMLElement, item: SidebarSessionItem): void => {
+      if (!item.isActive || subagents.length === 0) return;
       for (const sub of subagents) {
         const st = formatSubagentStatus(sub.status);
         const subBtn = el(
@@ -2053,105 +4759,371 @@ export function mountWorkbenchApp(
         );
         subBtn.append(subLeft, el('span', 'wb-muted', st.label));
         subBtn.addEventListener('click', () => {
-          showRight = true;
-          rightTab = 'fleet';
           selectedSubagentId = sub.subagentId;
+          setRightTabPersisted('fleet', { showInspector: true });
           render();
         });
-        sessList.appendChild(subBtn);
+        container.appendChild(subBtn);
       }
-      const otherSessions = (state?.recentSessions ?? []).filter(
-        (s) =>
-          s.conversationKey !== cp.binding.conversationKey ||
-          s.platform !== (cp.platform ?? 'gemini'),
+    };
+
+    const sessList = el('div', 'wb-session-list');
+
+    // Section A: Pinned conversations (matching Image 4 & Image 5)
+    if (sidebarTree.pinnedItems.length > 0) {
+      const pinnedHead = el('div', 'wb-sidebar-sec-head');
+      pinnedHead.append(el('span', 'wb-sidebar-sec-title', '已置顶'), makeFilterIconBtn());
+      sessList.appendChild(pinnedHead);
+
+      const pinnedList = el('div', 'wb-sidebar-group-items');
+      pinnedList.dataset.testid = 'wb-sidebar-pinned-section';
+      for (const pItem of sidebarTree.pinnedItems) {
+        pinnedList.appendChild(
+          renderSidebarSessionRow(pItem, { indented: false, inPinnedSection: true }),
+        );
+        appendActiveSubagentTree(pinnedList, pItem);
+      }
+      sessList.appendChild(pinnedList);
+    }
+
+    // Section B: Projects / Connections / Flat list (matching Screenshots 1, 2, 4, 5)
+    const projHead = el(
+      'div',
+      `wb-sidebar-sec-head ${sidebarTree.pinnedItems.length > 0 ? 'has-top-gap' : ''}`.trim(),
+    );
+    const secHeadingLabel =
+      sidebarTree.organizeMode === 'connection'
+        ? '通道'
+        : sidebarTree.organizeMode === 'list'
+          ? '全部会话'
+          : '项目';
+    projHead.appendChild(el('span', 'wb-sidebar-sec-title', secHeadingLabel));
+    const projHeadActions = el('div', 'wb-sidebar-hdr-actions');
+    if (sidebarTree.pinnedItems.length === 0) {
+      projHeadActions.appendChild(makeFilterIconBtn());
+    }
+    const addWsBtn = el('button', 'wb-sidebar-hdr-btn') as HTMLButtonElement;
+    addWsBtn.type = 'button';
+    addWsBtn.dataset.testid = 'wb-btn-add-workspace';
+    addWsBtn.title = '新建项目（支持添加多个本地文件夹）';
+    addWsBtn.setAttribute('aria-label', '新建项目');
+    addWsBtn.appendChild(createWorkbenchIcon('plus', 'wb-svg-icon'));
+    addWsBtn.addEventListener('click', () => openCreateProjectDialog());
+    projHeadActions.appendChild(addWsBtn);
+    projHead.appendChild(projHeadActions);
+    sessList.appendChild(projHead);
+
+    let assignedPrimaryNewSessTestId = false;
+
+    const renderProjectGroupBlock = (group: SidebarProjectGroup): HTMLElement => {
+      const isConn = group.kind === 'connection';
+      const isProjMenuOpen =
+        !isConn &&
+        openSidebarMenu?.kind === 'project' &&
+        openSidebarMenu.projectKey === group.projectKey;
+      const projWrap = el('div', 'wb-sidebar-project');
+      projWrap.dataset.testid = isConn ? 'wb-sidebar-connection' : 'wb-sidebar-project';
+      projWrap.dataset.projectKey = group.projectKey;
+
+      const folderHead = el(
+        'div',
+        `wb-sidebar-project-head ${group.isSelectedWorkspace ? 'is-selected' : ''} ${group.isCollapsed ? 'is-collapsed' : ''} ${isProjMenuOpen ? 'menu-open' : ''}`.trim(),
       );
-      if (otherSessions.length > 0) {
-        sessList.appendChild(el('div', 'wb-session-divider', '其他已记住会话'));
-        for (const hist of otherSessions) {
-          const histBtn = el('button', 'wb-session-item');
-          histBtn.type = 'button';
-          histBtn.dataset.testid = 'wb-recent-session-item';
-          const hTop = el('div', 'wb-session-top');
-          const convTag = formatConvShort(hist.conversationKey);
-          hTop.append(
-            el('span', undefined, `${hist.projectName} · ${convTag}`),
-            el(
-              'span',
-              'wb-muted',
-              `${hist.platform === 'aistudio' ? 'AI Studio · ' : ''}R${hist.round}`,
-            ),
+
+      if (!isConn) {
+        folderHead.draggable = true;
+        folderHead.addEventListener('dragstart', (e) => {
+          draggedProjectKey = group.projectKey;
+          draggedSessionKey = null;
+          folderHead.classList.add('is-dragging');
+          try {
+            e.dataTransfer?.setData('text/plain', group.projectKey);
+            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+          } catch {
+            // ignore in jsdom
+          }
+        });
+        folderHead.addEventListener('dragover', (e) => {
+          if (!draggedProjectKey || draggedProjectKey === group.projectKey) return;
+          e.preventDefault();
+          folderHead.classList.add('is-drag-over');
+        });
+        folderHead.addEventListener('dragleave', () => {
+          folderHead.classList.remove('is-drag-over');
+        });
+        folderHead.addEventListener('drop', (e) => {
+          folderHead.classList.remove('is-drag-over');
+          if (!draggedProjectKey || draggedProjectKey === group.projectKey) return;
+          e.preventDefault();
+          const src = draggedProjectKey;
+          draggedProjectKey = null;
+          reorderProjectKeys(src, group.projectKey);
+        });
+        folderHead.addEventListener('dragend', () => {
+          draggedProjectKey = null;
+          folderHead.classList.remove('is-dragging', 'is-drag-over');
+        });
+      }
+
+      const folderToggle = el('button', 'wb-sidebar-project-btn') as HTMLButtonElement;
+      folderToggle.type = 'button';
+      folderToggle.setAttribute('aria-expanded', String(!group.isCollapsed));
+      folderToggle.title = group.displayHint ? `${group.name} (${group.displayHint})` : group.name;
+      folderToggle.append(
+        createWorkbenchIcon(
+          isConn ? 'monitor' : 'folder',
+          'wb-svg-icon wb-sidebar-folder-icon',
+        ),
+        el('span', 'wb-sidebar-project-name', group.name),
+      );
+      if (!isConn && group.folders.length > 1) {
+        const countTag = el(
+          'span',
+          'wb-sidebar-proj-folder-count',
+          String(group.folders.length),
+        );
+        countTag.dataset.testid = 'wb-sidebar-project-folder-count';
+        countTag.title = `包含 ${group.folders.length} 个源文件夹：${group.displayHint ?? ''}`;
+        folderToggle.appendChild(countTag);
+      }
+      if (group.isPinned) {
+        const pPin = el('span', 'wb-sidebar-proj-pin');
+        pPin.title = '已置顶项目';
+        pPin.appendChild(createWorkbenchIcon('pin', 'wb-svg-icon'));
+        folderToggle.appendChild(pPin);
+      }
+      folderToggle.addEventListener('click', () => {
+        if (!isConn) {
+          const hasBoundConversation = Boolean(
+            cp && cp.state !== 'IDLE' && cp.binding.workspaceId,
           );
-          histBtn.append(
-            hTop,
-            el('div', 'wb-session-sub', hist.summary || '点击切换并查看完整历史'),
+          const switchingWs = Boolean(
+            !hasBoundConversation &&
+              group.isAuthorized &&
+              group.workspaceId &&
+              !group.isSelectedWorkspace,
           );
-          histBtn.title = `切换到 ${hist.platform === 'aistudio' ? 'AI Studio' : 'Gemini'} 会话 (${hist.conversationKey})`;
-          histBtn.addEventListener('click', () => {
-            if (!controller.switchConversation) return;
-            if (isActiveRun) {
-              showToast('当前有任务正在运行，请先暂停或停止后再切换会话。');
-              return;
+          if (switchingWs && group.workspaceId) {
+            collapsedProjects.delete(group.projectKey);
+            persistUiState({ saveVisibility: false });
+            if (group.projectId && !group.projectId.startsWith('ws:') && controller.selectProject) {
+              void controller.selectProject(group.projectId);
+            } else {
+              void controller.selectWorkspace(group.workspaceId);
             }
-            void controller
-              .switchConversation({
-                platform: hist.platform,
-                conversationKey: hist.conversationKey,
-                route: hist.route,
-              })
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            render();
+            return;
+          }
+        }
+        if (collapsedProjects.has(group.projectKey)) {
+          collapsedProjects.delete(group.projectKey);
+        } else {
+          collapsedProjects.add(group.projectKey);
+        }
+        persistUiState({ saveVisibility: false });
+        render();
+      });
+
+      const folderActions = el('span', 'wb-sidebar-project-actions');
+      if (!isConn) {
+        const projMoreBtn = el(
+          'button',
+          `wb-sidebar-row-icon-btn ${isProjMenuOpen ? 'active' : ''}`.trim(),
+        ) as HTMLButtonElement;
+        projMoreBtn.type = 'button';
+        projMoreBtn.dataset.testid = 'wb-sidebar-project-more';
+        projMoreBtn.dataset.projectKey = group.projectKey;
+        projMoreBtn.title = '项目操作';
+        projMoreBtn.setAttribute('aria-label', `${group.name} 项目操作`);
+        projMoreBtn.setAttribute('aria-haspopup', 'menu');
+        projMoreBtn.setAttribute('aria-expanded', String(isProjMenuOpen));
+        projMoreBtn.appendChild(createWorkbenchIcon('more-horizontal', 'wb-svg-icon'));
+        projMoreBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (
+            openSidebarMenu?.kind === 'project' &&
+            openSidebarMenu.projectKey === group.projectKey &&
+            sidebarMenuPopoverEl
+          ) {
+            closeSidebarMenu();
+          } else {
+            closeModePopover();
+            closeApprovalPopover();
+            closeQueueMoreMenu();
+            openSidebarMenu = { kind: 'project', projectKey: group.projectKey };
+            renderSidebarMenuPopover(projMoreBtn);
+          }
+        });
+        folderActions.appendChild(projMoreBtn);
+
+        if (controller.resetSession) {
+          const newBtn = el('button', 'wb-sidebar-row-icon-btn') as HTMLButtonElement;
+          newBtn.type = 'button';
+          if (!assignedPrimaryNewSessTestId && group.isSelectedWorkspace) {
+            newBtn.dataset.testid = 'wb-btn-new-session';
+            assignedPrimaryNewSessTestId = true;
+          } else {
+            newBtn.dataset.testid = 'wb-sidebar-project-new';
+          }
+          newBtn.title = isActiveRun
+            ? `在「${group.name}」新开并行会话（不中断当前任务）`
+            : `在「${group.name}」新建会话`;
+          newBtn.setAttribute('aria-label', `在 ${group.name} 新建会话`);
+          newBtn.appendChild(createWorkbenchIcon('square-pen', 'wb-svg-icon'));
+          newBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void createNewSessionForProject(group).catch((err) =>
+              showToast(err instanceof Error ? err.message : String(err)),
+            );
           });
-          sessList.appendChild(histBtn);
+          folderActions.appendChild(newBtn);
+        }
+      }
+
+      folderHead.append(folderToggle, folderActions);
+      projWrap.appendChild(folderHead);
+
+      if (!group.isCollapsed && group.visibleItems.length > 0) {
+        const itemsWrap = el('div', 'wb-sidebar-group-items');
+        const scopeKeys = group.items.map((it) => it.compositeKey);
+        for (const sItem of group.visibleItems) {
+          itemsWrap.appendChild(renderSidebarSessionRow(sItem, { indented: true, scopeKeys }));
+          appendActiveSubagentTree(itemsWrap, sItem);
+        }
+        if (group.hiddenCount > 0) {
+          const moreLink = el(
+            'button',
+            'wb-sidebar-show-more',
+            `显示更多 ${group.hiddenCount} 项`,
+          ) as HTMLButtonElement;
+          moreLink.type = 'button';
+          moreLink.dataset.testid = 'wb-sidebar-show-more';
+          moreLink.addEventListener('click', () => {
+            expandedMoreProjects.add(group.projectKey);
+            persistUiState({ saveVisibility: false });
+            render();
+          });
+          itemsWrap.appendChild(moreLink);
+        } else if (
+          expandedMoreProjects.has(group.projectKey) &&
+          group.items.length > DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
+        ) {
+          const lessLink = el('button', 'wb-sidebar-show-more', '收起') as HTMLButtonElement;
+          lessLink.type = 'button';
+          lessLink.addEventListener('click', () => {
+            expandedMoreProjects.delete(group.projectKey);
+            persistUiState({ saveVisibility: false });
+            render();
+          });
+          itemsWrap.appendChild(lessLink);
+        }
+        projWrap.appendChild(itemsWrap);
+      }
+
+      return projWrap;
+    };
+
+    if (sidebarTree.organizeMode === 'list') {
+      const flatWrap = el('div', 'wb-sidebar-group-items');
+      flatWrap.dataset.testid = 'wb-sidebar-flat-list';
+      if (sidebarTree.flatItems.length === 0) {
+        const emptyBox = el('div', 'wb-sidebar-empty');
+        emptyBox.appendChild(el('span', 'wb-muted', '暂无本地会话记录'));
+        sessList.appendChild(emptyBox);
+      } else {
+        const scopeKeys = sidebarTree.flatItems.map((it) => it.compositeKey);
+        for (const sItem of sidebarTree.flatItems) {
+          flatWrap.appendChild(renderSidebarSessionRow(sItem, { indented: false, scopeKeys }));
+          appendActiveSubagentTree(flatWrap, sItem);
+        }
+        sessList.appendChild(flatWrap);
+      }
+    } else if (sidebarTree.organizeMode === 'connection') {
+      if (sidebarTree.connections.length === 0) {
+        const emptyBox = el('div', 'wb-sidebar-empty');
+        emptyBox.appendChild(el('span', 'wb-muted', '暂无通道会话'));
+        sessList.appendChild(emptyBox);
+      } else {
+        for (const cGroup of sidebarTree.connections) {
+          sessList.appendChild(renderProjectGroupBlock(cGroup));
+        }
+      }
+    } else if (sidebarTree.projects.length === 0) {
+      const emptyBox = el('div', 'wb-sidebar-empty');
+      const authBtn = el('button', 'wb-sidebar-empty-btn') as HTMLButtonElement;
+      authBtn.type = 'button';
+      authBtn.append(
+        createWorkbenchIcon('folder-plus', 'wb-svg-icon'),
+        el('span', undefined, '新建项目 / 授权目录…'),
+      );
+      authBtn.addEventListener('click', () => openCreateProjectDialog());
+      emptyBox.appendChild(authBtn);
+      sessList.appendChild(emptyBox);
+    } else if (sidebarTree.sections.length > 0) {
+      const unsectioned = sidebarTree.projects.filter((g) => !g.section);
+      for (const group of unsectioned) {
+        sessList.appendChild(renderProjectGroupBlock(group));
+      }
+      for (const secName of sidebarTree.sections) {
+        const secLabel = el('div', 'wb-sidebar-custom-section-head', secName);
+        secLabel.dataset.testid = 'wb-sidebar-custom-section';
+        sessList.appendChild(secLabel);
+        for (const group of sidebarTree.projects.filter((g) => g.section === secName)) {
+          sessList.appendChild(renderProjectGroupBlock(group));
         }
       }
     } else {
-      const savedSessions = state?.recentSessions ?? [];
-      if (savedSessions.length > 0) {
-        const hint = el('div', 'wb-muted', '当前为空白会话，或点击恢复历史：');
-        hint.style.padding = '4px 4px 6px';
-        sessList.appendChild(hint);
-        for (const hist of savedSessions) {
-          const histBtn = el('button', 'wb-session-item');
-          histBtn.type = 'button';
-          histBtn.dataset.testid = 'wb-recent-session-item';
-          const hTop = el('div', 'wb-session-top');
-          const convTag = formatConvShort(hist.conversationKey);
-          hTop.append(
-            el('span', undefined, `${hist.projectName} · ${convTag}`),
-            el(
-              'span',
-              'wb-muted',
-              `${hist.platform === 'aistudio' ? 'AI Studio · ' : ''}R${hist.round}`,
-            ),
-          );
-          histBtn.append(
-            hTop,
-            el('div', 'wb-session-sub', hist.summary || '点击切换并查看完整历史'),
-          );
-          histBtn.addEventListener('click', () => {
-            if (!controller.switchConversation) return;
-            void controller
-              .switchConversation({
-                platform: hist.platform,
-                conversationKey: hist.conversationKey,
-                route: hist.route,
-              })
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-          });
-          sessList.appendChild(histBtn);
-        }
-      } else {
-        const empty = el('div', 'wb-muted', '发起任务后将在此记录会话线程。');
-        empty.style.padding = '8px 4px';
-        sessList.appendChild(empty);
+      for (const group of sidebarTree.projects) {
+        sessList.appendChild(renderProjectGroupBlock(group));
       }
     }
+
+    if (sidebarTree.totalSessionCount === 0 && sidebarTree.projects.length > 0) {
+      const hint = el('div', 'wb-sidebar-empty-hint', '发起任务或点击项目右侧 + 开始新会话');
+      sessList.appendChild(hint);
+    }
+
+    if (showArchivedSessions) {
+      const archNote = el('div', 'wb-sidebar-filter-banner');
+      archNote.appendChild(el('span', undefined, `正在显示已归档 (${sidebarTree.archivedCount})`));
+      const hideArchBtn = el('button', 'wb-sidebar-filter-reset', '隐藏') as HTMLButtonElement;
+      hideArchBtn.type = 'button';
+      hideArchBtn.addEventListener('click', () => {
+        showArchivedSessions = false;
+        persistUiState({ saveVisibility: false });
+        render();
+      });
+      archNote.appendChild(hideArchBtn);
+      sessList.appendChild(archNote);
+    }
+
     leftPane.appendChild(sessList);
 
     const leftFooter = el('div', 'wb-left-footer');
-    const hostLine = el('div', 'wb-row');
+    const hostLine = el('div', 'wb-row wb-host-line');
+    const isHostConnected = Boolean(state?.hostConnected);
+    const hostStatus = el(
+      'span',
+      `wb-host-status ${isHostConnected ? 'is-connected' : 'is-disconnected'}`,
+    );
+    hostStatus.dataset.testid = 'wb-host-status';
+    hostStatus.dataset.status = isHostConnected ? 'connected' : 'disconnected';
+    if (!isHostConnected && state?.hostError) {
+      hostStatus.title = state.hostError;
+    } else {
+      hostStatus.title = isHostConnected
+        ? '本地 Rust Host 连接正常'
+        : '本地 Rust Host 未连接，请点击「初始化配置」检查';
+    }
+    const hostDot = el('span', 'wb-host-status-dot');
+    hostDot.setAttribute('aria-hidden', 'true');
+    hostStatus.append(
+      hostDot,
+      el('span', 'wb-host-status-label', isHostConnected ? 'Rust Host 已连接' : 'Host 未连接'),
+    );
     hostLine.append(
-      el('span', 'wb-muted', state?.hostConnected ? '● Rust Host 已连接' : '○ Host 未连接'),
-      el('span', 'wb-muted', state?.hostInfo ? `v${state.hostInfo.hostVersion}` : ''),
+      hostStatus,
+      el('span', 'wb-muted wb-host-version', state?.hostInfo ? `v${state.hostInfo.hostVersion}` : ''),
     );
     const navRow = el('div', 'wb-row');
     const setupNavBtn = el('button', 'wb-btn', '初始化配置');
@@ -2167,24 +5139,34 @@ export function mountWorkbenchApp(
     const topbar = el('header', 'wb-topbar');
     const topLeft = el('div', 'wb-topbar-left');
 
-    const toggleLeftBtn = el('button', 'wb-btn wb-btn-ghost', showLeft ? '◧' : '☰');
-    toggleLeftBtn.type = 'button';
-    toggleLeftBtn.title = showLeft ? '收起左侧栏' : '展开左侧栏';
-    toggleLeftBtn.addEventListener('click', () => {
-      showLeft = !showLeft;
-      render();
-    });
-    topLeft.appendChild(toggleLeftBtn);
+    if (!leftEffectivelyOpen) {
+      topLeft.appendChild(toggleLeftBtn);
+    }
 
     if (feedback) {
+      const cpTone: TaskStatusTone = !state?.hostConnected
+        ? 'error'
+        : resolveCheckpointStatusVisual(cp).tone;
       const pillCls =
         feedback.actor === 'busy_ai' || feedback.actor === 'busy_local'
           ? 'busy'
           : feedback.actor === 'need_user'
-            ? 'need_user'
+            ? cpTone === 'error'
+              ? 'need_user is-error'
+              : 'need_user'
             : feedback.actor === 'done'
               ? 'done'
               : '';
+      const dotToneCls =
+        cpTone === 'running'
+          ? 'dot-running'
+          : cpTone === 'warn'
+            ? 'dot-warn'
+            : cpTone === 'error'
+              ? 'dot-err'
+              : cpTone === 'success'
+                ? 'dot-ok'
+                : '';
       const statusPill = toolItem('span', `wb-pill ${pillCls}`.trim(), {
         icon: feedback.isAnimating ? '◉' : '○',
         label: feedback.actorLabel,
@@ -2192,7 +5174,10 @@ export function mountWorkbenchApp(
         testid: 'wb-turn-pill',
         tier: 2,
       });
-      statusPill.prepend(el('span', `wb-dot ${feedback.isAnimating ? 'pulse' : ''}`.trim()));
+      statusPill.dataset.statusTone = cpTone;
+      statusPill.prepend(
+        el('span', `wb-dot ${dotToneCls} ${feedback.isAnimating ? 'pulse' : ''}`.trim()),
+      );
       topLeft.appendChild(statusPill);
     }
 
@@ -2211,7 +5196,10 @@ export function mountWorkbenchApp(
           ? `语义降噪${savedSuffix}`
           : '输出降噪已关';
       const filterPill = toolItem('button', 'wb-pill clickable', {
-        icon: compActive ? '≋' : '∅',
+        icon: createWorkbenchIcon(
+          compActive ? 'bp-filter' : 'bp-filter-remove',
+          'wb-svg-icon wb-bp-icon',
+        ),
         label: filterText,
         tip: `输出降噪：${filterText}（点击打开降噪与 RTK 设置）`,
         testid: 'wb-topbar-output-filter-pill',
@@ -2219,8 +5207,7 @@ export function mountWorkbenchApp(
       });
       filterPill.prepend(el('span', compActive ? 'wb-dot dot-ok' : 'wb-dot'));
       filterPill.addEventListener('click', () => {
-        showRight = true;
-        rightTab = 'progress';
+        setRightTabPersisted('progress', { showInspector: true });
         render();
       });
       topLeft.appendChild(filterPill);
@@ -2239,8 +5226,7 @@ export function mountWorkbenchApp(
       });
       mcpPill.prepend(el('span', activeMcpToolCount > 0 ? 'wb-dot dot-ok' : 'wb-dot'));
       mcpPill.addEventListener('click', () => {
-        showRight = true;
-        rightTab = 'mcp';
+        setRightTabPersisted('mcp', { showInspector: true });
         render();
       });
       topLeft.appendChild(mcpPill);
@@ -2266,12 +5252,109 @@ export function mountWorkbenchApp(
         el('span', workingCount > 0 || runningBg > 0 ? 'wb-dot dot-running pulse' : 'wb-dot dot-ok'),
       );
       fleetPill.addEventListener('click', () => {
-        showRight = true;
-        rightTab = 'fleet';
         selectedSubagentId = null;
+        setRightTabPersisted('fleet', { showInspector: true });
         render();
       });
       topLeft.appendChild(fleetPill);
+    }
+
+    const currentViewTabId = state?.activeTabGemini?.tabId ?? cp?.binding.tabId ?? null;
+    const otherLiveTasks = (state?.activeTasks ?? []).filter(
+      (t) =>
+        !(cp && t.sessionId === cp.sessionId) &&
+        !(currentViewTabId !== null && t.tabId === currentViewTabId),
+    );
+    if (otherLiveTasks.length > 0 && controller.switchConversation) {
+      const topOther = otherLiveTasks[0]!;
+      const otherWithVisual = otherLiveTasks.map((t) => ({
+        task: t,
+        visual: resolveTaskStatusVisual({
+          state: t.state,
+          hasPendingApproval: t.hasPendingApproval,
+          hasPendingFileLock: t.hasPendingFileLock,
+          hasPendingOutbound: t.hasPendingOutbound,
+          isAutoSending: t.isAutoSending,
+          needsAttention:
+            t.needsAttention ??
+            (t.state === 'FAILED' ||
+              (t.state === 'PAUSED' &&
+                !t.hasPendingApproval &&
+                !t.hasPendingFileLock &&
+                !t.hasPendingOutbound)),
+        }),
+      }));
+      const otherApprovals = otherWithVisual.filter(
+        ({ task }) => Boolean(task.hasPendingApproval) || task.state === 'APPROVAL',
+      ).length;
+      const otherFileLocks = otherWithVisual.filter(
+        ({ task }) =>
+          !task.hasPendingApproval && task.state !== 'APPROVAL' && Boolean(task.hasPendingFileLock),
+      ).length;
+      const otherManualSends = otherWithVisual.filter(
+        ({ task, visual }) =>
+          visual.tone === 'warn' &&
+          !task.hasPendingApproval &&
+          task.state !== 'APPROVAL' &&
+          !task.hasPendingFileLock,
+      ).length;
+      const otherRunning = otherWithVisual.filter(({ visual }) => visual.tone === 'running').length;
+      const otherErrors = otherWithVisual.filter(({ visual }) => visual.tone === 'error').length;
+      const parallelLabel =
+        otherApprovals > 0
+          ? `另 ${otherApprovals} 任务待审批`
+          : otherFileLocks > 0
+            ? `另 ${otherFileLocks} 任务文件锁定`
+            : otherManualSends > 0
+              ? `另 ${otherManualSends} 任务待发送`
+              : otherRunning > 0
+                ? isActiveRun
+                  ? `并行 ${1 + otherRunning} 任务`
+                  : `后台 ${otherRunning} 任务`
+                : otherErrors > 0
+                  ? `另 ${otherErrors} 任务需介入`
+                  : `后台 ${otherLiveTasks.length} 任务`;
+      const parallelTone: TaskStatusTone =
+        otherApprovals > 0 || otherFileLocks > 0 || otherManualSends > 0
+          ? 'warn'
+          : otherRunning > 0
+            ? 'running'
+            : otherErrors > 0
+              ? 'error'
+              : 'idle';
+      const parallelCls =
+        parallelTone === 'warn'
+          ? 'wb-pill clickable need_user'
+          : parallelTone === 'error'
+            ? 'wb-pill clickable need_user is-error'
+            : 'wb-pill clickable busy';
+      const parallelDotCls =
+        parallelTone === 'warn'
+          ? 'wb-dot dot-warn pulse'
+          : parallelTone === 'error'
+            ? 'wb-dot dot-err'
+            : 'wb-dot dot-running pulse';
+      const targetName = topOther.title || topOther.projectName || `页签 ${topOther.tabId}`;
+      const parallelPill = toolItem('button', parallelCls, {
+        icon: '⇄',
+        label: parallelLabel,
+        tip: `${parallelLabel}（点击切换至：${targetName} · R${topOther.round}）`,
+        testid: 'wb-topbar-parallel-pill',
+        tier: 2,
+      });
+      parallelPill.dataset.statusTone = parallelTone;
+      parallelPill.prepend(el('span', parallelDotCls));
+      parallelPill.addEventListener('click', () => {
+        void controller
+          .switchConversation!({
+            platform: topOther.platform,
+            conversationKey: topOther.conversationKey,
+            route: topOther.route,
+            sessionTabId: topOther.tabId,
+          })
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      });
+      topLeft.appendChild(parallelPill);
     }
 
     const topRight = el('div', 'wb-topbar-right');
@@ -2309,33 +5392,44 @@ export function mountWorkbenchApp(
     }
 
     let geminiLabel: string;
+    let geminiLabelNode: string | Node;
     let geminiTip: string;
-    let geminiCls = 'wb-pill clickable';
+    let geminiCls = 'wb-pill clickable wb-channel-pill';
     const hasMatchingChannelTab =
       state?.activeTabGemini &&
       (state.activeTabGemini.platform ?? 'gemini') === currentPlatform;
+    const buildChannelLabelNode = (prefix: string, suffix: string): DocumentFragment => {
+      const frag = document.createDocumentFragment();
+      if (prefix) frag.appendChild(document.createTextNode(prefix));
+      frag.appendChild(el('strong', 'wb-channel-name', currentPlatformShort));
+      if (suffix) frag.appendChild(document.createTextNode(suffix));
+      return frag;
+    };
     if (isEmbedded && state?.activeTabGemini) {
       const convShort = formatConvShort(state.activeTabGemini.conversationKey);
       if (isBoundConversationMismatch && boundConvKey) {
         const boundShort = formatConvShort(boundConvKey);
-        geminiCls = 'wb-pill clickable need_user';
+        geminiCls = 'wb-pill clickable wb-channel-pill need_user';
         geminiLabel = `非绑定会话 · 当前 ${convShort} (原 ${boundShort})`;
+        geminiLabelNode = geminiLabel;
         geminiTip = `当前页面 (${state.activeTabGemini.conversationKey}) 与主任务绑定会话 (${boundConvKey}) 不一致，点击切换分屏或使用下方「切回原会话并继续」`;
       } else {
-        geminiLabel = `当前页已绑定 · ${currentPlatformShort} (${convShort}) · ${
-          state.activeTabGemini.generating ? '输出中' : '就绪'
-        }`;
+        const statusText = state.activeTabGemini.generating ? '输出中' : '就绪';
+        geminiLabel = `当前页已绑定 · ${currentPlatformShort} (${convShort}) · ${statusText}`;
+        geminiLabelNode = buildChannelLabelNode('当前页已绑定 · ', ` (${convShort}) · ${statusText}`);
         geminiTip = `已绑定当前标签页 (${state.activeTabGemini.conversationKey})，点击切换分屏查看原网页`;
       }
     } else {
-      geminiLabel = hasMatchingChannelTab
-        ? `${currentPlatformShort} 通道 · ${state!.activeTabGemini!.generating ? '流式输出中' : '已就绪'} ↗`
-        : `${currentPlatformShort} 通道 · 点击打开 ↗`;
+      const suffix = hasMatchingChannelTab
+        ? ` 通道 · ${state!.activeTabGemini!.generating ? '流式输出中' : '已就绪'} ↗`
+        : ' 通道 · 点击打开 ↗';
+      geminiLabel = `${currentPlatformShort}${suffix}`;
+      geminiLabelNode = buildChannelLabelNode('', suffix);
       geminiTip = `${geminiLabel}（点击打开或聚焦模型页面）`;
     }
     const geminiPill = toolItem('button', geminiCls, {
       icon: '◉',
-      label: geminiLabel,
+      label: geminiLabelNode,
       tip: geminiTip,
       testid: 'wb-gemini-channel-pill',
       tier: 2,
@@ -2344,44 +5438,64 @@ export function mountWorkbenchApp(
       void controller.focusGeminiTab(undefined, currentPlatform),
     );
 
-    const toggleRightBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
-      icon: showRight ? '⇥' : '⇤',
+    const toggleRightBtn = toolItem('button', 'wb-btn wb-btn-ghost wb-pane-toggle-btn', {
+      icon: createWorkbenchIcon(
+        showRight ? 'bp-drawer-right-filled' : 'bp-drawer-right',
+        'wb-svg-icon wb-bp-icon',
+      ),
       label: showRight ? '收起检查器' : '展开检查器',
       tip: showRight ? '收起右侧检查器' : '展开右侧检查器',
+      testid: 'wb-btn-toggle-right',
       tier: 1,
+      iconOnly: true,
     });
     toggleRightBtn.addEventListener('click', () => {
+      hideTip();
       showRight = !showRight;
+      persistUiState({ saveVisibility: true });
       render();
     });
 
     if (isEmbedded) {
       const inPageMode = state?.inPageWorkbenchMode ?? 'full';
       const splitBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
-        icon: inPageMode === 'split' ? '▣' : '◫',
+        icon: createWorkbenchIcon(
+          inPageMode === 'split' ? 'bp-fullscreen' : 'bp-split-columns',
+          'wb-svg-icon wb-bp-icon',
+        ),
         label: inPageMode === 'split' ? '全页' : '分屏',
         tip: inPageMode === 'split' ? '展开为全页主工作台' : '右侧分屏停靠，同时查看原网页',
         testid: 'wb-btn-toggle-split',
         tier: 1,
+        iconOnly: true,
       });
       splitBtn.addEventListener('click', () => {
-        const nextMode: InPageWorkbenchMode = inPageMode === 'split' ? 'full' : 'split';
+        const nextMode: 'full' | 'split' = inPageMode === 'split' ? 'full' : 'split';
+        // Save current layout's visibility before switching buckets
+        persistUiState({ saveVisibility: true });
         if (nextMode === 'split') {
-          showLeft = false;
-          showRight = false;
+          const hasSavedSplit =
+            typeof persistedUi.splitShowLeft === 'boolean' ||
+            typeof persistedUi.splitShowRight === 'boolean';
+          showLeft = hasSavedSplit ? (persistedUi.splitShowLeft ?? false) : false;
+          showRight = hasSavedSplit ? (persistedUi.splitShowRight ?? false) : false;
         } else {
-          showLeft = true;
-          showRight = true;
+          showLeft = persistedUi.showLeft ?? true;
+          showRight = persistedUi.showRight ?? true;
         }
+        persistedUi = { ...persistedUi, lastInPageMode: nextMode };
+        saveWorkbenchUiState(persistedUi);
+        render();
         void controller.setInPageWorkbenchMode?.(nextMode);
       });
 
       const collapseBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
-        icon: '✕',
+        icon: createWorkbenchIcon('bp-double-chevron-right', 'wb-svg-icon wb-bp-icon'),
         label: '收起',
         tip: '收起页内工作台，返回原网页（Alt+Shift+G 可随时呼出）',
         testid: 'wb-btn-collapse-inpage',
         tier: 1,
+        iconOnly: true,
       });
       collapseBtn.addEventListener('click', () => {
         void controller.setInPageWorkbenchMode?.('hidden');
@@ -2389,9 +5503,17 @@ export function mountWorkbenchApp(
 
       const toggleRightLabel = toggleRightBtn.querySelector('.wb-tool-label');
       if (toggleRightLabel) toggleRightLabel.textContent = showRight ? '收起右栏' : '检查器';
-      topRight.append(geminiPill, toggleRightBtn, splitBtn, collapseBtn);
+      if (showRight) {
+        topRight.append(geminiPill, splitBtn, collapseBtn);
+      } else {
+        topRight.append(geminiPill, toggleRightBtn, splitBtn, collapseBtn);
+      }
     } else {
-      topRight.append(platformSeg, geminiPill, toggleRightBtn);
+      if (showRight) {
+        topRight.append(platformSeg, geminiPill);
+      } else {
+        topRight.append(platformSeg, geminiPill, toggleRightBtn);
+      }
     }
     topbar.append(topLeft, topRight);
     centerPane.appendChild(topbar);
@@ -2434,6 +5556,11 @@ export function mountWorkbenchApp(
 
       const renderUserMessageBlock = (msg: ChatMessage, extraClass?: string): HTMLElement => {
         const wrap = el('div', `wb-msg wb-msg-user ${extraClass ?? ''}`.trim());
+        wrap.dataset.msgId = msg.id;
+        wrap.dataset.msgRound = String(msg.round);
+        if (msg.domMessageKey) {
+          wrap.dataset.domMessageKey = msg.domMessageKey;
+        }
         const plainParts: string[] = [];
 
         for (let pIdx = 0; pIdx < msg.parts.length; pIdx += 1) {
@@ -2493,6 +5620,7 @@ export function mountWorkbenchApp(
 
         const fullUserText = plainParts.join('\n\n').trim();
         if (fullUserText) {
+          wrap.dataset.rawUserText = fullUserText;
           const actions = el('div', 'wb-msg-actions user');
           const timeText = formatShortTime(msg.timestampMs);
           if (timeText) {
@@ -2553,25 +5681,50 @@ export function mountWorkbenchApp(
         return bar;
       };
 
-      const renderActiveMessage = (msg: ChatMessage): HTMLElement => {
+      const isRunInFlight =
+        Boolean(cp) &&
+        (['WAIT_AI', 'PARSE', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS'].includes(cp!.state) ||
+          isAutoSendingCheckpoint(cp) ||
+          cp!.state === 'COMPLETED');
+
+      const renderActiveMessage = (msg: ChatMessage, isRecovered = false): HTMLElement => {
         if (msg.role === 'user') {
           return renderUserMessageBlock(msg);
         }
         const wrap = el('div', 'wb-msg wb-msg-assistant wb-msg-live-step');
         const body = el('div', 'wb-assistant-body');
+        let renderedCount = 0;
+        let foldedCount = 0;
         for (let pIdx = 0; pIdx < msg.parts.length; pIdx += 1) {
           const part = msg.parts[pIdx]!;
           if (part.kind === 'text') {
             const sanitized = sanitizeAssistantProse(part.text);
             if (sanitized) {
-              const mdHost = el('div', 'md-body');
-              renderSafeMarkdown(mdHost, sanitized);
-              body.appendChild(mdHost);
+              const collapsedInfo = classifyCollapsedAssistantReply(msg, sanitized, {
+                isRecovered,
+              });
+              if (collapsedInfo) {
+                body.appendChild(
+                  renderCollapsedDriftReply(
+                    `${msg.id}-drift-${pIdx}`,
+                    msg.timestampMs,
+                    sanitized,
+                    collapsedInfo,
+                  ),
+                );
+                foldedCount += 1;
+              } else {
+                const mdHost = el('div', 'md-body');
+                renderSafeMarkdown(mdHost, sanitized);
+                body.appendChild(mdHost);
+              }
+              renderedCount += 1;
             }
           } else if (part.kind === 'tool_chain') {
             body.appendChild(
               renderActivityGroup(`${msg.id}-chain-${pIdx}`, part.items, true, cp?.logs ?? []),
             );
+            renderedCount += 1;
           } else if (part.kind === 'subagent_group') {
             body.appendChild(
               renderSubagentGroupCard(
@@ -2581,6 +5734,7 @@ export function mountWorkbenchApp(
                 subagents,
               ),
             );
+            renderedCount += 1;
           } else if (part.kind === 'tool_card') {
             const singleInfo = formatActivityGroupSummary([part.item]);
             body.appendChild(
@@ -2589,19 +5743,26 @@ export function mountWorkbenchApp(
                 leadingVerb: singleInfo.label,
               }),
             );
+            renderedCount += 1;
           } else if (part.kind === 'walkthrough') {
             const wtHost = el('div', 'md-body wb-walkthrough-prose');
             wtHost.dataset.testid = 'wb-walkthrough-card';
             renderSafeMarkdown(wtHost, part.summary);
             body.appendChild(wtHost);
+            renderedCount += 1;
           }
+        }
+        if (renderedCount > 0 && renderedCount === foldedCount) {
+          wrap.classList.add('is-drift-folded');
         }
         wrap.appendChild(body);
         return wrap;
       };
 
       const segments = groupChatTimelineSegments(messages);
-      for (const seg of segments) {
+      for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
+        const seg = segments[sIdx]!;
+        const isLastSegment = sIdx === segments.length - 1;
         const turnEl = el(
           'section',
           `wb-turn ${seg.completed ? 'wb-turn-completed' : 'wb-turn-active'}`.trim(),
@@ -2652,7 +5813,24 @@ export function mountWorkbenchApp(
                 seg.intermediateMessages,
                 sanitizeAssistantProse,
               );
+              let pendingUnitFolds: CollapsedDriftFoldEntry[] = [];
+              const flushUnitFolds = () => {
+                if (pendingUnitFolds.length === 0) return;
+                stepsWrap.appendChild(renderCollapsedDriftReplyGroup(pendingUnitFolds));
+                pendingUnitFolds = [];
+              };
               for (const unit of units) {
+                if (unit.kind === 'collapsed_reply') {
+                  pendingUnitFolds.push({
+                    foldKey: unit.key,
+                    round: unit.round,
+                    timestampMs: unit.timestampMs,
+                    sanitizedText: unit.text,
+                    info: unit.info,
+                  });
+                  continue;
+                }
+                flushUnitFolds();
                 if (unit.kind === 'commentary') {
                   const commentEl = el('div', 'wb-narrative-commentary md-body');
                   const unitTime = formatShortTime(unit.timestampMs);
@@ -2675,6 +5853,7 @@ export function mountWorkbenchApp(
                   stepsWrap.appendChild(steerWrap);
                 }
               }
+              flushUnitFolds();
               procBox.appendChild(stepsWrap);
             }
             turnEl.appendChild(procBox);
@@ -2700,11 +5879,25 @@ export function mountWorkbenchApp(
                   sanitized &&
                   !(isDoneReceiptAfterReport && isCompactReceiptText(sanitized))
                 ) {
-                  const mdHost = el('div', 'md-body');
-                  renderSafeMarkdown(mdHost, sanitized);
-                  finalBody.appendChild(mdHost);
-                  copyChunks.push(sanitized);
-                  renderedProseCount += 1;
+                  const collapsedInfo = classifyCollapsedAssistantReply(finalMsg, sanitized, {
+                    isRecovered: fIdx < seg.finalMessages.length - 1,
+                  });
+                  if (collapsedInfo) {
+                    finalBody.appendChild(
+                      renderCollapsedDriftReply(
+                        `${finalMsg.id}-drift-${pIdx}`,
+                        finalMsg.timestampMs,
+                        sanitized,
+                        collapsedInfo,
+                      ),
+                    );
+                  } else {
+                    const mdHost = el('div', 'md-body');
+                    renderSafeMarkdown(mdHost, sanitized);
+                    finalBody.appendChild(mdHost);
+                    copyChunks.push(sanitized);
+                    renderedProseCount += 1;
+                  }
                 }
               } else if (part.kind === 'tool_chain') {
                 finalBody.appendChild(
@@ -2780,17 +5973,21 @@ export function mountWorkbenchApp(
             turnEl.appendChild(finalWrap);
           }
 
-          for (const extraMsg of seg.trailingMessages) {
-            turnEl.appendChild(renderActiveMessage(extraMsg));
-          }
+          appendActiveMessagesCoalesced(
+            turnEl,
+            seg.trailingMessages,
+            (tIdx) => tIdx < seg.trailingMessages.length - 1 || (isLastSegment && isRunInFlight),
+            renderActiveMessage,
+          );
         } else {
-          // Active / paused turn: stay expanded and calm (zero forced round headers)
-          for (const activeMsg of seg.finalMessages) {
-            turnEl.appendChild(renderActiveMessage(activeMsg));
-          }
-          for (const extraMsg of seg.trailingMessages) {
-            turnEl.appendChild(renderActiveMessage(extraMsg));
-          }
+          // Active / paused turn: stay expanded and calm, coalescing consecutive folded drift replies
+          const activeCombined = [...seg.finalMessages, ...seg.trailingMessages];
+          appendActiveMessagesCoalesced(
+            turnEl,
+            activeCombined,
+            (idx) => idx < activeCombined.length - 1 || (isLastSegment && isRunInFlight),
+            renderActiveMessage,
+          );
         }
 
         streamInner.appendChild(turnEl);
@@ -2798,6 +5995,7 @@ export function mountWorkbenchApp(
     }
 
     // Live Streaming Assistant Bubble (raw GCB fence & inline DOM JSON stripped + structured action preview!)
+    const isAutoSending = isAutoSendingCheckpoint(cp);
     const livePlatformShort = cp?.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
     const liveStreamFiltered = cp?.streamingText ? filterStreamingGcbFence(cp.streamingText) : null;
     const liveVisibleText = liveStreamFiltered?.visibleProse ?? '';
@@ -2809,11 +6007,39 @@ export function mountWorkbenchApp(
         ? extractStreamingGcbPreview(liveStreamFiltered.rawGcbFragment)
         : undefined);
 
+    const isActiveRequestPhase =
+      Boolean(cp) &&
+      ((['WAIT_AI', 'PARSE', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS'].includes(cp!.state) &&
+        !cp!.pendingApproval &&
+        !cp!.pendingOutboundText) ||
+        (isAutoSending && !cp!.pendingApproval && !isBoundConversationMismatch));
+    const trimmedLiveVisible = liveVisibleText.trim();
+    const isCompactThoughtHeadline =
+      Boolean(trimmedLiveVisible) &&
+      !liveInFence &&
+      isActiveRequestPhase &&
+      cp?.state === 'WAIT_AI' &&
+      !trimmedLiveVisible.includes('\n') &&
+      trimmedLiveVisible.length <= 140 &&
+      !/^(?:[#>*`\-]|\d+\.|\|)/.test(trimmedLiveVisible) &&
+      !/[。！？!?]$/.test(trimmedLiveVisible);
+
     if (cp && (liveVisibleText || liveInFence)) {
       const liveWrap = el('div', 'wb-msg wb-msg-assistant wb-msg-streaming');
       liveWrap.dataset.testid = 'wb-live-streaming';
       const liveBody = el('div', 'wb-assistant-body');
-      if (liveVisibleText) {
+      if (isCompactThoughtHeadline) {
+        const thoughtStatusRow = el(
+          'div',
+          'wb-live-status-row wb-gemini-status-row wb-live-thought-row',
+        );
+        thoughtStatusRow.dataset.testid = 'wb-live-thought-status';
+        thoughtStatusRow.append(
+          createGeminiThinkingLoader(),
+          el('span', 'wb-gemini-status-text is-shimmer', trimmedLiveVisible),
+        );
+        liveBody.appendChild(thoughtStatusRow);
+      } else if (liveVisibleText) {
         const mdHost = el('div', 'md-body');
         renderSafeMarkdown(mdHost, liveVisibleText);
         liveBody.appendChild(mdHost);
@@ -2833,8 +6059,8 @@ export function mountWorkbenchApp(
         const topRow = el('div', 'wb-stream-fence-head');
         const headLeft = el('div', 'wb-stream-fence-pill-inline');
         headLeft.append(
-          el('span', 'wb-dot dot-running pulse'),
-          el('span', 'is-shimmer', headlineText),
+          createGeminiThinkingLoader('wb-gemini-loader-sm'),
+          el('span', 'wb-gemini-status-text is-shimmer', headlineText),
         );
         topRow.appendChild(headLeft);
         previewCard.appendChild(topRow);
@@ -2861,25 +6087,34 @@ export function mountWorkbenchApp(
         }
 
         liveBody.appendChild(previewCard);
+      } else if (isActiveRequestPhase && !isCompactThoughtHeadline) {
+        const tailRow = el('div', 'wb-live-status-row wb-gemini-status-row wb-live-status-tail');
+        tailRow.dataset.testid = 'wb-live-status-tail';
+        const tailLabel =
+          cp.state === 'WAIT_AI'
+            ? `${livePlatformShort} 正在生成回复…`
+            : cp.currentActivity || '正在处理…';
+        tailRow.append(
+          createGeminiThinkingLoader('wb-gemini-loader-sm'),
+          el('span', 'wb-gemini-status-text is-shimmer', tailLabel),
+        );
+        liveBody.appendChild(tailRow);
       }
       liveWrap.appendChild(liveBody);
       streamInner.appendChild(liveWrap);
-    } else if (
-      cp &&
-      ['WAIT_AI', 'PARSE', 'EXECUTE', 'WAIT_SUBAGENTS', 'WAIT_JOBS'].includes(cp.state) &&
-      !cp.pendingApproval &&
-      !cp.pendingOutboundText
-    ) {
-      const statusWrap = el('div', 'wb-live-status-row');
+    } else if (isActiveRequestPhase && cp) {
+      const statusWrap = el('div', 'wb-live-status-row wb-gemini-status-row');
       statusWrap.dataset.testid = 'wb-live-status';
       const label =
         cp.currentActivity ||
-        (cp.state === 'WAIT_AI'
-          ? `${livePlatformShort} 正在思考…`
-          : '正在执行本地操作…');
+        (isAutoSending
+          ? `正在自动发送至 ${livePlatformShort}…`
+          : cp.state === 'WAIT_AI'
+            ? `${livePlatformShort} 正在思考…`
+            : '正在执行本地操作…');
       statusWrap.append(
-        el('span', 'wb-dot dot-running pulse'),
-        el('span', 'is-shimmer', label),
+        createGeminiThinkingLoader(),
+        el('span', 'wb-gemini-status-text is-shimmer', label),
       );
       streamInner.appendChild(statusWrap);
     }
@@ -2958,16 +6193,282 @@ export function mountWorkbenchApp(
       } else if (approval.preview.command) {
         card.appendChild(el('pre', 'wb-pre', `$ ${approval.preview.command}`));
       }
+      const significantRisks = extractSignificantRisks(approval.preview);
+      if (significantRisks.length > 0) {
+        const riskBox = el('div', 'wb-approval-risk-line');
+        riskBox.append(
+          createWorkbenchIcon('alert-triangle', 'wb-svg-icon'),
+          el('span', undefined, `风险提示：${significantRisks.join('；')}`),
+        );
+        card.appendChild(riskBox);
+      }
       const btns = el('div', 'wb-composer-left');
+      btns.style.flexWrap = 'wrap';
       const allowBtn = el('button', 'wb-btn wb-btn-attention', '允许一次并继续 →');
+      allowBtn.type = 'button';
       allowBtn.dataset.testid = 'wb-btn-approve';
       allowBtn.addEventListener('click', () => void controller.decideApproval('allow_once'));
+      btns.appendChild(allowBtn);
+      if ((state?.preferences.approvalPolicy ?? 'ask') !== 'full_access') {
+        const fullBtn = el('button', 'wb-btn wb-btn-full-access', '允许并开启 Full access');
+        fullBtn.type = 'button';
+        fullBtn.dataset.testid = 'wb-btn-approve-full-access';
+        fullBtn.title = '批准本次操作，并自动放行后续工作区内受控编辑、命令与 MCP 调用';
+        fullBtn.addEventListener('click', () => {
+          void controller
+            .decideApproval('allow_once', { setApprovalPolicy: 'full_access' })
+            .then(() => showToast('已批准并开启 Full access 自动放行。'))
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        btns.appendChild(fullBtn);
+      }
       const rejBtn = el('button', 'wb-btn wb-btn-danger', '拒绝');
+      rejBtn.type = 'button';
       rejBtn.addEventListener('click', () => void controller.decideApproval('reject'));
-      btns.append(allowBtn, rejBtn);
+      btns.appendChild(rejBtn);
       card.appendChild(btns);
       streamInner.appendChild(card);
-    } else if (cp?.pendingOutboundText && (cp.state === 'SEND_RESULT' || cp.state === 'PAUSED')) {
+    } else if (cp?.pendingFileLock) {
+      const lock = cp.pendingFileLock;
+      const card = el('div', 'wb-decision-card wb-file-lock-card');
+      card.dataset.testid = 'wb-inline-file-lock';
+
+      const ownerGroups = groupFileLocksByOwner(lock.locks, {
+        activeTasks: state?.activeTasks,
+        recentSessions: state?.recentSessions,
+        currentSubagents: cp.subagents,
+      });
+      const anyOwnerRunning = ownerGroups.some((g) => g.owner.isActivelyRunning);
+      const uniqueFileCount = new Set(lock.locks.map(formatLockDisplayPath)).size;
+
+      const headRow = el('div', 'wb-row');
+      const titleWrap = el('div', 'wb-file-lock-title');
+      titleWrap.append(
+        createWorkbenchIcon('lock', 'wb-svg-icon'),
+        el('strong', undefined, '文件被并行会话锁定 · 已暂停等待确认'),
+      );
+      headRow.appendChild(titleWrap);
+
+      const metaBadges = el('div', 'wb-composer-left');
+      if (lock.sourceSubagentId) {
+        const srcPill = el(
+          'span',
+          'wb-role-tag',
+          `子代理 · ${lock.sourceSubagentRole ?? 'worker'} · @${lock.sourceSubagentId}`,
+        );
+        srcPill.dataset.testid = 'wb-lock-source-pill';
+        metaBadges.appendChild(srcPill);
+      }
+      if (uniqueFileCount > 1) {
+        metaBadges.appendChild(el('span', 'wb-muted', `${uniqueFileCount} 个文件`));
+      }
+      if ((lock.retryAttempts ?? 0) > 0) {
+        metaBadges.appendChild(el('span', 'wb-muted', `已重试检查 ${lock.retryAttempts} 次`));
+      }
+      if (metaBadges.childNodes.length > 0) {
+        headRow.appendChild(metaBadges);
+      }
+
+      card.append(
+        headRow,
+        el(
+          'div',
+          'wb-muted',
+          lock.sourceSubagentTitle
+            ? `子代理「${lock.sourceSubagentTitle}」尝试写入以下文件时被并行会话租约拦截，已先暂停等待你确认接下来操作：`
+            : '检测到目标文件正被并行会话锁定，已先暂停写入并停止自动回传，避免覆盖冲突或空转重试。请确认接下来操作：',
+        ),
+      );
+
+      const groupsBox = el('div', 'wb-lock-groups');
+      for (const group of ownerGroups) {
+        const grpEl = el('div', 'wb-lock-group');
+        const ownerRow = el('div', 'wb-lock-owner-row');
+        const ownerLeft = el('div', 'wb-lock-owner-meta');
+        ownerLeft.appendChild(el('span', 'wb-lock-owner-label', '占用会话：'));
+        ownerLeft.appendChild(el('strong', 'wb-lock-owner-name', group.owner.displayName));
+        if (group.owner.displayName !== group.owner.baseSessionId) {
+          ownerLeft.appendChild(el('code', 'wb-lock-session-id', group.owner.baseSessionId));
+        }
+        const statusPill = el(
+          'span',
+          `wb-lock-status-pill ${group.owner.statusKind}`,
+          group.owner.statusLabel,
+        );
+        ownerLeft.appendChild(statusPill);
+        ownerRow.appendChild(ownerLeft);
+
+        if (group.owner.switchTarget && controller.switchConversation) {
+          const target = group.owner.switchTarget;
+          const inspectBtn = el('button', 'wb-btn wb-btn-sm', '查看占用会话 ↗');
+          inspectBtn.type = 'button';
+          inspectBtn.dataset.testid = 'wb-btn-lock-inspect-owner';
+          inspectBtn.addEventListener('click', () => {
+            void controller
+              .switchConversation!(target)
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          ownerRow.appendChild(inspectBtn);
+        } else if (group.owner.isCurrentSubagent && group.owner.subagentId) {
+          const subId = group.owner.subagentId;
+          const inspectSubBtn = el('button', 'wb-btn wb-btn-sm', `查看 @${subId}`);
+          inspectSubBtn.type = 'button';
+          inspectSubBtn.dataset.testid = 'wb-btn-lock-inspect-owner';
+          inspectSubBtn.addEventListener('click', () => {
+            showRight = true;
+            rightTab = 'fleet';
+            selectedSubagentId = subId;
+            render();
+          });
+          ownerRow.appendChild(inspectSubBtn);
+        }
+
+        grpEl.appendChild(ownerRow);
+
+        const fileList = el('div', 'wb-lock-file-list');
+        for (const entry of group.entries) {
+          const item = el('code', 'wb-lock-file-item', formatLockDisplayPath(entry));
+          item.dataset.testid = 'wb-lock-file-path';
+          fileList.appendChild(item);
+        }
+        grpEl.appendChild(fileList);
+        groupsBox.appendChild(grpEl);
+      }
+      card.appendChild(groupsBox);
+
+      if (lock.lastRetryMessage) {
+        const retryNote = el('div', 'wb-lock-retry-note', lock.lastRetryMessage);
+        retryNote.dataset.testid = 'wb-lock-retry-note';
+        card.appendChild(retryNote);
+      }
+
+      if (lock.completedSummary) {
+        card.appendChild(
+          el(
+            'div',
+            'wb-muted',
+            `本轮其余已先完成：${lock.completedSummary}（暂未回传 AI，确认后将一并续接）`,
+          ),
+        );
+      }
+
+      if (anyOwnerRunning) {
+        const riskBox = el('div', 'wb-approval-risk-line');
+        riskBox.append(
+          createWorkbenchIcon('alert-triangle', 'wb-svg-icon'),
+          el(
+            'span',
+            undefined,
+            '提示：占用会话仍在运行中；若选择「强制解锁并重试」，会释放其文件写入锁（若文件内容已被对方修改，Host 哈希校验仍会拦截覆盖并通知 AI 重新读取）。',
+          ),
+        );
+        card.appendChild(riskBox);
+      }
+
+      const runLockAction = (decision: FileLockDecisionAction) => {
+        if (fileLockActionInFlight) return;
+        const handler = controller.resolveFileLock;
+        if (!handler) {
+          if (decision === 'retry') {
+            void handleResumeClick(false);
+          }
+          return;
+        }
+        fileLockActionInFlight = decision;
+        render();
+        void handler(decision)
+          .then((res) => {
+            if (res?.message) {
+              showToast(res.message);
+            }
+          })
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)))
+          .finally(() => {
+            fileLockActionInFlight = null;
+            render();
+          });
+      };
+
+      const btns = el('div', 'wb-composer-left');
+      btns.style.flexWrap = 'wrap';
+
+      if (isBoundConversationMismatch && boundConvKey) {
+        const boundShort = formatConvShort(boundConvKey);
+        const returnBtn = el(
+          'button',
+          'wb-btn wb-btn-attention',
+          resumeInFlight ? '正在切回原会话...' : `切回原会话 (${boundShort}) →`,
+        );
+        returnBtn.type = 'button';
+        returnBtn.disabled = resumeInFlight;
+        returnBtn.dataset.testid = 'wb-btn-resume';
+        returnBtn.addEventListener('click', () => void handleResumeClick(true));
+        btns.appendChild(returnBtn);
+      } else {
+        const retryBtn = el(
+          'button',
+          'wb-btn wb-btn-attention',
+          fileLockActionInFlight === 'retry' ? '正在检查并重试...' : '重试写入并继续 →',
+        );
+        retryBtn.type = 'button';
+        retryBtn.disabled = fileLockActionInFlight !== null;
+        retryBtn.dataset.testid = 'wb-btn-lock-retry';
+        retryBtn.title = '检查对方是否已释放锁；若已释放将直接重试本轮写入';
+        retryBtn.addEventListener('click', () => runLockAction('retry'));
+        btns.appendChild(retryBtn);
+
+        if (controller.resolveFileLock) {
+          const forceBtn = el(
+            'button',
+            'wb-btn',
+            fileLockActionInFlight === 'force_unlock' ? '正在解锁并重试...' : '强制解锁并重试',
+          );
+          forceBtn.type = 'button';
+          forceBtn.disabled = fileLockActionInFlight !== null;
+          forceBtn.dataset.testid = 'wb-btn-lock-force-unlock';
+          forceBtn.title = '释放冲突路径的文件写入租约，并立即重试写入';
+          forceBtn.addEventListener('click', () => runLockAction('force_unlock'));
+          btns.appendChild(forceBtn);
+
+          const skipBtn = el(
+            'button',
+            'wb-btn',
+            fileLockActionInFlight === 'skip_to_ai' ? '正在通知 AI...' : '跳过锁定文件并告知 AI',
+          );
+          skipBtn.type = 'button';
+          skipBtn.disabled = fileLockActionInFlight !== null;
+          skipBtn.dataset.testid = 'wb-btn-lock-skip';
+          skipBtn.title = '保留对方文件锁，通知 AI 暂时跳过锁定文件并改做其他未锁定任务';
+          skipBtn.addEventListener('click', () => runLockAction('skip_to_ai'));
+          btns.appendChild(skipBtn);
+        }
+      }
+
+      const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止任务');
+      stopBtn.type = 'button';
+      stopBtn.disabled = fileLockActionInFlight !== null;
+      stopBtn.dataset.testid = 'wb-btn-lock-stop';
+      stopBtn.addEventListener('click', () => {
+        void controller
+          .stop()
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      });
+      btns.appendChild(stopBtn);
+
+      card.appendChild(btns);
+      card.appendChild(
+        el(
+          'div',
+          'wb-muted wb-lock-composer-tip',
+          '也可直接在下方输入框发送新指令，调整接下来要处理的文件或计划。',
+        ),
+      );
+      streamInner.appendChild(card);
+    } else if (
+      cp?.pendingOutboundText &&
+      (cp.state === 'PAUSED' ||
+        (cp.state === 'SEND_RESULT' && (isBoundConversationMismatch || !isAutoSending)))
+    ) {
       const card = el('div', 'wb-decision-card');
       card.dataset.testid = 'wb-inline-confirm-send';
       const targetName = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
@@ -3062,6 +6563,20 @@ export function mountWorkbenchApp(
     } else if (cp?.state === 'PAUSED') {
       const card = el('div', 'wb-decision-card');
       card.dataset.testid = 'wb-inline-paused';
+      const timeoutRetryCount = cp.aiTimeoutRetryCount ?? 0;
+      const timeoutRetryMax = cp.aiTimeoutMaxRetries ?? 6;
+      const hasUnsentDraftForRound = Boolean(
+        !isBoundConversationMismatch && state?.activeTabGemini?.hasUnsentCurrentRoundDraft,
+      );
+      const isPlainTextMissingToolPause = Boolean(
+        !cp.driftPaused &&
+          !cp.aiQuestion &&
+          !cp.timeoutPaused &&
+          !cp.platformBlockedPaused &&
+          !hasUnsentDraftForRound &&
+          cp.pauseReason &&
+          /未请求工具|未输出\s*gcb|普通文本(?:回复|提问)|空回复/.test(cp.pauseReason),
+      );
       const pausedHeadline = cp.aiQuestion
         ? 'AI 向你提问 · 需要决策'
         : isBoundConversationMismatch
@@ -3070,12 +6585,15 @@ export function mountWorkbenchApp(
             : '当前不在绑定会话 · 主任务已隔离暂停'
           : cp.platformBlockedPaused
             ? '⚠ 当前模型通道触发限流或异常 · 可一键热备切换续跑'
-            : cp.driftPaused
-              ? '⚠ 协议漂移自动保护已暂停 · 可一键重置协议或切换通道'
-              : '任务已暂停 · 需要你介入';
-      const hasUnsentDraftForRound = Boolean(
-        !isBoundConversationMismatch && state?.activeTabGemini?.hasUnsentCurrentRoundDraft,
-      );
+            : cp.timeoutPaused
+              ? timeoutRetryMax > 0
+                ? `⚠ 模型回复连续超时（已自动重试 ${timeoutRetryCount}/${timeoutRetryMax} 次）· 请你确认`
+                : '⚠ 模型回复超时 · 请你确认'
+              : cp.driftPaused
+                ? '⚠ 协议漂移自动保护已暂停 · 可一键重置协议或切换通道'
+                : isPlainTextMissingToolPause
+                  ? '任务已暂停 · 模型未输出工具代码块'
+                  : '任务已暂停 · 需要你介入';
       card.append(
         el('strong', undefined, pausedHeadline),
         el('div', 'wb-muted', cp.pauseReason ?? '请查看原因后决定是否继续。'),
@@ -3136,15 +6654,39 @@ export function mountWorkbenchApp(
         }
       }
 
-      if (cp.driftPaused && !isBoundConversationMismatch && controller.sendProtocolReminder) {
-        const remindBtn = el('button', 'wb-btn wb-btn-attention', '一键发送完整协议重置 →');
+      const showProtocolResetBtn = Boolean(
+        (cp.driftPaused || isPlainTextMissingToolPause) &&
+          !isBoundConversationMismatch &&
+          controller.sendProtocolReminder,
+      );
+      if (showProtocolResetBtn) {
+        const remindLabel = protocolResetInFlight
+          ? '正在发送协议提醒...'
+          : cp.driftPaused
+            ? '一键发送完整协议重置 →'
+            : '提醒输出工具块并继续 →';
+        const remindBtn = el('button', 'wb-btn wb-btn-attention', remindLabel);
         remindBtn.type = 'button';
+        remindBtn.disabled = protocolResetInFlight;
         remindBtn.dataset.testid = 'wb-btn-protocol-reset';
         remindBtn.addEventListener('click', () => {
+          if (protocolResetInFlight) return;
+          protocolResetInFlight = true;
+          render();
           void controller
             .sendProtocolReminder!()
-            .then(() => showToast('已生成并提交完整 GCB/1 协议重置提醒。'))
-            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            .then(() =>
+              showToast(
+                cp.driftPaused
+                  ? '已生成并提交完整 GCB/1 协议重置提醒。'
+                  : '已提醒模型补发 gcb 工具代码块并继续。',
+              ),
+            )
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)))
+            .finally(() => {
+              protocolResetInFlight = false;
+              render();
+            });
         });
         btns.appendChild(remindBtn);
       }
@@ -3164,20 +6706,34 @@ export function mountWorkbenchApp(
       }
 
       if (!isBoundConversationMismatch) {
+        const isTimeoutConfirm = Boolean(cp.timeoutPaused && !hasUnsentDraftForRound);
         const resumeBtn = el(
           'button',
-          hasUnsentDraftForRound ? 'wb-btn wb-btn-attention' : 'wb-btn wb-btn-primary',
+          hasUnsentDraftForRound || isTimeoutConfirm
+            ? 'wb-btn wb-btn-attention'
+            : showProtocolResetBtn
+              ? 'wb-btn'
+              : 'wb-btn wb-btn-primary',
           resumeInFlight
             ? hasUnsentDraftForRound
               ? '正在补发...'
-              : '正在恢复...'
+              : isTimeoutConfirm
+                ? '正在重试...'
+                : '正在恢复...'
             : hasUnsentDraftForRound
               ? '补发输入框消息并继续 →'
-              : '继续监听',
+              : isTimeoutConfirm
+                ? timeoutRetryMax > 0
+                  ? `确认继续重试（重置 ${timeoutRetryMax} 次）→`
+                  : '确认继续重试 →'
+                : '继续监听',
         );
         resumeBtn.type = 'button';
         resumeBtn.disabled = resumeInFlight;
         resumeBtn.dataset.testid = 'wb-btn-resume';
+        if (showProtocolResetBtn && !hasUnsentDraftForRound && !isTimeoutConfirm) {
+          resumeBtn.title = '仅当你已在左侧网页手动回复后，用于重新监听新回复';
+        }
         resumeBtn.addEventListener('click', () => void handleResumeClick(false));
         btns.appendChild(resumeBtn);
       }
@@ -3189,21 +6745,23 @@ export function mountWorkbenchApp(
         void handleSubmitComposer();
       });
       btns.appendChild(compactBtn);
+
+      if (cp.timeoutPaused) {
+        const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止任务');
+        stopBtn.type = 'button';
+        stopBtn.dataset.testid = 'wb-btn-timeout-stop';
+        stopBtn.addEventListener('click', () => {
+          void controller
+            .stop()
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+        btns.appendChild(stopBtn);
+      }
       card.appendChild(btns);
       streamInner.appendChild(card);
     }
 
     stream.appendChild(streamInner);
-    stream.addEventListener('scroll', () => {
-      const distFromBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
-      stickyBottom = distFromBottom < 48;
-      const shouldShow = !stickyBottom;
-      if (shouldShow !== showScrollBtn) {
-        showScrollBtn = shouldShow;
-        const btn = centerPane.querySelector<HTMLElement>('.wb-scroll-bottom-btn');
-        if (btn) btn.hidden = !showScrollBtn;
-      }
-    });
     const streamWrap = el('div', 'wb-stream-wrap');
     streamWrap.appendChild(stream);
 
@@ -3215,48 +6773,319 @@ export function mountWorkbenchApp(
     scrollBtn.hidden = !showScrollBtn;
     scrollBtn.addEventListener('click', () => {
       stickyBottom = true;
-      showScrollBtn = false;
-      stream.scrollTop = stream.scrollHeight;
-      scrollBtn.hidden = true;
+      schedulePinStreamToBottom(stream, scrollBtn);
     });
     streamWrap.appendChild(scrollBtn);
+
+    stream.addEventListener('scroll', () => {
+      if (isProgrammaticStreamScroll) return;
+      const currentTop = stream.scrollTop;
+      const distFromBottom = stream.scrollHeight - currentTop - stream.clientHeight;
+      const scrolledUp = currentTop < lastStreamScrollTop - 1;
+      lastStreamScrollTop = currentTop;
+
+      if (distFromBottom < 48) {
+        stickyBottom = true;
+      } else if (scrolledUp) {
+        stickyBottom = false;
+      } else if (stickyBottom) {
+        // Async layout growth (e.g. injected bubble thumbnails / composer growth) before a queued
+        // scroll event fires should keep the viewport pinned rather than detaching stickyBottom.
+        pinStreamToBottom(stream, scrollBtn);
+        return;
+      }
+
+      const shouldShow = !stickyBottom;
+      if (shouldShow !== showScrollBtn) {
+        showScrollBtn = shouldShow;
+        scrollBtn.hidden = !showScrollBtn;
+      }
+    });
+    stream.addEventListener(
+      'load',
+      () => {
+        if (stickyBottom && activeStreamEl === stream) {
+          pinStreamToBottom(stream, scrollBtn);
+        }
+      },
+      true,
+    );
     centerPane.appendChild(streamWrap);
 
-    // Professional IME-Safe Composer
+    // Professional IME-Safe Composer + Codex-style Docked Follow-Up Queue Tray
+    const followUpBehavior: FollowUpBehavior = state?.preferences.followUpBehavior ?? 'queue';
+    const currentApprovalPolicy: ApprovalPolicy = state?.preferences.approvalPolicy ?? 'ask';
+    const followUpQueue = cp?.followUpQueue ?? [];
+    if (editingQueueId && !followUpQueue.some((q) => q.id === editingQueueId)) {
+      editingQueueId = null;
+      editingQueueDraft = '';
+    }
+
     const compWrap = el('div', 'wb-composer-wrap');
-    const comp = el('div', 'wb-composer');
+    if (followUpQueue.length > 0) {
+      const dock = el('div', 'wb-queue-dock');
+      dock.dataset.testid = 'wb-followup-queue';
+      dock.setAttribute('aria-label', `待发送排队消息 (${followUpQueue.length})`);
+
+      for (const qItem of followUpQueue) {
+        const row = el('div', 'wb-queue-row');
+        row.dataset.testid = 'wb-queued-msg-item';
+        row.dataset.queueId = qItem.id;
+
+        if (editingQueueId === qItem.id) {
+          const editIcon = el('span', 'wb-queue-item-icon');
+          editIcon.appendChild(createWorkbenchIcon('pencil', 'wb-svg-icon'));
+          const editInput = el('input', 'wb-queue-edit-input') as HTMLInputElement;
+          editInput.type = 'text';
+          editInput.dataset.testid = 'wb-queued-edit-input';
+          editInput.value = editingQueueDraft;
+          editInput.setAttribute('aria-label', '编辑排队消息');
+
+          const commitEdit = () => {
+            const nextText = editingQueueDraft.trim();
+            if (!nextText) {
+              editingQueueId = null;
+              editingQueueDraft = '';
+              render();
+              return;
+            }
+            const targetId = qItem.id;
+            editingQueueId = null;
+            editingQueueDraft = '';
+            void controller
+              .editQueuedFollowUp?.(targetId, nextText)
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            render();
+          };
+          const cancelEdit = () => {
+            editingQueueId = null;
+            editingQueueDraft = '';
+            render();
+          };
+
+          editInput.addEventListener('input', () => {
+            editingQueueDraft = editInput.value;
+          });
+          editInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.isComposing) {
+              e.preventDefault();
+              commitEdit();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              cancelEdit();
+            }
+          });
+
+          const editActions = el('div', 'wb-queue-item-actions');
+          const saveBtn = el('button', 'wb-queue-edit-btn primary', '保存') as HTMLButtonElement;
+          saveBtn.type = 'button';
+          saveBtn.dataset.testid = 'wb-queued-edit-save';
+          saveBtn.addEventListener('click', commitEdit);
+          const cancelBtn = el('button', 'wb-queue-edit-btn', '取消') as HTMLButtonElement;
+          cancelBtn.type = 'button';
+          cancelBtn.dataset.testid = 'wb-queued-edit-cancel';
+          cancelBtn.addEventListener('click', cancelEdit);
+          editActions.append(saveBtn, cancelBtn);
+          row.append(editIcon, editInput, editActions);
+        } else {
+          const iconWrap = el('span', 'wb-queue-item-icon');
+          iconWrap.appendChild(createWorkbenchIcon('list-return', 'wb-svg-icon'));
+
+          const textSpan = el('span', 'wb-queue-item-text', qItem.text);
+          textSpan.title = `${qItem.text}（双击编辑）`;
+          textSpan.addEventListener('dblclick', () => {
+            closeQueueMoreMenu();
+            editingQueueId = qItem.id;
+            editingQueueDraft = qItem.text;
+            render();
+            const editInput = root.querySelector<HTMLInputElement>(
+              '[data-testid="wb-queued-edit-input"]',
+            );
+            editInput?.focus();
+          });
+
+          const actions = el('div', 'wb-queue-item-actions');
+
+          const steerBtn = el('button', 'wb-queue-steer-btn') as HTMLButtonElement;
+          steerBtn.type = 'button';
+          steerBtn.dataset.testid = 'wb-queued-msg-steer';
+          steerBtn.title = isActiveRun
+            ? '立即插队发送此消息（中断当前等待或优先注入）'
+            : '立即发送此排队消息';
+          steerBtn.append(
+            createWorkbenchIcon('corner-down-right', 'wb-svg-icon'),
+            el('span', undefined, isActiveRun ? '插队' : '发送'),
+          );
+          steerBtn.addEventListener('click', () => {
+            closeQueueMoreMenu();
+            void controller
+              .steerQueuedFollowUp?.(qItem.id)
+              .then((outcome) => {
+                if (outcome === 'interrupted') {
+                  showToast('已中断当前生成并插队发送该消息。');
+                } else if (outcome === 'continued') {
+                  showToast('已发送该排队消息。');
+                } else if (outcome === 'injected') {
+                  showToast('已转为插队指令，将在最近轮次边界优先注入。');
+                }
+              })
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+
+          const delBtn = el('button', 'wb-queue-icon-btn') as HTMLButtonElement;
+          delBtn.type = 'button';
+          delBtn.dataset.testid = 'wb-queued-msg-delete';
+          delBtn.title = '删除排队消息';
+          delBtn.setAttribute('aria-label', '删除排队消息');
+          delBtn.appendChild(createWorkbenchIcon('trash', 'wb-svg-icon'));
+          delBtn.addEventListener('click', () => {
+            if (openQueueMenuId === qItem.id) closeQueueMoreMenu();
+            void controller
+              .deleteQueuedFollowUp?.(qItem.id)
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+
+          const moreBtn = el(
+            'button',
+            `wb-queue-icon-btn wb-queue-more-btn ${openQueueMenuId === qItem.id ? 'active' : ''}`.trim(),
+          ) as HTMLButtonElement;
+          moreBtn.type = 'button';
+          moreBtn.dataset.testid = 'wb-queued-msg-more';
+          moreBtn.dataset.queueId = qItem.id;
+          moreBtn.title = '更多操作';
+          moreBtn.setAttribute('aria-label', '更多操作');
+          moreBtn.setAttribute('aria-haspopup', 'menu');
+          moreBtn.setAttribute('aria-expanded', String(openQueueMenuId === qItem.id));
+          moreBtn.appendChild(createWorkbenchIcon('more-horizontal', 'wb-svg-icon'));
+          moreBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (openQueueMenuId === qItem.id && queueMenuPopoverEl) {
+              closeQueueMoreMenu();
+            } else {
+              closeModePopover();
+              closeApprovalPopover();
+              closeSidebarMenu();
+              openQueueMenuId = qItem.id;
+              renderQueueMoreMenu(qItem, moreBtn);
+            }
+          });
+
+          actions.append(steerBtn, delBtn, moreBtn);
+          row.append(iconWrap, textSpan, actions);
+        }
+        dock.appendChild(row);
+      }
+      compWrap.appendChild(dock);
+    }
+
+    const comp = el('div', `wb-composer ${followUpQueue.length > 0 ? 'has-queue-dock' : ''}`.trim());
     const textarea = el('textarea', 'wb-textarea') as HTMLTextAreaElement;
     textarea.dataset.testid = 'wb-composer-input';
+    textarea.rows = 1;
     textarea.value = draftText;
     textarea.placeholder = isActiveRun
-      ? '任务进行中：直接输入纠偏指令，或使用 @子代理ID 定向指令、/agents · /mcp · /compact · /undo...'
-      : `描述编程任务（当前通道：${currentPlatformShort}，支持并行子代理拆解、@文件路径 提及，Enter 发送 / Shift+Enter 换行）...`;
-    textarea.addEventListener('input', () => {
+      ? followUpBehavior === 'queue'
+        ? '任务进行中：Enter 加入排队（完成后自动发送），Ctrl+Enter 直接插队，或 @子代理ID 定向指令...'
+        : '任务进行中：Enter 直接插队纠偏，Ctrl+Enter 加入排队，或 @子代理ID 定向指令...'
+      : cp?.pendingFileLock
+        ? '文件被并行会话锁定，请在上方提示面板确认操作，或直接输入新指令调整计划...'
+        : composerIntroPlaceholderUsed
+          ? 'Ask Gemini'
+          : `描述编程任务（当前通道：${currentPlatformShort}，支持并行子代理拆解、@文件路径 提及，Enter 发送 / Shift+Enter 换行）...`;
+    const resizeComposerTextarea = () => {
+      autoResizeTextarea(textarea, {
+        minHeightPx: COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
+        maxHeightPx: COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+      });
+    };
+    const syncDraftAndComposerAction = () => {
       draftText = textarea.value;
+      resizeComposerTextarea();
+      syncComposerActionBtn();
+    };
+    textarea.addEventListener('input', syncDraftAndComposerAction);
+    textarea.addEventListener('compositionend', syncDraftAndComposerAction);
+    comp.addEventListener('gcb:composer-images-change', (e) => {
+      const count = (e as CustomEvent<{ count?: number }>).detail?.count;
+      attachedImageCount = typeof count === 'number' ? Math.max(0, count) : 0;
+      syncComposerActionBtn();
     });
     textarea.addEventListener('keydown', (e) => {
       // CRITICAL: Guard against Chinese/Japanese IME composition Enter!
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
-        void handleSubmitComposer();
+        if (isActiveRun && (e.ctrlKey || e.metaKey)) {
+          void handleSubmitComposer(followUpBehavior === 'queue' ? 'steer' : 'queue');
+        } else {
+          void handleSubmitComposer();
+        }
       }
     });
 
     const compBar = el('div', 'wb-composer-bar');
     const compLeft = el('div', 'wb-composer-left');
 
-    const modeSeg = el('div', 'wb-mode-seg');
-    const currentMode = state?.preferences.mode ?? 'edit';
-    for (const m of [
-      { id: 'ask', label: 'Ask' },
-      { id: 'edit', label: 'Edit' },
-      { id: 'agent', label: 'Agent' },
-    ] as const) {
-      const mb = el('button', `wb-mode-btn ${currentMode === m.id ? 'active' : ''}`.trim(), m.label);
-      mb.type = 'button';
-      mb.addEventListener('click', () => void controller.updatePreferences({ mode: m.id }));
-      modeSeg.appendChild(mb);
-    }
+    const currentMode: PermissionMode = optimisticMode ?? state?.preferences.mode ?? 'edit';
+    const currentModeMeta = getComposerModeOption(currentMode);
+    const modePill = el(
+      'button',
+      `wb-mode-pill is-${currentMode} ${modeMenuOpen ? 'open' : ''} ${modePending ? 'gcb-ux-pending' : ''}`.trim(),
+    ) as HTMLButtonElement;
+    modePill.type = 'button';
+    modePill.dataset.testid = 'wb-mode-picker-btn';
+    modePill.dataset.mode = currentMode;
+    modePill.setAttribute('aria-haspopup', 'menu');
+    modePill.setAttribute('aria-expanded', String(modeMenuOpen));
+    modePill.setAttribute('aria-label', `当前模式：${currentModeMeta.label}`);
+    modePill.title = `${currentModeMeta.label} 模式 — ${currentModeMeta.description}`;
+    modePill.append(
+      createWorkbenchIcon(currentModeMeta.icon, 'wb-svg-icon wb-mode-pill-icon'),
+      el('span', 'wb-mode-pill-label', currentModeMeta.label),
+      createWorkbenchIcon('chevron-down', 'wb-svg-icon wb-mode-pill-chevron'),
+    );
+    modePill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (modeMenuOpen && modePopoverEl) {
+        closeModePopover();
+      } else {
+        closeApprovalPopover();
+        closeQueueMoreMenu();
+        closeSidebarMenu();
+        modeMenuOpen = true;
+        renderModePopover(modePill);
+      }
+    });
+
+    const policyMeta = getApprovalPolicyMeta(currentApprovalPolicy);
+    const approvalPill = el(
+      'button',
+      `wb-approval-pill is-${currentApprovalPolicy} ${approvalMenuOpen ? 'open' : ''}`.trim(),
+    ) as HTMLButtonElement;
+    approvalPill.type = 'button';
+    approvalPill.dataset.testid = 'wb-approval-policy-btn';
+    approvalPill.setAttribute('aria-haspopup', 'menu');
+    approvalPill.setAttribute('aria-expanded', String(approvalMenuOpen));
+    approvalPill.title = `操作审批方式：${policyMeta.label} — ${policyMeta.description}`;
+    const pillIcon = createWorkbenchIcon(
+      iconForApprovalPolicy(currentApprovalPolicy),
+      'wb-svg-icon wb-approval-pill-icon',
+    );
+    const pillLabel = el('span', 'wb-approval-pill-label', policyMeta.shortLabel);
+    const pillChevron = el('span', 'wb-approval-pill-chevron', '▾');
+    pillChevron.setAttribute('aria-hidden', 'true');
+    approvalPill.append(pillIcon, pillLabel, pillChevron);
+    approvalPill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (approvalMenuOpen && approvalPopoverEl) {
+        closeApprovalPopover();
+      } else {
+        closeModePopover();
+        closeQueueMoreMenu();
+        closeSidebarMenu();
+        approvalMenuOpen = true;
+        renderApprovalPopover(approvalPill);
+      }
+    });
 
     const autoLabel = el('label', 'wb-muted');
     autoLabel.style.display = 'inline-flex';
@@ -3271,15 +7100,9 @@ export function mountWorkbenchApp(
     });
     autoLabel.append(autoBox, el('span', undefined, '自动续轮'));
 
-    compLeft.append(modeSeg, autoLabel);
+    compLeft.append(modePill, approvalPill, autoLabel);
 
     const compRight = el('div', 'wb-composer-right');
-    if (isActiveRun) {
-      const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止');
-      stopBtn.type = 'button';
-      stopBtn.addEventListener('click', () => void controller.stop());
-      compRight.appendChild(stopBtn);
-    }
     const selectedWsIdForContinue =
       state?.preferences.selectedWorkspaceId ?? state?.workspaces[0]?.workspaceId ?? null;
     const isContinuableThread = canContinueConversationThread({
@@ -3289,14 +7112,49 @@ export function mountWorkbenchApp(
       selectedWorkspaceId: selectedWsIdForContinue,
       activeTab: state?.activeTabGemini,
     });
-    const submitBtn = el(
-      'button',
-      isActiveRun ? 'wb-btn wb-btn-attention' : 'wb-btn wb-btn-primary',
-      isActiveRun ? '插队纠偏 →' : isContinuableThread ? '继续对话 →' : '发送任务 →',
-    );
+    const submitBtn = el('button', 'wb-btn wb-btn-primary wb-composer-action-btn') as HTMLButtonElement;
     submitBtn.type = 'button';
     submitBtn.dataset.testid = 'wb-composer-submit';
-    submitBtn.addEventListener('click', () => void handleSubmitComposer());
+    function syncComposerActionBtn(): void {
+      const hasInput = draftText.trim().length > 0 || attachedImageCount > 0;
+      const pendingCls = submitBtn.classList.contains('gcb-ux-pending') ? ' gcb-ux-pending' : '';
+      if (isActiveRun && !hasInput) {
+        submitBtn.className = `wb-btn wb-btn-danger wb-composer-action-btn${pendingCls}`;
+        submitBtn.textContent = '停止';
+        submitBtn.title = '停止当前任务';
+        submitBtn.setAttribute('aria-label', '停止当前任务');
+        submitBtn.dataset.composerAction = 'stop';
+      } else if (isActiveRun) {
+        submitBtn.className = `wb-btn wb-btn-primary wb-composer-action-btn${pendingCls}`;
+        submitBtn.textContent = '发送 →';
+        submitBtn.title =
+          followUpBehavior === 'queue'
+            ? '发送（按首选项加入排队，当前任务完成后自动发送；Ctrl+Enter 直接插队）'
+            : '发送（按首选项直接插队纠偏，优先注入当前任务；Ctrl+Enter 加入排队）';
+        submitBtn.setAttribute(
+          'aria-label',
+          followUpBehavior === 'queue' ? '发送（加入排队）' : '发送（直接插队）',
+        );
+        submitBtn.dataset.composerAction = 'submit';
+      } else {
+        const idleLabel = isContinuableThread ? '继续对话 →' : '发送任务 →';
+        submitBtn.className = `wb-btn wb-btn-primary wb-composer-action-btn${pendingCls}`;
+        submitBtn.textContent = idleLabel;
+        submitBtn.title = isContinuableThread ? '继续当前对话（Enter）' : '发送任务（Enter）';
+        submitBtn.setAttribute('aria-label', idleLabel);
+        submitBtn.dataset.composerAction = 'submit';
+      }
+    }
+    syncComposerActionBtn();
+    submitBtn.addEventListener('click', () => {
+      if (submitBtn.dataset.composerAction === 'stop') {
+        void Promise.resolve(controller.stop()).catch((err) =>
+          showToast(err instanceof Error ? err.message : String(err)),
+        );
+        return;
+      }
+      void handleSubmitComposer();
+    });
     compRight.appendChild(submitBtn);
 
     compBar.append(compLeft, compRight);
@@ -3306,6 +7164,10 @@ export function mountWorkbenchApp(
 
     // ================= RIGHT CONTEXT INSPECTOR =================
     const rightPane = el('aside', 'wb-right');
+    const rHeader = el('div', 'wb-right-header');
+    if (showRight) {
+      rHeader.appendChild(toggleRightBtn);
+    }
     const rTabs = el('div', 'wb-right-tabs');
     const fleetCount = subagents.length + bgJobs.length;
     for (const t of [
@@ -3319,15 +7181,17 @@ export function mountWorkbenchApp(
       tb.type = 'button';
       tb.dataset.testid = `wb-rtab-${t.id}`;
       tb.addEventListener('click', () => {
-        rightTab = t.id;
+        setRightTabPersisted(t.id);
         render();
       });
       rTabs.appendChild(tb);
     }
-    rightPane.appendChild(rTabs);
+    rHeader.appendChild(rTabs);
+    rightPane.appendChild(rHeader);
 
     const rBody = el('div', 'wb-right-body');
     rBody.dataset.testid = 'wb-right-body';
+    rBody.dataset.rightTab = rightTab;
     const reversedLogs = [...(cp?.logs ?? [])].reverse();
 
     if (rightTab === 'diff') {
@@ -3400,6 +7264,63 @@ export function mountWorkbenchApp(
         }
       }
     } else {
+      // Codex-style Composer & Approval Behavior Preferences Card
+      const composerPrefCard = el('div', 'wb-fleet-card');
+      composerPrefCard.dataset.testid = 'wb-composer-settings-card';
+      composerPrefCard.appendChild(el('strong', undefined, '输入框与审批偏好'));
+
+      const followRow = el('div', 'wb-pref-row');
+      const followInfo = el('div', 'wb-pref-info');
+      followInfo.append(
+        el('div', 'wb-pref-title', '运行中追问行为 (Follow-up)'),
+        el(
+          'div',
+          'wb-muted',
+          '任务运行时默认排队等待或直接插队纠偏。按 Ctrl+↵ 可对单条消息执行相反操作。',
+        ),
+      );
+      const followSeg = el('div', 'wb-mode-seg');
+      for (const opt of [
+        { id: 'queue', label: '排队' },
+        { id: 'steer', label: '插队' },
+      ] as const) {
+        const fb = el(
+          'button',
+          `wb-mode-btn ${followUpBehavior === opt.id ? 'active' : ''}`.trim(),
+          opt.label,
+        ) as HTMLButtonElement;
+        fb.type = 'button';
+        fb.dataset.testid = `wb-pref-followup-${opt.id}`;
+        fb.addEventListener('click', () => {
+          void controller.updatePreferences({ followUpBehavior: opt.id });
+        });
+        followSeg.appendChild(fb);
+      }
+      followRow.append(followInfo, followSeg);
+      composerPrefCard.appendChild(followRow);
+
+      const policyRow = el('div', 'wb-pref-row');
+      const policyInfo = el('div', 'wb-pref-info');
+      policyInfo.append(
+        el('div', 'wb-pref-title', '操作审批方式'),
+        el('div', 'wb-muted', getApprovalPolicyMeta(currentApprovalPolicy).description),
+      );
+      const policySeg = el('div', 'wb-mode-seg');
+      for (const opt of APPROVAL_POLICY_OPTIONS) {
+        const pb = el(
+          'button',
+          `wb-mode-btn ${currentApprovalPolicy === opt.id ? 'active' : ''} ${opt.danger ? 'is-danger' : ''}`.trim(),
+          opt.shortLabel,
+        ) as HTMLButtonElement;
+        pb.type = 'button';
+        pb.dataset.testid = `wb-pref-approval-${opt.id}`;
+        pb.addEventListener('click', () => selectApprovalPolicy(opt.id));
+        policySeg.appendChild(pb);
+      }
+      policyRow.append(policyInfo, policySeg);
+      composerPrefCard.appendChild(policyRow);
+      rBody.appendChild(composerPrefCard);
+
       // V5 Output Compaction & RTK Governance Card
       const filterCard = el('div', 'wb-fleet-card');
       filterCard.dataset.testid = 'wb-output-filter-card';
@@ -3502,26 +7423,111 @@ export function mountWorkbenchApp(
     rightPane.appendChild(rBody);
     const leftResizer = createPaneResizer('left', layout, leftPane, rightPane);
     const rightResizer = createPaneResizer('right', layout, rightPane, leftPane);
-    layout.append(leftPane, leftResizer, centerPane, rightResizer, rightPane);
+    if (isLeftOverlayActive) {
+      const leftBackdrop = el('div', 'wb-left-backdrop');
+      leftBackdrop.dataset.testid = 'wb-left-backdrop';
+      leftBackdrop.setAttribute('aria-hidden', 'true');
+      leftBackdrop.addEventListener('click', () => {
+        leftOverlayOpen = false;
+        closeSidebarMenu();
+        hideSessionTip();
+        render();
+      });
+      layout.append(leftBackdrop, leftPane, leftResizer, centerPane, rightResizer, rightPane);
+    } else {
+      layout.append(leftPane, leftResizer, centerPane, rightResizer, rightPane);
+    }
     root.appendChild(layout);
     applyPaneWidths(layout);
+    resizeComposerTextarea();
+    if (prevSessScrollTop > 0) {
+      sessList.scrollTop = prevSessScrollTop;
+    }
 
     if (toastMsg) {
       root.appendChild(el('div', 'wb-toast', toastMsg));
     }
 
+    // Keep open floating popovers anchored cleanly across background state pushes
+    if (modeMenuOpen) {
+      const mBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-mode-picker-btn"]');
+      if (mBtn) renderModePopover(mBtn);
+      else closeModePopover();
+    }
+    if (approvalMenuOpen) {
+      const aBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-approval-policy-btn"]');
+      if (aBtn) renderApprovalPopover(aBtn);
+      else closeApprovalPopover();
+    }
+    if (openQueueMenuId !== null) {
+      const matchedItem = followUpQueue.find((q) => q.id === openQueueMenuId);
+      const mBtn = matchedItem
+        ? Array.from(
+            root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-queued-msg-more"]'),
+          ).find((b) => b.dataset.queueId === matchedItem.id) ?? null
+        : null;
+      if (matchedItem && mBtn) renderQueueMoreMenu(matchedItem, mBtn);
+      else closeQueueMoreMenu();
+    }
+    if (openSidebarMenu !== null) {
+      let anchor: HTMLButtonElement | null = null;
+      if (openSidebarMenu.kind === 'filter') {
+        anchor = root.querySelector<HTMLButtonElement>('[data-testid="wb-sidebar-filter-btn"]');
+      } else if (openSidebarMenu.kind === 'project') {
+        const pk = openSidebarMenu.projectKey;
+        anchor =
+          Array.from(
+            root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-sidebar-project-more"]'),
+          ).find((b) => b.dataset.projectKey === pk) ?? null;
+      } else {
+        const sk = openSidebarMenu.compositeKey;
+        anchor =
+          Array.from(
+            root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-sidebar-item-more"]'),
+          ).find((b) => b.dataset.sessionKey === sk) ?? null;
+      }
+      if (anchor) renderSidebarMenuPopover(anchor);
+      else closeSidebarMenu();
+    }
+
+    activeStreamEl = stream;
+    activeScrollBtnEl = scrollBtn;
+
+    // Keep sticky scroll pinned through async image loads, MutationObserver DOM injections,
+    // and viewport/composer height resizes.
+    if (typeof ResizeObserver !== 'undefined') {
+      streamResizeObserver = new ResizeObserver(() => {
+        if (stickyBottom && activeStreamEl === stream) {
+          pinStreamToBottom(stream, scrollBtn);
+        }
+      });
+      streamResizeObserver.observe(stream);
+      streamResizeObserver.observe(streamInner);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      streamMutationObserver = new MutationObserver(() => {
+        if (stickyBottom && activeStreamEl === stream) {
+          pinStreamToBottom(stream, scrollBtn);
+        }
+      });
+      streamMutationObserver.observe(streamInner, { childList: true, subtree: true });
+    }
+
     // Restore Smart Sticky Scroll position (and hide floating button if collapsing brought us to bottom)
     if (stickyBottom) {
-      stream.scrollTop = stream.scrollHeight;
-      showScrollBtn = false;
-      scrollBtn.hidden = true;
+      schedulePinStreamToBottom(stream, scrollBtn);
     } else {
-      stream.scrollTop = prevScrollTop;
+      isProgrammaticStreamScroll = true;
+      try {
+        stream.scrollTop = prevScrollTop;
+        lastStreamScrollTop = stream.scrollTop;
+      } finally {
+        isProgrammaticStreamScroll = false;
+      }
       const distAfter = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
       if (distAfter < 48) {
         stickyBottom = true;
-        showScrollBtn = false;
-        scrollBtn.hidden = true;
+        schedulePinStreamToBottom(stream, scrollBtn);
       }
     }
 
@@ -3531,7 +7537,7 @@ export function mountWorkbenchApp(
         `[data-testid="${activeTestId}"]`,
       );
       if (restored) {
-        restored.focus();
+        restored.focus({ preventScroll: true });
         if (typeof selStart === 'number' && typeof selEnd === 'number') {
           try {
             restored.setSelectionRange(selStart, selEnd);
@@ -3550,19 +7556,85 @@ export function mountWorkbenchApp(
     const layout = root.querySelector<HTMLElement>('.wb-layout');
     if (layout) {
       applyPaneWidths(layout);
+      if (stickyBottom) {
+        pinStreamToBottom();
+      }
     }
   });
+  loadWorkbenchUiStateAsync((loaded) => {
+    if (hasLocalUiStateMutation || (wasConnected && !root.isConnected)) return;
+    persistedUi = { ...persistedUi, ...loaded };
+    const bucket = activeLayoutBucket();
+    if (bucket === 'split') {
+      if (typeof persistedUi.splitShowLeft === 'boolean') showLeft = persistedUi.splitShowLeft;
+      else if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
+      if (typeof persistedUi.splitShowRight === 'boolean') showRight = persistedUi.splitShowRight;
+      else if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
+    } else {
+      if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
+      if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
+    }
+    if (persistedUi.rightTab) rightTab = persistedUi.rightTab;
+    if (persistedUi.collapsedProjects) collapsedProjects = new Set(persistedUi.collapsedProjects);
+    if (persistedUi.expandedMoreProjects) {
+      expandedMoreProjects = new Set(persistedUi.expandedMoreProjects);
+    }
+    if (persistedUi.pinnedProjects) pinnedProjects = new Set(persistedUi.pinnedProjects);
+    if (persistedUi.pinnedOverrides) pinnedOverrides = { ...persistedUi.pinnedOverrides };
+    if (persistedUi.unreadOverrides) unreadOverrides = { ...persistedUi.unreadOverrides };
+    if (persistedUi.archivedSessions) archivedSessions = new Set(persistedUi.archivedSessions);
+    if (persistedUi.customTitles) customTitles = { ...persistedUi.customTitles };
+    if (typeof persistedUi.showArchivedSessions === 'boolean') {
+      showArchivedSessions = persistedUi.showArchivedSessions;
+    }
+    if (persistedUi.sidebarOrganize) sidebarOrganize = persistedUi.sidebarOrganize;
+    if (persistedUi.sidebarSort) sidebarSort = persistedUi.sidebarSort;
+    if (persistedUi.projectOrder) projectOrder = [...persistedUi.projectOrder];
+    if (persistedUi.sessionOrder) sessionOrder = [...persistedUi.sessionOrder];
+    if (persistedUi.projectSections) projectSections = [...persistedUi.projectSections];
+    if (persistedUi.projectSectionMap) {
+      projectSectionMap = { ...persistedUi.projectSectionMap };
+    }
+    if (typeof persistedUi.composerIntroPlaceholderUsed === 'boolean') {
+      composerIntroPlaceholderUsed = persistedUi.composerIntroPlaceholderUsed;
+    }
+    render();
+  });
 
-  // Automatically keep split view focused on clean chat when switching into narrow iframe width
+  // Restore remembered per-mode side-pane visibility when entering split/full embedded mode;
+  // fall back to clean chat-only split ONLY when the user has never saved a split layout preference.
   let prevInPageMode: InPageWorkbenchMode | undefined;
   return {
     updateState(next: BridgeDashboardState) {
       const hadNoSubagents = (state?.checkpoint?.subagents?.length ?? 0) === 0;
       const nowHasSubagents = (next.checkpoint?.subagents?.length ?? 0) > 0;
+      if (optimisticMode && next.preferences.mode === optimisticMode) {
+        optimisticMode = null;
+        modePending = false;
+      }
       if (isEmbedded && next.inPageWorkbenchMode && next.inPageWorkbenchMode !== prevInPageMode) {
-        if (next.inPageWorkbenchMode === 'split' && window.innerWidth < 1080) {
-          showLeft = false;
-          showRight = false;
+        if (next.inPageWorkbenchMode === 'split') {
+          const hasSavedSplit =
+            typeof persistedUi.splitShowLeft === 'boolean' ||
+            typeof persistedUi.splitShowRight === 'boolean';
+          if (hasSavedSplit) {
+            showLeft = persistedUi.splitShowLeft ?? showLeft;
+            showRight = persistedUi.splitShowRight ?? showRight;
+          } else if (window.innerWidth < 1080) {
+            showLeft = false;
+            showRight = false;
+          }
+          if (persistedUi.lastInPageMode !== 'split') {
+            persistedUi = { ...persistedUi, lastInPageMode: 'split' };
+            saveWorkbenchUiState(persistedUi);
+          }
+        } else if (next.inPageWorkbenchMode === 'full') {
+          if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
+          if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
+          if (persistedUi.lastInPageMode !== 'full') {
+            persistedUi = { ...persistedUi, lastInPageMode: 'full' };
+            saveWorkbenchUiState(persistedUi);
+          }
         }
         prevInPageMode = next.inPageWorkbenchMode;
       }

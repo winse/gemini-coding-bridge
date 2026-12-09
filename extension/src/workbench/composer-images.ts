@@ -1,17 +1,24 @@
 import { ComposerImageAttachment } from '../runtime-messages';
 
+export type ComposerImagePrewarmState = 'idle' | 'prewarming' | 'ready' | 'failed';
+
 export interface WorkbenchComposerImagesOptions {
   maxImages?: number;
   maxImageBytes?: number;
   doc?: Document;
+  onImagesAdded?: (added: ComposerImageAttachment[]) => void;
+  onImageRemoved?: (removed: ComposerImageAttachment, removedIndex: number) => void;
+  onImagesCleared?: (cleared: ComposerImageAttachment[]) => void;
 }
 
 export interface WorkbenchComposerImagesHandle {
   getImages(): ComposerImageAttachment[];
   consumeImagesForSubmit(promptText?: string): ComposerImageAttachment[];
   restoreImages(images: ComposerImageAttachment[]): void;
+  remapSentImagesPrompt(oldPromptText: string, newPromptText: string): void;
+  setImagePrewarmState(imageId: string, state: ComposerImagePrewarmState, detail?: string): void;
   addFiles(files: FileList | File[]): Promise<number>;
-  clear(): void;
+  clear(opts?: { silent?: boolean }): void;
   dispose(): void;
 }
 
@@ -92,6 +99,43 @@ export function mountWorkbenchComposerImages(
   let hiddenInputEl: HTMLInputElement | null = null;
   // Remember recently sent images keyed by normalized prompt text so user bubbles display them
   const sentImagesByPrompt = new Map<string, ComposerImageAttachment[]>();
+  const prewarmStateById = new Map<string, { state: ComposerImagePrewarmState; detail?: string }>();
+
+  function applyStatusBadge(
+    badge: HTMLElement,
+    state: ComposerImagePrewarmState,
+    detail?: string,
+  ): void {
+    badge.dataset.state = state;
+    if (state === 'ready') {
+      badge.textContent = '✓';
+      badge.title = detail || '已预热到左侧对话框，提交时无需等待上传';
+      badge.setAttribute('aria-label', badge.title);
+    } else if (state === 'prewarming') {
+      badge.textContent = '';
+      badge.title = detail || '正在预热上传到左侧对话框...';
+      badge.setAttribute('aria-label', badge.title);
+    } else if (state === 'failed') {
+      badge.textContent = '!';
+      badge.title = detail || '预热未完成，提交时将自动重新上传';
+      badge.setAttribute('aria-label', badge.title);
+    } else {
+      badge.textContent = '';
+      badge.removeAttribute('title');
+      badge.removeAttribute('aria-label');
+    }
+  }
+
+  function updateSingleChipBadge(imageId: string): void {
+    const chip = root.querySelector<HTMLElement>(
+      `[data-testid="wb-composer-img-chip"][data-image-id="${imageId}"]`,
+    );
+    if (!chip) return;
+    const badge = chip.querySelector<HTMLElement>('[data-testid="wb-composer-img-status"]');
+    if (!badge) return;
+    const entry = prewarmStateById.get(imageId);
+    applyStatusBadge(badge, entry?.state ?? 'idle', entry?.detail);
+  }
 
   function closeLightbox(): void {
     if (lightboxEl) {
@@ -180,6 +224,19 @@ export function mountWorkbenchComposerImages(
     }
 
     // 2. Ensure thumbnail strip matches current images state
+    const notifyImageCount = () => {
+      const nextCount = String(images.length);
+      if (comp.dataset.gcbImgCount !== nextCount) {
+        comp.dataset.gcbImgCount = nextCount;
+        comp.dispatchEvent(
+          new CustomEvent('gcb:composer-images-change', {
+            bubbles: true,
+            detail: { count: images.length },
+          }),
+        );
+      }
+    };
+
     const existingStrip = comp.querySelector<HTMLElement>('[data-testid="wb-composer-image-strip"]');
     const sig = buildStripSignature();
 
@@ -187,10 +244,12 @@ export function mountWorkbenchComposerImages(
       if (existingStrip) {
         existingStrip.remove();
       }
+      notifyImageCount();
       return;
     }
 
     if (existingStrip && existingStrip.dataset.gcbImgSig === sig) {
+      notifyImageCount();
       return;
     }
 
@@ -203,6 +262,7 @@ export function mountWorkbenchComposerImages(
       const chip = doc.createElement('div');
       chip.className = 'wb-composer-img-chip';
       chip.dataset.testid = 'wb-composer-img-chip';
+      chip.dataset.imageId = img.id;
       chip.title = `${img.name}（点击查看大图）`;
 
       const thumb = doc.createElement('img');
@@ -210,6 +270,12 @@ export function mountWorkbenchComposerImages(
       thumb.src = img.dataUrl;
       thumb.alt = img.name;
       thumb.addEventListener('click', () => openLightbox(img));
+
+      const statusBadge = doc.createElement('span');
+      statusBadge.className = 'wb-composer-img-status';
+      statusBadge.dataset.testid = 'wb-composer-img-status';
+      const statusEntry = prewarmStateById.get(img.id);
+      applyStatusBadge(statusBadge, statusEntry?.state ?? 'idle', statusEntry?.detail);
 
       const removeBtn = doc.createElement('button');
       removeBtn.type = 'button';
@@ -219,11 +285,16 @@ export function mountWorkbenchComposerImages(
       removeBtn.textContent = '×';
       removeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        const removedIdx = images.findIndex((item) => item.id === img.id);
         images = images.filter((item) => item.id !== img.id);
+        prewarmStateById.delete(img.id);
         syncComposerDom();
+        if (removedIdx >= 0) {
+          options?.onImageRemoved?.(img, removedIdx);
+        }
       });
 
-      chip.append(thumb, removeBtn);
+      chip.append(thumb, statusBadge, removeBtn);
       strip.appendChild(chip);
     }
 
@@ -232,6 +303,7 @@ export function mountWorkbenchComposerImages(
     } else {
       comp.prepend(strip);
     }
+    notifyImageCount();
   }
 
   function syncSentBubbleThumbnails(): void {
@@ -264,32 +336,31 @@ export function mountWorkbenchComposerImages(
     const candidates = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
     if (candidates.length === 0) return 0;
 
-    let added = 0;
+    const addedItems: ComposerImageAttachment[] = [];
     for (const file of candidates) {
       if (images.length >= maxImages) break;
       if (file.size > maxImageBytes) continue;
       try {
         const dataUrl = await readFileAsDataUrl(file);
         seq += 1;
-        images = [
-          ...images,
-          {
-            id: `img-${Date.now()}-${seq}`,
-            name: file.name || `screenshot-${seq}.png`,
-            mimeType: file.type || 'image/png',
-            dataUrl,
-            sizeBytes: file.size,
-          },
-        ];
-        added += 1;
+        const nextItem: ComposerImageAttachment = {
+          id: `img-${Date.now()}-${seq}`,
+          name: file.name || `screenshot-${seq}.png`,
+          mimeType: file.type || 'image/png',
+          dataUrl,
+          sizeBytes: file.size,
+        };
+        images = [...images, nextItem];
+        addedItems.push(nextItem);
       } catch {
         // Ignore unreadable image files
       }
     }
-    if (added > 0) {
+    if (addedItems.length > 0) {
       syncComposerDom();
+      options?.onImagesAdded?.(addedItems);
     }
-    return added;
+    return addedItems.length;
   }
 
   function ensureTextForImageOnlySubmit(): void {
@@ -368,7 +439,8 @@ export function mountWorkbenchComposerImages(
 
   const onCaptureClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('[data-testid="wb-composer-submit"]')) {
+    const submitBtn = target?.closest<HTMLElement>('[data-testid="wb-composer-submit"]');
+    if (submitBtn && submitBtn.dataset.composerAction !== 'stop') {
       ensureTextForImageOnlySubmit();
     }
   };
@@ -435,10 +507,34 @@ export function mountWorkbenchComposerImages(
       images = [...prev.filter((p) => !existingIds.has(p.id)), ...images].slice(0, maxImages);
       syncComposerDom();
     },
+    remapSentImagesPrompt(oldPromptText: string, newPromptText: string) {
+      const oldKey = normalizePromptKey(oldPromptText);
+      const newKey = normalizePromptKey(newPromptText);
+      if (!oldKey || !newKey || oldKey === newKey) return;
+      const existing = sentImagesByPrompt.get(oldKey);
+      if (!existing || existing.length === 0) return;
+      sentImagesByPrompt.set(newKey, existing);
+      syncSentBubbleThumbnails();
+    },
+    setImagePrewarmState(imageId: string, state: ComposerImagePrewarmState, detail?: string) {
+      if (state === 'idle') {
+        prewarmStateById.delete(imageId);
+      } else {
+        prewarmStateById.set(imageId, { state, detail });
+      }
+      updateSingleChipBadge(imageId);
+    },
     addFiles,
-    clear() {
+    clear(clearOpts?: { silent?: boolean }) {
+      const prev = [...images];
       images = [];
+      for (const img of prev) {
+        prewarmStateById.delete(img.id);
+      }
       syncComposerDom();
+      if (!clearOpts?.silent && prev.length > 0) {
+        options?.onImagesCleared?.(prev);
+      }
     },
     dispose() {
       closeLightbox();

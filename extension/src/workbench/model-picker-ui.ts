@@ -1,70 +1,424 @@
+import {
+  doesModelLabelMatchSelection,
+  extractModelShortNameFromOption,
+  formatModelDisplayLabel,
+  isAutoModelLabel,
+  matchesCurrentSubOptionLabel,
+  normalizeModelPickerHierarchy,
+  resolveModelDisplayLabel,
+  splitModelDisplayLabel,
+} from '../adapter/model-picker';
 import { ModelPickerOptionInfo, ModelPickerSnapshot } from '../runtime-messages';
+import { PersistedModelSelection } from '../storage/preferences';
+
+export { extractModelShortNameFromOption, resolveModelDisplayLabel, splitModelDisplayLabel };
 
 export interface WorkbenchModelPickerController {
   fetchModelPicker(openMenu: boolean): Promise<ModelPickerSnapshot | null>;
   selectModel(label: string, submenuParent?: string): Promise<ModelPickerSnapshot | null>;
+  applyModelSelection?: (selection: PersistedModelSelection) => Promise<ModelPickerSnapshot | null>;
+  onSelectionChanged?: (selection: PersistedModelSelection, source: 'user' | 'page') => void;
+  onOptionsCached?: (options: ModelPickerOptionInfo[]) => void;
+}
+
+export interface WorkbenchModelPickerOptions {
+  initialSelection?: PersistedModelSelection | null;
+  initialOptions?: ModelPickerOptionInfo[];
 }
 
 export interface WorkbenchModelPickerHandle {
   updateSnapshot(next: ModelPickerSnapshot): void;
-  refreshNow(): void;
+  refreshNow(opts?: { restoreSaved?: boolean }): void;
+  setPersistedContext(ctx: {
+    selection?: PersistedModelSelection | null;
+    options?: ModelPickerOptionInfo[];
+    restoreOnNextSync?: boolean;
+  }): void;
+  flushPendingSelection(): void;
   dispose(): void;
 }
 
+function buildOptimisticLabelForPrimary(
+  opt: ModelPickerOptionInfo,
+  options: readonly ModelPickerOptionInfo[],
+  currentLabel: string | null,
+  activeSubmenuLabel?: string | null,
+): string {
+  const shortName = extractModelShortNameFromOption(opt) || opt.label.trim();
+  if (!shortName || isAutoModelLabel(shortName)) {
+    return shortName;
+  }
+  const fallbackLevel =
+    activeSubmenuLabel?.trim() ||
+    resolveModelDisplayLabel(currentLabel, options).thinkingLevel ||
+    '';
+  if (fallbackLevel && shortName.toLowerCase() !== fallbackLevel.toLowerCase()) {
+    return `${shortName} ${fallbackLevel}`;
+  }
+  return shortName;
+}
+
+function buildOptimisticLabelForSubmenu(
+  currentLabel: string | null,
+  options: readonly ModelPickerOptionInfo[],
+  submenuParent: string,
+  nextSubLabel: string,
+): string {
+  const rawCur = (currentLabel ?? '').replace(/\s+/g, ' ').trim();
+  const resolvedCur = resolveModelDisplayLabel(rawCur, options, nextSubLabel);
+  const cur = formatModelDisplayLabel(resolvedCur) || rawCur;
+  const nextSub = nextSubLabel.replace(/\s+/g, ' ').trim();
+  if (!cur) return nextSub;
+  if (!nextSub) return cur;
+
+  const siblings = options
+    .filter((o) => o.submenuParent === submenuParent)
+    .sort((a, b) => b.label.trim().length - a.label.trim().length);
+  for (const sib of siblings) {
+    const sibLabel = sib.label.trim();
+    if (!sibLabel) continue;
+    if (matchesCurrentSubOptionLabel({ label: sibLabel, selected: false }, cur)) {
+      const escaped = sibLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (/[\u4e00-\u9fff]/.test(sibLabel)) {
+        const cjkSpacedRe = new RegExp(`(^|[\\s·•\\-/|(])${escaped}$`);
+        if (cjkSpacedRe.test(cur)) {
+          return cur.replace(cjkSpacedRe, `$1${nextSub}`);
+        }
+        const cjkCompactRe = new RegExp(`^(.*?)(${escaped})$`);
+        const m = cur.match(cjkCompactRe);
+        if (m?.[1]?.trim()) {
+          return `${m[1].trim()} ${nextSub}`;
+        }
+      } else {
+        const re = new RegExp(`(^|[\\s·•\\-/|(])${escaped}(?=$|[\\s·•\\-/|)])`, 'i');
+        if (re.test(cur)) {
+          return cur.replace(re, `$1${nextSub}`);
+        }
+      }
+    }
+  }
+
+  const baseName = resolvedCur.modelName || cur;
+  if (baseName.toLowerCase() === nextSub.toLowerCase()) {
+    return nextSub;
+  }
+  return `${baseName} ${nextSub}`;
+}
+
+function deriveSelectionFromSnapshot(
+  snap: ModelPickerSnapshot,
+  fallback?: PersistedModelSelection | null,
+): PersistedModelSelection | null {
+  const normalizedOpts = normalizeModelPickerHierarchy(snap.options, snap.currentLabel, {
+    syncSelectionFromLabel: true,
+  });
+  const selectedPrimary = normalizedOpts.find((o) => !o.submenuParent && o.selected);
+  const selectedSub = normalizedOpts.find((o) => Boolean(o.submenuParent) && o.selected);
+  const rawCurrentLabel = (snap.currentLabel ?? selectedPrimary?.label ?? fallback?.currentLabel ?? '').trim();
+  if (!rawCurrentLabel) return null;
+  const primaryLabel = selectedPrimary?.label ?? fallback?.primaryLabel;
+  const submenuParent = selectedSub?.submenuParent ?? (selectedSub ? undefined : fallback?.submenuParent);
+  const submenuLabel = selectedSub?.label ?? (selectedSub ? undefined : fallback?.submenuLabel);
+  const resolvedCurrent = resolveModelDisplayLabel(rawCurrentLabel, normalizedOpts, submenuLabel);
+  const currentLabel = formatModelDisplayLabel(resolvedCurrent) || rawCurrentLabel;
+  const hasAnySubmenuOpts = normalizedOpts.some((o) => Boolean(o.submenuParent));
+  const keepSubmenu =
+    !isAutoModelLabel(resolvedCurrent.modelName) &&
+    (Boolean(selectedSub) ||
+      (!hasAnySubmenuOpts &&
+        Boolean(submenuParent && submenuLabel) &&
+        matchesCurrentSubOptionLabel({ label: submenuLabel!, selected: false }, currentLabel)));
+  return {
+    currentLabel,
+    ...(primaryLabel ? { primaryLabel } : {}),
+    ...(keepSubmenu && submenuParent && submenuLabel ? { submenuParent, submenuLabel } : {}),
+    updatedAtMs: Date.now(),
+  };
+}
+
+function selectionsRoughlyEqual(
+  a: PersistedModelSelection | null | undefined,
+  b: PersistedModelSelection | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.currentLabel.trim().toLowerCase() === b.currentLabel.trim().toLowerCase() &&
+    (a.primaryLabel ?? '').trim().toLowerCase() === (b.primaryLabel ?? '').trim().toLowerCase() &&
+    (a.submenuParent ?? '').trim().toLowerCase() === (b.submenuParent ?? '').trim().toLowerCase() &&
+    (a.submenuLabel ?? '').trim().toLowerCase() === (b.submenuLabel ?? '').trim().toLowerCase()
+  );
+}
+
 /**
- * Mounts a sleek, replicated model selector dropdown inside the Workbench composer bar
+ * Mounts a sleek, Gemini-style two-tier hierarchical model selector inside the Workbench composer bar
  * (`.wb-composer-right`, right next to the primary send button).
  *
  * - Pre-fetches & caches Gemini / AI Studio's model list silently so clicking the button opens
  *   the Workbench's own replicated menu instantaneously (0ms) without popping open the left page.
- * - Renders primary model items (title + subtitle + checkmark) and optional submenu rows
- *   (such as Gemini's "Thinking level") right inside the Workbench popover.
+ * - Supports changing models seamlessly even while a conversation is actively running: if the host
+ *   page temporarily disables its native model picker mid-stream, the user's choice is persisted
+ *   immediately, shown optimistically with a pending indicator, and synced automatically as soon
+ *   as the trigger unlocks or right before the next turn is sent.
+ * - Persists the last model state and automatically restores it on subsequent Workbench initialization.
  */
 export function mountWorkbenchModelPicker(
   root: HTMLElement,
   controller: WorkbenchModelPickerController,
   doc: Document = document,
+  options: WorkbenchModelPickerOptions = {},
 ): WorkbenchModelPickerHandle {
-  let snapshot: ModelPickerSnapshot = { currentLabel: null, options: [] };
+  let snapshot: ModelPickerSnapshot = {
+    currentLabel: options.initialSelection?.currentLabel ?? null,
+    options: options.initialOptions
+      ? normalizeModelPickerHierarchy(
+          options.initialOptions,
+          options.initialSelection?.currentLabel ?? null,
+          { syncSelectionFromLabel: Boolean(options.initialSelection?.currentLabel) },
+        )
+      : [],
+  };
+  let desiredSelection: PersistedModelSelection | null = options.initialSelection ?? null;
+  let pendingSelection: PersistedModelSelection | null = null;
+  let needsInitialRestore = Boolean(options.initialSelection);
   let menuOpen = false;
+  let openSubmenuGroup: string | null = null;
   let loading = false;
   let selecting = false;
+  let applyingPending = false;
   let hasFetchedFullMenu = false;
+  let selectionSeq = 0;
   let popoverEl: HTMLDivElement | null = null;
+  let submenuPopoverEl: HTMLDivElement | null = null;
+  let submenuCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function getLiveModelButton(): HTMLButtonElement | null {
+    return root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
+  }
+
+  function clearSubmenuCloseTimer(): void {
+    if (submenuCloseTimer !== null) {
+      clearTimeout(submenuCloseTimer);
+      submenuCloseTimer = null;
+    }
+  }
+
+  function closeSubmenu(): void {
+    clearSubmenuCloseTimer();
+    openSubmenuGroup = null;
+    if (submenuPopoverEl) {
+      submenuPopoverEl.remove();
+      submenuPopoverEl = null;
+    }
+    if (popoverEl) {
+      for (const trigger of Array.from(
+        popoverEl.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-submenu-trigger"]'),
+      )) {
+        trigger.classList.remove('active');
+        trigger.setAttribute('aria-expanded', 'false');
+      }
+    }
+  }
+
+  function scheduleCloseSubmenu(delayMs = 150): void {
+    clearSubmenuCloseTimer();
+    submenuCloseTimer = setTimeout(() => {
+      submenuCloseTimer = null;
+      closeSubmenu();
+    }, delayMs);
+  }
 
   function closePopover(): void {
+    closeSubmenu();
     menuOpen = false;
     if (popoverEl) {
       popoverEl.remove();
       popoverEl = null;
     }
+    const btn = getLiveModelButton();
+    if (btn) {
+      btn.setAttribute('aria-expanded', 'false');
+    }
   }
 
-  function mergeSnapshot(fresh: ModelPickerSnapshot): void {
+  function applyOptimisticSelectionToSnapshot(sel: PersistedModelSelection): void {
+    const resolvedNext = resolveModelDisplayLabel(
+      sel.currentLabel,
+      snapshot.options,
+      sel.submenuLabel,
+    );
+    const nextLabel = formatModelDisplayLabel(resolvedNext) || sel.currentLabel;
+    const primaryTarget = (sel.primaryLabel ?? sel.currentLabel).trim().toLowerCase();
+    const subParentTarget = sel.submenuParent?.trim().toLowerCase();
+    const subLabelTarget = sel.submenuLabel?.trim().toLowerCase();
+    const updatedOpts = snapshot.options.map((o) => {
+      if (o.submenuParent) {
+        if (subParentTarget && o.submenuParent.trim().toLowerCase() === subParentTarget && subLabelTarget) {
+          return { ...o, selected: o.label.trim().toLowerCase() === subLabelTarget };
+        }
+        return o;
+      }
+      if (primaryTarget) {
+        const matched =
+          o.label.trim().toLowerCase() === primaryTarget ||
+          (o.description ?? '').trim().toLowerCase() === primaryTarget;
+        if (matched || snapshot.options.some((c) => !c.submenuParent && c.label.trim().toLowerCase() === primaryTarget)) {
+          return { ...o, selected: matched };
+        }
+      }
+      return o;
+    });
+    snapshot = {
+      currentLabel: nextLabel,
+      options: normalizeModelPickerHierarchy(updatedOpts, nextLabel, {
+        syncSelectionFromLabel: !sel.primaryLabel,
+      }),
+    };
+  }
+
+  function mergeSnapshot(
+    fresh: ModelPickerSnapshot,
+    opts?: { preserveCurrentLabel?: boolean },
+  ): void {
+    const preserveLabel = Boolean(opts?.preserveCurrentLabel && snapshot.currentLabel);
+    const nextLabel = preserveLabel
+      ? snapshot.currentLabel
+      : (fresh.currentLabel ?? snapshot.currentLabel);
     if (fresh.options.length > 0) {
-      // Preserve existing submenu options if fresh response only updated primary options
-      const freshHasSub = fresh.options.some((o) => Boolean(o.submenuParent));
+      const normalizedFresh = normalizeModelPickerHierarchy(fresh.options, nextLabel, {
+        syncSelectionFromLabel: preserveLabel,
+      });
+      const freshHasSub = normalizedFresh.some((o) => Boolean(o.submenuParent));
       const existingSubs = freshHasSub
         ? []
         : snapshot.options.filter((o) => Boolean(o.submenuParent));
       snapshot = {
-        currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
-        options: [...fresh.options, ...existingSubs],
+        currentLabel: nextLabel,
+        options: normalizeModelPickerHierarchy([...normalizedFresh, ...existingSubs], nextLabel, {
+          syncSelectionFromLabel: preserveLabel,
+        }),
       };
       hasFetchedFullMenu = true;
-    } else if (fresh.currentLabel) {
+      controller.onOptionsCached?.(snapshot.options);
+    } else if (!preserveLabel && fresh.currentLabel) {
       snapshot = {
-        ...snapshot,
         currentLabel: fresh.currentLabel,
+        options: normalizeModelPickerHierarchy(snapshot.options, fresh.currentLabel, {
+          syncSelectionFromLabel: true,
+        }),
       };
     }
+    if (preserveLabel && pendingSelection) {
+      applyOptimisticSelectionToSnapshot(pendingSelection);
+    }
+  }
+
+  async function applySelectionViaController(
+    selection: PersistedModelSelection,
+  ): Promise<ModelPickerSnapshot | null> {
+    if (controller.applyModelSelection) {
+      return controller.applyModelSelection(selection);
+    }
+    let result: ModelPickerSnapshot | null = null;
+    const primaryTarget = selection.primaryLabel || selection.currentLabel;
+    if (primaryTarget) {
+      result = await controller.selectModel(primaryTarget);
+      if (!result || result.applied === false || result.triggerDisabled) {
+        return result;
+      }
+    }
+    if (selection.submenuParent && selection.submenuLabel) {
+      const subResult = await controller.selectModel(
+        selection.submenuLabel,
+        selection.submenuParent,
+      );
+      if (subResult) {
+        result = subResult;
+      }
+    }
+    return result;
+  }
+
+  function flushPendingSelectionInternal(): void {
+    const target = pendingSelection;
+    if (!target || applyingPending || selecting) return;
+    const mySeq = selectionSeq;
+    applyingPending = true;
+    syncButtonDom();
+
+    void applySelectionViaController(target)
+      .then((updated) => {
+        if (mySeq !== selectionSeq) return;
+        if (updated && updated.applied !== false && !updated.triggerDisabled) {
+          pendingSelection = null;
+          needsInitialRestore = false;
+          mergeSnapshot(updated);
+          const refined = deriveSelectionFromSnapshot(snapshot, target);
+          if (refined) {
+            desiredSelection = refined;
+            controller.onSelectionChanged?.(refined, 'user');
+          }
+        } else if (updated && updated.options.length > 0) {
+          mergeSnapshot(updated, { preserveCurrentLabel: true });
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        applyingPending = false;
+        syncButtonDom();
+        if (menuOpen) {
+          const liveBtn = getLiveModelButton();
+          if (liveBtn) renderPopover(liveBtn);
+        }
+      });
   }
 
   function triggerSelection(opt: ModelPickerOptionInfo): void {
     closePopover();
+    const mySeq = ++selectionSeq;
     const isSub = Boolean(opt.submenuParent);
+    const existingPrimary = snapshot.options.find((o) => !o.submenuParent && o.selected);
+    const existingSub = snapshot.options.find((o) => Boolean(o.submenuParent) && o.selected);
+
+    const isAutoPrimary = !isSub && isAutoModelLabel(extractModelShortNameFromOption(opt));
+    const optimisticLabel = isSub
+      ? buildOptimisticLabelForSubmenu(
+          snapshot.currentLabel,
+          snapshot.options,
+          opt.submenuParent!,
+          opt.label,
+        )
+      : buildOptimisticLabelForPrimary(
+          opt,
+          snapshot.options,
+          snapshot.currentLabel,
+          existingSub?.label ?? desiredSelection?.submenuLabel,
+        );
+
+    const nextDesired: PersistedModelSelection = isSub
+      ? {
+          currentLabel: optimisticLabel,
+          ...(existingPrimary?.label || desiredSelection?.primaryLabel
+            ? { primaryLabel: existingPrimary?.label ?? desiredSelection?.primaryLabel }
+            : {}),
+          submenuParent: opt.submenuParent!,
+          submenuLabel: opt.label,
+          updatedAtMs: Date.now(),
+        }
+      : {
+          currentLabel: optimisticLabel,
+          primaryLabel: opt.label,
+          ...(!isAutoPrimary && existingSub?.submenuParent && existingSub?.label
+            ? { submenuParent: existingSub.submenuParent, submenuLabel: existingSub.label }
+            : {}),
+          updatedAtMs: Date.now(),
+        };
+
+    desiredSelection = nextDesired;
+    needsInitialRestore = false;
+    pendingSelection = null;
+
     snapshot = {
-      currentLabel: isSub ? snapshot.currentLabel : opt.label,
+      currentLabel: optimisticLabel,
       options: snapshot.options.map((o) => {
         if (isSub) {
           return o.submenuParent === opt.submenuParent
@@ -75,23 +429,167 @@ export function mountWorkbenchModelPicker(
       }),
     };
     selecting = true;
+    controller.onSelectionChanged?.(nextDesired, 'user');
     syncButtonDom();
 
     void controller
       .selectModel(opt.label, ...(opt.submenuParent ? [opt.submenuParent] : []))
       .then((updated) => {
-        if (updated) {
-          mergeSnapshot(updated);
+        if (mySeq !== selectionSeq) return;
+        if (!updated || updated.applied === false || updated.triggerDisabled) {
+          // Page picker is temporarily locked/disabled (e.g. mid-stream); queue for automatic sync.
+          pendingSelection = nextDesired;
+          if (updated && updated.options.length > 0) {
+            mergeSnapshot(updated, { preserveCurrentLabel: true });
+          }
+          return;
+        }
+        pendingSelection = null;
+        mergeSnapshot(updated);
+        const refined = deriveSelectionFromSnapshot(snapshot, nextDesired);
+        if (refined) {
+          desiredSelection = refined;
+          if (!selectionsRoughlyEqual(refined, nextDesired)) {
+            controller.onSelectionChanged?.(refined, 'user');
+          }
         }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (mySeq !== selectionSeq) return;
+        pendingSelection = nextDesired;
+      })
       .finally(() => {
+        if (mySeq !== selectionSeq) return;
         selecting = false;
         syncButtonDom();
       });
   }
 
+  function createOptionRow(
+    opt: ModelPickerOptionInfo,
+    opts: { testid: string; isSub?: boolean },
+  ): HTMLButtonElement {
+    const isCurrent = Boolean(opt.selected);
+    const item = doc.createElement('button');
+    item.type = 'button';
+    item.className = `wb-model-opt ${opts.isSub ? 'wb-model-sub-opt' : ''} ${isCurrent ? 'active' : ''}`.trim();
+    item.dataset.testid = opts.testid;
+    item.setAttribute('role', 'menuitemradio');
+    item.setAttribute('aria-checked', String(isCurrent));
+
+    const checkCol = doc.createElement('span');
+    checkCol.className = 'wb-model-opt-check';
+    checkCol.setAttribute('aria-hidden', 'true');
+    checkCol.textContent = isCurrent ? '✓' : '';
+
+    const bodyCol = doc.createElement('span');
+    bodyCol.className = 'wb-model-opt-body';
+    const titleSpan = doc.createElement('span');
+    titleSpan.className = 'wb-model-opt-label';
+    titleSpan.textContent = opt.label;
+    bodyCol.appendChild(titleSpan);
+
+    if (opt.description) {
+      const desc = doc.createElement('span');
+      desc.className = 'wb-model-opt-desc';
+      desc.textContent = opt.description;
+      bodyCol.appendChild(desc);
+    }
+
+    item.append(checkCol, bodyCol);
+    item.addEventListener('click', (e) => {
+      e.stopPropagation();
+      triggerSelection(opt);
+    });
+    return item;
+  }
+
+  function renderSubmenuPopover(
+    groupName: string,
+    items: readonly ModelPickerOptionInfo[],
+    triggerRow: HTMLButtonElement,
+    focusActive = false,
+  ): void {
+    clearSubmenuCloseTimer();
+    if (!popoverEl || !menuOpen) return;
+
+    if (submenuPopoverEl) {
+      submenuPopoverEl.remove();
+      submenuPopoverEl = null;
+    }
+
+    openSubmenuGroup = groupName;
+    for (const trig of Array.from(
+      popoverEl.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-submenu-trigger"]'),
+    )) {
+      const active = trig === triggerRow;
+      trig.classList.toggle('active', active);
+      trig.setAttribute('aria-expanded', String(active));
+    }
+
+    const subPop = doc.createElement('div');
+    subPop.className = 'wb-model-popover wb-model-submenu-popover';
+    subPop.dataset.testid = 'wb-composer-model-submenu';
+    subPop.dataset.submenuGroup = groupName;
+    subPop.setAttribute('role', 'menu');
+    subPop.setAttribute('aria-label', groupName);
+
+    subPop.addEventListener('mouseenter', () => clearSubmenuCloseTimer());
+    subPop.addEventListener('mouseleave', () => scheduleCloseSubmenu(170));
+
+    let activeBtn: HTMLButtonElement | null = null;
+    let firstBtn: HTMLButtonElement | null = null;
+    for (const subOpt of items) {
+      const row = createOptionRow(subOpt, {
+        testid: 'wb-composer-model-suboption',
+        isSub: true,
+      });
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeSubmenu();
+          triggerRow.focus();
+        }
+      });
+      if (!firstBtn) firstBtn = row;
+      if (subOpt.selected) activeBtn = row;
+      subPop.appendChild(row);
+    }
+
+    doc.body.appendChild(subPop);
+    submenuPopoverEl = subPop;
+
+    const popRect = popoverEl.getBoundingClientRect();
+    const trigRect = triggerRow.getBoundingClientRect();
+    const subW = subPop.offsetWidth || 196;
+    const subH = subPop.offsetHeight || Math.max(120, items.length * 48 + 12);
+    const gap = 6;
+    const winW = window.innerWidth || doc.documentElement?.clientWidth || 1280;
+    const winH = window.innerHeight || doc.documentElement?.clientHeight || 800;
+
+    // Prefer opening to the right like Gemini Web; auto-flip left if near the viewport edge.
+    const fitsRight = popRect.right + gap + subW <= winW - 8;
+    const rawLeft = fitsRight ? popRect.right + gap : popRect.left - subW - gap;
+    const left = Math.max(8, Math.min(rawLeft, winW - subW - 8));
+
+    // Align submenu bottom near the trigger row / main popover bottom (like Gemini Web Fig. 3).
+    const anchorBottom = Math.max(trigRect.bottom + 6, popRect.bottom);
+    const rawTop = anchorBottom - subH;
+    const top = Math.max(8, Math.min(rawTop, winH - subH - 8));
+
+    subPop.style.left = `${Math.round(left)}px`;
+    subPop.style.top = `${Math.round(top)}px`;
+    subPop.dataset.side = fitsRight ? 'right' : 'left';
+
+    if (focusActive) {
+      (activeBtn ?? firstBtn)?.focus();
+    }
+  }
+
   function renderPopover(anchorBtn: HTMLButtonElement): void {
+    const previouslyOpenGroup = openSubmenuGroup;
+    closeSubmenu();
     if (popoverEl) {
       popoverEl.remove();
       popoverEl = null;
@@ -103,15 +601,18 @@ export function mountWorkbenchModelPicker(
     pop.dataset.testid = 'wb-composer-model-menu';
     pop.setAttribute('role', 'menu');
 
-    const primaryOptions = snapshot.options.filter((o) => !o.submenuParent);
+    const hierarchical = normalizeModelPickerHierarchy(snapshot.options, snapshot.currentLabel);
+    const primaryOptions = hierarchical.filter((o) => !o.submenuParent);
     const subGroups = new Map<string, ModelPickerOptionInfo[]>();
-    for (const opt of snapshot.options) {
+    for (const opt of hierarchical) {
       if (opt.submenuParent) {
         const list = subGroups.get(opt.submenuParent) ?? [];
         list.push(opt);
         subGroups.set(opt.submenuParent, list);
       }
     }
+
+    let reopenTrigger: { groupName: string; items: ModelPickerOptionInfo[]; el: HTMLButtonElement } | null = null;
 
     if (loading && primaryOptions.length === 0) {
       const hint = doc.createElement('div');
@@ -121,73 +622,97 @@ export function mountWorkbenchModelPicker(
     } else if (primaryOptions.length === 0) {
       const hint = doc.createElement('div');
       hint.className = 'wb-model-popover-empty';
-      hint.textContent = snapshot.currentLabel
-        ? `当前模型：${snapshot.currentLabel}（未检测到更多选项）`
+      const currentDisplay = snapshot.currentLabel
+        ? formatModelDisplayLabel(
+            resolveModelDisplayLabel(
+              snapshot.currentLabel,
+              snapshot.options,
+              desiredSelection?.submenuLabel,
+            ),
+          ) || snapshot.currentLabel
+        : '';
+      hint.textContent = currentDisplay
+        ? `当前模型：${currentDisplay}（未检测到更多选项）`
         : '未检测到左侧模型选择器，请确认已打开 Gemini / AI Studio 页面';
       pop.appendChild(hint);
     } else {
       for (const opt of primaryOptions) {
-        const isCurrent = Boolean(opt.selected);
-        const item = doc.createElement('button');
-        item.type = 'button';
-        item.className = `wb-model-opt ${isCurrent ? 'active' : ''}`.trim();
-        item.dataset.testid = 'wb-composer-model-option';
-        item.setAttribute('role', 'menuitemradio');
-        item.setAttribute('aria-checked', String(isCurrent));
-
-        const topRow = doc.createElement('div');
-        topRow.className = 'wb-model-opt-top';
-        const titleSpan = doc.createElement('span');
-        titleSpan.className = 'wb-model-opt-label';
-        titleSpan.textContent = opt.label;
-        const checkSpan = doc.createElement('span');
-        checkSpan.className = 'wb-model-opt-check';
-        checkSpan.textContent = isCurrent ? '✓' : '';
-        topRow.append(titleSpan, checkSpan);
-        item.appendChild(topRow);
-
-        if (opt.description) {
-          const desc = doc.createElement('div');
-          desc.className = 'wb-model-opt-desc';
-          desc.textContent = opt.description;
-          item.appendChild(desc);
-        }
-
-        item.addEventListener('click', (e) => {
-          e.stopPropagation();
-          triggerSelection(opt);
+        const row = createOptionRow(opt, { testid: 'wb-composer-model-option' });
+        row.addEventListener('mouseenter', () => {
+          if (openSubmenuGroup) {
+            scheduleCloseSubmenu(140);
+          }
         });
-        pop.appendChild(item);
+        pop.appendChild(row);
       }
 
-      // Render submenu sections (e.g. "Thinking level") as compact inline pill rows
-      for (const [groupName, items] of subGroups.entries()) {
+      if (subGroups.size > 0) {
         const divider = doc.createElement('div');
         divider.className = 'wb-model-popover-divider';
         pop.appendChild(divider);
 
-        const groupWrap = doc.createElement('div');
-        groupWrap.className = 'wb-model-sub-group';
-        const groupTitle = doc.createElement('div');
-        groupTitle.className = 'wb-model-sub-title';
-        groupTitle.textContent = groupName;
-        const pillRow = doc.createElement('div');
-        pillRow.className = 'wb-model-sub-pills';
+        for (const [groupName, items] of subGroups.entries()) {
+          const activeSub = items.find((i) => i.selected);
+          const trig = doc.createElement('button');
+          trig.type = 'button';
+          trig.className = 'wb-model-submenu-trigger';
+          trig.dataset.testid = 'wb-composer-model-submenu-trigger';
+          trig.dataset.submenuGroup = groupName;
+          trig.setAttribute('role', 'menuitem');
+          trig.setAttribute('aria-haspopup', 'menu');
+          trig.setAttribute('aria-expanded', 'false');
 
-        for (const subOpt of items) {
-          const pill = doc.createElement('button');
-          pill.type = 'button';
-          pill.className = `wb-model-sub-pill ${subOpt.selected ? 'active' : ''}`.trim();
-          pill.dataset.testid = 'wb-composer-model-suboption';
-          pill.textContent = subOpt.label;
-          pill.addEventListener('click', (e) => {
-            e.stopPropagation();
-            triggerSelection(subOpt);
+          const labelSpan = doc.createElement('span');
+          labelSpan.className = 'wb-model-submenu-trigger-label';
+          labelSpan.textContent = groupName;
+
+          const rightWrap = doc.createElement('span');
+          rightWrap.className = 'wb-model-submenu-trigger-right';
+          if (activeSub) {
+            const valSpan = doc.createElement('span');
+            valSpan.className = 'wb-model-submenu-trigger-value';
+            valSpan.textContent = activeSub.label;
+            rightWrap.appendChild(valSpan);
+          }
+          const arrowSpan = doc.createElement('span');
+          arrowSpan.className = 'wb-model-submenu-arrow';
+          arrowSpan.setAttribute('aria-hidden', 'true');
+          arrowSpan.textContent = '▸';
+          rightWrap.appendChild(arrowSpan);
+
+          trig.append(labelSpan, rightWrap);
+
+          trig.addEventListener('mouseenter', () => {
+            renderSubmenuPopover(groupName, items, trig, false);
           });
-          pillRow.appendChild(pill);
+          trig.addEventListener('mouseleave', () => {
+            scheduleCloseSubmenu(170);
+          });
+          trig.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (openSubmenuGroup === groupName && submenuPopoverEl) {
+              closeSubmenu();
+            } else {
+              renderSubmenuPopover(groupName, items, trig, false);
+            }
+          });
+          trig.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowRight' || e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              renderSubmenuPopover(groupName, items, trig, true);
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              e.stopPropagation();
+              closeSubmenu();
+            }
+          });
+
+          if (previouslyOpenGroup === groupName) {
+            reopenTrigger = { groupName, items, el: trig };
+          }
+          pop.appendChild(trig);
         }
-        groupWrap.append(groupTitle, pillRow);
-        pop.appendChild(groupWrap);
       }
     }
 
@@ -195,12 +720,19 @@ export function mountWorkbenchModelPicker(
     popoverEl = pop;
 
     const r = anchorBtn.getBoundingClientRect();
-    const popW = pop.offsetWidth || 232;
+    const winW = window.innerWidth || doc.documentElement?.clientWidth || 1280;
+    const popW = pop.offsetWidth || 236;
     const popH = pop.offsetHeight || 160;
-    const left = Math.max(8, Math.min(r.right - popW, window.innerWidth - popW - 8));
+    const left = Math.max(8, Math.min(r.right - popW, winW - popW - 8));
     const top = Math.max(8, r.top - popH - 6);
     pop.style.left = `${Math.round(left)}px`;
     pop.style.top = `${Math.round(top)}px`;
+
+    anchorBtn.setAttribute('aria-expanded', 'true');
+
+    if (reopenTrigger) {
+      renderSubmenuPopover(reopenTrigger.groupName, reopenTrigger.items, reopenTrigger.el, false);
+    }
   }
 
   function createModelButton(): HTMLButtonElement {
@@ -208,7 +740,7 @@ export function mountWorkbenchModelPicker(
     btn.type = 'button';
     btn.className = 'wb-btn wb-btn-ghost wb-composer-model-btn';
     btn.dataset.testid = 'wb-composer-model-btn';
-    btn.title = '切换模型（与左侧 Gemini / AI Studio 实时同步）';
+    btn.title = '切换模型（运行中也可随时修改，将在下一轮请求前自动生效）';
 
     const labelSpan = doc.createElement('span');
     labelSpan.className = 'wb-composer-model-label';
@@ -225,27 +757,31 @@ export function mountWorkbenchModelPicker(
         return;
       }
       menuOpen = true;
-      // If we already cached the replicated model list, open immediately without touching left page!
-      if (hasFetchedFullMenu && snapshot.options.some((o) => !o.submenuParent)) {
+      const hasCachedPrimary = snapshot.options.some((o) => !o.submenuParent);
+      // If we already fetched or hydrated the model list, open immediately without blocking on left page!
+      if (hasFetchedFullMenu && hasCachedPrimary) {
         loading = false;
         renderPopover(btn);
         return;
       }
-      loading = true;
+      loading = !hasCachedPrimary;
       renderPopover(btn);
       void controller
         .fetchModelPicker(true)
         .then((fresh) => {
           if (fresh) {
-            mergeSnapshot(fresh);
+            mergeSnapshot(fresh, {
+              preserveCurrentLabel: Boolean(pendingSelection || needsInitialRestore),
+            });
           }
         })
         .catch(() => undefined)
         .finally(() => {
           loading = false;
           syncButtonDom();
-          if (menuOpen && btn.isConnected) {
-            renderPopover(btn);
+          const liveBtn = getLiveModelButton();
+          if (menuOpen && liveBtn) {
+            renderPopover(liveBtn);
           }
         });
     });
@@ -264,11 +800,44 @@ export function mountWorkbenchModelPicker(
     }
 
     const labelSpan = btn.querySelector<HTMLElement>('.wb-composer-model-label');
-    const nextLabel = snapshot.currentLabel || '模型';
-    if (labelSpan && labelSpan.textContent !== nextLabel) {
-      labelSpan.textContent = nextLabel;
+    const nextLabel = snapshot.currentLabel || desiredSelection?.currentLabel || '模型';
+    const activeSubLabel =
+      snapshot.options.find((o) => Boolean(o.submenuParent) && o.selected)?.label ??
+      desiredSelection?.submenuLabel;
+    const parts = resolveModelDisplayLabel(nextLabel, snapshot.options, activeSubLabel);
+    const displayName = parts.modelName || nextLabel;
+    const displayLevel = parts.thinkingLevel;
+    const renderKey = `${displayName}\u0000${displayLevel ?? ''}`;
+    if (labelSpan && labelSpan.dataset.renderedKey !== renderKey) {
+      labelSpan.dataset.renderedKey = renderKey;
+      labelSpan.textContent = '';
+      const nameSpan = doc.createElement('span');
+      nameSpan.className = 'wb-composer-model-name';
+      nameSpan.textContent = displayName;
+      labelSpan.appendChild(nameSpan);
+      if (displayLevel) {
+        labelSpan.appendChild(doc.createTextNode(' '));
+        const levelSpan = doc.createElement('span');
+        levelSpan.className = 'wb-composer-model-level';
+        levelSpan.textContent = displayLevel;
+        labelSpan.appendChild(levelSpan);
+      }
     }
-    btn.classList.toggle('gcb-ux-pending', selecting);
+    btn.classList.toggle('has-thinking-level', Boolean(displayLevel));
+    btn.classList.toggle('gcb-ux-pending', selecting || applyingPending);
+    btn.classList.toggle('has-pending-model', Boolean(pendingSelection));
+    const pendingDisplay = pendingSelection
+      ? formatModelDisplayLabel(
+          resolveModelDisplayLabel(
+            pendingSelection.currentLabel,
+            snapshot.options,
+            pendingSelection.submenuLabel,
+          ),
+        ) || pendingSelection.currentLabel
+      : '';
+    btn.title = pendingSelection
+      ? `已选定「${pendingDisplay}」，将在页面空闲或下一轮请求前自动切换生效`
+      : '切换模型（运行中也可随时修改，将在下一轮请求前自动生效）';
     const expandedStr = String(menuOpen);
     if (btn.getAttribute('aria-expanded') !== expandedStr) {
       btn.setAttribute('aria-expanded', expandedStr);
@@ -279,19 +848,23 @@ export function mountWorkbenchModelPicker(
     if (!menuOpen) return;
     const target = e.target as Node | null;
     if (popoverEl && target && popoverEl.contains(target)) return;
-    const btn = root.querySelector('[data-testid="wb-composer-model-btn"]');
+    if (submenuPopoverEl && target && submenuPopoverEl.contains(target)) return;
+    const btn = getLiveModelButton();
     if (btn && target && btn.contains(target)) return;
     closePopover();
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (menuOpen && e.key === 'Escape') {
-      closePopover();
+    if (!menuOpen || e.key !== 'Escape') return;
+    if (submenuPopoverEl) {
+      closeSubmenu();
+      return;
     }
+    closePopover();
   };
 
   const observer = new MutationObserver(() => {
-    if (!root.querySelector('[data-testid="wb-composer-model-btn"]')) {
+    if (!getLiveModelButton()) {
       syncButtonDom();
     }
   });
@@ -303,25 +876,163 @@ export function mountWorkbenchModelPicker(
 
   return {
     updateSnapshot(next: ModelPickerSnapshot) {
-      mergeSnapshot(next);
+      if (selecting || applyingPending) {
+        if (next.options.length > 0) {
+          mergeSnapshot(next, { preserveCurrentLabel: true });
+        }
+        syncButtonDom();
+        return;
+      }
+      const matchOpts = next.options.length > 0 ? next.options : snapshot.options;
+      const trustOptions = next.options.length > 0;
+      if (pendingSelection) {
+        if (
+          doesModelLabelMatchSelection(next.currentLabel, pendingSelection, matchOpts, {
+            trustOptionSelection: trustOptions,
+          })
+        ) {
+          pendingSelection = null;
+          needsInitialRestore = false;
+          mergeSnapshot(next);
+          const refined = deriveSelectionFromSnapshot(snapshot, desiredSelection);
+          if (refined) {
+            desiredSelection = refined;
+            controller.onSelectionChanged?.(refined, 'page');
+          }
+        } else {
+          if (next.options.length > 0) {
+            mergeSnapshot(next, { preserveCurrentLabel: true });
+          }
+          if (!next.triggerDisabled && !selecting && !applyingPending) {
+            flushPendingSelectionInternal();
+          }
+        }
+      } else if (needsInitialRestore && desiredSelection) {
+        if (
+          doesModelLabelMatchSelection(next.currentLabel, desiredSelection, matchOpts, {
+            trustOptionSelection: trustOptions,
+          })
+        ) {
+          needsInitialRestore = false;
+          mergeSnapshot(next);
+        } else if (!next.triggerDisabled) {
+          pendingSelection = desiredSelection;
+          if (next.options.length > 0) {
+            mergeSnapshot(next, { preserveCurrentLabel: true });
+          }
+          flushPendingSelectionInternal();
+        } else if (next.options.length > 0) {
+          mergeSnapshot(next, { preserveCurrentLabel: true });
+        }
+      } else {
+        const prevLabel = snapshot.currentLabel;
+        mergeSnapshot(next);
+        if (
+          !selecting &&
+          !applyingPending &&
+          next.currentLabel &&
+          next.currentLabel !== prevLabel
+        ) {
+          const derived = deriveSelectionFromSnapshot(snapshot, desiredSelection);
+          if (derived && !selectionsRoughlyEqual(derived, desiredSelection)) {
+            desiredSelection = derived;
+            controller.onSelectionChanged?.(derived, 'page');
+          }
+        }
+      }
       syncButtonDom();
       if (menuOpen) {
-        const btn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
+        const btn = getLiveModelButton();
         if (btn) renderPopover(btn);
       }
     },
-    refreshNow() {
-      // Silently pre-fetch the full menu once on tab bind so the very first click is instant
+    refreshNow(refreshOpts?: { restoreSaved?: boolean }) {
+      if (refreshOpts?.restoreSaved && desiredSelection) {
+        needsInitialRestore = true;
+      }
       const shouldInspectMenu = !hasFetchedFullMenu;
       void controller
         .fetchModelPicker(shouldInspectMenu)
         .then((fresh) => {
-          if (fresh && (fresh.currentLabel || fresh.options.length > 0)) {
+          if (!fresh) return;
+          const optsForMatch = fresh.options.length > 0 ? fresh.options : snapshot.options;
+          const trustFreshOpts = fresh.options.length > 0;
+          if (pendingSelection) {
+            if (
+              doesModelLabelMatchSelection(fresh.currentLabel, pendingSelection, optsForMatch, {
+                trustOptionSelection: trustFreshOpts,
+              })
+            ) {
+              pendingSelection = null;
+              needsInitialRestore = false;
+              mergeSnapshot(fresh);
+            } else {
+              mergeSnapshot(fresh, { preserveCurrentLabel: true });
+              if (!fresh.triggerDisabled) {
+                flushPendingSelectionInternal();
+              }
+            }
+            syncButtonDom();
+            return;
+          }
+
+          if (needsInitialRestore && desiredSelection) {
+            if (
+              doesModelLabelMatchSelection(fresh.currentLabel, desiredSelection, optsForMatch, {
+                trustOptionSelection: trustFreshOpts,
+              })
+            ) {
+              needsInitialRestore = false;
+              mergeSnapshot(fresh);
+              const refined = deriveSelectionFromSnapshot(snapshot, desiredSelection);
+              if (refined) desiredSelection = refined;
+            } else {
+              mergeSnapshot(fresh, { preserveCurrentLabel: true });
+              pendingSelection = desiredSelection;
+              if (!fresh.triggerDisabled) {
+                flushPendingSelectionInternal();
+              }
+            }
+            syncButtonDom();
+            return;
+          }
+
+          if (fresh.currentLabel || fresh.options.length > 0) {
             mergeSnapshot(fresh);
             syncButtonDom();
           }
         })
         .catch(() => undefined);
+    },
+    setPersistedContext(ctx) {
+      const hasIncomingSelection = ctx.selection !== undefined;
+      if (ctx.options && ctx.options.length > 0 && !hasFetchedFullMenu) {
+        snapshot = {
+          currentLabel: snapshot.currentLabel ?? ctx.selection?.currentLabel ?? null,
+          options: normalizeModelPickerHierarchy(
+            ctx.options,
+            snapshot.currentLabel ?? ctx.selection?.currentLabel ?? null,
+            { syncSelectionFromLabel: true },
+          ),
+        };
+      }
+      if (hasIncomingSelection && ctx.selection && !selecting && !pendingSelection) {
+        desiredSelection = ctx.selection;
+        if (!snapshot.currentLabel || ctx.restoreOnNextSync) {
+          applyOptimisticSelectionToSnapshot(ctx.selection);
+        }
+        if (ctx.restoreOnNextSync) {
+          needsInitialRestore = true;
+        }
+      }
+      syncButtonDom();
+      if (menuOpen) {
+        const btn = getLiveModelButton();
+        if (btn) renderPopover(btn);
+      }
+    },
+    flushPendingSelection() {
+      flushPendingSelectionInternal();
     },
     dispose() {
       closePopover();

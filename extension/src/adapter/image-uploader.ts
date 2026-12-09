@@ -6,7 +6,57 @@ import { GEMINI_SELECTORS, isInsideGcbUi, queryFirstVisible } from './selectors'
 export interface AttachImagesResult {
   attachedCount: number;
   method: 'paste' | 'file-input' | 'drop';
+  previewCount?: number;
+  previewDelta?: number;
 }
+
+export interface AttachImagesOptions {
+  /** Avoid stealing keyboard focus from the Workbench iframe when prewarming in background. */
+  preserveFocus?: boolean;
+  /** Max milliseconds to wait for Gemini / AI Studio upload spinner to settle. */
+  uploadSettleTimeoutMs?: number;
+}
+
+export interface InspectAttachedImagesResult {
+  previewCount: number;
+  busy: boolean;
+}
+
+export interface RemoveAttachedImagesOptions {
+  removeAll?: boolean;
+  names?: string[];
+  indices?: number[];
+  count?: number;
+  preserveFocus?: boolean;
+}
+
+export interface RemoveAttachedImagesResult {
+  removedCount: number;
+  remainingCount: number;
+}
+
+const PREVIEW_CHIP_CONTAINER_SELECTOR =
+  'uploader-file-preview, file-preview-chip, ms-image-preview, [data-test-id*="image-preview"], [data-test-id*="file-preview"], .file-preview-container';
+
+const PREVIEW_REMOVE_BUTTON_SELECTORS = [
+  'button[aria-label*="remove" i]',
+  'button[aria-label*="delete" i]',
+  'button[aria-label*="cancel" i]',
+  'button[aria-label*="close" i]',
+  'button[aria-label*="discard" i]',
+  'button[aria-label*="移除"]',
+  'button[aria-label*="删除"]',
+  'button[aria-label*="刪除"]',
+  'button[aria-label*="取消"]',
+  'button[aria-label*="关闭"]',
+  'button[aria-label*="關閉"]',
+  'button[data-test-id*="cancel" i]',
+  'button[data-test-id*="remove" i]',
+  'button[data-test-id*="delete" i]',
+  'button[data-test-id*="close" i]',
+  'button.cancel-button',
+  'button.remove-button',
+];
 
 const PREVIEW_SELECTORS = [
   'uploader-file-preview',
@@ -78,7 +128,8 @@ function countImagePreviews(doc: Document): number {
       }
     }
   }
-  return seen.size;
+  const all = Array.from(seen);
+  return all.filter((el) => !all.some((other) => other !== el && other.contains(el))).length;
 }
 
 function isUploadBusy(doc: Document): boolean {
@@ -149,7 +200,33 @@ function findPageFileInput(doc: Document, composerEl: HTMLElement | null): HTMLI
   );
 }
 
-function dispatchPasteWithFiles(target: HTMLElement, files: File[]): boolean {
+function captureFocusTarget(doc: Document): HTMLElement | null {
+  const active = doc.activeElement as HTMLElement | null;
+  if (!active || active === doc.body || active === doc.documentElement) {
+    return null;
+  }
+  const shadowActive = (active.shadowRoot?.activeElement as HTMLElement | null) ?? null;
+  return shadowActive ?? active;
+}
+
+function restoreFocusTarget(target: HTMLElement | null): void {
+  if (!target || !target.isConnected) return;
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    try {
+      target.focus();
+    } catch {
+      // Ignore focus restore errors
+    }
+  }
+}
+
+function dispatchPasteWithFiles(
+  target: HTMLElement,
+  files: File[],
+  opts?: { focusTarget?: boolean },
+): boolean {
   const dt = buildDataTransfer(files);
   let evt: Event;
   if (typeof ClipboardEvent === 'function') {
@@ -175,7 +252,13 @@ function dispatchPasteWithFiles(target: HTMLElement, files: File[]): boolean {
       // Ignore if non-configurable
     }
   }
-  target.focus();
+  if (opts?.focusTarget !== false) {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+  }
   return !target.dispatchEvent(evt);
 }
 
@@ -208,59 +291,251 @@ function dispatchDropWithFiles(target: HTMLElement, files: File[]): void {
   target.dispatchEvent(evt);
 }
 
+function collectPreviewChipContainers(doc: Document, composerEl: HTMLElement | null): HTMLElement[] {
+  const scope =
+    composerEl?.closest('input-area-v2, .input-area-container, ms-prompt-box, form, footer') ??
+    doc;
+  const findInScope = (root: ParentNode): HTMLElement[] => {
+    const raw = Array.from(root.querySelectorAll<HTMLElement>(PREVIEW_CHIP_CONTAINER_SELECTOR))
+      .filter((el) => !isInsideGcbUi(el));
+    // Keep top-most matching chip elements so nested containers aren't double-counted
+    return raw.filter((el) => !raw.some((other) => other !== el && other.contains(el)));
+  };
+  const scoped = findInScope(scope);
+  if (scoped.length > 0 || scope === doc) {
+    return scoped;
+  }
+  return findInScope(doc);
+}
+
+function findRemoveButtonInChip(chip: HTMLElement): HTMLButtonElement | null {
+  for (const sel of PREVIEW_REMOVE_BUTTON_SELECTORS) {
+    const btn = chip.querySelector<HTMLButtonElement>(sel);
+    if (btn && !btn.disabled && !isInsideGcbUi(btn)) {
+      return btn;
+    }
+  }
+  const buttons = Array.from(chip.querySelectorAll<HTMLButtonElement>('button')).filter(
+    (b) => !b.disabled && !isInsideGcbUi(b),
+  );
+  if (buttons.length === 1) {
+    return buttons[0]!;
+  }
+  return (
+    buttons.find((b) => {
+      const label = `${b.getAttribute('aria-label') ?? ''} ${b.getAttribute('title') ?? ''} ${b.textContent ?? ''}`;
+      return /remove|delete|cancel|close|×|✕|移除|删除|刪除|取消|关闭|關閉/i.test(label);
+    }) ?? null
+  );
+}
+
+function chipMatchesImageName(chip: HTMLElement, name: string): boolean {
+  const normalized = name.trim().toLowerCase();
+  if (!normalized) return false;
+  const candidates: string[] = [
+    chip.getAttribute('aria-label') ?? '',
+    chip.getAttribute('title') ?? '',
+    chip.textContent ?? '',
+  ];
+  for (const el of Array.from(chip.querySelectorAll('img, [aria-label], [title]'))) {
+    candidates.push(
+      el.getAttribute('alt') ?? '',
+      el.getAttribute('aria-label') ?? '',
+      el.getAttribute('title') ?? '',
+    );
+  }
+  return candidates.some((text) => text.toLowerCase().includes(normalized));
+}
+
+export async function inspectAttachedImagesInPageComposer(
+  doc: Document,
+  waitForSettleMs = 0,
+): Promise<InspectAttachedImagesResult> {
+  if (waitForSettleMs > 0 && isUploadBusy(doc)) {
+    await waitForUploadSettle(doc, waitForSettleMs);
+  }
+  return {
+    previewCount: countImagePreviews(doc),
+    busy: isUploadBusy(doc),
+  };
+}
+
+export async function removeImagesFromPageComposer(
+  doc: Document,
+  platform: WebModelPlatform,
+  opts?: RemoveAttachedImagesOptions,
+): Promise<RemoveAttachedImagesResult> {
+  const preserveFocus = Boolean(opts?.preserveFocus);
+  const previousFocus = preserveFocus ? captureFocusTarget(doc) : null;
+  const composerEl = findPageComposerInput(doc, platform);
+  let removedCount = 0;
+
+  try {
+    if (opts?.removeAll) {
+      for (let pass = 0; pass < 16; pass += 1) {
+        const chips = collectPreviewChipContainers(doc, composerEl);
+        if (chips.length === 0) break;
+        let removedInPass = 0;
+        for (const chip of [...chips].reverse()) {
+          const btn = findRemoveButtonInChip(chip);
+          if (btn) {
+            btn.click();
+            removedCount += 1;
+            removedInPass += 1;
+          }
+        }
+        if (removedInPass === 0) break;
+        await sleep(30);
+      }
+      return {
+        removedCount,
+        remainingCount: countImagePreviews(doc),
+      };
+    }
+
+    const chips = collectPreviewChipContainers(doc, composerEl);
+    const targets = new Set<HTMLElement>();
+
+    if (opts?.names && opts.names.length > 0) {
+      for (const name of opts.names) {
+        const matched = chips.find((chip) => !targets.has(chip) && chipMatchesImageName(chip, name));
+        if (matched) targets.add(matched);
+      }
+    }
+
+    if (targets.size === 0 && opts?.indices && opts.indices.length > 0) {
+      const sortedIndices = [...opts.indices].sort((a, b) => b - a);
+      for (const idx of sortedIndices) {
+        if (idx >= 0 && idx < chips.length) {
+          targets.add(chips[idx]!);
+        }
+      }
+    }
+
+    if (targets.size === 0 && typeof opts?.count === 'number' && opts.count > 0) {
+      for (const chip of chips.slice(-opts.count)) {
+        targets.add(chip);
+      }
+    }
+
+    for (const chip of [...targets].reverse()) {
+      const btn = findRemoveButtonInChip(chip);
+      if (btn) {
+        btn.click();
+        removedCount += 1;
+        await sleep(20);
+      }
+    }
+  } finally {
+    if (preserveFocus) {
+      restoreFocusTarget(previousFocus);
+    }
+  }
+
+  return {
+    removedCount,
+    remainingCount: countImagePreviews(doc),
+  };
+}
+
 export async function attachImagesToPageComposer(
   doc: Document,
   platform: WebModelPlatform,
   images: ComposerImageAttachment[],
+  opts?: AttachImagesOptions,
 ): Promise<AttachImagesResult> {
   if (!images || images.length === 0) {
     return { attachedCount: 0, method: 'paste' };
   }
 
+  const preserveFocus = Boolean(opts?.preserveFocus);
+  const settleTimeoutMs = opts?.uploadSettleTimeoutMs ?? 3000;
+  const previousFocus = preserveFocus ? captureFocusTarget(doc) : null;
   const files = images.map(dataUrlToFile);
   const composerEl = findPageComposerInput(doc, platform);
   const baselinePreviews = countImagePreviews(doc);
 
-  // Strategy 1: Native paste into Gemini / AI Studio composer
-  if (composerEl) {
-    const pasteHandled = dispatchPasteWithFiles(composerEl, files);
-    const previewAppeared = await waitForPreviewIncrease(doc, baselinePreviews, 480);
-    if (previewAppeared || pasteHandled) {
-      await waitForUploadSettle(doc);
-      return { attachedCount: files.length, method: 'paste' };
-    }
-  }
-
-  // Strategy 2: Native <input type="file"> fallback
-  const fileInput = findPageFileInput(doc, composerEl);
-  if (fileInput) {
-    const dt = buildDataTransfer(files);
-    try {
-      Object.defineProperty(fileInput, 'files', {
-        value: dt.files,
-        configurable: true,
+  try {
+    // Strategy 1: Native paste into Gemini / AI Studio composer
+    if (composerEl) {
+      // When prewarming in the background, dispatch paste without stealing focus first.
+      const pasteHandled = dispatchPasteWithFiles(composerEl, files, {
+        focusTarget: !preserveFocus,
       });
-    } catch {
-      try {
-        fileInput.files = (dt as DataTransfer).files;
-      } catch {
-        // Ignore readonly assignment errors in older environments
+      let previewAppeared = await waitForPreviewIncrease(doc, baselinePreviews, 480);
+      if (!previewAppeared && !pasteHandled && preserveFocus) {
+        // Fallback: briefly focus composer if the page ignores unfocused paste events
+        const retryHandled = dispatchPasteWithFiles(composerEl, files, { focusTarget: true });
+        previewAppeared = await waitForPreviewIncrease(doc, baselinePreviews, 480);
+        if (previewAppeared || retryHandled) {
+          await waitForUploadSettle(doc, settleTimeoutMs);
+          const finalPreviews = countImagePreviews(doc);
+          return {
+            attachedCount: files.length,
+            method: 'paste',
+            previewCount: finalPreviews,
+            previewDelta: Math.max(0, finalPreviews - baselinePreviews),
+          };
+        }
+      } else if (previewAppeared || pasteHandled) {
+        await waitForUploadSettle(doc, settleTimeoutMs);
+        const finalPreviews = countImagePreviews(doc);
+        return {
+          attachedCount: files.length,
+          method: 'paste',
+          previewCount: finalPreviews,
+          previewDelta: Math.max(0, finalPreviews - baselinePreviews),
+        };
       }
     }
-    fileInput.dispatchEvent(new Event('input', { bubbles: true }));
-    fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-    await waitForPreviewIncrease(doc, baselinePreviews, 480);
-    await waitForUploadSettle(doc);
-    return { attachedCount: files.length, method: 'file-input' };
-  }
 
-  // Strategy 3: Drag & drop onto composer container
-  const dropTarget =
-    composerEl?.closest<HTMLElement>('input-area-v2, .input-area-container, ms-prompt-box') ??
-    composerEl ??
-    doc.body;
-  dispatchDropWithFiles(dropTarget, files);
-  await waitForPreviewIncrease(doc, baselinePreviews, 480);
-  await waitForUploadSettle(doc);
-  return { attachedCount: files.length, method: 'drop' };
+    // Strategy 2: Native <input type="file"> fallback
+    const fileInput = findPageFileInput(doc, composerEl);
+    if (fileInput) {
+      const dt = buildDataTransfer(files);
+      try {
+        Object.defineProperty(fileInput, 'files', {
+          value: dt.files,
+          configurable: true,
+        });
+      } catch {
+        try {
+          fileInput.files = (dt as DataTransfer).files;
+        } catch {
+          // Ignore readonly assignment errors in older environments
+        }
+      }
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      await waitForPreviewIncrease(doc, baselinePreviews, 480);
+      await waitForUploadSettle(doc, settleTimeoutMs);
+      const finalPreviews = countImagePreviews(doc);
+      return {
+        attachedCount: files.length,
+        method: 'file-input',
+        previewCount: finalPreviews,
+        previewDelta: Math.max(0, finalPreviews - baselinePreviews),
+      };
+    }
+
+    // Strategy 3: Drag & drop onto composer container
+    const dropTarget =
+      composerEl?.closest<HTMLElement>('input-area-v2, .input-area-container, ms-prompt-box') ??
+      composerEl ??
+      doc.body;
+    dispatchDropWithFiles(dropTarget, files);
+    await waitForPreviewIncrease(doc, baselinePreviews, 480);
+    await waitForUploadSettle(doc, settleTimeoutMs);
+    const finalPreviews = countImagePreviews(doc);
+    return {
+      attachedCount: files.length,
+      method: 'drop',
+      previewCount: finalPreviews,
+      previewDelta: Math.max(0, finalPreviews - baselinePreviews),
+    };
+  } finally {
+    if (preserveFocus) {
+      restoreFocusTarget(previousFocus);
+    }
+  }
 }

@@ -1,3 +1,5 @@
+import { isLikelyCompletedProseWithoutDone } from '../protocol/drift-detector';
+import { isLikelyModelRefusal, isTransientCapabilityDisclaimer } from '../protocol/prompt';
 import {
   ChatMessage,
   SubagentSummaryRecord,
@@ -10,7 +12,8 @@ export interface CanContinueConversationParams {
   checkpoint: Pick<TaskCheckpoint, 'state' | 'platform' | 'binding'> | null | undefined;
   isActiveRun: boolean;
   hasContinueHandler: boolean;
-  selectedWorkspaceId: string | null | undefined;
+  /** Kept for caller compatibility; an existing bound conversation always stays on its own workspace. */
+  selectedWorkspaceId?: string | null | undefined;
   activeTab:
     | {
         tabId: number;
@@ -23,33 +26,49 @@ export interface CanContinueConversationParams {
 }
 
 /**
- * Determines whether submitting in the Workbench composer should continue the active checkpoint
- * instead of starting a brand-new `R1` session:
+ * Checks whether a checkpoint belongs to the exact conversation currently open in a model tab:
  * - For persisted conversations (`conversationKey !== 'conv:new'`), matches by `(platform, conversationKey)`
  *   even across reopened tabs / browser restarts (different `tabId` / `documentId`).
  * - For unsaved new-chat pages (`conv:new`), requires identical `tabId` and `documentId`.
  */
-export function canContinueConversationThread(params: CanContinueConversationParams): boolean {
-  const { checkpoint: cp, isActiveRun, hasContinueHandler, selectedWorkspaceId, activeTab } = params;
-  if (!cp || isActiveRun || !hasContinueHandler) return false;
-  if (cp.state !== 'COMPLETED' && cp.state !== 'PAUSED') return false;
-  if (
-    selectedWorkspaceId &&
-    cp.binding.workspaceId &&
-    cp.binding.workspaceId !== selectedWorkspaceId
-  ) {
-    return false;
-  }
-  if (!activeTab) return false;
+export function isCheckpointMatchingTabConversation(
+  cp: Pick<TaskCheckpoint, 'platform' | 'binding'> | null | undefined,
+  activeTab:
+    | {
+        tabId: number;
+        platform?: WebModelPlatform;
+        conversationKey: string;
+        documentId?: string;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!cp || !activeTab) return false;
   const activePlatform = activeTab.platform ?? 'gemini';
   if ((cp.platform ?? 'gemini') !== activePlatform) return false;
   if (cp.binding.conversationKey !== 'conv:new') {
     return activeTab.conversationKey === cp.binding.conversationKey;
   }
   return (
+    activeTab.conversationKey === 'conv:new' &&
     activeTab.tabId === cp.binding.tabId &&
+    Boolean(activeTab.documentId) &&
     activeTab.documentId === cp.binding.documentId
   );
+}
+
+/**
+ * Determines whether submitting in the Workbench composer should continue the active checkpoint
+ * instead of starting a brand-new `R1` session.
+ *
+ * Importantly, changing the selected default workspace (e.g. clicking another project folder)
+ * must NOT disqualify an already-bound conversation from continuing on its own project workspace.
+ */
+export function canContinueConversationThread(params: CanContinueConversationParams): boolean {
+  const { checkpoint: cp, isActiveRun, hasContinueHandler, activeTab } = params;
+  if (!cp || isActiveRun || !hasContinueHandler) return false;
+  if (cp.state !== 'COMPLETED' && cp.state !== 'PAUSED') return false;
+  return isCheckpointMatchingTabConversation(cp, activeTab);
 }
 
 export interface ChatProcessSummary {
@@ -83,7 +102,7 @@ function isTriggeringUserMessage(msg: ChatMessage): boolean {
   return msg.role === 'user' && msg.parts.some((p) => p.kind === 'text');
 }
 
-function isWalkthroughMessage(msg: ChatMessage): boolean {
+function isWalkthroughMessage(msg: Pick<ChatMessage, 'role' | 'parts'>): boolean {
   return msg.role === 'assistant' && msg.parts.some((p) => p.kind === 'walkthrough');
 }
 
@@ -95,10 +114,111 @@ function getMessagePlainText(msg: ChatMessage): string {
     .join('\n\n');
 }
 
-function hasToolParts(msg: ChatMessage): boolean {
+function hasToolParts(msg: Pick<ChatMessage, 'parts'>): boolean {
   return msg.parts.some(
     (p) => p.kind === 'tool_chain' || p.kind === 'tool_card' || p.kind === 'subagent_group',
   );
+}
+
+export type CollapsedAssistantReplyCategory = 'capability_refusal' | 'protocol_drift';
+
+export interface CollapsedAssistantReplyInfo {
+  category: CollapsedAssistantReplyCategory;
+  tone: 'muted' | 'warn';
+  label: string;
+  detail: string;
+  caption: string;
+  tooltip: string;
+}
+
+/**
+ * Returns true when drift-preserved assistant prose looks like a substantive report or completed
+ * summary that should stay expanded rather than collapsing into a compact retry row.
+ */
+export function isSubstantiveDriftReport(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (isLikelyModelRefusal(trimmed) || isTransientCapabilityDisclaimer(trimmed)) {
+    return false;
+  }
+  if (trimmed.length >= 180) return true;
+  if (
+    trimmed.length >= 120 &&
+    (/(?:^|\n)#{1,4}\s+\S/.test(trimmed) ||
+      /(?:^|\n)(?:[-*]|\d+\.)\s+\S/.test(trimmed) ||
+      trimmed.includes('```'))
+  ) {
+    return true;
+  }
+  return isLikelyCompletedProseWithoutDone(trimmed);
+}
+
+/**
+ * Classifies noisy assistant replies (false-positive capability disclaimers/refusals or
+ * non-substantive protocol-drift turns) so the Workbench folds them into a quiet one-line
+ * disclosure by default while preserving full verbatim text on click.
+ */
+export function classifyCollapsedAssistantReply(
+  msg: Pick<ChatMessage, 'id' | 'role' | 'round' | 'parts' | 'isDriftRecoveryProse'>,
+  cleanText: string,
+  options?: { isRecovered?: boolean },
+): CollapsedAssistantReplyInfo | null {
+  if (msg.role !== 'assistant') return null;
+  const trimmed = cleanText.trim();
+  if (!trimmed) return null;
+  if (hasToolParts(msg) || isWalkthroughMessage(msg)) {
+    return null;
+  }
+
+  const isRecovered = options?.isRecovered ?? true;
+  const roundPrefix = msg.round > 0 ? `第 ${msg.round} 轮 · ` : '';
+
+  if (isLikelyModelRefusal(trimmed) || isTransientCapabilityDisclaimer(trimmed)) {
+    if (isRecovered) {
+      return {
+        category: 'capability_refusal',
+        tone: 'muted',
+        label: '已折起异常回复',
+        detail: '模型误报能力限制 · 已自动重试',
+        caption: `${roundPrefix}模型短暂返回能力限制提示，未执行本地工具，已自动发送协议提醒重试`,
+        tooltip: `${roundPrefix}已折起模型能力限制误报（点击展开原文）`,
+      };
+    }
+    return {
+      category: 'capability_refusal',
+      tone: 'warn',
+      label: '模型能力限制回复',
+      detail: '已折叠，点击查看原文',
+      caption: `${roundPrefix}未包含有效 GCB 工具代码块，当前已暂停或等待处理`,
+      tooltip: `${roundPrefix}模型能力限制回复（点击展开原文）`,
+    };
+  }
+
+  if (msg.isDriftRecoveryProse && !isSubstantiveDriftReport(trimmed)) {
+    const isSchemaErr = msg.id.startsWith('msg-err-');
+    if (isRecovered) {
+      const detail = isSchemaErr ? '协议格式校验重试' : '未附带工具块的中间回复';
+      return {
+        category: 'protocol_drift',
+        tone: 'muted',
+        label: '已自动自愈',
+        detail,
+        caption: `${roundPrefix}未执行本地工具，已自动发送协议提醒继续`,
+        tooltip: `${roundPrefix}${detail}（点击展开原文）`,
+      };
+    }
+    const label = isSchemaErr ? '协议校验异常回复' : '未附带工具块的回复';
+    return {
+      category: 'protocol_drift',
+      tone: 'warn',
+      label,
+      detail: '已折叠，点击查看原文',
+      caption: `${roundPrefix}未包含有效 GCB 工具代码块，当前待确认或已暂停`,
+      tooltip: `${roundPrefix}${label}（点击展开原文）`,
+    };
+  }
+
+  return null;
 }
 
 function isReportWithoutTools(msg: ChatMessage): boolean {
@@ -122,6 +242,9 @@ function shouldPromotePrecedingReportToFinal(
   if (doneMsg.round - candidate.round > 1) return false;
 
   const candidateText = getMessagePlainText(candidate);
+  if (isLikelyModelRefusal(candidateText) || isTransientCapabilityDisclaimer(candidateText)) {
+    return false;
+  }
   const doneText = getMessagePlainText(doneMsg);
   if (candidate.isDriftRecoveryProse) {
     return candidateText.length >= 120 || RECEIPT_REFERENCE_RE.test(doneText);
@@ -398,6 +521,14 @@ export type ProcessNarrativeUnit =
       round: number;
     }
   | {
+      kind: 'collapsed_reply';
+      key: string;
+      round: number;
+      timestampMs: number;
+      text: string;
+      info: CollapsedAssistantReplyInfo;
+    }
+  | {
       kind: 'steering';
       key: string;
       text: string;
@@ -482,6 +613,18 @@ export function buildProcessNarrativeUnits(
         const clean = sanitizeText(part.text).trim();
         if (!clean) continue;
         flushActivities();
+        const collapsed = classifyCollapsedAssistantReply(msg, clean, { isRecovered: true });
+        if (collapsed) {
+          units.push({
+            kind: 'collapsed_reply',
+            key: `${msg.id}-drift-${pIdx}`,
+            round: msg.round,
+            timestampMs: msg.timestampMs,
+            text: clean,
+            info: collapsed,
+          });
+          continue;
+        }
         units.push({
           kind: 'commentary',
           key: `${msg.id}-text-${pIdx}`,

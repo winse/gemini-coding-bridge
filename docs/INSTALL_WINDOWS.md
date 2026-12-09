@@ -16,35 +16,28 @@ npm run build
 
 构建完成后，扩展目录位于 `extension/.output/chrome-mv3/`（包含侧边栏 `sidepanel.html` 与一站式初始化注册页 `setup.html`）。
 
-### 1.2 构建 Rust Native Host
+### 1.2 构建 Rust Native Host 与桌面初始化工具
 
 ```powershell
 cd host
-cargo build --release
+cargo build --release --bin gcb-host --bin gcb-setup
 ```
 
-编译产物位于 `host/target/release/gcb-host.exe`（单文件原生程序，自带 `register` / `doctor` / `unregister` 初始化子命令与 `stdio` Native Messaging 守护模式）。
+编译产物：
+- `host/target/release/gcb-setup.exe`：Rust 原生桌面初始化与一键绑定工具（Win32 GUI，无需 PowerShell 或终端命令）。
+- `host/target/release/gcb-host.exe`：`stdio` Native Messaging 本地守护进程（同时自带 `register` / `doctor` / `unregister` CLI 子命令）。
 
-## 2. 推荐方式一：浏览器内置「一站式初始化配置台」（`setup.html`）
+## 2. 推荐方式：Rust 原生桌面初始化工具（`gcb-setup.exe`）一键绑定
 
-1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 选择 `extension/.output/chrome-mv3`。
-2. 首次安装加载后，浏览器会自动弹出 **Gemini Coding Bridge · 一站式初始化配置台**（也可随时在侧边栏顶部点击 **初始化向导** 打开）。
-3. 在同一页面内集中核对并填写全部初始化项：
-   - **准备工作状态核对**：自动展示浏览器 MV3 内核、`stdio` 零监听端口模型与 HKCU 免管理员权限状态。
-   - **1. Chrome 扩展固定 ID**：自动读取并回填当前运行的 32 位小写扩展 ID（`a-p`，严格拦截通配符 `*`）。
-   - **2. 本地 `gcb-host.exe` 路径**：支持一键切换 `.\host\target\release\gcb-host.exe` 编译目录或 `%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe` 默认安装目录。
-   - **3. 初始授权本地项目路径（选填）**：填写后可在注册 Native Host 的同时一步将该目录加入工作区白名单。
-   - **4. 默认安全权限模式与策略**：选择 `Ask` / `Edit（推荐）` / `Agent` 模式、预批准命令签名、`autoSend` 开关与云端传输知情确认。
-4. 点击右侧 **复制当前初始化指令**（或下载 `gcb-init-setup.ps1`），在 PowerShell 中粘贴回车即可自动复制二进制、生成 `com.geminicoding.bridge.json`、写入 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.geminicoding.bridge` 并执行 `doctor` 自检。
-5. 回到同一配置页点击 **1. 检测 Host 握手**，顶部 4 枚状态徽章（`1. 扩展已就绪` → `2. 参数已填妥` → `3. Host 已握手` → `4. 项目已授权`）全部变绿后，点击右上角 **保存并打开 Gemini 网页端 →** 即可开始使用。
+无需拷贝或执行任何 PowerShell / CLI 命令，两步即可完成全部初始化：
 
-## 3. 推荐方式二：Windows 桌面端单窗口图形配置器（`Launch-Setup.cmd`）
-
-如果希望直接在 Windows 桌面原生窗口中完成配置：
-
-1. 双击运行 `installer\windows\Launch-Setup.cmd`（内部以 STA 模式启动 `Setup-GUI.ps1` WinForms 单窗口配置器）。
-2. 在窗口内点击 **粘贴剪贴板** 填入 32 位 Chrome 扩展 ID，按需浏览选择 `gcb-host.exe` 与初始授权项目文件夹。
-3. 点击 **一键安装、写入 HKCU 注册表并自检**，下方日志框会即时展示 `register` 与 `doctor` JSON 诊断结果。
+1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，加载 `extension/.output/chrome-mv3`。
+2. 打开扩展侧边栏右上角 **设置** 管理面板（或首次安装自动弹出的绑定页），在 **Chrome 扩展固定 ID** 栏点击 **复制 ID**。
+3. 双击运行 `host\target\release\gcb-setup.exe`（或 `installer\windows\Launch-Setup.cmd`）：
+   - 点击 **粘贴剪贴板** 填入 32 位扩展 ID（程序自动校验格式并检测本地 `gcb-host.exe`）。
+   - 可选浏览选择一个初始本地项目目录。
+   - 点击 **一键绑定并初始化**，自动完成二进制同步部署、写入 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
+4. 回到 Chrome 扩展侧边栏 **设置** 管理面板即可查看本地 Host 握手元数据，并随时授权或撤销本地项目目录。
 
 ## 4. 命令行自注册与诊断（CLI / Inno Setup）
 

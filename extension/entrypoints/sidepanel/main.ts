@@ -1,8 +1,10 @@
 import {
   BridgeDashboardState,
+  LiveTaskSummary,
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
+import { FileLockDecisionAction, ResolveFileLockResult } from '../../src/agent/file-lock';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import { mountSidePanelApp } from './ui';
 
@@ -20,9 +22,13 @@ function bootstrap(): void {
   const root = document.getElementById('app');
   if (!root) return;
 
+  const detectedExtensionId =
+    (typeof chrome !== 'undefined' && chrome.runtime?.id) || '';
+
   const app = enhanceUiResponsiveness(
     root,
     mountSidePanelApp(root, {
+    extensionId: detectedExtensionId,
     async openSetupPage() {
       await sendUiAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
     },
@@ -31,6 +37,17 @@ function bootstrap(): void {
     },
     async openWorkbenchPage() {
       await sendUiAction({ channel: 'gcb:ui-action', action: 'openWorkbenchPage' });
+    },
+    async switchTask(task: LiveTaskSummary) {
+      const r = await sendUiAction({
+        channel: 'gcb:ui-action',
+        action: 'switchConversation',
+        platform: task.platform,
+        conversationKey: task.conversationKey,
+        route: task.route,
+        sessionTabId: task.tabId,
+      });
+      if (r.state) app.updateState(r.state);
     },
     async checkConnection() {
       const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'checkConnection' });
@@ -94,6 +111,19 @@ function bootstrap(): void {
         decision,
       });
       if (r.state) app.updateState(r.state);
+    },
+    async resolveFileLock(decision: FileLockDecisionAction) {
+      const r = await sendUiAction<{
+        ok: boolean;
+        result?: ResolveFileLockResult;
+        state?: BridgeDashboardState;
+      }>({
+        channel: 'gcb:ui-action',
+        action: 'resolveFileLock',
+        decision,
+      });
+      if (r.state) app.updateState(r.state);
+      return r.result;
     },
     async pause() {
       const r = await sendUiAction({ channel: 'gcb:ui-action', action: 'pause' });

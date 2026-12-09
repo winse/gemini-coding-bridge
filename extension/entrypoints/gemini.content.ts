@@ -5,13 +5,27 @@ import {
   isInsideGcbUi,
   readConversationTranscript,
 } from '../src/adapter';
-import { attachImagesToPageComposer } from '../src/adapter/image-uploader';
+import {
+  attachImagesToPageComposer,
+  inspectAttachedImagesInPageComposer,
+  removeImagesFromPageComposer,
+} from '../src/adapter/image-uploader';
 import { editUserTurnInPage } from '../src/adapter/turn-editor';
 import {
+  ensureModelSelectionApplied,
   inspectModelPickerWithMenu,
   readModelPickerSnapshot,
   selectModelPickerOption,
 } from '../src/adapter/model-picker';
+import {
+  performNativeSidebarAction,
+  readActiveConversationTitle,
+  readSidebarConversations,
+} from '../src/adapter/sidebar-conversations';
+import {
+  isLiveModelPageSupported,
+  watchSupportedModelPage,
+} from '../src/adapter/supported-pages';
 import {
   findNewChatTriggerElement,
   mountConversationNavigationGuard,
@@ -35,7 +49,11 @@ export default defineContentScript({
     }
 
     const adapter = new DomGeminiAdapter();
-    const inPageWorkbench = mountInPageWorkbenchHost({ platform: 'gemini' });
+    const initialPageSupported = isLiveModelPageSupported('gemini', window.location.href, document);
+    const inPageWorkbench = mountInPageWorkbenchHost({
+      platform: 'gemini',
+      initialPageSupported,
+    });
     const navGuard = mountConversationNavigationGuard({
       platform: 'gemini',
       onConfirmLeave(target) {
@@ -49,10 +67,20 @@ export default defineContentScript({
     });
 
     let lastReportedModelLabel: string | null = null;
-    const emitModelPickerIfChanged = () => {
-      const mp = readModelPickerSnapshot(document, 'gemini');
-      if (mp.currentLabel && mp.currentLabel !== lastReportedModelLabel) {
+    let lastReportedModelDisabled: boolean | undefined = undefined;
+    const reportModelPickerSnapshot = (
+      mp: ReturnType<typeof readModelPickerSnapshot>,
+      force = false,
+    ) => {
+      if (!mp.currentLabel) return;
+      const disabled = Boolean(mp.triggerDisabled);
+      if (
+        force ||
+        mp.currentLabel !== lastReportedModelLabel ||
+        disabled !== lastReportedModelDisabled
+      ) {
         lastReportedModelLabel = mp.currentLabel;
+        lastReportedModelDisabled = disabled;
         const mMsg: ModelPickerChangedMessage = {
           channel: 'gcb:model-picker-changed',
           modelPicker: mp,
@@ -60,6 +88,21 @@ export default defineContentScript({
         chrome.runtime.sendMessage(mMsg).catch(() => {});
       }
     };
+    const emitModelPickerIfChanged = () => {
+      if (!inPageWorkbench.isPageSupported()) return;
+      reportModelPickerSnapshot(readModelPickerSnapshot(document, 'gemini'));
+    };
+    const pageSupport = watchSupportedModelPage({
+      platform: 'gemini',
+      onChange(supported) {
+        inPageWorkbench.setPageSupported(supported);
+        if (!supported) {
+          navGuard.updateState({ active: false });
+        } else {
+          emitModelPickerIfChanged();
+        }
+      },
+    });
     setInterval(emitModelPickerIfChanged, 1200);
     setTimeout(emitModelPickerIfChanged, 400);
 
@@ -95,7 +138,44 @@ export default defineContentScript({
           try {
             if (msg.cmd === 'snapshot') {
               const snapshot = await adapter.snapshot();
-              sendResponse({ ok: true, snapshot });
+              const conversationTitle = readActiveConversationTitle(
+                document,
+                'gemini',
+                window.location.href,
+              );
+              sendResponse({
+                ok: true,
+                snapshot: conversationTitle ? { ...snapshot, conversationTitle } : snapshot,
+              });
+            } else if (msg.cmd === 'getSidebarConversations') {
+              const conversations = readSidebarConversations(
+                document,
+                'gemini',
+                window.location.href,
+              );
+              const activeTitle = readActiveConversationTitle(
+                document,
+                'gemini',
+                window.location.href,
+              );
+              sendResponse({ ok: true, conversations, activeTitle });
+            } else if (
+              msg.cmd === 'sidebarAction' &&
+              typeof msg.conversationKey === 'string' &&
+              typeof msg.action === 'string'
+            ) {
+              const result = await performNativeSidebarAction(
+                document,
+                'gemini',
+                window.location.href,
+                {
+                  conversationKey: msg.conversationKey,
+                  action: msg.action,
+                  titleHint: typeof msg.titleHint === 'string' ? msg.titleHint : undefined,
+                  newTitle: typeof msg.newTitle === 'string' ? msg.newTitle : undefined,
+                },
+              );
+              sendResponse({ ok: true, ...result });
             } else if (msg.cmd === 'readTranscript') {
               const snap = await adapter.snapshot();
               const transcript = readConversationTranscript(
@@ -105,12 +185,42 @@ export default defineContentScript({
               );
               sendResponse({ ok: true, transcript });
             } else if (msg.cmd === 'send' && typeof msg.text === 'string' && msg.expected) {
-              const receipt = await adapter.send(msg.text, msg.expected);
+              if (msg.desiredModel) {
+                try {
+                  const appliedPicker = await ensureModelSelectionApplied(
+                    document,
+                    'gemini',
+                    msg.desiredModel,
+                  );
+                  reportModelPickerSnapshot(appliedPicker);
+                } catch {
+                  // Best-effort model sync before sending; never block outgoing turn
+                }
+              }
+              const receipt = await adapter.send(
+                msg.text,
+                msg.expected,
+                msg.replaceDraft ? { replaceDraft: true } : undefined,
+              );
               sendResponse({ ok: true, receipt });
             } else if (msg.cmd === 'stopGeneration') {
               await adapter.stopGeneration();
               sendResponse({ ok: true });
+            } else if (msg.cmd === 'retryLastTurn') {
+              const retryResult = await adapter.retryLastTurn(msg.options);
+              sendResponse({ ok: true, retryResult });
             } else if (msg.cmd === 'setWorkbenchMode' && msg.mode) {
+              if (msg.mode !== 'hidden') {
+                const supportedNow = pageSupport.recheck();
+                inPageWorkbench.setPageSupported(supportedNow);
+                if (!supportedNow) {
+                  sendResponse({
+                    ok: false,
+                    error: '当前页面不是受支持的 Gemini 对话页或未检测到输入框，无法打开主工作台',
+                  });
+                  return;
+                }
+              }
               const mode = inPageWorkbench.setMode(msg.mode);
               sendResponse({ ok: true, mode });
             } else if (msg.cmd === 'getWorkbenchMode') {
@@ -176,6 +286,27 @@ export default defineContentScript({
                   // Ignore malformed href
                 }
               }
+              if (!clickedSpa && msg.conversationKey.startsWith('conv:')) {
+                const rawId = msg.conversationKey.slice('conv:'.length);
+                const convEls = Array.from(
+                  document.querySelectorAll<HTMLElement>(
+                    '[data-test-id="conversation"], conversation-list-item',
+                  ),
+                );
+                for (const item of convEls) {
+                  if (isInsideGcbUi(item)) continue;
+                  const dataId = (item.getAttribute('data-conversation-id') ?? '').replace(/^c_/, '');
+                  const jslog = item.getAttribute('jslog') ?? '';
+                  if (
+                    (dataId && dataId === rawId) ||
+                    (rawId.length >= 6 && jslog.includes(`c_${rawId}`))
+                  ) {
+                    item.click();
+                    clickedSpa = true;
+                    break;
+                  }
+                }
+              }
               if (clickedSpa) {
                 sendResponse({ ok: true, method: 'spa' });
               } else {
@@ -186,25 +317,82 @@ export default defineContentScript({
               const modelPicker = msg.openMenu
                 ? await inspectModelPickerWithMenu(document, 'gemini')
                 : readModelPickerSnapshot(document, 'gemini');
-              if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
+              if (modelPicker.currentLabel) {
+                lastReportedModelLabel = modelPicker.currentLabel;
+                lastReportedModelDisabled = Boolean(modelPicker.triggerDisabled);
+              }
               sendResponse({ ok: true, modelPicker });
             } else if (msg.cmd === 'selectModelOption' && typeof msg.label === 'string') {
               const modelPicker = await selectModelPickerOption(document, 'gemini', msg.label, msg.submenuParent);
-              if (modelPicker.currentLabel) lastReportedModelLabel = modelPicker.currentLabel;
+              if (modelPicker.currentLabel) {
+                lastReportedModelLabel = modelPicker.currentLabel;
+                lastReportedModelDisabled = Boolean(modelPicker.triggerDisabled);
+              }
+              sendResponse({ ok: true, modelPicker });
+            } else if (msg.cmd === 'applyModelSelection' && msg.selection) {
+              const modelPicker = await ensureModelSelectionApplied(
+                document,
+                'gemini',
+                msg.selection,
+              );
+              if (modelPicker.currentLabel) {
+                lastReportedModelLabel = modelPicker.currentLabel;
+                lastReportedModelDisabled = Boolean(modelPicker.triggerDisabled);
+              }
               sendResponse({ ok: true, modelPicker });
             } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
-              const result = await attachImagesToPageComposer(document, 'gemini', msg.images);
+              const result = await attachImagesToPageComposer(document, 'gemini', msg.images, {
+                preserveFocus: Boolean(msg.preserveFocus),
+                ...(typeof msg.uploadSettleTimeoutMs === 'number'
+                  ? { uploadSettleTimeoutMs: msg.uploadSettleTimeoutMs }
+                  : {}),
+              });
+              sendResponse({ ok: true, ...result });
+            } else if (msg.cmd === 'inspectAttachedImages') {
+              const result = await inspectAttachedImagesInPageComposer(
+                document,
+                typeof msg.waitForSettleMs === 'number' ? msg.waitForSettleMs : 0,
+              );
+              sendResponse({ ok: true, ...result });
+            } else if (msg.cmd === 'removeAttachedImages') {
+              const result = await removeImagesFromPageComposer(document, 'gemini', {
+                removeAll: Boolean(msg.removeAll),
+                names: Array.isArray(msg.names) ? msg.names : undefined,
+                indices: Array.isArray(msg.indices) ? msg.indices : undefined,
+                count: typeof msg.count === 'number' ? msg.count : undefined,
+                preserveFocus: Boolean(msg.preserveFocus),
+              });
               sendResponse({ ok: true, ...result });
             } else if (
               msg.cmd === 'editUserTurn' &&
               typeof msg.originalText === 'string' &&
               typeof msg.newText === 'string'
             ) {
-              const result = await editUserTurnInPage(document, 'gemini', {
-                originalText: msg.originalText,
-                newText: msg.newText,
-                userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
-              });
+              const result = await editUserTurnInPage(
+                document,
+                'gemini',
+                {
+                  originalText: msg.originalText,
+                  newText: msg.newText,
+                  userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
+                  domMessageKey:
+                    typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
+                  targetSessionId:
+                    typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
+                },
+                window.location.href,
+              );
+              if (result.method === 'native-edit') {
+                const snap = await adapter.snapshot();
+                adapter.markTurnBaseline(
+                  {
+                    ...snap,
+                    assistantTurnCount: result.baselineAssistantCount ?? 0,
+                    assistantMessageKey: result.baselineAssistantKey ?? null,
+                  },
+                  [result.replacedAssistantSignature, result.preEditTailSignature],
+                );
+              }
               sendResponse({ ok: true, ...result });
             } else {
               sendResponse({ ok: false, error: 'Unsupported content command' });

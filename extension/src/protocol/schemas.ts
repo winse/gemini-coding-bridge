@@ -113,15 +113,21 @@ export const SubagentTaskSpecSchema = z
     prompt: z.string().min(1).max(8000),
     scopePaths: z.array(z.string().min(1)).max(16).optional(),
     isolation: z.enum(['shared', 'worktree']).optional(),
+    folder: z.string().min(1).max(160).optional(),
   })
   .strict();
 
 export type SubagentTaskSpec = z.infer<typeof SubagentTaskSpecSchema>;
 
 export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
-  project_info: z.object({}).strict(),
+  project_info: z
+    .object({
+      folder: z.string().min(1).max(160).optional(),
+    })
+    .strict(),
   list_files: z
     .object({
+      folder: z.string().min(1).max(160).optional(),
       path: z.string().min(1).optional(),
       depth: z.number().int().min(1).max(8).optional(),
       limit: z.number().int().min(1).max(500).optional(),
@@ -130,6 +136,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     .strict(),
   search: z
     .object({
+      folder: z.string().min(1).max(160).optional(),
       query: z.string().min(1).max(256),
       mode: z.enum(['literal', 'regex', 'name']).optional(),
       glob: z.string().optional(),
@@ -139,6 +146,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     .strict(),
   read_files: z
     .object({
+      folder: z.string().min(1).max(160).optional(),
       files: z
         .array(
           z
@@ -155,6 +163,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     .strict(),
   edit_files: z
     .object({
+      folder: z.string().min(1).max(160).optional(),
       edits: z
         .array(
           z
@@ -172,6 +181,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     .strict(),
   write_file: z
     .object({
+      folder: z.string().min(1).max(160).optional(),
       path: z.string().min(1),
       content: z.string(),
       expectedHash: z.string().min(1).optional(),
@@ -179,6 +189,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     .strict(),
   run_command: z
     .object({
+      folder: z.string().min(1).max(160).optional(),
       program: z.string().min(1).optional(),
       args: z.array(z.string()).optional(),
       shell: z.enum(['powershell', 'cmd']).optional(),
@@ -198,6 +209,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     ),
   start_job: z
     .object({
+      folder: z.string().min(1).max(160).optional(),
       program: z.string().min(1).optional(),
       args: z.array(z.string()).optional(),
       shell: z.enum(['powershell', 'cmd']).optional(),

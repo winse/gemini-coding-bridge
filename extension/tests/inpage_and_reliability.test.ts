@@ -499,6 +499,28 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     expect(handle.getMode()).toBe('split');
     expect(document.documentElement.style.width).toContain('calc(100vw -');
 
+    // Split resize divider matches internal .wb-resizer hairline indicator & interactions
+    const hostStyleText = shadow.querySelector('style')?.textContent ?? '';
+    expect(hostStyleText).toContain('.gcb-resize-handle::after');
+    expect(hostStyleText).toContain('width: 2px;');
+    expect(hostStyleText).toContain('rgba(37, 99, 235, 0.42)');
+    expect(hostStyleText).toContain('.gcb-resize-handle.dragging::after');
+    expect(hostStyleText).toContain('width: 3px;');
+    expect(hostStyleText).toContain('background: #2563eb;');
+    expect(hostStyleText).not.toContain('rgba(37, 99, 235, 0.32)');
+
+    const overlayEl = shadow.querySelector<HTMLElement>('[data-testid="gcb-inpage-overlay"]')!;
+    const resizeEl = shadow.querySelector<HTMLElement>('[data-testid="gcb-inpage-resize"]')!;
+    expect(resizeEl.getAttribute('role')).toBe('separator');
+    expect(resizeEl.getAttribute('aria-orientation')).toBe('vertical');
+    expect(resizeEl.tabIndex).toBe(0);
+
+    const initialWidthPx = Number.parseInt(overlayEl.style.width, 10);
+    resizeEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    expect(Number.parseInt(overlayEl.style.width, 10)).toBe(initialWidthPx + 16);
+    resizeEl.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    expect(Number.parseInt(overlayEl.style.width, 10)).toBe(initialWidthPx);
+
     handle.setMode('hidden');
     expect(handle.getMode()).toBe('hidden');
     expect(document.documentElement.style.width).toBe('');

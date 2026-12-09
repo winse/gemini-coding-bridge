@@ -1,15 +1,31 @@
 import {
+  NativeSidebarActionKind,
+  NativeSidebarActionResult,
+} from './adapter/sidebar-conversations';
+import {
   AdapterEvent,
   ConversationBinding,
   ConversationSnapshot,
   ConversationTranscript,
+  EditUserTurnResult,
+  RetryLastTurnOptions,
+  RetryLastTurnResult,
   SendReceipt,
 } from './adapter/types';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
+import type { FileLockDecisionAction } from './agent/file-lock';
 import { HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
 import { SessionThreadSummary } from './storage/history-sync';
 import { TaskCheckpoint } from './storage/indexeddb';
-import { BridgePreferences, WebModelPlatform } from './storage/preferences';
+import {
+  ApprovalPolicy,
+  BridgePreferences,
+  FollowUpBehavior,
+  PersistedModelSelection,
+  WebModelPlatform,
+} from './storage/preferences';
+import { LocalProjectRecord } from './storage/projects';
+import { NativeSidebarConversation } from './workbench/sidebar-model';
 
 export const SIDEPANEL_PORT_NAME = 'gcb-sidepanel-ui-port';
 
@@ -46,6 +62,10 @@ export interface ModelPickerOptionInfo {
 export interface ModelPickerSnapshot {
   currentLabel: string | null;
   options: ModelPickerOptionInfo[];
+  /** Whether the underlying page model trigger is currently disabled (e.g. mid-stream). */
+  triggerDisabled?: boolean;
+  /** Set by `selectModelOption` when the selection actually clicked & applied on the page. */
+  applied?: boolean;
 }
 
 export interface ModelPickerChangedMessage {
@@ -69,12 +89,15 @@ export type BackgroundToContentMessage =
       cmd: 'send';
       text: string;
       expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>;
+      replaceDraft?: boolean;
+      desiredModel?: PersistedModelSelection;
     }
   | { channel: 'gcb:content-cmd'; cmd: 'stopGeneration' }
+  | { channel: 'gcb:content-cmd'; cmd: 'retryLastTurn'; options?: RetryLastTurnOptions }
   | {
       channel: 'gcb:content-cmd';
       cmd: 'setWorkbenchMode';
-      mode: InPageWorkbenchMode | 'toggle';
+      mode: InPageWorkbenchMode | 'toggle' | 'open';
     }
   | { channel: 'gcb:content-cmd'; cmd: 'getWorkbenchMode' }
   | { channel: 'gcb:content-cmd'; cmd: 'suppressLauncher'; suppressed: boolean }
@@ -102,8 +125,29 @@ export type BackgroundToContentMessage =
     }
   | {
       channel: 'gcb:content-cmd';
+      cmd: 'applyModelSelection';
+      selection: PersistedModelSelection;
+    }
+  | {
+      channel: 'gcb:content-cmd';
       cmd: 'attachImages';
       images: ComposerImageAttachment[];
+      preserveFocus?: boolean;
+      uploadSettleTimeoutMs?: number;
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'inspectAttachedImages';
+      waitForSettleMs?: number;
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'removeAttachedImages';
+      removeAll?: boolean;
+      names?: string[];
+      indices?: number[];
+      count?: number;
+      preserveFocus?: boolean;
     }
   | {
       channel: 'gcb:content-cmd';
@@ -111,7 +155,39 @@ export type BackgroundToContentMessage =
       originalText: string;
       newText: string;
       userTurnIndex: number;
+      domMessageKey?: string;
+      targetSessionId?: string;
+    }
+  | { channel: 'gcb:content-cmd'; cmd: 'getSidebarConversations' }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'sidebarAction';
+      conversationKey: string;
+      action: NativeSidebarActionKind;
+      titleHint?: string;
+      newTitle?: string;
     };
+
+export interface LiveTaskSummary {
+  tabId: number;
+  sessionId: string;
+  platform: WebModelPlatform;
+  conversationKey: string;
+  route?: string;
+  workspaceId: string;
+  projectId?: string;
+  projectName: string;
+  title?: string;
+  state: TaskCheckpoint['state'];
+  round: number;
+  currentActivity?: string | null;
+  hasPendingApproval?: boolean;
+  hasPendingFileLock?: boolean;
+  hasPendingOutbound?: boolean;
+  isAutoSending?: boolean;
+  needsAttention?: boolean;
+  updatedAtMs: number;
+}
 
 export interface BridgeDashboardState {
   hostConnected: boolean;
@@ -119,6 +195,8 @@ export interface BridgeDashboardState {
   hostInfo: HostHelloInfo | null;
   outputFilter?: OutputFilterSnapshot | null;
   workspaces: WorkspaceSummary[];
+  /** Multi-folder project definitions reconciled with currently authorized workspaces. */
+  projects?: LocalProjectRecord[];
   preferences: BridgePreferences;
   mcpHub?: McpHubSnapshot;
   mcpImportCandidates?: McpImportCandidate[];
@@ -126,6 +204,7 @@ export interface BridgeDashboardState {
     tabId: number;
     platform?: WebModelPlatform;
     conversationKey: string;
+    conversationTitle?: string | null;
     documentId: string;
     generating: boolean;
     hasDraft: boolean;
@@ -135,24 +214,28 @@ export interface BridgeDashboardState {
   } | null;
   inPageWorkbenchMode?: InPageWorkbenchMode;
   checkpoint: TaskCheckpoint | null;
+  /** Live in-memory task sessions currently running or needing attention across all open tabs. */
+  activeTasks?: LiveTaskSummary[];
   /** Compact list of remembered per-conversation checkpoints across Gemini / AI Studio tabs. */
   recentSessions?: SessionThreadSummary[];
+  /** Compact metadata snapshot of conversations visible in the native Gemini / AI Studio sidebar. */
+  sidebarConversations?: NativeSidebarConversation[];
 }
 
-export type SidePanelActionMessage =
+export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'getState' }
   | { channel: 'gcb:ui-action'; action: 'openSetupPage' }
   | { channel: 'gcb:ui-action'; action: 'openActivityPage' }
   | {
       channel: 'gcb:ui-action';
       action: 'openWorkbenchPage';
-      mode?: InPageWorkbenchMode | 'toggle';
+      mode?: InPageWorkbenchMode | 'toggle' | 'open';
       standalone?: boolean;
     }
   | {
       channel: 'gcb:ui-action';
       action: 'setInPageWorkbenchMode';
-      mode: InPageWorkbenchMode | 'toggle';
+      mode: InPageWorkbenchMode | 'toggle' | 'open';
     }
   | { channel: 'gcb:ui-action'; action: 'bindCurrentTab' }
   | { channel: 'gcb:ui-action'; action: 'focusGeminiTab'; tabId?: number; platform?: WebModelPlatform }
@@ -162,7 +245,16 @@ export type SidePanelActionMessage =
       action: 'updateOutputFilter';
       patch: { enableBuiltinCompactor?: boolean; enableRtk?: boolean };
     }
-  | { channel: 'gcb:ui-action'; action: 'enqueueSteering'; instruction: string }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'enqueueSteering';
+      instruction: string;
+      interrupt?: boolean;
+    }
+  | { channel: 'gcb:ui-action'; action: 'enqueueFollowUp'; message: string }
+  | { channel: 'gcb:ui-action'; action: 'editQueuedFollowUp'; id: string; message: string }
+  | { channel: 'gcb:ui-action'; action: 'deleteQueuedFollowUp'; id: string }
+  | { channel: 'gcb:ui-action'; action: 'steerQueuedFollowUp'; id: string }
   | { channel: 'gcb:ui-action'; action: 'steerSubagent'; subagentId: string; instruction: string }
   | { channel: 'gcb:ui-action'; action: 'stopSubagent'; subagentId: string }
   | { channel: 'gcb:ui-action'; action: 'applySubagentWorktree'; subagentId: string }
@@ -172,8 +264,36 @@ export type SidePanelActionMessage =
   | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
+  | { channel: 'gcb:ui-action'; action: 'pickFolderOnly' }
+  | { channel: 'gcb:ui-action'; action: 'cancelUncommittedFolders'; workspaceIds: string[] }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'createProject';
+      name: string;
+      folderWorkspaceIds: string[];
+      primaryWorkspaceId?: string;
+      section?: string;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'updateProject';
+      projectId: string;
+      name: string;
+      folderWorkspaceIds: string[];
+      primaryWorkspaceId: string;
+      section?: string | null;
+    }
+  | { channel: 'gcb:ui-action'; action: 'selectProject'; projectId: string }
   | { channel: 'gcb:ui-action'; action: 'selectWorkspace'; workspaceId: string }
   | { channel: 'gcb:ui-action'; action: 'revokeWorkspace'; workspaceId: string }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'deleteProject';
+      projectKey: string;
+      projectId?: string | null;
+      workspaceId?: string | null;
+      removeLocalSessions?: boolean;
+    }
   | { channel: 'gcb:ui-action'; action: 'refreshMcpHub' }
   | { channel: 'gcb:ui-action'; action: 'scanMcpImports' }
   | { channel: 'gcb:ui-action'; action: 'importMcpJson'; jsonText: string }
@@ -193,11 +313,16 @@ export type SidePanelActionMessage =
       action: 'updatePreferences';
       patch: {
         mode?: PermissionMode;
+        approvalPolicy?: ApprovalPolicy;
+        followUpBehavior?: FollowUpBehavior;
         autoSend?: boolean;
         agentAllowedCommands?: string[];
         selectedWorkspaceId?: string | null;
         maxConcurrentWorkers?: number;
         preferredPlatform?: WebModelPlatform;
+        aiTimeoutMs?: number;
+        aiTimeoutMaxRetries?: number;
+        selectedModelByPlatform?: BridgePreferences['selectedModelByPlatform'];
       };
     }
   | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string; forceNewSession?: boolean }
@@ -207,22 +332,84 @@ export type SidePanelActionMessage =
       userMessage: string;
       sendImmediately?: boolean;
     }
-  | { channel: 'gcb:ui-action'; action: 'resetSession' }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'editAndRerunMessage';
+      originalText: string;
+      newText: string;
+      userTurnIndex: number;
+      messageId?: string;
+      domMessageKey?: string;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'resetSession';
+      /** Open a fresh parallel model tab without stopping the current task. */
+      openInNewTab?: boolean;
+      /** Force in-place reset on the current tab (e.g. native New Chat navigation sync). */
+      forceInPlace?: boolean;
+      workspaceId?: string;
+      projectId?: string;
+      platform?: WebModelPlatform;
+    }
   | {
       channel: 'gcb:ui-action';
       action: 'switchConversation';
       platform: WebModelPlatform;
       conversationKey: string;
       route?: string;
+      /** Explicit live tabId when switching directly to a running tab (including `conv:new`). */
+      sessionTabId?: number;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'renameSession';
+      platform: WebModelPlatform;
+      conversationKey: string;
+      newTitle: string;
+      titleHint?: string;
+      syncNative?: boolean;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'deleteSession';
+      platform: WebModelPlatform;
+      conversationKey: string;
+      titleHint?: string;
+      deleteNative?: boolean;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'nativeSidebarAction';
+      platform: WebModelPlatform;
+      conversationKey: string;
+      sidebarAction: NativeSidebarActionKind;
+      titleHint?: string;
+      newTitle?: string;
     }
   | { channel: 'gcb:ui-action'; action: 'confirmSend'; enableAutoSend?: boolean }
   | { channel: 'gcb:ui-action'; action: 'sendProtocolReminder' }
-  | { channel: 'gcb:ui-action'; action: 'decideApproval'; decision: 'allow_once' | 'reject' }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'decideApproval';
+      decision: 'allow_once' | 'reject';
+      setApprovalPolicy?: ApprovalPolicy;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'resolveFileLock';
+      decision: FileLockDecisionAction;
+    }
   | { channel: 'gcb:ui-action'; action: 'pause' }
   | { channel: 'gcb:ui-action'; action: 'resume'; navigateToBound?: boolean }
   | { channel: 'gcb:ui-action'; action: 'stop' }
   | { channel: 'gcb:ui-action'; action: 'exportLogs' }
   | { channel: 'gcb:ui-action'; action: 'clearLogs' };
+
+export type SidePanelActionMessage = SidePanelActionPayload & {
+  /** Optional explicit model tab target used by standalone Workbench, Side Panel, and Activity pages. */
+  targetTabId?: number;
+};
 
 export type ContentCommandResponse =
   | { ok: true; snapshot: ConversationSnapshot }
@@ -232,6 +419,11 @@ export type ContentCommandResponse =
   | { ok: true; method: 'spa' | 'reload' }
   | { ok: true; modelPicker: ModelPickerSnapshot }
   | { ok: true; attachedCount: number; method: 'paste' | 'file-input' | 'drop' }
-  | { ok: true; method: 'native-edit' | 'not-found' }
+  | { ok: true; previewCount: number; busy: boolean }
+  | { ok: true; removedCount: number; remainingCount: number }
+  | ({ ok: true } & EditUserTurnResult)
+  | { ok: true; retryResult: RetryLastTurnResult }
+  | { ok: true; conversations: NativeSidebarConversation[]; activeTitle?: string | null }
+  | ({ ok: true } & NativeSidebarActionResult)
   | { ok: true }
   | { ok: false; error: string };

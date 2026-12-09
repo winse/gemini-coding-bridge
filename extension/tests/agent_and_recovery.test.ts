@@ -533,6 +533,93 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
     runtime.dispose();
   });
 
+  it('marks SEND_RESULT with sendingOutbound=true during autoSend, deduplicates concurrent sends, and clears on error', async () => {
+    const adapter = new MockPlatformAdapter();
+    const host = new MockHostToolClient();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+
+    const originalSend = adapter.send.bind(adapter);
+    let releaseSend: (() => void) | null = null;
+    let blockNextSend = false;
+    let failNextSendWithThrow = false;
+    adapter.send = async (text, expected) => {
+      if (failNextSendWithThrow) {
+        failNextSendWithThrow = false;
+        throw new Error('transient tab disconnect');
+      }
+      if (blockNextSend) {
+        blockNextSend = false;
+        await new Promise<void>((resolve) => {
+          releaseSend = resolve;
+        });
+      }
+      return originalSend(text, expected);
+    };
+
+    const runtime = new AgentRuntime(adapter, host, store);
+    const sendResultSnapshots: Array<{ sendingOutbound?: boolean; activity?: string | null }> = [];
+    runtime.subscribe((cp) => {
+      if (cp?.state === 'SEND_RESULT') {
+        sendResultSnapshots.push({
+          sendingOutbound: cp.sendingOutbound,
+          activity: cp.currentActivity,
+        });
+      }
+    });
+
+    blockNextSend = true;
+    const startPromise = runtime.startTask({
+      tabId: 10,
+      workspaceId: 'ws-java',
+      userTask: '自动续轮测试',
+      mode: 'agent',
+      autoSend: true,
+    });
+
+    // Wait until adapter.send is actively awaiting releaseSend
+    for (let i = 0; i < 20 && !releaseSend; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(releaseSend).not.toBeNull();
+    expect(runtime.getCheckpoint()?.state).toBe('SEND_RESULT');
+    expect(runtime.getCheckpoint()?.sendingOutbound).toBe(true);
+    expect(runtime.getCheckpoint()?.currentActivity).toContain('正在自动发送');
+    expect(runtime.getCheckpoint()?.currentActivity).not.toContain('等待确认发送');
+
+    // Concurrent confirmAndSendPending while send is in flight must be ignored
+    await runtime.confirmAndSendPending();
+    releaseSend!();
+    await startPromise;
+
+    expect(adapter.sentMessages).toHaveLength(1);
+    expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    expect(runtime.getCheckpoint()?.sendingOutbound).toBe(false);
+    expect(sendResultSnapshots.every((s) => s.sendingOutbound === true)).toBe(true);
+
+    // Unexpected throw during tool-result auto-send transitions cleanly to PAUSED with sendingOutbound=false and preserves pendingOutboundText for retry
+    const sessionId = runtime.getCheckpoint()!.sessionId;
+    const prevSendResultCount = sendResultSnapshots.length;
+    failNextSendWithThrow = true;
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: sessionId,
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c1', tool: 'list_files', args: { path: '.' } }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sendResultSnapshots.length).toBeGreaterThan(prevSendResultCount);
+    expect(sendResultSnapshots[sendResultSnapshots.length - 1]?.sendingOutbound).toBe(true);
+    expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    expect(runtime.getCheckpoint()?.sendingOutbound).toBe(false);
+    expect(runtime.getCheckpoint()?.pendingOutboundText).toBeTruthy();
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('transient tab disconnect');
+
+    runtime.dispose();
+  });
+
   it('marks crashed IN_FLIGHT operations as UNKNOWN on recovery and refuses automatic replay', async () => {
     const adapter = new MockPlatformAdapter();
     const host = new MockHostToolClient();
@@ -636,5 +723,100 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
         tab: { id: 5 } as chrome.tabs.Tab,
       }),
     ).toBe(false);
+  });
+
+  it('defaults to unlimited dialogue rounds and clears legacy round caps on recover, while preserving explicit caps', async () => {
+    const adapter = new MockPlatformAdapter();
+    const host = new MockHostToolClient();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+
+    // Legacy checkpoint with old maxRounds: 50 at round 50 should recover with maxRounds=0 (unlimited)
+    await store.saveCheckpoint({
+      sessionId: 's-unlimited',
+      projectName: 'my-java-app',
+      os: 'windows',
+      binding: {
+        tabId: 10,
+        documentId: 'doc-fixed-1',
+        conversationKey: 'conv:conv-100',
+        workspaceId: 'ws-java',
+      },
+      mode: 'agent',
+      autoSend: true,
+      state: 'WAIT_AI',
+      round: 50,
+      maxRounds: 50,
+      requestId: 'r50',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '执行中',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      updatedAtMs: Date.now(),
+    });
+
+    const runtime = new AgentRuntime(adapter, host, store);
+    const recovered = await runtime.recover();
+    expect(recovered?.maxRounds).toBe(0);
+
+    // Resume from recovered state and verify round 50 advances to round 51 without hitting a 50-round cap
+    await runtime.resume();
+    adapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: 's-unlimited',
+      request: 'r50',
+      round: 50,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    for (let i = 0; i < 60; i += 1) {
+      const c = runtime.getCheckpoint();
+      if (c?.state === 'WAIT_AI' && c.round === 51) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(runtime.getCheckpoint()?.round).toBe(51);
+    expect(runtime.getCheckpoint()?.maxRounds).toBe(0);
+    expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    expect(runtime.getCheckpoint()?.pauseReason).toBeNull();
+    runtime.dispose();
+
+    // Explicit maxRounds (e.g. subagent budget) still enforces cap
+    const capAdapter = new MockPlatformAdapter();
+    const capStore = new IndexedDbCheckpointStore();
+    await capStore.clearAll();
+    const capRuntime = new AgentRuntime(capAdapter, host, capStore, { maxRounds: 1 });
+    await capRuntime.startTask({
+      tabId: 10,
+      workspaceId: 'ws-java',
+      userTask: 'test explicit cap',
+      mode: 'ask',
+      autoSend: true,
+    });
+    const capSession = capRuntime.getCheckpoint()!.sessionId;
+    expect(capRuntime.getCheckpoint()?.maxRounds).toBe(1);
+    capAdapter.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: capSession,
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c1', name: 'project_info', args: {} }],
+    });
+    for (let i = 0; i < 60; i += 1) {
+      if (capRuntime.getCheckpoint()?.state === 'PAUSED') break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(capRuntime.getCheckpoint()?.state).toBe('PAUSED');
+    expect(capRuntime.getCheckpoint()?.pauseReason).toContain('已达到最大轮次上限 (1 轮)');
+    capRuntime.dispose();
   });
 });

@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { BridgeDashboardState } from '../src/runtime-messages';
 import {
+  deriveAggregateBadge,
   deriveBadgeForCheckpoint,
   deriveTurnFeedback,
   describeToolCallActivity,
   formatElapsedDuration,
+  isAutoSendingCheckpoint,
+  isPendingManualSendCheckpoint,
+  resolveCheckpointStatusVisual,
+  resolveTaskStatusVisual,
+  TASK_STATUS_COLORS,
 } from '../src/sidepanel/feedback-model';
 import { TaskCheckpoint } from '../src/storage/indexeddb';
 
@@ -150,7 +156,39 @@ describe('SidePanel Turn Feedback Model (Auto Running vs Need User Intervention)
     expect(fb.actorLabel).toContain('需要你介入');
     expect(fb.nextActionHint).toContain('确认发送到 Gemini');
     expect(fb.roundSteps[3]).toMatchObject({ key: 'reply', status: 'waiting_user' });
-    expect(fb.badge).toEqual({ text: '待发', color: '#f0a830' });
+    expect(fb.badge).toEqual({ text: '待发', color: '#d97706', textColor: '#ffffff' });
+  });
+
+  it('treats SEND_RESULT as active busy_local while auto-sending or in-flight, not need_user', () => {
+    const autoCp = makeCheckpoint({
+      state: 'SEND_RESULT',
+      autoSend: true,
+      sendingOutbound: true,
+      pendingOutboundText: '```gcb\n{"v":1,"type":"results"}\n```',
+      currentActivity: '第 3 轮本地工具已完成（读取/搜索 3 项），正在自动发送至 Gemini...',
+    });
+    expect(isAutoSendingCheckpoint(autoCp)).toBe(true);
+    const fb = deriveTurnFeedback(makeState(autoCp));
+    expect(fb.actor).toBe('busy_local');
+    expect(fb.isAnimating).toBe(true);
+    expect(fb.actorLabel).toContain('正在发送下一轮');
+    expect(fb.roundSteps[3]).toMatchObject({ key: 'reply', status: 'active' });
+    expect(fb.badge).toEqual({ text: '···', color: '#2563eb', textColor: '#ffffff' });
+
+    // If explicitly parked (sendingOutbound=false, e.g. UI disconnected or autoSend enabled after pausing), still require confirmation!
+    const parkedAutoCp = makeCheckpoint({
+      state: 'SEND_RESULT',
+      autoSend: true,
+      sendingOutbound: false,
+      pendingOutboundText: '```gcb\n{"v":1,"type":"results"}\n```',
+      pauseReason: '待人工确认发送',
+    });
+    expect(isAutoSendingCheckpoint(parkedAutoCp)).toBe(false);
+    const parkedFb = deriveTurnFeedback(makeState(parkedAutoCp));
+    expect(parkedFb.actor).toBe('need_user');
+    expect(parkedFb.nextActionHint).not.toContain('autoSend=关');
+    expect(parkedFb.nextActionHint).toContain('确认发送到 Gemini');
+    expect(parkedFb.badge).toEqual({ text: '待发', color: '#d97706', textColor: '#ffffff' });
   });
 
   it('gives explicit guidance when AI asks a clarifying question (PAUSED + aiQuestion)', () => {
@@ -171,9 +209,166 @@ describe('SidePanel Turn Feedback Model (Auto Running vs Need User Intervention)
     expect(deriveBadgeForCheckpoint(makeCheckpoint({ state: 'APPROVAL' })).text).toBe('审批');
   });
 
+  it('omits round cap in headline when maxRounds is unlimited (0) and shows cap when explicit limit is set', () => {
+    const unlimitedFb = deriveTurnFeedback(
+      makeState(makeCheckpoint({ state: 'WAIT_AI', round: 62, maxRounds: 0 })),
+    );
+    expect(unlimitedFb.headline).toContain('第 62 轮');
+    expect(unlimitedFb.headline).not.toContain('/0');
+    expect(unlimitedFb.headline).not.toContain('/50');
+
+    const limitedFb = deriveTurnFeedback(
+      makeState(makeCheckpoint({ state: 'WAIT_AI', round: 4, maxRounds: 15 })),
+    );
+    expect(limitedFb.headline).toContain('第 4/15 轮');
+  });
+
   it('formats elapsed durations cleanly in seconds and minutes', () => {
     expect(formatElapsedDuration(0)).toBe('0s');
     expect(formatElapsedDuration(9_400)).toBe('9s');
     expect(formatElapsedDuration(65_000)).toBe('1m 05s');
+  });
+
+  it('keeps task status dot colors, tags, and toolbar badges strictly consistent across all states', () => {
+    const runningCp = makeCheckpoint({ state: 'WAIT_AI' });
+    const autoSendCp = makeCheckpoint({
+      state: 'SEND_RESULT',
+      autoSend: true,
+      sendingOutbound: true,
+      pendingOutboundText: 'payload',
+    });
+    const manualSendCp = makeCheckpoint({
+      state: 'SEND_RESULT',
+      autoSend: false,
+      pendingOutboundText: 'payload',
+    });
+    const pausedOutboundCp = makeCheckpoint({
+      state: 'PAUSED',
+      pendingOutboundText: 'payload',
+      pauseReason: '待人工确认发送',
+    });
+    const approvalCp = makeCheckpoint({ state: 'APPROVAL' });
+    const fileLockCp = makeCheckpoint({
+      state: 'PAUSED',
+      pendingFileLock: {
+        callId: 'c-lock',
+        toolName: 'edit_files',
+        operationId: 'op-lock',
+        workspaceId: 'ws-1',
+        ownerSessionId: 's-other',
+        rawMessage: 'FILE_LOCKED',
+        detectedAtMs: Date.now(),
+        locks: [
+          {
+            path: 'src/app.ts',
+            ownerSessionId: 's-other',
+            workspaceId: 'ws-1',
+          },
+        ],
+      },
+    });
+    const pausedAttentionCp = makeCheckpoint({
+      state: 'PAUSED',
+      aiQuestion: '是否继续？',
+      pauseReason: 'AI 提问',
+    });
+    const stoppedCp = makeCheckpoint({
+      state: 'PAUSED',
+      pauseReason: '任务已停止，子代理、本地子进程与临时授权已回收',
+    });
+    const failedCp = makeCheckpoint({ state: 'FAILED', pauseReason: '命令异常' });
+    const doneCp = makeCheckpoint({ state: 'COMPLETED' });
+
+    expect(resolveCheckpointStatusVisual(runningCp)).toMatchObject({
+      tone: 'running',
+      tagLabel: '运行中',
+      color: TASK_STATUS_COLORS.running,
+      pulse: true,
+      showListDot: true,
+    });
+    expect(deriveBadgeForCheckpoint(runningCp).color).toBe(TASK_STATUS_COLORS.running);
+
+    expect(resolveCheckpointStatusVisual(autoSendCp)).toMatchObject({
+      tone: 'running',
+      tagLabel: '运行中',
+      color: TASK_STATUS_COLORS.running,
+      showListDot: true,
+    });
+    expect(deriveBadgeForCheckpoint(autoSendCp).color).toBe(TASK_STATUS_COLORS.running);
+
+    expect(isPendingManualSendCheckpoint(manualSendCp)).toBe(true);
+    expect(resolveCheckpointStatusVisual(manualSendCp)).toMatchObject({
+      tone: 'warn',
+      tagLabel: '待发送',
+      color: TASK_STATUS_COLORS.warn,
+      pulse: true,
+      showListDot: true,
+    });
+    expect(deriveBadgeForCheckpoint(manualSendCp)).toMatchObject({
+      text: '待发',
+      color: TASK_STATUS_COLORS.warn,
+    });
+
+    expect(isPendingManualSendCheckpoint(pausedOutboundCp)).toBe(true);
+    expect(resolveCheckpointStatusVisual(pausedOutboundCp)).toMatchObject({
+      tone: 'warn',
+      tagLabel: '待发送',
+      color: TASK_STATUS_COLORS.warn,
+      showListDot: true,
+    });
+    expect(deriveBadgeForCheckpoint(pausedOutboundCp)).toMatchObject({
+      text: '待发',
+      color: TASK_STATUS_COLORS.warn,
+    });
+    expect(deriveAggregateBadge([runningCp, pausedOutboundCp])).toMatchObject({
+      text: '待发',
+      color: TASK_STATUS_COLORS.warn,
+    });
+
+    expect(resolveCheckpointStatusVisual(approvalCp)).toMatchObject({
+      tone: 'warn',
+      tagLabel: '待审批',
+      color: TASK_STATUS_COLORS.warn,
+      showListDot: true,
+    });
+    expect(resolveCheckpointStatusVisual(fileLockCp)).toMatchObject({
+      tone: 'warn',
+      tagLabel: '文件锁定',
+      color: TASK_STATUS_COLORS.warn,
+      showListDot: true,
+    });
+    expect(resolveCheckpointStatusVisual(pausedAttentionCp)).toMatchObject({
+      tone: 'error',
+      tagLabel: '需介入',
+      color: TASK_STATUS_COLORS.error,
+      pulse: false,
+      showListDot: true,
+    });
+    expect(resolveCheckpointStatusVisual(stoppedCp)).toMatchObject({
+      tone: 'error',
+      tagLabel: '已暂停',
+      color: TASK_STATUS_COLORS.error,
+      showListDot: false,
+    });
+    expect(resolveCheckpointStatusVisual(failedCp)).toMatchObject({
+      tone: 'error',
+      tagLabel: '失败',
+      color: TASK_STATUS_COLORS.error,
+      showListDot: true,
+    });
+    expect(resolveCheckpointStatusVisual(doneCp)).toMatchObject({
+      tone: 'success',
+      tagLabel: '已完成',
+      color: TASK_STATUS_COLORS.success,
+      showListDot: false,
+    });
+
+    // Synthetic SEND_RESULT summary without explicit flags still defaults to amber 待发送
+    expect(resolveTaskStatusVisual({ state: 'SEND_RESULT' })).toMatchObject({
+      tone: 'warn',
+      tagLabel: '待发送',
+      color: TASK_STATUS_COLORS.warn,
+      showListDot: true,
+    });
   });
 });

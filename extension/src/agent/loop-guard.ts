@@ -277,7 +277,7 @@ export class AutonomousLoopGuard {
           this.novelExplorationStreak === finalNudgeAt
         ) {
           const remaining = this.maxNovelExplorationRounds - this.novelExplorationStreak;
-          const nudgeMessage = `[系统节奏提醒] 你已连续只读探索 ${this.novelExplorationStreak} 轮（累计 ${this.seenExplorationKeys.size} 项，距自动暂停还剩 ${remaining} 轮），尚未开始落盘修改。请立即收敛调研：先简明列出改动计划与目标文件，并在下一轮直接调用 edit_files / write_file 开始实现；若存在关键需求歧义，请使用 type="ask" 向用户确认。`;
+          const nudgeMessage = `[系统节奏提醒] 本次任务已连续只读探索 ${this.novelExplorationStreak} 轮（累计 ${this.seenExplorationKeys.size} 项，距自动暂停还剩 ${remaining} 轮）。请收敛调研：先简明列出改动计划与目标文件，并通过 \`\`\`gcb 代码块（type="calls"）输出 edit_files / write_file 变更指令交由用户本机扩展执行；若存在关键需求歧义，请输出 type="ask" 向用户确认。`;
           pendingLoopGuardNudge = nudgeMessage;
           return { tripped: false, nudgeMessage };
         }

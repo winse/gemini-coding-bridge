@@ -188,7 +188,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     root.remove();
   });
 
-  it('applies 0ms optimistic active & pending state on segmented mode buttons before async IPC resolves', () => {
+  it('applies 0ms optimistic active & pending state on segmented controls and mode dropdown before async IPC resolves', () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
     const controller = makeStubController();
@@ -197,19 +197,29 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     const app = enhanceUiResponsiveness(root, mountWorkbenchApp(root, controller));
     app.updateState(makeBaseState());
 
-    const modeButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('.wb-composer .wb-mode-btn'));
-    const agentBtn = modeButtons.find((b) => b.textContent === 'Agent')!;
-    const editBtn = modeButtons.find((b) => b.textContent === 'Edit')!;
+    // 1. Composer mode dropdown pill updates immediately with pending indicator
+    const modeBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-mode-picker-btn"]')!;
+    expect(modeBtn.dataset.mode).toBe('edit');
+    expect(modeBtn.textContent).toContain('Edit');
+    modeBtn.click();
+    const agentOpt = document.querySelector<HTMLButtonElement>('[data-testid="wb-mode-opt-agent"]')!;
+    expect(agentOpt).not.toBeNull();
+    agentOpt.click();
 
-    expect(editBtn.classList.contains('active')).toBe(true);
-    expect(agentBtn.classList.contains('active')).toBe(false);
+    const updatedModeBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-mode-picker-btn"]')!;
+    expect(updatedModeBtn.dataset.mode).toBe('agent');
+    expect(updatedModeBtn.textContent).toContain('Agent');
+    expect(updatedModeBtn.classList.contains('gcb-ux-pending')).toBe(true);
 
-    agentBtn.click();
-
-    // Immediately active + pending before controller promise settles
-    expect(agentBtn.classList.contains('active')).toBe(true);
-    expect(editBtn.classList.contains('active')).toBe(false);
-    expect(agentBtn.classList.contains('gcb-ux-pending')).toBe(true);
+    // 2. Segmented control buttons (platform switcher) still apply 0ms optimistic active & pending state
+    const geminiBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-platform-btn-gemini"]')!;
+    const aistudioBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-platform-btn-aistudio"]')!;
+    expect(geminiBtn.classList.contains('active')).toBe(true);
+    expect(aistudioBtn.classList.contains('active')).toBe(false);
+    aistudioBtn.click();
+    expect(aistudioBtn.classList.contains('active')).toBe(true);
+    expect(geminiBtn.classList.contains('active')).toBe(false);
+    expect(aistudioBtn.classList.contains('gcb-ux-pending')).toBe(true);
 
     app.dispose();
     root.remove();
@@ -292,7 +302,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     }
   });
 
-  it('simplifies setup registration: collapses script details by default, auto-polls on copy, and tucks script below verify once connected', () => {
+  it('streamlines setup registration: replaces script copy with gcb-setup.exe binding flow and auto-polls on ID copy', () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
 
@@ -305,20 +315,19 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
       openGeminiWeb: vi.fn(async () => undefined),
     });
 
-    // Initially disconnected: script details are collapsed so user sees 1-click actions instead of a code wall
-    const details = root.querySelector<HTMLDetailsElement>('[data-testid="script-details"]')!;
-    expect(details.open).toBe(false);
+    // No script generation box; desktop gcb-setup.exe binding card is shown
+    expect(root.querySelector('[data-testid="card-generated-script"]')).toBeNull();
+    expect(root.querySelector('[data-testid="card-desktop-bind"]')).not.toBeNull();
 
-    // Clicking copy starts auto-handshake polling indicator
-    root.querySelector<HTMLButtonElement>('[data-testid="btn-copy-script"]')!.click();
-    expect(root.textContent).toContain('正在自动监听 Host 握手');
+    // Clicking copy Extension ID starts auto-handshake polling indicator
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-copy-extension-id"]')!.click();
+    expect(root.textContent).toContain('正在自动监听本地 Host 握手');
 
-    // Once Host connects, verify card moves above script card and script collapses to 1-line ready summary
+    // Once Host connects, live verification card reflects readiness
     app.updateDashboard(connectedState);
     const rightCards = Array.from(root.querySelectorAll('.setup-col:last-child > .panel-card'));
     expect((rightCards[0] as HTMLElement).dataset.testid).toBe('card-live-verify');
-    expect((rightCards[1] as HTMLElement).dataset.testid).toBe('card-generated-script');
-    expect(rightCards[1]!.textContent).toContain('本地 Host 已注册就绪');
+    expect(rightCards[0]!.textContent).toContain('本地 Host 连接与项目授权');
 
     root.remove();
   });
@@ -654,7 +663,12 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(decoded.size).toBeGreaterThan(0);
 
     const pasteRes = await attachImagesToPageComposer(document, 'gemini', [sampleAttachment]);
-    expect(pasteRes).toEqual({ attachedCount: 1, method: 'paste' });
+    expect(pasteRes).toMatchObject({
+      attachedCount: 1,
+      method: 'paste',
+      previewCount: 1,
+      previewDelta: 1,
+    });
     expect(pastedFileCount).toBe(1);
 
     // 2. Workbench composer images UI: add, preview strip, remove, image-only submit, bubble thumbnails
@@ -746,7 +760,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
       newText: '检查登录和注册接口',
       userTurnIndex: 0,
     });
-    expect(editRes).toEqual({ method: 'native-edit' });
+    expect(editRes).toMatchObject({ method: 'native-edit', baselineAssistantCount: 0 });
     // Preserves the GCB/1 wrapper while replacing only the user prompt text
     expect(submittedUpdatedText).toContain('你是当前用户授权本地项目「demo」');
     expect(submittedUpdatedText).toContain('检查登录和注册接口');
@@ -809,7 +823,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(prompt).toContain('【复杂任务规划与执行纪律】');
     expect(prompt).toContain('先规划再动手');
     expect(prompt).toContain('探索收敛与自主决策');
-    expect(DEFAULT_MAX_ROUNDS).toBeGreaterThanOrEqual(50);
+    expect(DEFAULT_MAX_ROUNDS).toBe(0);
 
     // 18-round runtime guard emits soft convergence nudges at round 9 & 16 without pausing, then trips at 18
     const guard = new AutonomousLoopGuard(3, 3, 6, 2, 18);
@@ -899,5 +913,24 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(listEl.scrollTop).toBe(240);
 
     root.remove();
+  });
+
+  it('keeps workbench header bars compact (38px) with flatter 26px topbar buttons, pills, and inspector tabs', () => {
+    const wbPolish = readFileSync(resolve(__dirname, '../entrypoints/workbench/ux-polish.css'), 'utf-8');
+    expect(wbPolish).toContain(`.wb-brand-bar,
+.wb-topbar,
+.wb-right-tabs {
+  height: 38px;
+}`);
+    expect(wbPolish).toContain(`.wb-topbar .wb-btn {
+  min-height: 24px;
+  height: 26px;`);
+    expect(wbPolish).toContain(`.wb-topbar .wb-pill,
+.wb-topbar .wb-pill.clickable {
+  min-height: 24px;
+  height: 26px;`);
+    expect(wbPolish).toContain(`.wb-rtab {
+  min-height: 24px;
+  height: 26px;`);
   });
 });

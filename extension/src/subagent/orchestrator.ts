@@ -1,4 +1,14 @@
-import { AgentRuntime, SubagentOrchestratorDelegate } from '../agent/loop';
+import {
+  AgentRuntime,
+  ResolveFileLockOptions,
+  SubagentOrchestratorDelegate,
+} from '../agent/loop';
+import {
+  FileLockDecisionAction,
+  PendingFileLockConflict,
+  ResolveFileLockResult,
+} from '../agent/file-lock';
+import { shouldAutoApprovePreview } from '../approval/policy-view';
 import { McpCatalogRegistry } from '../mcp/catalog';
 import { ToolClient } from '../native/client';
 import {
@@ -16,6 +26,7 @@ import {
   SubagentSummaryRecord,
   TaskCheckpoint,
 } from '../storage/indexeddb';
+import { ApprovalPolicy, normalizeApprovalPolicy } from '../storage/preferences';
 import {
   intersectSubagentAllowedTools,
   intersectSubagentPermissionMode,
@@ -66,10 +77,48 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
       onStateChanged(): void;
       pushRootMailbox(notification: string): void;
       aiTimeoutMs?: number;
+      aiTimeoutMaxRetries?: number;
+      approvalPolicy?: ApprovalPolicy;
       jobPollIntervalMs?: number;
       mcpCatalog?: McpCatalogRegistry;
     },
   ) {}
+
+  setApprovalPolicy(policy: ApprovalPolicy): void {
+    const normalized = normalizeApprovalPolicy(policy);
+    this.callbacks.approvalPolicy = normalized;
+    for (const inst of this.instances.values()) {
+      void inst.runtime?.setPreferences({ approvalPolicy: normalized });
+    }
+    let resolvedAny = false;
+    for (let i = this.approvalQueue.length - 1; i >= 0; i -= 1) {
+      const queued = this.approvalQueue[i]!;
+      if (shouldAutoApprovePreview(normalized, queued.entry.preview)) {
+        this.approvalQueue.splice(i, 1);
+        queued.resolve('allow_once');
+        resolvedAny = true;
+      }
+    }
+    if (resolvedAny) {
+      this.notifyActivity(false);
+      this.callbacks.onStateChanged();
+    }
+  }
+
+  setTimeoutPolicy(patch: { aiTimeoutMs?: number; aiTimeoutMaxRetries?: number }): void {
+    if (typeof patch.aiTimeoutMs === 'number' && Number.isFinite(patch.aiTimeoutMs) && patch.aiTimeoutMs > 0) {
+      this.callbacks.aiTimeoutMs = patch.aiTimeoutMs;
+    }
+    if (typeof patch.aiTimeoutMaxRetries === 'number' && Number.isFinite(patch.aiTimeoutMaxRetries)) {
+      this.callbacks.aiTimeoutMaxRetries = patch.aiTimeoutMaxRetries;
+    }
+    for (const inst of this.instances.values()) {
+      void inst.runtime?.setPreferences({
+        aiTimeoutMs: patch.aiTimeoutMs,
+        aiTimeoutMaxRetries: patch.aiTimeoutMaxRetries,
+      });
+    }
+  }
 
   getSubagents(): SubagentSummaryRecord[] {
     return Array.from(this.instances.values()).map((inst) => structuredClone(inst.record));
@@ -85,6 +134,33 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
 
   pendingSubagentApprovalCount(): number {
     return this.approvalQueue.length;
+  }
+
+  hasPendingSubagentFileLock(): PendingFileLockConflict | null {
+    for (const inst of this.instances.values()) {
+      const lock = inst.runtime?.getCheckpoint()?.pendingFileLock;
+      if (lock) return structuredClone(lock);
+    }
+    return null;
+  }
+
+  async resolveSubagentFileLock(
+    subagentId: string,
+    action: FileLockDecisionAction,
+    options?: ResolveFileLockOptions,
+  ): Promise<ResolveFileLockResult> {
+    const inst = this.instances.get(subagentId);
+    if (!inst?.runtime) {
+      throw new Error(`未找到子代理 '${subagentId}' 或其会话已关闭`);
+    }
+    const res = await inst.runtime.resolveFileLock(action, options);
+    if (res.resolved && inst.record.status === 'paused') {
+      inst.record.status = 'running';
+      inst.record.errorMessage = null;
+    }
+    this.notifyActivity(false);
+    this.callbacks.onStateChanged();
+    return res;
   }
 
   decideQueuedSubagentApproval(decision: 'allow_once' | 'reject'): boolean {
@@ -464,7 +540,9 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
           new MemoryCheckpointStore(),
           {
             maxRounds: profile.maxRounds,
+            approvalPolicy: this.callbacks.approvalPolicy ?? parentCp.approvalPolicy,
             aiTimeoutMs: this.callbacks.aiTimeoutMs,
+            aiTimeoutMaxRetries: this.callbacks.aiTimeoutMaxRetries,
             jobPollIntervalMs: this.callbacks.jobPollIntervalMs,
             mcpCatalog: this.callbacks.mcpCatalog,
             subagentContext: {
@@ -524,6 +602,12 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
               settledInitial = true;
               resolveInitial();
             }
+          } else if (childCp.state === 'PAUSED' && childCp.pendingFileLock) {
+            rec.status = 'paused';
+            rec.errorMessage = childCp.pauseReason;
+            rec.currentActivity =
+              childCp.pauseReason ?? '文件被并行会话锁定，已暂停等待确认';
+            this.callbacks.onStateChanged();
           } else if (childCp.state === 'PAUSED' || childCp.state === 'FAILED') {
             rec.status = childCp.state === 'FAILED' ? 'failed' : 'paused';
             rec.errorMessage = childCp.pauseReason;
@@ -537,6 +621,10 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
               resolveInitial();
             }
           } else {
+            if (rec.status === 'paused') {
+              rec.status = 'running';
+              rec.errorMessage = null;
+            }
             this.callbacks.onStateChanged();
           }
         });
@@ -619,7 +707,8 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
           (childCp.state === 'COMPLETED' ||
             childCp.state === 'PAUSED' ||
             childCp.state === 'FAILED') &&
-          childCp.pendingOutboundText === null
+          childCp.pendingOutboundText === null &&
+          !childCp.pendingFileLock
         ) {
           finish(structuredClone(inst.record));
         }
@@ -651,13 +740,17 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
     const requestedIds = Array.isArray(call.args.ids)
       ? (call.args.ids as string[])
       : Array.from(this.instances.keys());
-    const timeoutMs = typeof call.args.timeoutMs === 'number' ? call.args.timeoutMs : 120_000;
+    const timeoutMs = typeof call.args.timeoutMs === 'number' ? call.args.timeoutMs : 300_000;
 
-    const isSettledStatus = (st: SubagentRunStatus | undefined) =>
-      !st || (st !== 'running' && st !== 'queued' && st !== 'waiting_approval');
+    const isSettledStatus = (id: string) => {
+      const inst = this.instances.get(id);
+      if (!inst) return true;
+      if (inst.runtime?.getCheckpoint()?.pendingFileLock) return false;
+      const st = inst.record.status;
+      return st !== 'running' && st !== 'queued' && st !== 'waiting_approval';
+    };
 
-    const isAllSettled = () =>
-      requestedIds.every((id) => isSettledStatus(this.instances.get(id)?.record.status));
+    const isAllSettled = () => requestedIds.every((id) => isSettledStatus(id));
 
     let interruptedByUserSteer = false;
 

@@ -118,6 +118,13 @@ impl HostServer {
         }
     }
 
+    fn sync_workspaces_from_disk(&self) {
+        let needs = self.inner.workspaces.read().unwrap().needs_reload();
+        if needs {
+            let _ = self.inner.workspaces.write().unwrap().reload_from_disk();
+        }
+    }
+
     async fn dispatch(&self, method: &str, params: &Value) -> HostResult<Value> {
         match method {
             "hello" => self.handle_hello(params),
@@ -126,6 +133,7 @@ impl HostServer {
             "output.set_config" => self.handle_output_set_config(params),
             "workspace.pick" => self.handle_workspace_pick(params).await,
             "workspace.list" => {
+                self.sync_workspaces_from_disk();
                 let list = self.inner.workspaces.read().unwrap().list_active();
                 Ok(json!({ "workspaces": list }))
             }
@@ -147,6 +155,8 @@ impl HostServer {
             "mcp.set_project_trust" => self.handle_mcp_set_project_trust(params).await,
             "session.bind" => self.handle_session_bind(params),
             "session.close" => self.handle_session_close(params).await,
+            "lease.list" => self.handle_lease_list(params),
+            "lease.release" => self.handle_lease_release(params),
             "tool.describe" => Ok(Self::describe_tools()),
             "tool.preview" => self.handle_tool_preview(params).await,
             "tool.approve" => self.handle_tool_approve(params).await,
@@ -184,6 +194,7 @@ impl HostServer {
                 "filesystem.safeRead",
                 "filesystem.atomicEdit",
                 "filesystem.pathLeases",
+                "filesystem.pathLeaseControl",
                 "worktree.gitIsolation",
                 "mcp.nativeClientHub",
                 "output.dualLayerCompactor",
@@ -196,6 +207,7 @@ impl HostServer {
     }
 
     fn handle_health(&self) -> HostResult<Value> {
+        self.sync_workspaces_from_disk();
         self.inner.output_filter.refresh_probe();
         let active_sessions = self.inner.sessions.read().unwrap().len();
         let auth_ws = self.inner.workspaces.read().unwrap().list_active().len();
@@ -219,6 +231,7 @@ impl HostServer {
     }
 
     fn resolve_optional_workspace(&self, params: &Value) -> (Option<String>, Option<PathBuf>) {
+        self.sync_workspaces_from_disk();
         let ws_id = params
             .get("workspaceId")
             .and_then(|v| v.as_str())
@@ -438,6 +451,7 @@ impl HostServer {
             .and_then(|v| v.as_str())
             .map(str::to_string);
 
+        self.sync_workspaces_from_disk();
         let project_name = {
             let ws = self.inner.workspaces.read().unwrap();
             ws.get_authorized(workspace_id)?.name.clone()
@@ -526,6 +540,68 @@ impl HostServer {
         Ok(json!({
             "closed": closed_any,
             "sessionId": session_id
+        }))
+    }
+
+    fn handle_lease_list(&self, params: &Value) -> HostResult<Value> {
+        let workspace_id = required_str(params, "workspaceId")?;
+        let leases: Vec<Value> = self
+            .inner
+            .leases
+            .lock()
+            .unwrap()
+            .list_workspace_leases(workspace_id)
+            .into_iter()
+            .map(|(path, owner_session_id)| {
+                json!({
+                    "path": path,
+                    "ownerSessionId": owner_session_id,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "workspaceId": workspace_id,
+            "leases": leases,
+        }))
+    }
+
+    fn handle_lease_release(&self, params: &Value) -> HostResult<Value> {
+        let workspace_id = required_str(params, "workspaceId")?;
+        let paths: Option<Vec<String>> = params.get("paths").and_then(|v| v.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        });
+        let owner_session_id = params
+            .get("ownerSessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if paths.as_ref().map(|v| v.is_empty()).unwrap_or(true) && owner_session_id.is_none() {
+            return Err(HostError::invalid_args(
+                "lease.release requires non-empty 'paths' or 'ownerSessionId'",
+            ));
+        }
+        let released: Vec<Value> = self
+            .inner
+            .leases
+            .lock()
+            .unwrap()
+            .release_paths(workspace_id, paths.as_deref(), owner_session_id)
+            .into_iter()
+            .map(|(path, owner)| {
+                json!({
+                    "path": path,
+                    "ownerSessionId": owner,
+                })
+            })
+            .collect();
+        let released_count = released.len();
+        Ok(json!({
+            "workspaceId": workspace_id,
+            "released": released,
+            "releasedCount": released_count,
         }))
     }
 
@@ -698,6 +774,7 @@ impl HostServer {
                 "Session workspaceId does not match request workspaceId",
             ));
         }
+        self.sync_workspaces_from_disk();
         let ws_guard = self.inner.workspaces.read().unwrap();
         let ws = ws_guard.get_authorized(workspace_id)?;
         Ok((sess, ws.root_path.clone(), ws.name.clone()))
@@ -1077,6 +1154,24 @@ impl HostServer {
                     (vec![single], prev)
                 };
 
+                let rel_paths: Vec<String> = prepared_edits
+                    .iter()
+                    .map(|e| e.relative_path.clone())
+                    .collect();
+
+                // Preserve Ask-mode PERMISSION_DENIED and missing-token APPROVAL_REQUIRED ordering,
+                // while checking path leases before consuming a single-use approval token.
+                if mode == PermissionMode::Agent
+                    || (mode == PermissionMode::Edit && approval_id.is_some())
+                {
+                    self.inner.leases.lock().unwrap().check_can_acquire(
+                        workspace_id,
+                        session_id,
+                        &rel_paths,
+                        sess.scope_paths.as_deref(),
+                    )?;
+                }
+
                 self.inner.policy.lock().unwrap().authorize_tool_call(
                     mode,
                     workspace_id,
@@ -1087,11 +1182,6 @@ impl HostServer {
                     &preview.expected_hashes,
                     approval_id,
                 )?;
-
-                let rel_paths: Vec<String> = prepared_edits
-                    .iter()
-                    .map(|e| e.relative_path.clone())
-                    .collect();
 
                 self.inner.leases.lock().unwrap().acquire_paths(
                     workspace_id,

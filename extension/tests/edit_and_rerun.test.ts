@@ -1,0 +1,1067 @@
+import { describe, expect, it, vi } from 'vitest';
+import { DomGeminiAdapter, sendMessageToGemini } from '../src/adapter';
+import {
+  buildUpdatedPromptText,
+  editUserTurnInPage,
+  parseGcbPromptIdentity,
+} from '../src/adapter/turn-editor';
+import {
+  AdapterEvent,
+  ConversationBinding,
+  ConversationSnapshot,
+  ConversationTranscript,
+  EditUserTurnParams,
+  EditUserTurnResult,
+  PlatformAdapter,
+  SendMessageOptions,
+  SendReceipt,
+} from '../src/adapter/types';
+import { AgentRuntime } from '../src/agent/loop';
+import { ToolClient } from '../src/native/client';
+import { buildInitialTaskPrompt } from '../src/protocol/prompt';
+import { CheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
+import { mountWorkbenchComposerImages } from '../src/workbench/composer-images';
+import { mountWorkbenchMessageEditor } from '../src/workbench/message-editor-ui';
+
+class MemoryCheckpointStore implements CheckpointStore {
+  readonly byId = new Map<string, TaskCheckpoint>();
+  latestId: string | null = null;
+
+  async saveCheckpoint(cp: TaskCheckpoint): Promise<void> {
+    this.byId.set(cp.sessionId, structuredClone(cp));
+    this.latestId = cp.sessionId;
+  }
+
+  async loadLatestCheckpoint(): Promise<TaskCheckpoint | null> {
+    return this.latestId ? structuredClone(this.byId.get(this.latestId) ?? null) : null;
+  }
+
+  async loadCheckpoint(sessionId: string): Promise<TaskCheckpoint | null> {
+    return structuredClone(this.byId.get(sessionId) ?? null);
+  }
+
+  async listCheckpoints(): Promise<TaskCheckpoint[]> {
+    return Array.from(this.byId.values()).map((c) => structuredClone(c));
+  }
+
+  async loadCheckpointsForConversation(
+    platform: 'gemini' | 'aistudio',
+    conversationKey: string,
+  ): Promise<TaskCheckpoint[]> {
+    return Array.from(this.byId.values())
+      .filter(
+        (c) =>
+          (c.platform ?? 'gemini') === platform &&
+          c.binding.conversationKey === conversationKey,
+      )
+      .map((c) => structuredClone(c));
+  }
+
+  async clearLatestPointer(): Promise<void> {
+    this.latestId = null;
+  }
+
+  async clearAll(): Promise<void> {
+    this.byId.clear();
+    this.latestId = null;
+  }
+}
+
+function createFakeHost(): ToolClient {
+  return {
+    hello: vi.fn(async () => ({
+      protocolVersion: 1,
+      hostVersion: '0.5.0',
+      hostName: 'gcb-host',
+      os: 'windows',
+    })),
+    bindSession: vi.fn(async () => ({
+      ok: true,
+      projectName: 'demo-app',
+    })),
+    closeSession: vi.fn(async () => undefined),
+    stopJob: vi.fn(async () => undefined),
+    listMcpServers: vi.fn(async () => ({ servers: [], tools: [] })),
+    onDisconnect: vi.fn(() => () => undefined),
+  } as unknown as ToolClient;
+}
+
+class FakeEditableAdapter implements PlatformAdapter {
+  snap: ConversationSnapshot;
+  transcript: ConversationTranscript;
+  private listeners = new Set<(event: AdapterEvent) => void>();
+  readonly sentCalls: Array<{
+    text: string;
+    expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>;
+    options?: SendMessageOptions;
+  }> = [];
+  readonly editCalls: EditUserTurnParams[] = [];
+  stopCount = 0;
+  editHandler: (params: EditUserTurnParams) => Promise<EditUserTurnResult> = async () => ({
+    method: 'not-found',
+    reason: 'no edit button',
+  });
+  sendHandler?: (
+    text: string,
+    expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
+    options?: SendMessageOptions,
+  ) => Promise<SendReceipt>;
+
+  constructor(initial: Partial<ConversationSnapshot> = {}) {
+    this.snap = {
+      route: '/app',
+      conversationKey: 'conv:new',
+      assistantMessageKey: null,
+      userMessageKey: null,
+      assistantTurnCount: 0,
+      userTurnCount: 0,
+      text: '',
+      gcbCodeBlocks: [],
+      generating: false,
+      draft: '',
+      composerReady: true,
+      lastUserText: '',
+      error: null,
+      platformBlocked: false,
+      documentId: 'doc-1',
+      ...initial,
+    };
+    this.transcript = {
+      route: this.snap.route,
+      conversationKey: this.snap.conversationKey,
+      documentId: this.snap.documentId,
+      generating: false,
+      turns: [],
+    };
+  }
+
+  async snapshot(): Promise<ConversationSnapshot> {
+    return structuredClone(this.snap);
+  }
+
+  async readTranscript(): Promise<ConversationTranscript> {
+    return structuredClone(this.transcript);
+  }
+
+  async send(
+    text: string,
+    expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
+    options?: SendMessageOptions,
+  ): Promise<SendReceipt> {
+    this.sentCalls.push({ text, expected, options });
+    if (this.sendHandler) {
+      return this.sendHandler(text, expected, options);
+    }
+    if (this.snap.draft.length > 0 && !options?.replaceDraft && this.snap.draft !== text) {
+      return {
+        ok: false,
+        submittedAtMs: Date.now(),
+        userMessageKey: this.snap.userMessageKey,
+        assistantBaselineKey: this.snap.assistantMessageKey,
+        assistantBaselineCount: this.snap.assistantTurnCount,
+        error: { code: 'USER_REJECTED', message: 'Input box contains an unsent user draft' },
+      };
+    }
+    this.snap.draft = '';
+    this.snap.userTurnCount += 1;
+    this.snap.userMessageKey = `u-${this.snap.userTurnCount - 1}`;
+    this.snap.lastUserText = text;
+    return {
+      ok: true,
+      submittedAtMs: Date.now(),
+      userMessageKey: this.snap.userMessageKey,
+      assistantBaselineKey: this.snap.assistantMessageKey,
+      assistantBaselineCount: this.snap.assistantTurnCount,
+    };
+  }
+
+  async editUserTurn(params: EditUserTurnParams): Promise<EditUserTurnResult> {
+    this.editCalls.push(params);
+    return this.editHandler(params);
+  }
+
+  async stopGeneration(): Promise<void> {
+    this.stopCount += 1;
+    this.snap.generating = false;
+  }
+
+  markTurnBaseline(): void {}
+
+  observe(listener: (event: AdapterEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  emitEvent(event: AdapterEvent): void {
+    for (const cb of this.listeners) {
+      cb(event);
+    }
+  }
+}
+
+describe('edit-and-rerun flow (turn-editor, sender, adapter, runtime, workbench UI)', () => {
+  it('replaces only the prompt section after [用户需求] without corrupting header words, and preserves [用户追问] trailer', () => {
+    const initial = buildInitialTaskPrompt({
+      session: 's-old',
+      request: 'r1',
+      round: 1,
+      projectName: 'demo',
+      os: 'windows',
+      userTask: 'search',
+    });
+    const updatedInit = buildUpdatedPromptText(initial, 'search', '优化 header 高度', {
+      targetSessionId: 's-new',
+    });
+    // System header tool signature `- search(...)` must stay untouched!
+    expect(updatedInit).toContain('- search({query, mode?:');
+    expect(updatedInit).toContain('[用户需求]\n优化 header 高度');
+    expect(updatedInit).toContain('session="s-new"');
+    expect(updatedInit).toContain('"session":"s-new"');
+    expect(updatedInit).not.toContain('s-old');
+    expect(parseGcbPromptIdentity(updatedInit)).toEqual({
+      sessionId: 's-new',
+      requestId: 'r1',
+      round: 1,
+    });
+
+    const followup = [
+      '[用户追问 · 请在当前会话上下文基础上继续]',
+      '修复 `header` 样式\n- 高度小一点',
+      '',
+      '[本轮标识] v=1 | session="s-abc" | request="r5" | round=5',
+      '请继续在回复末尾输出一个独立完整的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识。',
+    ].join('\n');
+    const updatedFollowup = buildUpdatedPromptText(
+      followup,
+      '修复 header 样式高度小一点', // rendered markdown textContent mismatch!
+      '把按钮改扁一点',
+    );
+    expect(updatedFollowup).toContain('[用户追问 · 请在当前会话上下文基础上继续]\n把按钮改扁一点');
+    expect(updatedFollowup).toContain('[本轮标识] v=1 | session="s-abc" | request="r5" | round=5');
+    expect(updatedFollowup).toContain('请继续在回复末尾输出一个独立完整的');
+  });
+
+  it('matches duplicate user turns by userTurnIndex, supports hover-hidden edit button, and excludes model-response & sibling turns', async () => {
+    document.body.innerHTML = '';
+
+    // Turn 0 container: user-query "继续" (NO edit button) + model-response WITH an Edit button (must be ignored!)
+    const c0 = document.createElement('div');
+    c0.className = 'conversation-container';
+    const u0 = document.createElement('user-query');
+    u0.setAttribute('data-message-id', 'u-0');
+    u0.textContent = '继续';
+    const m0 = document.createElement('model-response');
+    m0.setAttribute('data-message-id', 'm-0');
+    m0.textContent = '第一轮回答';
+    const modelEditBtn = document.createElement('button');
+    modelEditBtn.setAttribute('aria-label', 'Edit in Canvas');
+    const modelEditClicked = vi.fn();
+    modelEditBtn.addEventListener('click', modelEditClicked);
+    m0.appendChild(modelEditBtn);
+    c0.append(u0, m0);
+
+    // Turn 1 container: user-query "继续" WITH hover-hidden (opacity: 0) Edit button
+    const c1 = document.createElement('div');
+    c1.className = 'conversation-container';
+    const u1 = document.createElement('user-query');
+    u1.setAttribute('data-message-id', 'u-1');
+    const u1Text = document.createElement('div');
+    u1Text.textContent =
+      '[用户追问 · 请在当前会话上下文基础上继续]\n继续\n\n[本轮标识] v=1 | session="s-1" | request="r2" | round=2';
+    const u1EditBtn = document.createElement('button');
+    u1EditBtn.className = 'edit-button';
+    u1EditBtn.setAttribute('aria-label', 'Edit prompt');
+    u1EditBtn.style.opacity = '0';
+    u1.append(u1Text, u1EditBtn);
+    const m1 = document.createElement('model-response');
+    m1.setAttribute('data-message-id', 'm-1');
+    m1.textContent = '第二轮旧回答';
+    c1.append(u1, m1);
+
+    document.body.append(c0, c1);
+
+    // Trying to edit turn 0 must NOT click model-response's Edit button or turn 1's Edit button
+    const res0 = await editUserTurnInPage(
+      document,
+      'gemini',
+      { originalText: '继续', newText: '修改第一轮', userTurnIndex: 0 },
+      'https://gemini.google.com/app/thread123',
+    );
+    expect(res0.method).toBe('not-found');
+    expect(res0.reason).toContain('未提供');
+    expect(modelEditClicked).not.toHaveBeenCalled();
+
+    // Editing turn 1 ("继续", index 1) finds opacity:0 edit button, edits in place, returns baseline=1 & stale signature
+    let submitted = '';
+    u1EditBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.value = u1Text.textContent ?? '';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.textContent = 'Cancel';
+      const updateBtn = document.createElement('button');
+      updateBtn.textContent = 'Update';
+      updateBtn.addEventListener('click', () => {
+        submitted = ta.value;
+        u1Text.textContent = ta.value;
+        ta.remove();
+        updateBtn.remove();
+        cancelBtn.remove();
+      });
+      u1.append(ta, cancelBtn, updateBtn);
+    });
+
+    const res1 = await editUserTurnInPage(
+      document,
+      'gemini',
+      { originalText: '继续', newText: '改用 Tailwind 实现', userTurnIndex: 1 },
+      'https://gemini.google.com/app/thread123',
+    );
+    expect(res1.method).toBe('native-edit');
+    expect(res1.baselineAssistantCount).toBe(1);
+    expect(res1.baselineAssistantKey).toBe('a:m-0');
+    expect(res1.replacedAssistantSignature).toBe('conv:thread123|2|a:m-1|第二轮旧回答');
+    expect(res1.gcbIdentity).toEqual({ sessionId: 's-1', requestId: 'r2', round: 2 });
+    expect(submitted).toContain('改用 Tailwind 实现');
+    expect(submitted).toContain('request="r2" | round=2');
+  });
+
+  it('never leaks edit-button lookup across sibling user-query elements without conversation-container wrapper', async () => {
+    document.body.innerHTML = '';
+    const history = document.createElement('div');
+    const u0 = document.createElement('user-query');
+    u0.textContent = '第一个需求';
+    const internalTool = document.createElement('user-query');
+    internalTool.textContent = '以下为本地工具执行结果（GCB/1 数据信封）：{"type":"results"}';
+    const internalEdit = document.createElement('button');
+    internalEdit.setAttribute('aria-label', 'Edit text');
+    const clickedInternal = vi.fn();
+    internalEdit.addEventListener('click', clickedInternal);
+    internalTool.appendChild(internalEdit);
+    history.append(u0, internalTool);
+    document.body.appendChild(history);
+
+    const res = await editUserTurnInPage(document, 'gemini', {
+      originalText: '第一个需求',
+      newText: '修正后的需求',
+      userTurnIndex: 0,
+    });
+    expect(res.method).toBe('not-found');
+    expect(clickedInternal).not.toHaveBeenCalled();
+  });
+
+  it('cancels the inline editor cleanly when Update stays disabled for unchanged text', async () => {
+    document.body.innerHTML = '';
+    const u0 = document.createElement('user-query');
+    u0.textContent = '原始需求';
+    const editBtn = document.createElement('button');
+    editBtn.setAttribute('aria-label', 'Edit prompt');
+    u0.appendChild(editBtn);
+    document.body.appendChild(u0);
+
+    let cancelled = false;
+    editBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.value = '原始需求';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.textContent = '取消';
+      cancelBtn.addEventListener('click', () => {
+        cancelled = true;
+        ta.remove();
+        cancelBtn.remove();
+        updateBtn.remove();
+      });
+      const updateBtn = document.createElement('button');
+      updateBtn.textContent = '更新';
+      updateBtn.disabled = true;
+      u0.append(ta, cancelBtn, updateBtn);
+    });
+
+    const res = await editUserTurnInPage(document, 'gemini', {
+      originalText: '原始需求',
+      newText: '原始需求',
+      userTurnIndex: 0,
+    });
+    expect(res.method).toBe('not-found');
+    expect(res.reason).toContain('未修改');
+    expect(cancelled).toBe(true);
+    expect(u0.querySelector('textarea')).toBeNull();
+  });
+
+  it('allows sendMessageToGemini to overwrite existing composer draft only when replaceDraft is true while keeping uploaded images', async () => {
+    document.body.innerHTML = '';
+    const area = document.createElement('input-area-v2');
+    const preview = document.createElement('uploader-file-preview');
+    preview.textContent = 'img-chip';
+    const rich = document.createElement('rich-textarea');
+    const input = document.createElement('div');
+    input.setAttribute('contenteditable', 'true');
+    input.setAttribute('role', 'textbox');
+    input.textContent = 'old unsent draft prompt';
+    rich.appendChild(input);
+
+    let sentText = '';
+    const sendBtn = document.createElement('button');
+    sendBtn.className = 'send-button';
+    sendBtn.addEventListener('click', () => {
+      sentText = input.textContent ?? '';
+      input.textContent = '';
+    });
+    area.append(preview, rich, sendBtn);
+    document.body.appendChild(area);
+
+    // Without replaceDraft -> USER_REJECTED
+    const rejected = await sendMessageToGemini(
+      document,
+      'updated prompt text',
+      { documentId: 'doc-1', conversationKey: 'conv:new' },
+      { documentId: 'doc-1', getHref: () => 'https://gemini.google.com/app' },
+    );
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error?.code).toBe('USER_REJECTED');
+
+    // With replaceDraft: true -> replaces text, keeps image preview intact, submits cleanly
+    const accepted = await sendMessageToGemini(
+      document,
+      'updated prompt text',
+      { documentId: 'doc-1', conversationKey: 'conv:new' },
+      { documentId: 'doc-1', getHref: () => 'https://gemini.google.com/app', replaceDraft: true },
+    );
+    expect(accepted.ok).toBe(true);
+    expect(sentText).toBe('updated prompt text');
+    expect(area.querySelector('uploader-file-preview')).toBe(preview);
+  });
+
+  it('replaces unsent composer draft and collapses duplicate unsent cards instead of adding another card', async () => {
+    const adapter = new FakeEditableAdapter({
+      conversationKey: 'conv:new',
+      documentId: 'doc-1',
+      userTurnCount: 0,
+      assistantTurnCount: 0,
+      draft: buildInitialTaskPrompt({
+        session: 's-dup',
+        request: 'r1',
+        round: 1,
+        projectName: 'demo-app',
+        os: 'windows',
+        userTask: 'header条的高度小一点，按钮扁一点！优化一下',
+      }),
+    });
+    const store = new MemoryCheckpointStore();
+    const host = createFakeHost();
+    const runtime = new AgentRuntime(adapter, host, store);
+
+    // Seed checkpoint matching the user's screenshot: 5 duplicate unsent cards + paused on USER_REJECTED
+    const dupMessages = Array.from({ length: 5 }, (_, i) => ({
+      id: `msg-u-${i + 1}`,
+      role: 'user' as const,
+      round: i + 1,
+      timestampMs: 1700000000000 + i * 1000,
+      parts: [{ kind: 'text' as const, text: 'header条的高度小一点，按钮扁一点！优化一下' }],
+    }));
+    await store.saveCheckpoint({
+      sessionId: 's-dup',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-1',
+        conversationKey: 'conv:new',
+        route: '/app',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      state: 'PAUSED',
+      round: 5,
+      maxRounds: 50,
+      requestId: 'r5',
+      pendingOutboundText: '[用户追问] ...',
+      pendingNextRequestId: 'r5',
+      pendingNextRound: 5,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: '发送失败 (USER_REJECTED)：Input box contains an unsent user draft',
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: dupMessages,
+      updatedAtMs: Date.now(),
+    });
+    await runtime.recover();
+
+    const result = await runtime.editAndRerunMessage({
+      originalText: 'header条的高度小一点，按钮扁一点！优化一下',
+      newText: 'header条的高度再小一点，按钮更扁一点！',
+      userTurnIndex: 1,
+      messageId: 'msg-u-2',
+    });
+
+    expect(result.method).toBe('composer-draft');
+    expect(result.checkpoint.state).toBe('WAIT_AI');
+    expect(result.checkpoint.round).toBe(1);
+    expect(result.checkpoint.requestId).toBe('r1');
+    expect(result.checkpoint.messages).toHaveLength(1);
+    expect(result.checkpoint.messages![0]!.parts).toEqual([
+      { kind: 'text', text: 'header条的高度再小一点，按钮更扁一点！' },
+    ]);
+    expect(adapter.sentCalls).toHaveLength(1);
+    expect(adapter.sentCalls[0]!.options).toEqual({ replaceDraft: true });
+    expect(adapter.sentCalls[0]!.text).toContain('[用户需求]\nheader条的高度再小一点，按钮更扁一点！');
+    expect(adapter.sentCalls[0]!.text).toContain('session="s-dup" | request="r1" | round=1');
+    expect(adapter.editCalls).toHaveLength(0);
+    runtime.dispose();
+  });
+
+  it('collapses duplicate unsent follow-up cards after a sent turn while keeping earlier history intact', async () => {
+    const adapter = new FakeEditableAdapter({
+      route: '/app/chat99',
+      conversationKey: 'conv:chat99',
+      documentId: 'doc-99',
+      userTurnCount: 1,
+      assistantTurnCount: 1,
+      assistantMessageKey: 'a:m-0',
+      text: '第一轮已完成',
+      draft:
+        '[用户追问 · 请在当前会话上下文基础上继续]\n继续\n\n[本轮标识] v=1 | session="s-99" | request="r2" | round=2',
+    });
+    adapter.transcript = {
+      route: '/app/chat99',
+      conversationKey: 'conv:chat99',
+      documentId: 'doc-99',
+      generating: false,
+      turns: [
+        { role: 'user', index: 0, messageKey: 'u:0', rawText: '继续', extractedUserPrompt: '继续', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 0, messageKey: 'a:m-0', rawText: '第一轮已完成', displayProse: '第一轮已完成', gcbCodeBlocks: [] },
+      ],
+    };
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-99',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: { tabId: 1, documentId: 'doc-99', conversationKey: 'conv:chat99', route: '/app/chat99', workspaceId: 'ws-1' },
+      mode: 'agent',
+      autoSend: true,
+      state: 'PAUSED',
+      round: 3,
+      maxRounds: 50,
+      requestId: 'r3',
+      pendingOutboundText: '[用户追问] ...',
+      pendingNextRequestId: 'r3',
+      pendingNextRound: 3,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: 'USER_REJECTED',
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [
+        { id: 'u1', role: 'user', round: 1, timestampMs: 1, domMessageKey: 'u:0', parts: [{ kind: 'text', text: '继续' }] },
+        { id: 'a1', role: 'assistant', round: 1, timestampMs: 2, domMessageKey: 'a:m-0', parts: [{ kind: 'text', text: '第一轮已完成' }] },
+        { id: 'u2', role: 'user', round: 2, timestampMs: 3, parts: [{ kind: 'text', text: '继续' }] },
+        { id: 'u3', role: 'user', round: 3, timestampMs: 4, parts: [{ kind: 'text', text: '继续' }] },
+      ],
+      updatedAtMs: 5,
+    });
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    // Even though text "继续" matches u1 in DOM, editing u2 (index 1) must recognize it is unsent
+    // and NOT overwrite sent u1!
+    const res = await runtime.editAndRerunMessage({
+      originalText: '继续',
+      newText: '把按钮高度改成 28px',
+      userTurnIndex: 1,
+      messageId: 'u2',
+    });
+    expect(res.method).toBe('composer-draft');
+    expect(res.checkpoint.state).toBe('WAIT_AI');
+    expect(res.checkpoint.round).toBe(2);
+    expect(res.checkpoint.requestId).toBe('r2');
+    expect(res.checkpoint.messages?.map((m) => m.id)).toEqual(['u1', 'a1', 'u2']);
+    expect(res.checkpoint.messages![2]!.parts).toEqual([{ kind: 'text', text: '把按钮高度改成 28px' }]);
+    expect(adapter.editCalls).toHaveLength(0);
+    expect(adapter.sentCalls).toHaveLength(1);
+    expect(adapter.sentCalls[0]!.options).toEqual({ replaceDraft: true });
+    expect(adapter.sentCalls[0]!.text).toContain('[用户追问 ·');
+    expect(adapter.sentCalls[0]!.text).toContain('把按钮高度改成 28px');
+    expect(adapter.sentCalls[0]!.text).toContain('request="r2" | round=2');
+    runtime.dispose();
+  });
+
+  it('stops active generation before performing native-edit during WAIT_AI', async () => {
+    const adapter = new FakeEditableAdapter({
+      route: '/app/live1',
+      conversationKey: 'conv:live1',
+      documentId: 'doc-live1',
+      userTurnCount: 1,
+      assistantTurnCount: 1,
+      generating: true,
+      text: '正在输出一半...',
+    });
+    adapter.transcript = {
+      route: '/app/live1',
+      conversationKey: 'conv:live1',
+      documentId: 'doc-live1',
+      generating: false,
+      turns: [
+        { role: 'user', index: 0, messageKey: 'u:0', rawText: '旧任务', extractedUserPrompt: '旧任务', isInternalGcbEnvelope: false },
+      ],
+    };
+    adapter.editHandler = async () => ({
+      method: 'native-edit',
+      baselineAssistantCount: 0,
+      baselineAssistantKey: null,
+      gcbIdentity: { sessionId: 's-live', requestId: 'r1', round: 1 },
+    });
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-live',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: { tabId: 1, documentId: 'doc-live1', conversationKey: 'conv:live1', route: '/app/live1', workspaceId: 'ws-1' },
+      mode: 'agent',
+      autoSend: true,
+      state: 'WAIT_AI',
+      round: 1,
+      maxRounds: 50,
+      requestId: 'r1',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [
+        { id: 'mu1', role: 'user', round: 1, timestampMs: 1, domMessageKey: 'u:0', parts: [{ kind: 'text', text: '旧任务' }] },
+      ],
+      updatedAtMs: 2,
+    });
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    const res = await runtime.editAndRerunMessage({
+      originalText: '旧任务',
+      newText: '修正后的新任务',
+      userTurnIndex: 0,
+      messageId: 'mu1',
+    });
+    expect(adapter.stopCount).toBeGreaterThanOrEqual(1);
+    expect(res.method).toBe('native-edit');
+    expect(res.checkpoint.state).toBe('WAIT_AI');
+    expect(res.checkpoint.messages).toHaveLength(1);
+    expect(res.checkpoint.messages![0]!.parts).toEqual([{ kind: 'text', text: '修正后的新任务' }]);
+    runtime.dispose();
+  });
+
+  it('truncates later turns on native-edit, ignores stale pre-edit replies, absorbs split checkpoints, and never duplicates on failed native-edit', async () => {
+    const adapter = new FakeEditableAdapter({
+      route: '/app/chat42',
+      conversationKey: 'conv:chat42',
+      documentId: 'doc-42',
+      userTurnCount: 2,
+      assistantTurnCount: 2,
+      assistantMessageKey: 'a:m-1',
+      text: '旧的第二轮回复',
+    });
+    adapter.transcript = {
+      route: '/app/chat42',
+      conversationKey: 'conv:chat42',
+      documentId: 'doc-42',
+      generating: false,
+      turns: [
+        { role: 'user', index: 0, messageKey: 'u:0', rawText: '第一问', extractedUserPrompt: '第一问', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 0, messageKey: 'a:m-0', rawText: '旧的第一轮回复', displayProse: '旧的第一轮回复', gcbCodeBlocks: [] },
+        { role: 'user', index: 1, messageKey: 'u:1', rawText: '第二问', extractedUserPrompt: '第二问', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 1, messageKey: 'a:m-1', rawText: '旧的第二轮回复', displayProse: '旧的第二轮回复', gcbCodeBlocks: [] },
+      ],
+    };
+
+    const store = new MemoryCheckpointStore();
+    const host = createFakeHost();
+    // Pre-existing older unmerged checkpoint for the same conversation
+    await store.saveCheckpoint({
+      sessionId: 's-legacy',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-40',
+        conversationKey: 'conv:chat42',
+        route: '/app/chat42',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      state: 'COMPLETED',
+      round: 1,
+      maxRounds: 50,
+      requestId: 'r1',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: 'legacy',
+      logs: [],
+      messages: [
+        { id: 'old-u', role: 'user', round: 1, timestampMs: 100, parts: [{ kind: 'text', text: '第一问' }] },
+        { id: 'old-a', role: 'assistant', round: 1, timestampMs: 200, parts: [{ kind: 'text', text: '旧的第一轮回复' }] },
+      ],
+      updatedAtMs: 500,
+    });
+
+    await store.saveCheckpoint({
+      sessionId: 's-42',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-42',
+        conversationKey: 'conv:chat42',
+        route: '/app/chat42',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      state: 'COMPLETED',
+      round: 2,
+      maxRounds: 50,
+      requestId: 'r2',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: 'done',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: '旧的第二轮回复',
+      logs: [],
+      messages: [
+        { id: 'mu1', role: 'user', round: 1, timestampMs: 1000, domMessageKey: 'u:0', parts: [{ kind: 'text', text: '第一问' }] },
+        { id: 'ma1', role: 'assistant', round: 1, timestampMs: 2000, domMessageKey: 'a:m-0', parts: [{ kind: 'text', text: '旧的第一轮回复' }] },
+        { id: 'mu2', role: 'user', round: 2, timestampMs: 3000, domMessageKey: 'u:1', parts: [{ kind: 'text', text: '第二问' }] },
+        { id: 'ma2', role: 'assistant', round: 2, timestampMs: 4000, domMessageKey: 'a:m-1', parts: [{ kind: 'text', text: '旧的第二轮回复' }] },
+      ],
+      updatedAtMs: 5000,
+    });
+
+    const runtime = new AgentRuntime(adapter, host, store);
+    await runtime.recover();
+
+    // 1) When native edit fails, throw error and do NOT duplicate or drop messages!
+    adapter.editHandler = async () => ({
+      method: 'not-found',
+      reason: '左侧 Gemini 页面该条消息未提供「编辑」按钮',
+    });
+    await expect(
+      runtime.editAndRerunMessage({
+        originalText: '第一问',
+        newText: '修正后的第一问',
+        userTurnIndex: 0,
+        messageId: 'mu1',
+      }),
+    ).rejects.toThrow('未提供「编辑」按钮');
+    expect(runtime.getCheckpoint()?.messages).toHaveLength(4);
+    expect(adapter.sentCalls).toHaveLength(0);
+
+    // 2) When native edit succeeds, truncate messages to [mu1_edited], reset round=1 & baseline=0,
+    // and ignore stale pre-edit tail `旧的第二轮回复` before Gemini clears old DOM!
+    adapter.editHandler = async () => ({
+      method: 'native-edit',
+      baselineAssistantCount: 0,
+      baselineAssistantKey: null,
+      replacedAssistantSignature: 'conv:chat42|1|a:m-0|旧的第一轮回复',
+      preEditTailSignature: 'conv:chat42|2|a:m-1|旧的第二轮回复',
+      editedDomMessageKey: 'u:0-edited',
+      gcbIdentity: { sessionId: 's-42', requestId: 'r1', round: 1 },
+    });
+
+    const res = await runtime.editAndRerunMessage({
+      originalText: '第一问',
+      newText: '修正后的第一问',
+      userTurnIndex: 0,
+      messageId: 'mu1',
+    });
+
+    expect(res.method).toBe('native-edit');
+    expect(res.checkpoint.state).toBe('WAIT_AI');
+    expect(res.checkpoint.round).toBe(1);
+    expect(res.checkpoint.requestId).toBe('r1');
+    expect(res.checkpoint.waitBaselineCount).toBe(0);
+    expect(res.checkpoint.waitBaselineKey).toBeNull();
+    expect(res.checkpoint.mergedSessionIds).toContain('s-legacy');
+    expect(res.checkpoint.messages).toHaveLength(1);
+    expect(res.checkpoint.messages![0]!.parts).toEqual([{ kind: 'text', text: '修正后的第一问' }]);
+
+    // Emit stale turn_completed for old reply -> must be ignored!
+    adapter.emitEvent({
+      type: 'turn_completed',
+      snapshot: { ...adapter.snap },
+    });
+    await Promise.resolve();
+    expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+
+    // Emit new completed reply for edited round 1 -> must be accepted and complete!
+    const doneJson = JSON.stringify({
+      v: 1,
+      type: 'done',
+      session: 's-42',
+      request: 'r1',
+      round: 1,
+      summary: '已按修正后的第一问完成',
+      tests: 'not_run',
+    });
+    adapter.snap = {
+      ...adapter.snap,
+      userTurnCount: 1,
+      assistantTurnCount: 1,
+      assistantMessageKey: 'a:m-0-new',
+      text: `这是全新的回复\n\`\`\`gcb\n${doneJson}\n\`\`\``,
+      displayProse: '这是全新的回复',
+      gcbCodeBlocks: [doneJson],
+      generating: false,
+    };
+    adapter.emitEvent({ type: 'turn_completed', snapshot: { ...adapter.snap } });
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.state).toBe('COMPLETED');
+    });
+
+    // Later DOM history sync must NOT resurrect s-legacy or duplicate edited user bubble!
+    await runtime.syncConversationHistory({
+      platform: 'gemini',
+      conversationKey: 'conv:chat42',
+      tabId: 1,
+      documentId: 'doc-42',
+      route: '/app/chat42',
+      workspaceId: 'ws-1',
+      transcript: {
+        route: '/app/chat42',
+        conversationKey: 'conv:chat42',
+        documentId: 'doc-42',
+        generating: false,
+        turns: [
+          { role: 'user', index: 0, messageKey: 'u:0-edited', rawText: '修正后的第一问', extractedUserPrompt: '修正后的第一问', isInternalGcbEnvelope: false },
+          { role: 'assistant', index: 0, messageKey: 'a:m-0-new', rawText: adapter.snap.text, displayProse: '这是全新的回复', gcbCodeBlocks: [doneJson] },
+        ],
+      },
+    });
+    const finalMsgs = runtime.getCheckpoint()?.messages ?? [];
+    expect(finalMsgs.filter((m) => m.role === 'user')).toHaveLength(1);
+    expect(finalMsgs[0]!.parts).toEqual([{ kind: 'text', text: '修正后的第一问' }]);
+    runtime.dispose();
+  });
+
+  it('refuses to overwrite unrelated manual composer draft on unsent turn edit', async () => {
+    const adapter = new FakeEditableAdapter({
+      conversationKey: 'conv:new',
+      userTurnCount: 0,
+      draft: '用户自己手写的完全无关的备忘录草稿',
+    });
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-manual',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: { tabId: 1, documentId: 'doc-1', conversationKey: 'conv:new', workspaceId: 'ws-1' },
+      mode: 'agent',
+      autoSend: false,
+      state: 'SEND_RESULT',
+      round: 1,
+      maxRounds: 50,
+      requestId: 'r1',
+      pendingOutboundText: '你是当前用户授权本地项目「demo-app」\n[用户需求]\n旧需求',
+      pendingNextRequestId: 'r1',
+      pendingNextRound: 1,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [{ id: 'm1', role: 'user', round: 1, timestampMs: 1, parts: [{ kind: 'text', text: '旧需求' }] }],
+      updatedAtMs: 1,
+    });
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    await expect(
+      runtime.editAndRerunMessage({
+        originalText: '旧需求',
+        newText: '新需求',
+        userTurnIndex: 0,
+        messageId: 'm1',
+      }),
+    ).rejects.toThrow('其他未发送草稿');
+    expect(runtime.getCheckpoint()?.messages).toHaveLength(1);
+    expect(adapter.sentCalls).toHaveLength(0);
+    runtime.dispose();
+  });
+
+  it('tracks regenerated earlier turns in DomGeminiAdapter after markTurnBaseline with pre-edit ignore signatures', async () => {
+    document.body.innerHTML = `
+      <user-query data-message-id="u-0">A</user-query>
+      <model-response data-message-id="m-0">old A</model-response>
+      <user-query data-message-id="u-1">B</user-query>
+      <model-response data-message-id="m-1">old B</model-response>
+    `;
+    const adapter = new DomGeminiAdapter({
+      doc: document,
+      win: window,
+      documentId: 'doc-g',
+      debounceMs: 15,
+      stabilityCheckMs: 25,
+    });
+    const completed: string[] = [];
+    const unsub = adapter.observe((ev) => {
+      if (ev.type === 'turn_completed') completed.push(ev.snapshot.text);
+    });
+
+    const snap = await adapter.snapshot();
+    adapter.markTurnBaseline(
+      { ...snap, assistantTurnCount: 0, assistantMessageKey: null },
+      ['conv:new|1|a:m-0|old A', 'conv:new|2|a:m-1|old B'],
+    );
+
+    // Trigger mutation with stale old A still mounted -> ignored
+    document.querySelector('[data-message-id="u-1"]')?.remove();
+    document.querySelector('[data-message-id="m-1"]')?.remove();
+    await new Promise((r) => setTimeout(r, 90));
+    expect(completed).toEqual([]);
+
+    // Now Gemini generates brand-new reply (assistantTurnCount=1 < pre-edit 2!) -> emitted!
+    document.querySelector('[data-message-id="m-0"]')!.textContent = 'fresh A';
+    await vi.waitFor(() => {
+      expect(completed).toEqual(['fresh A']);
+    });
+    unsub();
+  });
+
+  it('ignores steering bubbles for index, uses data-raw-user-text, displays inline error, preserves draft on re-render, and remaps sent images', async () => {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const buildDom = () => {
+      root.innerHTML = '';
+      const steer = document.createElement('div');
+      steer.className = 'wb-msg wb-msg-user';
+      steer.innerHTML = '<div class="wb-steer-bubble">↳ 纠偏：跳过测试</div>';
+
+      const msgWrap = document.createElement('div');
+      msgWrap.className = 'wb-msg wb-msg-user';
+      msgWrap.dataset.msgId = 'msg-real-1';
+      msgWrap.dataset.domMessageKey = 'u:0';
+      msgWrap.dataset.rawUserText = '优化 `header`\n- 高度小一点';
+      msgWrap.innerHTML = `
+        <div class="wb-user-bubble">
+          <div class="wb-user-bubble-content"><p>优化 <code>header</code></p><ul><li>高度小一点</li></ul></div>
+        </div>
+        <div class="wb-msg-actions user"></div>
+      `;
+      root.append(steer, msgWrap);
+    };
+    buildDom();
+
+    let shouldFail = true;
+    const rerunFromMessage = vi.fn(async () => {
+      if (shouldFail) throw new Error('该条历史消息不支持原地编辑');
+    });
+    const editorUi = mountWorkbenchMessageEditor(root, { rerunFromMessage });
+
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-user-msg-edit"]')!.click();
+    let ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-inline-edit-textarea"]')!;
+    expect(ta.value).toBe('优化 `header`\n- 高度小一点');
+
+    ta.value = '优化 `header` 高度为 36px';
+    ta.dispatchEvent(new Event('input'));
+
+    // Simulate background full re-render -> inline editor & draft must survive!
+    buildDom();
+    await vi.waitFor(() => {
+      const restored = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-inline-edit-textarea"]');
+      expect(restored).not.toBeNull();
+      expect(restored!.value).toBe('优化 `header` 高度为 36px');
+    });
+
+    // Failed submit renders inline error instead of silently closing
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-inline-edit-submit"]')!.click();
+    await vi.waitFor(() => {
+      const errEl = root.querySelector<HTMLElement>('[data-testid="wb-inline-edit-error"]')!;
+      expect(errEl.hidden).toBe(false);
+      expect(errEl.textContent).toContain('该条历史消息不支持原地编辑');
+    });
+    expect(rerunFromMessage).toHaveBeenCalledWith({
+      originalText: '优化 `header`\n- 高度小一点',
+      newText: '优化 `header` 高度为 36px',
+      userTurnIndex: 0, // steering bubble excluded!
+      messageId: 'msg-real-1',
+      domMessageKey: 'u:0',
+    });
+
+    // Successful submit closes editor
+    shouldFail = false;
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-inline-edit-submit"]')!.click();
+    await vi.waitFor(() => {
+      expect(root.querySelector('[data-testid="wb-inline-edit-box"]')).toBeNull();
+    });
+
+    // Composer image thumbnail remapping on prompt edit
+    const imgRoot = document.createElement('div');
+    imgRoot.innerHTML = '<div class="wb-composer"><div class="wb-composer-left"></div></div>';
+    document.body.appendChild(imgRoot);
+    const imgHandle = mountWorkbenchComposerImages(imgRoot);
+    const tinyPng = new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' });
+    await imgHandle.addFiles([tinyPng]);
+    imgHandle.consumeImagesForSubmit('旧提示词');
+    imgHandle.remapSentImagesPrompt('旧提示词', '新提示词');
+
+    const editedBubble = document.createElement('div');
+    editedBubble.className = 'wb-user-bubble';
+    editedBubble.innerHTML = '<div class="wb-user-bubble-content">新提示词</div>';
+    imgRoot.appendChild(editedBubble);
+    await vi.waitFor(() => {
+      expect(editedBubble.querySelectorAll('[data-testid="wb-user-bubble-images"] img')).toHaveLength(1);
+    });
+
+    imgHandle.dispose();
+    editorUi.dispose();
+    root.remove();
+    imgRoot.remove();
+  });
+});

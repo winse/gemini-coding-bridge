@@ -831,4 +831,35 @@ describe('V3 Subagent Parallel Orchestration, Chain Pipeline, Permission Ceiling
     expect(steered).toBe(true);
     await orchestrator.stopAll();
   });
+
+  it('allows scaling ManagedWorkerTabPool concurrency up to 16 and clamps out-of-range limits', async () => {
+    let nextTabId = 500;
+    const pool = new ManagedWorkerTabPool(async () => {
+      const tabId = ++nextTabId;
+      return {
+        tabId,
+        adapter: new ScriptedTabAdapter(tabId, () => ''),
+        destroy: async () => undefined,
+      };
+    }, 16);
+
+    expect(pool.getStatus().maxConcurrency).toBe(16);
+
+    const leases = await Promise.all(
+      Array.from({ length: 16 }, (_, idx) => pool.acquire(`sub-${idx + 1}`)),
+    );
+    expect(pool.getStatus().activeWorkers).toBe(16);
+    expect(pool.getStatus().queuedTasks).toBe(0);
+
+    // Exceeding 16 clamps to 16; values below 1 clamp to 1
+    pool.setMaxConcurrency(32);
+    expect(pool.getStatus().maxConcurrency).toBe(16);
+    pool.setMaxConcurrency(0);
+    expect(pool.getStatus().maxConcurrency).toBe(1);
+    pool.setMaxConcurrency(12);
+    expect(pool.getStatus().maxConcurrency).toBe(12);
+
+    await Promise.all(leases.map((l) => l.release(false)));
+    await pool.disposeAll();
+  });
 });

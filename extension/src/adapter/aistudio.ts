@@ -2,10 +2,18 @@ import {
   extractAssistantDisplay,
   extractUserTurnBlockText,
   isStandaloneGcbV1Json,
+  measureAssistantThoughtsLength,
   normalizeCodeBlockText,
 } from './reader';
 import { classifyDomUserTurn } from '../storage/history-sync';
-import { isButtonInteractable, isElementVisible, isInsideGcbUi, PLATFORM_BLOCK_KEYWORDS } from './selectors';
+import {
+  isButtonInteractable,
+  isElementVisible,
+  isHiddenWithinTurn,
+  isInsideGcbUi,
+  isInsideThoughts,
+  PLATFORM_BLOCK_KEYWORDS,
+} from './selectors';
 import { isSamePayloadText, userTurnMatchesPayload } from './sender';
 import {
   AdapterEvent,
@@ -14,8 +22,32 @@ import {
   ConversationTranscript,
   DomTranscriptTurn,
   PlatformAdapter,
+  RetryLastTurnOptions,
+  RetryLastTurnResult,
+  SendMessageOptions,
   SendReceipt,
 } from './types';
+
+const AISTUDIO_RETRY_LABEL_RE =
+  /\b(?:retry|try\s+again|rerun|re-run|regenerate|redo)\b|重试|重試|重新运行|重新执行|重新生成|再试一次/i;
+
+const AISTUDIO_NON_RETRY_LABEL_RE =
+  /\b(?:copy|share|feedback|report|stop|cancel|delete|remove|edit|more|close|dismiss)\b|复制|分享|反馈|举报|停止|取消|删除|编辑|更多|关闭/i;
+
+function isSafeAIStudioRetryButton(btn: HTMLButtonElement): boolean {
+  if (isInsideMonacoEditor(btn) || !isButtonInteractable(btn)) return false;
+  const label = [
+    btn.getAttribute('aria-label') ?? '',
+    btn.getAttribute('mattooltip') ?? '',
+    btn.getAttribute('title') ?? '',
+    btn.textContent ?? '',
+  ]
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!label || AISTUDIO_NON_RETRY_LABEL_RE.test(label)) return false;
+  return AISTUDIO_RETRY_LABEL_RE.test(label);
+}
 
 export const AISTUDIO_SELECTORS = {
   // Standard `/prompts/*` Chat + `/apps/*` Build Assistant inputs (Monaco code editor explicitly excluded!)
@@ -227,7 +259,7 @@ function collectAIStudioTurns(doc: Document): ParsedTurns {
   return { userEls, assistantEls, orderedTurns, lastTurnRole };
 }
 
-function computeAIStudioTurnKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
+export function computeAIStudioTurnKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
   const explicitId =
     el.getAttribute('id') ||
     el.getAttribute('data-turn-id') ||
@@ -287,12 +319,18 @@ function extractAIStudioAssistantGcbBlocks(el: HTMLElement, rawText: string): st
   for (const sel of AISTUDIO_SELECTORS.gcbCodeBlocks) {
     const blocks = Array.from(el.querySelectorAll<HTMLElement>(sel));
     if (blocks.length > 0) {
+      const seenExplicit = new Set<string>();
       for (const b of blocks) {
-        if (b.closest('blockquote')) continue;
-        const code = (b.textContent ?? '').trim();
-        if (code) gcbCodeBlocks.push(code);
+        if (b.closest('blockquote') || isInsideThoughts(b) || isHiddenWithinTurn(b, el)) continue;
+        const code = normalizeCodeBlockText(b.textContent ?? '');
+        if (code && !seenExplicit.has(code)) {
+          seenExplicit.add(code);
+          gcbCodeBlocks.push(code);
+        }
       }
-      break;
+      if (gcbCodeBlocks.length > 0) {
+        break;
+      }
     }
   }
   if (gcbCodeBlocks.length === 0 && rawText.includes('```')) {
@@ -304,7 +342,7 @@ function extractAIStudioAssistantGcbBlocks(el: HTMLElement, rawText: string): st
       el.querySelectorAll<HTMLElement>('pre code, ms-code-block pre, pre'),
     );
     for (const b of genericBlocks) {
-      if (b.closest('blockquote') || b.closest('ms-thought-chunk')) continue;
+      if (b.closest('blockquote') || isInsideThoughts(b) || isHiddenWithinTurn(b, el)) continue;
       if (b.tagName === 'PRE' && b.querySelector('code')) continue;
       const code = normalizeCodeBlockText(b.textContent ?? '');
       if (!code || seen.has(code)) continue;
@@ -466,6 +504,8 @@ export function readAIStudioSnapshot(
       )
     : { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
 
+  const thinkingTextLength = measureAssistantThoughtsLength(lastAssistant);
+
   return {
     route,
     conversationKey,
@@ -478,6 +518,7 @@ export function readAIStudioSnapshot(
     displayProse: display.displayProse,
     streamingGcbBlock: display.streamingGcbBlock,
     streamingGcbRaw: display.streamingGcbRaw,
+    thinkingTextLength,
     generating,
     draft,
     composerReady,
@@ -601,9 +642,34 @@ export class DomAIStudioAdapter implements PlatformAdapter {
     this.recordMountedTurnsAsHistorical(snap);
   }
 
+  armSubmissionCycleAfterEdit(
+    snap: ConversationSnapshot,
+    ignoredAssistantTexts: readonly string[] = [],
+  ): void {
+    this.deliveredTurnContentSignatures.clear();
+    const { assistantEls } = collectAIStudioTurns(this.doc);
+    const keepCount = Math.min(assistantEls.length, Math.max(0, snap.assistantTurnCount));
+    for (let i = 0; i < keepCount; i += 1) {
+      const txt = (assistantEls[i]?.textContent ?? '').trim();
+      if (txt) {
+        this.deliveredTurnContentSignatures.add(this.contentSignature(snap.conversationKey, txt));
+      }
+    }
+    for (const raw of ignoredAssistantTexts) {
+      const txt = raw.trim();
+      if (txt) {
+        this.deliveredTurnContentSignatures.add(this.contentSignature(snap.conversationKey, txt));
+      }
+    }
+    this.baselineAssistantText = '';
+    this.activeSubmissionCycle = true;
+    this.sawLiveGenerationSinceBaseline = false;
+  }
+
   async send(
     text: string,
     expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
+    options?: SendMessageOptions,
   ): Promise<SendReceipt> {
     const preSnap = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
 
@@ -650,7 +716,7 @@ export class DomAIStudioAdapter implements PlatformAdapter {
     }
 
     const alreadyPopulated = preSnap.draft.length > 0 && isSamePayloadText(preSnap.draft, text);
-    if (preSnap.draft.length > 0 && !alreadyPopulated) {
+    if (preSnap.draft.length > 0 && !alreadyPopulated && !options?.replaceDraft) {
       return {
         ok: false,
         submittedAtMs: Date.now(),
@@ -814,6 +880,75 @@ export class DomAIStudioAdapter implements PlatformAdapter {
     if (stopBtn && !stopBtn.disabled) {
       stopBtn.click();
     }
+  }
+
+  async retryLastTurn(options: RetryLastTurnOptions = {}): Promise<RetryLastTurnResult> {
+    const snap = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
+    if (snap.generating || snap.platformBlocked) {
+      return {
+        ok: false,
+        method: 'not-found',
+        reason: snap.platformBlocked ? 'Platform blocked' : 'Generation still active',
+      };
+    }
+
+    for (const sel of AISTUDIO_SELECTORS.alertBanners) {
+      const alerts = Array.from(this.doc.querySelectorAll<HTMLElement>(sel));
+      for (const alertEl of alerts) {
+        if (isInsideMonacoEditor(alertEl)) continue;
+        const btn = Array.from(alertEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+          isSafeAIStudioRetryButton(b),
+        );
+        if (btn) {
+          this.activeSubmissionCycle = true;
+          this.sawLiveGenerationSinceBaseline = false;
+          btn.click();
+          return { ok: true, method: 'error-retry' };
+        }
+      }
+    }
+
+    const { userEls, assistantEls, lastTurnRole } = collectAIStudioTurns(this.doc);
+    const baseCount = options.baselineAssistantCount ?? 0;
+    const isPostBaselineModel =
+      lastTurnRole === 'model' &&
+      (snap.assistantTurnCount > baseCount ||
+        (options.baselineAssistantKey !== undefined &&
+          snap.assistantMessageKey !== null &&
+          snap.assistantMessageKey !== options.baselineAssistantKey &&
+          snap.assistantTurnCount >= Math.max(1, baseCount)));
+
+    if (isPostBaselineModel) {
+      const lastModel = assistantEls[assistantEls.length - 1];
+      const redoBtn = lastModel
+        ? Array.from(lastModel.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+            isSafeAIStudioRetryButton(b),
+          )
+        : undefined;
+      if (redoBtn) {
+        this.activeSubmissionCycle = true;
+        this.sawLiveGenerationSinceBaseline = false;
+        redoBtn.click();
+        return { ok: true, method: 'regenerate' };
+      }
+    }
+
+    if (lastTurnRole === 'user') {
+      const lastUser = userEls[userEls.length - 1];
+      const rerunBtn = lastUser
+        ? Array.from(lastUser.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+            isSafeAIStudioRetryButton(b),
+          )
+        : undefined;
+      if (rerunBtn) {
+        this.activeSubmissionCycle = true;
+        this.sawLiveGenerationSinceBaseline = false;
+        rerunBtn.click();
+        return { ok: true, method: 'rerun-user' };
+      }
+    }
+
+    return { ok: false, method: 'not-found' };
   }
 
   observe(listener: (event: AdapterEvent) => void): () => void {

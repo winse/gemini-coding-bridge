@@ -1,8 +1,14 @@
 import { ConversationTranscript, DomTranscriptTurn } from '../adapter/types';
+import { DEFAULT_MAX_ROUNDS, hasRoundLimit } from '../agent/turn-gate';
 import { PermissionMode } from '../native/client';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
 import { stripRenderedGcbBlocks } from '../protocol/streaming-filter';
-import { describeToolCallActivity } from '../sidepanel/feedback-model';
+import {
+  describeToolCallActivity,
+  isAttentionPausedCheckpoint,
+  isAutoSendingCheckpoint,
+  isPendingManualSendCheckpoint,
+} from '../sidepanel/feedback-model';
 import {
   ActivityLogEntry,
   BackgroundJobRecord,
@@ -20,11 +26,25 @@ export interface SessionThreadSummary {
   conversationKey: string;
   route?: string;
   workspaceId: string;
+  projectId?: string;
   projectName: string;
+  title?: string;
   round: number;
   state: TaskCheckpoint['state'];
   summary: string;
   updatedAtMs: number;
+  /** Live bound tabId when this conversation is currently owned by an active/open runtime slot. */
+  tabId?: number;
+  /** True when a live runtime slot for this conversation is waiting on a user approval decision. */
+  hasPendingApproval?: boolean;
+  /** True when a live runtime slot for this conversation is paused on a parallel-session file lock. */
+  hasPendingFileLock?: boolean;
+  /** True when this conversation is waiting for explicit manual send confirmation. */
+  hasPendingOutbound?: boolean;
+  /** True when `SEND_RESULT` is actively auto-sending in flight. */
+  isAutoSending?: boolean;
+  /** True when a paused/failed conversation actively needs user intervention. */
+  needsAttention?: boolean;
 }
 
 export interface ClassifiedDomUserTurn {
@@ -36,10 +56,13 @@ export interface ClassifiedDomUserTurn {
 
 const INTERNAL_ENVELOPE_MARKERS = [
   '以下为本地工具执行结果（GCB/1',
+  '[系统节奏提醒]',
   '[协议自愈提醒',
+  '[格式提醒]',
   '上一条回复中的 GCB/1 协议块缺失或格式无效',
   '[后台异步作业/子代理完成事件通知]',
   '[后台等待已唤醒]',
+  '[文件锁冲突处理确认]',
 ];
 
 const STEERING_HEADER = '[用户在执行中补充的新指令，请优先遵循]';
@@ -110,12 +133,34 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
     const tailIdx =
       idIdx !== -1
         ? idIdx
-        : afterHeader.search(/(?:\n|\s*)请继续在回复末尾输出一个独立完整的/);
+        : afterHeader.search(/(?:\n|\s*)请继续在(?:同一条)?回复末尾输出/);
     const extracted = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
     return {
       isInternalGcbEnvelope: false,
       extractedUserPrompt: extracted || body,
       extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+      hasGcbWrapper: true,
+    };
+  }
+
+  // Immediate mid-generation steering wrapper (`steerImmediately`)
+  if (body.startsWith('[用户在生成中直接插队纠偏 ·') || body.startsWith('[用户在生成中补充提示 ·')) {
+    const firstClose = body.indexOf(']');
+    const afterHeader = firstClose !== -1 ? body.slice(firstClose + 1) : body;
+    const idIdx = afterHeader.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
+    const tailIdx =
+      idIdx !== -1
+        ? idIdx
+        : afterHeader.search(/(?:\n|\s*)请基于最新指令/);
+    const section = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+    const steerItems = section
+      .split('\n')
+      .map((l) => l.replace(/^\s*[-*]\s+/, '').trim())
+      .filter(Boolean);
+    const mergedSteers = [...steeringTexts, ...steerItems];
+    return {
+      isInternalGcbEnvelope: true,
+      extractedSteeringTexts: mergedSteers.length > 0 ? mergedSteers : undefined,
       hasGcbWrapper: true,
     };
   }
@@ -420,8 +465,19 @@ export function mergeConversationCheckpoints(
   latest.modifiedFiles = Array.from(modifiedFileSet);
   latest.mergedSessionIds = Array.from(mergedSessionIdSet);
   latest.round = Math.max(latest.round, roundOffset);
-  if (latest.round >= latest.maxRounds) {
+  if (!hasRoundLimit(DEFAULT_MAX_ROUNDS)) {
+    latest.maxRounds = DEFAULT_MAX_ROUNDS;
+  } else if (hasRoundLimit(latest.maxRounds) && latest.round >= latest.maxRounds) {
     latest.maxRounds = latest.round + 30;
+  }
+  if (!latest.title) {
+    for (let i = activeChain.length - 1; i >= 0; i -= 1) {
+      const candidateTitle = activeChain[i]?.title?.trim();
+      if (candidateTitle) {
+        latest.title = candidateTitle;
+        break;
+      }
+    }
   }
   latest.protocolBootstrapped = activeChain.some((c) => c.protocolBootstrapped !== false);
 
@@ -539,6 +595,7 @@ function buildDomCandidates(turns: readonly DomTranscriptTurn[]): {
     const nextRaw = nextTurn?.role === 'user' ? normalizeRawTurnText(nextTurn.rawText) : '';
     const isDriftPrecedingReminder =
       nextRaw.startsWith('[协议自愈提醒') ||
+      nextRaw.startsWith('[格式提醒]') ||
       nextRaw.startsWith('上一条回复中的 GCB/1 协议块缺失或格式无效');
 
     candidates.push({
@@ -778,6 +835,7 @@ export interface DomReconcileFallback {
   platform: WebModelPlatform;
   tabId: number;
   workspaceId: string;
+  projectId?: string;
   projectName: string;
   os: string;
   mode: PermissionMode;
@@ -864,7 +922,9 @@ export function reconcileCheckpointWithDomTranscript(
       agentAllowedCommands: fallback.agentAllowedCommands,
       state: 'COMPLETED',
       round: totalRounds,
-      maxRounds: Math.max(30, totalRounds + 30),
+      maxRounds: hasRoundLimit(DEFAULT_MAX_ROUNDS)
+        ? Math.max(DEFAULT_MAX_ROUNDS, totalRounds + 30)
+        : DEFAULT_MAX_ROUNDS,
       requestId: `r${totalRounds}`,
       pendingOutboundText: null,
       pendingNextRequestId: null,
@@ -1098,7 +1158,9 @@ export function reconcileCheckpointWithDomTranscript(
         cp.round,
       );
       cp.round = Math.max(cp.round, highestRound);
-      if (cp.round >= cp.maxRounds) {
+      if (!hasRoundLimit(DEFAULT_MAX_ROUNDS)) {
+        cp.maxRounds = DEFAULT_MAX_ROUNDS;
+      } else if (hasRoundLimit(cp.maxRounds) && cp.round >= cp.maxRounds) {
         cp.maxRounds = cp.round + 30;
       }
       if (assistantTurnCount > (cp.waitBaselineCount ?? 0)) {
@@ -1169,17 +1231,58 @@ export function summarizeRecentSessions(
           )
         : latest.round;
 
+    let resolvedTitle = latest.title?.trim() || undefined;
+    if (!resolvedTitle) {
+      for (let i = activeChain.length - 1; i >= 0; i -= 1) {
+        const t = activeChain[i]?.title?.trim();
+        if (t) {
+          resolvedTitle = t;
+          break;
+        }
+      }
+    }
+    if (!resolvedTitle) {
+      outer: for (const item of activeChain) {
+        for (const msg of item.messages ?? []) {
+          if (msg.role !== 'user') continue;
+          for (const part of msg.parts) {
+            if (part.kind !== 'text') continue;
+            const firstLine = part.text
+              .replace(/\r\n/g, '\n')
+              .split('\n')
+              .map((l) => l.replace(/^[#>*\-\s]+/, '').replace(/[`*_~]/g, '').replace(/\s+/g, ' ').trim())
+              .find((l) => l.length > 0);
+            if (firstLine) {
+              resolvedTitle = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
+              break outer;
+            }
+          }
+        }
+      }
+    }
+
+    const pendingApproval = Boolean(latest.pendingApproval) || latest.state === 'APPROVAL';
+    const pendingOutbound = isPendingManualSendCheckpoint(latest);
+    const autoSending = isAutoSendingCheckpoint(latest);
+    const needsAttention = isAttentionPausedCheckpoint(latest);
     summaries.push({
       sessionId: latest.sessionId,
       platform: latest.platform ?? 'gemini',
       conversationKey: latest.binding.conversationKey,
       route: latest.binding.route,
       workspaceId: latest.binding.workspaceId,
+      ...(latest.projectId ? { projectId: latest.projectId } : {}),
       projectName: latest.projectName,
+      ...(resolvedTitle ? { title: resolvedTitle } : {}),
       round: Math.max(latest.round, totalRound),
       state: latest.state,
       summary: latest.currentActivity ?? latest.finalSummary ?? latest.recentSummary ?? '',
       updatedAtMs: latest.updatedAtMs ?? 0,
+      ...(pendingApproval ? { hasPendingApproval: true } : {}),
+      ...(latest.pendingFileLock ? { hasPendingFileLock: true } : {}),
+      ...(pendingOutbound ? { hasPendingOutbound: true } : {}),
+      ...(autoSending ? { isAutoSending: true } : {}),
+      ...(needsAttention ? { needsAttention: true } : {}),
     });
   }
 

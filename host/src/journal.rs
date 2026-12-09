@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -35,40 +36,97 @@ pub struct OperationRecord {
     pub cached_result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<HostError>,
+    /// PID of the `gcb-host` process that last wrote this record, so a second concurrent browser
+    /// process sharing the same data directory never misclassifies another live host's `STARTED`
+    /// operation as crashed `UNKNOWN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pid: Option<u32>,
 }
 
 pub struct OperationJournal {
     journal_path: PathBuf,
+    owner_pid: u32,
     records: HashMap<String, OperationRecord>,
+}
+
+fn read_journal_file(path: &Path) -> HostResult<HashMap<String, OperationRecord>> {
+    let mut records: HashMap<String, OperationRecord> = HashMap::new();
+    if path.exists() {
+        let file = fs::File::open(path)
+            .map_err(|e| HostError::invalid_protocol(format!("Open journal failed: {e}")))?;
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<OperationRecord>(trimmed) {
+                records.insert(rec.operation_id.clone(), rec);
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn is_other_live_host(record_pid: Option<u32>, self_pid: u32) -> bool {
+    match record_pid {
+        Some(pid) if pid != 0 && pid != self_pid => is_process_alive(pid),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE_CODE: u32 = 259;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE_CODE
+    }
+}
+
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    unsafe {
+        if libc::kill(pid as libc::pid_t, 0) == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_process_alive(_pid: u32) -> bool {
+    false
 }
 
 impl OperationJournal {
     pub fn load(data_dir: &Path) -> HostResult<Self> {
+        Self::load_with_pid(data_dir, std::process::id())
+    }
+
+    pub fn load_with_pid(data_dir: &Path, owner_pid: u32) -> HostResult<Self> {
         fs::create_dir_all(data_dir)
             .map_err(|e| HostError::permission_denied(format!("Cannot create journal dir: {e}")))?;
         let journal_path = data_dir.join("journal.jsonl");
-        let mut records: HashMap<String, OperationRecord> = HashMap::new();
-
-        if journal_path.exists() {
-            let file = fs::File::open(&journal_path)
-                .map_err(|e| HostError::invalid_protocol(format!("Open journal failed: {e}")))?;
-            let reader = BufReader::new(file);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(rec) = serde_json::from_str::<OperationRecord>(trimmed) {
-                    records.insert(rec.operation_id.clone(), rec);
-                }
-            }
-        }
+        let mut records = read_journal_file(&journal_path)?;
 
         let mut transitioned = Vec::new();
         for rec in records.values_mut() {
-            if rec.state == OperationState::Started {
+            if rec.state == OperationState::Started && !is_other_live_host(rec.host_pid, owner_pid)
+            {
                 rec.state = OperationState::Unknown;
                 rec.updated_at_ms = now_ms();
+                rec.host_pid = Some(owner_pid);
                 rec.error = Some(HostError::unknown_outcome(
                     "Host disconnected while operation was STARTED; inspect workspace before continuing",
                 ));
@@ -78,6 +136,7 @@ impl OperationJournal {
 
         let journal = Self {
             journal_path,
+            owner_pid,
             records,
         };
         for rec in transitioned {
@@ -152,6 +211,7 @@ impl OperationJournal {
             after_hashes: HashMap::new(),
             cached_result: None,
             error: None,
+            host_pid: Some(self.owner_pid),
         };
         self.append_disk(&rec)?;
         self.records.insert(rec.operation_id.clone(), rec);
@@ -165,6 +225,7 @@ impl OperationJournal {
             .ok_or_else(|| HostError::invalid_protocol("Missing PREPARED record"))?;
         rec.state = OperationState::Started;
         rec.updated_at_ms = now_ms();
+        rec.host_pid = Some(self.owner_pid);
         let snapshot = rec.clone();
         self.append_disk(&snapshot)?;
         Ok(())
@@ -185,6 +246,7 @@ impl OperationJournal {
         rec.after_hashes = after_hashes;
         rec.cached_result = Some(result);
         rec.error = None;
+        rec.host_pid = Some(self.owner_pid);
         let snapshot = rec.clone();
         self.append_disk(&snapshot)?;
         Ok(())
@@ -198,6 +260,7 @@ impl OperationJournal {
         rec.state = OperationState::Failed;
         rec.updated_at_ms = now_ms();
         rec.error = Some(error);
+        rec.host_pid = Some(self.owner_pid);
         let snapshot = rec.clone();
         self.append_disk(&snapshot)?;
         Ok(())
@@ -218,24 +281,40 @@ impl OperationJournal {
     }
 
     pub fn clear_completed(&mut self, active_sessions: &[String]) -> HostResult<usize> {
+        if let Ok(disk_records) = read_journal_file(&self.journal_path) {
+            for (op_id, disk_rec) in disk_records {
+                if is_other_live_host(disk_rec.host_pid, self.owner_pid)
+                    && !self.records.contains_key(&op_id)
+                {
+                    self.records.insert(op_id, disk_rec);
+                }
+            }
+        }
         let before = self.records.len();
-        self.records
-            .retain(|_, r| active_sessions.contains(&r.session_id));
+        let owner_pid = self.owner_pid;
+        self.records.retain(|_, r| {
+            active_sessions.contains(&r.session_id) || is_other_live_host(r.host_pid, owner_pid)
+        });
         let removed = before.saturating_sub(self.records.len());
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.journal_path)
-            .map_err(|e| HostError::permission_denied(format!("Truncate journal failed: {e}")))?;
+        let parent = self
+            .journal_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp = NamedTempFile::new_in(parent).map_err(|e| {
+            HostError::permission_denied(format!("Create temp journal failed: {e}"))
+        })?;
         for rec in self.records.values() {
             let line = serde_json::to_string(rec).unwrap_or_default();
             if !line.is_empty() {
-                writeln!(file, "{line}").ok();
+                writeln!(tmp, "{line}").ok();
             }
         }
-        file.sync_data().ok();
+        let _ = tmp.as_file().sync_data();
+        tmp.persist(&self.journal_path).map_err(|e| {
+            HostError::permission_denied(format!("Persist journal failed: {}", e.error))
+        })?;
         Ok(removed)
     }
 }

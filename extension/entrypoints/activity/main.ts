@@ -19,11 +19,22 @@ function bootstrapActivity(): void {
   const root = document.getElementById('activity-app');
   if (!root) return;
 
+  const rawTabId = new URLSearchParams(window.location.search).get('tabId');
+  const parsedTabId = rawTabId !== null && /^\d+$/.test(rawTabId) ? Number(rawTabId) : null;
+  const targetField = parsedTabId !== null ? { targetTabId: parsedTabId } : {};
+
   const port = chrome.runtime.connect({ name: SIDEPANEL_PORT_NAME });
+  if (parsedTabId !== null) {
+    try {
+      port.postMessage({ channel: 'gcb:focus-tab', tabId: parsedTabId });
+    } catch {
+      // ignore
+    }
+  }
 
   const app = mountActivityPageApp(root, {
     async refreshState() {
-      const r = await sendAction({ channel: 'gcb:ui-action', action: 'getState' });
+      const r = await sendAction({ channel: 'gcb:ui-action', action: 'getState', ...targetField });
       if (!r.state) throw new Error('未能读取当前会话状态');
       return r.state;
     },
@@ -31,6 +42,7 @@ function bootstrapActivity(): void {
       const r = await sendAction<{ ok: boolean; exported: unknown }>({
         channel: 'gcb:ui-action',
         action: 'exportLogs',
+        ...targetField,
       });
       return JSON.stringify(r.exported, null, 2);
     },
@@ -46,7 +58,7 @@ function bootstrapActivity(): void {
     }
   });
 
-  void sendAction({ channel: 'gcb:ui-action', action: 'getState' })
+  void sendAction({ channel: 'gcb:ui-action', action: 'getState', ...targetField })
     .then((r) => {
       if (r.state) app.updateState(r.state);
     })

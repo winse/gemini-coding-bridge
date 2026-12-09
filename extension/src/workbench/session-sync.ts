@@ -29,8 +29,40 @@ export async function navigateModelTabToNewChat(
   return 'reload';
 }
 
+export interface ResetWorkbenchSessionOptions {
+  openInNewTab?: boolean;
+  forceInPlace?: boolean;
+  workspaceId?: string;
+  projectId?: string;
+  platform?: WebModelPlatform;
+}
+
+export type ResetWorkbenchSessionResult =
+  | BridgeDashboardState
+  | { state?: BridgeDashboardState; openedNewTab?: boolean; tabId?: number }
+  | void;
+
+function unwrapResetResult(raw: ResetWorkbenchSessionResult): {
+  state: BridgeDashboardState | null;
+  openedNewTab: boolean;
+} {
+  if (!raw || typeof raw !== 'object') {
+    return { state: null, openedNewTab: false };
+  }
+  if ('openedNewTab' in raw || ('state' in raw && !('hostConnected' in raw))) {
+    const obj = raw as { state?: BridgeDashboardState; openedNewTab?: boolean };
+    return {
+      state: obj.state ?? null,
+      openedNewTab: Boolean(obj.openedNewTab),
+    };
+  }
+  return { state: raw as BridgeDashboardState, openedNewTab: false };
+}
+
 export interface BidirectionalNewChatSyncOptions {
-  resetWorkbenchSession(): Promise<BridgeDashboardState | void>;
+  resetWorkbenchSession(
+    opts?: ResetWorkbenchSessionOptions,
+  ): Promise<ResetWorkbenchSessionResult>;
   navigateTab(tabId: number, platform: WebModelPlatform): Promise<unknown>;
   onStateUpdated?(state: BridgeDashboardState): void;
 }
@@ -38,9 +70,11 @@ export interface BidirectionalNewChatSyncOptions {
 /**
  * Keeps "New Chat" 100% synchronized in both directions between the Workbench UI and the
  * host Gemini Web / Google AI Studio tab:
- * - Workbench `+ 新建` -> resets Workbench session AND clicks/navigates Gemini/AI Studio to a new chat.
+ * - Workbench `+ 新建` -> when idle, resets Workbench session AND navigates Gemini/AI Studio to a new chat;
+ *   when a task is actively running (or `openInNewTab: true`), opens a fresh parallel tab without disturbing
+ *   the running tab (`openedNewTab: true` skips navigating the old tab!).
  * - Gemini/AI Studio "New chat" (either directly or after confirming the navigation-guard leave dialog)
- *   -> resets Workbench to a fresh blank session so both sides stay in lockstep.
+ *   -> resets Workbench in-place to a fresh blank session so both sides stay in lockstep.
  */
 export function createBidirectionalNewChatSync(options: BidirectionalNewChatSyncOptions) {
   let latestState: BridgeDashboardState | null = null;
@@ -52,7 +86,9 @@ export function createBidirectionalNewChatSync(options: BidirectionalNewChatSync
     if (syncResetInFlight) return;
     syncResetInFlight = true;
     try {
-      const next = await options.resetWorkbenchSession();
+      const { state: next } = unwrapResetResult(
+        await options.resetWorkbenchSession({ forceInPlace: true }),
+      );
       if (next) {
         latestState = next;
         options.onStateUpdated?.(next);
@@ -106,7 +142,9 @@ export function createBidirectionalNewChatSync(options: BidirectionalNewChatSync
       void triggerWorkbenchResetOnly();
     },
 
-    async resetBothSides(): Promise<void> {
+    async resetBothSides(
+      opts?: ResetWorkbenchSessionOptions,
+    ): Promise<{ openedNewTab: boolean }> {
       const targetTab = latestState?.activeTabGemini ?? null;
       const targetTabId = targetTab?.tabId ?? latestState?.checkpoint?.binding.tabId ?? null;
       const targetPlatform: WebModelPlatform =
@@ -117,16 +155,25 @@ export function createBidirectionalNewChatSync(options: BidirectionalNewChatSync
 
       syncResetInFlight = true;
       try {
-        const next = await options.resetWorkbenchSession();
+        const { state: next, openedNewTab } = unwrapResetResult(
+          await options.resetWorkbenchSession(opts),
+        );
         if (next) {
           latestState = next;
+          prevTabId = next.activeTabGemini?.tabId ?? prevTabId;
+          prevConvKey = next.activeTabGemini?.conversationKey ?? prevConvKey;
           options.onStateUpdated?.(next);
+        }
+        if (openedNewTab) {
+          // A fresh parallel tab was already opened at New Chat; never navigate the running tab away!
+          return { openedNewTab: true };
         }
         if (targetTabId !== null) {
           prevTabId = targetTabId;
           prevConvKey = 'conv:new';
           await options.navigateTab(targetTabId, targetPlatform);
         }
+        return { openedNewTab: false };
       } finally {
         syncResetInFlight = false;
       }

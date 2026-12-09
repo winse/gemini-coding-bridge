@@ -3,7 +3,7 @@
 ; Registers HKCU\Software\Google\Chrome\NativeMessagingHosts\com.geminicoding.bridge without requiring Admin rights.
 
 #define MyAppName "Gemini Coding Bridge Host"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "Gemini Coding Bridge Contributors"
 #define MyHostName "com.geminicoding.bridge"
 
@@ -26,6 +26,7 @@ UninstallDisplayName={#MyAppName}
 
 [Files]
 Source: "..\..\host\target\release\gcb-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\host\target\release\gcb-setup.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "register-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "unregister-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
 

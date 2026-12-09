@@ -1,7 +1,15 @@
+import {
+  autoResizeTextarea,
+  INLINE_EDIT_TEXTAREA_MAX_HEIGHT_PX,
+  INLINE_EDIT_TEXTAREA_MIN_HEIGHT_PX,
+} from './textarea-autosize';
+
 export interface RerunFromMessageParams {
   originalText: string;
   newText: string;
   userTurnIndex: number;
+  messageId?: string;
+  domMessageKey?: string;
 }
 
 export interface WorkbenchMessageEditorController {
@@ -44,10 +52,25 @@ export function mountWorkbenchMessageEditor(
   doc: Document = document,
 ): WorkbenchMessageEditorHandle {
   let editingTurnIndex: number | null = null;
+  let editingMessageId: string | null = null;
+  let editingOriginalText = '';
   let editingDraft = '';
+  let editingError: string | null = null;
+  let editingSelStart: number | null = null;
+  let editingSelEnd: number | null = null;
   let submitting = false;
 
+  function getRealUserMsgWraps(): HTMLElement[] {
+    return Array.from(root.querySelectorAll<HTMLElement>('.wb-msg.wb-msg-user')).filter((el) =>
+      Boolean(el.querySelector('.wb-msg-actions.user') && el.querySelector('.wb-user-bubble')),
+    );
+  }
+
   function extractBubbleText(msgWrap: HTMLElement): string {
+    const raw = msgWrap.dataset.rawUserText;
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim();
+    }
     const contentEls = Array.from(msgWrap.querySelectorAll<HTMLElement>('.wb-user-bubble-content'));
     if (contentEls.length > 0) {
       return contentEls
@@ -60,10 +83,16 @@ export function mountWorkbenchMessageEditor(
     return (bubble?.textContent ?? '').trim();
   }
 
-  function closeInlineEditor(): void {
-    editingTurnIndex = null;
-    editingDraft = '';
-    submitting = false;
+  function isSameEditingTarget(msgWrap: HTMLElement, turnIndex: number): boolean {
+    if (editingTurnIndex === null && editingMessageId === null) return false;
+    const msgId = msgWrap.dataset.msgId;
+    if (editingMessageId && msgId) {
+      return editingMessageId === msgId;
+    }
+    return editingTurnIndex === turnIndex;
+  }
+
+  function clearEditorDomOnly(): void {
     for (const box of Array.from(root.querySelectorAll('.wb-inline-edit-box'))) {
       box.remove();
     }
@@ -75,10 +104,35 @@ export function mountWorkbenchMessageEditor(
     }
   }
 
-  function renderInlineEditor(msgWrap: HTMLElement, turnIndex: number, originalText: string): void {
-    closeInlineEditor();
+  function closeInlineEditor(): void {
+    editingTurnIndex = null;
+    editingMessageId = null;
+    editingOriginalText = '';
+    editingDraft = '';
+    editingError = null;
+    editingSelStart = null;
+    editingSelEnd = null;
+    submitting = false;
+    clearEditorDomOnly();
+  }
+
+  function renderInlineEditor(
+    msgWrap: HTMLElement,
+    turnIndex: number,
+    originalText: string,
+    options?: {
+      draft?: string;
+      error?: string | null;
+      selStart?: number | null;
+      selEnd?: number | null;
+    },
+  ): void {
+    clearEditorDomOnly();
     editingTurnIndex = turnIndex;
-    editingDraft = originalText;
+    editingMessageId = msgWrap.dataset.msgId || null;
+    editingOriginalText = originalText;
+    editingDraft = options?.draft ?? originalText;
+    editingError = options?.error ?? null;
 
     const bubble = msgWrap.querySelector<HTMLElement>('.wb-user-bubble');
     if (bubble) {
@@ -94,10 +148,43 @@ export function mountWorkbenchMessageEditor(
     textarea.className = 'wb-inline-edit-textarea';
     textarea.dataset.testid = 'wb-inline-edit-textarea';
     textarea.value = editingDraft;
-    textarea.rows = Math.min(8, Math.max(2, editingDraft.split('\n').length + 1));
+    textarea.rows = 2;
+
+    const resizeEditorTextarea = () => {
+      autoResizeTextarea(textarea, {
+        minHeightPx: INLINE_EDIT_TEXTAREA_MIN_HEIGHT_PX,
+        maxHeightPx: INLINE_EDIT_TEXTAREA_MAX_HEIGHT_PX,
+      });
+    };
+
+    const errorEl = doc.createElement('div');
+    errorEl.className = 'wb-inline-edit-error';
+    errorEl.dataset.testid = 'wb-inline-edit-error';
+    errorEl.setAttribute('role', 'alert');
+    if (editingError) {
+      errorEl.textContent = editingError;
+      errorEl.hidden = false;
+    } else {
+      errorEl.hidden = true;
+    }
+
+    const syncSelection = () => {
+      editingSelStart = textarea.selectionStart;
+      editingSelEnd = textarea.selectionEnd;
+    };
+
     textarea.addEventListener('input', () => {
       editingDraft = textarea.value;
+      syncSelection();
+      resizeEditorTextarea();
+      if (editingError) {
+        editingError = null;
+        errorEl.textContent = '';
+        errorEl.hidden = true;
+      }
     });
+    textarea.addEventListener('keyup', syncSelection);
+    textarea.addEventListener('click', syncSelection);
 
     const btnRow = doc.createElement('div');
     btnRow.className = 'wb-inline-edit-actions';
@@ -129,19 +216,44 @@ export function mountWorkbenchMessageEditor(
       const nextText = textarea.value.trim();
       if (!nextText) return;
       submitting = true;
+      editingError = null;
+      errorEl.textContent = '';
+      errorEl.hidden = true;
       runBtn.disabled = true;
+      cancelBtn.disabled = true;
       runBtn.textContent = '正在重新执行…';
       try {
-        await controller.rerunFromMessage({
+        const liveWraps = getRealUserMsgWraps();
+        const liveIndex = liveWraps.indexOf(msgWrap);
+        const resolvedTurnIndex = liveIndex >= 0 ? liveIndex : turnIndex;
+        const params: RerunFromMessageParams = {
           originalText,
           newText: nextText,
-          userTurnIndex: turnIndex,
-        });
+          userTurnIndex: resolvedTurnIndex,
+        };
+        const msgId = msgWrap.dataset.msgId;
+        const domKey = msgWrap.dataset.domMessageKey;
+        if (msgId) params.messageId = msgId;
+        if (domKey) params.domMessageKey = domKey;
+
+        await controller.rerunFromMessage(params);
         closeInlineEditor();
-      } catch {
+      } catch (err) {
+        const errMsg =
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : '原地编辑重新执行失败，请稍后重试';
         submitting = false;
-        runBtn.disabled = false;
-        runBtn.textContent = '从此处重新执行 →';
+        editingError = errMsg;
+        if (box.isConnected) {
+          runBtn.disabled = false;
+          cancelBtn.disabled = false;
+          runBtn.textContent = '从此处重新执行 →';
+          errorEl.textContent = errMsg;
+          errorEl.hidden = false;
+        } else {
+          restoreInlineEditorIfDetached();
+        }
       }
     };
 
@@ -163,20 +275,57 @@ export function mountWorkbenchMessageEditor(
 
     rightBtns.append(cancelBtn, runBtn);
     btnRow.append(hint, rightBtns);
-    box.append(textarea, btnRow);
+    box.append(textarea, errorEl, btnRow);
 
     if (bubble) {
       bubble.insertAdjacentElement('afterend', box);
     } else {
       msgWrap.prepend(box);
     }
+    resizeEditorTextarea();
     textarea.focus();
-    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    const start = options?.selStart ?? textarea.value.length;
+    const end = options?.selEnd ?? textarea.value.length;
+    textarea.setSelectionRange(start, end);
+  }
+
+  function restoreInlineEditorIfDetached(): void {
+    if (submitting) return;
+    if (editingTurnIndex === null && editingMessageId === null) return;
+    if (root.querySelector('.wb-inline-edit-box')) return;
+
+    const userMsgs = getRealUserMsgWraps();
+    let targetWrap: HTMLElement | undefined;
+    let targetIdx = -1;
+
+    if (editingMessageId) {
+      targetIdx = userMsgs.findIndex((w) => w.dataset.msgId === editingMessageId);
+      if (targetIdx >= 0) targetWrap = userMsgs[targetIdx];
+    }
+    if (!targetWrap && editingTurnIndex !== null && editingTurnIndex >= 0 && editingTurnIndex < userMsgs.length) {
+      const candidate = userMsgs[editingTurnIndex]!;
+      if (!editingOriginalText || extractBubbleText(candidate) === editingOriginalText) {
+        targetWrap = candidate;
+        targetIdx = editingTurnIndex;
+      }
+    }
+
+    if (!targetWrap || targetIdx < 0) {
+      closeInlineEditor();
+      return;
+    }
+
+    renderInlineEditor(targetWrap, targetIdx, editingOriginalText || extractBubbleText(targetWrap), {
+      draft: editingDraft,
+      error: editingError,
+      selStart: editingSelStart,
+      selEnd: editingSelEnd,
+    });
   }
 
   function syncEditButtons(): void {
-    const userMsgs = Array.from(root.querySelectorAll<HTMLElement>('.wb-msg.wb-msg-user'));
-    userMsgs.forEach((msgWrap, turnIndex) => {
+    const userMsgs = getRealUserMsgWraps();
+    userMsgs.forEach((msgWrap) => {
       const actions = msgWrap.querySelector<HTMLElement>('.wb-msg-actions.user');
       if (!actions) return;
       if (actions.querySelector('[data-testid="wb-user-msg-edit"]')) return;
@@ -192,13 +341,17 @@ export function mountWorkbenchMessageEditor(
       editBtn.append(createPencilIconSvg(doc), label);
 
       editBtn.addEventListener('click', () => {
-        if (editingTurnIndex === turnIndex) {
+        const liveWraps = getRealUserMsgWraps();
+        const currentTurnIndex = liveWraps.indexOf(msgWrap);
+        if (currentTurnIndex < 0) return;
+
+        if (isSameEditingTarget(msgWrap, currentTurnIndex) && root.querySelector('.wb-inline-edit-box')) {
           closeInlineEditor();
           return;
         }
         const originalText = extractBubbleText(msgWrap);
         if (!originalText) return;
-        renderInlineEditor(msgWrap, turnIndex, originalText);
+        renderInlineEditor(msgWrap, currentTurnIndex, originalText);
       });
 
       actions.appendChild(editBtn);
@@ -213,8 +366,26 @@ export function mountWorkbenchMessageEditor(
         break;
       }
     }
+    if (!submitting && (editingTurnIndex !== null || editingMessageId !== null)) {
+      if (!root.querySelector('.wb-inline-edit-box')) {
+        restoreInlineEditorIfDetached();
+      }
+    }
   });
   observer.observe(root, { childList: true, subtree: true });
+
+  const onWindowResize = () => {
+    const activeTa = root.querySelector<HTMLTextAreaElement>(
+      '[data-testid="wb-inline-edit-textarea"]',
+    );
+    if (activeTa) {
+      autoResizeTextarea(activeTa, {
+        minHeightPx: INLINE_EDIT_TEXTAREA_MIN_HEIGHT_PX,
+        maxHeightPx: INLINE_EDIT_TEXTAREA_MAX_HEIGHT_PX,
+      });
+    }
+  };
+  doc.defaultView?.addEventListener('resize', onWindowResize);
 
   syncEditButtons();
 
@@ -222,6 +393,7 @@ export function mountWorkbenchMessageEditor(
     dispose() {
       closeInlineEditor();
       observer.disconnect();
+      doc.defaultView?.removeEventListener('resize', onWindowResize);
     },
   };
 }

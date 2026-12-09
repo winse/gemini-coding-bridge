@@ -4,6 +4,7 @@ import {
   filterActivityEntries,
   formatDurationMs,
 } from '../../src/activity/model';
+import { formatRoundLabel } from '../../src/agent/turn-gate';
 import { BridgeDashboardState } from '../../src/runtime-messages';
 import { ActivityLogEntry } from '../../src/storage/indexeddb';
 
@@ -201,7 +202,7 @@ export function mountActivityPageApp(root: HTMLElement, controller: ActivityPage
     const cp = state?.checkpoint ?? null;
     const stats = computeActivityStats(allLogs);
     subtitleEl.textContent = cp
-      ? `当前项目：${cp.projectName} · 会话 ${cp.sessionId} · 第 ${cp.round}/${cp.maxRounds} 轮 · 修改 ${cp.modifiedFiles.length} 个文件`
+      ? `当前项目：${cp.projectName} · 会话 ${cp.sessionId} · ${formatRoundLabel(cp.round, cp.maxRounds)} · 修改 ${cp.modifiedFiles.length} 个文件`
       : '暂无活动会话记录，在 Gemini 网页端启动任务后将实时同步每次工具调用的完整入参、输出与 Diff';
 
     kpiToolsVal.textContent = String(stats.toolCalls);

@@ -43,6 +43,11 @@ export interface WorktreeDiffInfo {
   diff: string;
 }
 
+export interface PathLeaseInfo {
+  path: string;
+  ownerSessionId: string;
+}
+
 export interface ToolPreviewInfo {
   operationId: string;
   tool: ToolName;
@@ -101,6 +106,12 @@ export interface ToolClient {
     agentAllowedCommands?: string[];
   }): Promise<{ projectName: string }>;
   closeSession(sessionId: string): Promise<void>;
+  listLeases?(workspaceId: string): Promise<PathLeaseInfo[]>;
+  releaseLeases?(params: {
+    workspaceId: string;
+    paths?: string[];
+    ownerSessionId?: string;
+  }): Promise<{ released: PathLeaseInfo[]; releasedCount: number }>;
   previewTool(params: {
     sessionId: string;
     workspaceId: string;
@@ -225,6 +236,23 @@ export class NativeHostClient implements ToolClient {
 
   async closeSession(sessionId: string): Promise<void> {
     await this.transport.request('session.close', { sessionId }, 10_000);
+  }
+
+  async listLeases(workspaceId: string): Promise<PathLeaseInfo[]> {
+    const res = await this.transport.request('lease.list', { workspaceId }, 10_000);
+    return Array.isArray(res.leases) ? (res.leases as PathLeaseInfo[]) : [];
+  }
+
+  async releaseLeases(params: {
+    workspaceId: string;
+    paths?: string[];
+    ownerSessionId?: string;
+  }): Promise<{ released: PathLeaseInfo[]; releasedCount: number }> {
+    const res = await this.transport.request('lease.release', params, 10_000);
+    const released = Array.isArray(res.released) ? (res.released as PathLeaseInfo[]) : [];
+    const releasedCount =
+      typeof res.releasedCount === 'number' ? res.releasedCount : released.length;
+    return { released, releasedCount };
   }
 
   async previewTool(params: {

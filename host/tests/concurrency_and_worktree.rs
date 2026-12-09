@@ -367,6 +367,211 @@ async fn enforces_file_path_leases_scope_paths_and_permission_ceiling_across_sub
 }
 
 #[tokio::test]
+async fn lists_and_selectively_releases_file_leases_and_reports_multi_file_conflicts() {
+    let data_dir = TempDir::new().unwrap();
+    let ws_dir = TempDir::new().unwrap();
+    std::env::set_var("GCB_ALLOW_EXPLICIT_WORKSPACE_PATH", "1");
+
+    std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+    let a_bytes = b"pub fn a() {}\n";
+    let b_bytes = b"pub fn b() {}\n";
+    std::fs::write(ws_dir.path().join("src/a.rs"), a_bytes).unwrap();
+    std::fs::write(ws_dir.path().join("src/b.rs"), b_bytes).unwrap();
+
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let pick = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "pick-lease".into(),
+            method: "workspace.pick".into(),
+            params: json!({
+                "allowSendToGemini": true,
+                "testDirectoryPath": ws_dir.path().to_string_lossy()
+            }),
+        })
+        .await;
+    let ws_id = pick.result.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for sid in ["sess-a", "sess-b"] {
+        let bound = server
+            .handle_request(RpcRequest {
+                v: 1,
+                id: format!("bind-{sid}"),
+                method: "session.bind".into(),
+                params: json!({
+                    "sessionId": sid,
+                    "workspaceId": ws_id,
+                    "mode": "agent"
+                }),
+            })
+            .await;
+        assert!(bound.ok);
+    }
+
+    // sess-a edits both src/a.rs and src/b.rs, acquiring both leases
+    let edit_a = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "edit-both".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "sess-a",
+                "workspaceId": ws_id,
+                "operationId": "op-a-both",
+                "name": "edit_files",
+                "args": {
+                    "edits": [
+                        {
+                            "path": "src/a.rs",
+                            "oldText": "pub fn a() {}",
+                            "newText": "pub fn a() { /* 1 */ }",
+                            "expectedHash": compute_sha256_prefixed(a_bytes)
+                        },
+                        {
+                            "path": "src/b.rs",
+                            "oldText": "pub fn b() {}",
+                            "newText": "pub fn b() { /* 1 */ }",
+                            "expectedHash": compute_sha256_prefixed(b_bytes)
+                        }
+                    ]
+                }
+            }),
+        })
+        .await;
+    assert!(edit_a.ok);
+
+    // lease.list returns both active leases for workspace
+    let list_res = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "list-1".into(),
+            method: "lease.list".into(),
+            params: json!({ "workspaceId": ws_id }),
+        })
+        .await;
+    assert!(list_res.ok);
+    let leases = list_res.result.unwrap()["leases"].as_array().unwrap().clone();
+    assert_eq!(leases.len(), 2);
+
+    // sess-b previewing edits to both locked files receives PATCH_CONFLICT naming both files
+    let new_a = std::fs::read(ws_dir.path().join("src/a.rs")).unwrap();
+    let new_b = std::fs::read(ws_dir.path().join("src/b.rs")).unwrap();
+    let conflict_preview = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "prev-conflict".into(),
+            method: "tool.preview".into(),
+            params: json!({
+                "sessionId": "sess-b",
+                "workspaceId": ws_id,
+                "operationId": "op-b-both",
+                "name": "edit_files",
+                "args": {
+                    "edits": [
+                        {
+                            "path": "src/a.rs",
+                            "oldText": "pub fn a() { /* 1 */ }",
+                            "newText": "pub fn a() { /* 2 */ }",
+                            "expectedHash": compute_sha256_prefixed(&new_a)
+                        },
+                        {
+                            "path": "src/b.rs",
+                            "oldText": "pub fn b() { /* 1 */ }",
+                            "newText": "pub fn b() { /* 2 */ }",
+                            "expectedHash": compute_sha256_prefixed(&new_b)
+                        }
+                    ]
+                }
+            }),
+        })
+        .await;
+    assert!(!conflict_preview.ok);
+    let err = conflict_preview.error.unwrap();
+    assert_eq!(err.code, ErrorCode::PatchConflict);
+    assert!(err.message.contains("src/a.rs"));
+    assert!(err.message.contains("src/b.rs"));
+
+    // Reject unscoped lease.release without paths or ownerSessionId
+    let bad_release = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "rel-bad".into(),
+            method: "lease.release".into(),
+            params: json!({ "workspaceId": ws_id }),
+        })
+        .await;
+    assert!(!bad_release.ok);
+    assert_eq!(bad_release.error.unwrap().code, ErrorCode::InvalidArgs);
+
+    // Selectively release ONLY src/a.rs owned by sess-a
+    let rel_a = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "rel-a".into(),
+            method: "lease.release".into(),
+            params: json!({
+                "workspaceId": ws_id,
+                "paths": ["src/a.rs"],
+                "ownerSessionId": "sess-a"
+            }),
+        })
+        .await;
+    assert!(rel_a.ok);
+    assert_eq!(rel_a.result.unwrap()["releasedCount"], 1);
+
+    // sess-b can now edit src/a.rs, while src/b.rs remains locked by sess-a
+    let edit_b_on_a = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "edit-b-a".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "sess-b",
+                "workspaceId": ws_id,
+                "operationId": "op-b-a",
+                "name": "edit_files",
+                "args": {
+                    "edits": [{
+                        "path": "src/a.rs",
+                        "oldText": "pub fn a() { /* 1 */ }",
+                        "newText": "pub fn a() { /* 2 */ }",
+                        "expectedHash": compute_sha256_prefixed(&new_a)
+                    }]
+                }
+            }),
+        })
+        .await;
+    assert!(edit_b_on_a.ok);
+
+    let still_locked_b = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "prev-b-locked".into(),
+            method: "tool.preview".into(),
+            params: json!({
+                "sessionId": "sess-b",
+                "workspaceId": ws_id,
+                "operationId": "op-b-b",
+                "name": "edit_files",
+                "args": {
+                    "edits": [{
+                        "path": "src/b.rs",
+                        "oldText": "pub fn b() { /* 1 */ }",
+                        "newText": "pub fn b() { /* 2 */ }",
+                        "expectedHash": compute_sha256_prefixed(&new_b)
+                    }]
+                }
+            }),
+        })
+        .await;
+    assert!(!still_locked_b.ok);
+    assert_eq!(still_locked_b.error.unwrap().code, ErrorCode::PatchConflict);
+}
+
+#[tokio::test]
 async fn isolates_parallel_edits_in_git_worktree_and_applies_patch_with_parent_rollback_snapshot() {
     let data_dir = TempDir::new().unwrap();
     let ws_dir = TempDir::new().unwrap();
@@ -568,4 +773,148 @@ async fn isolates_parallel_edits_in_git_worktree_and_applies_patch_with_parent_r
     assert!(restore.ok);
     assert_eq!(std::fs::read(ws_dir.path().join("lib.rs")).unwrap(), orig_main);
     assert!(!ws_dir.path().join("new_helper.rs").exists());
+}
+
+#[tokio::test]
+async fn multiple_host_instances_share_workspaces_json_without_overwriting() {
+    let data_dir = TempDir::new().unwrap();
+    let ws_a_dir = TempDir::new().unwrap();
+    let ws_b_dir = TempDir::new().unwrap();
+    std::env::set_var("GCB_ALLOW_EXPLICIT_WORKSPACE_PATH", "1");
+
+    let host_browser_1 = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let host_browser_2 = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+
+    // Browser 1 authorizes Workspace A
+    let pick_a = host_browser_1
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "pick-a".into(),
+            method: "workspace.pick".into(),
+            params: json!({
+                "allowSendToGemini": true,
+                "testDirectoryPath": ws_a_dir.path().to_string_lossy()
+            }),
+        })
+        .await;
+    assert!(pick_a.ok);
+    let ws_a_id = pick_a.result.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Browser 2 immediately sees Workspace A via reload-on-change
+    let list_b2 = host_browser_2
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "list-b2".into(),
+            method: "workspace.list".into(),
+            params: json!({}),
+        })
+        .await;
+    let ids_b2: Vec<String> = list_b2.result.unwrap()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["workspaceId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids_b2, vec![ws_a_id.clone()]);
+
+    // Browser 2 authorizes Workspace B without wiping Workspace A
+    let pick_b = host_browser_2
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "pick-b".into(),
+            method: "workspace.pick".into(),
+            params: json!({
+                "allowSendToGemini": true,
+                "testDirectoryPath": ws_b_dir.path().to_string_lossy()
+            }),
+        })
+        .await;
+    assert!(pick_b.ok);
+    let ws_b_id = pick_b.result.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Browser 1 now sees BOTH A and B
+    let list_b1 = host_browser_1
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "list-b1".into(),
+            method: "workspace.list".into(),
+            params: json!({}),
+        })
+        .await;
+    let ids_b1: Vec<String> = list_b1.result.unwrap()["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["workspaceId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids_b1.len(), 2);
+    assert!(ids_b1.contains(&ws_a_id));
+    assert!(ids_b1.contains(&ws_b_id));
+
+    // Browser 2 revokes Workspace A -> Browser 1 immediately rejects binding A
+    let revoke_a = host_browser_2
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "rev-a".into(),
+            method: "workspace.revoke".into(),
+            params: json!({ "workspaceId": ws_a_id }),
+        })
+        .await;
+    assert!(revoke_a.ok);
+
+    let bind_revoked = host_browser_1
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "bind-rev".into(),
+            method: "session.bind".into(),
+            params: json!({
+                "sessionId": "s-after-revoke",
+                "workspaceId": ws_a_id,
+                "mode": "ask"
+            }),
+        })
+        .await;
+    assert!(!bind_revoked.ok);
+}
+
+#[test]
+fn journal_recovery_and_clear_preserve_other_live_host_operations() {
+    use gcb_host::journal::{OperationJournal, OperationState};
+    use std::collections::HashMap;
+
+    let data_dir = TempDir::new().unwrap();
+    let live_pid = std::process::id();
+    let peer_pid = live_pid.wrapping_add(1).max(1);
+    let dead_pid = u32::MAX - 3;
+
+    // Live host records a STARTED operation
+    let mut j_live = OperationJournal::load_with_pid(data_dir.path(), live_pid).unwrap();
+    j_live
+        .record_prepared("op-live", "s-live", "ws-1", "edit_files", "sha256:aaa", HashMap::new())
+        .unwrap();
+    j_live.record_started("op-live").unwrap();
+
+    // Dead crashed host left a STARTED operation behind
+    let mut j_dead = OperationJournal::load_with_pid(data_dir.path(), dead_pid).unwrap();
+    j_dead
+        .record_prepared("op-dead", "s-dead", "ws-1", "run_command", "sha256:bbb", HashMap::new())
+        .unwrap();
+    j_dead.record_started("op-dead").unwrap();
+
+    // A second concurrent browser host starts up: must keep `op-live` STARTED and mark `op-dead` UNKNOWN
+    let mut j_peer = OperationJournal::load_with_pid(data_dir.path(), peer_pid).unwrap();
+    assert_eq!(j_peer.get("op-live").unwrap().state, OperationState::Started);
+    assert_eq!(j_peer.get("op-dead").unwrap().state, OperationState::Unknown);
+
+    // Clearing completed logs in peer browser must preserve `op-live` owned by the live host PID
+    let removed = j_peer.clear_completed(&[]).unwrap();
+    assert_eq!(removed, 1);
+    assert!(j_peer.get("op-live").is_some());
+    assert!(j_peer.get("op-dead").is_none());
 }

@@ -1,7 +1,23 @@
 import { MUTATING_TOOLS, READ_ONLY_TOOLS, ToolCallItem } from '../protocol/schemas';
+import {
+  DEFAULT_AI_TIMEOUT_MAX_RETRIES,
+  DEFAULT_REQUEST_MAX_RETRIES,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+} from './retry-policy';
 
-export const DEFAULT_MAX_ROUNDS = 50;
-export const DEFAULT_AI_TIMEOUT_MS = 180_000;
+/** 0 表示默认不限制最大对话轮次（仅当显式传入正整数 maxRounds 时启用上限，如子代理角色预算）。 */
+export const DEFAULT_MAX_ROUNDS = 0;
+
+export function hasRoundLimit(maxRounds: number | null | undefined): maxRounds is number {
+  return typeof maxRounds === 'number' && Number.isFinite(maxRounds) && maxRounds > 0;
+}
+
+export function formatRoundLabel(round: number, maxRounds?: number | null): string {
+  return hasRoundLimit(maxRounds) ? `第 ${round}/${maxRounds} 轮` : `第 ${round} 轮`;
+}
+export const DEFAULT_AI_TIMEOUT_MS = DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+export const DEFAULT_MAX_AI_TIMEOUT_RETRIES = DEFAULT_AI_TIMEOUT_MAX_RETRIES;
+export const DEFAULT_MAX_SEND_RETRIES = DEFAULT_REQUEST_MAX_RETRIES;
 export const DEFAULT_MAX_IDENTICAL_FAILURES = 2;
 export const READ_ONLY_CONCURRENCY = 2;
 

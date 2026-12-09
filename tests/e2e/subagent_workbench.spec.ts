@@ -412,7 +412,9 @@ test.describe('V3 Parallel Subagents, Consolidated Approval & Git Worktree Inspe
 
     // 2. Verify Right Inspector automatically opened on `并行与后台 (4)` overview
     await expect(page.getByTestId('wb-fleet-summary')).toContainText('并发槽位 2/3');
-    await expect(page.getByTestId('wb-concurrency-btn-3')).toHaveClass(/active/);
+    await expect(page.getByTestId('wb-concurrency-slider')).toHaveValue('3');
+    await expect(page.getByTestId('wb-concurrency-slider')).toHaveAttribute('max', '16');
+    await expect(page.getByTestId('wb-concurrency-pos')).toHaveText('当前 3 / 16');
     await expect(page.getByTestId('wb-bg-job-card-job-dart-test-01')).toContainText(
       'All 186 core & field tests running...',
     );
