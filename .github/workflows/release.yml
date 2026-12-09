@@ -40,9 +40,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CARGO_VER=$(sed -nE 's/^version = "([^"]+)"/\1/p' host/Cargo.toml | head -n 1)
-          PKG_VER=$(node -p "require('./extension/package.json').version")
-          WXT_VER=$(sed -nE "s/^[[:space:]]*version:[[:space:]]*'([^']+)'/\1/p" extension/wxt.config.ts | head -n 1)
+          CARGO_VER=$(sed -nE 's/^version = "([^"]+)".*/\1/p' host/Cargo.toml | tr -d '\r' | head -n 1)
+          PKG_VER=$(node -p "require('./extension/package.json').version" | tr -d '\r')
+          WXT_VER=$(sed -nE "s/^[[:space:]]*version:[[:space:]]*'([^']+)'.*/\1/p" extension/wxt.config.ts | tr -d '\r' | head -n 1)
 
           echo "Detected versions -> Cargo: $CARGO_VER, package.json: $PKG_VER, wxt.config.ts: $WXT_VER"
           if [ "$CARGO_VER" != "$PKG_VER" ] || [ "$CARGO_VER" != "$WXT_VER" ]; then
