@@ -286,7 +286,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
 
     // Click "1. 检测 Host 握手" on the same page -> verify all 3 header pills turn green!
     await page.getByTestId('btn-verify-handshake').click();
-    await expect(page.getByTestId('verify-status-box')).toContainText('本地 Host 握手成功 · v0.2.0');
+    await expect(page.getByTestId('verify-status-box')).toContainText('本地 Host 握手成功 · v0.2.1');
     await expect(page.getByTestId('card-live-verify')).toContainText('order-service');
     await expect(page.locator('.setup-steps')).toContainText('✓ 1. 复制扩展 ID');
     await expect(page.locator('.setup-steps')).toContainText('✓ 2. gcb-setup.exe 绑定握手');

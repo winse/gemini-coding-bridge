@@ -4,7 +4,7 @@ import { READ_ONLY_TOOLS, SubagentRoleName, ToolName } from '../protocol/schemas
 export const MAX_PARALLEL_SUBAGENTS_PER_CALL = 8;
 export const DEFAULT_WORKER_CONCURRENCY = 3;
 export const MAX_SUBAGENT_DEPTH = 1;
-export const PER_SUBAGENT_RESULT_CAP_BYTES = 12 * 1024; // 12 KiB per subagent
+export const PER_SUBAGENT_RESULT_CAP_BYTES = 32 * 1024; // 32 KiB per subagent
 
 export interface RoleProfile {
   role: SubagentRoleName;

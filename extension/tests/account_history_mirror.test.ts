@@ -3,7 +3,7 @@ import {
   accountKeyFromEmail,
   fallbackAccountKey,
   readAccountIdentity,
-} from '../src/adapter/account';
+} from '../src/adapter/common/account';
 import { buildActivityLogsFromHostJournal } from '../src/activity/model';
 import {
   HistoryHostApi,
@@ -464,6 +464,76 @@ describe('HostMirroredCheckpointStore (per-account durable DB)', () => {
     // Local IndexedDB saves continue working cleanly with zero crashes.
     await store.saveCheckpoint(makeCp({ sessionId: 's-ok-1' }));
     expect(await local.loadCheckpoint('s-ok-1')).not.toBeNull();
+  });
+
+  it('never uploads external non-Workbench checkpoints and purges legacy external records from Host during hydration', async () => {
+    const local = new MemoryCheckpointStore();
+    const host = new FakeHistoryHost();
+    const meta = new MemoryMetaStore();
+
+    // Seed Host with one real Workbench session and one legacy auto-synced external session.
+    const realCp = makeCp({
+      sessionId: 's-workbench-1',
+      accountKey: 'alice@gmail.com',
+      title: '工作台功能优化',
+      updatedAtMs: 10_000,
+    });
+    const externalHostCp = makeCp({
+      sessionId: 's-dom-e58cc337',
+      accountKey: 'alice@gmail.com',
+      title: 'MCP-SuperAssistant-G 项目集成修复',
+      protocolBootstrapped: false,
+      domSynthesized: true,
+      updatedAtMs: 20_000,
+    });
+    await host.putHistory({
+      accountKey: 'alice@gmail.com',
+      sessionId: realCp.sessionId,
+      json: JSON.stringify(realCp),
+    });
+    await host.putHistory({
+      accountKey: 'alice@gmail.com',
+      sessionId: externalHostCp.sessionId,
+      json: JSON.stringify(externalHostCp),
+    });
+
+    // Also seed local with a legacy external checkpoint that must never be uploaded.
+    const externalLocalCp = makeCp({
+      sessionId: 's-dom-localext',
+      accountKey: 'alice@gmail.com',
+      protocolBootstrapped: false,
+      domSynthesized: true,
+      updatedAtMs: 30_000,
+    });
+    await local.saveCheckpoint(externalLocalCp, { preserveUpdatedAt: true });
+
+    const store = new HostMirroredCheckpointStore(local, host, {
+      resolveAccount: async () => ({ accountKey: 'alice@gmail.com', source: 'dom' }),
+      meta,
+      idleDebounceMs: 0,
+    });
+
+    const res = await store.hydrateAccount({ accountKey: 'alice@gmail.com', source: 'dom' });
+    expect(res.restored).toBe(1);
+    expect(res.pushed).toBe(0);
+
+    // Real Workbench session is restored; external Host session is NOT restored and is deleted from Host.
+    expect(await local.loadCheckpoint('s-workbench-1')).not.toBeNull();
+    expect(await local.loadCheckpoint('s-dom-e58cc337')).toBeNull();
+    expect(await host.getHistory('alice@gmail.com', 's-dom-e58cc337')).toBeNull();
+    expect(await host.getHistory('alice@gmail.com', 's-dom-localext')).toBeNull();
+
+    // Direct saveCheckpoint with protocolBootstrapped=false must never schedule Host upload.
+    await store.saveCheckpoint(
+      makeCp({
+        sessionId: 's-dom-direct',
+        accountKey: 'alice@gmail.com',
+        protocolBootstrapped: false,
+        domSynthesized: true,
+      }),
+    );
+    await store.flushPending();
+    expect(await host.getHistory('alice@gmail.com', 's-dom-direct')).toBeNull();
   });
 });
 

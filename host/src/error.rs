@@ -136,8 +136,13 @@ pub type HostResult<T> = Result<T, HostError>;
 
 fn sanitize_error_message(raw: &str) -> String {
     let trimmed = raw.lines().next().unwrap_or("Operation failed").trim();
-    if trimmed.len() > 512 {
-        format!("{}...", &trimmed[..512])
+    const MAX_ERR_BYTES: usize = 1024;
+    if trimmed.len() > MAX_ERR_BYTES {
+        let mut cut = MAX_ERR_BYTES;
+        while cut > 0 && !trimmed.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &trimmed[..cut])
     } else {
         trimmed.to_string()
     }

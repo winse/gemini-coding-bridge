@@ -1,15 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mountWorkbenchApp } from '../entrypoints/workbench/ui';
 import { readAIStudioTranscript } from '../src/adapter/aistudio';
-import { extractAssistantDisplay, readConversationTranscript } from '../src/adapter/reader';
-import { GEMINI_SELECTORS } from '../src/adapter/selectors';
+import { extractAssistantDisplay } from '../src/adapter/common/display';
+import { readConversationTranscript } from '../src/adapter/gemini/reader';
+import { GEMINI_SELECTORS } from '../src/adapter/gemini/selectors';
 import {
   AdapterEvent,
   ConversationBinding,
   ConversationSnapshot,
   PlatformAdapter,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
 import { ToolClient } from '../src/native/client';
 import { buildInitialTaskPrompt } from '../src/protocol/prompt';
@@ -773,7 +774,7 @@ describe('Cross-tab continuation, AgentRuntime.syncConversationHistory, and Work
     ).toBe(true);
   });
 
-  it('switches per-conversation checkpoints when idle, preserves paused route isolation, bootstraps pre-extension DOM chats, and keeps other threads on resetSession', async () => {
+  it('switches per-conversation checkpoints when idle, ignores external DOM chats, preserves paused route isolation, and keeps other threads on resetSession', async () => {
     const store = new MultiSessionMemoryStore();
     const cpA = makeBaseCheckpoint({
       sessionId: 's-a',
@@ -785,23 +786,36 @@ describe('Cross-tab continuation, AgentRuntime.syncConversationHistory, and Work
       binding: { tabId: 2, documentId: 'd-b', conversationKey: 'conv:bbb', workspaceId: 'ws-av' },
       updatedAtMs: 2000,
     });
+    // Legacy external DOM-synthesized checkpoint (protocolBootstrapped=false) must be ignored everywhere
+    const cpExternalLegacy = makeBaseCheckpoint({
+      sessionId: 's-dom-ext999',
+      binding: { tabId: 9, documentId: 'd-ext', conversationKey: 'conv:ext999', workspaceId: 'ws-av' },
+      protocolBootstrapped: false,
+      domSynthesized: true,
+      updatedAtMs: 3000,
+    });
+    await store.saveCheckpoint(cpExternalLegacy);
     await store.saveCheckpoint(cpA);
     await store.saveCheckpoint(cpB);
 
+    // summarizeRecentSessions must exclude legacy external checkpoints
+    const recent = summarizeRecentSessions([cpA, cpB, cpExternalLegacy], 10);
+    expect(recent.map((r) => r.conversationKey)).toEqual(['conv:bbb', 'conv:aaa']);
+
     let currentSnap: ConversationSnapshot = {
-      route: '/app/preext',
-      conversationKey: 'conv:preext',
+      route: '/app/aaa',
+      conversationKey: 'conv:aaa',
       assistantMessageKey: 'a:0',
       userMessageKey: 'u:0',
       assistantTurnCount: 1,
       userTurnCount: 1,
-      text: '你好，这是旧对话。',
+      text: '已分析仓库。',
       gcbCodeBlocks: [],
       generating: false,
       draft: '',
       error: null,
       platformBlocked: false,
-      documentId: 'doc-pre',
+      documentId: 'd-a2',
     };
     const sentTexts: string[] = [];
     const adapter: PlatformAdapter = {
@@ -831,7 +845,7 @@ describe('Cross-tab continuation, AgentRuntime.syncConversationHistory, and Work
     await runtime.recover();
     expect(runtime.getCheckpoint()?.sessionId).toBe('s-b');
 
-    // Switch to conv:aaa
+    // Switch to conv:aaa (Workbench-created session)
     await runtime.syncConversationHistory({
       platform: 'gemini',
       conversationKey: 'conv:aaa',
@@ -841,6 +855,85 @@ describe('Cross-tab continuation, AgentRuntime.syncConversationHistory, and Work
     });
     expect(runtime.getCheckpoint()?.sessionId).toBe('s-a');
     expect(runtime.getCheckpoint()?.binding.tabId).toBe(55);
+
+    // Visiting an external conversation (no Workbench checkpoint) must NEVER synthesize or save a checkpoint,
+    // and detaches the idle previous Workbench session view cleanly.
+    const externalSync = await runtime.syncConversationHistory({
+      platform: 'gemini',
+      conversationKey: 'conv:external-chat',
+      tabId: 77,
+      documentId: 'doc-ext',
+      route: '/app/external-chat',
+      workspaceId: 'ws-av',
+      projectName: 'AgentVault',
+      transcript: {
+        route: '/app/external-chat',
+        conversationKey: 'conv:external-chat',
+        documentId: 'doc-ext',
+        generating: false,
+        turns: [
+          { role: 'user', index: 0, messageKey: 'u:0', rawText: 'fork MCP-SuperAssistant-G', isInternalGcbEnvelope: false, extractedUserPrompt: 'fork MCP-SuperAssistant-G' },
+          { role: 'assistant', index: 0, messageKey: 'a:0', rawText: '好的，我用 GitHub MCP Server 处理。', displayProse: '好的，我用 GitHub MCP Server 处理。' },
+        ],
+      },
+    });
+    expect(externalSync).toBeNull();
+    expect(runtime.getCheckpoint()).toBeNull();
+    expect(Array.from(store.records.values()).some((c) => c.binding.conversationKey === 'conv:external-chat')).toBe(false);
+
+    // Even a legacy persisted external checkpoint (protocolBootstrapped=false) is ignored on sync
+    const legacyExtSync = await runtime.syncConversationHistory({
+      platform: 'gemini',
+      conversationKey: 'conv:ext999',
+      tabId: 77,
+      documentId: 'd-ext',
+      route: '/app/ext999',
+      workspaceId: 'ws-av',
+    });
+    expect(legacyExtSync).toBeNull();
+    expect(runtime.getCheckpoint()).toBeNull();
+
+    // Direct call to reconcileCheckpointWithDomTranscript(null, ...) never synthesizes a checkpoint
+    const directRes = reconcileCheckpointWithDomTranscript(
+      null,
+      {
+        route: '/app/external-gcb-discussion',
+        conversationKey: 'conv:external-gcb-discussion',
+        documentId: 'doc-disc',
+        generating: false,
+        turns: [
+          { role: 'user', index: 0, messageKey: 'u:0', rawText: '讨论 GCB 提示词', isInternalGcbEnvelope: false, extractedUserPrompt: '讨论 GCB 提示词' },
+          {
+            role: 'assistant',
+            index: 0,
+            messageKey: 'a:0',
+            rawText: '示例',
+            displayProse: '示例',
+            gcbCodeBlocks: [JSON.stringify({ v: 1, session: 's-fake', request: 'r1', round: 1, type: 'done', summary: '示例', tests: 'not_run' })],
+          },
+        ],
+      },
+      {
+        platform: 'gemini',
+        tabId: 77,
+        workspaceId: 'ws-av',
+        projectName: 'AgentVault',
+        os: 'windows',
+        mode: 'edit',
+        autoSend: true,
+      },
+    );
+    expect(directRes).toEqual({ checkpoint: null, changed: false });
+
+    // Switch back to Workbench session conv:aaa and continue it
+    await runtime.syncConversationHistory({
+      platform: 'gemini',
+      conversationKey: 'conv:aaa',
+      tabId: 55,
+      documentId: 'd-a2',
+      workspaceId: 'ws-av',
+    });
+    expect(runtime.getCheckpoint()?.sessionId).toBe('s-a');
 
     // Switch to empty conv:new clears current view WITHOUT deleting saved checkpoints
     await runtime.syncConversationHistory({
@@ -854,61 +947,42 @@ describe('Cross-tab continuation, AgentRuntime.syncConversationHistory, and Work
     expect(store.records.has('s-a')).toBe(true);
     expect(store.records.has('s-b')).toBe(true);
 
-    // Open a pre-extension conversation (no IndexedDB record, no GCB envelopes) -> backfills with protocolBootstrapped=false
-    const backfilled = await runtime.syncConversationHistory({
+    // Reload conv:aaa and start a follow-up (enters SEND_RESULT)
+    await runtime.syncConversationHistory({
       platform: 'gemini',
-      conversationKey: 'conv:preext',
-      tabId: 77,
-      documentId: 'doc-pre',
-      route: '/app/preext',
+      conversationKey: 'conv:aaa',
+      tabId: 55,
+      documentId: 'd-a2',
       workspaceId: 'ws-av',
-      projectName: 'AgentVault',
-      transcript: {
-        route: '/app/preext',
-        conversationKey: 'conv:preext',
-        documentId: 'doc-pre',
-        generating: false,
-        turns: [
-          { role: 'user', index: 0, messageKey: 'u:0', rawText: '之前聊的问题', isInternalGcbEnvelope: false, extractedUserPrompt: '之前聊的问题' },
-          { role: 'assistant', index: 0, messageKey: 'a:0', rawText: '你好，这是旧对话。', displayProse: '你好，这是旧对话。' },
-        ],
-      },
     });
-    expect(backfilled).not.toBeNull();
-    expect(backfilled!.protocolBootstrapped).toBe(false);
-    expect(backfilled!.messages).toHaveLength(2);
-
-    // Continuing a pre-extension thread preserves its messages AND injects full GCB/1 tool prompt once!
     await runtime.continueUserConversation({
       userMessage: '帮我检查 server.py',
-      tabId: 77,
+      tabId: 55,
       sendImmediately: false,
     });
-    expect(runtime.getCheckpoint()!.messages).toHaveLength(3);
-    expect(runtime.getCheckpoint()!.protocolBootstrapped).toBe(true);
-    expect(runtime.getCheckpoint()!.pendingOutboundText).toContain('[内置本地工具签名]');
+    expect(runtime.getCheckpoint()!.binding.conversationKey).toBe('conv:aaa');
     expect(runtime.getCheckpoint()!.pendingOutboundText).toContain('帮我检查 server.py');
 
     // While active (SEND_RESULT), syncConversationHistory is strictly a no-op!
     await runtime.syncConversationHistory({
       platform: 'gemini',
-      conversationKey: 'conv:aaa',
+      conversationKey: 'conv:bbb',
       tabId: 1,
-      documentId: 'd-a',
+      documentId: 'd-b',
       workspaceId: 'ws-av',
     });
-    expect(runtime.getCheckpoint()!.binding.conversationKey).toBe('conv:preext');
+    expect(runtime.getCheckpoint()!.binding.conversationKey).toBe('conv:aaa');
 
-    // When PAUSED, automatic switch to another conversation is blocked for isolation
+    // When PAUSED, automatic switch to another (or external) conversation is blocked for isolation
     await runtime.pause();
     await runtime.syncConversationHistory({
       platform: 'gemini',
-      conversationKey: 'conv:aaa',
-      tabId: 1,
-      documentId: 'd-a',
+      conversationKey: 'conv:external-chat',
+      tabId: 55,
+      documentId: 'doc-ext',
       workspaceId: 'ws-av',
     });
-    expect(runtime.getCheckpoint()!.binding.conversationKey).toBe('conv:preext');
+    expect(runtime.getCheckpoint()!.binding.conversationKey).toBe('conv:aaa');
 
     // resetSession uses clearLatestPointer() so s-a and s-b stay safely persisted
     await runtime.resetSession();

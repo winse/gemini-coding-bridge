@@ -93,9 +93,11 @@ function extractExplorationKeys(call: ToolCallItem): string[] {
     case 'search': {
       const query = String(args.query ?? '').trim();
       const mode = String(args.mode ?? 'literal');
+      const path = normalizePath(args.path ?? '');
       const glob = String(args.glob ?? '');
+      const contextLines = typeof args.contextLines === 'number' ? args.contextLines : '';
       const cursor = String(args.cursor ?? '');
-      return query ? [`search:${mode}:${glob}:${query}:${cursor}`] : [];
+      return query ? [`search:${mode}:${path}:${glob}:${contextLines}:${query}:${cursor}`] : [];
     }
     case 'project_info':
       return ['project_info'];
@@ -277,7 +279,7 @@ export class AutonomousLoopGuard {
           this.novelExplorationStreak === finalNudgeAt
         ) {
           const remaining = this.maxNovelExplorationRounds - this.novelExplorationStreak;
-          const nudgeMessage = `[系统节奏提醒] 本次任务已连续只读探索 ${this.novelExplorationStreak} 轮（累计 ${this.seenExplorationKeys.size} 项，距自动暂停还剩 ${remaining} 轮）。若已具备最小可行信息，请本轮简明列出改动计划与假设，直接通过 \`\`\`gcb 代码块（type="calls"）输出 edit_files / write_file 交由用户本机扩展执行；仅存在关键歧义时输出 type="ask" 向用户确认。`;
+          const nudgeMessage = `[系统节奏提醒] 本次任务已连续只读探索 ${this.novelExplorationStreak} 轮（累计 ${this.seenExplorationKeys.size} 项，距自动暂停还剩 ${remaining} 轮）。若确需补读文件请用单次 read_files 合并整读（最多 12 个文件、省略 startLine/endLine，每轮最多 8 个调用）；若已具备最小可行信息，请本轮简明列出改动计划与假设，直接通过 \`\`\`gcb 代码块（type="calls"）输出 edit_files（支持同文件多段与最多 16 处合并修改）/ write_file 交由用户本机扩展执行；仅存在关键歧义时输出 type="ask" 向用户确认。`;
           pendingLoopGuardNudge = nudgeMessage;
           return { tripped: false, nudgeMessage };
         }

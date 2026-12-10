@@ -1,4 +1,4 @@
-use crate::error::{HostError, HostResult};
+use crate::error::{ErrorCode, HostError, HostResult};
 use crate::filesystem::compute_sha256_prefixed;
 use crate::filesystem::safe_path::{resolve_workspace_path, verify_opened_regular_file};
 use crate::policy::{contains_secret_material, is_sensitive_relative_path};
@@ -6,17 +6,21 @@ use globset::{Glob, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const MAX_READ_FILES_BATCH: usize = 4;
-pub const PER_FILE_READ_BUDGET_BYTES: usize = 32 * 1024; // 32 KiB per SPEC 11.3
-pub const PER_TURN_READ_BUDGET_BYTES: usize = 48 * 1024; // 48 KiB per SPEC 11.3
-pub const MAX_RAW_SEARCHABLE_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB text scan cap
-pub const DEFAULT_LIST_LIMIT: usize = 200;
-pub const DEFAULT_SEARCH_LIMIT: usize = 50;
+pub const MAX_READ_FILES_BATCH: usize = 12;
+pub const PER_FILE_READ_BUDGET_BYTES: usize = 96 * 1024; // 96 KiB per file
+pub const PER_TURN_READ_BUDGET_BYTES: usize = 240 * 1024; // 240 KiB per read_files call
+pub const MAX_RAW_SEARCHABLE_FILE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB text scan cap
+pub const DEFAULT_LIST_LIMIT: usize = 500;
+pub const MAX_LIST_LIMIT: usize = 2_000;
+pub const DEFAULT_SEARCH_LIMIT: usize = 100;
+pub const MAX_SEARCH_LIMIT: usize = 500;
+pub const MAX_SEARCH_CONTEXT_LINES: usize = 10;
 
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -131,13 +135,13 @@ pub fn execute_list_files(canonical_root: &Path, args: &Value) -> HostResult<Val
     let depth = args
         .get("depth")
         .and_then(|v| v.as_u64())
-        .unwrap_or(2)
-        .clamp(1, 8) as usize;
+        .unwrap_or(3)
+        .clamp(1, 12) as usize;
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_LIST_LIMIT as u64)
-        .clamp(1, 500) as usize;
+        .clamp(1, MAX_LIST_LIMIT as u64) as usize;
     let offset = args
         .get("cursor")
         .and_then(|v| v.as_str())
@@ -236,20 +240,47 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_SEARCH_LIMIT as u64)
-        .clamp(1, 200) as usize;
+        .clamp(1, MAX_SEARCH_LIMIT as u64) as usize;
     let offset = args
         .get("cursor")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    let context_lines = args
+        .get("contextLines")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(MAX_SEARCH_CONTEXT_LINES as u64) as usize;
+
+    let raw_path_str = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (scan_start, path_targets_gcb, single_target_file) = if let Some(p) = raw_path_str {
+        let resolved = resolve_workspace_path(canonical_root, p, true, false, true)?;
+        if !resolved.absolute.exists() {
+            return Err(HostError::invalid_path(format!(
+                "Search path '{}' does not exist",
+                resolved.relative
+            )));
+        }
+        let targets_gcb = resolved.relative.starts_with(".gcb");
+        let is_file = resolved.absolute.is_file();
+        (resolved.absolute, targets_gcb, is_file)
+    } else {
+        (canonical_root.to_path_buf(), false, false)
+    };
 
     let raw_glob_str = args
         .get("glob")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let glob_targets_gcb = raw_glob_str
-        .map(|g| g.contains(".gcb"))
-        .unwrap_or(false);
+    let allow_gcb = path_targets_gcb
+        || raw_glob_str
+            .map(|g| g.contains(".gcb"))
+            .unwrap_or(false);
 
     let glob_matcher: Option<GlobMatcher> = if let Some(glob_pat) = raw_glob_str {
         let compiled = Glob::new(glob_pat)
@@ -272,28 +303,46 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         None
     };
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let walker = build_workspace_walker(canonical_root, canonical_root, None);
+    let query_lower = if mode == "name" {
+        Some(query.to_lowercase())
+    } else {
+        None
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut matches = Vec::new();
     let mut scanned_files: usize = 0;
     let mut truncated = false;
     let target_collect = offset + limit + 1;
 
-    for entry in walker.flatten() {
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    if single_target_file {
+        candidate_paths.push(scan_start);
+    } else {
+        let walker = build_workspace_walker(canonical_root, &scan_start, None);
+        for entry in walker.flatten() {
+            if Instant::now() > deadline {
+                return Err(HostError::timeout("Search timed out scanning workspace"));
+            }
+            candidate_paths.push(entry.into_path());
+        }
+    }
+
+    for entry_path in candidate_paths {
         if Instant::now() > deadline {
             return Err(HostError::timeout("Search timed out scanning workspace"));
         }
-        if scanned_files >= 5_000 {
+        if scanned_files >= 20_000 {
             truncated = true;
             break;
         }
-        let Ok(rel) = entry.path().strip_prefix(canonical_root) else {
+        let Ok(rel) = entry_path.strip_prefix(canonical_root) else {
             continue;
         };
         if rel.as_os_str().is_empty() || is_sensitive_relative_path(rel) {
             continue;
         }
-        if !glob_targets_gcb && rel.starts_with(".gcb") {
+        if !allow_gcb && rel.starts_with(".gcb") {
             continue;
         }
         let rel_norm = rel.to_string_lossy().replace('\\', "/");
@@ -303,11 +352,11 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
             }
         }
 
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
             continue;
         };
         if meta.file_type().is_symlink() {
-            if let Ok(resolved) = fs::canonicalize(entry.path()) {
+            if let Ok(resolved) = fs::canonicalize(&entry_path) {
                 if !resolved.starts_with(canonical_root) {
                     continue;
                 }
@@ -321,7 +370,10 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
 
         scanned_files += 1;
         if mode == "name" {
-            if rel_norm.to_lowercase().contains(&query.to_lowercase()) {
+            if rel_norm
+                .to_lowercase()
+                .contains(query_lower.as_deref().unwrap_or(""))
+            {
                 matches.push(json!({
                     "path": rel_norm,
                     "line": 1,
@@ -338,7 +390,7 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         if meta.len() > MAX_RAW_SEARCHABLE_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = fs::read(entry.path()) else {
+        let Ok(bytes) = fs::read(&entry_path) else {
             continue;
         };
         if bytes.contains(&0) {
@@ -347,23 +399,58 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         let Ok(content) = std::str::from_utf8(&bytes) else {
             continue;
         };
+
+        // Fast prefilter before running full secret regex sweep: identical security guarantee
+        // because no match can be emitted from a secret-bearing file, while skipping non-matching
+        // files ~20-50x faster.
+        let file_matches = match mode {
+            "literal" => content.contains(query),
+            "regex" => compiled_regex
+                .as_ref()
+                .map(|r| r.is_match(content))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !file_matches {
+            continue;
+        }
+
         if contains_secret_material(content).is_some() {
             continue;
         }
 
-        for (idx, line) in content.lines().enumerate() {
+        let lines: Vec<&str> = content
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+
+        for (idx, line) in lines.iter().enumerate() {
             let matched = match mode {
                 "literal" => line.contains(query),
                 "regex" => compiled_regex.as_ref().map(|r| r.is_match(line)).unwrap_or(false),
                 _ => false,
             };
             if matched {
-                let snippet: String = line.trim().chars().take(200).collect();
-                matches.push(json!({
+                let snippet: String = line.trim().chars().take(300).collect();
+                let mut item = json!({
                     "path": rel_norm,
                     "line": idx + 1,
                     "snippet": snippet
-                }));
+                });
+                if context_lines > 0 {
+                    let ctx_start = idx.saturating_sub(context_lines);
+                    let ctx_end = (idx + context_lines).min(lines.len().saturating_sub(1));
+                    let ctx: Vec<String> = (ctx_start..=ctx_end)
+                        .map(|i| {
+                            let clipped: String = lines[i].chars().take(240).collect();
+                            format!("{}: {}", i + 1, clipped)
+                        })
+                        .collect();
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("context".to_string(), json!(ctx));
+                    }
+                }
+                matches.push(item);
                 if matches.len() >= target_collect {
                     truncated = true;
                     break;
@@ -395,6 +482,169 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
     }))
 }
 
+struct CachedReadFile {
+    relative: String,
+    full_hash: String,
+    encoding: &'static str,
+    line_ending: &'static str,
+    text: String,
+    total_lines: usize,
+}
+
+fn is_security_read_error(err: &HostError) -> bool {
+    if matches!(err.code, ErrorCode::SensitiveFile | ErrorCode::PermissionDenied) {
+        return true;
+    }
+    if err.code == ErrorCode::InvalidPath {
+        let lower = err.message.to_ascii_lowercase();
+        return lower.contains("escape")
+            || lower.contains("absolute")
+            || lower.contains("forbidden")
+            || lower.contains("symlink")
+            || lower.contains("reparse")
+            || lower.contains("alternate data stream")
+            || lower.contains("device name")
+            || lower.contains("parent traversal");
+    }
+    false
+}
+
+fn load_and_validate_read_file(
+    canonical_root: &Path,
+    raw_path: &str,
+) -> HostResult<(PathBuf, CachedReadFile)> {
+    let resolved = resolve_workspace_path(canonical_root, raw_path, false, false, true)?;
+    let file = fs::File::open(&resolved.absolute).map_err(|e| {
+        HostError::invalid_path(format!("Cannot open file '{}': {e}", resolved.relative))
+    })?;
+    let meta = verify_opened_regular_file(&file, &resolved.absolute, canonical_root)?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err(HostError::output_limit(format!(
+            "File '{}' ({} bytes) exceeds 8 MiB text file safety cap",
+            resolved.relative,
+            meta.len()
+        )));
+    }
+
+    let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
+    let mut reader = std::io::BufReader::new(file);
+    reader.read_to_end(&mut raw_bytes).map_err(|e| {
+        HostError::invalid_path(format!("Failed reading '{}': {e}", resolved.relative))
+    })?;
+
+    if raw_bytes.contains(&0) {
+        return Err(HostError::invalid_args(format!(
+            "Binary file '{}' rejected; read_files only supports UTF-8 text",
+            resolved.relative
+        )));
+    }
+
+    let has_bom = raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let body_bytes = if has_bom { &raw_bytes[3..] } else { &raw_bytes[..] };
+    let text_str = std::str::from_utf8(body_bytes).map_err(|_| {
+        HostError::invalid_args(format!(
+            "File '{}' is not valid UTF-8 text",
+            resolved.relative
+        ))
+    })?;
+
+    if let Some(secret_kind) = contains_secret_material(text_str) {
+        return Err(HostError::sensitive_file(format!(
+            "File '{}' contains detected credential material ({secret_kind}) and cannot be sent to cloud AI",
+            resolved.relative
+        )));
+    }
+
+    let full_hash = compute_sha256_prefixed(&raw_bytes);
+    let line_ending = if text_str.contains("\r\n") { "CRLF" } else { "LF" };
+    let encoding = if has_bom { "utf-8-bom" } else { "utf-8" };
+    let total_lines = if text_str.is_empty() {
+        0
+    } else {
+        text_str.split('\n').count()
+    };
+
+    Ok((
+        resolved.absolute,
+        CachedReadFile {
+            relative: resolved.relative,
+            full_hash,
+            encoding,
+            line_ending,
+            text: text_str.to_string(),
+            total_lines,
+        },
+    ))
+}
+
+/// Water-filling fair-share allocator: satisfies all small file requests completely first,
+/// then distributes remaining turn budget evenly across larger files (capped at `per_item_cap`)
+/// so a single large file never starves sibling files in the same batch.
+fn allocate_water_filling_budgets(
+    demands: &[usize],
+    total_budget: usize,
+    per_item_cap: usize,
+) -> Vec<usize> {
+    let n = demands.len();
+    let mut alloc = vec![0usize; n];
+    if n == 0 || total_budget == 0 {
+        return alloc;
+    }
+    let capped: Vec<usize> = demands.iter().map(|&d| d.min(per_item_cap)).collect();
+    let mut active: Vec<usize> = (0..n).filter(|&i| capped[i] > 0).collect();
+    let mut remaining = total_budget;
+
+    while !active.is_empty() && remaining > 0 {
+        let share = remaining / active.len();
+        if share == 0 {
+            for &idx in &active {
+                if remaining == 0 {
+                    break;
+                }
+                if alloc[idx] < capped[idx] {
+                    alloc[idx] += 1;
+                    remaining -= 1;
+                }
+            }
+            break;
+        }
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut progressed = false;
+        for &idx in &active {
+            let need = capped[idx].saturating_sub(alloc[idx]);
+            if need <= share {
+                alloc[idx] += need;
+                remaining = remaining.saturating_sub(need);
+                progressed = true;
+            } else {
+                alloc[idx] += share;
+                remaining = remaining.saturating_sub(share);
+                next_active.push(idx);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+        active = next_active;
+    }
+
+    alloc
+}
+
+enum PreparedReadEntry {
+    Loaded {
+        cache_key: PathBuf,
+        start_line: usize,
+        requested_end_line: Option<usize>,
+        demand_bytes: usize,
+    },
+    Failed {
+        raw_path: String,
+        error: HostError,
+    },
+}
+
 pub fn execute_read_files(canonical_root: &Path, args: &Value) -> HostResult<Value> {
     let files_arr = args
         .get("files")
@@ -407,9 +657,15 @@ pub fn execute_read_files(canonical_root: &Path, args: &Value) -> HostResult<Val
         )));
     }
 
-    let mut remaining_turn_budget = PER_TURN_READ_BUDGET_BYTES;
-    let mut results = Vec::with_capacity(files_arr.len());
+    let is_multi = files_arr.len() > 1;
+    let mut file_cache: HashMap<PathBuf, CachedReadFile> = HashMap::new();
+    let mut path_key_cache: HashMap<String, PathBuf> = HashMap::new();
+    let mut entries: Vec<PreparedReadEntry> = Vec::with_capacity(files_arr.len());
+    let mut loaded_count = 0usize;
+    let mut first_error: Option<HostError> = None;
 
+    // Pass 1: Load & validate all files (deduplicating repeated paths in the same call)
+    // and compute exact requested byte demands for fair-share water-filling allocation.
     for item in files_arr {
         let raw_path = item
             .get("path")
@@ -425,111 +681,185 @@ pub fn execute_read_files(canonical_root: &Path, args: &Value) -> HostResult<Val
             .and_then(|v| v.as_u64())
             .map(|n| n.max(start_line as u64) as usize);
 
-        let resolved = resolve_workspace_path(canonical_root, raw_path, false, false, true)?;
-        let file = fs::File::open(&resolved.absolute).map_err(|e| {
-            HostError::invalid_path(format!("Cannot open file '{}': {e}", resolved.relative))
-        })?;
-        let meta = verify_opened_regular_file(&file, &resolved.absolute, canonical_root)?;
-        if meta.len() > 8 * 1024 * 1024 {
-            return Err(HostError::output_limit(format!(
-                "File '{}' ({} bytes) exceeds 8 MiB text file safety cap",
-                resolved.relative,
-                meta.len()
-            )));
-        }
-
-        let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
-        let mut reader = std::io::BufReader::new(file);
-        reader.read_to_end(&mut raw_bytes).map_err(|e| {
-            HostError::invalid_path(format!("Failed reading '{}': {e}", resolved.relative))
-        })?;
-
-        if raw_bytes.contains(&0) {
-            return Err(HostError::invalid_args(format!(
-                "Binary file '{}' rejected; read_files only supports UTF-8 text",
-                resolved.relative
-            )));
-        }
-
-        let has_bom = raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let body_bytes = if has_bom { &raw_bytes[3..] } else { &raw_bytes[..] };
-        let text = std::str::from_utf8(body_bytes).map_err(|_| {
-            HostError::invalid_args(format!(
-                "File '{}' is not valid UTF-8 text",
-                resolved.relative
-            ))
-        })?;
-
-        if let Some(secret_kind) = contains_secret_material(text) {
-            return Err(HostError::sensitive_file(format!(
-                "File '{}' contains detected credential material ({secret_kind}) and cannot be sent to cloud AI",
-                resolved.relative
-            )));
-        }
-
-        let full_hash = compute_sha256_prefixed(&raw_bytes);
-        let line_ending = if text.contains("\r\n") { "CRLF" } else { "LF" };
-        let encoding = if has_bom { "utf-8-bom" } else { "utf-8" };
-
-        let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-        let total_lines = if text.is_empty() { 0 } else { lines.len() };
-
-        let file_budget = PER_FILE_READ_BUDGET_BYTES.min(remaining_turn_budget);
-        let mut selected_lines = Vec::new();
-        let mut used_bytes: usize = 0;
-        let mut truncated = false;
-        let mut actual_end_line = start_line.saturating_sub(1);
-
-        if total_lines > 0 && start_line <= total_lines {
-            let max_idx = requested_end_line.unwrap_or(total_lines).min(total_lines);
-            for line_no in start_line..=max_idx {
-                let line_str = lines[line_no - 1];
-                let needed = line_str.len() + usize::from(!selected_lines.is_empty());
-                if used_bytes + needed > file_budget && !selected_lines.is_empty() {
-                    truncated = true;
-                    break;
-                }
-                if needed > file_budget && selected_lines.is_empty() {
-                    let mut cut = file_budget;
-                    while cut > 0 && !line_str.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    selected_lines.push(&line_str[..cut]);
-                    used_bytes += cut;
-                    actual_end_line = line_no;
-                    truncated = true;
-                    break;
-                }
-                selected_lines.push(line_str);
-                used_bytes += needed;
-                actual_end_line = line_no;
-            }
-            if actual_end_line < max_idx || requested_end_line.map(|e| e < total_lines).unwrap_or(false) {
-                if actual_end_line < total_lines {
-                    truncated = true;
-                }
-            }
-        }
-
-        remaining_turn_budget = remaining_turn_budget.saturating_sub(used_bytes);
-        let next_start_line = if truncated && actual_end_line < total_lines {
-            Some(actual_end_line + 1)
+        let cache_key = if let Some(existing_key) = path_key_cache.get(raw_path) {
+            existing_key.clone()
         } else {
-            None
+            match load_and_validate_read_file(canonical_root, raw_path) {
+                Ok((abs_key, cached)) => {
+                    path_key_cache.insert(raw_path.to_string(), abs_key.clone());
+                    file_cache.entry(abs_key.clone()).or_insert(cached);
+                    abs_key
+                }
+                Err(err) => {
+                    if !is_multi || is_security_read_error(&err) {
+                        return Err(err);
+                    }
+                    if first_error.is_none() {
+                        first_error = Some(err.clone());
+                    }
+                    entries.push(PreparedReadEntry::Failed {
+                        raw_path: raw_path.to_string(),
+                        error: err,
+                    });
+                    continue;
+                }
+            }
         };
 
-        results.push(json!({
-            "path": resolved.relative,
-            "text": selected_lines.join("\n"),
-            "hash": full_hash,
-            "startLine": if total_lines == 0 { 0 } else { start_line.min(total_lines) },
-            "endLine": if total_lines == 0 { 0 } else { actual_end_line },
-            "totalLines": total_lines,
-            "encoding": encoding,
-            "lineEnding": line_ending,
-            "truncated": truncated,
-            "nextStartLine": next_start_line
-        }));
+        let cached = &file_cache[&cache_key];
+        let mut demand_bytes = 0usize;
+        if cached.total_lines > 0 && start_line <= cached.total_lines {
+            let max_idx = requested_end_line
+                .unwrap_or(cached.total_lines)
+                .min(cached.total_lines);
+            let mut first = true;
+            for (idx, raw_line) in cached.text.split('\n').enumerate() {
+                let line_no = idx + 1;
+                if line_no < start_line {
+                    continue;
+                }
+                if line_no > max_idx {
+                    break;
+                }
+                let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                demand_bytes += line_str.len() + usize::from(!first);
+                first = false;
+                if demand_bytes >= PER_FILE_READ_BUDGET_BYTES {
+                    demand_bytes = PER_FILE_READ_BUDGET_BYTES;
+                    break;
+                }
+            }
+        }
+
+        loaded_count += 1;
+        entries.push(PreparedReadEntry::Loaded {
+            cache_key,
+            start_line,
+            requested_end_line,
+            demand_bytes,
+        });
+    }
+
+    if loaded_count == 0 {
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+    }
+
+    // Pass 2: Allocate per-entry budgets via water-filling so small files are never truncated
+    // and large files share the remaining 240 KiB budget fairly without 0-byte starvation.
+    let demands: Vec<usize> = entries
+        .iter()
+        .map(|e| match e {
+            PreparedReadEntry::Loaded { demand_bytes, .. } => *demand_bytes,
+            PreparedReadEntry::Failed { .. } => 0,
+        })
+        .collect();
+    let budgets = allocate_water_filling_budgets(
+        &demands,
+        PER_TURN_READ_BUDGET_BYTES,
+        PER_FILE_READ_BUDGET_BYTES,
+    );
+
+    let mut results = Vec::with_capacity(entries.len());
+
+    for (entry, file_budget) in entries.into_iter().zip(budgets.into_iter()) {
+        match entry {
+            PreparedReadEntry::Failed { raw_path, error } => {
+                results.push(json!({
+                    "path": raw_path,
+                    "ok": false,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "retryable": error.retryable
+                    }
+                }));
+            }
+            PreparedReadEntry::Loaded {
+                cache_key,
+                start_line,
+                requested_end_line,
+                ..
+            } => {
+                let cached = &file_cache[&cache_key];
+                let total_lines = cached.total_lines;
+                let lines: Vec<&str> = cached
+                    .text
+                    .split('\n')
+                    .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                    .collect();
+
+                let mut selected_lines = Vec::new();
+                let mut used_bytes: usize = 0;
+                let mut truncated = false;
+                let mut actual_end_line = start_line.saturating_sub(1);
+
+                if total_lines > 0 && start_line <= total_lines {
+                    let max_idx = requested_end_line.unwrap_or(total_lines).min(total_lines);
+                    if file_budget == 0 {
+                        truncated = true;
+                    } else {
+                        for line_no in start_line..=max_idx {
+                            let line_str = lines[line_no - 1];
+                            let needed = line_str.len() + usize::from(!selected_lines.is_empty());
+                            if used_bytes + needed > file_budget && !selected_lines.is_empty() {
+                                truncated = true;
+                                break;
+                            }
+                            if needed > file_budget && selected_lines.is_empty() {
+                                let mut cut = file_budget;
+                                while cut > 0 && !line_str.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                selected_lines.push(&line_str[..cut]);
+                                actual_end_line = line_no;
+                                truncated = true;
+                                break;
+                            }
+                            selected_lines.push(line_str);
+                            used_bytes += needed;
+                            actual_end_line = line_no;
+                        }
+                    }
+                    if actual_end_line < max_idx
+                        || requested_end_line.map(|e| e < total_lines).unwrap_or(false)
+                    {
+                        if actual_end_line < total_lines {
+                            truncated = true;
+                        }
+                    }
+                }
+
+                let next_start_line = if truncated && actual_end_line < total_lines {
+                    if selected_lines.is_empty() {
+                        Some(start_line)
+                    } else {
+                        Some(actual_end_line + 1)
+                    }
+                } else {
+                    None
+                };
+
+                let mut obj = json!({
+                    "path": cached.relative,
+                    "text": selected_lines.join("\n"),
+                    "hash": cached.full_hash,
+                    "startLine": if total_lines == 0 { 0 } else { start_line.min(total_lines) },
+                    "endLine": if total_lines == 0 || selected_lines.is_empty() { 0 } else { actual_end_line },
+                    "totalLines": total_lines,
+                    "encoding": cached.encoding,
+                    "lineEnding": cached.line_ending,
+                    "truncated": truncated
+                });
+                if let Some(next_line) = next_start_line {
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("nextStartLine".to_string(), json!(next_line));
+                    }
+                }
+                results.push(obj);
+            }
+        }
     }
 
     Ok(json!({

@@ -263,7 +263,7 @@ export function mountInPageWorkbenchHost(
   statusDot.className = 'gcb-launcher-dot';
   const launcherLabel = doc.createElement('span');
   launcherLabel.className = 'gcb-launcher-label';
-  launcherLabel.textContent = 'GCB 主工作台';
+  launcherLabel.textContent = 'GCB';
   launcherBtn.append(statusDot, launcherLabel);
 
   const overlay = doc.createElement('div');

@@ -9,7 +9,7 @@ import {
   ConversationSnapshot,
   PlatformAdapter,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import {
   FILE_LOCK_SKIP_MARKER,
   groupFileLocksByOwner,

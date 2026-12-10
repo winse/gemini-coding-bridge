@@ -1,8 +1,8 @@
 import {
   NativeSidebarActionKind,
   NativeSidebarActionResult,
-} from './adapter/sidebar-conversations';
-import type { AccountIdentity } from './adapter/account';
+} from './adapter/common/sidebar-conversations';
+import type { AccountIdentity } from './adapter/common/account';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -12,7 +12,7 @@ import {
   RetryLastTurnOptions,
   RetryLastTurnResult,
   SendReceipt,
-} from './adapter/types';
+} from './adapter/common/types';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import type { FileLockDecisionAction } from './agent/file-lock';
 import { HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
@@ -65,6 +65,10 @@ export interface ModelPickerSnapshot {
   options: ModelPickerOptionInfo[];
   /** Whether the underlying page model trigger is currently disabled (e.g. mid-stream). */
   triggerDisabled?: boolean;
+  /** True when the active platform only exposes read-only model detection from page settings (e.g. AI Studio). */
+  readOnly?: boolean;
+  /** Optional raw model identifier extracted alongside display name (e.g. "gemini-4-neon"). */
+  modelId?: string;
   /** Set by `selectModelOption` when the selection actually clicked & applied on the page. */
   applied?: boolean;
 }
@@ -214,6 +218,11 @@ export interface BridgeDashboardState {
     hasUnsentCurrentRoundDraft?: boolean;
     nativeConfirmationPending?: string | null;
     boundToCurrentTab?: boolean;
+    /**
+     * True when this tab currently displays an external conversation NOT created by the Workbench
+     * (no Workbench checkpoint). External conversations are never synced or mutated by Workbench.
+     */
+    isExternalConversation?: boolean;
   } | null;
   inPageWorkbenchMode?: InPageWorkbenchMode;
   /** Google account whose durable history database backs this view (per-account sessions). */
@@ -331,7 +340,13 @@ export type SidePanelActionPayload =
         selectedModelByPlatform?: BridgePreferences['selectedModelByPlatform'];
       };
     }
-  | { channel: 'gcb:ui-action'; action: 'startTask'; userTask: string; forceNewSession?: boolean }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'startTask';
+      userTask: string;
+      forceNewSession?: boolean;
+      images?: ComposerImageAttachment[];
+    }
   | {
       channel: 'gcb:ui-action';
       action: 'continueTask';

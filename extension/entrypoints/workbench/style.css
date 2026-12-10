@@ -263,6 +263,8 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  contain: layout style paint;
   padding: 6px 10px;
   display: flex;
   flex-direction: column;
@@ -524,10 +526,28 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  overflow-anchor: none;
+  overflow-anchor: auto;
+  overscroll-behavior: contain;
+  contain: layout style paint;
   padding: 28px 28px 0;
   display: flex;
   flex-direction: column;
+}
+
+.wb-stream.is-sticky-bottom {
+  overflow-anchor: none;
+}
+
+/* Suspend decorative hover transitions while actively scrolling long threads */
+.wb-stream.is-scrolling .wb-activity-item,
+.wb-stream.is-scrolling .wb-activity-head,
+.wb-stream.is-scrolling .wb-activity-chevron,
+.wb-stream.is-scrolling .wb-process-toggle,
+.wb-stream.is-scrolling .wb-process-chevron,
+.wb-stream.is-scrolling .wb-process-hover-meta,
+.wb-stream.is-scrolling .wb-msg-actions,
+.wb-stream.is-scrolling .wb-action-icon-btn {
+  transition: none !important;
 }
 
 .wb-stream-inner {
@@ -544,6 +564,36 @@ body,
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* Skip off-screen layout & paint for historical turns/steps while keeping the recent tail eager
+   for instant bottom-pinning and giving negative-margin hover states an 8px paint gutter. */
+.wb-turn-completed:not(:nth-last-child(-n+3)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+  padding-inline: 8px;
+  margin-inline: -8px;
+}
+
+.wb-turn-active > .wb-msg:not(:nth-last-child(-n+4)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
+  padding-inline: 8px;
+  margin-inline: -8px;
+}
+
+.wb-process-steps > .wb-narrative-commentary:not(:nth-last-child(-n+4)),
+.wb-process-steps > .wb-activity-group:not(:nth-last-child(-n+4)),
+.wb-process-steps > .wb-msg:not(:nth-last-child(-n+4)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+  padding-inline: 8px;
+  margin-inline: -8px;
+}
+
+.wb-process-steps > .wb-activity-item:not(:nth-last-child(-n+4)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
 }
 
 .wb-svg-icon {
@@ -1332,6 +1382,7 @@ ul.md-list-nested ul.md-list-nested {
 .md-code-wrap.is-collapsed .md-code-pre {
   max-height: 240px;
   overflow: hidden;
+  contain: layout style paint;
 }
 
 .md-code-wrap.is-raw-output.is-collapsed .md-code-pre {
@@ -2125,6 +2176,8 @@ ul.md-list-nested ul.md-list-nested {
   font-size: 13px;
   color: var(--text-dim);
   max-width: 100%;
+  contain: layout style paint;
+  transform: translateZ(0);
 }
 
 .wb-stream-fence-head {
@@ -2191,6 +2244,8 @@ ul.md-list-nested ul.md-list-nested {
   line-height: 1.45;
   color: var(--text-sub);
   max-width: 100%;
+  contain: layout style paint;
+  transform: translateZ(0);
 }
 
 .wb-live-status-row.wb-gemini-status-row {
@@ -2219,8 +2274,7 @@ ul.md-list-nested ul.md-list-nested {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(8px);
+  background: rgba(255, 255, 255, 0.96);
   color: var(--text-body);
   border: 1px solid var(--border-strong);
   border-radius: 999px;
@@ -2432,6 +2486,8 @@ ul.md-list-nested ul.md-list-nested {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  contain: layout style paint;
   padding: 14px;
   display: flex;
   flex-direction: column;

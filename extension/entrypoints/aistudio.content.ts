@@ -8,29 +8,28 @@ import {
   attachImagesToPageComposer,
   inspectAttachedImagesInPageComposer,
   removeImagesFromPageComposer,
-} from '../src/adapter/image-uploader';
-import { editUserTurnInPage } from '../src/adapter/turn-editor';
-import { isInsideGcbUi } from '../src/adapter/selectors';
+} from '../src/adapter/common/image-uploader';
+import { editUserTurnInPage } from '../src/adapter/common/turn-editor';
+import { isInsideGcbUi } from '../src/adapter/common/dom';
 import {
   ensureModelSelectionApplied,
-  inspectModelPickerWithMenu,
   readModelPickerSnapshot,
   selectModelPickerOption,
-} from '../src/adapter/model-picker';
+} from '../src/adapter/common/model-picker';
 import {
   performNativeSidebarAction,
   readActiveConversationTitle,
   readSidebarConversations,
-} from '../src/adapter/sidebar-conversations';
+} from '../src/adapter/common/sidebar-conversations';
 import {
   isLiveModelPageSupported,
   watchSupportedModelPage,
-} from '../src/adapter/supported-pages';
+} from '../src/adapter/common/supported-pages';
 import {
   findNewChatTriggerElement,
   mountConversationNavigationGuard,
 } from '../src/inpage/navigation-guard';
-import { readAccountIdentity } from '../src/adapter/account';
+import { readAccountIdentity } from '../src/adapter/common/account';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import {
   BackgroundToContentMessage,
@@ -68,6 +67,7 @@ export default defineContentScript({
     });
 
     let lastReportedModelLabel: string | null = null;
+    let lastReportedModelId: string | undefined = undefined;
     let lastReportedModelDisabled: boolean | undefined = undefined;
     const reportModelPickerSnapshot = (
       mp: ReturnType<typeof readModelPickerSnapshot>,
@@ -78,9 +78,11 @@ export default defineContentScript({
       if (
         force ||
         mp.currentLabel !== lastReportedModelLabel ||
+        mp.modelId !== lastReportedModelId ||
         disabled !== lastReportedModelDisabled
       ) {
         lastReportedModelLabel = mp.currentLabel;
+        lastReportedModelId = mp.modelId;
         lastReportedModelDisabled = disabled;
         const mMsg: ModelPickerChangedMessage = {
           channel: 'gcb:model-picker-changed',
@@ -187,18 +189,8 @@ export default defineContentScript({
             );
             sendResponse({ ok: true, transcript });
           } else if (msg.cmd === 'send' && typeof msg.text === 'string' && msg.expected) {
-            if (msg.desiredModel) {
-              try {
-                const appliedPicker = await ensureModelSelectionApplied(
-                  document,
-                  'aistudio',
-                  msg.desiredModel,
-                );
-                reportModelPickerSnapshot(appliedPicker);
-              } catch {
-                // Best-effort model sync before sending; never block outgoing turn
-              }
-            }
+            // AI Studio model selection is read-only from the Run settings panel; never attempt to mutate it before sending.
+            reportModelPickerSnapshot(readModelPickerSnapshot(document, 'aistudio'));
             const receipt = await adapter.send(
               msg.text,
               msg.expected,
@@ -297,11 +289,10 @@ export default defineContentScript({
               sendResponse({ ok: true, method: 'reload' });
             }
           } else if (msg.cmd === 'getModelPicker') {
-            const modelPicker = msg.openMenu
-              ? await inspectModelPickerWithMenu(document, 'aistudio')
-              : readModelPickerSnapshot(document, 'aistudio');
+            const modelPicker = readModelPickerSnapshot(document, 'aistudio');
             if (modelPicker.currentLabel) {
               lastReportedModelLabel = modelPicker.currentLabel;
+              lastReportedModelId = modelPicker.modelId;
               lastReportedModelDisabled = Boolean(modelPicker.triggerDisabled);
             }
             sendResponse({ ok: true, modelPicker });
@@ -309,6 +300,7 @@ export default defineContentScript({
             const modelPicker = await selectModelPickerOption(document, 'aistudio', msg.label, msg.submenuParent);
             if (modelPicker.currentLabel) {
               lastReportedModelLabel = modelPicker.currentLabel;
+              lastReportedModelId = modelPicker.modelId;
               lastReportedModelDisabled = Boolean(modelPicker.triggerDisabled);
             }
             sendResponse({ ok: true, modelPicker });
@@ -320,6 +312,7 @@ export default defineContentScript({
             );
             if (modelPicker.currentLabel) {
               lastReportedModelLabel = modelPicker.currentLabel;
+              lastReportedModelId = modelPicker.modelId;
               lastReportedModelDisabled = Boolean(modelPicker.triggerDisabled);
             }
             sendResponse({ ok: true, modelPicker });

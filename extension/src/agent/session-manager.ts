@@ -1,4 +1,4 @@
-import { AdapterEvent, PlatformAdapter } from '../adapter/types';
+import { AdapterEvent, PlatformAdapter } from '../adapter/common/types';
 import { McpCatalogRegistry } from '../mcp/catalog';
 import { PermissionMode, ToolClient, WorkspaceSummary } from '../native/client';
 import { ErrorCode, PROTOCOL_VERSION } from '../protocol/schemas';
@@ -8,7 +8,11 @@ import {
   isAutoSendingCheckpoint,
   isPendingManualSendCheckpoint,
 } from '../sidepanel/feedback-model';
-import { SessionThreadSummary, summarizeRecentSessions } from '../storage/history-sync';
+import {
+  isExternalNonWorkbenchCheckpoint,
+  SessionThreadSummary,
+  summarizeRecentSessions,
+} from '../storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../storage/indexeddb';
 import { ApprovalPolicy, WebModelPlatform } from '../storage/preferences';
 import { LocalProjectRecord, ProjectFolderRef } from '../storage/projects';
@@ -50,6 +54,7 @@ export function resolveStartTaskPlan(input: ResolveStartTaskPlanInput): StartTas
   const matchedCheckpoint =
     !input.isSuppressedConversation &&
     cp &&
+    !isExternalNonWorkbenchCheckpoint(cp) &&
     cp.state !== 'IDLE' &&
     isCheckpointMatchingTabConversation(cp, {
       platform: input.platform,
@@ -352,7 +357,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
     if (!baseId) return false;
     for (const slot of this.slotsByTabId.values()) {
       const cp = slot.runtime.getCheckpoint();
-      if (!cp) continue;
+      if (!cp || isExternalNonWorkbenchCheckpoint(cp)) continue;
       if (cp.sessionId === baseId) {
         return isActiveAgentState(cp.state) || cp.state === 'STOPPING';
       }
@@ -594,7 +599,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
 
     for (const slot of this.slotsByTabId.values()) {
       const cp = slot.runtime.getCheckpoint();
-      if (!cp) continue;
+      if (!cp || isExternalNonWorkbenchCheckpoint(cp)) continue;
       if (!isActiveAgentState(cp.state) && cp.state !== 'STOPPING') continue;
       const matchesWs =
         revokedWsSet.size > 0 &&
@@ -612,7 +617,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
     const set = new Set(workspaceIds);
     for (const slot of this.slotsByTabId.values()) {
       const cp = slot.runtime.getCheckpoint();
-      if (!cp) continue;
+      if (!cp || isExternalNonWorkbenchCheckpoint(cp)) continue;
       if (!isActiveAgentState(cp.state) && cp.state !== 'STOPPING') continue;
       if (
         set.has(cp.binding.workspaceId) ||
@@ -635,7 +640,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
     ]);
     for (const slot of this.slotsByTabId.values()) {
       const cp = slot.runtime.getCheckpoint();
-      if (!cp) continue;
+      if (!cp || isExternalNonWorkbenchCheckpoint(cp)) continue;
       const belongs =
         cp.projectId === params.projectId ||
         (!cp.projectId &&
@@ -763,7 +768,17 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
       if (single) allSaved.push(single);
     }
 
-    const candidates = allSaved.filter(
+    // Purge legacy DOM-synthesized external conversations saved by older versions so they never reappear.
+    const workbenchSaved: TaskCheckpoint[] = [];
+    for (const cp of allSaved) {
+      if (isExternalNonWorkbenchCheckpoint(cp)) {
+        await this.options.store.deleteCheckpoint?.(cp.sessionId).catch(() => undefined);
+        continue;
+      }
+      workbenchSaved.push(cp);
+    }
+
+    const candidates = workbenchSaved.filter(
       (cp) =>
         isActiveAgentState(cp.state) ||
         cp.state === 'STOPPING' ||
@@ -891,9 +906,11 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
       recovered.push(cp);
     }
 
-    this.fallbackLatestCheckpoint = await this.options.store
+    const latest = await this.options.store
       .loadLatestCheckpoint()
       .catch(() => recovered[0] ?? null);
+    this.fallbackLatestCheckpoint =
+      latest && !isExternalNonWorkbenchCheckpoint(latest) ? latest : null;
     return recovered;
   }
 
@@ -932,7 +949,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
     const items: LiveTaskSummary[] = [];
     for (const slot of this.slotsByTabId.values()) {
       const cp = slot.runtime.getCheckpoint();
-      if (!cp) continue;
+      if (!cp || isExternalNonWorkbenchCheckpoint(cp)) continue;
       if (accountKey && cp.accountKey && cp.accountKey !== accountKey) continue;
       const isRunning = isActiveAgentState(cp.state) || cp.state === 'STOPPING';
       const needsAttention = isAttentionPausedCheckpoint(cp);
@@ -1004,7 +1021,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
 
     for (const slot of slots) {
       const cp = slot.runtime.getCheckpoint();
-      if (!cp) continue;
+      if (!cp || isExternalNonWorkbenchCheckpoint(cp)) continue;
       const platform: WebModelPlatform = cp.platform ?? slot.platform;
       const convKey = cp.binding.conversationKey;
       if (!convKey || convKey === 'conv:new') continue;

@@ -14,7 +14,7 @@ import {
   isSupportedGeminiChatPathname,
   isSupportedModelPageUrl,
   watchSupportedModelPage,
-} from '../src/adapter/supported-pages';
+} from '../src/adapter/common/supported-pages';
 import {
   INPAGE_WORKBENCH_HOST_ID,
   INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY,

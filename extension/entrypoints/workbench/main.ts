@@ -1,4 +1,4 @@
-import { NativeSidebarActionKind } from '../../src/adapter/sidebar-conversations';
+import { NativeSidebarActionKind } from '../../src/adapter/common/sidebar-conversations';
 import { FileLockDecisionAction, ResolveFileLockResult } from '../../src/agent/file-lock';
 import { WorkspaceSummary } from '../../src/native/client';
 import {
@@ -92,6 +92,9 @@ function bootstrapWorkbench(): void {
         ].includes(st),
     );
   };
+
+  const isLatestExternalConversation = (): boolean =>
+    Boolean(sessionSync.getLatestState()?.activeTabGemini?.isExternalConversation);
 
   const app = enhanceUiResponsiveness(
     root,
@@ -304,16 +307,21 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
     },
     async startTask(userTask) {
-      const attached = await uploadPendingImagesToPage(userTask);
+      const deferImagesToBackground = isLatestExternalConversation();
+      const attached = deferImagesToBackground
+        ? composerImages.consumeImagesForSubmit(userTask)
+        : await uploadPendingImagesToPage(userTask);
       try {
         const r = await sendScopedAction<{
           ok: boolean;
           tabId?: number;
+          openedNewTab?: boolean;
           state?: BridgeDashboardState;
         }>({
           channel: 'gcb:ui-action',
           action: 'startTask',
           userTask,
+          ...(deferImagesToBackground && attached.length > 0 ? { images: attached } : {}),
         });
         imagePrewarmer.markSubmitted(attached);
         if (!embedded && typeof r.tabId === 'number') setFocusedModelTab(r.tabId);
@@ -618,8 +626,10 @@ function bootstrapWorkbench(): void {
 
   const resolveActiveModelPlatform = (state?: BridgeDashboardState | null): WebModelPlatform => {
     const s = state ?? sessionSync.getLatestState();
+    const urlPlatform = searchParams.get('platform');
     const platform =
       s?.activeTabGemini?.platform ??
+      (urlPlatform === 'aistudio' || urlPlatform === 'gemini' ? urlPlatform : undefined) ??
       s?.preferences?.preferredPlatform;
     return platform === 'aistudio' ? 'aistudio' : 'gemini';
   };
@@ -636,21 +646,34 @@ function bootstrapWorkbench(): void {
     const nextConvKey =
       next.activeTabGemini?.conversationKey ?? next.checkpoint?.binding.conversationKey ?? null;
     const nextRunState = next.checkpoint?.state ?? 'IDLE';
+    const isExternalConv = Boolean(next.activeTabGemini?.isExternalConversation);
 
-    if (!hasHydratedModelContext || nextPlatform !== lastModelPlatform) {
+    const platformChanged = nextPlatform !== lastModelPlatform;
+    const isReadOnlyPlatform = nextPlatform === 'aistudio';
+    if (!hasHydratedModelContext || platformChanged) {
       hasHydratedModelContext = true;
       lastModelPlatform = nextPlatform;
-      const localUi = loadWorkbenchUiStateSync();
-      const savedSelection =
-        next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
-        localUi.selectedModelByPlatform?.[nextPlatform] ??
-        null;
-      const savedOptions = localUi.cachedModelOptionsByPlatform?.[nextPlatform];
-      modelPickerUi.setPersistedContext({
-        selection: savedSelection,
-        options: savedOptions,
-        restoreOnNextSync: Boolean(savedSelection),
-      });
+      if (isReadOnlyPlatform) {
+        modelPickerUi.setPersistedContext({
+          readOnly: true,
+          selection: null,
+          options: [],
+          restoreOnNextSync: false,
+        });
+      } else {
+        const localUi = loadWorkbenchUiStateSync();
+        const savedSelection =
+          next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
+          localUi.selectedModelByPlatform?.[nextPlatform] ??
+          null;
+        const savedOptions = localUi.cachedModelOptionsByPlatform?.[nextPlatform];
+        modelPickerUi.setPersistedContext({
+          readOnly: false,
+          selection: savedSelection,
+          options: savedOptions,
+          restoreOnNextSync: Boolean(savedSelection) && !isExternalConv,
+        });
+      }
     }
 
     const tabChanged = nextTabId !== null && nextTabId !== lastModelRefreshTabId;
@@ -662,20 +685,29 @@ function bootstrapWorkbench(): void {
       lastModelRefreshConvKey = nextConvKey;
     }
 
-    if (tabChanged || enteredNewChat) {
-      const localUi = loadWorkbenchUiStateSync();
-      const hasSaved = Boolean(
-        next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
-          localUi.selectedModelByPlatform?.[nextPlatform],
-      );
-      modelPickerUi.refreshNow({ restoreSaved: hasSaved });
-    } else if (lastModelRunState === 'WAIT_AI' && nextRunState !== 'WAIT_AI') {
+    if (platformChanged || tabChanged || enteredNewChat) {
+      if (isReadOnlyPlatform || isExternalConv) {
+        modelPickerUi.refreshNow({ restoreSaved: false });
+      } else {
+        const localUi = loadWorkbenchUiStateSync();
+        const hasSaved = Boolean(
+          next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
+            localUi.selectedModelByPlatform?.[nextPlatform],
+        );
+        modelPickerUi.refreshNow({ restoreSaved: hasSaved });
+      }
+    } else if (
+      !isReadOnlyPlatform &&
+      !isExternalConv &&
+      lastModelRunState === 'WAIT_AI' &&
+      nextRunState !== 'WAIT_AI'
+    ) {
       // Page just finished streaming; flush any model switch queued during the active turn.
       modelPickerUi.flushPendingSelection();
     }
     lastModelRunState = nextRunState;
     imagePrewarmer.handleContextChanged({
-      tabId: nextTabId,
+      tabId: isExternalConv ? null : nextTabId,
       conversationKey: nextConvKey,
       activeRun: isLatestTaskActiveRun(),
     });
@@ -748,30 +780,74 @@ function bootstrapWorkbench(): void {
     },
   });
 
+  const captureWorkbenchComposerFocus = (preserveFocus: boolean) => {
+    if (!preserveFocus) return null;
+    const input = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+    if (!input || document.activeElement !== input) return null;
+    return {
+      selStart: input.selectionStart,
+      selEnd: input.selectionEnd,
+    };
+  };
+
+  const restoreWorkbenchComposerFocus = (
+    snapshot: { selStart: number | null; selEnd: number | null } | null,
+  ) => {
+    if (!snapshot) return;
+    const restoreOnce = () => {
+      const input = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+      if (!input || !input.isConnected) return;
+      const active = document.activeElement;
+      const userMovedInsideWorkbench =
+        active && active !== document.body && active !== document.documentElement && active !== input;
+      if (userMovedInsideWorkbench && document.hasFocus()) return;
+      try {
+        window.focus();
+      } catch {
+        // Ignore window focus errors
+      }
+      try {
+        input.focus({ preventScroll: true });
+        if (typeof snapshot.selStart === 'number' && typeof snapshot.selEnd === 'number') {
+          input.setSelectionRange(snapshot.selStart, snapshot.selEnd);
+        }
+      } catch {
+        // Ignore focus/selection restore errors
+      }
+    };
+    restoreOnce();
+    setTimeout(restoreOnce, 90);
+  };
+
   const imagePrewarmer = createComposerImagePrewarmer({
     bridge: {
       async attachImages(tabId, images, opts) {
-        return (await chrome.tabs
-          .sendMessage(
-            tabId,
-            {
-              channel: 'gcb:content-cmd',
-              cmd: 'attachImages',
-              images,
-              preserveFocus: opts.preserveFocus,
-              ...(typeof opts.uploadSettleTimeoutMs === 'number'
-                ? { uploadSettleTimeoutMs: opts.uploadSettleTimeoutMs }
-                : {}),
-            },
-            { frameId: 0 },
-          )
-          .catch(() => null)) as {
-          ok: boolean;
-          attachedCount?: number;
-          previewCount?: number;
-          previewDelta?: number;
-          error?: string;
-        } | null;
+        const focusSnap = captureWorkbenchComposerFocus(opts.preserveFocus);
+        try {
+          return (await chrome.tabs
+            .sendMessage(
+              tabId,
+              {
+                channel: 'gcb:content-cmd',
+                cmd: 'attachImages',
+                images,
+                preserveFocus: opts.preserveFocus,
+                ...(typeof opts.uploadSettleTimeoutMs === 'number'
+                  ? { uploadSettleTimeoutMs: opts.uploadSettleTimeoutMs }
+                  : {}),
+              },
+              { frameId: 0 },
+            )
+            .catch(() => null)) as {
+            ok: boolean;
+            attachedCount?: number;
+            previewCount?: number;
+            previewDelta?: number;
+            error?: string;
+          } | null;
+        } finally {
+          restoreWorkbenchComposerFocus(focusSnap);
+        }
       },
       async inspectAttachedImages(tabId, opts) {
         return (await chrome.tabs
@@ -789,25 +865,30 @@ function bootstrapWorkbench(): void {
           .catch(() => null)) as { ok: boolean; previewCount?: number; busy?: boolean } | null;
       },
       async removeAttachedImages(tabId, opts) {
-        return (await chrome.tabs
-          .sendMessage(
-            tabId,
-            {
-              channel: 'gcb:content-cmd',
-              cmd: 'removeAttachedImages',
-              ...opts,
-            },
-            { frameId: 0 },
-          )
-          .catch(() => null)) as {
-          ok: boolean;
-          removedCount?: number;
-          remainingCount?: number;
-        } | null;
+        const focusSnap = captureWorkbenchComposerFocus(Boolean(opts.preserveFocus));
+        try {
+          return (await chrome.tabs
+            .sendMessage(
+              tabId,
+              {
+                channel: 'gcb:content-cmd',
+                cmd: 'removeAttachedImages',
+                ...opts,
+              },
+              { frameId: 0 },
+            )
+            .catch(() => null)) as {
+            ok: boolean;
+            removedCount?: number;
+            remainingCount?: number;
+          } | null;
+        } finally {
+          restoreWorkbenchComposerFocus(focusSnap);
+        }
       },
     },
     getContext: () => ({
-      tabId: resolveActiveModelTabId(),
+      tabId: isLatestExternalConversation() ? null : resolveActiveModelTabId(),
       conversationKey: resolveActiveConversationKey(),
       activeRun: isLatestTaskActiveRun(),
     }),
@@ -850,16 +931,21 @@ function bootstrapWorkbench(): void {
     return pending;
   };
 
+  const rawPlatformParam = searchParams.get('platform');
+  const initialPlatform: WebModelPlatform =
+    rawPlatformParam === 'aistudio' ? 'aistudio' : 'gemini';
+  const initialReadOnlyModel = initialPlatform === 'aistudio';
+
   let lastModelRefreshTabId: number | null = null;
   let lastModelRefreshConvKey: string | null = null;
-  let lastModelPlatform: WebModelPlatform = 'gemini';
+  let lastModelPlatform: WebModelPlatform = initialPlatform;
   let lastModelRunState: string | null = null;
   let hasHydratedModelContext = false;
 
   const initialLocalUi = loadWorkbenchUiStateSync();
-  const initialPlatform: WebModelPlatform = 'gemini';
   const persistModelSelection = (selection: PersistedModelSelection): void => {
     const platform = resolveActiveModelPlatform();
+    if (platform === 'aistudio') return;
     patchWorkbenchUiState({
       selectedModelByPlatform: {
         [platform]: selection,
@@ -882,16 +968,23 @@ function bootstrapWorkbench(): void {
       async fetchModelPicker(openMenu) {
         const tabId = resolveActiveModelTabId();
         if (tabId === null) return null;
+        const effectiveOpenMenu =
+          resolveActiveModelPlatform() === 'aistudio' || isLatestExternalConversation()
+            ? false
+            : openMenu;
         const resp = (await chrome.tabs
           .sendMessage(
             tabId,
-            { channel: 'gcb:content-cmd', cmd: 'getModelPicker', openMenu },
+            { channel: 'gcb:content-cmd', cmd: 'getModelPicker', openMenu: effectiveOpenMenu },
             { frameId: 0 },
           )
           .catch(() => null)) as { ok?: boolean; modelPicker?: ModelPickerSnapshot } | null;
         return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
       },
       async selectModel(label, submenuParent) {
+        if (resolveActiveModelPlatform() === 'aistudio' || isLatestExternalConversation()) {
+          return null;
+        }
         const tabId = resolveActiveModelTabId();
         if (tabId === null) return null;
         const resp = (await chrome.tabs
@@ -904,6 +997,9 @@ function bootstrapWorkbench(): void {
         return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
       },
       async applyModelSelection(selection) {
+        if (resolveActiveModelPlatform() === 'aistudio' || isLatestExternalConversation()) {
+          return null;
+        }
         const tabId = resolveActiveModelTabId();
         if (tabId === null) return null;
         const resp = (await chrome.tabs
@@ -920,6 +1016,7 @@ function bootstrapWorkbench(): void {
       },
       onOptionsCached(options) {
         const platform = resolveActiveModelPlatform();
+        if (platform === 'aistudio') return;
         patchWorkbenchUiState({
           cachedModelOptionsByPlatform: {
             [platform]: options,
@@ -929,14 +1026,32 @@ function bootstrapWorkbench(): void {
     },
     document,
     {
-      initialSelection: initialLocalUi.selectedModelByPlatform?.[initialPlatform] ?? null,
-      initialOptions: initialLocalUi.cachedModelOptionsByPlatform?.[initialPlatform],
+      initialReadOnly: initialReadOnlyModel,
+      initialSelection: initialReadOnlyModel
+        ? null
+        : (initialLocalUi.selectedModelByPlatform?.[initialPlatform] ?? null),
+      initialOptions: initialReadOnlyModel
+        ? undefined
+        : initialLocalUi.cachedModelOptionsByPlatform?.[initialPlatform],
     },
   );
 
   loadWorkbenchUiStateAsync((persistedUi) => {
     const platform = resolveActiveModelPlatform();
+    if (platform === 'aistudio') {
+      modelPickerUi.setPersistedContext({
+        readOnly: true,
+        selection: null,
+        options: [],
+        restoreOnNextSync: false,
+      });
+      if (resolveActiveModelTabId() !== null) {
+        modelPickerUi.refreshNow({ restoreSaved: false });
+      }
+      return;
+    }
     const latestState = sessionSync.getLatestState();
+    const isExternalConv = Boolean(latestState?.activeTabGemini?.isExternalConversation);
     const savedSelection =
       latestState?.preferences?.selectedModelByPlatform?.[platform] ??
       persistedUi.selectedModelByPlatform?.[platform] ??
@@ -944,11 +1059,12 @@ function bootstrapWorkbench(): void {
     const savedOptions = persistedUi.cachedModelOptionsByPlatform?.[platform];
     if (savedSelection || (savedOptions && savedOptions.length > 0)) {
       modelPickerUi.setPersistedContext({
+        readOnly: false,
         selection: savedSelection,
         options: savedOptions,
-        restoreOnNextSync: Boolean(savedSelection),
+        restoreOnNextSync: Boolean(savedSelection) && !isExternalConv,
       });
-      if (savedSelection && resolveActiveModelTabId() !== null) {
+      if (savedSelection && !isExternalConv && resolveActiveModelTabId() !== null) {
         modelPickerUi.refreshNow({ restoreSaved: true });
       }
     }
@@ -959,6 +1075,7 @@ function bootstrapWorkbench(): void {
     if (raw && typeof raw === 'object') {
       const mMsg = raw as Partial<ModelPickerChangedMessage>;
       if (mMsg.channel === 'gcb:model-picker-changed' && mMsg.modelPicker) {
+        if (isLatestExternalConversation()) return false;
         const activeTabId = resolveActiveModelTabId();
         if (
           activeTabId === null ||

@@ -60,8 +60,14 @@ function describeToolCallActivityBase(call: ToolCallItem): string {
     }
     case 'project_info':
       return '正在读取项目基础信息与技术栈摘要';
-    case 'search':
-      return `正在搜索代码：${String(call.args.query ?? '').slice(0, 40) || '项目检索'}`;
+    case 'search': {
+      const q = String(call.args.query ?? '').slice(0, 40) || '项目检索';
+      const scope =
+        typeof call.args.path === 'string' && call.args.path.trim()
+          ? ` (${call.args.path.trim()})`
+          : '';
+      return `正在搜索代码：${q}${scope}`;
+    }
     case 'list_files':
       return `正在列出目录：${String(call.args.path ?? '.')}`;
     case 'edit_files': {
@@ -679,7 +685,8 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         isAnimating: true,
         headline: `${headline}${retrySuffix}`,
         activityLine:
-          cp.currentActivity ??
+          (!cp.streamingText && !cp.streamingInFence ? cp.streamingThought : null) ||
+          cp.currentActivity ||
           (geminiStreaming
             ? `Gemini 网页端正在流式输出第 ${cp.round} 轮回复...`
             : `已发送第 ${cp.round} 轮上下文，正在等待 Gemini 回复`),

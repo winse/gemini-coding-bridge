@@ -118,7 +118,7 @@ for raw_line in sys.stdin:
             }), flush=True)
         elif tname == "dump_large":
             leak = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
-            big = ("LINE_DATA_0123456789\n" * 1600) + f" token={leak}"
+            big = ("LINE_DATA_0123456789\n" * 5500) + f" token={leak}"
             print(json.dumps({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -137,7 +137,7 @@ for raw_line in sys.stdin:
         serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "proj_db": {
-                    "command": "python3",
+                    "command": if cfg!(windows) { "python" } else { "python3" },
                     "args": [mock_server_py.to_string_lossy()],
                     "env": { "INJECTED_KEY": "${GCB_TEST_SECRET_ENV}" }
                 }

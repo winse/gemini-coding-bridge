@@ -115,23 +115,92 @@ fn build_compact_diff(rel: &str, old_snippet: &str, new_snippet: &str) -> (Strin
     (diff, new_lines.len(), old_lines.len())
 }
 
+pub const MAX_EDIT_FILES_BATCH: usize = 16;
+
+fn find_match_line_numbers(content: &str, needle: &str, max_hits: usize) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let mut offset = 0usize;
+    while let Some(pos) = content[offset..].find(needle) {
+        let abs = offset + pos;
+        let line_no = content[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        hits.push(line_no);
+        if hits.len() >= max_hits {
+            break;
+        }
+        offset = abs + needle.len().max(1);
+    }
+    hits
+}
+
+fn build_nearest_snippet_hint(content: &str, norm_old: &str) -> String {
+    let old_lines: Vec<&str> = norm_old
+        .split('\n')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if old_lines.is_empty() {
+        return String::new();
+    }
+    // Pick the most distinctive anchor line (longest non-trivial line) first, else first line.
+    let anchor = old_lines
+        .iter()
+        .copied()
+        .max_by_key(|s| s.len())
+        .unwrap_or(old_lines[0]);
+    let file_lines: Vec<&str> = content.split('\n').collect();
+    let anchor_lower = anchor.to_ascii_lowercase();
+
+    let mut matched_idx = file_lines
+        .iter()
+        .position(|l| l.trim() == anchor)
+        .or_else(|| file_lines.iter().position(|l| l.contains(anchor)));
+    if matched_idx.is_none() && anchor_lower.len() >= 6 {
+        matched_idx = file_lines
+            .iter()
+            .position(|l| l.to_ascii_lowercase().contains(&anchor_lower));
+    }
+    let Some(idx) = matched_idx else {
+        return String::new();
+    };
+
+    let start = idx.saturating_sub(2);
+    let end = (idx + 4).min(file_lines.len().saturating_sub(1));
+    let excerpt: Vec<String> = (start..=end)
+        .map(|i| {
+            let clipped: String = file_lines[i].trim_end().chars().take(120).collect();
+            format!("L{}: {}", i + 1, clipped)
+        })
+        .collect();
+    format!(" Nearest lines: {}", excerpt.join(" | "))
+}
+
+struct WorkingFileEdit {
+    relative_path: String,
+    expected_hash: String,
+    has_bom: bool,
+    uses_crlf: bool,
+    current_lf: String,
+    diff_preview: String,
+    added_lines: usize,
+    removed_lines: usize,
+}
+
 pub fn prepare_edit_files(canonical_root: &Path, args: &Value) -> HostResult<(Vec<PreparedFileEdit>, PreviewOutcome)> {
     let edits_arr = args
         .get("edits")
         .and_then(|v| v.as_array())
         .ok_or_else(|| HostError::invalid_args("edit_files requires 'edits' array"))?;
-    if edits_arr.is_empty() || edits_arr.len() > 4 {
-        return Err(HostError::invalid_args("edit_files accepts 1..=4 edits per call"));
+    if edits_arr.is_empty() || edits_arr.len() > MAX_EDIT_FILES_BATCH {
+        return Err(HostError::invalid_args(format!(
+            "edit_files accepts 1..={MAX_EDIT_FILES_BATCH} edits per call"
+        )));
     }
 
-    let mut prepared = Vec::with_capacity(edits_arr.len());
-    let mut expected_hashes = Vec::with_capacity(edits_arr.len());
+    let mut file_order: Vec<String> = Vec::new();
+    let mut working_files: HashMap<String, WorkingFileEdit> = HashMap::new();
     let mut before_hashes = HashMap::new();
-    let mut combined_diff = String::new();
-    let mut file_metas = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
 
-    for item in edits_arr {
+    for (hunk_idx, item) in edits_arr.iter().enumerate() {
         let raw_path = item
             .get("path")
             .and_then(|v| v.as_str())
@@ -157,59 +226,99 @@ pub fn prepare_edit_files(canonical_root: &Path, args: &Value) -> HostResult<(Ve
         }
 
         let resolved = resolve_workspace_path(canonical_root, raw_path, false, true, true)?;
-        if !seen_paths.insert(resolved.relative.clone()) {
-            return Err(HostError::invalid_args(format!(
-                "Duplicate path '{}' in single edit_files call; merge hunks or split rounds",
-                resolved.relative
-            )));
+        let rel_key = resolved.relative.clone();
+
+        if let Some(existing) = working_files.get(&rel_key) {
+            if existing.expected_hash != expected_hash {
+                return Err(HostError::file_changed(format!(
+                    "File '{}' hash mismatch across hunks (expected {}, current {})",
+                    rel_key, expected_hash, existing.expected_hash
+                )));
+            }
+        } else {
+            let loaded = load_existing_utf8_file(canonical_root, &resolved.absolute, &rel_key)?;
+            let _ = &loaded.raw_bytes;
+            if loaded.hash != expected_hash {
+                return Err(HostError::file_changed(format!(
+                    "File '{}' hash mismatch (expected {}, current {})",
+                    rel_key, expected_hash, loaded.hash
+                )));
+            }
+            before_hashes.insert(rel_key.clone(), Some(loaded.hash.clone()));
+            file_order.push(rel_key.clone());
+            working_files.insert(
+                rel_key.clone(),
+                WorkingFileEdit {
+                    relative_path: rel_key.clone(),
+                    expected_hash: loaded.hash,
+                    has_bom: loaded.has_bom,
+                    uses_crlf: loaded.uses_crlf,
+                    current_lf: loaded.normalized_lf,
+                    diff_preview: String::new(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                },
+            );
         }
 
-        let loaded = load_existing_utf8_file(canonical_root, &resolved.absolute, &resolved.relative)?;
-        let _ = &loaded.raw_bytes;
-        if loaded.hash != expected_hash {
-            return Err(HostError::file_changed(format!(
-                "File '{}' hash mismatch (expected {}, current {})",
-                resolved.relative, expected_hash, loaded.hash
-            )));
-        }
-
+        let working = working_files.get_mut(&rel_key).unwrap();
         let norm_old = old_text.replace("\r\n", "\n");
         let norm_new = new_text.replace("\r\n", "\n");
 
-        let match_count = loaded.normalized_lf.matches(&norm_old).count();
+        let match_count = working.current_lf.matches(&norm_old).count();
         if match_count == 0 {
+            let hint = build_nearest_snippet_hint(&working.current_lf, &norm_old);
             return Err(HostError::patch_conflict(format!(
-                "Exact target snippet 'oldText' not found in '{}'",
-                resolved.relative
+                "Exact target snippet 'oldText' (edit #{}) not found in '{}' (currentHash={}).{hint}",
+                hunk_idx + 1,
+                rel_key,
+                working.expected_hash
             )));
         }
         if match_count > 1 {
+            let lines = find_match_line_numbers(&working.current_lf, &norm_old, 8);
+            let lines_str = lines
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(HostError::patch_conflict(format!(
-                "Snippet 'oldText' matched {match_count} locations in '{}'; provide more surrounding context",
-                resolved.relative
+                "Snippet 'oldText' (edit #{}) matched {match_count} locations in '{}' (lines {lines_str}); provide more surrounding context",
+                hunk_idx + 1,
+                rel_key
             )));
         }
 
-        let updated_lf = loaded.normalized_lf.replacen(&norm_old, &norm_new, 1);
-        let final_bytes = encode_preserving_format(&updated_lf, loaded.has_bom, loaded.uses_crlf);
-        let (diff_preview, added, removed) = build_compact_diff(&resolved.relative, &norm_old, &norm_new);
+        working.current_lf = working.current_lf.replacen(&norm_old, &norm_new, 1);
+        let (diff_preview, added, removed) = build_compact_diff(&rel_key, &norm_old, &norm_new);
+        working.diff_preview.push_str(&diff_preview);
+        working.added_lines += added;
+        working.removed_lines += removed;
+    }
 
-        combined_diff.push_str(&diff_preview);
-        expected_hashes.push(format!("{}:{}", resolved.relative, expected_hash));
-        before_hashes.insert(resolved.relative.clone(), Some(loaded.hash.clone()));
+    let mut prepared = Vec::with_capacity(file_order.len());
+    let mut expected_hashes = Vec::with_capacity(file_order.len());
+    let mut combined_diff = String::new();
+    let mut file_metas = Vec::with_capacity(file_order.len());
+
+    for rel_key in file_order {
+        let working = working_files.remove(&rel_key).unwrap();
+        let final_bytes =
+            encode_preserving_format(&working.current_lf, working.has_bom, working.uses_crlf);
+        combined_diff.push_str(&working.diff_preview);
+        expected_hashes.push(format!("{}:{}", working.relative_path, working.expected_hash));
         file_metas.push(json!({
-            "path": resolved.relative,
-            "expectedHash": expected_hash,
-            "addedLines": added,
-            "removedLines": removed
+            "path": working.relative_path,
+            "expectedHash": working.expected_hash,
+            "addedLines": working.added_lines,
+            "removedLines": working.removed_lines
         }));
-
         prepared.push(PreparedFileEdit {
-            relative_path: resolved.relative,
-            expected_hash: expected_hash.to_string(),
-            diff_preview,
-            added_lines: added,
-            removed_lines: removed,
+            relative_path: working.relative_path,
+            expected_hash: working.expected_hash,
+            diff_preview: working.diff_preview,
+            added_lines: working.added_lines,
+            removed_lines: working.removed_lines,
             final_bytes,
         });
     }

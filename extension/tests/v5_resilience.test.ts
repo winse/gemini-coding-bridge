@@ -27,7 +27,7 @@ import {
   ToolPreviewInfo,
   WorkspaceSummary,
 } from '../src/native/client';
-import { readDomSnapshot } from '../src/adapter/reader';
+import { readDomSnapshot } from '../src/adapter/gemini/reader';
 import {
   diagnoseProtocolDrift,
   isMissingEnvelopeActionNarration,
@@ -754,7 +754,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
       request: expected.request,
       round: expected.round,
       calls: [
-        { id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } },
+        { id: 'c1', name: 'search', args: { query: 'header', directory: 'extension' } },
         { id: 'c2', name: 'list_files', args: { path: 'extension', maxDepth: 3 } },
       ],
     });
@@ -768,7 +768,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
     if (badArgsDiag.kind === 'recoverable_drift') {
       expect(badArgsDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
       expect(badArgsDiag.reason).toContain('INVALID_ARGS');
-      expect(badArgsDiag.reason).toContain('path');
+      expect(badArgsDiag.reason).toContain('directory');
       expect(badArgsDiag.reason).not.toContain('信封标识漏写或轮号过期');
       const prompt = badArgsDiag.buildRecoveryPrompt(next);
       expect(prompt).toContain('DRIFT_SCHEMA_ERROR: INVALID_ARGS');
@@ -794,7 +794,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
       expect(unknownToolDiag.buildRecoveryPrompt(next)).toContain('list_files');
     }
 
-    // 3. Too many calls (>4) & extra envelope key & `arguments` instead of `args`
+    // 3. Too many calls (>8) & extra envelope key & `arguments` instead of `args`
     const overBatchBlock = JSON.stringify({
       v: 1,
       type: 'calls',
@@ -806,6 +806,10 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
         { id: 'c3', name: 'project_info', args: {} },
         { id: 'c4', name: 'project_info', args: {} },
         { id: 'c5', name: 'project_info', args: {} },
+        { id: 'c6', name: 'project_info', args: {} },
+        { id: 'c7', name: 'project_info', args: {} },
+        { id: 'c8', name: 'project_info', args: {} },
+        { id: 'c9', name: 'project_info', args: {} },
       ],
     });
     const overBatchDiag = diagnoseProtocolDrift('', expected, new Set(), [overBatchBlock]);
@@ -813,7 +817,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
     if (overBatchDiag.kind === 'recoverable_drift') {
       expect(overBatchDiag.driftType).toBe('TYPE_E_SCHEMA_ERROR');
       const prompt = overBatchDiag.buildRecoveryPrompt(next);
-      expect(prompt).toContain('超过单轮上限 4');
+      expect(prompt).toContain('超过单轮上限 8');
       expect(prompt).toContain('thought');
       expect(prompt).toContain('"args"，而非 "arguments"');
     }
@@ -951,7 +955,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
       session: expected.session,
       request: 'r1',
       round: 1,
-      calls: [{ id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } }],
+      calls: [{ id: 'c1', name: 'search', args: { query: 'header', directory: 'extension' } }],
     });
     const combinedDiag = diagnoseProtocolDrift('', expected, new Set(), [combinedDrift]);
     expect(combinedDiag.kind).toBe('recoverable_drift');
@@ -959,7 +963,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
       expect(combinedDiag.driftType).toBe('TYPE_B_METADATA_MISMATCH');
       const prompt = combinedDiag.buildRecoveryPrompt(next);
       expect(prompt).toContain('DRIFT_METADATA_MISMATCH');
-      expect(prompt).toContain("Unrecognized key(s) in object: 'path'");
+      expect(prompt).toContain("Unrecognized key(s) in object: 'directory'");
       expect(prompt).toContain('search({query');
     }
 
@@ -983,7 +987,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
       session: cp0.sessionId,
       request: 'r1',
       round: 1,
-      calls: [{ id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } }],
+      calls: [{ id: 'c1', name: 'search', args: { query: 'header', directory: 'extension' } }],
     });
     adapter.emitRawReply(`先定位顶部 header：\n${r1Bad}`, [r1Bad]);
     await vi.waitFor(() => {
@@ -993,7 +997,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
     expect(adapter.sentMessages[1]).toContain('DRIFT_SCHEMA_ERROR: INVALID_ARGS');
     expect(adapter.sentMessages[1]).not.toContain('DRIFT_METADATA_MISMATCH');
     expect(adapter.sentMessages[1]).toContain('search({query');
-    expect(runtime.getCheckpoint()?.logs.some((l) => l.detail?.includes('"path":"extension"'))).toBe(true);
+    expect(runtime.getCheckpoint()?.logs.some((l) => l.detail?.includes('"directory":"extension"'))).toBe(true);
 
     // Model repeats invalid args on Round 2 -> circuit-breaks showing REAL TYPE_E_SCHEMA_ERROR reason
     const r2Bad = JSON.stringify({
@@ -1002,7 +1006,7 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
       session: cp0.sessionId,
       request: 'r2',
       round: 2,
-      calls: [{ id: 'c1', name: 'search', args: { query: 'header', path: 'extension' } }],
+      calls: [{ id: 'c1', name: 'search', args: { query: 'header', directory: 'extension' } }],
     });
     adapter.emitRawReply(`再次检索：\n${r2Bad}`, [r2Bad]);
     await vi.waitFor(() => {

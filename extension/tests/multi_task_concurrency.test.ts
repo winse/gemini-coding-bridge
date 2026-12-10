@@ -8,7 +8,7 @@ import {
   ConversationBinding,
   ConversationSnapshot,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import {
   MultiTaskSessionManager,
   resolveStartTaskPlan,
@@ -1637,5 +1637,42 @@ describe('Multi-Task Concurrency over Single Shared Database', () => {
 
     wbRoot.remove();
     spRoot.remove();
+  });
+
+  it('MultiTaskSessionManager.recoverAllInterruptedCheckpoints purges legacy external DOM-synthesized checkpoints while preserving real Workbench sessions', async () => {
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const fakeHost = createFakeHost();
+    const manager = new MultiTaskSessionManager({
+      host: fakeHost.client,
+      store,
+      createAdapter: (tabId, platform) => new FakeTabAdapter(tabId, platform, `conv:tab-${tabId}`),
+    });
+
+    const realCp = makeSampleCheckpoint({
+      sessionId: 's-wb-real',
+      tabId: 101,
+      convKey: 'conv:wb-real',
+      projectName: 'gemini-coding-bridge',
+      state: 'COMPLETED',
+    });
+    const externalLegacyCp = makeSampleCheckpoint({
+      sessionId: 's-dom-e58cc337',
+      tabId: 102,
+      convKey: 'conv:e58cc337',
+      projectName: 'gemini-coding-bridge',
+      state: 'COMPLETED',
+      protocolBootstrapped: false,
+      domSynthesized: true,
+    });
+    await store.saveCheckpoint(realCp);
+    await store.saveCheckpoint(externalLegacyCp);
+
+    await manager.recoverAllInterruptedCheckpoints();
+
+    expect(await store.loadCheckpoint('s-wb-real')).not.toBeNull();
+    expect(await store.loadCheckpoint('s-dom-e58cc337')).toBeNull();
+    expect(manager.getFallbackLatestCheckpoint()).toBeNull();
+    manager.disposeAll();
   });
 });

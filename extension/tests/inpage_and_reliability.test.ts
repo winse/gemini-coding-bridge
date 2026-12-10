@@ -13,7 +13,7 @@ import {
   ConversationSnapshot,
   PlatformAdapter,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import { AgentRuntime, isUnsentGcbDraftForRound } from '../src/agent/loop';
 import {
   INPAGE_NAV_GUARD_HOST_ID,

@@ -19,7 +19,7 @@ export const DEFAULT_AI_TIMEOUT_MS = DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 export const DEFAULT_MAX_AI_TIMEOUT_RETRIES = DEFAULT_AI_TIMEOUT_MAX_RETRIES;
 export const DEFAULT_MAX_SEND_RETRIES = DEFAULT_REQUEST_MAX_RETRIES;
 export const DEFAULT_MAX_IDENTICAL_FAILURES = 2;
-export const READ_ONLY_CONCURRENCY = 2;
+export const READ_ONLY_CONCURRENCY = 8;
 
 export function computeOperationId(
   sessionId: string,
@@ -52,16 +52,21 @@ function extractTargetPaths(call: ToolCallItem): string[] {
 export function detectSameRoundPathDependency(calls: ToolCallItem[]): string | null {
   const mutatedPaths = new Set<string>();
   for (const call of calls) {
-    const paths = extractTargetPaths(call).map((p) => p.replace(/\\/g, '/'));
+    // Deduplicate within a single call so multi-hunk edits targeting the same file inside
+    // ONE edit_files call are permitted (host applies hunks sequentially and commits atomically),
+    // while separate mutating calls targeting the same file in the same round are still rejected.
+    const uniquePaths = Array.from(
+      new Set(extractTargetPaths(call).map((p) => p.replace(/\\/g, '/'))),
+    );
     if (MUTATING_TOOLS.has(call.name)) {
-      for (const p of paths) {
+      for (const p of uniquePaths) {
         if (mutatedPaths.has(p)) {
           return `Multiple mutations targeting '${p}' in the same round must be merged or split across rounds`;
         }
         mutatedPaths.add(p);
       }
     } else if (READ_ONLY_TOOLS.has(call.name)) {
-      for (const p of paths) {
+      for (const p of uniquePaths) {
         if (mutatedPaths.has(p)) {
           return `Read of '${p}' depends on an earlier mutation in the same batch; place dependent reads in the next round`;
         }

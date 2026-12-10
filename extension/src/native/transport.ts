@@ -127,7 +127,7 @@ export class NativeTransport {
     if (rawBytes > MAX_RPC_FRAME_BYTES) {
       throw new NativeRpcError({
         code: 'OUTPUT_LIMIT',
-        message: `Outgoing RPC request (${rawBytes} bytes) exceeds 256 KiB limit`,
+        message: `Outgoing RPC request (${rawBytes} bytes) exceeds ${Math.round(MAX_RPC_FRAME_BYTES / 1024)} KiB limit`,
         retryable: false,
       });
     }

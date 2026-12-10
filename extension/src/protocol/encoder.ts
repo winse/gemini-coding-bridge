@@ -1,7 +1,7 @@
 import { consumePendingLoopGuardNudge } from '../agent/loop-guard';
 import { buildTurnProtocolFooter } from './prompt';
 import {
-  MAX_TURN_PAYLOAD_BYTES,
+  getTurnPayloadBudgetBytes,
   PROTOCOL_VERSION,
   ResultsEnvelope,
   ToolResultItem,
@@ -13,6 +13,238 @@ export function utf8ByteLength(text: string): number {
   return utf8Encoder.encode(text).byteLength;
 }
 
+interface ShrinkableSlot {
+  measureJsonBytes: () => number;
+  applyTargetJsonBytes: (targetJsonBytes: number) => boolean;
+}
+
+function trimStringToJsonBytes(
+  raw: string,
+  targetJsonBytes: number,
+  mode: 'head-lines' | 'tail-stream' | 'head-text',
+): { text: string; keptLines?: number; trimmed: boolean } {
+  const currentJsonBytes = utf8ByteLength(JSON.stringify(raw));
+  if (currentJsonBytes <= targetJsonBytes) {
+    return { text: raw, trimmed: false };
+  }
+
+  const minFloor = 64;
+  const effectiveTarget = Math.max(minFloor, targetJsonBytes);
+
+  if (mode === 'tail-stream') {
+    const prefix = '[Truncated to Turn Budget]\n';
+    const prefixJsonOverhead = utf8ByteLength(JSON.stringify(prefix)) - 2;
+    const bodyTarget = Math.max(32, effectiveTarget - prefixJsonOverhead);
+    const ratio = bodyTarget / Math.max(1, currentJsonBytes);
+    let keepChars = Math.max(32, Math.floor(raw.length * ratio * 0.96));
+    keepChars = Math.min(raw.length, keepChars);
+    let candidate = `${prefix}${raw.slice(-keepChars)}`;
+    while (keepChars > 32 && utf8ByteLength(JSON.stringify(candidate)) > effectiveTarget) {
+      keepChars = Math.max(32, Math.floor(keepChars * 0.85));
+      candidate = `${prefix}${raw.slice(-keepChars)}`;
+    }
+    return { text: candidate, trimmed: true };
+  }
+
+  if (mode === 'head-text') {
+    const suffix = '\n[Truncated to Turn Budget]';
+    const suffixOverhead = utf8ByteLength(JSON.stringify(suffix)) - 2;
+    const bodyTarget = Math.max(32, effectiveTarget - suffixOverhead);
+    const lines = raw.split('\n');
+    const kept: string[] = [];
+    // Binary search maximum number of whole lines whose JSON representation fits bodyTarget
+    let lo = 0;
+    let hi = lines.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const sample = lines.slice(0, mid).join('\n');
+      if (utf8ByteLength(JSON.stringify(sample)) <= bodyTarget) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (lo > 0) {
+      for (let i = 0; i < lo; i += 1) kept.push(lines[i]!);
+      return { text: `${kept.join('\n')}${suffix}`, keptLines: lo, trimmed: true };
+    }
+    // Single huge line fallback: binary search char prefix
+    let cLo = 0;
+    let cHi = raw.length;
+    while (cLo < cHi) {
+      const mid = Math.ceil((cLo + cHi) / 2);
+      if (utf8ByteLength(JSON.stringify(raw.slice(0, mid))) <= bodyTarget) {
+        cLo = mid;
+      } else {
+        cHi = mid - 1;
+      }
+    }
+    return { text: `${raw.slice(0, cLo)}${suffix}`, keptLines: cLo > 0 ? 1 : 0, trimmed: true };
+  }
+
+  // mode === 'head-lines': preserve exact line boundaries for read_files so endLine/nextStartLine stay exact
+  const lines = raw.split('\n');
+  let lo = 0;
+  let hi = lines.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const sample = lines.slice(0, mid).join('\n');
+    if (utf8ByteLength(JSON.stringify(sample)) <= effectiveTarget) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lo > 0) {
+    return {
+      text: lines.slice(0, lo).join('\n'),
+      keptLines: lo,
+      trimmed: lo < lines.length,
+    };
+  }
+  return { text: '', keptLines: 0, trimmed: raw.length > 0 };
+}
+
+function collectShrinkableSlots(items: ToolResultItem[]): ShrinkableSlot[] {
+  const slots: ShrinkableSlot[] = [];
+
+  for (const item of items) {
+    if (!item.ok || !item.data) continue;
+    const data = item.data;
+
+    if (Array.isArray(data.files)) {
+      for (let i = 0; i < data.files.length; i += 1) {
+        const f = data.files[i];
+        if (!f || typeof f !== 'object' || typeof (f as { text?: unknown }).text !== 'string') {
+          continue;
+        }
+        const rec = f as Record<string, unknown>;
+        slots.push({
+          measureJsonBytes: () => utf8ByteLength(JSON.stringify(String(rec.text ?? ''))),
+          applyTargetJsonBytes: (targetBytes) => {
+            const raw = String(rec.text ?? '');
+            const res = trimStringToJsonBytes(raw, targetBytes, 'head-lines');
+            if (!res.trimmed) return false;
+            const startLine = Number(rec.startLine ?? 1);
+            const keptLines = res.keptLines ?? 0;
+            rec.text = res.text;
+            rec.truncated = true;
+            rec.endLine = keptLines > 0 ? startLine + keptLines - 1 : 0;
+            rec.nextStartLine = keptLines > 0 ? startLine + keptLines : startLine;
+            return true;
+          },
+        });
+      }
+    }
+
+    for (const streamKey of ['stdout', 'stderr'] as const) {
+      if (typeof data[streamKey] === 'string' && (data[streamKey] as string).length > 0) {
+        slots.push({
+          measureJsonBytes: () => utf8ByteLength(JSON.stringify(String(data[streamKey] ?? ''))),
+          applyTargetJsonBytes: (targetBytes) => {
+            const raw = String(data[streamKey] ?? '');
+            const res = trimStringToJsonBytes(raw, targetBytes, 'tail-stream');
+            if (!res.trimmed) return false;
+            data[streamKey] = res.text;
+            data.truncated = true;
+            return true;
+          },
+        });
+      }
+    }
+
+    if (typeof data.text === 'string' && (data.text as string).length > 0) {
+      slots.push({
+        measureJsonBytes: () => utf8ByteLength(JSON.stringify(String(data.text ?? ''))),
+        applyTargetJsonBytes: (targetBytes) => {
+          const raw = String(data.text ?? '');
+          const res = trimStringToJsonBytes(raw, targetBytes, 'head-text');
+          if (!res.trimmed) return false;
+          data.text = res.text;
+          data.truncated = true;
+          return true;
+        },
+      });
+    }
+
+    for (const listKey of ['matches', 'entries'] as const) {
+      if (Array.isArray(data[listKey]) && (data[listKey] as unknown[]).length > 1) {
+        slots.push({
+          measureJsonBytes: () => utf8ByteLength(JSON.stringify(data[listKey])),
+          applyTargetJsonBytes: (targetBytes) => {
+            const arr = data[listKey] as unknown[];
+            if (arr.length <= 1) return false;
+            const currentBytes = utf8ByteLength(JSON.stringify(arr));
+            if (currentBytes <= targetBytes) return false;
+            let lo = 1;
+            let hi = arr.length;
+            while (lo < hi) {
+              const mid = Math.ceil((lo + hi) / 2);
+              if (utf8ByteLength(JSON.stringify(arr.slice(0, mid))) <= targetBytes) {
+                lo = mid;
+              } else {
+                hi = mid - 1;
+              }
+            }
+            if (lo >= arr.length) return false;
+            data[listKey] = arr.slice(0, lo);
+            data.truncated = true;
+            return true;
+          },
+        });
+      }
+    }
+  }
+
+  return slots;
+}
+
+/**
+ * Water-filling budget allocator: keeps all small slots 100% intact and trims only the largest
+ * slots smoothly down to a shared ceiling so nearly the entire turn budget is utilized.
+ */
+function allocateWaterFilling(sizes: number[], totalBudget: number): number[] {
+  const n = sizes.length;
+  const alloc = new Array<number>(n).fill(0);
+  if (n === 0 || totalBudget <= 0) return alloc;
+
+  let active = sizes.map((_, idx) => idx).filter((idx) => sizes[idx]! > 0);
+  let remaining = totalBudget;
+
+  while (active.length > 0 && remaining > 0) {
+    const share = Math.floor(remaining / active.length);
+    if (share <= 0) {
+      for (const idx of active) {
+        if (remaining <= 0) break;
+        if (alloc[idx]! < sizes[idx]!) {
+          alloc[idx]! += 1;
+          remaining -= 1;
+        }
+      }
+      break;
+    }
+    const nextActive: number[] = [];
+    let progressed = false;
+    for (const idx of active) {
+      const need = sizes[idx]! - alloc[idx]!;
+      if (need <= share) {
+        alloc[idx]! += need;
+        remaining -= need;
+        progressed = true;
+      } else {
+        alloc[idx]! += share;
+        remaining -= share;
+        nextActive.push(idx);
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+    active = nextActive;
+  }
+
+  return alloc;
+}
+
 export function encodeResultsEnvelope(params: {
   session: string;
   request: string;
@@ -20,7 +252,14 @@ export function encodeResultsEnvelope(params: {
   results: ToolResultItem[];
   nextRequest: string;
   nextRound: number;
+  platform?: 'gemini' | 'aistudio';
+  maxPayloadBytes?: number;
 }): { formattedMessage: string; envelope: ResultsEnvelope } {
+  const maxPayloadBytes =
+    typeof params.maxPayloadBytes === 'number' && params.maxPayloadBytes > 0
+      ? params.maxPayloadBytes
+      : getTurnPayloadBudgetBytes(params.platform);
+
   let candidateResults: ToolResultItem[] = structuredClone(params.results);
 
   const buildEnvelope = (items: ToolResultItem[]): ResultsEnvelope => ({
@@ -39,19 +278,45 @@ export function encodeResultsEnvelope(params: {
   let envelope = buildEnvelope(candidateResults);
   let jsonStr = JSON.stringify(envelope);
 
-  // Progressive per-item compaction: shrink only oversized items first so healthy sibling calls stay intact.
-  const fieldCharBudgets = [8192, 4096, 2048];
-  for (const charBudget of fieldCharBudgets) {
-    if (utf8ByteLength(jsonStr) <= MAX_TURN_PAYLOAD_BYTES) {
+  // Water-filling compaction: preserves small healthy files/results intact and trims only oversized
+  // shrinkable fields smoothly along line/item boundaries to maximize turn throughput (~95%+ utilization).
+  for (let pass = 0; pass < 5; pass += 1) {
+    const currentBytes = utf8ByteLength(jsonStr);
+    if (currentBytes <= maxPayloadBytes) {
       break;
     }
-    candidateResults = candidateResults.map((item) => compactSingleResult(item, charBudget));
+    const slots = collectShrinkableSlots(candidateResults);
+    if (slots.length === 0) {
+      break;
+    }
+    const sizes = slots.map((s) => s.measureJsonBytes());
+    const totalSlotBytes = sizes.reduce((acc, n) => acc + n, 0);
+    const fixedOverhead = currentBytes - totalSlotBytes;
+    const metadataCushion = Math.min(512, slots.length * 48 + 64);
+    const availableForSlots = maxPayloadBytes - fixedOverhead - metadataCushion;
+    if (availableForSlots <= slots.length * 64) {
+      break;
+    }
+    const targets = allocateWaterFilling(sizes, availableForSlots);
+    let anyChanged = false;
+    for (let i = 0; i < slots.length; i += 1) {
+      if (sizes[i]! > targets[i]!) {
+        if (slots[i]!.applyTargetJsonBytes(targets[i]!)) {
+          anyChanged = true;
+        }
+      }
+    }
+    if (!anyChanged) {
+      break;
+    }
     envelope = buildEnvelope(candidateResults);
     jsonStr = JSON.stringify(envelope);
   }
 
-  // If still over budget, degrade ONLY the largest remaining result item at a time instead of wiping the whole batch.
-  while (utf8ByteLength(jsonStr) > MAX_TURN_PAYLOAD_BYTES) {
+  // If still over budget (e.g. unshrinkable custom payload), degrade ONLY the single largest
+  // remaining result item at a time so healthy sibling calls stay intact.
+  const budgetKiB = Math.round(maxPayloadBytes / 1024);
+  while (utf8ByteLength(jsonStr) > maxPayloadBytes) {
     let largestIdx = -1;
     let largestBytes = -1;
     for (let i = 0; i < candidateResults.length; i++) {
@@ -72,8 +337,7 @@ export function encodeResultsEnvelope(params: {
       ok: false,
       error: {
         code: 'OUTPUT_LIMIT',
-        message:
-          'Single-turn result payload exceeded 48 KiB budget; narrow line range or query filter',
+        message: `Single-turn result payload exceeded ${budgetKiB} KiB budget; narrow line range or query filter`,
         retryable: true,
       },
     };
@@ -97,51 +361,4 @@ export function encodeResultsEnvelope(params: {
   ].join('\n');
 
   return { formattedMessage, envelope };
-}
-
-function compactSingleResult(item: ToolResultItem, maxFieldChars: number): ToolResultItem {
-  if (!item.ok || !item.data) {
-    return item;
-  }
-  const copy = structuredClone(item.data);
-
-  if (Array.isArray(copy.files)) {
-    copy.files = copy.files.map((f: unknown) => {
-      if (f && typeof f === 'object' && 'text' in f && typeof (f as { text: unknown }).text === 'string') {
-        const rec = f as Record<string, unknown>;
-        const text = rec.text as string;
-        if (text.length > maxFieldChars) {
-          const lines = text.split('\n');
-          const kept: string[] = [];
-          let count = 0;
-          for (const line of lines) {
-            if (count + line.length + 1 > maxFieldChars) break;
-            kept.push(line);
-            count += line.length + 1;
-          }
-          return {
-            ...rec,
-            text: kept.join('\n'),
-            truncated: true,
-            endLine: Number(rec.startLine ?? 1) + Math.max(0, kept.length - 1),
-            nextStartLine: Number(rec.startLine ?? 1) + kept.length,
-          };
-        }
-      }
-      return f;
-    });
-  }
-
-  for (const streamKey of ['stdout', 'stderr'] as const) {
-    if (typeof copy[streamKey] === 'string' && (copy[streamKey] as string).length > maxFieldChars) {
-      const raw = copy[streamKey] as string;
-      copy[streamKey] = `[Truncated to Turn Budget]\n${raw.slice(-maxFieldChars)}`;
-      copy.truncated = true;
-    }
-  }
-
-  return {
-    ...item,
-    data: copy,
-  };
 }

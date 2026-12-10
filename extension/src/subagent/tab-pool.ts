@@ -1,4 +1,4 @@
-import { PlatformAdapter } from '../adapter/types';
+import { PlatformAdapter } from '../adapter/common/types';
 import {
   MAX_WORKER_CONCURRENCY,
   MIN_WORKER_CONCURRENCY,

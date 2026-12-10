@@ -4,7 +4,7 @@ import {
   buildUpdatedPromptText,
   editUserTurnInPage,
   parseGcbPromptIdentity,
-} from '../src/adapter/turn-editor';
+} from '../src/adapter/common/turn-editor';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -15,7 +15,7 @@ import {
   PlatformAdapter,
   SendMessageOptions,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
 import { ToolClient } from '../src/native/client';
 import { buildInitialTaskPrompt } from '../src/protocol/prompt';

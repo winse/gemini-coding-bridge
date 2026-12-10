@@ -27,10 +27,10 @@ import {
   RetryLastTurnOptions,
   RetryLastTurnResult,
   SendReceipt,
-} from '../src/adapter/types';
-import { DomGeminiAdapter } from '../src/adapter/index';
+} from '../src/adapter/common/types';
+import { DomGeminiAdapter } from '../src/adapter/gemini';
 import { DomAIStudioAdapter, readAIStudioSnapshot } from '../src/adapter/aistudio';
-import { readDomSnapshot } from '../src/adapter/reader';
+import { readDomSnapshot } from '../src/adapter/gemini/reader';
 import { ToolClient } from '../src/native/client';
 import { CheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 import { deriveTurnFeedback } from '../src/sidepanel/feedback-model';

@@ -1,9 +1,16 @@
 import { z } from 'zod';
 
 export const PROTOCOL_VERSION = 1 as const;
-export const MAX_CALLS_PER_ROUND = 4 as const;
-export const MAX_TURN_PAYLOAD_BYTES = 48 * 1024; // 48 KiB single-turn budget (SPEC 11.3)
-export const MAX_RPC_FRAME_BYTES = 256 * 1024; // 256 KiB Native Messaging frame cap (SPEC 9.1)
+export const MAX_CALLS_PER_ROUND = 8 as const;
+export const MAX_READ_FILES_BATCH = 12 as const;
+export const MAX_EDIT_FILES_BATCH = 16 as const;
+export const MAX_TURN_PAYLOAD_BYTES = 160 * 1024; // 160 KiB default / Gemini Web single-turn budget
+export const MAX_TURN_PAYLOAD_BYTES_AISTUDIO = 320 * 1024; // 320 KiB Google AI Studio single-turn budget
+export const MAX_RPC_FRAME_BYTES = 768 * 1024; // 768 KiB Native Messaging frame cap (< Chrome 1 MiB Host->Chrome limit)
+
+export function getTurnPayloadBudgetBytes(platform?: 'gemini' | 'aistudio'): number {
+  return platform === 'aistudio' ? MAX_TURN_PAYLOAD_BYTES_AISTUDIO : MAX_TURN_PAYLOAD_BYTES;
+}
 
 export const LOCAL_MCP_PREFIX = 'local_mcp__' as const;
 
@@ -129,8 +136,8 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     .object({
       folder: z.string().min(1).max(160).optional(),
       path: z.string().min(1).optional(),
-      depth: z.number().int().min(1).max(8).optional(),
-      limit: z.number().int().min(1).max(500).optional(),
+      depth: z.number().int().min(1).max(12).optional(),
+      limit: z.number().int().min(1).max(2000).optional(),
       cursor: z.string().optional(),
     })
     .strict(),
@@ -139,8 +146,10 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
       folder: z.string().min(1).max(160).optional(),
       query: z.string().min(1).max(256),
       mode: z.enum(['literal', 'regex', 'name']).optional(),
+      path: z.string().min(1).optional(),
       glob: z.string().optional(),
-      limit: z.number().int().min(1).max(200).optional(),
+      contextLines: z.number().int().min(0).max(10).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
       cursor: z.string().optional(),
     })
     .strict(),
@@ -158,7 +167,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
             .strict(),
         )
         .min(1)
-        .max(4),
+        .max(MAX_READ_FILES_BATCH),
     })
     .strict(),
   edit_files: z
@@ -176,7 +185,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
             .strict(),
         )
         .min(1)
-        .max(4),
+        .max(MAX_EDIT_FILES_BATCH),
     })
     .strict(),
   write_file: z
@@ -301,7 +310,7 @@ const BaseHeaderSchema = z.object({
   v: z.literal(PROTOCOL_VERSION),
   session: z.string().min(1).max(128),
   request: z.string().min(1).max(128),
-  round: z.number().int().min(1).max(100),
+  round: z.number().int().min(1).max(1000),
 });
 
 export const CallsEnvelopeSchema = BaseHeaderSchema.extend({

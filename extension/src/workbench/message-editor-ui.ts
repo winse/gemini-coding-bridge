@@ -323,47 +323,71 @@ export function mountWorkbenchMessageEditor(
     });
   }
 
-  function syncEditButtons(): void {
-    const userMsgs = getRealUserMsgWraps();
-    userMsgs.forEach((msgWrap) => {
-      const actions = msgWrap.querySelector<HTMLElement>('.wb-msg-actions.user');
-      if (!actions) return;
-      if (actions.querySelector('[data-testid="wb-user-msg-edit"]')) return;
+  function attachEditButtonToUserMsgWrap(msgWrap: HTMLElement): void {
+    const actions = msgWrap.querySelector<HTMLElement>('.wb-msg-actions.user');
+    if (!actions || !msgWrap.querySelector('.wb-user-bubble')) return;
+    if (actions.querySelector('[data-testid="wb-user-msg-edit"]')) return;
 
-      const editBtn = doc.createElement('button');
-      editBtn.type = 'button';
-      editBtn.className = 'wb-action-icon-btn wb-user-edit-btn';
-      editBtn.dataset.testid = 'wb-user-msg-edit';
-      editBtn.title = '编辑并从当前位置重新执行';
-      editBtn.setAttribute('aria-label', '编辑并从当前位置重新执行');
-      const label = doc.createElement('span');
-      label.textContent = '编辑';
-      editBtn.append(createPencilIconSvg(doc), label);
+    const editBtn = doc.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'wb-action-icon-btn wb-user-edit-btn';
+    editBtn.dataset.testid = 'wb-user-msg-edit';
+    editBtn.title = '编辑并从当前位置重新执行';
+    editBtn.setAttribute('aria-label', '编辑并从当前位置重新执行');
+    const label = doc.createElement('span');
+    label.textContent = '编辑';
+    editBtn.append(createPencilIconSvg(doc), label);
 
-      editBtn.addEventListener('click', () => {
-        const liveWraps = getRealUserMsgWraps();
-        const currentTurnIndex = liveWraps.indexOf(msgWrap);
-        if (currentTurnIndex < 0) return;
+    editBtn.addEventListener('click', () => {
+      const liveWraps = getRealUserMsgWraps();
+      const currentTurnIndex = liveWraps.indexOf(msgWrap);
+      if (currentTurnIndex < 0) return;
 
-        if (isSameEditingTarget(msgWrap, currentTurnIndex) && root.querySelector('.wb-inline-edit-box')) {
-          closeInlineEditor();
-          return;
-        }
-        const originalText = extractBubbleText(msgWrap);
-        if (!originalText) return;
-        renderInlineEditor(msgWrap, currentTurnIndex, originalText);
-      });
-
-      actions.appendChild(editBtn);
+      if (isSameEditingTarget(msgWrap, currentTurnIndex) && root.querySelector('.wb-inline-edit-box')) {
+        closeInlineEditor();
+        return;
+      }
+      const originalText = extractBubbleText(msgWrap);
+      if (!originalText) return;
+      renderInlineEditor(msgWrap, currentTurnIndex, originalText);
     });
+
+    actions.appendChild(editBtn);
   }
 
-  const observer = new MutationObserver(() => {
-    const actionsList = root.querySelectorAll('.wb-msg.wb-msg-user .wb-msg-actions.user');
-    for (const actions of Array.from(actionsList)) {
-      if (!actions.querySelector('[data-testid="wb-user-msg-edit"]')) {
-        syncEditButtons();
-        break;
+  function syncEditButtons(): void {
+    const userMsgs = getRealUserMsgWraps();
+    userMsgs.forEach(attachEditButtonToUserMsgWrap);
+  }
+
+  const observer = new MutationObserver((records) => {
+    for (let r = 0; r < records.length; r += 1) {
+      const rec = records[r]!;
+      for (let n = 0; n < rec.addedNodes.length; n += 1) {
+        const added = rec.addedNodes[n];
+        if (!(added instanceof HTMLElement)) continue;
+        if (
+          added.classList.contains('wb-msg-streaming') ||
+          added.classList.contains('wb-live-status-row') ||
+          added.classList.contains('wb-msg-assistant') ||
+          added.classList.contains('wb-decision-card')
+        ) {
+          continue;
+        }
+        if (added.classList.contains('wb-msg-user')) {
+          attachEditButtonToUserMsgWrap(added);
+        } else if (
+          added.classList.contains('wb-msg-actions') &&
+          added.classList.contains('user')
+        ) {
+          const wrap = added.closest<HTMLElement>('.wb-msg.wb-msg-user');
+          if (wrap) attachEditButtonToUserMsgWrap(wrap);
+        } else if (added.childElementCount > 0) {
+          const nested = added.querySelectorAll<HTMLElement>('.wb-msg.wb-msg-user');
+          for (let k = 0; k < nested.length; k += 1) {
+            attachEditButtonToUserMsgWrap(nested[k]!);
+          }
+        }
       }
     }
     if (!submitting && (editingTurnIndex !== null || editingMessageId !== null)) {

@@ -1,6 +1,6 @@
 import { deriveAIStudioConversationKey } from '../adapter/aistudio';
-import { deriveConversationKey } from '../adapter/reader';
-import { isInsideGcbUi } from '../adapter/selectors';
+import { deriveConversationKey } from '../adapter/gemini/reader';
+import { isInsideGcbUi } from '../adapter/common/dom';
 import { ActiveTaskGuardState } from '../runtime-messages';
 import { WebModelPlatform } from '../storage/preferences';
 

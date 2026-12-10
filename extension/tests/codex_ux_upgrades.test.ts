@@ -12,7 +12,7 @@ import {
   resolveModelDisplayLabel,
   selectModelPickerOption,
   splitModelDisplayLabel,
-} from '../src/adapter/model-picker';
+} from '../src/adapter/common/model-picker';
 import {
   loadWorkbenchUiStateSync,
   patchWorkbenchUiState,
@@ -23,7 +23,7 @@ import {
   ConversationSnapshot,
   PlatformAdapter,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
 import {
   extractSignificantRisks,

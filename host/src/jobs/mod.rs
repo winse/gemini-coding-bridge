@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 pub const JOB_RING_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per SPEC 8.2
-pub const SHELL_RETURN_BUDGET_BYTES: usize = 12 * 1024; // 12 KiB per SPEC 11.3
+pub const SHELL_RETURN_BUDGET_BYTES: usize = 32 * 1024; // 32 KiB inline command output budget
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120_000; // 120s per SPEC 8.2
 pub const DEFAULT_UI_WAIT_THRESHOLD_MS: u64 = 10_000; // 10s per SPEC 8.2
 pub const MAX_CONCURRENT_JOBS_PER_WORKSPACE: usize = 4; // V3 parallel subagents + background job cap

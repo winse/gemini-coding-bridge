@@ -19,6 +19,10 @@ export interface ConversationSnapshot {
   streamingGcbRaw?: string;
   /** Total character length of rendered reasoning/thought blocks inside the latest assistant turn (for idle watchdog progress). */
   thinkingTextLength?: number;
+  /** Live human-readable intermediate thinking/process status headline extracted while generating (never saved as final prose). */
+  thinkingStatus?: string | null;
+  /** True when live thinking status was detected in a pending turn container after the latest user message before the model-response node mounted. */
+  pendingAssistantTurn?: boolean;
   generating: boolean;
   /** True when Gemini Web is actively invoking a native Cloud Extension / Customize -> Connector */
   cloudToolBusy?: boolean;

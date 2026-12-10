@@ -1,4 +1,10 @@
-import { CheckpointStore, SaveCheckpointOptions, TaskCheckpoint } from './indexeddb';
+import { isExternalNonWorkbenchCheckpoint } from './history-sync';
+import {
+  CheckpointStore,
+  compactPersistedOperations,
+  SaveCheckpointOptions,
+  TaskCheckpoint,
+} from './indexeddb';
 
 /**
  * Durable per-Google-account mirror of conversation checkpoints.
@@ -243,7 +249,7 @@ export class HostMirroredCheckpointStore implements CheckpointStore {
       preserveUpdatedAt: true,
     });
 
-    if (cp.accountKey && isMirrorableSessionId(cp.sessionId)) {
+    if (cp.accountKey && isMirrorableSessionId(cp.sessionId) && !isExternalNonWorkbenchCheckpoint(cp)) {
       this.scheduleMirror(cp.accountKey, cp, stamp, label);
     }
   }
@@ -383,7 +389,9 @@ export class HostMirroredCheckpointStore implements CheckpointStore {
         accountKey: entry.accountKey,
         updatedAtMs: entry.stamp,
         logs: (entry.cp.logs ?? []).slice(-this.maxHostLogs),
+        operations: compactPersistedOperations(entry.cp.operations),
         streamingText: null,
+        streamingThought: null,
         streamingPreview: null,
       };
       await this.host.putHistory({
@@ -513,7 +521,13 @@ export class HostMirroredCheckpointStore implements CheckpointStore {
     const adoptNow = !meta.legacyAdoptedBy && account.source !== 'url-index';
     if (adoptNow) {
       for (const cp of localAll) {
-        if (cp.accountKey || !isMirrorableSessionId(cp.sessionId)) continue;
+        if (
+          cp.accountKey ||
+          !isMirrorableSessionId(cp.sessionId) ||
+          isExternalNonWorkbenchCheckpoint(cp)
+        ) {
+          continue;
+        }
         cp.accountKey = accountKey;
         await this.local
           .saveCheckpoint(cp, { updateLatest: false, preserveUpdatedAt: true })
@@ -527,7 +541,9 @@ export class HostMirroredCheckpointStore implements CheckpointStore {
 
     const localMap = new Map<string, TaskCheckpoint>();
     for (const cp of localAll) {
-      if (cp.accountKey === accountKey) localMap.set(cp.sessionId, cp);
+      if (cp.accountKey === accountKey && !isExternalNonWorkbenchCheckpoint(cp)) {
+        localMap.set(cp.sessionId, cp);
+      }
     }
 
     // Backfill: local newer / missing on host -> queue upload (never push a lossy DOM placeholder over a richer host record).
@@ -573,6 +589,11 @@ export class HostMirroredCheckpointStore implements CheckpointStore {
       try {
         const cp = await this.host.getHistory(accountKey, item.sessionId);
         if (!cp || cp.sessionId !== item.sessionId) continue;
+        if (isExternalNonWorkbenchCheckpoint(cp)) {
+          // Purge legacy DOM-synthesized external conversations mirrored by older versions.
+          await this.host.deleteHistory(accountKey, item.sessionId).catch(() => undefined);
+          continue;
+        }
         // A live runtime may have saved something newer while we were downloading;
         // still allow a rich host checkpoint to replace a lossy DOM placeholder.
         const current = await this.local.loadCheckpoint(item.sessionId).catch(() => null);

@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Instant;
 use tokio::sync::Mutex;
 
-pub const MCP_INLINE_OUTPUT_BUDGET_BYTES: usize = 24 * 1024; // 24 KiB inline cap (well within 48 KiB turn budget)
+pub const MCP_INLINE_OUTPUT_BUDGET_BYTES: usize = 96 * 1024; // 96 KiB inline cap before disk spill
 
 enum ActiveMcpTransport {
     Stdio(Arc<StdioMcpConnection>),

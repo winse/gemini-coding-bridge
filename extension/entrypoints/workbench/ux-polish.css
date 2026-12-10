@@ -795,6 +795,33 @@ body,
   transform: rotate(180deg);
 }
 
+.wb-composer-model-btn.is-readonly {
+  cursor: default;
+  max-width: 224px;
+  background: var(--bg-subtle);
+  border-color: var(--border);
+}
+
+.wb-composer-bar .wb-composer-model-btn.is-readonly {
+  padding: 0 10px;
+}
+
+.wb-composer-model-btn.is-readonly:hover,
+.wb-composer-model-btn.is-readonly:active {
+  background: var(--bg-subtle);
+  border-color: var(--border);
+  transform: none;
+}
+
+.wb-composer-model-btn.is-readonly .wb-composer-model-chevron {
+  display: none;
+}
+
+.wb-composer-model-btn.is-readonly:hover .wb-composer-model-level {
+  color: var(--text-dim);
+  color: color-mix(in srgb, var(--text-sub) 52%, var(--text-dim) 48%);
+}
+
 .wb-model-popover {
   position: fixed;
   z-index: 2147483001;

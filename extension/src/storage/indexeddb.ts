@@ -1,4 +1,4 @@
-import { ConversationBinding } from '../adapter/types';
+import { ConversationBinding } from '../adapter/common/types';
 import type { PendingFileLockConflict } from '../agent/file-lock';
 import { PermissionMode, ToolPreviewInfo } from '../native/client';
 import { SubagentRoleName, ToolResultItem } from '../protocol/schemas';
@@ -247,6 +247,8 @@ export interface TaskCheckpoint {
     degradedSerial: boolean;
   };
   streamingText?: string | null;
+  /** Live ephemeral thinking/process status headline while waiting for model reply (never persisted as final prose). */
+  streamingThought?: string | null;
   streamingInFence?: boolean;
   streamingPreview?: StreamingGcbPreview | null;
   nativeConfirmationPending?: string | null;
@@ -295,12 +297,84 @@ const DB_NAME = 'gcb_agent_db_v1';
 const STORE_NAME = 'checkpoints';
 const META_KEY_LATEST = '__latest_session_id__';
 
+function isClosingOrClosedDbError(err: unknown): boolean {
+  if (!err) return false;
+  const name =
+    typeof err === 'object' && 'name' in err && typeof (err as { name?: unknown }).name === 'string'
+      ? (err as { name: string }).name
+      : '';
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' &&
+          'message' in err &&
+          typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : String(err);
+  if (name === 'InvalidStateError') {
+    return /closing|closed|not open|transaction/i.test(message) || message.length === 0;
+  }
+  return /database connection is closing|connection is closed|IDBDatabase.*closing/i.test(message);
+}
+
+export function compactPersistedOperations(
+  ops: TrackedOperation[] | undefined,
+  maxTerminal = 100,
+): TrackedOperation[] {
+  if (!Array.isArray(ops) || ops.length === 0) return [];
+  const active: TrackedOperation[] = [];
+  const terminal: TrackedOperation[] = [];
+  for (const op of ops) {
+    const cleaned: TrackedOperation =
+      op.result && op.result.data
+        ? {
+            ...op,
+            result: op.result.ok
+              ? { id: op.result.id, ok: true }
+              : {
+                  id: op.result.id,
+                  ok: false,
+                  ...(op.result.error ? { error: op.result.error } : {}),
+                },
+          }
+        : op;
+    if (cleaned.status === 'IN_FLIGHT' || cleaned.status === 'UNKNOWN') {
+      active.push(cleaned);
+    } else {
+      terminal.push(cleaned);
+    }
+  }
+  const keptTerminal = terminal.length > maxTerminal ? terminal.slice(-maxTerminal) : terminal;
+  return [...keptTerminal, ...active];
+}
+
 export class IndexedDbCheckpointStore implements CheckpointStore {
   private dbPromise: Promise<IDBDatabase> | null = null;
+  private activeDb: IDBDatabase | null = null;
+
+  private invalidateDb(
+    expectedDb?: IDBDatabase,
+    expectedPromise?: Promise<IDBDatabase>,
+    closeDb = false,
+  ): void {
+    if (!expectedDb || this.activeDb === expectedDb) {
+      this.activeDb = null;
+    }
+    if (!expectedPromise || this.dbPromise === expectedPromise) {
+      this.dbPromise = null;
+    }
+    if (closeDb && expectedDb) {
+      try {
+        expectedDb.close();
+      } catch {
+        // Ignore errors closing an already-closing/closed IDBDatabase handle
+      }
+    }
+  }
 
   private openDb(): Promise<IDBDatabase> {
     if (this.dbPromise) return this.dbPromise;
-    this.dbPromise = new Promise((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => {
         const db = req.result;
@@ -308,81 +382,130 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error('Failed opening IndexedDB'));
+      req.onsuccess = () => {
+        const db = req.result;
+        this.activeDb = db;
+        db.onclose = () => {
+          this.invalidateDb(db, opening);
+        };
+        db.onversionchange = () => {
+          this.invalidateDb(db, opening, true);
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        if (this.dbPromise === opening) {
+          this.dbPromise = null;
+        }
+        reject(req.error ?? new Error('Failed opening IndexedDB'));
+      };
     });
-    return this.dbPromise;
+    this.dbPromise = opening;
+    return opening;
+  }
+
+  private async withDb<T>(op: (db: IDBDatabase) => Promise<T>): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const openedPromise = this.openDb();
+      const db = await openedPromise;
+      try {
+        return await op(db);
+      } catch (err) {
+        lastErr = err;
+        const invalidatedMidFlight = this.activeDb !== db;
+        if (attempt === 0 && (invalidatedMidFlight || isClosingOrClosedDbError(err))) {
+          this.invalidateDb(db, openedPromise, true);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   async saveCheckpoint(cp: TaskCheckpoint, options?: SaveCheckpointOptions): Promise<void> {
-    const db = await this.openDb();
     const shouldUpdateLatest = options?.updateLatest !== false;
     const bounded: TaskCheckpoint = {
       ...cp,
       logs: cp.logs.slice(-500),
+      operations: compactPersistedOperations(cp.operations),
       updatedAtMs:
         options?.preserveUpdatedAt && typeof cp.updatedAtMs === 'number' && cp.updatedAtMs > 0
           ? cp.updatedAtMs
           : Date.now(),
     };
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(bounded, bounded.sessionId);
-      if (shouldUpdateLatest) {
-        store.put(bounded.sessionId, META_KEY_LATEST);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
-    });
+    await this.withDb(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          store.put(bounded, bounded.sessionId);
+          if (shouldUpdateLatest) {
+            store.put(bounded.sessionId, META_KEY_LATEST);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
+        }),
+    );
   }
 
   async loadCheckpoint(sessionId: string): Promise<TaskCheckpoint | null> {
-    const db = await this.openDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(sessionId);
-      req.onsuccess = () => resolve((req.result as TaskCheckpoint | undefined) ?? null);
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
-    });
+    return this.withDb(
+      (db) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get(sessionId);
+          req.onsuccess = () => resolve((req.result as TaskCheckpoint | undefined) ?? null);
+          req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read aborted'));
+        }),
+    );
   }
 
   async loadLatestCheckpoint(): Promise<TaskCheckpoint | null> {
-    const db = await this.openDb();
-    const latestId = await new Promise<string | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(META_KEY_LATEST);
-      req.onsuccess = () => resolve((req.result as string | undefined) ?? null);
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB meta read failed'));
-    });
+    const latestId = await this.withDb(
+      (db) =>
+        new Promise<string | null>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const req = tx.objectStore(STORE_NAME).get(META_KEY_LATEST);
+          req.onsuccess = () => resolve((req.result as string | undefined) ?? null);
+          req.onerror = () => reject(req.error ?? new Error('IndexedDB meta read failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB meta read aborted'));
+        }),
+    );
     if (!latestId) return null;
     return this.loadCheckpoint(latestId);
   }
 
   async listCheckpoints(): Promise<TaskCheckpoint[]> {
-    const db = await this.openDb();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const items: TaskCheckpoint[] = [];
-      const req = store.openCursor();
-      req.onsuccess = () => {
-        const cursor = req.result;
-        if (!cursor) {
-          items.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
-          resolve(items);
-          return;
-        }
-        if (cursor.key !== META_KEY_LATEST) {
-          const val = cursor.value as Partial<TaskCheckpoint> | null | undefined;
-          if (val && typeof val === 'object' && typeof val.sessionId === 'string' && val.binding) {
-            items.push(val as TaskCheckpoint);
-          }
-        }
-        cursor.continue();
-      };
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB cursor read failed'));
-    });
+    return this.withDb(
+      (db) =>
+        new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const items: TaskCheckpoint[] = [];
+          const req = store.openCursor();
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) {
+              items.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+              resolve(items);
+              return;
+            }
+            if (cursor.key !== META_KEY_LATEST) {
+              const val = cursor.value as Partial<TaskCheckpoint> | null | undefined;
+              if (val && typeof val === 'object' && typeof val.sessionId === 'string' && val.binding) {
+                items.push(val as TaskCheckpoint);
+              }
+            }
+            cursor.continue();
+          };
+          req.onerror = () => reject(req.error ?? new Error('IndexedDB cursor read failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB cursor read aborted'));
+        }),
+    );
   }
 
   async loadCheckpointsForConversation(
@@ -403,56 +526,68 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
   }
 
   async updateCheckpointTitle(sessionId: string, title: string): Promise<void> {
-    const db = await this.openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.get(sessionId);
-      req.onsuccess = () => {
-        const existing = req.result as TaskCheckpoint | undefined;
-        if (existing && typeof existing === 'object') {
-          store.put({ ...existing, title }, sessionId);
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB title update failed'));
-    });
+    await this.withDb(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.get(sessionId);
+          req.onsuccess = () => {
+            const existing = req.result as TaskCheckpoint | undefined;
+            if (existing && typeof existing === 'object') {
+              store.put({ ...existing, title }, sessionId);
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB title update failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB title update aborted'));
+        }),
+    );
   }
 
   async deleteCheckpoint(sessionId: string): Promise<void> {
-    const db = await this.openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.delete(sessionId);
-      const latestReq = store.get(META_KEY_LATEST);
-      latestReq.onsuccess = () => {
-        if (latestReq.result === sessionId) {
-          store.delete(META_KEY_LATEST);
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
-    });
+    await this.withDb(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          store.delete(sessionId);
+          const latestReq = store.get(META_KEY_LATEST);
+          latestReq.onsuccess = () => {
+            if (latestReq.result === sessionId) {
+              store.delete(META_KEY_LATEST);
+            }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete aborted'));
+        }),
+    );
   }
 
   async clearLatestPointer(): Promise<void> {
-    const db = await this.openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(META_KEY_LATEST);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB meta delete failed'));
-    });
+    await this.withDb(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).delete(META_KEY_LATEST);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB meta delete failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB meta delete aborted'));
+        }),
+    );
   }
 
   async clearAll(): Promise<void> {
-    const db = await this.openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB clear failed'));
-    });
+    await this.withDb(
+      (db) =>
+        new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          tx.objectStore(STORE_NAME).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB clear failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB clear aborted'));
+        }),
+    );
   }
 }

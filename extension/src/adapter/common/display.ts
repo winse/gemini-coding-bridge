@@ -3,20 +3,13 @@ import {
   isLikelyGcbProtocolJsonPrefix,
   isLikelyGcbResultsJsonPrefix,
   stripRenderedGcbBlocks,
-} from '../protocol/streaming-filter';
+} from '../../protocol/streaming-filter';
 import {
-  GEMINI_SELECTORS,
-  isElementVisible,
   isHiddenWithinTurn,
-  isInsideGcbUi,
-  isInsideThoughts,
-  PLATFORM_BLOCK_KEYWORDS,
-  queryAllOrdered,
-  queryFirstVisible,
+  isScreenReaderHiddenWithinTurn,
   THOUGHTS_CONTAINER_SELECTOR,
-} from './selectors';
-import { ConversationSnapshot, ConversationTranscript, DomTranscriptTurn } from './types';
-import { classifyDomUserTurn } from '../storage/history-sync';
+} from './dom';
+import { ConversationSnapshot } from './types';
 
 const ASSISTANT_CHROME_SELECTOR = [
   THOUGHTS_CONTAINER_SELECTOR,
@@ -29,17 +22,33 @@ const ASSISTANT_CHROME_SELECTOR = [
   '.response-footer',
   '.actions-container-v2',
   '.buttons-container',
+  'ms-turn-header',
+  'ms-turn-footer',
+  'ms-chat-turn-options',
+  'ms-author-label',
+  '.turn-header',
+  '.turn-footer',
+  '.turn-timestamp',
+  '.author-label',
+  '.role-label',
+  '.model-turn-header',
+  '.turn-information',
+  '.thought-duration',
+  '.generation-time',
   'tts-control',
   'bard-avatar',
   'mat-progress-spinner',
   'mat-spinner',
   'mat-icon',
+  '.material-symbols-outlined',
+  '.material-icons',
+  '.google-symbols',
   '[hidden]',
   '[aria-hidden="true"]',
 ].join(', ');
 
 const CHROME_BUTTON_LABEL_RE =
-  /^(?:copy|copy code|download|stop|stop audio|listen|read aloud|good response|bad response|share|more|show thinking|hide thinking|redo|modify|复制|复制代码|下载|停止|朗读|好|差|分享|更多|重新生成)/i;
+  /^(?:copy|copy code|download|stop|stop audio|listen|read aloud|good response|bad response|share|more|show thinking|hide thinking|thought|thoughts|thinking|answer now|skip thinking|show code|hide code|generating code|view code|expand|collapse|redo|rerun|re-run|edit|modify|复制|复制代码|下载|停止|朗读|好|差|分享|更多|重新生成|思考|立即回答|直接回答|跳过思考|显示代码|隐藏代码|生成代码中|展开|收起)/i;
 
 const BLOCK_TAG_NAMES = new Set([
   'P',
@@ -86,6 +95,59 @@ const CALLOUT_CONTAINER_SELECTOR = [
 const STEP_META_HINT_RE =
   /(?:分钟|小时|秒|min|mins|minute|minutes|sec|hour|hr|优先|推荐|可选|必选|验证|排查|低风险|中风险|高风险|侵入|阶段|快捷|optional|recommended|priority|quick|·)/i;
 
+/**
+ * Matches standalone AI Studio / Gemini turn metadata timestamp & generation-duration lines, e.g.:
+ * - `8:00 AM`, `8:00 AM25.9s`, `9:00 AM 12s`, `9:09 AM1m4.4s`, `Model 8:00 AM`, `8:05 AM · 1m10.9s`
+ */
+const TURN_METADATA_TIMESTAMP_LINE_RE =
+  /^(?:(?:model|gemini)(?:\s*[·•|-]\s*|\s+))?(?:\d{1,2}:\d{2}\s*(?:AM|PM)|(?:上午|下午)?\s*\d{1,2}:\d{2})(?:\s*(?:·|•|-)?\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?$/i;
+
+const TURN_STANDALONE_DURATION_LINE_RE = /^(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i;
+
+const TURN_STANDALONE_ROLE_HEADER_RE =
+  /^(?:model|gemini|thought|thoughts|thinking\.{0,3}|generating\s+code\.{0,3}|show\s+code|hide\s+code|生成代码中\.{0,3}|显示代码|隐藏代码)$/i;
+
+function isTurnChromeMetadataLine(trimmed: string): boolean {
+  return (
+    TURN_METADATA_TIMESTAMP_LINE_RE.test(trimmed) ||
+    TURN_STANDALONE_DURATION_LINE_RE.test(trimmed) ||
+    TURN_STANDALONE_ROLE_HEADER_RE.test(trimmed)
+  );
+}
+
+/**
+ * Strips standalone leading/trailing turn timestamp, duration, and streaming-card chrome lines
+ * (e.g. AI Studio's `8:00 AM25.9s`, `Model · 8:00 AM`, `13.6s`, `Generating code`, `Show code`)
+ * without touching fenced code blocks or body prose.
+ */
+export function stripTurnMetadataTimestampLines(raw: string): string {
+  if (!raw) return '';
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  let start = 0;
+  let end = lines.length - 1;
+
+  while (start <= end) {
+    const trimmed = lines[start]!.trim();
+    if (!trimmed || isTurnChromeMetadataLine(trimmed)) {
+      start += 1;
+      continue;
+    }
+    break;
+  }
+
+  while (end >= start) {
+    const trimmed = lines[end]!.trim();
+    if (!trimmed || isTurnChromeMetadataLine(trimmed)) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+
+  if (start > end) return '';
+  return lines.slice(start, end + 1).join('\n').trim();
+}
+
 function classifyIconTokenToCallout(token: string): CalloutKind | null {
   const lower = token.trim().toLowerCase();
   if (!lower) return null;
@@ -112,7 +174,13 @@ const CALLOUT_SUBPART_RE =
 
 function isCalloutSubpartElement(el: HTMLElement): boolean {
   const cls = typeof el.className === 'string' ? el.className : '';
-  return cls.length > 0 && CALLOUT_SUBPART_RE.test(cls) && !/(?:callout|admonition|alert|warning|notice)[-_]?(?:card|box|container|block|wrapper|panel)\b/i.test(cls);
+  return (
+    cls.length > 0 &&
+    CALLOUT_SUBPART_RE.test(cls) &&
+    !/(?:callout|admonition|alert|warning|notice)[-_]?(?:card|box|container|block|wrapper|panel)\b/i.test(
+      cls,
+    )
+  );
 }
 
 function classifyCalloutKindFromText(text: string): CalloutKind | null {
@@ -373,7 +441,7 @@ function extractSingleStepItem(
   if (parsedNum !== expectedNum) return null;
 
   const remaining = lines.slice(firstIdx + 1);
-  let titleIdx = remaining.findIndex((l) => l.trim().length > 0);
+  const titleIdx = remaining.findIndex((l) => l.trim().length > 0);
   if (titleIdx === -1) return null;
   const titleLine = remaining[titleIdx]!
     .replace(/^#{1,6}\s+/, '')
@@ -390,7 +458,9 @@ function extractSingleStepItem(
     const maybeMetaPlain = maybeMetaRaw.replace(/^\*(.+)\*$/, '$1').trim();
     const hasMoreAfterMeta = remaining.slice(cursor + 1).some((l) => l.trim().length > 0);
     const hasExplicitMetaEl = Boolean(
-      stepEl.querySelector('[class*="subtitle"], [class*="meta"], [class*="duration"], [class*="time"], [class*="tag"]'),
+      stepEl.querySelector(
+        '[class*="subtitle"], [class*="meta"], [class*="duration"], [class*="time"], [class*="tag"]',
+      ),
     );
     const isShortNonSentence =
       maybeMetaPlain.length > 0 &&
@@ -443,7 +513,9 @@ function trySerializeStepperContainer(
 
   out.push('\n\n');
   for (const st of parsedSteps) {
-    const hdr = st.meta ? `:::step ${st.num} | ${st.title} | ${st.meta}` : `:::step ${st.num} | ${st.title}`;
+    const hdr = st.meta
+      ? `:::step ${st.num} | ${st.title} | ${st.meta}`
+      : `:::step ${st.num} | ${st.title}`;
     out.push(`${hdr}\n${st.body}\n:::\n\n`);
   }
   return true;
@@ -523,10 +595,12 @@ function serializeListItem(
       }
       if (cTag === 'P' || cTag === 'DIV') {
         flushInline();
-        // Recurse so a `<p>` or `<div>` wrapping a nested list splits cleanly too
         const pParts: string[] = [];
         for (const grand of Array.from(childEl.childNodes)) {
-          if (grand.nodeType === 1 && ((grand as HTMLElement).tagName === 'UL' || (grand as HTMLElement).tagName === 'OL')) {
+          if (
+            grand.nodeType === 1 &&
+            ((grand as HTMLElement).tagName === 'UL' || (grand as HTMLElement).tagName === 'OL')
+          ) {
             const pText = pParts
               .join('')
               .replace(/\r\n/g, '\n')
@@ -628,10 +702,20 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
   }
   if (tag === 'BUTTON') {
     const label = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`.trim();
-    if (!label || CHROME_BUTTON_LABEL_RE.test(label) || el.closest('.code-block-decoration')) {
+    if (
+      !label ||
+      CHROME_BUTTON_LABEL_RE.test(label) ||
+      el.hasAttribute('aria-expanded') ||
+      el.hasAttribute('aria-controls') ||
+      el.hasAttribute('aria-haspopup') ||
+      Boolean(
+        el.closest(
+          '.code-block-decoration, code-block, ms-code-block, mat-expansion-panel-header, header, footer, [class*="thought" i], [class*="thinking" i], [class*="reasoning" i], [class*="expansion" i], [class*="toolbar" i], [class*="turn-options" i]',
+        ),
+      )
+    ) {
       return;
     }
-    // Render clickable follow-up suggestion chips cleanly on their own bullet lines
     const chipText = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
     if (chipText) {
       out.push(`\n- ${chipText}\n`);
@@ -761,6 +845,39 @@ export function extractAssistantDisplay(
   let streamingGcbRaw = '';
   const exactGcbSet = new Set(gcbCodeBlocks.map((b) => normalizeCodeBlockText(b)).filter(Boolean));
 
+  // Strip AI Studio collapsed thought expansion panels and "Generating code / Show code" placeholder cards
+  for (const panel of Array.from(
+    clone.querySelectorAll<HTMLElement>(
+      'mat-expansion-panel, [class*="expansion-panel"], details, [class*="generating-code" i], [class*="code-generating" i], [data-test-id*="generating-code" i]',
+    ),
+  )) {
+    if (!panel.isConnected || panel.closest('blockquote, pre')) continue;
+    const panelText = normalizeCodeBlockText(panel.textContent ?? '');
+    const headerText = normalizeCodeBlockText(
+      panel.querySelector<HTMLElement>('mat-expansion-panel-header, summary, [class*="header"]')
+        ?.textContent ?? '',
+    );
+    const isThoughtPanel =
+      /^(?:thought|thoughts|thinking|reasoning|show\s+think(?:ing)?|hide\s+think(?:ing)?|show\s+thoughts?|hide\s+thoughts?|思考|思考过程)\b/i.test(
+        headerText,
+      ) ||
+      (/(?:thought|thinking|reasoning)/i.test(panel.className) &&
+        !panel.querySelector('ms-code-block, code-block'));
+    if (isThoughtPanel) {
+      panel.remove();
+      continue;
+    }
+    const isGeneratingCodePlaceholder =
+      !panel.querySelector('pre, code') &&
+      /^(?:generating\s+code|生成代码中|正在生成代码)(?:\s+(?:show|hide)\s+code)?(?:\s*[.…]+)?$/i.test(
+        panelText,
+      );
+    if (isGeneratingCodePlaceholder) {
+      if (generating) streamingGcbBlock = true;
+      panel.remove();
+    }
+  }
+
   // Inspect structured code-block containers first (Gemini `<code-block>` & AI Studio `<ms-code-block>`)
   const codeContainers = Array.from(clone.querySelectorAll<HTMLElement>('code-block, ms-code-block'));
   for (let i = 0; i < codeContainers.length; i++) {
@@ -769,16 +886,23 @@ export function extractAssistantDisplay(
     const codeEl = box.querySelector<HTMLElement>('pre code, pre, code');
     const codeText = normalizeCodeBlockText(codeEl?.textContent ?? '');
     const headerLabel = normalizeCodeBlockText(
-      box.querySelector<HTMLElement>('.code-block-decoration span, .code-block-decoration, .language-label')
-        ?.textContent ?? '',
+      box.querySelector<HTMLElement>(
+        '.code-block-decoration span, .code-block-decoration, .language-label, header, [class*="header"]',
+      )?.textContent ?? '',
     ).toLowerCase();
     const isExplicitGcb = explicitGcbSelectors.some((sel) => box.matches(sel) || Boolean(box.querySelector(sel)));
+    const isGeneratingCodeHeader =
+      headerLabel.includes('generating code') ||
+      headerLabel.includes('show code') ||
+      headerLabel.includes('生成代码中');
     const isGenericLabel =
       !headerLabel ||
       headerLabel === 'code snippet' ||
       headerLabel === '代码片段' ||
       headerLabel === 'gcb' ||
-      headerLabel === 'json';
+      headerLabel === 'code gcb' ||
+      headerLabel === 'json' ||
+      isGeneratingCodeHeader;
     const isLastBox = i === codeContainers.length - 1;
 
     const isCompleteResults = isStandaloneGcbResultsJson(codeText);
@@ -795,8 +919,11 @@ export function extractAssistantDisplay(
     const isCompleteGcb = exactGcbSet.has(codeText) || isStandaloneGcbV1Json(codeText);
     const isPartialGcb =
       isExplicitGcb ||
-      isLikelyGcbProtocolJsonPrefix(codeText, generating && isGenericLabel) ||
-      (generating && isLastBox && isGenericLabel && (codeText === '' || codeText === '{'));
+      isLikelyGcbProtocolJsonPrefix(codeText, (generating || isGeneratingCodeHeader) && isGenericLabel) ||
+      ((generating || isGeneratingCodeHeader) &&
+        isLastBox &&
+        isGenericLabel &&
+        (codeText === '' || codeText === '{'));
 
     if (isCompleteGcb || isPartialGcb) {
       if (codeText) streamingGcbRaw = codeText;
@@ -809,7 +936,10 @@ export function extractAssistantDisplay(
 
     // Normal non-GCB code block: replace chrome with clean markdown fence for renderSafeMarkdown
     const langTag =
-      headerLabel && headerLabel !== 'code snippet' && headerLabel !== '代码片段'
+      headerLabel &&
+      headerLabel !== 'code snippet' &&
+      headerLabel !== '代码片段' &&
+      !isGeneratingCodeHeader
         ? headerLabel.replace(/[^a-z0-9_+-]/gi, '')
         : '';
     const replacement = el.ownerDocument.createTextNode(`\n\n\`\`\`${langTag}\n${codeText}\n\`\`\`\n\n`);
@@ -853,12 +983,23 @@ export function extractAssistantDisplay(
 
   const parts: string[] = [];
   serializeCleanDomText(clone, parts, 0);
-  const rawSerialized = normalizeSerializedMarkdown(parts.join(''));
+  const normalizedParts = normalizeSerializedMarkdown(parts.join(''));
+  if (
+    generating &&
+    /(?:^|\n)\s*(?:generating\s+code\.{0,3}|生成代码中\.{0,3}|正在生成代码\.{0,3})\s*(?:\n|$)/i.test(
+      normalizedParts,
+    )
+  ) {
+    streamingGcbBlock = true;
+  }
+  const rawSerialized = stripTurnMetadataTimestampLines(normalizedParts);
 
   const textFiltered = filterStreamingGcbFence(rawSerialized);
-  const cleaned = gcbCodeBlocks.length > 0
-    ? stripRenderedGcbBlocks(textFiltered.visibleProse, gcbCodeBlocks)
-    : textFiltered.visibleProse;
+  const cleanedRaw =
+    gcbCodeBlocks.length > 0
+      ? stripRenderedGcbBlocks(textFiltered.visibleProse, gcbCodeBlocks)
+      : textFiltered.visibleProse;
+  const cleaned = stripTurnMetadataTimestampLines(cleanedRaw);
 
   if (textFiltered.inGcbFence) {
     streamingGcbBlock = true;
@@ -927,36 +1068,6 @@ export function extractAssistantText(el: HTMLElement): string {
   return (clone.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
 }
 
-export function deriveConversationKey(pathname: string, search = ''): string {
-  const cleaned = pathname.replace(/\/+$/, '') || '/app';
-  const appMatch = cleaned.match(/\/app\/([A-Za-z0-9_-]+)/);
-  if (appMatch?.[1]) {
-    return `conv:${appMatch[1]}`;
-  }
-  const gemMatch = cleaned.match(/\/gem\/[^/]+\/([A-Za-z0-9_-]+)/);
-  if (gemMatch?.[1]) {
-    return `conv:${gemMatch[1]}`;
-  }
-  const params = new URLSearchParams(search);
-  const queryConv = params.get('chat') || params.get('c');
-  if (queryConv) {
-    return `conv:${queryConv}`;
-  }
-  return 'conv:new';
-}
-
-export function computeStableMessageKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
-  const explicitId =
-    el.getAttribute('data-message-id') ||
-    el.getAttribute('id') ||
-    el.getAttribute('data-turn-id');
-  if (explicitId) {
-    return `${prefix}:${explicitId}`;
-  }
-  const textLen = (el.textContent ?? '').trim().length;
-  return `${prefix}:idx-${index}:len-${textLen}`;
-}
-
 const USER_CHROME_SELECTOR = [
   '.cdk-visually-hidden',
   '.sr-only',
@@ -966,11 +1077,20 @@ const USER_CHROME_SELECTOR = [
   'message-actions',
   '.query-actions',
   '.action-buttons',
+  'ms-turn-header',
+  'ms-turn-footer',
+  'ms-chat-turn-options',
+  'ms-author-label',
+  '.turn-header',
+  '.turn-footer',
+  '.turn-timestamp',
+  '.author-label',
+  '.role-label',
   '[hidden]',
   '[aria-hidden="true"]',
 ].join(', ');
 
-function extractUserText(el: HTMLElement): string {
+export function extractUserText(el: HTMLElement): string {
   if (!el.querySelector(USER_CHROME_SELECTOR)) {
     return (el.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   }
@@ -1017,7 +1137,7 @@ export function extractUserTurnBlockText(el: HTMLElement): string {
   }
   const out: string[] = [];
   serializeUserBlockText(clone, out);
-  return out
+  const normalized = out
     .join('')
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/\u00A0/g, ' ')
@@ -1025,184 +1145,7 @@ export function extractUserTurnBlockText(el: HTMLElement): string {
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-}
-
-function extractGeminiAssistantGcbBlocks(el: HTMLElement): string[] {
-  const gcbCodeBlocks: string[] = [];
-  for (const sel of GEMINI_SELECTORS.gcbCodeBlocks) {
-    const blocks = Array.from(el.querySelectorAll<HTMLElement>(sel));
-    if (blocks.length > 0) {
-      const seenExplicit = new Set<string>();
-      for (const block of blocks) {
-        if (
-          block.closest('blockquote') ||
-          isInsideThoughts(block) ||
-          isHiddenWithinTurn(block, el)
-        ) {
-          continue;
-        }
-        const codeText = normalizeCodeBlockText(block.textContent ?? '');
-        if (codeText && !isStandaloneGcbResultsJson(codeText) && !seenExplicit.has(codeText)) {
-          seenExplicit.add(codeText);
-          gcbCodeBlocks.push(codeText);
-        }
-      }
-      if (gcbCodeBlocks.length > 0) {
-        break;
-      }
-    }
-  }
-  // Gemini Web renders unknown fence languages (like ```gcb) as generic "Code snippet" blocks
-  // without language-gcb attributes. Fallback to detecting standalone GCB/1 JSON code blocks.
-  if (gcbCodeBlocks.length === 0) {
-    const seen = new Set<string>();
-    const genericBlocks = Array.from(
-      el.querySelectorAll<HTMLElement>('pre code, code-block pre, code-block code, pre'),
-    );
-    for (const block of genericBlocks) {
-      if (
-        block.closest('blockquote') ||
-        isInsideThoughts(block) ||
-        isHiddenWithinTurn(block, el)
-      ) {
-        continue;
-      }
-      if (block.tagName === 'PRE' && block.querySelector('code')) continue;
-      const codeText = normalizeCodeBlockText(block.textContent ?? '');
-      if (!codeText || seen.has(codeText)) {
-        continue;
-      }
-      if (isStandaloneGcbV1Json(codeText)) {
-        seen.add(codeText);
-        gcbCodeBlocks.push(codeText);
-      }
-    }
-  }
-  return gcbCodeBlocks;
-}
-
-export function readConversationTranscript(
-  doc: Document,
-  locationHref: string,
-  documentId: string,
-  maxTurns = 200,
-): ConversationTranscript {
-  const url = new URL(locationHref, 'https://gemini.google.com');
-  const route = `${url.pathname}${url.search}`;
-  const conversationKey = deriveConversationKey(url.pathname, url.search);
-
-  const userEls = queryAllOrdered(doc, GEMINI_SELECTORS.userMessages);
-  const assistantEls = queryAllOrdered(doc, GEMINI_SELECTORS.assistantMessages);
-  const lastAssistant = assistantEls.length > 0 ? assistantEls[assistantEls.length - 1]! : null;
-
-  const stopBtn = queryFirstVisible<HTMLButtonElement>(
-    doc,
-    GEMINI_SELECTORS.stopButtons,
-    (btn) =>
-      btn.getAttribute('data-gcb-role') === 'stop-button' ||
-      !btn.closest('model-response, [data-message-author-role="model"]'),
-  );
-  const generating = Boolean(
-    (stopBtn && !stopBtn.disabled && stopBtn.getAttribute('aria-disabled') !== 'true') ||
-      queryFirstVisible(doc, GEMINI_SELECTORS.streamingIndicators) ||
-      (lastAssistant &&
-        (lastAssistant.getAttribute('data-streaming') === 'true' ||
-          lastAssistant.getAttribute('aria-busy') === 'true')),
-  );
-
-  const combined: Array<{ role: 'user' | 'assistant'; el: HTMLElement; roleIdx: number }> = [];
-  userEls.forEach((el, roleIdx) => combined.push({ role: 'user', el, roleIdx }));
-  assistantEls.forEach((el, roleIdx) => combined.push({ role: 'assistant', el, roleIdx }));
-  combined.sort((a, b) => {
-    if (a.el === b.el) return 0;
-    const pos = a.el.compareDocumentPosition(b.el);
-    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-    if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-    return 0;
-  });
-
-  const sliced = combined.length > maxTurns ? combined.slice(combined.length - maxTurns) : combined;
-  const turns: DomTranscriptTurn[] = [];
-
-  for (let i = 0; i < sliced.length; i += 1) {
-    const item = sliced[i]!;
-    if (item.role === 'user') {
-      const rawText = extractUserTurnBlockText(item.el);
-      if (!rawText) continue;
-      const classified = classifyDomUserTurn(rawText);
-      turns.push({
-        role: 'user',
-        index: item.roleIdx,
-        messageKey: computeStableMessageKey(item.el, 'u', item.roleIdx),
-        rawText,
-        isInternalGcbEnvelope: classified.isInternalGcbEnvelope,
-        extractedUserPrompt: classified.extractedUserPrompt,
-        extractedSteeringTexts: classified.extractedSteeringTexts,
-      });
-    } else {
-      // Skip the trailing assistant turn while actively streaming so we don't freeze half-written output
-      if (generating && item.el === lastAssistant) {
-        continue;
-      }
-      const gcbCodeBlocks = extractGeminiAssistantGcbBlocks(item.el);
-      const rawText = extractAssistantText(item.el);
-      const display = extractAssistantDisplay(
-        item.el,
-        false,
-        GEMINI_SELECTORS.gcbCodeBlocks,
-        gcbCodeBlocks,
-      );
-      if (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) continue;
-      turns.push({
-        role: 'assistant',
-        index: item.roleIdx,
-        messageKey: computeStableMessageKey(item.el, 'a', item.roleIdx),
-        rawText,
-        displayProse: display.displayProse,
-        gcbCodeBlocks,
-      });
-    }
-  }
-
-  return {
-    route,
-    conversationKey,
-    documentId,
-    generating,
-    turns,
-  };
-}
-
-export function readComposerDraft(doc: Document): string {
-  const input = queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
-  if (!input) return '';
-  if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
-    return input.value.trim();
-  }
-  return (input.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-}
-
-const RESPONSE_ACTIONS_SELECTOR =
-  'message-actions, response-actions, .response-footer, .actions-container-v2';
-
-function hasVisibleResponseActions(el: HTMLElement | null): boolean {
-  if (!el) return false;
-  const containers = Array.from(el.querySelectorAll<HTMLElement>(RESPONSE_ACTIONS_SELECTOR));
-  for (const container of containers) {
-    if (isInsideThoughts(container) || isHiddenWithinTurn(container, el)) continue;
-    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button'));
-    if (
-      buttons.some(
-        (b) =>
-          !isHiddenWithinTurn(b, el) &&
-          !b.disabled &&
-          b.getAttribute('aria-disabled') !== 'true',
-      )
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return stripTurnMetadataTimestampLines(normalized);
 }
 
 /**
@@ -1223,134 +1166,486 @@ export function measureAssistantThoughtsLength(el: HTMLElement | null): number {
   return total;
 }
 
-export function readDomSnapshot(
-  doc: Document,
-  locationHref: string,
-  documentId: string,
-): ConversationSnapshot {
-  const url = new URL(locationHref, 'https://gemini.google.com');
-  const route = `${url.pathname}${url.search}`;
-  const conversationKey = deriveConversationKey(url.pathname, url.search);
+const THOUGHT_STATUS_HEADER_SELECTOR = [
+  '[data-test-id="thoughts-header-button"]',
+  '[data-test-id="thoughts-header-button-content"]',
+  '[data-test-id*="thought-header" i]',
+  '[data-test-id*="thought-summary" i]',
+  '[data-test-id*="thinking-header" i]',
+  '[data-test-id*="thinking-summary" i]',
+  '[data-test-id*="thinking-status" i]',
+  '[data-test-id*="thinking-title" i]',
+  '[data-test-id*="processing" i]',
+  '.thoughts-header-button-content',
+  '.thoughts-header-button',
+  '.thoughts-header',
+  '.thought-header',
+  '.thought-summary',
+  '.thinking-header',
+  '.thinking-summary',
+  '.thinking-status',
+  '.thinking-title',
+  '.thinking-indicator',
+  '.processing-state',
+  '[class*="thought-header" i]',
+  '[class*="thought-summary" i]',
+  '[class*="thinking-header" i]',
+  '[class*="thinking-summary" i]',
+  '[class*="thinking-status" i]',
+  '[class*="thinking-title" i]',
+  '[class*="processing-state" i]',
+  '[class*="reasoning-header" i]',
+  '[class*="reasoning-summary" i]',
+  'thought-header',
+  'thought-summary',
+  'thinking-status',
+  'thinking-indicator',
+  'processing-state',
+  'response-processing-state',
+  'model-thoughts button',
+  'thoughts-container button',
+  'thinking-process button',
+  'ms-thought-chunk button',
+  'ms-thought-summary button',
+  'ms-thinking-block button',
+  'ms-thought-panel button',
+  '[class*="thought" i] button[aria-expanded]',
+  '[class*="thinking" i] button[aria-expanded]',
+  '[class*="thought" i] mat-expansion-panel-header',
+  '[class*="thinking" i] mat-expansion-panel-header',
+  'model-thoughts mat-expansion-panel-header',
+  'ms-thought-chunk mat-expansion-panel-header',
+  '[role="status"]',
+  '[aria-live="polite"]',
+].join(', ');
 
-  const assistantEls = queryAllOrdered(doc, GEMINI_SELECTORS.assistantMessages);
-  const userEls = queryAllOrdered(doc, GEMINI_SELECTORS.userMessages);
+const THOUGHT_STATUS_NOISE_SELECTOR = [
+  'style',
+  'script',
+  'svg',
+  'noscript',
+  'mat-icon',
+  '.material-icons',
+  '.material-symbols-outlined',
+  '.google-symbols',
+  '.cdk-visually-hidden',
+  '.sr-only',
+  '.visually-hidden',
+  '[class*="screen-reader"]',
+  '.thought-duration',
+  '.generation-time',
+  '.turn-timestamp',
+  'mat-progress-spinner',
+  'mat-spinner',
+].join(', ');
 
-  const lastAssistant = assistantEls.length > 0 ? assistantEls[assistantEls.length - 1]! : null;
-  const lastUser = userEls.length > 0 ? userEls[userEls.length - 1]! : null;
+const THOUGHT_STATUS_NON_CONTENT_CHROME_SELECTOR = [
+  'message-actions',
+  'response-actions',
+  '.response-footer',
+  '.actions-container-v2',
+  '.buttons-container',
+  'ms-turn-footer',
+  'ms-chat-turn-options',
+  '.turn-footer',
+  'tts-control',
+  'action-confirmation-card',
+  'tool-confirmation-card',
+  '[data-test-id*="confirmation-card"]',
+  '[role="alert"]',
+  '.error-banner',
+  'ms-error-message',
+  '.hallucination-disclaimer',
+  '[class*="disclaimer" i]',
+].join(', ');
 
-  const assistantMessageKey = lastAssistant
-    ? computeStableMessageKey(lastAssistant, 'a', assistantEls.length - 1)
-    : null;
-  const userMessageKey = lastUser
-    ? computeStableMessageKey(lastUser, 'u', userEls.length - 1)
-    : null;
+const GENERIC_THOUGHT_STATUS_RE =
+  /^(?:(?:show|hide|view|expand|collapse)\s+(?:thinking|thoughts?|reasoning|code|more|less)|model\s+thoughts?|thoughts?|thinking(?:\s+process)?|deep\s+think(?:ing)?|reasoning|(?:thought|thinking)\s+for\s+(?:(?:a\s+)?(?:few|less\s+than\s+a)\s+(?:seconds?|minutes?)|(?:\d+(?:\.\d+)?\s*(?:h|hr|hrs|hours?|m|min|mins|minutes?|s|sec|secs|seconds?)\s*)+)|answer\s+now|skip\s+thinking|generating\s+code(?:\s+(?:show|hide)\s+code)?|copy(?:\s+code)?|download|stop(?:\s+(?:generating|response|audio))?|cancel|loading|listen|read\s+aloud|good\s+response|bad\s+response|share|more|redo|retry|rerun|re-run|regenerate|edit|modify|model|gemini|assistant|code\s+snippet|json|gcb|gemini\s+(?:is\s+ai\s+and\s+)?can\s+make\s+mistakes|(?:显示|隐藏|查看|展开|收起)(?:思考|思考过程|代码)|思考|思考中|正在思考|思考过程|深度思考|(?:已)?思考了?\s*[\d.\s分秒小时]+|立即回答|直接回答|跳过思考|停止(?:生成|回应|回答)?|取消|加载中|生成代码中|正在生成代码|复制(?:代码)?|代码片段|更多|分享|重新生成|编辑|gemini\s*可能会出错)[.…:：!?！？\s]*$/i;
 
-  const text = lastAssistant ? extractAssistantText(lastAssistant) : '';
+const ICON_LIGATURE_TOKEN_RE =
+  /^(?:expand_more|expand_less|keyboard_arrow_down|keyboard_arrow_up|chevron_right|chevron_left|auto_awesome|spark|sparkles|progress_activity|more_horiz|more_vert|pending|psychology|lightbulb|content_copy|thumb_up|thumb_down|close|check|done|refresh|replay|stop|play_arrow|volume_up|share|edit|delete|info|warning|error|arrow_drop_down|arrow_drop_up)$/i;
 
-  const gcbCodeBlocks = lastAssistant ? extractGeminiAssistantGcbBlocks(lastAssistant) : [];
+const THOUGHT_LINE_BREAK_TAGS = new Set([
+  ...BLOCK_TAG_NAMES,
+  'BUTTON',
+  'SUMMARY',
+  'MAT-EXPANSION-PANEL-HEADER',
+  'MAT-PANEL-TITLE',
+  'MAT-PANEL-DESCRIPTION',
+]);
 
-  const stopBtn = queryFirstVisible<HTMLButtonElement>(
-    doc,
-    GEMINI_SELECTORS.stopButtons,
-    (btn) =>
-      btn.getAttribute('data-gcb-role') === 'stop-button' ||
-      !btn.closest('model-response, [data-message-author-role="model"]'),
-  );
-  const stopGeneratingActive = Boolean(
-    stopBtn && !stopBtn.disabled && stopBtn.getAttribute('aria-disabled') !== 'true',
-  );
-  const cloudToolBusy = Boolean(
-    lastAssistant &&
-      queryFirstVisible(
-        lastAssistant,
-        GEMINI_SELECTORS.cloudConnectorBusyIndicators,
-        (el) => !isInsideThoughts(el),
-      ),
-  );
-  const assistantAriaBusy = Boolean(
-    lastAssistant &&
-      (lastAssistant.getAttribute('aria-busy') === 'true' ||
-        queryFirstVisible(lastAssistant, ['[aria-busy="true"]'], (el) => !isInsideThoughts(el))),
-  );
-  const busyIndicator = Boolean(
-    queryFirstVisible(doc, GEMINI_SELECTORS.streamingIndicators) ||
-      (lastAssistant && lastAssistant.getAttribute('data-streaming') === 'true') ||
-      assistantAriaBusy ||
-      cloudToolBusy,
-  );
-  const generating = stopGeneratingActive || busyIndicator;
+function collapseRepeatedText(s: string): string {
+  if (s.length < 12) return s;
+  if (s.length % 2 === 0) {
+    const half = s.length / 2;
+    const left = s.slice(0, half);
+    if (left === s.slice(half)) {
+      return left.trim();
+    }
+  }
+  const mid = Math.floor(s.length / 2);
+  if (s.length % 2 === 1 && s[mid] === ' ') {
+    const left = s.slice(0, mid);
+    if (left === s.slice(mid + 1)) {
+      return left.trim();
+    }
+  }
+  return s;
+}
 
-  let nativeConfirmationPending: string | null = null;
-  if (lastAssistant) {
-    const confirmCard = queryFirstVisible<HTMLElement>(
-      lastAssistant,
-      GEMINI_SELECTORS.nativeConnectorConfirmCards,
-      (el) => !isInsideThoughts(el),
-    );
-    if (confirmCard) {
-      const enabledButtons = Array.from(confirmCard.querySelectorAll<HTMLButtonElement>('button')).filter(
-        (b) => !b.disabled,
-      );
-      if (enabledButtons.length > 0) {
-        const rawSummary = (confirmCard.textContent ?? '').replace(/\s+/g, ' ').trim();
-        nativeConfirmationPending = rawSummary.slice(0, 160) || 'Gemini 云端连接器请求操作确认';
-      }
+export function cleanThinkingStatusCandidate(raw: string): string | null {
+  if (!raw) return null;
+  let cleaned = raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\r\n/g, '\n')
+    .replace(/^[\s•·.…\-–—*⚡✨💭🧠]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+
+  // Strip trailing timestamp or elapsed duration glued onto thought headers (e.g. "... 13.6s", "... 8:00 AM25.9s")
+  cleaned = cleaned
+    .replace(
+      /(?:\s*[·•|-]\s*|\s+)(?:\d{1,2}:\d{2}\s*(?:AM|PM)|(?:上午|下午)?\s*\d{1,2}:\d{2})(?:\s*(?:·|•|-)?\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?$/i,
+      '',
+    )
+    .replace(/(?:\s*[·•|-]\s*|\s+)(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i, '')
+    .replace(/^[\s•·.…\-–—*⚡✨💭🧠]+/, '')
+    .trim();
+  cleaned = collapseRepeatedText(cleaned);
+  if (!cleaned) return null;
+
+  // Must contain at least 2 alphanumeric or CJK characters
+  const meaningfulChars = cleaned.replace(/[^\p{L}\p{N}]/gu, '');
+  if (meaningfulChars.length < 2) return null;
+
+  if (
+    isTurnChromeMetadataLine(cleaned) ||
+    GENERIC_THOUGHT_STATUS_RE.test(cleaned) ||
+    ICON_LIGATURE_TOKEN_RE.test(cleaned)
+  ) {
+    return null;
+  }
+
+  // Never surface raw JSON / GCB protocol snippets or fenced code as thinking status
+  if (
+    /^(?:```|\{|\[)/.test(cleaned) ||
+    /"v"\s*:\s*1\b/.test(cleaned) ||
+    /"type"\s*:\s*"(?:calls|ask|done|results)"/i.test(cleaned)
+  ) {
+    return null;
+  }
+
+  if (cleaned.length > 180) {
+    cleaned = `${cleaned.slice(0, 179).trimEnd()}…`;
+  }
+  return cleaned;
+}
+
+function collectCleanTextLinesFromNode(
+  el: HTMLElement,
+  opts: {
+    stripHidden: boolean;
+    stripAriaHidden?: boolean;
+    stripCode: boolean;
+    stripChromeContainers: boolean;
+  },
+): string[] {
+  const clone = el.cloneNode(true) as HTMLElement;
+  for (const noise of Array.from(clone.querySelectorAll(THOUGHT_STATUS_NOISE_SELECTOR))) {
+    noise.remove();
+  }
+  if (opts.stripHidden) {
+    const hiddenSel = opts.stripAriaHidden === false ? '[hidden]' : '[hidden], [aria-hidden="true"]';
+    for (const hidden of Array.from(clone.querySelectorAll(hiddenSel))) {
+      hidden.remove();
+    }
+  }
+  if (opts.stripCode) {
+    for (const code of Array.from(clone.querySelectorAll('pre, code, code-block, ms-code-block, blockquote'))) {
+      code.remove();
+    }
+  }
+  if (opts.stripChromeContainers) {
+    for (const chrome of Array.from(clone.querySelectorAll(THOUGHT_STATUS_NON_CONTENT_CHROME_SELECTOR))) {
+      chrome.remove();
     }
   }
 
-  const composerEl = queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
-  const composerReady = Boolean(composerEl);
-  const draft = composerEl
-    ? composerEl instanceof HTMLTextAreaElement || composerEl instanceof HTMLInputElement
-      ? composerEl.value.trim()
-      : (composerEl.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
-    : '';
-  const lastUserText = lastUser ? extractUserText(lastUser) : '';
-
-  let error: string | null = null;
-  let platformBlocked = false;
-  for (const sel of GEMINI_SELECTORS.platformAlertBanners) {
-    const alerts = Array.from(doc.querySelectorAll<HTMLElement>(sel));
-    for (const alertEl of alerts) {
-      if (isInsideGcbUi(alertEl) || !isElementVisible(alertEl)) continue;
-      const msg = (alertEl.textContent ?? '').trim();
-      if (!msg) continue;
-      error = msg;
-      const lower = msg.toLowerCase();
-      if (PLATFORM_BLOCK_KEYWORDS.some((kw) => lower.includes(kw))) {
-        platformBlocked = true;
-      }
+  const out: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const val = node.nodeValue ?? '';
+      if (val) out.push(val);
+      return;
     }
-  }
-
-  const display = lastAssistant
-    ? extractAssistantDisplay(lastAssistant, generating, GEMINI_SELECTORS.gcbCodeBlocks, gcbCodeBlocks)
-    : { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
-  const hasResponseActions = hasVisibleResponseActions(lastAssistant);
-  const thinkingTextLength = measureAssistantThoughtsLength(lastAssistant);
-
-  return {
-    route,
-    conversationKey,
-    assistantMessageKey,
-    userMessageKey,
-    assistantTurnCount: assistantEls.length,
-    userTurnCount: userEls.length,
-    text,
-    gcbCodeBlocks,
-    displayProse: display.displayProse,
-    hasResponseActions,
-    streamingGcbBlock: display.streamingGcbBlock,
-    streamingGcbRaw: display.streamingGcbRaw,
-    thinkingTextLength,
-    generating,
-    cloudToolBusy,
-    nativeConfirmationPending,
-    draft,
-    composerReady,
-    lastUserText,
-    error,
-    platformBlocked,
-    documentId,
+    if (node.nodeType !== 1) return;
+    const h = node as HTMLElement;
+    const tag = h.tagName;
+    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') return;
+    if (opts.stripHidden && (h.style?.display === 'none' || h.style?.visibility === 'hidden')) {
+      return;
+    }
+    if (tag === 'BR') {
+      out.push('\n');
+      return;
+    }
+    const isBreak = THOUGHT_LINE_BREAK_TAGS.has(tag);
+    if (isBreak) out.push('\n');
+    for (const child of Array.from(h.childNodes)) {
+      walk(child);
+    }
+    if (isBreak) out.push('\n');
   };
+  walk(clone);
+
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of out.join('').split('\n')) {
+    const candidate = cleanThinkingStatusCandidate(rawLine);
+    if (candidate && !seen.has(candidate)) {
+      seen.add(candidate);
+      lines.push(candidate);
+    }
+  }
+  return lines;
+}
+
+function isStandaloneThoughtHeading(el: HTMLElement, container: HTMLElement): boolean {
+  const tag = el.tagName;
+  if (/^H[1-6]$/.test(tag)) return true;
+  if (tag !== 'STRONG' && tag !== 'B') return false;
+  const ownNorm = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (!ownNorm || ownNorm.length > 140) return false;
+  const blockParent = el.closest<HTMLElement>('p, div, li, section, article, header');
+  if (!blockParent || !container.contains(blockParent)) return true;
+  const parentNorm = (blockParent.textContent ?? '').replace(/\s+/g, ' ').trim();
+  if (parentNorm === ownNorm) return true;
+  // Also accept `<p><strong>Step title</strong><br>details...</p>`
+  if (blockParent.firstElementChild === el) {
+    const nextSib = el.nextSibling;
+    if (
+      nextSib &&
+      nextSib.nodeType === 1 &&
+      (nextSib as HTMLElement).tagName === 'BR'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractThinkingStatusFromThoughtContainer(container: HTMLElement, root: HTMLElement): string | null {
+  // 1. Prefer the latest standalone step heading inside the thought stream (e.g. `**Fixing image paste focus stealing**`)
+  const headingEls = Array.from(
+    container.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6, strong, b'),
+  );
+  let latestHeading: string | null = null;
+  for (const h of headingEls) {
+    if (
+      h.closest('pre, code, code-block, ms-code-block, blockquote, button') ||
+      isScreenReaderHiddenWithinTurn(h, root)
+    ) {
+      continue;
+    }
+    if (!isStandaloneThoughtHeading(h, container)) continue;
+    const cleaned = cleanThinkingStatusCandidate(h.textContent ?? '');
+    if (cleaned) {
+      latestHeading = cleaned;
+    }
+  }
+  if (latestHeading) {
+    return latestHeading;
+  }
+
+  // 2. Fallback: extract clean lines from thought container (supporting unrendered `**Heading**` markdown too)
+  const clone = container.cloneNode(true) as HTMLElement;
+  for (const noise of Array.from(clone.querySelectorAll(THOUGHT_STATUS_NOISE_SELECTOR))) {
+    noise.remove();
+  }
+  for (const code of Array.from(clone.querySelectorAll('pre, code, code-block, ms-code-block, blockquote'))) {
+    code.remove();
+  }
+  const rawText = (clone.textContent ?? '').replace(/\r\n/g, '\n');
+  let latestMdHeading: string | null = null;
+  for (const rawLine of rawText.split('\n')) {
+    const m = rawLine.trim().match(/^\*\*(.+?)\*\*$/);
+    if (m?.[1]) {
+      const cleaned = cleanThinkingStatusCandidate(m[1]);
+      if (cleaned) latestMdHeading = cleaned;
+    }
+  }
+  if (latestMdHeading) {
+    return latestMdHeading;
+  }
+
+  const lines = collectCleanTextLinesFromNode(container, {
+    stripHidden: false,
+    stripCode: true,
+    stripChromeContainers: true,
+  });
+  return lines.length > 0 ? lines[lines.length - 1]! : null;
+}
+
+export interface ExtractThinkingStatusOptions {
+  /**
+   * When true (active generation with empty visible prose and no streaming GCB block),
+   * falls back to scanning visible non-chrome status text inside the turn so obfuscated
+   * Gemini/AI Studio thinking status bars without `thought`/`thinking` class names are still captured.
+   */
+  allowFallbackScan?: boolean;
+}
+
+/**
+ * Extracts the latest clean, single-line live thinking/process status headline from an assistant
+ * turn (or pending post-user turn container) without ever polluting `displayProse` or `text`.
+ */
+export function extractAssistantThinkingStatus(
+  el: HTMLElement | null,
+  options: ExtractThinkingStatusOptions = {},
+): string | null {
+  if (!el) return null;
+
+  // Tier 1: Explicit visible thinking/process header or status elements
+  const headerMatches: HTMLElement[] = [];
+  if (el.matches(THOUGHT_STATUS_HEADER_SELECTOR)) {
+    headerMatches.push(el);
+  }
+  headerMatches.push(...Array.from(el.querySelectorAll<HTMLElement>(THOUGHT_STATUS_HEADER_SELECTOR)));
+
+  let bestHeaderStatus: string | null = null;
+  for (const node of headerMatches) {
+    if (
+      node.closest(
+        'pre, code, code-block, ms-code-block, blockquote, message-actions, response-actions, .response-footer, action-confirmation-card, tool-confirmation-card, [role="alert"], ms-error-message, [data-test-id="thoughts-content"], .thoughts-content',
+      ) ||
+      isHiddenWithinTurn(node, el)
+    ) {
+      continue;
+    }
+    let lines = collectCleanTextLinesFromNode(node, {
+      stripHidden: true,
+      stripCode: true,
+      stripChromeContainers: true,
+    });
+    if (lines.length === 0) {
+      lines = collectCleanTextLinesFromNode(node, {
+        stripHidden: true,
+        stripAriaHidden: false,
+        stripCode: true,
+        stripChromeContainers: true,
+      });
+    }
+    if (lines.length > 0) {
+      bestHeaderStatus = lines[lines.length - 1]!;
+    }
+  }
+  if (bestHeaderStatus) {
+    return bestHeaderStatus;
+  }
+
+  // Tier 2: Explicit thought containers (including collapsed `thoughts-content` / `ms-thought-chunk` / thought expansion panels)
+  const thoughtContainers: HTMLElement[] = [];
+  if (el.matches(THOUGHTS_CONTAINER_SELECTOR)) {
+    thoughtContainers.push(el);
+  }
+  for (const node of Array.from(el.querySelectorAll<HTMLElement>(THOUGHTS_CONTAINER_SELECTOR))) {
+    if (node.parentElement?.closest(THOUGHTS_CONTAINER_SELECTOR)) continue;
+    thoughtContainers.push(node);
+  }
+  for (const panel of Array.from(
+    el.querySelectorAll<HTMLElement>('mat-expansion-panel, [class*="expansion-panel"], details, [class*="thought-wrapper" i], [class*="thinking-wrapper" i]'),
+  )) {
+    if (panel.closest('pre, code, blockquote') || panel.closest(THOUGHTS_CONTAINER_SELECTOR)) {
+      continue;
+    }
+    const headerText = normalizeCodeBlockText(
+      panel.querySelector<HTMLElement>('mat-expansion-panel-header, summary, [class*="header"]')
+        ?.textContent ?? '',
+    );
+    const isThoughtWrap =
+      /^(?:thought|thoughts|thinking|show\s+thinking|hide\s+thinking|思考|思考过程)\b/i.test(headerText) ||
+      (/\bthought\b|\bthinking\b/i.test(panel.className) && !panel.querySelector('pre, code'));
+    if (isThoughtWrap) {
+      thoughtContainers.push(panel);
+    }
+  }
+
+  for (let i = thoughtContainers.length - 1; i >= 0; i -= 1) {
+    const status = extractThinkingStatusFromThoughtContainer(thoughtContainers[i]!, el);
+    if (status) {
+      return status;
+    }
+  }
+
+  // Tier 3: Obfuscated-class fallback scan (strictly when generating with empty visible prose & no GCB stream)
+  if (options.allowFallbackScan) {
+    const lines = collectCleanTextLinesFromNode(el, {
+      stripHidden: true,
+      stripCode: true,
+      stripChromeContainers: true,
+    });
+    if (lines.length > 0) {
+      return lines[lines.length - 1]!;
+    }
+  }
+
+  return null;
+}
+
+export function extractRawGcbFences(markdown: string): string[] {
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const blocks: string[] = [];
+  let inFence = false;
+  let buf: string[] = [];
+  for (const line of lines) {
+    if (!inFence && /^\s*>/.test(line)) continue;
+    const t = line.trim();
+    if (!inFence) {
+      if (/^```gcb\s*$/i.test(t)) {
+        inFence = true;
+        buf = [];
+      }
+    } else if (/^```\s*$/.test(t)) {
+      const joined = buf.join('\n').trim();
+      if (joined) blocks.push(joined);
+      inFence = false;
+      buf = [];
+    } else {
+      buf.push(line);
+    }
+  }
+  return blocks;
+}
+
+export function hasUnclosedGcbFence(text: string): boolean {
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  let open = false;
+  for (const line of lines) {
+    if (/^\s*>/.test(line)) continue;
+    const t = line.trim();
+    if (!open && /^```gcb\s*$/i.test(t)) {
+      open = true;
+    } else if (open && /^```\s*$/.test(t)) {
+      open = false;
+    }
+  }
+  return open;
+}
+
+export function isSnapshotVisiblyEmpty(
+  snap: Pick<ConversationSnapshot, 'gcbCodeBlocks' | 'streamingGcbBlock' | 'displayProse' | 'text'>,
+): boolean {
+  if (snap.gcbCodeBlocks.length > 0 || snap.streamingGcbBlock) {
+    return false;
+  }
+  if (snap.displayProse === undefined) {
+    return stripTurnMetadataTimestampLines(snap.text).trim().length === 0;
+  }
+  return (
+    snap.displayProse.trim().length === 0 &&
+    !snap.text.includes('```') &&
+    !/"v"\s*:\s*1/.test(snap.text)
+  );
 }

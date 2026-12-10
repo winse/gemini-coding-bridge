@@ -4,7 +4,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const MAX_FRAME_BYTES: usize = 256 * 1024; // 256 KiB bidirectional cap
+pub const MAX_FRAME_BYTES: usize = 768 * 1024; // 768 KiB bidirectional cap (< Chrome 1 MiB Host->Extension limit)
 pub const MAX_JSON_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,7 +101,11 @@ pub fn decode_rpc_request(bytes: &[u8]) -> HostResult<RpcRequest> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(HostError::new(
             ErrorCode::OutputLimit,
-            format!("Incoming RPC frame {} bytes exceeds 256 KiB limit", bytes.len()),
+            format!(
+                "Incoming RPC frame {} bytes exceeds {} KiB limit",
+                bytes.len(),
+                MAX_FRAME_BYTES / 1024
+            ),
             false,
         ));
     }
@@ -168,11 +172,12 @@ pub fn encode_rpc_response(resp: &RpcResponse) -> HostResult<Vec<u8>> {
         let fallback = RpcResponse::failure(
             resp.id.clone(),
             HostError::output_limit(format!(
-                "Outgoing RPC frame ({} bytes) exceeds 256 KiB cap; use paginated cursor",
-                payload.len()
+                "Outgoing RPC frame ({} bytes) exceeds {} KiB cap; use paginated cursor",
+                payload.len(),
+                MAX_FRAME_BYTES / 1024
             )),
         );
-        let fallback_bytes = serde_json::to_vec(&fallback).expect("fallback frame fits 256 KiB");
+        let fallback_bytes = serde_json::to_vec(&fallback).expect("fallback frame fits frame cap");
         return Ok(frame_bytes(&fallback_bytes));
     }
 
@@ -206,7 +211,8 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Opti
     }
     if len > MAX_FRAME_BYTES {
         return Err(HostError::output_limit(format!(
-            "Incoming frame declares {len} bytes, exceeding 256 KiB limit"
+            "Incoming frame declares {len} bytes, exceeding {} KiB limit",
+            MAX_FRAME_BYTES / 1024
         )));
     }
 

@@ -7,7 +7,7 @@ import {
   performNativeSidebarAction,
   readActiveConversationTitle,
   readSidebarConversations,
-} from '../src/adapter/sidebar-conversations';
+} from '../src/adapter/common/sidebar-conversations';
 import {
   INPAGE_WORKBENCH_HOST_ID,
   INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY,
@@ -2095,6 +2095,30 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       '当前页已绑定 · AI Studio (abc12345) · 输出中',
     );
 
+    // Embedded external conversation shows explicit unsynced status and new-tab submit hint
+    ui.updateState(
+      makeState({
+        checkpoint: null,
+        preferences: { ...makeState().preferences, preferredPlatform: 'gemini' },
+        activeTabGemini: {
+          tabId: 3,
+          conversationKey: 'conv:e58cc337',
+          documentId: 'doc-3',
+          generating: true,
+          hasDraft: false,
+          boundToCurrentTab: false,
+          isExternalConversation: true,
+          platform: 'gemini',
+        },
+      }),
+    );
+    const extPill = root.querySelector<HTMLElement>('[data-testid="wb-gemini-channel-pill"]')!;
+    expect(extPill.textContent).toContain('外部会话 · Gemini (e58cc337) · 未同步');
+    expect(extPill.querySelector('strong.wb-channel-name')?.textContent).toBe('Gemini');
+    const submitBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
+    expect(submitBtn.textContent).toBe('发送任务 →');
+    expect(submitBtn.title).toContain('新开工作台会话标签页');
+
     // Standalone mode also bolds platform name
     const standaloneRoot = document.createElement('div');
     document.body.appendChild(standaloneRoot);
@@ -2142,6 +2166,60 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(
       root.querySelector('[data-testid="wb-rtab-progress"]')?.classList.contains('active'),
     ).toBe(true);
+
+    root.remove();
+  });
+
+  it('preserves right inspector body scroll position after clicking buttons, toasts, and state updates', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    let failoverResolve!: () => void;
+    const ctrl = makeController({
+      failoverPlatform: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            failoverResolve = resolve;
+          }),
+      ),
+    });
+    const ui = mountWorkbenchApp(root, ctrl);
+    ui.updateState(makeState());
+
+    // Open right inspector and switch to 配置项 (progress) tab
+    const toggleRightBtn = root.querySelector('[data-testid="wb-btn-toggle-right"]') as HTMLButtonElement;
+    toggleRightBtn.click();
+    const progressTab = root.querySelector('[data-testid="wb-rtab-progress"]') as HTMLButtonElement;
+    progressTab.click();
+
+    const rBodyBefore = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
+    expect(rBodyBefore).not.toBeNull();
+    rBodyBefore.scrollTop = 260;
+
+    // Clicking the handoff button triggers async failover + showToast() -> full render()
+    const failoverBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-progress-failover-btn"]')!;
+    expect(failoverBtn).not.toBeNull();
+    failoverBtn.click();
+    failoverResolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const rBodyAfterToast = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
+    expect(rBodyAfterToast).not.toBeNull();
+    expect(rBodyAfterToast.scrollTop).toBe(260);
+    expect(root.querySelector('.wb-toast')?.textContent).toContain('已切换至');
+
+    // Subsequent background state update must also keep the right body scroll position
+    ui.updateState(makeState());
+    const rBodyAfterPush = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
+    expect(rBodyAfterPush.scrollTop).toBe(260);
+
+    // Switching to another right tab resets right body scroll position to top (0)
+    const diffTab = root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-diff"]')!;
+    diffTab.click();
+    const rBodyAfterTabSwitch = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
+    expect(rBodyAfterTabSwitch.dataset.rightTab).toBe('diff');
+    expect(rBodyAfterTabSwitch.scrollTop).toBe(0);
 
     root.remove();
   });

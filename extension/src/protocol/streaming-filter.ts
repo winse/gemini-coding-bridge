@@ -27,11 +27,11 @@ const ANY_FENCE_OPEN_RE = /^[ \t]*```/;
 const FENCE_CLOSE_RE = /^[ \t]*```[ \t]*$/;
 const LEADING_SR_PREFIX_RE = /^(?:Gemini\s+said|Gemini\s*说|Model\s+said|You\s+said|你说|你說)(?:[:：])?\s*/i;
 const CODE_CHROME_LINE_RE =
-  /^(?:code\s+snippet|json|gcb|代码片段|copy\s+code|download|复制代码|下载)\s*$/i;
+  /^(?:code\s+snippet|code\s+gcb|json|gcb|代码片段|copy\s+code|download|复制代码|下载|generating\s+code|show\s+code|hide\s+code|view\s+code|生成代码中|正在生成代码|显示代码|隐藏代码)\s*$/i;
 const INLINE_CODE_CHROME_BEFORE_RE =
-  /(?:[ \t]*(?:Code\s+snippet|代码片段)(?:[ \t]*(?:Copy\s+code|Download|复制代码|下载))*[ \t]*)$/i;
+  /(?:[ \t]*(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|Show\s+code|Hide\s+code|代码片段|生成代码中|显示代码|隐藏代码)(?:[\s]*(?:Show\s+code|Hide\s+code|Copy\s+code|Download|复制代码|下载|显示代码|隐藏代码))*[ \t]*)$/i;
 const TRAILING_CODE_CHROME_RE =
-  /[ \t]*(?:Code\s+snippet|代码片段)(?:[ \t]*(?:Copy\s+code|Download|复制代码|下载))*[ \t]*$/i;
+  /[ \t]*(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|Show\s+code|Hide\s+code|代码片段|生成代码中|显示代码|隐藏代码)(?:[\s]*(?:Show\s+code|Hide\s+code|Copy\s+code|Download|复制代码|下载|显示代码|隐藏代码))*[ \t]*$/i;
 
 // Standalone machine-generated GCB/1 internal prompt wrapper lines that Gemini occasionally echoes verbatim.
 const ECHOED_RESULTS_HEADER_LINE_RE =
@@ -223,7 +223,7 @@ function stripInlineRenderedGcbJson(input: string): {
   lastFragment: string;
 } {
   const startRe =
-    /\{\s*(?:"v"\s*:\s*1(?:\s*,\s*"type"\s*:\s*"(?:calls|ask|done|results)"|\s*,\s*"session"\s*:|\s*$|\s*,\s*"[a-z]*"?$)|"type"\s*:\s*"(?:calls|ask|done|results)"\s*,\s*"v"\s*:\s*1\b)/gi;
+    /\{\s*(?:"v"\s*:\s*1(?:\s*,\s*"type"\s*:\s*"(?:calls|ask|done|results)"|\s*,\s*"session"\s*:|\s*$|\s*,\s*"[a-z]*"?\s*$)|"type"\s*:\s*"(?:calls|ask|done|results)"\s*,\s*"v"\s*:\s*1\b)/gi;
 
   let output = '';
   let cursor = 0;
@@ -489,13 +489,22 @@ export function filterStreamingGcbFence(rawText: string): StreamingFilterResult 
       .filter((l) => !CODE_CHROME_LINE_RE.test(l.trim()))
       .join('\n');
   } else {
-    // Also strip trailing bare "Code snippet" header when a DOM code block is just starting
+    // Also strip trailing bare "Code snippet" or AI Studio "Generating code / Show code" header
+    // when a DOM code block is just starting (e.g. `{`, `{"v"`, `{"v":1`, `{"v":1,"type"`).
     const trailingOpen = cleaned.match(
-      /([\s\S]*?)(?:Code\s+snippet|代码片段)(?:\s*(?:Copy\s+code|Download|复制代码|下载))*\s*\{\s*(?:"(?:v(?:"(?:\s*:\s*1?)?)?)?)?$/i,
+      /([\s\S]*?)(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|代码片段|生成代码中|正在生成代码)(?:\s*(?:Show\s+code|Hide\s+code|Copy\s+code|Download|复制代码|下载|显示代码|隐藏代码))*(?:\s*\{\s*(?:"(?:v(?:"(?:\s*:\s*1(?:\s*,\s*"[a-z]*"?)?)?)?)?)?)?\s*$/i,
     );
     if (trailingOpen) {
-      cleaned = trailingOpen[1]!;
-      inline.hasUnclosed = true;
+      const matchedTail = cleaned.slice(trailingOpen[1]!.length);
+      const isGeneratingBanner = /(?:Generating\s+code|生成代码中|正在生成代码)/i.test(matchedTail);
+      if (isGeneratingBanner || matchedTail.includes('{')) {
+        const bracePos = matchedTail.indexOf('{');
+        if (bracePos >= 0 && !inline.lastFragment) {
+          inline.lastFragment = matchedTail.slice(bracePos).trim();
+        }
+        cleaned = trailingOpen[1]!;
+        inline.hasUnclosed = true;
+      }
     }
   }
 

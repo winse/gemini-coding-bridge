@@ -14,11 +14,11 @@ import {
   inspectModelPickerWithMenu,
   readModelPickerSnapshot,
   selectModelPickerOption,
-} from '../src/adapter/model-picker';
+} from '../src/adapter/common/model-picker';
 import {
   attachImagesToPageComposer,
   dataUrlToFile,
-} from '../src/adapter/image-uploader';
+} from '../src/adapter/common/image-uploader';
 import {
   IMAGE_ONLY_FALLBACK_PROMPT,
   mountWorkbenchComposerImages,
@@ -26,7 +26,7 @@ import {
 import { AutonomousLoopGuard } from '../src/agent/loop-guard';
 import { DEFAULT_MAX_ROUNDS } from '../src/agent/turn-gate';
 import { buildInitialTaskPrompt } from '../src/protocol/prompt';
-import { editUserTurnInPage } from '../src/adapter/turn-editor';
+import { editUserTurnInPage } from '../src/adapter/common/turn-editor';
 import { mountWorkbenchMessageEditor } from '../src/workbench/message-editor-ui';
 import { mountWorkbenchModelPicker } from '../src/workbench/model-picker-ui';
 import { enhanceUiResponsiveness } from '../src/workbench/responsiveness';

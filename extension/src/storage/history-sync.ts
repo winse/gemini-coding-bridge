@@ -1,4 +1,4 @@
-import { ConversationTranscript, DomTranscriptTurn } from '../adapter/types';
+import { ConversationTranscript, DomTranscriptTurn } from '../adapter/common/types';
 import { DEFAULT_MAX_ROUNDS, hasRoundLimit } from '../agent/turn-gate';
 import { PermissionMode } from '../native/client';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
@@ -873,121 +873,53 @@ export interface DomReconcileFallback {
 }
 
 /**
- * Non-destructively reconciles an optional IndexedDB checkpoint with the currently visible
+ * Returns true for legacy checkpoints that were auto-synthesized purely from an external
+ * (non-Workbench) Gemini / AI Studio conversation and never ran a Workbench GCB/1 turn.
+ */
+export function isExternalNonWorkbenchCheckpoint(
+  cp: Pick<TaskCheckpoint, 'protocolBootstrapped'> | null | undefined,
+): boolean {
+  return Boolean(cp && cp.protocolBootstrapped === false);
+}
+
+/**
+ * Non-destructively reconciles an existing Workbench checkpoint with the currently visible
  * Gemini / AI Studio DOM transcript:
  * - Never deletes already-saved IndexedDB messages (safe against virtual scrolling / lazy load).
  * - Backfills missing earlier turns, dropped middle turns (e.g. R14 drift report between R13 and R15),
  *   and manually-sent later turns in exact chronological position via monotone anchor alignment.
  * - Repairs legacy orphan `"-"` bullet lines on matched stored assistant messages using fresh DOM prose.
- * - Synthesizes a continuable `COMPLETED` checkpoint when opening an older conversation with no IndexedDB entry.
+ * - Strictly refuses to synthesize new checkpoints for external (non-Workbench) conversations (`!baseCp`).
  */
 export function reconcileCheckpointWithDomTranscript(
   baseCp: TaskCheckpoint | null,
   transcript: ConversationTranscript | null,
   fallback: DomReconcileFallback,
 ): { checkpoint: TaskCheckpoint | null; changed: boolean } {
+  // Workbench ONLY manages sessions it created itself; never import external web conversations.
+  if (!baseCp || isExternalNonWorkbenchCheckpoint(baseCp)) {
+    return { checkpoint: null, changed: false };
+  }
+
   const nowMs = fallback.nowMs ?? Date.now();
   const turns = transcript?.turns ?? [];
 
   if (turns.length === 0) {
-    return { checkpoint: baseCp ? structuredClone(baseCp) : null, changed: false };
+    return { checkpoint: structuredClone(baseCp), changed: false };
   }
 
   const {
     candidates,
     hasAnyGcbProtocol,
-    latestGcbSessionId,
     assistantTurnCount,
     lastAssistantKey,
   } = buildDomCandidates(turns);
 
   if (candidates.length === 0) {
-    return { checkpoint: baseCp ? structuredClone(baseCp) : null, changed: false };
+    return { checkpoint: structuredClone(baseCp), changed: false };
   }
 
-  // Case A: No IndexedDB checkpoint exists yet -> synthesize one from DOM transcript
-  if (!baseCp) {
-    const convKey = transcript!.conversationKey;
-    const convTag = convKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(-8) || 'hist';
-    const sessionId = latestGcbSessionId ?? `s-dom-${convTag}-${nowMs.toString(36)}`;
-    const messages: ChatMessage[] = [];
-    let currentRound = 0;
-
-    for (let i = 0; i < candidates.length; i += 1) {
-      const cand = candidates[i]!;
-      if (cand.kind === 'assistant') {
-        currentRound += 1;
-      }
-      const displayRound = Math.max(1, cand.kind === 'user_text' ? currentRound + 1 : currentRound);
-      const ts = interpolateTimestamp(null, null, i, candidates.length, nowMs);
-      messages.push(materializeCandidateMessage(cand, displayRound, ts, `${convTag}-${i}`));
-    }
-
-    const totalRounds = Math.max(1, currentRound);
-    const lastAssistant = [...candidates].reverse().find((c) => c.kind === 'assistant');
-    const summaryRaw =
-      lastAssistant?.meta?.summary ||
-      lastAssistant?.text.split('\n').find((l) => l.trim().length > 0)?.trim() ||
-      `已同步左侧 ${totalRounds} 轮历史对话`;
-    const conciseSummary = summaryRaw.length > 120 ? `${summaryRaw.slice(0, 117)}...` : summaryRaw;
-
-    const synthesized: TaskCheckpoint = {
-      sessionId,
-      ...(fallback.accountKey ? { accountKey: fallback.accountKey } : {}),
-      ...(fallback.projectId ? { projectId: fallback.projectId } : {}),
-      projectName: fallback.projectName,
-      os: fallback.os,
-      platform: fallback.platform,
-      binding: {
-        tabId: fallback.tabId,
-        documentId: transcript!.documentId,
-        conversationKey: convKey,
-        route: transcript!.route,
-        workspaceId: fallback.workspaceId,
-      },
-      mode: fallback.mode,
-      autoSend: fallback.autoSend,
-      agentAllowedCommands: fallback.agentAllowedCommands,
-      state: 'COMPLETED',
-      round: totalRounds,
-      maxRounds: hasRoundLimit(DEFAULT_MAX_ROUNDS)
-        ? Math.max(DEFAULT_MAX_ROUNDS, totalRounds + 30)
-        : DEFAULT_MAX_ROUNDS,
-      requestId: `r${totalRounds}`,
-      pendingOutboundText: null,
-      pendingNextRequestId: null,
-      pendingNextRound: null,
-      pendingApproval: null,
-      approvalQueueCount: 0,
-      activeJobId: null,
-      operations: [],
-      currentActivity: `已从当前页面同步 ${totalRounds} 轮历史对话`,
-      recentSummary: conciseSummary,
-      modifiedFiles: [],
-      testStatus: lastAssistant?.meta?.tests ?? 'not_run',
-      pauseReason: null,
-      routeMismatchPaused: false,
-      driftPaused: false,
-      platformBlockedPaused: false,
-      aiQuestion: null,
-      finalSummary: lastAssistant?.meta?.summary ?? null,
-      logs: [],
-      messages,
-      subagents: [],
-      backgroundJobs: [],
-      waitBaselineCount: assistantTurnCount,
-      waitBaselineKey: lastAssistantKey,
-      lastProcessedTurnSignature: null,
-      mergedSessionIds: [sessionId],
-      protocolBootstrapped: hasAnyGcbProtocol,
-      domSynthesized: true,
-      updatedAtMs: nowMs,
-    };
-
-    return { checkpoint: synthesized, changed: true };
-  }
-
-  // Case B: Existing IndexedDB checkpoint -> monotone anchor alignment (never delete stored messages!)
+  // Existing Workbench checkpoint -> monotone anchor alignment (never delete stored messages!)
   const cp = structuredClone(baseCp);
   const existing = cp.messages ?? [];
   let changed = false;
@@ -1230,6 +1162,7 @@ export function summarizeRecentSessions(
 ): SessionThreadSummary[] {
   const byKey = new Map<string, TaskCheckpoint[]>();
   for (const cp of checkpoints) {
+    if (isExternalNonWorkbenchCheckpoint(cp)) continue;
     const platform: WebModelPlatform = cp.platform ?? 'gemini';
     const convKey = cp.binding?.conversationKey;
     if (!convKey || convKey === 'conv:new') continue;

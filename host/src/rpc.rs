@@ -754,11 +754,11 @@ impl HostServer {
     fn describe_tools() -> Value {
         json!({
             "protocol": "GCB/1",
-            "maxCallsPerRound": 4,
+            "maxCallsPerRound": 8,
             "tools": [
                 { "name": "project_info", "mutating": false, "signature": "project_info()" },
-                { "name": "list_files", "mutating": false, "signature": "list_files(path='.', depth=2, limit=200, cursor?)" },
-                { "name": "search", "mutating": false, "signature": "search(query, mode='literal'|'regex'|'name', glob?, limit=50, cursor?)" },
+                { "name": "list_files", "mutating": false, "signature": "list_files(path='.', depth=3, limit=500, cursor?)" },
+                { "name": "search", "mutating": false, "signature": "search(query, mode='literal'|'regex'|'name', path?, glob?, contextLines=0, limit=100, cursor?)" },
                 { "name": "read_files", "mutating": false, "signature": "read_files(files:[{path, startLine?, endLine?}])" },
                 { "name": "edit_files", "mutating": true, "signature": "edit_files(edits:[{path, oldText, newText, expectedHash}])" },
                 { "name": "write_file", "mutating": true, "signature": "write_file(path, content, expectedHash?)" },
@@ -1049,13 +1049,23 @@ impl HostServer {
 
         let category = classify_tool(tool_name)?;
         match category {
-            ToolCategory::ReadSearch => match tool_name {
-                "project_info" => execute_project_info(&root, &project_name),
-                "list_files" => execute_list_files(&root, &args),
-                "search" => execute_search(&root, &args),
-                "read_files" => execute_read_files(&root, &args),
-                _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_name}'"))),
-            },
+            ToolCategory::ReadSearch => {
+                let tool_owned = tool_name.to_string();
+                let root_owned = root.clone();
+                let project_owned = project_name.clone();
+                let args_owned = args.clone();
+                tokio::task::spawn_blocking(move || match tool_owned.as_str() {
+                    "project_info" => execute_project_info(&root_owned, &project_owned),
+                    "list_files" => execute_list_files(&root_owned, &args_owned),
+                    "search" => execute_search(&root_owned, &args_owned),
+                    "read_files" => execute_read_files(&root_owned, &args_owned),
+                    _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_owned}'"))),
+                })
+                .await
+                .map_err(|e| {
+                    HostError::invalid_protocol(format!("Read/search worker task failed: {e}"))
+                })?
+            }
             ToolCategory::ExternalMcp => {
                 let (_desc, _trust, requires_approval) = self
                     .inner

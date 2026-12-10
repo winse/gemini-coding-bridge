@@ -15,8 +15,8 @@
  *   strictly within the configured retry budget without extending `maxRetries`.
  */
 
-import { ConversationSnapshot } from '../adapter/types';
-import { PLATFORM_BLOCK_KEYWORDS } from '../adapter/selectors';
+import { ConversationSnapshot } from '../adapter/common/types';
+import { PLATFORM_BLOCK_KEYWORDS } from '../adapter/common/dom';
 
 /** Default stream idle timeout (Codex `DEFAULT_STREAM_IDLE_TIMEOUT_MS`: 300s / 5 min). */
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
@@ -415,12 +415,14 @@ export function computeStreamActivityFingerprint(
     | 'gcbCodeBlocks'
     | 'streamingGcbRaw'
     | 'thinkingTextLength'
+    | 'thinkingStatus'
     | 'cloudToolBusy'
   >,
 ): string {
   const rawLen = snap.streamingGcbRaw?.length ?? 0;
   const gcbLen = snap.gcbCodeBlocks.reduce((acc, b) => acc + b.length, 0);
   const thoughtLen = snap.thinkingTextLength ?? 0;
+  const thoughtStatus = (snap.thinkingStatus ?? '').trim();
   const tail = snap.text.length > 0 ? snap.text.slice(-32) : '';
   return [
     snap.assistantTurnCount,
@@ -429,6 +431,7 @@ export function computeStreamActivityFingerprint(
     gcbLen,
     rawLen,
     thoughtLen,
+    thoughtStatus,
     snap.cloudToolBusy ? 1 : 0,
     tail,
   ].join('|');

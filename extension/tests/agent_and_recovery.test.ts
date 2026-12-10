@@ -7,7 +7,7 @@ import {
   ConversationSnapshot,
   PlatformAdapter,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
 import {
   HostHelloInfo,
@@ -18,7 +18,7 @@ import {
   ToolPreviewInfo,
   WorkspaceSummary,
 } from '../src/native/client';
-import { IndexedDbCheckpointStore } from '../src/storage/indexeddb';
+import { CheckpointStore, IndexedDbCheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 
 class MockPlatformAdapter implements PlatformAdapter {
   currentSnapshot: ConversationSnapshot = {
@@ -818,5 +818,118 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
     expect(capRuntime.getCheckpoint()?.state).toBe('PAUSED');
     expect(capRuntime.getCheckpoint()?.pauseReason).toContain('已达到最大轮次上限 (1 轮)');
     capRuntime.dispose();
+  });
+
+  it('auto-reconnects IndexedDbCheckpointStore when cached IDBDatabase is closing/closed and keeps stop() resilient', async () => {
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+
+    const makeCp = (sessionId: string, round: number): TaskCheckpoint => ({
+      sessionId,
+      projectName: 'demo-proj',
+      os: 'windows',
+      platform: 'aistudio',
+      binding: {
+        tabId: 12,
+        documentId: 'doc-12',
+        conversationKey: 'aistudio:prompt:p1',
+        route: '/prompts/p1',
+        workspaceId: 'ws-java',
+      },
+      mode: 'edit',
+      autoSend: true,
+      state: 'WAIT_AI',
+      round,
+      maxRounds: 0,
+      requestId: `r${round}`,
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      updatedAtMs: Date.now(),
+    });
+
+    await store.saveCheckpoint(makeCp('sess-idb-1', 1));
+
+    // Simulate Chromium closing the cached IDBDatabase handle right before a transaction
+    const cachedDb = (store as unknown as { activeDb: IDBDatabase | null }).activeDb;
+    expect(cachedDb).not.toBeNull();
+    cachedDb!.close();
+
+    // Even though the previous handle is closing/closed, saveCheckpoint and loadCheckpoint must recover transparently
+    await store.saveCheckpoint(makeCp('sess-idb-1', 2));
+    const reloaded = await store.loadCheckpoint('sess-idb-1');
+    expect(reloaded?.round).toBe(2);
+
+    // Simulate an explicit `onclose` event invalidating the active handle
+    const reopenedDb = (store as unknown as { activeDb: IDBDatabase | null }).activeDb;
+    expect(reopenedDb).not.toBeNull();
+    expect(reopenedDb).not.toBe(cachedDb);
+    reopenedDb!.onclose?.(new Event('close'));
+    const latest = await store.loadLatestCheckpoint();
+    expect(latest?.sessionId).toBe('sess-idb-1');
+    expect(latest?.round).toBe(2);
+
+    // Simulate `InvalidStateError` thrown directly by `db.transaction` (race before onclose fires)
+    const liveDb = (store as unknown as { activeDb: IDBDatabase | null }).activeDb!;
+    const origTx = liveDb.transaction.bind(liveDb);
+    let injectedOnce = false;
+    liveDb.transaction = ((...args: Parameters<IDBDatabase['transaction']>) => {
+      if (!injectedOnce) {
+        injectedOnce = true;
+        const err = new Error(
+          "Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.",
+        );
+        err.name = 'InvalidStateError';
+        throw err;
+      }
+      return origTx(...args);
+    }) as IDBDatabase['transaction'];
+
+    await store.saveCheckpoint(makeCp('sess-idb-1', 3));
+    expect((await store.loadCheckpoint('sess-idb-1'))?.round).toBe(3);
+
+    // Even if checkpoint persistence fails completely during stop(), runtime must finish stopping and transition to PAUSED
+    const failingStore: CheckpointStore = {
+      saveCheckpoint: async () => {
+        throw new Error('Simulated persistent IDB failure');
+      },
+      loadLatestCheckpoint: async () => null,
+      loadCheckpoint: async () => null,
+      clearAll: async () => undefined,
+    };
+    const host = new MockHostToolClient();
+    const adapter = new MockPlatformAdapter();
+    let allowSave = true;
+    const toggleStore: CheckpointStore = {
+      saveCheckpoint: async (cp, opts) => {
+        if (!allowSave) return failingStore.saveCheckpoint(cp, opts);
+        return store.saveCheckpoint(cp, opts);
+      },
+      loadLatestCheckpoint: () => store.loadLatestCheckpoint(),
+      loadCheckpoint: (id) => store.loadCheckpoint(id),
+      clearAll: () => store.clearAll(),
+    };
+    const runtime = new AgentRuntime(adapter, host, toggleStore);
+    await runtime.startTask({
+      tabId: 12,
+      workspaceId: 'ws-java',
+      userTask: 'test resilient stop',
+      mode: 'ask',
+      autoSend: true,
+    });
+    allowSave = false;
+    await expect(runtime.stop()).resolves.toBeUndefined();
+    expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    runtime.dispose();
   });
 });

@@ -5,8 +5,9 @@ import {
   ConversationTranscript,
   PlatformAdapter,
   SendReceipt,
-} from '../adapter/types';
-import { isSamePayloadText, normalizeComparablePayload } from '../adapter/sender';
+} from '../adapter/common/types';
+import { isSnapshotVisiblyEmpty } from '../adapter/common/display';
+import { isSamePayloadText, normalizeComparablePayload } from '../adapter/common/payload';
 import { ProjectFolderRef } from '../storage/projects';
 import { PermissionMode, ToolClient, ToolPreviewInfo } from '../native/client';
 import { extractCommandLineFromArgs, extractTargetPathsFromArgs } from '../activity/model';
@@ -64,6 +65,7 @@ import {
 } from '../storage/indexeddb';
 import {
   classifyDomUserTurn,
+  isExternalNonWorkbenchCheckpoint,
   mergeConversationCheckpoints,
   reconcileCheckpointWithDomTranscript,
 } from '../storage/history-sync';
@@ -300,6 +302,28 @@ export interface StartTaskInput {
 
 type StateListener = (checkpoint: TaskCheckpoint | null) => void;
 
+function compactTrackedResult(item: ToolResultItem): ToolResultItem {
+  return item.ok
+    ? { id: item.id, ok: true }
+    : { id: item.id, ok: false, ...(item.error ? { error: item.error } : {}) };
+}
+
+function buildCompactLogOutputPreview(toolName: string, data: Record<string, unknown>): string {
+  if (toolName === 'read_files' && Array.isArray(data.files)) {
+    const summaryFiles = (data.files as Array<Record<string, unknown>>).map((f) => ({
+      path: f.path,
+      ...(f.ok === false ? { ok: false, error: f.error } : {}),
+      ...(typeof f.startLine === 'number' ? { startLine: f.startLine } : {}),
+      ...(typeof f.endLine === 'number' ? { endLine: f.endLine } : {}),
+      ...(typeof f.totalLines === 'number' ? { totalLines: f.totalLines } : {}),
+      ...(typeof f.truncated === 'boolean' ? { truncated: f.truncated } : {}),
+      ...(typeof f.text === 'string' ? { chars: f.text.length } : {}),
+    }));
+    return JSON.stringify({ files: summaryFiles }, null, 2).slice(0, 6000);
+  }
+  return JSON.stringify(data, null, 2).slice(0, 6000);
+}
+
 function formatCompactionLabel(raw: unknown): string | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const comp = raw as { savedPercent?: number; rtkUsed?: boolean };
@@ -473,6 +497,7 @@ export class AgentRuntime {
   private lastAiActivityFingerprint: string | null = null;
   private sendInFlight = false;
   private pollCandidateSig: string | null = null;
+  private pollCandidateHits = 0;
   private readonly ignoredPreEditSignatures = new Set<string>();
   private approvalResolver: ((decision: 'allow_once' | 'reject') => void) | null = null;
   private pendingFileLockBatch: PendingFileLockBatchState | null = null;
@@ -801,10 +826,11 @@ export class AgentRuntime {
 
   async recover(): Promise<TaskCheckpoint | null> {
     const saved = await this.store.loadLatestCheckpoint();
-    if (!saved) return null;
+    if (!saved || isExternalNonWorkbenchCheckpoint(saved)) return null;
     this.current = saved;
     this.normalizeCheckpointRoundLimit(this.current);
     this.current.sendingOutbound = false;
+    this.current.streamingThought = null;
 
     if (this.current.subagents && this.current.subagents.length > 0) {
       const liveIds = new Set((this.orchestrator?.getSubagents() ?? []).map((s) => s.subagentId));
@@ -1080,6 +1106,7 @@ export class AgentRuntime {
       backgroundJobs: [],
       workerPoolStatus: this.orchestrator?.getPoolStatus(),
       streamingText: null,
+      streamingThought: null,
       streamingInFence: false,
       steeringQueue: [],
       followUpQueue: [],
@@ -2192,38 +2219,50 @@ export class AgentRuntime {
       (await this.store
         .loadCheckpointsForConversation?.(input.platform, input.conversationKey)
         .catch(() => [])) ?? [];
-    const stored = input.accountKey
-      ? storedRaw.filter((item) => !item.accountKey || item.accountKey === input.accountKey)
-      : storedRaw;
+    const stored = storedRaw.filter(
+      (item) =>
+        !isExternalNonWorkbenchCheckpoint(item) &&
+        (!input.accountKey || !item.accountKey || item.accountKey === input.accountKey),
+    );
 
+    const curValid = cur && !isExternalNonWorkbenchCheckpoint(cur) ? cur : null;
     const pool: TaskCheckpoint[] = [];
     let includedCur = false;
     let replacedLossyCur = false;
     for (const item of stored) {
       const curIsLossy = Boolean(
-        cur &&
+        curValid &&
           isSameConv &&
-          item.sessionId === cur.sessionId &&
-          (cur.logs?.length ?? 0) === 0 &&
+          item.sessionId === curValid.sessionId &&
+          (curValid.logs?.length ?? 0) === 0 &&
           (item.logs?.length ?? 0) > 0 &&
-          (cur.domSynthesized === true || (cur.round ?? 0) <= (item.round ?? 0)),
+          (curValid.domSynthesized === true || (curValid.round ?? 0) <= (item.round ?? 0)),
       );
-      if (cur && isSameConv && item.sessionId === cur.sessionId && !curIsLossy) {
-        pool.push(cur);
+      if (curValid && isSameConv && item.sessionId === curValid.sessionId && !curIsLossy) {
+        pool.push(curValid);
         includedCur = true;
       } else {
         if (curIsLossy) replacedLossyCur = true;
         pool.push(item);
       }
     }
-    if (cur && isSameConv && !includedCur && !replacedLossyCur) {
-      pool.push(cur);
+    if (curValid && isSameConv && !includedCur && !replacedLossyCur) {
+      pool.push(curValid);
     }
 
     const merged = mergeConversationCheckpoints(pool);
     const baseCp = merged?.checkpoint ?? null;
+    if (!baseCp) {
+      // External / non-Workbench conversation: never synthesize or import a checkpoint from DOM.
+      if (cur && (!isSameConv || isExternalNonWorkbenchCheckpoint(cur))) {
+        this.current = null;
+        this.needsHostRebind = false;
+        this.emit();
+      }
+      return null;
+    }
     const mergeChanged = Boolean(merged?.changed);
-    const preserveRuntimeMeta = Boolean(baseCp && baseCp.state === 'PAUSED');
+    const preserveRuntimeMeta = Boolean(baseCp.state === 'PAUSED');
 
     const matchingTranscript =
       input.transcript && input.transcript.conversationKey === input.conversationKey
@@ -3280,7 +3319,9 @@ export class AgentRuntime {
 
     if (this.current) {
       this.current.state = 'STOPPING';
-      await this.persistAndEmit();
+      await this.persistAndEmit().catch(() => {
+        this.emit();
+      });
 
       if (this.current.activeJobId) {
         const jobTarget = this.activeJobTarget;
@@ -3309,7 +3350,9 @@ export class AgentRuntime {
       this.current.state = 'PAUSED';
       this.current.pauseReason = '任务已停止，子代理、本地子进程与临时授权已回收';
       this.appendLog('info', '停止任务，已清理会话授权、子代理与运行中进程');
-      await this.persistAndEmit();
+      await this.persistAndEmit().catch(() => {
+        this.emit();
+      });
     }
   }
 
@@ -3858,6 +3901,26 @@ export class AgentRuntime {
         return;
       }
       this.maybeClearIgnoredPreEditSignatures(event.snapshot, cp);
+      const nextPendingThought =
+        event.snapshot.pendingAssistantTurn && event.snapshot.generating
+          ? (event.snapshot.thinkingStatus ?? '').trim() || null
+          : null;
+      if (nextPendingThought) {
+        this.noteAiStreamActivity(event.snapshot);
+        if (
+          (cp.streamingThought ?? null) !== nextPendingThought ||
+          cp.streamingText !== null ||
+          Boolean(cp.streamingInFence) ||
+          cp.streamingPreview !== null
+        ) {
+          cp.streamingText = null;
+          cp.streamingThought = nextPendingThought;
+          cp.streamingInFence = false;
+          cp.streamingPreview = null;
+          this.emit();
+        }
+        return;
+      }
       if (this.isStaleHistoricalSnapshot(event.snapshot, cp)) {
         return;
       }
@@ -3873,12 +3936,30 @@ export class AgentRuntime {
         return;
       }
       this.noteAiStreamActivity(event.snapshot);
-      const filtered = filterStreamingGcbFence(event.snapshot.displayProse ?? event.snapshot.text);
-      const rawFrag = event.snapshot.streamingGcbRaw || filtered.rawGcbFragment || '';
-      cp.streamingText = filtered.visibleProse || null;
-      cp.streamingInFence = Boolean(event.snapshot.streamingGcbBlock || filtered.inGcbFence);
-      cp.streamingPreview = rawFrag ? (extractStreamingGcbPreview(rawFrag) ?? null) : null;
-      this.emit();
+      const hasContentOrFence =
+        event.snapshot.text.length > 0 || Boolean(event.snapshot.streamingGcbBlock);
+      const filtered = hasContentOrFence
+        ? filterStreamingGcbFence(event.snapshot.displayProse ?? event.snapshot.text)
+        : null;
+      const rawFrag = event.snapshot.streamingGcbRaw || filtered?.rawGcbFragment || '';
+      const nextStreaming = filtered?.visibleProse || null;
+      const nextThought = (event.snapshot.thinkingStatus ?? '').trim() || null;
+      const nextInFence = Boolean(event.snapshot.streamingGcbBlock || filtered?.inGcbFence);
+      const nextPreview = rawFrag ? (extractStreamingGcbPreview(rawFrag) ?? null) : null;
+      const previewChanged =
+        JSON.stringify(cp.streamingPreview ?? null) !== JSON.stringify(nextPreview);
+      if (
+        cp.streamingText !== nextStreaming ||
+        (cp.streamingThought ?? null) !== nextThought ||
+        Boolean(cp.streamingInFence) !== nextInFence ||
+        previewChanged
+      ) {
+        cp.streamingText = nextStreaming;
+        cp.streamingThought = nextThought;
+        cp.streamingInFence = nextInFence;
+        cp.streamingPreview = nextPreview;
+        this.emit();
+      }
       return;
     }
 
@@ -3888,6 +3969,14 @@ export class AgentRuntime {
       if (
         event.snapshot.documentId !== cp.binding.documentId ||
         event.snapshot.conversationKey !== cp.binding.conversationKey
+      ) {
+        return;
+      }
+
+      if (
+        event.snapshot.gcbCodeBlocks.length === 0 &&
+        event.snapshot.error &&
+        classifySnapshotError(event.snapshot)
       ) {
         return;
       }
@@ -3925,11 +4014,12 @@ export class AgentRuntime {
     cp.state = 'PARSE';
     cp.phaseStartedAtMs = Date.now();
     cp.streamingText = null;
+    cp.streamingThought = null;
     cp.streamingInFence = false;
     cp.streamingPreview = null;
     cp.nativeConfirmationPending = null;
     cp.currentActivity = '已收到模型完整回复，正在解析工具调用指令...';
-    await this.persistAndEmit();
+    this.emit();
 
     const expectedIdentity = {
       session: cp.sessionId,
@@ -4502,6 +4592,7 @@ export class AgentRuntime {
     const sequentialCalls = calls.filter((c) => !isReadOnlyCall(c));
     const nextPendingSeq = sequentialCalls.find((c) => !resultsById.has(c.id));
 
+    const isPureReadBatch = readCalls.length > 0 && sequentialCalls.length === 0;
     cp.state = 'EXECUTE';
     cp.phaseStartedAtMs = Date.now();
     cp.currentActivity = readCalls[0]
@@ -4509,9 +4600,13 @@ export class AgentRuntime {
       : nextPendingSeq
         ? describeToolCallActivity(nextPendingSeq)
         : '正在执行本地工具...';
-    await this.persistAndEmit();
+    if (isPureReadBatch) {
+      this.emit();
+    } else {
+      await this.persistAndEmit();
+    }
 
-    // 1. Run read-only calls with bounded concurrency (max 2)
+    // 1. Run read-only calls with bounded concurrency (up to READ_ONLY_CONCURRENCY=8 in parallel)
     for (let i = 0; i < readCalls.length; i += READ_ONLY_CONCURRENCY) {
       if (this.stopRequested) return;
       const chunk = readCalls.slice(i, i + READ_ONLY_CONCURRENCY);
@@ -4528,7 +4623,7 @@ export class AgentRuntime {
           cp.operations.push(tracked);
           const item = await this.invokeSingleCall(call, opId, undefined);
           tracked.status = item.ok ? 'SUCCEEDED' : 'FAILED';
-          tracked.result = item;
+          tracked.result = compactTrackedResult(item);
           resultsById.set(call.id, item);
           if (item.ok) {
             if (call.name === 'read_files' && Array.isArray((item.data as { files?: unknown[] })?.files)) {
@@ -4545,7 +4640,11 @@ export class AgentRuntime {
           }
         }),
       );
-      await this.persistAndEmit();
+      if (i + READ_ONLY_CONCURRENCY < readCalls.length) {
+        this.emit();
+      } else if (!isPureReadBatch) {
+        await this.persistAndEmit();
+      }
     }
 
     // 2. Run orchestration, mutating, and job-control calls sequentially in declared order
@@ -4887,7 +4986,7 @@ export class AgentRuntime {
         : resultItem.error?.code === 'UNKNOWN_OUTCOME'
           ? 'UNKNOWN'
           : 'FAILED';
-      tracked.result = resultItem;
+      tracked.result = compactTrackedResult(resultItem);
       resultsById.set(call.id, resultItem);
 
       if (resultItem.ok && resultItem.data) {
@@ -5670,7 +5769,7 @@ export class AgentRuntime {
         data = cleaned;
       }
 
-      const rawOutputJson = JSON.stringify(data, null, 2).slice(0, 6000);
+      const rawOutputJson = buildCompactLogOutputPreview(call.name, data);
       const isCmdFailed = exitCode !== null && exitCode !== 0;
 
       this.appendLog(
@@ -5765,10 +5864,10 @@ export class AgentRuntime {
       });
 
       if (typeof polled.stdout === 'string' && polled.stdout.length > 0) {
-        outChunks = (outChunks + polled.stdout).slice(-6144);
+        outChunks = (outChunks + polled.stdout).slice(-32_768);
       }
       if (typeof polled.stderr === 'string' && polled.stderr.length > 0) {
-        errChunks = (errChunks + polled.stderr).slice(-6144);
+        errChunks = (errChunks + polled.stderr).slice(-32_768);
       }
       outCursor = Number(polled.stdoutCursor ?? outCursor);
       errCursor = Number(polled.stderrCursor ?? errCursor);
@@ -5818,6 +5917,7 @@ export class AgentRuntime {
       results,
       nextRequest,
       nextRound,
+      platform: cp.platform,
     });
 
     let outbound = encoded.formattedMessage;
@@ -5964,10 +6064,11 @@ export class AgentRuntime {
   }
 
   private clearStreamingPreview(cp: TaskCheckpoint): boolean {
-    if (!cp.streamingText && !cp.streamingInFence && !cp.streamingPreview) {
+    if (!cp.streamingText && !cp.streamingThought && !cp.streamingInFence && !cp.streamingPreview) {
       return false;
     }
     cp.streamingText = null;
+    cp.streamingThought = null;
     cp.streamingInFence = false;
     cp.streamingPreview = null;
     return true;
@@ -6155,7 +6256,13 @@ export class AgentRuntime {
     if (this.isStaleHistoricalSnapshot(snap, cp)) {
       return false;
     }
-    if (filterStreamingGcbFence(snap.text).inGcbFence && snap.gcbCodeBlocks.length === 0) {
+    if (
+      (snap.streamingGcbBlock || filterStreamingGcbFence(snap.text).inGcbFence) &&
+      snap.gcbCodeBlocks.length === 0
+    ) {
+      return false;
+    }
+    if (snap.gcbCodeBlocks.length === 0 && snap.error && classifySnapshotError(snap)) {
       return false;
     }
     if (this.hasMatchingGcbEnvelope(snap, cp)) {
@@ -6263,6 +6370,7 @@ export class AgentRuntime {
 
       if (snap.nativeConfirmationPending) {
         this.pollCandidateSig = null;
+        this.pollCandidateHits = 0;
         this.transientErrorPollHits = 0;
         this.refreshAiIdleDeadline();
         if (cp.nativeConfirmationPending !== snap.nativeConfirmationPending) {
@@ -6280,9 +6388,28 @@ export class AgentRuntime {
 
       if (snap.generating || snap.cloudToolBusy) {
         this.pollCandidateSig = null;
+        this.pollCandidateHits = 0;
         this.unsentDraftPollHits = 0;
         this.transientErrorPollHits = 0;
-        if (!this.isStaleHistoricalSnapshot(snap, cp)) {
+        const pendingThought =
+          snap.pendingAssistantTurn && snap.generating
+            ? (snap.thinkingStatus ?? '').trim() || null
+            : null;
+        if (pendingThought) {
+          this.noteAiStreamActivity(snap);
+          if (
+            (cp.streamingThought ?? null) !== pendingThought ||
+            cp.streamingText !== null ||
+            Boolean(cp.streamingInFence) ||
+            cp.streamingPreview !== null
+          ) {
+            cp.streamingText = null;
+            cp.streamingThought = pendingThought;
+            cp.streamingInFence = false;
+            cp.streamingPreview = null;
+            this.emit();
+          }
+        } else if (!this.isStaleHistoricalSnapshot(snap, cp)) {
           const baseCount = cp.waitBaselineCount ?? 0;
           const baseKey = cp.waitBaselineKey ?? null;
           const hasNew =
@@ -6292,23 +6419,29 @@ export class AgentRuntime {
               snap.assistantMessageKey !== baseKey &&
               snap.assistantTurnCount >= Math.max(1, baseCount));
           if (hasNew) {
-            // Reset idle watchdog whenever text, GCB fence, or model-thoughts length genuinely advances!
+            // Reset idle watchdog whenever text, GCB fence, or model-thoughts length/status genuinely advances!
             this.noteAiStreamActivity(snap);
           }
-          if (hasNew && snap.text.length > 0) {
-            const filtered = filterStreamingGcbFence(snap.displayProse ?? snap.text);
-            const nextStreaming = filtered.visibleProse || null;
-            const nextInFence = Boolean(snap.streamingGcbBlock || filtered.inGcbFence);
-            const rawFrag = snap.streamingGcbRaw || filtered.rawGcbFragment || '';
+          const nextThought = (snap.thinkingStatus ?? '').trim() || null;
+          const hasContentOrFence = snap.text.length > 0 || Boolean(snap.streamingGcbBlock);
+          if (hasNew && (hasContentOrFence || nextThought)) {
+            const filtered = hasContentOrFence
+              ? filterStreamingGcbFence(snap.displayProse ?? snap.text)
+              : null;
+            const nextStreaming = filtered?.visibleProse || null;
+            const nextInFence = Boolean(snap.streamingGcbBlock || filtered?.inGcbFence);
+            const rawFrag = snap.streamingGcbRaw || filtered?.rawGcbFragment || '';
             const nextPreview = rawFrag ? (extractStreamingGcbPreview(rawFrag) ?? null) : null;
             const previewChanged =
               JSON.stringify(cp.streamingPreview ?? null) !== JSON.stringify(nextPreview);
             if (
               cp.streamingText !== nextStreaming ||
-              cp.streamingInFence !== nextInFence ||
+              (cp.streamingThought ?? null) !== nextThought ||
+              Boolean(cp.streamingInFence) !== nextInFence ||
               previewChanged
             ) {
               cp.streamingText = nextStreaming;
+              cp.streamingThought = nextThought;
               cp.streamingInFence = nextInFence;
               cp.streamingPreview = nextPreview;
               this.emit();
@@ -6334,6 +6467,7 @@ export class AgentRuntime {
         })
       ) {
         this.pollCandidateSig = null;
+        this.pollCandidateHits = 0;
         this.unsentDraftPollHits += 1;
         if (this.unsentDraftPollHits >= 2) {
           cp.pendingOutboundText = snap.draft;
@@ -6353,6 +6487,7 @@ export class AgentRuntime {
 
       if (!this.isNewCompletedSnapshot(snap, cp)) {
         this.pollCandidateSig = null;
+        this.pollCandidateHits = 0;
         if (this.clearStreamingPreview(cp)) {
           this.emit();
         }
@@ -6383,17 +6518,31 @@ export class AgentRuntime {
       this.transientErrorPollHits = 0;
 
       const sig = this.computeTurnSignature(snap);
-      if (this.pollCandidateSig === sig) {
-        cp.lastProcessedTurnSignature = sig;
-        this.clearAiTimer();
-        await this.processCompletedTurn(
-          snap.text,
-          snap.assistantMessageKey,
-          snap.gcbCodeBlocks,
-          snap.displayProse,
-        );
+      const pollSig = `${sig}|th=${snap.thinkingTextLength ?? 0}|gcb=${snap.gcbCodeBlocks.length}`;
+      const requiredPollHits =
+        cp.platform === 'aistudio' && snap.gcbCodeBlocks.length === 0
+          ? isSnapshotVisiblyEmpty(snap)
+            ? 4
+            : 3
+          : 2;
+
+      if (this.pollCandidateSig === pollSig) {
+        this.pollCandidateHits += 1;
+        if (this.pollCandidateHits >= requiredPollHits) {
+          this.pollCandidateSig = null;
+          this.pollCandidateHits = 0;
+          cp.lastProcessedTurnSignature = sig;
+          this.clearAiTimer();
+          await this.processCompletedTurn(
+            snap.text,
+            snap.assistantMessageKey,
+            snap.gcbCodeBlocks,
+            snap.displayProse,
+          );
+        }
       } else {
-        this.pollCandidateSig = sig;
+        this.pollCandidateSig = pollSig;
+        this.pollCandidateHits = 1;
       }
     } finally {
       this.aiPollInFlight = false;
@@ -6929,6 +7078,7 @@ export class AgentRuntime {
   private armAiTimeout(initialSnap?: ConversationSnapshot): void {
     this.clearAiTimer();
     this.pollCandidateSig = null;
+    this.pollCandidateHits = 0;
     this.lastAiActivityAtMs = Date.now();
     this.lastAiActivityFingerprint = initialSnap
       ? computeStreamActivityFingerprint(initialSnap)
@@ -6967,6 +7117,7 @@ export class AgentRuntime {
       this.aiPollTimer = null;
     }
     this.pollCandidateSig = null;
+    this.pollCandidateHits = 0;
     this.unsentDraftPollHits = 0;
     this.transientErrorPollHits = 0;
     this.lastAiActivityAtMs = 0;
@@ -6977,6 +7128,7 @@ export class AgentRuntime {
     this.clearAiTimer();
     if (!this.current) return;
     this.current.streamingText = null;
+    this.current.streamingThought = null;
     this.current.streamingInFence = false;
     this.current.streamingPreview = null;
     this.current.sendingOutbound = false;
@@ -6992,6 +7144,7 @@ export class AgentRuntime {
     this.clearAiTimer();
     if (!this.current) return;
     this.current.streamingText = null;
+    this.current.streamingThought = null;
     this.current.streamingInFence = false;
     this.current.streamingPreview = null;
     this.current.sendingOutbound = false;

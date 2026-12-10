@@ -7,7 +7,7 @@ import {
   normalizeModelPickerHierarchy,
   resolveModelDisplayLabel,
   splitModelDisplayLabel,
-} from '../adapter/model-picker';
+} from '../adapter/common/model-picker';
 import { ModelPickerOptionInfo, ModelPickerSnapshot } from '../runtime-messages';
 import { PersistedModelSelection } from '../storage/preferences';
 
@@ -24,6 +24,7 @@ export interface WorkbenchModelPickerController {
 export interface WorkbenchModelPickerOptions {
   initialSelection?: PersistedModelSelection | null;
   initialOptions?: ModelPickerOptionInfo[];
+  initialReadOnly?: boolean;
 }
 
 export interface WorkbenchModelPickerHandle {
@@ -33,6 +34,7 @@ export interface WorkbenchModelPickerHandle {
     selection?: PersistedModelSelection | null;
     options?: ModelPickerOptionInfo[];
     restoreOnNextSync?: boolean;
+    readOnly?: boolean;
   }): void;
   flushPendingSelection(): void;
   dispose(): void;
@@ -167,19 +169,24 @@ export function mountWorkbenchModelPicker(
   doc: Document = document,
   options: WorkbenchModelPickerOptions = {},
 ): WorkbenchModelPickerHandle {
+  let readOnlyMode = Boolean(options.initialReadOnly);
   let snapshot: ModelPickerSnapshot = {
-    currentLabel: options.initialSelection?.currentLabel ?? null,
-    options: options.initialOptions
+    currentLabel: readOnlyMode ? null : (options.initialSelection?.currentLabel ?? null),
+    options: !readOnlyMode && options.initialOptions
       ? normalizeModelPickerHierarchy(
           options.initialOptions,
           options.initialSelection?.currentLabel ?? null,
           { syncSelectionFromLabel: Boolean(options.initialSelection?.currentLabel) },
         )
       : [],
+    ...(readOnlyMode ? { readOnly: true } : {}),
   };
-  let desiredSelection: PersistedModelSelection | null = options.initialSelection ?? null;
+  let desiredSelection: PersistedModelSelection | null = readOnlyMode
+    ? null
+    : (options.initialSelection ?? null);
   let pendingSelection: PersistedModelSelection | null = null;
-  let needsInitialRestore = Boolean(options.initialSelection);
+  let needsInitialRestore = !readOnlyMode && Boolean(options.initialSelection);
+  const isReadOnly = (): boolean => readOnlyMode || Boolean(snapshot.readOnly);
   let menuOpen = false;
   let openSubmenuGroup: string | null = null;
   let loading = false;
@@ -752,6 +759,10 @@ export function mountWorkbenchModelPicker(
 
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (isReadOnly()) {
+        closePopover();
+        return;
+      }
       if (menuOpen) {
         closePopover();
         return;
@@ -770,6 +781,22 @@ export function mountWorkbenchModelPicker(
         .fetchModelPicker(true)
         .then((fresh) => {
           if (fresh) {
+            if (fresh.readOnly || readOnlyMode) {
+              closePopover();
+              snapshot = {
+                currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
+                options: [],
+                readOnly: true,
+                ...(fresh.currentLabel
+                  ? fresh.modelId
+                    ? { modelId: fresh.modelId }
+                    : {}
+                  : snapshot.modelId
+                    ? { modelId: snapshot.modelId }
+                    : {}),
+              };
+              return;
+            }
             mergeSnapshot(fresh, {
               preserveCurrentLabel: Boolean(pendingSelection || needsInitialRestore),
             });
@@ -780,7 +807,7 @@ export function mountWorkbenchModelPicker(
           loading = false;
           syncButtonDom();
           const liveBtn = getLiveModelButton();
-          if (menuOpen && liveBtn) {
+          if (menuOpen && liveBtn && !isReadOnly()) {
             renderPopover(liveBtn);
           }
         });
@@ -789,25 +816,39 @@ export function mountWorkbenchModelPicker(
     return btn;
   }
 
+  let cachedModelBtn: HTMLButtonElement | null = null;
+
   function syncButtonDom(): void {
     const compRight = root.querySelector<HTMLElement>('.wb-composer-right');
-    if (!compRight) return;
+    if (!compRight) {
+      cachedModelBtn = null;
+      return;
+    }
 
     let btn = compRight.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
     if (!btn) {
       btn = createModelButton();
       compRight.prepend(btn);
     }
+    cachedModelBtn = btn;
 
+    const readonly = isReadOnly();
     const labelSpan = btn.querySelector<HTMLElement>('.wb-composer-model-label');
-    const nextLabel = snapshot.currentLabel || desiredSelection?.currentLabel || '模型';
-    const activeSubLabel =
-      snapshot.options.find((o) => Boolean(o.submenuParent) && o.selected)?.label ??
-      desiredSelection?.submenuLabel;
-    const parts = resolveModelDisplayLabel(nextLabel, snapshot.options, activeSubLabel);
+    const nextLabel = readonly
+      ? snapshot.currentLabel || '未检测到模型'
+      : snapshot.currentLabel || desiredSelection?.currentLabel || '模型';
+    const activeSubLabel = readonly
+      ? undefined
+      : (snapshot.options.find((o) => Boolean(o.submenuParent) && o.selected)?.label ??
+        desiredSelection?.submenuLabel);
+    const parts = resolveModelDisplayLabel(
+      nextLabel,
+      readonly ? [] : snapshot.options,
+      activeSubLabel,
+    );
     const displayName = parts.modelName || nextLabel;
-    const displayLevel = parts.thinkingLevel;
-    const renderKey = `${displayName}\u0000${displayLevel ?? ''}`;
+    const displayLevel = readonly && !snapshot.currentLabel ? null : parts.thinkingLevel;
+    const renderKey = `${readonly ? 'ro' : 'rw'}\u0000${displayName}\u0000${displayLevel ?? ''}`;
     if (labelSpan && labelSpan.dataset.renderedKey !== renderKey) {
       labelSpan.dataset.renderedKey = renderKey;
       labelSpan.textContent = '';
@@ -824,6 +865,20 @@ export function mountWorkbenchModelPicker(
       }
     }
     btn.classList.toggle('has-thinking-level', Boolean(displayLevel));
+    btn.classList.toggle('is-readonly', readonly);
+    if (readonly) {
+      btn.dataset.readonly = 'true';
+      btn.setAttribute('aria-disabled', 'true');
+      btn.removeAttribute('aria-expanded');
+      btn.classList.remove('gcb-ux-pending', 'has-pending-model');
+      const fullDisplay = formatModelDisplayLabel({ modelName: displayName, thinkingLevel: displayLevel }) || displayName;
+      btn.title = snapshot.currentLabel
+        ? `当前模型：${fullDisplay}${snapshot.modelId ? ` (${snapshot.modelId})` : ''} · 从 AI Studio 面板读取，暂不支持在此修改`
+        : '暂未检测到 AI Studio Run settings 面板中的模型配置（暂不支持在此修改）';
+      return;
+    }
+    delete btn.dataset.readonly;
+    btn.removeAttribute('aria-disabled');
     btn.classList.toggle('gcb-ux-pending', selecting || applyingPending);
     btn.classList.toggle('has-pending-model', Boolean(pendingSelection));
     const pendingDisplay = pendingSelection
@@ -864,6 +919,9 @@ export function mountWorkbenchModelPicker(
   };
 
   const observer = new MutationObserver(() => {
+    if (cachedModelBtn && cachedModelBtn.isConnected && root.contains(cachedModelBtn)) {
+      return;
+    }
     if (!getLiveModelButton()) {
       syncButtonDom();
     }
@@ -876,6 +934,26 @@ export function mountWorkbenchModelPicker(
 
   return {
     updateSnapshot(next: ModelPickerSnapshot) {
+      if (readOnlyMode || next.readOnly) {
+        closePopover();
+        pendingSelection = null;
+        needsInitialRestore = false;
+        desiredSelection = null;
+        snapshot = {
+          currentLabel: next.currentLabel ?? snapshot.currentLabel,
+          options: [],
+          readOnly: true,
+          ...(next.currentLabel
+            ? next.modelId
+              ? { modelId: next.modelId }
+              : {}
+            : snapshot.modelId
+              ? { modelId: snapshot.modelId }
+              : {}),
+        };
+        syncButtonDom();
+        return;
+      }
       if (selecting || applyingPending) {
         if (next.options.length > 0) {
           mergeSnapshot(next, { preserveCurrentLabel: true });
@@ -947,6 +1025,31 @@ export function mountWorkbenchModelPicker(
       }
     },
     refreshNow(refreshOpts?: { restoreSaved?: boolean }) {
+      if (isReadOnly()) {
+        closePopover();
+        pendingSelection = null;
+        needsInitialRestore = false;
+        void controller
+          .fetchModelPicker(false)
+          .then((fresh) => {
+            if (!fresh) return;
+            snapshot = {
+              currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
+              options: [],
+              readOnly: true,
+              ...(fresh.currentLabel
+                ? fresh.modelId
+                  ? { modelId: fresh.modelId }
+                  : {}
+                : snapshot.modelId
+                  ? { modelId: snapshot.modelId }
+                  : {}),
+            };
+            syncButtonDom();
+          })
+          .catch(() => undefined);
+        return;
+      }
       if (refreshOpts?.restoreSaved && desiredSelection) {
         needsInitialRestore = true;
       }
@@ -955,6 +1058,26 @@ export function mountWorkbenchModelPicker(
         .fetchModelPicker(shouldInspectMenu)
         .then((fresh) => {
           if (!fresh) return;
+          if (fresh.readOnly || readOnlyMode) {
+            closePopover();
+            pendingSelection = null;
+            needsInitialRestore = false;
+            desiredSelection = null;
+            snapshot = {
+              currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
+              options: [],
+              readOnly: true,
+              ...(fresh.currentLabel
+                ? fresh.modelId
+                  ? { modelId: fresh.modelId }
+                  : {}
+                : snapshot.modelId
+                  ? { modelId: snapshot.modelId }
+                  : {}),
+            };
+            syncButtonDom();
+            return;
+          }
           const optsForMatch = fresh.options.length > 0 ? fresh.options : snapshot.options;
           const trustFreshOpts = fresh.options.length > 0;
           if (pendingSelection) {
@@ -1005,6 +1128,28 @@ export function mountWorkbenchModelPicker(
         .catch(() => undefined);
     },
     setPersistedContext(ctx) {
+      const prevReadOnly = readOnlyMode;
+      if (ctx.readOnly !== undefined) {
+        readOnlyMode = Boolean(ctx.readOnly);
+      }
+      if (readOnlyMode) {
+        closePopover();
+        desiredSelection = null;
+        pendingSelection = null;
+        needsInitialRestore = false;
+        hasFetchedFullMenu = false;
+        if (!prevReadOnly || ctx.selection === null) {
+          snapshot = { currentLabel: null, options: [], readOnly: true };
+        } else {
+          snapshot = { ...snapshot, options: [], readOnly: true };
+        }
+        syncButtonDom();
+        return;
+      }
+      if (prevReadOnly) {
+        hasFetchedFullMenu = false;
+        snapshot = { currentLabel: null, options: [] };
+      }
       const hasIncomingSelection = ctx.selection !== undefined;
       if (ctx.options && ctx.options.length > 0 && !hasFetchedFullMenu) {
         snapshot = {
@@ -1032,6 +1177,7 @@ export function mountWorkbenchModelPicker(
       }
     },
     flushPendingSelection() {
+      if (isReadOnly()) return;
       flushPendingSelectionInternal();
     },
     dispose() {

@@ -24,10 +24,63 @@ export interface WorkbenchComposerImagesHandle {
 
 const DEFAULT_MAX_IMAGES = 6;
 const DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB per image
+const SENT_IMAGES_CACHE_KEY = 'gcb:wb-sent-images-v1';
+const MAX_CACHED_PROMPTS = 10;
+const MAX_CACHED_TOTAL_CHARS = 3 * 1024 * 1024;
 export const IMAGE_ONLY_FALLBACK_PROMPT = '请查看附带的图片。';
 
 function normalizePromptKey(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
+}
+
+function normalizePromptCompactKey(text: string): string {
+  return text.replace(/\s+/g, '').trim();
+}
+
+function loadCachedSentImages(): Map<string, ComposerImageAttachment[]> {
+  const map = new Map<string, ComposerImageAttachment[]>();
+  try {
+    const raw =
+      typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SENT_IMAGES_CACHE_KEY) : null;
+    if (!raw) return map;
+    const parsed = JSON.parse(raw) as Array<{ key?: unknown; images?: unknown }>;
+    if (!Array.isArray(parsed)) return map;
+    for (const item of parsed) {
+      if (typeof item?.key !== 'string' || !Array.isArray(item.images)) continue;
+      const valid = item.images.filter(
+        (img): img is ComposerImageAttachment =>
+          Boolean(
+            img &&
+              typeof img === 'object' &&
+              typeof (img as ComposerImageAttachment).dataUrl === 'string',
+          ),
+      );
+      if (valid.length > 0) map.set(item.key, valid);
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return map;
+}
+
+function saveCachedSentImages(map: Map<string, ComposerImageAttachment[]>): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    const entries = Array.from(map.entries()).slice(-MAX_CACHED_PROMPTS);
+    const kept: Array<{ key: string; images: ComposerImageAttachment[] }> = [];
+    let totalChars = 0;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const [key, imgs] = entries[i]!;
+      const size =
+        key.length + imgs.reduce((sum, img) => sum + img.dataUrl.length + img.name.length, 0);
+      if (totalChars + size > MAX_CACHED_TOTAL_CHARS && kept.length > 0) break;
+      totalChars += size;
+      kept.unshift({ key, images: imgs });
+    }
+    sessionStorage.setItem(SENT_IMAGES_CACHE_KEY, JSON.stringify(kept));
+  } catch {
+    // Ignore quota or storage errors
+  }
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -98,8 +151,25 @@ export function mountWorkbenchComposerImages(
   let lightboxEl: HTMLDivElement | null = null;
   let hiddenInputEl: HTMLInputElement | null = null;
   // Remember recently sent images keyed by normalized prompt text so user bubbles display them
-  const sentImagesByPrompt = new Map<string, ComposerImageAttachment[]>();
+  const sentImagesByPrompt = loadCachedSentImages();
   const prewarmStateById = new Map<string, { state: ComposerImagePrewarmState; detail?: string }>();
+
+  function findSentImagesForPrompt(rawText: string | null | undefined): ComposerImageAttachment[] | undefined {
+    if (!rawText) return undefined;
+    const key = normalizePromptKey(rawText);
+    if (key) {
+      const exact = sentImagesByPrompt.get(key);
+      if (exact && exact.length > 0) return exact;
+    }
+    const compact = normalizePromptCompactKey(rawText);
+    if (!compact) return undefined;
+    for (const [storedKey, imgs] of sentImagesByPrompt.entries()) {
+      if (imgs.length > 0 && normalizePromptCompactKey(storedKey) === compact) {
+        return imgs;
+      }
+    }
+    return undefined;
+  }
 
   function applyStatusBadge(
     badge: HTMLElement,
@@ -202,26 +272,38 @@ export function mountWorkbenchComposerImages(
     return images.map((i) => i.id).join(',');
   }
 
+  let cachedAddImageBtn: HTMLElement | null = null;
+  let cachedImageStripEl: HTMLElement | null = null;
+  let sentImagesVersion = 0;
+  const checkedBubbleVersion = new WeakMap<HTMLElement, number>();
+
   function syncComposerDom(): void {
     const comp = root.querySelector<HTMLElement>('.wb-composer');
     const compLeft = comp?.querySelector<HTMLElement>('.wb-composer-left') ?? null;
-    if (!comp || !compLeft) return;
+    if (!comp || !compLeft) {
+      cachedAddImageBtn = null;
+      cachedImageStripEl = null;
+      return;
+    }
 
     // 1. Ensure "+ 图片" button exists in .wb-composer-left
-    if (!compLeft.querySelector('[data-testid="wb-composer-add-image"]')) {
-      const addBtn = doc.createElement('button');
-      addBtn.type = 'button';
-      addBtn.className = 'wb-btn wb-btn-ghost wb-composer-add-img-btn';
-      addBtn.dataset.testid = 'wb-composer-add-image';
-      addBtn.title = '添加图片（也支持直接粘贴截图或拖拽图片到输入框）';
+    let addBtn = compLeft.querySelector<HTMLElement>('[data-testid="wb-composer-add-image"]');
+    if (!addBtn) {
+      const nextBtn = doc.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.className = 'wb-btn wb-btn-ghost wb-composer-add-img-btn';
+      nextBtn.dataset.testid = 'wb-composer-add-image';
+      nextBtn.title = '添加图片（也支持直接粘贴截图或拖拽图片到输入框）';
       const label = doc.createElement('span');
       label.textContent = '图片';
-      addBtn.append(createImageIconSvg(doc), label);
-      addBtn.addEventListener('click', () => {
+      nextBtn.append(createImageIconSvg(doc), label);
+      nextBtn.addEventListener('click', () => {
         ensureHiddenFileInput().click();
       });
-      compLeft.appendChild(addBtn);
+      compLeft.appendChild(nextBtn);
+      addBtn = nextBtn;
     }
+    cachedAddImageBtn = addBtn;
 
     // 2. Ensure thumbnail strip matches current images state
     const notifyImageCount = () => {
@@ -244,11 +326,13 @@ export function mountWorkbenchComposerImages(
       if (existingStrip) {
         existingStrip.remove();
       }
+      cachedImageStripEl = null;
       notifyImageCount();
       return;
     }
 
     if (existingStrip && existingStrip.dataset.gcbImgSig === sig) {
+      cachedImageStripEl = existingStrip;
       notifyImageCount();
       return;
     }
@@ -303,16 +387,27 @@ export function mountWorkbenchComposerImages(
     } else {
       comp.prepend(strip);
     }
+    cachedImageStripEl = strip;
     notifyImageCount();
   }
 
-  function syncSentBubbleThumbnails(): void {
+  function syncSentBubbleThumbnails(candidateBubbles?: Iterable<HTMLElement>): void {
     if (sentImagesByPrompt.size === 0) return;
-    const bubbles = root.querySelectorAll<HTMLElement>('.wb-user-bubble:not([data-gcb-imgs-attached])');
-    for (const bubble of Array.from(bubbles)) {
+    const bubbles =
+      candidateBubbles ??
+      root.querySelectorAll<HTMLElement>('.wb-user-bubble:not([data-gcb-imgs-attached])');
+    for (const bubble of bubbles) {
+      if (bubble.hasAttribute('data-gcb-imgs-attached')) continue;
+      if (checkedBubbleVersion.get(bubble) === sentImagesVersion) continue;
+      checkedBubbleVersion.set(bubble, sentImagesVersion);
+
       const textEl = bubble.querySelector<HTMLElement>('.wb-user-bubble-content') ?? bubble;
-      const key = normalizePromptKey(textEl.textContent ?? '');
-      const matched = sentImagesByPrompt.get(key);
+      const rawCandidate =
+        bubble.dataset.rawUserText ??
+        bubble.closest<HTMLElement>('[data-raw-user-text]')?.dataset.rawUserText ??
+        '';
+      const matched =
+        findSentImagesForPrompt(rawCandidate) ?? findSentImagesForPrompt(textEl.textContent ?? '');
       if (!matched || matched.length === 0) continue;
 
       bubble.setAttribute('data-gcb-imgs-attached', '1');
@@ -332,6 +427,22 @@ export function mountWorkbenchComposerImages(
     }
   }
 
+  function makeUniqueImageName(rawName: string | undefined, fallbackSeq: number): string {
+    const baseName = (rawName || `screenshot-${fallbackSeq}.png`).trim() || `screenshot-${fallbackSeq}.png`;
+    const existingNames = new Set(images.map((item) => item.name.toLowerCase()));
+    if (!existingNames.has(baseName.toLowerCase())) {
+      return baseName;
+    }
+    const dotIdx = baseName.lastIndexOf('.');
+    const stem = dotIdx > 0 ? baseName.slice(0, dotIdx) : baseName;
+    const ext = dotIdx > 0 ? baseName.slice(dotIdx) : '';
+    let suffix = 2;
+    while (existingNames.has(`${stem}-${suffix}${ext}`.toLowerCase())) {
+      suffix += 1;
+    }
+    return `${stem}-${suffix}${ext}`;
+  }
+
   async function addFiles(fileList: FileList | File[]): Promise<number> {
     const candidates = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
     if (candidates.length === 0) return 0;
@@ -345,7 +456,7 @@ export function mountWorkbenchComposerImages(
         seq += 1;
         const nextItem: ComposerImageAttachment = {
           id: `img-${Date.now()}-${seq}`,
-          name: file.name || `screenshot-${seq}.png`,
+          name: makeUniqueImageName(file.name, seq),
           mimeType: file.type || 'image/png',
           dataUrl,
           sizeBytes: file.size,
@@ -373,7 +484,17 @@ export function mountWorkbenchComposerImages(
 
   const onPaste = (e: ClipboardEvent) => {
     const target = e.target as HTMLElement | null;
-    if (!target || !target.closest('.wb-composer')) return;
+    const inComposer = Boolean(target?.closest('.wb-composer'));
+    if (!inComposer) {
+      if (!root.querySelector('.wb-composer')) return;
+      if (
+        target?.closest(
+          'input, textarea, select, [contenteditable="true"], .wb-modal, .wb-msg-edit-box, [data-testid="wb-img-lightbox"]',
+        )
+      ) {
+        return;
+      }
+    }
     const cd = e.clipboardData;
     if (!cd) return;
 
@@ -395,8 +516,11 @@ export function mountWorkbenchComposerImages(
     }
     if (imageFiles.length === 0) return;
 
-    const plainText = cd.getData?.('text/plain') ?? '';
-    if (!plainText.trim()) {
+    const plainText = (cd.getData?.('text/plain') ?? '').trim();
+    const matchesFileNameOnly =
+      plainText.length > 0 &&
+      imageFiles.some((f) => f.name && f.name.toLowerCase() === plainText.toLowerCase());
+    if (!plainText || matchesFileNameOnly) {
       e.preventDefault();
     }
     void addFiles(imageFiles);
@@ -461,21 +585,52 @@ export function mountWorkbenchComposerImages(
     }
   };
 
-  const observer = new MutationObserver(() => {
-    const comp = root.querySelector('.wb-composer');
-    const compLeft = comp?.querySelector('.wb-composer-left') ?? null;
-    if (compLeft && !compLeft.querySelector('[data-testid="wb-composer-add-image"]')) {
-      syncComposerDom();
-    } else if (comp && images.length > 0 && !comp.querySelector('[data-testid="wb-composer-image-strip"]')) {
+  const observer = new MutationObserver((records) => {
+    const btnDetached =
+      !cachedAddImageBtn || !cachedAddImageBtn.isConnected || !root.contains(cachedAddImageBtn);
+    const stripDetached =
+      images.length > 0 &&
+      (!cachedImageStripEl || !cachedImageStripEl.isConnected || !root.contains(cachedImageStripEl));
+    if (btnDetached || stripDetached) {
       syncComposerDom();
     }
     if (sentImagesByPrompt.size > 0) {
-      syncSentBubbleThumbnails();
+      let addedBubbles: HTMLElement[] | null = null;
+      for (let r = 0; r < records.length; r += 1) {
+        const rec = records[r]!;
+        for (let n = 0; n < rec.addedNodes.length; n += 1) {
+          const added = rec.addedNodes[n];
+          if (!(added instanceof HTMLElement)) continue;
+          if (
+            added.classList.contains('wb-msg-streaming') ||
+            added.classList.contains('wb-live-status-row') ||
+            added.classList.contains('wb-msg-assistant') ||
+            added.classList.contains('wb-decision-card')
+          ) {
+            continue;
+          }
+          if (added.classList.contains('wb-user-bubble')) {
+            if (!addedBubbles) addedBubbles = [];
+            addedBubbles.push(added);
+          } else if (added.childElementCount > 0) {
+            const nested = added.querySelectorAll<HTMLElement>(
+              '.wb-user-bubble:not([data-gcb-imgs-attached])',
+            );
+            if (nested.length > 0) {
+              if (!addedBubbles) addedBubbles = [];
+              for (let k = 0; k < nested.length; k += 1) addedBubbles.push(nested[k]!);
+            }
+          }
+        }
+      }
+      if (addedBubbles && addedBubbles.length > 0) {
+        syncSentBubbleThumbnails(addedBubbles);
+      }
     }
   });
   observer.observe(root, { childList: true, subtree: true });
 
-  root.addEventListener('paste', onPaste);
+  doc.addEventListener('paste', onPaste);
   root.addEventListener('dragover', onDragOver);
   root.addEventListener('dragleave', onDragLeave);
   root.addEventListener('drop', onDrop);
@@ -483,6 +638,7 @@ export function mountWorkbenchComposerImages(
   doc.addEventListener('keydown', onCaptureKeyDown, true);
 
   syncComposerDom();
+  syncSentBubbleThumbnails();
 
   return {
     getImages() {
@@ -495,10 +651,14 @@ export function mountWorkbenchComposerImages(
         const key = normalizePromptKey(promptText);
         if (key) {
           sentImagesByPrompt.set(key, taken);
+          sentImagesVersion += 1;
+          saveCachedSentImages(sentImagesByPrompt);
         }
       }
       images = [];
       syncComposerDom();
+      syncSentBubbleThumbnails();
+      queueMicrotask(() => syncSentBubbleThumbnails());
       return taken;
     },
     restoreImages(prev: ComposerImageAttachment[]) {
@@ -511,9 +671,11 @@ export function mountWorkbenchComposerImages(
       const oldKey = normalizePromptKey(oldPromptText);
       const newKey = normalizePromptKey(newPromptText);
       if (!oldKey || !newKey || oldKey === newKey) return;
-      const existing = sentImagesByPrompt.get(oldKey);
+      const existing = findSentImagesForPrompt(oldPromptText);
       if (!existing || existing.length === 0) return;
       sentImagesByPrompt.set(newKey, existing);
+      sentImagesVersion += 1;
+      saveCachedSentImages(sentImagesByPrompt);
       syncSentBubbleThumbnails();
     },
     setImagePrewarmState(imageId: string, state: ComposerImagePrewarmState, detail?: string) {
@@ -539,7 +701,7 @@ export function mountWorkbenchComposerImages(
     dispose() {
       closeLightbox();
       observer.disconnect();
-      root.removeEventListener('paste', onPaste);
+      doc.removeEventListener('paste', onPaste);
       root.removeEventListener('dragover', onDragOver);
       root.removeEventListener('dragleave', onDragLeave);
       root.removeEventListener('drop', onDrop);

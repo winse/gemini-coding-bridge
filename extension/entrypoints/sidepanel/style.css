@@ -347,6 +347,7 @@ body {
 .gcb-meta-grid {
   display: grid;
   grid-template-columns: 1fr auto;
+  align-items: center;
   gap: 4px 10px;
   font-size: 13px;
   color: var(--text-secondary);
@@ -355,6 +356,76 @@ body {
 .gcb-meta-val {
   color: var(--text-primary);
   font-weight: 500;
+}
+
+.gcb-meta-session {
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.gcb-session-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px 1px 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.gcb-session-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: currentColor;
+}
+
+.gcb-session-status.status-ready {
+  color: var(--success);
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.gcb-session-status.status-ready::before {
+  background: var(--dot-success);
+}
+
+.gcb-session-status.status-bound {
+  color: var(--info);
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+
+.gcb-session-status.status-bound::before {
+  background: var(--dot-running);
+}
+
+.gcb-session-status.status-other-tab {
+  color: var(--warning);
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+
+.gcb-session-status.status-other-tab::before {
+  background: var(--dot-warn);
+}
+
+.gcb-session-status.status-offline {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.gcb-session-status.status-offline::before {
+  background: var(--dot-error);
 }
 
 .gcb-status-line {

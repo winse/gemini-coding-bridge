@@ -9,29 +9,29 @@ import {
   attachImagesToPageComposer,
   inspectAttachedImagesInPageComposer,
   removeImagesFromPageComposer,
-} from '../src/adapter/image-uploader';
-import { editUserTurnInPage } from '../src/adapter/turn-editor';
+} from '../src/adapter/common/image-uploader';
+import { editUserTurnInPage } from '../src/adapter/common/turn-editor';
 import {
   ensureModelSelectionApplied,
   inspectModelPickerWithMenu,
   readModelPickerSnapshot,
   selectModelPickerOption,
-} from '../src/adapter/model-picker';
+} from '../src/adapter/common/model-picker';
 import {
   performNativeSidebarAction,
   readActiveConversationTitle,
   readSidebarConversations,
-} from '../src/adapter/sidebar-conversations';
+} from '../src/adapter/common/sidebar-conversations';
 import {
   isLiveModelPageSupported,
   normalizeGeminiPathname,
   watchSupportedModelPage,
-} from '../src/adapter/supported-pages';
+} from '../src/adapter/common/supported-pages';
 import {
   findNewChatTriggerElement,
   mountConversationNavigationGuard,
 } from '../src/inpage/navigation-guard';
-import { readAccountIdentity } from '../src/adapter/account';
+import { readAccountIdentity } from '../src/adapter/common/account';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import {
   BackgroundToContentMessage,

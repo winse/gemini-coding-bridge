@@ -6,6 +6,7 @@ import backgroundDef, {
   deriveTabConversationKey,
   groupBackgroundWorkerTab,
   hasStartedTabConversation,
+  isExternalTabConversation,
   resolveExistingConversationTabId,
   TAB_GROUP_ID_NONE,
 } from '../entrypoints/background';
@@ -25,7 +26,10 @@ interface FakeTab {
   openerTabId?: number;
 }
 
-function createFakeChromeEnv(initialTabs: FakeTab[], opts?: { autoGroupOnOpener?: boolean }) {
+function createFakeChromeEnv(
+  initialTabs: FakeTab[],
+  opts?: { autoGroupOnOpener?: boolean; enableFakeHost?: boolean },
+) {
   const tabs = new Map<number, FakeTab>();
   for (const t of initialTabs) {
     tabs.set(t.id, { ...t });
@@ -42,7 +46,10 @@ function createFakeChromeEnv(initialTabs: FakeTab[], opts?: { autoGroupOnOpener?
   const messageListeners: MessageListener[] = [];
 
   const sendMessageToTab = vi.fn(
-    async (tabId: number, msg: { channel?: string; cmd?: string; url?: string }) => {
+    async (
+      tabId: number,
+      msg: { channel?: string; cmd?: string; url?: string },
+    ): Promise<Record<string, unknown>> => {
       const tab = tabs.get(tabId);
       if (!tab) throw new Error('No tab');
       if (msg.cmd === 'getWorkbenchMode') {
@@ -50,6 +57,17 @@ function createFakeChromeEnv(initialTabs: FakeTab[], opts?: { autoGroupOnOpener?
       }
       if (msg.cmd === 'setWorkbenchMode') {
         return { ok: true, mode: 'full' };
+      }
+      if (msg.cmd === 'getAccountIdentity') {
+        return {
+          ok: true,
+          identity: {
+            accountKey: 'test@example.com',
+            email: 'test@example.com',
+            label: 'test@example.com',
+            source: 'dom',
+          },
+        };
       }
       if (msg.cmd === 'getSidebarConversations') {
         return { ok: true, conversations: [] };
@@ -86,6 +104,21 @@ function createFakeChromeEnv(initialTabs: FakeTab[], opts?: { autoGroupOnOpener?
         tab.url = msg.url;
         tab.pendingUrl = undefined;
         return { ok: true, method: 'spa' };
+      }
+      if (msg.cmd === 'attachImages') {
+        return { ok: true, attachedCount: 1, previewCount: 1, previewDelta: 1 };
+      }
+      if (msg.cmd === 'send') {
+        return {
+          ok: true,
+          receipt: {
+            ok: true,
+            submittedAtMs: Date.now(),
+            userMessageKey: `u-sent-${tabId}`,
+            assistantBaselineKey: null,
+            assistantBaselineCount: 0,
+          },
+        };
       }
       return { ok: true };
     },
@@ -178,7 +211,67 @@ function createFakeChromeEnv(initialTabs: FakeTab[], opts?: { autoGroupOnOpener?
         },
       },
       connectNative: vi.fn(() => {
-        throw new Error('no native host in unit test');
+        if (!opts?.enableFakeHost) {
+          throw new Error('no native host in unit test');
+        }
+        const msgListeners: Array<(msg: unknown) => void> = [];
+        return {
+          onMessage: { addListener: (cb: (msg: unknown) => void) => msgListeners.push(cb) },
+          onDisconnect: { addListener: vi.fn() },
+          disconnect: vi.fn(),
+          postMessage: (req: { id: string; method: string; params?: Record<string, unknown> }) => {
+            let result: Record<string, unknown> = {};
+            if (req.method === 'hello') {
+              result = {
+                hostName: 'com.geminicoding.bridge',
+                hostVersion: '0.2.0',
+                protocolVersion: 1,
+                os: 'windows',
+                arch: 'x86_64',
+                maxFrameBytes: 262144,
+                capabilities: ['fs', 'jobs', 'git'],
+                privilegeNotice: 'test',
+              };
+            } else if (req.method === 'workspace.list') {
+              result = {
+                workspaces: [
+                  {
+                    workspaceId: 'ws-main',
+                    name: 'gemini-coding-bridge',
+                    displayHint: 'E:\\winsegit\\gemini-coding-bridge',
+                    allowSendToGemini: true,
+                    lastUsedAtMs: Date.now(),
+                  },
+                ],
+              };
+            } else if (req.method === 'session.bind') {
+              result = {
+                sessionId: req.params?.sessionId ?? 's-1',
+                workspaceId: req.params?.workspaceId ?? 'ws-main',
+                projectName: 'gemini-coding-bridge',
+              };
+            } else if (req.method === 'projects.get') {
+              result = { exists: false, projects: [] };
+            } else if (req.method === 'mcp.list_servers' || req.method === 'mcp.refresh_tools') {
+              result = {
+                servers: [],
+                tools: [],
+                projectMcpPath: null,
+                projectMcpTrusted: false,
+                projectMcpServerCount: 0,
+              };
+            } else if (req.method === 'history.list') {
+              result = { exists: true, items: [], total: 0, truncated: false };
+            } else if (req.method === 'history.put' || req.method === 'history.delete') {
+              result = { ok: true };
+            }
+            queueMicrotask(() => {
+              for (const cb of msgListeners) {
+                cb({ v: 1, id: req.id, ok: true, result });
+              }
+            });
+          },
+        };
       }),
     },
     action: {
@@ -946,6 +1039,236 @@ describe('sidebar conversation switching and tab grouping', () => {
       expect(env.tabsGroup).not.toHaveBeenCalled();
       expect(env.tabs.get(1)?.url).toBe('https://gemini.google.com/u/1/app');
       expect(env.tabs.get(2)?.url).toBe('https://gemini.google.com/u/1/app/alpha123');
+    });
+  });
+
+  describe('external conversation isolation (Workbench-only session management)', () => {
+    it('classifies blank New Chat, bound/persisted Workbench sessions, and external web chats accurately', () => {
+      // Blank New Chat is ready for Workbench (NOT external)
+      expect(
+        isExternalTabConversation({
+          platform: 'gemini',
+          tabId: 1,
+          snapshot: {
+            conversationKey: 'conv:new',
+            documentId: 'doc-1',
+            generating: false,
+            userTurnCount: 0,
+            assistantTurnCount: 0,
+          },
+          checkpoint: null,
+        }),
+      ).toBe(false);
+
+      // New Chat where the user already typed directly in Gemini Web (no Workbench checkpoint) IS external
+      expect(
+        isExternalTabConversation({
+          platform: 'gemini',
+          tabId: 1,
+          snapshot: {
+            conversationKey: 'conv:new',
+            documentId: 'doc-1',
+            generating: true,
+            userTurnCount: 1,
+            assistantTurnCount: 0,
+          },
+          checkpoint: null,
+        }),
+      ).toBe(true);
+
+      // Non-new conversation with no checkpoint and not in known Workbench sessions IS external
+      expect(
+        isExternalTabConversation({
+          platform: 'gemini',
+          tabId: 1,
+          snapshot: {
+            conversationKey: 'conv:e58cc337',
+            documentId: 'doc-1',
+            generating: true,
+            userTurnCount: 2,
+            assistantTurnCount: 1,
+          },
+          checkpoint: null,
+          knownWorkbenchConversationKeys: new Set(['gemini::conv:wb123']),
+        }),
+      ).toBe(true);
+
+      // Known persisted Workbench session is NOT external
+      expect(
+        isExternalTabConversation({
+          platform: 'gemini',
+          tabId: 1,
+          snapshot: {
+            conversationKey: 'conv:wb123',
+            documentId: 'doc-1',
+            generating: false,
+            userTurnCount: 2,
+            assistantTurnCount: 2,
+          },
+          checkpoint: null,
+          knownWorkbenchConversationKeys: new Set(['gemini::conv:wb123']),
+        }),
+      ).toBe(false);
+
+      // Legacy external DOM-synthesized checkpoint (protocolBootstrapped=false) does NOT mark a chat as Workbench-owned
+      expect(
+        isExternalTabConversation({
+          platform: 'gemini',
+          tabId: 1,
+          snapshot: {
+            conversationKey: 'conv:e58cc337',
+            documentId: 'doc-1',
+            generating: false,
+            userTurnCount: 1,
+            assistantTurnCount: 1,
+          },
+          checkpoint: {
+            platform: 'gemini',
+            protocolBootstrapped: false,
+            binding: {
+              tabId: 1,
+              documentId: 'doc-1',
+              conversationKey: 'conv:e58cc337',
+              workspaceId: 'ws-1',
+            },
+          },
+        }),
+      ).toBe(true);
+    });
+
+    it('never syncs external Gemini conversations, opens a new tab on resetSession, and isolates startTask + images onto a fresh tab', async () => {
+      const env = createFakeChromeEnv(
+        [
+          {
+            id: 10,
+            url: 'https://gemini.google.com/app/e58cc337',
+            windowId: 1,
+            index: 2,
+            active: true,
+            groupId: TAB_GROUP_ID_NONE,
+          },
+        ],
+        { enableFakeHost: true },
+      );
+
+      // Simulate external chat returning real DOM turns if readTranscript were ever mistakenly called
+      const baseSend = env.sendMessageToTab.getMockImplementation()!;
+      env.sendMessageToTab.mockImplementation(async (tabId, msg) => {
+        if (tabId === 10 && msg.cmd === 'readTranscript') {
+          return {
+            ok: true,
+            transcript: {
+              route: '/app/e58cc337',
+              conversationKey: 'conv:e58cc337',
+              documentId: 'doc-10',
+              generating: false,
+              turns: [
+                {
+                  role: 'user',
+                  index: 0,
+                  messageKey: 'u:0',
+                  rawText: 'fork MCP-SuperAssistant-G',
+                  isInternalGcbEnvelope: false,
+                  extractedUserPrompt: 'fork MCP-SuperAssistant-G',
+                },
+              ],
+            },
+          };
+        }
+        return baseSend(tabId, msg);
+      });
+
+      const sender = {
+        tab: { id: 10, url: 'https://gemini.google.com/app/e58cc337' } as chrome.tabs.Tab,
+      };
+
+      // Initialize host workspaces
+      await env.dispatchUiAction({ channel: 'gcb:ui-action', action: 'checkConnection' }, sender);
+
+      // 1. bindCurrentTab / getState on an external chat must NOT scrape readTranscript or synthesize a checkpoint
+      const bindResp = await env.dispatchUiAction<{
+        ok: boolean;
+        state: {
+          checkpoint: unknown;
+          recentSessions: Array<{ conversationKey: string }>;
+          activeTabGemini: {
+            conversationKey: string;
+            isExternalConversation?: boolean;
+            boundToCurrentTab?: boolean;
+          } | null;
+        };
+      }>({ channel: 'gcb:ui-action', action: 'bindCurrentTab' }, sender);
+
+      expect(bindResp.ok).toBe(true);
+      expect(bindResp.state.checkpoint).toBeNull();
+      expect(bindResp.state.recentSessions.some((s) => s.conversationKey === 'conv:e58cc337')).toBe(
+        false,
+      );
+      expect(bindResp.state.activeTabGemini?.conversationKey).toBe('conv:e58cc337');
+      expect(bindResp.state.activeTabGemini?.isExternalConversation).toBe(true);
+      expect(bindResp.state.activeTabGemini?.boundToCurrentTab).toBe(false);
+      expect(env.sendMessageToTab).not.toHaveBeenCalledWith(
+        10,
+        expect.objectContaining({ cmd: 'readTranscript' }),
+        expect.anything(),
+      );
+
+      // 2. Clicking `+ 新建` (resetSession) from an external chat opens a new tab instead of navigating tab 10 away
+      const resetResp = await env.dispatchUiAction<{
+        ok: boolean;
+        openedNewTab: boolean;
+        tabId: number;
+      }>({ channel: 'gcb:ui-action', action: 'resetSession' }, sender);
+
+      expect(resetResp.ok).toBe(true);
+      expect(resetResp.openedNewTab).toBe(true);
+      expect(resetResp.tabId).toBe(11);
+      expect(env.tabs.get(10)?.url).toBe('https://gemini.google.com/app/e58cc337');
+      expect(env.tabs.get(11)?.url).toBe('https://gemini.google.com/app');
+
+      // 3. Submitting startTask (with attached images) while on external tab 10 must open a fresh Workbench tab (12)
+      //    and attach images + send ONLY on tab 12, leaving external tab 10 completely untouched!
+      const startResp = await env.dispatchUiAction<{
+        ok: boolean;
+        openedNewTab?: boolean;
+        tabId: number;
+        state: { checkpoint: unknown };
+      }>(
+        {
+          channel: 'gcb:ui-action',
+          action: 'startTask',
+          userTask: '优化工作台代码',
+          images: [
+            {
+              id: 'img-1',
+              name: 'spec.png',
+              mimeType: 'image/png',
+              dataUrl: 'data:image/png;base64,AA==',
+            },
+          ],
+        },
+        sender,
+      );
+
+      expect(startResp).toMatchObject({ ok: true, openedNewTab: true, tabId: 12 });
+      expect(startResp.state.checkpoint).toBeNull(); // Old embedded tab 10 stays isolated
+      expect(env.tabs.get(10)?.url).toBe('https://gemini.google.com/app/e58cc337');
+      expect(env.tabs.get(12)?.url).toBe('https://gemini.google.com/app');
+      expect(env.sendMessageToTab).not.toHaveBeenCalledWith(
+        10,
+        expect.objectContaining({ cmd: 'attachImages' }),
+        expect.anything(),
+      );
+      expect(env.sendMessageToTab).not.toHaveBeenCalledWith(
+        10,
+        expect.objectContaining({ cmd: 'send' }),
+        expect.anything(),
+      );
+      expect(env.sendMessageToTab).toHaveBeenCalledWith(
+        12,
+        expect.objectContaining({ cmd: 'attachImages' }),
+        expect.anything(),
+      );
     });
   });
 });

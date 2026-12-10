@@ -110,7 +110,8 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
 
   function render(): void {
     clearElapsedTimer();
-    root.replaceChildren();
+    const scrollEl = document.scrollingElement as HTMLElement | null;
+    const prevScrollTop = scrollEl ? scrollEl.scrollTop : window.scrollY;
     const shell = el('div', 'gcb-shell');
 
     const topbar = el('header', 'gcb-topbar');
@@ -152,7 +153,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
 
     if (!state) {
       shell.appendChild(el('div', 'gcb-card', '正在连接扩展后台...'));
-      root.appendChild(shell);
+      root.replaceChildren(shell);
       return;
     }
 
@@ -606,19 +607,28 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       el('span', undefined, '项目：'),
       el('span', 'gcb-meta-val', cp?.projectName ?? selectedWs?.name ?? '未选择'),
     );
-    const sessLine = el('div');
+    const sessLine = el('div', 'gcb-meta-session');
     const isBoundMatch =
       cp &&
       state.activeTabGemini &&
       cp.binding.conversationKey === state.activeTabGemini.conversationKey;
-    sessLine.append(
-      el('span', undefined, '会话：'),
-      el(
-        'span',
-        'gcb-meta-val',
-        cp ? (isBoundMatch ? '已绑定' : '已绑定 (非当前页)') : state.activeTabGemini ? '就绪' : '未打开 Gemini',
-      ),
+    const sessionStatusVisual: { label: string; state: 'bound' | 'other-tab' | 'ready' | 'offline' } = cp
+      ? isBoundMatch
+        ? { label: '已绑定', state: 'bound' }
+        : { label: '已绑定 (非当前页)', state: 'other-tab' }
+      : state.activeTabGemini?.isExternalConversation
+        ? { label: '外部会话 (不同步)', state: 'other-tab' }
+        : state.activeTabGemini
+          ? { label: '就绪', state: 'ready' }
+          : { label: '未打开 Gemini', state: 'offline' };
+    const sessVal = el(
+      'span',
+      `gcb-meta-val gcb-session-status status-${sessionStatusVisual.state}`,
+      sessionStatusVisual.label,
     );
+    sessVal.dataset.testid = 'meta-session-status';
+    sessVal.dataset.sessionStatus = sessionStatusVisual.state;
+    sessLine.append(el('span', undefined, '会话：'), sessVal);
     metaGrid.append(projLine, sessLine);
     statusCard.appendChild(metaGrid);
 
@@ -1125,7 +1135,14 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       shell.appendChild(drawer);
     }
 
-    root.appendChild(shell);
+    root.replaceChildren(shell);
+    if (prevScrollTop > 0) {
+      if (scrollEl) {
+        scrollEl.scrollTop = prevScrollTop;
+      } else if (typeof window.scrollTo === 'function') {
+        window.scrollTo(0, prevScrollTop);
+      }
+    }
   }
 
   render();

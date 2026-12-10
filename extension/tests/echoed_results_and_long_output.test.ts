@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mountWorkbenchApp, WorkbenchController } from '../entrypoints/workbench/ui';
 import { readAIStudioSnapshot } from '../src/adapter/aistudio';
-import { readDomSnapshot } from '../src/adapter/reader';
+import { readDomSnapshot } from '../src/adapter/gemini/reader';
 import { parseGcbMessage } from '../src/protocol/parser';
 import {
   extractStreamingGcbPreview,

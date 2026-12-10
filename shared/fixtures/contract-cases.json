@@ -1,8 +1,8 @@
 {
   "protocolVersion": 1,
-  "maxFrameBytes": 262144,
+  "maxFrameBytes": 786432,
   "maxJsonDepth": 32,
-  "maxCallsPerRound": 4,
+  "maxCallsPerRound": 8,
   "errorCodes": [
     "HOST_UNAVAILABLE",
     "VERSION_MISMATCH",
@@ -102,7 +102,7 @@
       "expectedSession": "s1",
       "expectedRequest": "r3",
       "expectedRound": 3,
-      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c2\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c3\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c4\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c5\",\"name\":\"project_info\",\"args\":{}}]}\n```",
+      "markdown": "```gcb\n{\"v\":1,\"type\":\"calls\",\"session\":\"s1\",\"request\":\"r3\",\"round\":3,\"calls\":[{\"id\":\"c1\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c2\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c3\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c4\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c5\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c6\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c7\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c8\",\"name\":\"project_info\",\"args\":{}},{\"id\":\"c9\",\"name\":\"project_info\",\"args\":{}}]}\n```",
       "expectedErrorCode": "INVALID_PROTOCOL"
     }
   ],

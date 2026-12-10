@@ -5,7 +5,7 @@ import {
   ConversationSnapshot,
   PlatformAdapter,
   SendReceipt,
-} from '../src/adapter/types';
+} from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
 import {
   HostHelloInfo,

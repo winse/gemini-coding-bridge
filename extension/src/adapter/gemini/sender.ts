@@ -1,11 +1,14 @@
-import { readDomSnapshot } from './reader';
+import { isButtonInteractable, isElementVisible, queryFirstVisible } from '../common/dom';
 import {
-  GEMINI_SELECTORS,
-  isButtonInteractable,
-  isElementVisible,
-  queryFirstVisible,
-} from './selectors';
-import { ConversationBinding, ConversationSnapshot, SendReceipt } from './types';
+  isSamePayloadText,
+  normalizeComparablePayload,
+  nudgeComposerInput,
+  populateComposer,
+  userTurnMatchesPayload,
+} from '../common/payload';
+import { ConversationBinding, ConversationSnapshot, SendReceipt } from '../common/types';
+import { readDomSnapshot } from './reader';
+import { GEMINI_SELECTORS } from './selectors';
 
 export interface SendOptions {
   documentId: string;
@@ -43,30 +46,6 @@ const NON_SEND_LABEL_RE =
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function normalizeComparablePayload(raw: string): string {
-  return raw.replace(/[\u200B-\u200D\uFEFF\u00A0\s]+/g, '');
-}
-
-export function isSamePayloadText(a: string, b: string): boolean {
-  const na = normalizeComparablePayload(a);
-  const nb = normalizeComparablePayload(b);
-  return na.length > 0 && na === nb;
-}
-
-export function userTurnMatchesPayload(
-  lastUserText: string | undefined,
-  targetText: string,
-): boolean {
-  if (!lastUserText) return false;
-  const nu = normalizeComparablePayload(lastUserText);
-  const nt = normalizeComparablePayload(targetText);
-  if (!nu || !nt) return false;
-  if (nu === nt) return true;
-  const stripped = nu.replace(/^(?:yousaid|你说|你說)/i, '');
-  if (stripped === nt) return true;
-  return nt.length >= 24 && (nu.endsWith(nt) || nu.includes(nt));
 }
 
 function isSendButtonCandidate(el: HTMLButtonElement): boolean {
@@ -134,86 +113,6 @@ function findEnabledSendButton(
     if (scoped.waitingOnPrimary) return null;
   }
   return searchSendButtonInRoot(doc).button;
-}
-
-function insertContentEditableText(doc: Document, inputEl: HTMLElement, text: string): boolean {
-  if (typeof doc.execCommand !== 'function') return false;
-  try {
-    inputEl.focus();
-    const sel = doc.getSelection?.();
-    if (sel) {
-      const range = doc.createRange();
-      range.selectNodeContents(inputEl);
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-    doc.execCommand('insertText', false, text);
-    return isSamePayloadText(inputEl.textContent ?? '', text);
-  } catch {
-    return false;
-  }
-}
-
-export function populateComposer(doc: Document, inputEl: HTMLElement, text: string): void {
-  inputEl.focus();
-  if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
-    const proto =
-      inputEl instanceof HTMLTextAreaElement
-        ? HTMLTextAreaElement.prototype
-        : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) {
-      setter.call(inputEl, text);
-    } else {
-      inputEl.value = text;
-    }
-    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
-
-  // Prefer native execCommand('insertText') so Quill / Angular ControlValueAccessor syncs immediately
-  // (especially after multimodal image pastes or multi-line GCB/1 result envelopes).
-  if (insertContentEditableText(doc, inputEl, text)) {
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
-
-  inputEl.textContent = text;
-  inputEl.dispatchEvent(
-    new InputEvent('input', {
-      bubbles: true,
-      inputType: 'insertText',
-      data: text,
-    }),
-  );
-  inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-}
-
-function nudgeComposerInput(doc: Document, inputEl: HTMLElement, text: string): void {
-  inputEl.focus();
-  if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
-    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
-
-  // Always attempt native execCommand('insertText') re-sync when a previous send click was a no-op
-  // or Quill/Angular ControlValueAccessor fell out of sync (even if .ql-blank is already removed).
-  if (insertContentEditableText(doc, inputEl, text)) {
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
-
-  inputEl.textContent = text;
-  inputEl.dispatchEvent(
-    new InputEvent('input', {
-      bubbles: true,
-      inputType: 'insertText',
-      data: text,
-    }),
-  );
-  inputEl.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 function dispatchSendButtonClick(btn: HTMLButtonElement, attempt: number): void {
@@ -410,10 +309,6 @@ export async function sendMessageToGemini(
     };
   }
 
-  // If the composer already holds the exact same payload from a prior unconfirmed attempt,
-  // reuse it instead of blocking retry as a foreign user draft.
-  // When `replaceDraft` is set (explicit inline edit of an unsent turn), replace the text in place
-  // without touching uploaded image preview chips outside the textbox.
   const alreadyPopulated = before.draft.length > 0 && isSamePayloadText(before.draft, text);
   if (before.draft.length > 0 && !alreadyPopulated && !opts.replaceDraft) {
     return {
@@ -485,12 +380,11 @@ export async function sendMessageToGemini(
       return buildSuccess(cur);
     }
 
-    // Track historical turns that finish hydrating before our message actually submits.
     if (!cur.generating && cur.assistantTurnCount > baseline.assistantTurnCount) {
       baseline = cur;
     }
 
-    let activeInput: HTMLElement | null =
+    const activeInput: HTMLElement | null =
       inputEl.isConnected && isElementVisible(inputEl)
         ? inputEl
         : queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
@@ -498,7 +392,6 @@ export async function sendMessageToGemini(
       inputEl = activeInput;
     }
 
-    // Guard against Angular clearing the composer during initial hydration before any click.
     if (
       clickAttempts === 0 &&
       activeInput &&
@@ -559,7 +452,6 @@ export async function sendMessageToGemini(
     await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
   }
 
-  // Fallback: dispatch Enter key on the composer input for UI variants or buttons that ignored click.
   const fallbackInput =
     inputEl.isConnected && isElementVisible(inputEl)
       ? inputEl

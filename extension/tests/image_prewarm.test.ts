@@ -4,7 +4,7 @@ import {
   dataUrlToFile,
   inspectAttachedImagesInPageComposer,
   removeImagesFromPageComposer,
-} from '../src/adapter/image-uploader';
+} from '../src/adapter/common/image-uploader';
 import { ComposerImageAttachment } from '../src/runtime-messages';
 import { mountWorkbenchComposerImages } from '../src/workbench/composer-images';
 import {
