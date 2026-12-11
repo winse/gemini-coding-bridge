@@ -672,6 +672,7 @@ class TabMessagingAdapter implements PlatformAdapter {
       text,
       expected,
       ...(options?.replaceDraft ? { replaceDraft: true } : {}),
+      ...(options?.attachment ? { attachment: options.attachment } : {}),
       ...(desiredModel ? { desiredModel } : {}),
     };
     const resp = await sendTopFrameContentCmd<{

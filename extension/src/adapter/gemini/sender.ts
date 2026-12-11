@@ -6,7 +6,8 @@ import {
   populateComposer,
   userTurnMatchesPayload,
 } from '../common/payload';
-import { ConversationBinding, ConversationSnapshot, SendReceipt } from '../common/types';
+import { attachTextFileToPageComposer, removeNewlyAttachedTextChip } from '../common/attachment-sender';
+import { ConversationBinding, ConversationSnapshot, SendReceipt, TextAttachmentPayload } from '../common/types';
 import { readDomSnapshot } from './reader';
 import { GEMINI_SELECTORS } from './selectors';
 
@@ -19,6 +20,10 @@ export interface SendOptions {
   pollIntervalMs?: number;
   /** When true, overwrite an existing text draft in the composer instead of rejecting with USER_REJECTED. */
   replaceDraft?: boolean;
+  /** V7 P1: Optional `.txt` attachment payload for large tool results. */
+  attachment?: TextAttachmentPayload;
+  /** Optional settle timeout override for `.txt` attachment uploads. */
+  attachmentSettleTimeoutMs?: number;
 }
 
 const DEFAULT_COMPOSER_WAIT_TIMEOUT_MS = 3000;
@@ -323,6 +328,34 @@ export async function sendMessageToGemini(
           'Input box contains an unsent user draft; clear or send your draft before continuing',
       },
     };
+  }
+
+  if (opts.attachment) {
+    const att = opts.attachment;
+    const attachRes = await attachTextFileToPageComposer(doc, 'gemini', att, {
+      settleTimeoutMs: opts.attachmentSettleTimeoutMs,
+    });
+    if (!attachRes.ok) {
+      const fallbackReceipt = await sendMessageToGemini(doc, att.fallbackFullText, expected, {
+        ...opts,
+        attachment: undefined,
+      });
+      return { ...fallbackReceipt, attachmentFallbackUsed: true };
+    }
+    const stubReceipt = await sendMessageToGemini(doc, text, expected, {
+      ...opts,
+      attachment: undefined,
+    });
+    if (stubReceipt.ok) {
+      return { ...stubReceipt, attachmentUsed: true };
+    }
+    await removeNewlyAttachedTextChip(doc, att.filename, attachRes.baselineChipCount);
+    const fallbackReceipt = await sendMessageToGemini(doc, att.fallbackFullText, expected, {
+      ...opts,
+      attachment: undefined,
+      replaceDraft: true,
+    });
+    return { ...fallbackReceipt, attachmentFallbackUsed: true };
   }
 
   if (!alreadyPopulated) {

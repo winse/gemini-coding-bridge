@@ -5,6 +5,7 @@ pub mod jobs;
 pub mod journal;
 pub mod leases;
 pub mod mcp;
+pub mod mcp_server;
 pub mod output_filter;
 pub mod policy;
 pub mod rpc;

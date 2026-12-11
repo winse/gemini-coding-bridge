@@ -25,6 +25,8 @@ export interface InPageWorkbenchHostOptions {
   resolveIframeUrl?: () => string;
   /** Whether the current host page is a supported chat page with a usable composer (default: true). */
   initialPageSupported?: boolean;
+  /** Optional callback invoked whenever the in-page workbench mode changes. */
+  onModeChange?: (mode: InPageWorkbenchMode) => void;
 }
 
 export interface InPageWorkbenchHostHandle {
@@ -478,6 +480,11 @@ export function mountInPageWorkbenchHost(
 
     if (shouldPersist) {
       persistLayout();
+    }
+    try {
+      options.onModeChange?.(mode);
+    } catch {
+      // Ignore observer callback errors
     }
     return mode;
   }

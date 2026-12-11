@@ -33,6 +33,8 @@ import {
 } from '../src/inpage/navigation-guard';
 import { readAccountIdentity } from '../src/adapter/common/account';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
+import { mountNativeDomCompactor } from '../src/adapter/common/native-dom-compactor';
+import { loadPreferences } from '../src/storage/preferences';
 import {
   BackgroundToContentMessage,
   ContentToBackgroundMessage,
@@ -51,11 +53,35 @@ export default defineContentScript({
     }
 
     const adapter = new DomGeminiAdapter();
+    let isPageGenerating = false;
+    const domCompactor = mountNativeDomCompactor({
+      platform: 'gemini',
+      enabled: true,
+      isGenerating: () => isPageGenerating,
+    });
     const initialPageSupported = isLiveModelPageSupported('gemini', window.location.href, document);
     const inPageWorkbench = mountInPageWorkbenchHost({
       platform: 'gemini',
       initialPageSupported,
+      onModeChange(nextMode) {
+        domCompactor.setWorkbenchOccluded(nextMode === 'full');
+      },
     });
+    domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
+    void loadPreferences()
+      .then((prefs) => {
+        domCompactor.setEnabled(prefs.compactNativePageHistory !== false);
+        domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
+      })
+      .catch(() => {});
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !changes.gcb_preferences_v1?.newValue) return;
+        const nextPrefs = changes.gcb_preferences_v1.newValue as { compactNativePageHistory?: boolean };
+        domCompactor.setEnabled(nextPrefs.compactNativePageHistory !== false);
+        domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
+      });
+    }
     const navGuard = mountConversationNavigationGuard({
       platform: 'gemini',
       onConfirmLeave(target) {
@@ -119,6 +145,10 @@ export default defineContentScript({
     setTimeout(emitModelPickerIfChanged, 400);
 
     adapter.observe((event) => {
+      isPageGenerating = Boolean(event.snapshot.generating);
+      if (!isPageGenerating) {
+        domCompactor.scan();
+      }
       if (event.type === 'platform_blocked' || event.type === 'native_confirmation_pending') {
         inPageWorkbench.setStatusDot('warn');
       } else if (event.type === 'turn_streaming' || event.snapshot.generating) {
@@ -209,10 +239,14 @@ export default defineContentScript({
                   // Best-effort model sync before sending; never block outgoing turn
                 }
               }
+              const sendOpts = {
+                ...(msg.replaceDraft ? { replaceDraft: true } : {}),
+                ...(msg.attachment ? { attachment: msg.attachment } : {}),
+              };
               const receipt = await adapter.send(
                 msg.text,
                 msg.expected,
-                msg.replaceDraft ? { replaceDraft: true } : undefined,
+                Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
               );
               sendResponse({ ok: true, receipt });
             } else if (msg.cmd === 'stopGeneration') {

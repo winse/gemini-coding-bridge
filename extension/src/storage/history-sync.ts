@@ -55,6 +55,7 @@ export interface ClassifiedDomUserTurn {
 }
 
 const INTERNAL_ENVELOPE_MARKERS = [
+  '以下为本地工具执行结果（GCB/1 附件信封',
   '以下为本地工具执行结果（GCB/1',
   '以下为本地工具执行结果(GCB/1',
   '[系统节奏提醒]',

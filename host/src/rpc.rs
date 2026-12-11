@@ -17,6 +17,7 @@ use crate::jobs::{
 use crate::journal::{OperationJournal, OperationState};
 use crate::leases::PathLeaseRegistry;
 use crate::mcp::{McpHubManager, McpServerConfig, LOCAL_MCP_PREFIX};
+use crate::mcp_server::LoopbackMcpManager;
 use crate::output_filter::OutputFilterManager;
 use crate::policy::{
     assess_command_risks, classify_tool, compute_json_digest, PermissionMode, PolicyEngine,
@@ -62,6 +63,7 @@ struct HostInner {
     worktrees: RwLock<HashMap<String, WorktreeRecord>>,
     jobs: JobManager,
     mcp: McpHubManager,
+    loopback_mcp: LoopbackMcpManager,
     output_filter: OutputFilterManager,
     search_index: WorkspaceIndexManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
@@ -93,6 +95,7 @@ impl HostServer {
                 worktrees: RwLock::new(HashMap::new()),
                 jobs: JobManager::new(),
                 mcp,
+                loopback_mcp: LoopbackMcpManager::new(),
                 output_filter,
                 search_index: WorkspaceIndexManager::new(),
                 sessions: RwLock::new(HashMap::new()),
@@ -104,6 +107,7 @@ impl HostServer {
     pub async fn shutdown(&self) {
         self.inner.jobs.shutdown_all().await;
         self.inner.mcp.shutdown_all().await;
+        self.inner.loopback_mcp.shutdown();
         let active_wts: Vec<(PathBuf, PathBuf)> = {
             let wts = self.inner.worktrees.read().unwrap();
             let ws = self.inner.workspaces.read().unwrap();
@@ -183,6 +187,8 @@ impl HostServer {
             "operation.status" => self.handle_operation_status(params),
             "logs.export" => self.handle_logs_export(params),
             "logs.clear" => self.handle_logs_clear(),
+            "mcp_server.status" => self.handle_mcp_server_status(),
+            "mcp_server.configure" => self.handle_mcp_server_configure(params).await,
             other => Err(HostError::invalid_protocol(format!(
                 "Unknown RPC method '{other}'"
             ))),
@@ -214,6 +220,7 @@ impl HostServer {
                 "filesystem.pathLeaseControl",
                 "worktree.gitIsolation",
                 "mcp.nativeClientHub",
+                "mcp.loopbackServer",
                 "output.dualLayerCompactor",
                 "rpc.asyncMultiplexed",
                 "jobs.boundedProcessTree",
@@ -236,6 +243,127 @@ impl HostServer {
             "authorizedWorkspaces": auth_ws,
             "outputFilter": self.inner.output_filter.snapshot()
         }))
+    }
+
+    fn handle_mcp_server_status(&self) -> HostResult<Value> {
+        let st = self.inner.loopback_mcp.status();
+        Ok(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+    }
+
+    async fn handle_mcp_server_configure(&self, params: &Value) -> HostResult<Value> {
+        let enabled = params
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| HostError::invalid_args("Missing boolean 'enabled'"))?;
+        let port = params
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok());
+        let rotate_token = params
+            .get("rotateToken")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let st = self
+            .inner
+            .loopback_mcp
+            .configure(self.clone(), enabled, port, rotate_token)
+            .await?;
+        Ok(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+    }
+
+    /// Resolves an authorized workspace and executes a tool call coming from the local
+    /// Loopback `/mcp` server, reusing the FFF-class in-memory search index and PathLeaseRegistry.
+    pub async fn execute_loopback_mcp_tool(
+        &self,
+        query_workspace: Option<&str>,
+        tool_name: &str,
+        args: &Value,
+    ) -> HostResult<Value> {
+        self.sync_workspaces_from_disk();
+        let requested_ws = args
+            .get("folder")
+            .or_else(|| args.get("workspace"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| query_workspace.map(str::trim).filter(|s| !s.is_empty()));
+
+        let (workspace_id, root, project_name) = {
+            let reg = self.inner.workspaces.read().unwrap();
+            let active = reg.list_active();
+            let chosen_id = if let Some(selector) = requested_ws {
+                active
+                    .into_iter()
+                    .find(|w| {
+                        w.workspace_id == selector
+                            || w.name.eq_ignore_ascii_case(selector)
+                            || w.display_hint.eq_ignore_ascii_case(selector)
+                    })
+                    .map(|w| w.workspace_id)
+                    .ok_or_else(|| {
+                        HostError::permission_denied(format!(
+                            "Workspace '{selector}' is not authorized in GCB"
+                        ))
+                    })?
+            } else if active.len() == 1 {
+                active[0].workspace_id.clone()
+            } else if active.is_empty() {
+                return Err(HostError::permission_denied(
+                    "No authorized workspace in GCB; authorize a folder first",
+                ));
+            } else {
+                return Err(HostError::invalid_args(
+                    "Multiple workspaces are authorized; specify ?workspace=<id|name> or arguments.folder",
+                ));
+            };
+            let full = reg.get_authorized(&chosen_id)?;
+            (full.workspace_id.clone(), full.root_path.clone(), full.name.clone())
+        };
+
+        match tool_name {
+            "project_info" | "list_files" | "search" | "read_files" => {
+                let tool_owned = tool_name.to_string();
+                let args_owned = args.clone();
+                let index_mgr = self.inner.search_index.clone();
+                tokio::task::spawn_blocking(move || match tool_owned.as_str() {
+                    "project_info" => execute_project_info(&root, &project_name),
+                    "list_files" => execute_list_files_with_index(&root, &args_owned, Some(&index_mgr)),
+                    "search" => execute_search_with_index(&root, &args_owned, Some(&index_mgr)),
+                    "read_files" => execute_read_files(&root, &args_owned),
+                    _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_owned}'"))),
+                })
+                .await
+                .map_err(|e| HostError::unknown_outcome(format!("Blocking task panicked: {e}")))?
+            }
+            "edit_files" | "write_file" => {
+                let (prepared, _preview) = if tool_name == "edit_files" {
+                    prepare_edit_files(&root, args)?
+                } else {
+                    let (single, prev) = prepare_write_file(&root, args)?;
+                    (vec![single], prev)
+                };
+                let rel_paths: Vec<String> = prepared.iter().map(|e| e.relative_path.clone()).collect();
+                // Enforce mutual exclusion against active web Agent sessions holding file leases
+                self.inner.leases.lock().unwrap().check_can_acquire(
+                    &workspace_id,
+                    "mcp-loopback",
+                    &rel_paths,
+                    None,
+                )?;
+                let committed = commit_prepared_edits(&root, &prepared).map_err(|(e, _)| e)?;
+                for p in &rel_paths {
+                    self.inner.search_index.record_access(&root, p, 2.0, true);
+                }
+                Ok(json!({
+                    "applied": true,
+                    "workspaceId": workspace_id,
+                    "files": committed
+                }))
+            }
+            other => Err(HostError::tool_not_found(format!(
+                "Tool '{other}' is not exposed on loopback /mcp endpoint"
+            ))),
+        }
     }
 
     fn handle_output_set_config(&self, params: &Value) -> HostResult<Value> {

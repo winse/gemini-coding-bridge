@@ -1,5 +1,6 @@
 import { isButtonInteractable } from '../common/dom';
 import { isSamePayloadText, userTurnMatchesPayload } from '../common/payload';
+import { attachTextFileToPageComposer, removeNewlyAttachedTextChip } from '../common/attachment-sender';
 import { ConversationBinding, ConversationSnapshot, SendMessageOptions, SendReceipt } from '../common/types';
 import {
   buttonLooksLikeAIStudioStop,
@@ -145,6 +146,43 @@ export async function sendMessageToAIStudio(
           message: '未定位到 Google AI Studio 输入框（已自动排除 Monaco 代码编辑器区域）',
         },
       },
+    };
+  }
+
+  if (options.attachment) {
+    const att = options.attachment;
+    const attachRes = await attachTextFileToPageComposer(doc, 'aistudio', att, {
+      settleTimeoutMs: options.attachmentSettleTimeoutMs,
+    });
+    if (!attachRes.ok) {
+      const fallback = await sendMessageToAIStudio(doc, att.fallbackFullText, expected, {
+        ...options,
+        attachment: undefined,
+      });
+      return {
+        ...fallback,
+        receipt: { ...fallback.receipt, attachmentFallbackUsed: true },
+      };
+    }
+    const stubOutcome = await sendMessageToAIStudio(doc, text, expected, {
+      ...options,
+      attachment: undefined,
+    });
+    if (stubOutcome.receipt.ok) {
+      return {
+        ...stubOutcome,
+        receipt: { ...stubOutcome.receipt, attachmentUsed: true },
+      };
+    }
+    await removeNewlyAttachedTextChip(doc, att.filename, attachRes.baselineChipCount);
+    const fallback = await sendMessageToAIStudio(doc, att.fallbackFullText, expected, {
+      ...options,
+      attachment: undefined,
+      replaceDraft: true,
+    });
+    return {
+      ...fallback,
+      receipt: { ...fallback.receipt, attachmentFallbackUsed: true },
     };
   }
 

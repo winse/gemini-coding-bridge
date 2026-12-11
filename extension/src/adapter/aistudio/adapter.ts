@@ -148,6 +148,8 @@ export class DomAIStudioAdapter implements PlatformAdapter {
       documentId: this.documentId,
       getHref: () => this.win.location.href,
       replaceDraft: options?.replaceDraft,
+      attachment: options?.attachment,
+      attachmentSettleTimeoutMs: options?.attachmentSettleTimeoutMs,
     });
     if (receipt.ok && baseline) {
       // Arm Positive Turn Provenance for this active submission cycle!

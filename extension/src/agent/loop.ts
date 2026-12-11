@@ -5,6 +5,7 @@ import {
   ConversationTranscript,
   PlatformAdapter,
   SendReceipt,
+  TextAttachmentPayload,
 } from '../adapter/common/types';
 import { isSnapshotVisiblyEmpty } from '../adapter/common/display';
 import { isSamePayloadText, normalizeComparablePayload } from '../adapter/common/payload';
@@ -21,7 +22,8 @@ import {
   inferHintedToolsFromProse,
   isLikelyPlainTextQuestion,
 } from '../protocol/drift-detector';
-import { encodeResultsEnvelope, utf8ByteLength } from '../protocol/encoder';
+import { encodeResultsAttachmentStub, encodeResultsEnvelope, utf8ByteLength } from '../protocol/encoder';
+import { ATTACHMENT_THRESHOLD_BYTES } from '../adapter/common/attachment-sender';
 import { SpeculativePrefetchCache } from './prefetch-cache';
 import { parseGcbMessage } from '../protocol/parser';
 import {
@@ -204,6 +206,10 @@ export interface AgentRuntimeConfig {
   approvalPolicy?: ApprovalPolicy;
   subagentContext?: SubagentRuntimeContext;
   mcpCatalog?: McpCatalogRegistry;
+  /** V7 P1: Upload large (>16 KiB) tool result payloads as `.txt` attachments (default `true`). */
+  largePayloadAsAttachment?: boolean;
+  /** V7 P1: Byte threshold above which tool results switch to `.txt` attachment transport (default `16384`). */
+  attachmentThresholdBytes?: number;
 }
 
 export interface ContinueConversationInput {
@@ -559,6 +565,10 @@ export class AgentRuntime {
   private lastAiActivityAtMs = 0;
   private lastAiActivityFingerprint: string | null = null;
   private sendInFlight = false;
+  private largePayloadAsAttachment = true;
+  private attachmentThresholdBytes = ATTACHMENT_THRESHOLD_BYTES;
+  private attachmentTransportDisabled = false;
+  private pendingOutboundAttachment: { stubText: string; attachment: TextAttachmentPayload } | null = null;
   private pollCandidateSig: string | null = null;
   private pollCandidateHits = 0;
   private readonly ignoredPreEditSignatures = new Set<string>();
@@ -623,6 +633,11 @@ export class AgentRuntime {
     this.enforceVerificationBeforeDone = config.enforceVerificationBeforeDone ?? false;
     this.subagentContext = config.subagentContext;
     this.mcpCatalog = config.mcpCatalog ?? new McpCatalogRegistry();
+    this.largePayloadAsAttachment = config.largePayloadAsAttachment !== false;
+    this.attachmentThresholdBytes =
+      typeof config.attachmentThresholdBytes === 'number' && config.attachmentThresholdBytes > 0
+        ? Math.floor(config.attachmentThresholdBytes)
+        : ATTACHMENT_THRESHOLD_BYTES;
 
     this.jobReactor = new BackgroundJobReactor(
       this.host,
@@ -2605,14 +2620,35 @@ export class AgentRuntime {
           return;
         }
         try {
+          const activeAttachment =
+            this.pendingOutboundAttachment &&
+            !this.attachmentTransportDisabled &&
+            this.pendingOutboundAttachment.attachment.fallbackFullText === outboundText
+              ? this.pendingOutboundAttachment
+              : null;
+          const sendText = activeAttachment ? activeAttachment.stubText : outboundText;
+          const sendOpts = {
+            ...(options?.replaceDraft ? { replaceDraft: true } : {}),
+            ...(activeAttachment ? { attachment: activeAttachment.attachment } : {}),
+          };
           receipt = await this.adapter.send(
-            outboundText,
+            sendText,
             {
               documentId: cp.binding.documentId,
               conversationKey: cp.binding.conversationKey,
             },
-            options?.replaceDraft ? { replaceDraft: true } : undefined,
+            Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
           );
+          if (receipt.attachmentFallbackUsed) {
+            this.attachmentTransportDisabled = true;
+            this.appendLog(
+              'protocol',
+              '[V7 P1] 附件传输超时或失败，已自动回退纯文本发送并置位当前会话熔断',
+            );
+          }
+          if (receipt.ok) {
+            this.pendingOutboundAttachment = null;
+          }
         } catch (err) {
           this.awaitingInitialRouteUpgrade = false;
           const retryNote =
@@ -6531,22 +6567,48 @@ export class AgentRuntime {
     });
 
     let outbound = encoded.formattedMessage;
+    let mailBlockText: string | undefined;
+    let steerBlockText: string | undefined;
     if (outboundHeader && outboundHeader.trim()) {
       outbound = `${outboundHeader.trim()}\n\n${outbound}`;
     }
     if (this.mailboxQueue.length > 0) {
       const mailBlock = this.mailboxQueue.splice(0).join('\n\n');
-      outbound = `[后台异步作业/子代理完成事件通知]\n${mailBlock}\n\n${outbound}`;
+      mailBlockText = `[后台异步作业/子代理完成事件通知]\n${mailBlock}`;
+      outbound = `${mailBlockText}\n\n${outbound}`;
     }
     if (cp.steeringQueue && cp.steeringQueue.length > 0) {
       const steerBlock = cp.steeringQueue.map((s) => `- ${s}`).join('\n');
       cp.steeringQueue = [];
-      outbound = `[用户在执行中补充的新指令，请优先遵循]\n${steerBlock}\n\n${outbound}`;
+      steerBlockText = `[用户在执行中补充的新指令，请优先遵循]\n${steerBlock}`;
+      outbound = `${steerBlockText}\n\n${outbound}`;
     }
-    cp.cumulativeInjectedBytes = (cp.cumulativeInjectedBytes ?? 0) + utf8ByteLength(outbound);
+    const outboundBytes = utf8ByteLength(outbound);
+    cp.cumulativeInjectedBytes = (cp.cumulativeInjectedBytes ?? 0) + outboundBytes;
     this.currentTurnWaitStartedAtMs = Date.now();
     this.currentTurnTtftRecorded = false;
     cp.pendingOutboundText = outbound;
+    if (
+      this.largePayloadAsAttachment &&
+      !this.attachmentTransportDisabled &&
+      outboundBytes > this.attachmentThresholdBytes
+    ) {
+      this.pendingOutboundAttachment = encodeResultsAttachmentStub({
+        session: cp.sessionId,
+        request: cp.requestId,
+        round: cp.round,
+        nextRequest,
+        nextRound,
+        filename: `gcb-results-r${cp.round}.txt`,
+        attachmentContent: JSON.stringify(encoded.envelope, null, 2),
+        fallbackFullText: outbound,
+        steeringBlock: steerBlockText,
+        mailboxBlock: mailBlockText,
+        outboundHeader: outboundHeader?.trim() || undefined,
+      });
+    } else {
+      this.pendingOutboundAttachment = null;
+    }
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextRequest;
 

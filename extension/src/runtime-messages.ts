@@ -12,6 +12,7 @@ import {
   RetryLastTurnOptions,
   RetryLastTurnResult,
   SendReceipt,
+  TextAttachmentPayload,
 } from './adapter/common/types';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import type { FileLockDecisionAction } from './agent/file-lock';
@@ -96,6 +97,7 @@ export type BackgroundToContentMessage =
       expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>;
       replaceDraft?: boolean;
       desiredModel?: PersistedModelSelection;
+      attachment?: TextAttachmentPayload;
     }
   | { channel: 'gcb:content-cmd'; cmd: 'stopGeneration' }
   | { channel: 'gcb:content-cmd'; cmd: 'retryLastTurn'; options?: RetryLastTurnOptions }

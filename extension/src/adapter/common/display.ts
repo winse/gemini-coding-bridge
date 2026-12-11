@@ -43,6 +43,7 @@ const ASSISTANT_CHROME_SELECTOR = [
   '.material-symbols-outlined',
   '.material-icons',
   '.google-symbols',
+  '[data-gcb-compactor-pill="true"]',
   '[hidden]',
   '[aria-hidden="true"]',
 ].join(', ');
@@ -1086,6 +1087,7 @@ const USER_CHROME_SELECTOR = [
   '.turn-timestamp',
   '.author-label',
   '.role-label',
+  '[data-gcb-compactor-pill="true"]',
   '[hidden]',
   '[aria-hidden="true"]',
 ].join(', ');
