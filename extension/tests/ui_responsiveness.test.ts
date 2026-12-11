@@ -820,9 +820,9 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
       os: 'win32',
       userTask: '实现复杂跨模块功能',
     });
-    expect(prompt).toContain('【复杂任务规划与执行纪律】');
-    expect(prompt).toContain('先规划再动手');
-    expect(prompt).toContain('探索收敛与自主决策');
+    expect(prompt).toContain('[执行纪律]');
+    expect(prompt).toContain('直接高密度行动');
+    expect(prompt).toContain('工具轮极简静默');
     expect(DEFAULT_MAX_ROUNDS).toBe(0);
 
     // 18-round runtime guard emits soft convergence nudges at round 9 & 16 without pausing, then trips at 18

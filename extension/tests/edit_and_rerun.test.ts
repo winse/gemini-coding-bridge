@@ -213,7 +213,7 @@ describe('edit-and-rerun flow (turn-editor, sender, adapter, runtime, workbench 
       targetSessionId: 's-new',
     });
     // System header tool signature `- search(...)` must stay untouched!
-    expect(updatedInit).toContain('- search({query, mode?:');
+    expect(updatedInit).toContain('- search({query? | queries?:');
     expect(updatedInit).toContain('[用户需求]\n优化 header 高度');
     expect(updatedInit).toContain('session="s-new"');
     expect(updatedInit).toContain('"session":"s-new"');
