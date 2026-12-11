@@ -1,4 +1,5 @@
 import { buildProgressiveMcpPromptSection, McpToolDescriptor } from '../mcp/catalog';
+import type { WorkspaceBootstrapSnapshot } from '../native/client';
 import { BuiltinToolName, PROTOCOL_VERSION, SubagentRoleName, ToolName } from './schemas';
 
 export type PromptPermissionMode = 'ask' | 'edit' | 'agent';
@@ -17,6 +18,7 @@ export interface PromptContext {
   enableSubagents?: boolean;
   mcpTools?: McpToolDescriptor[];
   readOnlyMcpOnly?: boolean;
+  bootstrap?: WorkspaceBootstrapSnapshot;
 }
 
 export interface SubagentPromptContext {
@@ -47,13 +49,13 @@ export const TOOL_SIGNATURES: Record<BuiltinToolName, string> = {
   write_file:
     '- write_file({path, content, expectedHash?}) -> 新建文件可省expectedHash；覆盖已有文件须传read_files返回的expectedHash',
   run_command:
-    '- run_command({program, args?, cwd?, timeoutMs?}) 或 ({shell:"powershell"|"cmd", script})',
+    '- run_command({program, args?, cwd?, timeoutMs?, waitMs?}) 或 ({shell:"powershell"|"cmd", script}) -> 默认同步等待 25s，超时自动无缝转后台并在完成后推送通知（日常构建/测试首选）',
   start_job:
-    '- start_job({program, args?, cwd?, timeoutMs?}) -> 非阻塞启动慢编译/耗时命令，完成后自动通知（切勿轮询）',
+    '- start_job({program, args?, cwd?, timeoutMs?}) -> 仅需立刻脱手并行干别的事时启动后台长驻命令（完成后自动通知，切勿轮询）',
   poll_job: '- poll_job({jobId, stdoutCursor?, stderrCursor?})',
   stop_job: '- stop_job({jobId})',
   spawn_subagents:
-    '- spawn_subagents({mode?:"parallel"|"chain", wait?:true|false, tasks:[{id?, role?:"explore"|"verifier"|"coder"|"reviewer", title, prompt, scopePaths?, isolation?:"shared"|"worktree"}]}) -> 仅2+独立模块调研/编码时并行委派（最多8项），单文件小改直接主控完成',
+    '- spawn_subagents({mode?:"parallel"|"chain", wait?:true|false, tasks:[{id?, role?:"explore"|"verifier"|"coder"|"reviewer", title, prompt, scopePaths?, isolation?:"shared"|"worktree"}]}) -> 仅跨 3+ 独立子系统并行任务时启用（最多8项）；5 个文件以内的常规功能/修 Bug 直接主控批量完成',
   wait_subagents: '- wait_subagents({ids?, timeoutMs?}) -> 等待后台子代理返回结构化结果',
   followup_subagent: '- followup_subagent({id, prompt, wait?}) -> 复用已有子代理会话继续推进',
   stop_subagent: '- stop_subagent({id}) -> 终止不再需要的子代理并释放槽位',
@@ -80,8 +82,12 @@ export function buildTurnProtocolFooter(params: {
   round: number;
   label?: '本轮标识' | '下轮回显标识';
   hint?: string;
+  compact?: boolean;
 }): string {
   const label = params.label ?? '本轮标识';
+  if (params.compact && !params.hint) {
+    return `[${label}] v=${PROTOCOL_VERSION} | session="${params.session}" | request="${params.request}" | round=${params.round} | 末尾输出唯一闭合 \`\`\`gcb 块并回显标识（calls 轮次≤40字，切勿仅输出纯文本）`;
+  }
   const hint =
     params.hint ??
     '请在同一条回复末尾立即输出唯一 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并严格回显上述标识；切勿仅输出“接下来读取/修改…”等纯文本行动预告而不附带代码块。';
@@ -89,6 +95,51 @@ export function buildTurnProtocolFooter(params: {
     `[${label}] v=${PROTOCOL_VERSION} | session="${params.session}" | request="${params.request}" | round=${params.round}`,
     hint,
   ].join('\n');
+}
+
+function formatWorkspaceBootstrapSection(bootstrap?: WorkspaceBootstrapSnapshot): string[] {
+  if (!bootstrap) return [];
+  const lines: string[] = [
+    '[工作区快照（已预加载，无需重复调用 project_info / 顶层 list_files）]',
+  ];
+  if (bootstrap.languages && bootstrap.languages.length > 0) {
+    lines.push(`- 技术栈: ${bootstrap.languages.join(', ')}`);
+  }
+  if (bootstrap.scripts && bootstrap.scripts.length > 0) {
+    lines.push(`- 可用脚本: ${bootstrap.scripts.join(' | ')}`);
+  }
+  if (bootstrap.cargoMembers && bootstrap.cargoMembers.length > 0) {
+    lines.push(`- Cargo: ${bootstrap.cargoMembers.join(' | ')}`);
+  }
+  if (bootstrap.git) {
+    const branch = bootstrap.git.branch ? `分支=${bootstrap.git.branch}` : '分支=unknown';
+    const statusList = bootstrap.git.status ?? [];
+    if (statusList.length === 0) {
+      lines.push(`- Git: ${branch}（工作区干净）`);
+    } else {
+      const more =
+        bootstrap.git.statusTruncatedCount && bootstrap.git.statusTruncatedCount > 0
+          ? ` (+${bootstrap.git.statusTruncatedCount} more)`
+          : '';
+      lines.push(`- Git: ${branch} | 变更(${statusList.length}${more}): ${statusList.slice(0, 15).join(', ')}`);
+    }
+  }
+  if (bootstrap.tree && bootstrap.tree.length > 0) {
+    const more =
+      bootstrap.treeTruncatedCount && bootstrap.treeTruncatedCount > 0
+        ? ` ... (+${bootstrap.treeTruncatedCount} more)`
+        : '';
+    lines.push(`- 顶层目录(depth≤2): ${bootstrap.tree.join(', ')}${more}`);
+  }
+  if (bootstrap.instructions && bootstrap.instructions.content) {
+    const instr = bootstrap.instructions;
+    lines.push(`[项目规范 ${instr.path}${instr.truncated ? '（已截断前 6 KiB，可按需 read_files 续读）' : ''}]`);
+    if (instr.truncated && instr.headings && instr.headings.length > 0) {
+      lines.push(`章节索引: ${instr.headings.join(' | ')}`);
+    }
+    lines.push(instr.content);
+  }
+  return lines;
 }
 
 export function buildInitialTaskPrompt(ctx: PromptContext): string {
@@ -157,13 +208,13 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
           : '- 结论就绪后直接输出 type="done"（tests 填 "not_run"），需要用户决策时用 type="ask"。',
       ]
     : [
-        '【复杂任务规划与执行纪律】',
-        '- 先规划再动手：跨文件/复杂需求在前 1-3 轮通过 list_files / search({path, contextLines}) 与批量整读 read_files 摸清入口与数据流后，简明给出「改动目标 → 涉及文件 → 边界风险 → 验证命令」即切入编码；若规划或目标文件已明确，直接 1-2 轮批量读齐所需文件，切忌逐个文件或按百行碎片化轮询，也不要通读无关文件。',
-        '- 探索收敛与自主决策：每轮最多 8 个独立调用（单次 read_files 最多 12 个文件且默认省略 startLine/endLine 整读，仅超大文件被截断时按 nextStartLine 续读；单次 edit_files 最多 16 处修改且支持同文件多段按序修改与跨文件合并提交），依赖上一步结果的操作放下一轮；修改类任务尽量在 4-6 轮探索内开始首次 edit_files / write_file，信息足以支撑最小可行实现时按合理默认直接落盘并在汇报中注明假设，仅不可逆风险或强歧义时用 type="ask" 确认。',
+        '[执行纪律]',
+        '- 工具轮极简静默：输出 type="calls" 时，可见正文最多 1 句短语（≤40 字）简述动作，或直接零正文输出 ```gcb 代码块；切忌在工具轮长篇大论写计划，完整改动汇报仅在 type="done" 或 type="ask" 时输出。',
+        '- 直接高密度行动：若工作区快照已给出结构与脚本，首轮直接 search / read_files 定位目标源码，切忌空转 project_info 或逐文件碎片化读取；每轮最多 8 个独立调用（单次 read_files 最多 12 个文件，edit_files 最多 16 处修改）。信息足以实现时按合理默认直接落盘，仅不可逆风险或强歧义时用 type="ask"。',
         enableSub
-          ? '- 异步与并行：慢编译/耗时命令优先用 start_job 后台非阻塞运行；仅 2+ 独立模块调研/验证/编码时用 spawn_subagents 并行委派，单文件小改直接主控完成。'
-          : '- 工具失败先分析根因再调整参数，不无限重试相同调用。',
-        '- 小步验证：改动后用 run_command 运行定向 typecheck/单测确认通过，再输出 type="done"（只读任务 tests 填 "not_run"）。',
+          ? '- 命令与并行：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台推送完成通知）；5 个文件以内的常规功能/修 Bug 一律主控直接批量完成，仅跨 3+ 独立子系统并行任务才启用 spawn_subagents。'
+          : '- 命令与排错：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台推送完成通知）；工具失败先分析根因再调整参数，不无限重试相同调用。',
+        '- 改动验证：修改后运行定向 typecheck/单测确认通过，再输出 type="done"（只读任务 tests 填 "not_run"）。',
       ];
 
   return [
@@ -176,6 +227,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     `[本轮标识] v=${PROTOCOL_VERSION} | session="${ctx.session}" | request="${ctx.request}" | round=${ctx.round}`,
     `[环境信息] 项目="${ctx.projectName}" | OS="${ctx.os}"${isReadOnlyMode ? ' | 模式="ask(只读)"' : ''}`,
     ...multiFolderLines,
+    ...formatWorkspaceBootstrapSection(ctx.bootstrap),
     '[内置本地工具签名]',
     ...toolLines,
     ...mcpLines,

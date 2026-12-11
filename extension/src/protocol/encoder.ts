@@ -357,6 +357,7 @@ export function encodeResultsEnvelope(params: {
       request: params.nextRequest,
       round: params.nextRound,
       label: '下轮回显标识',
+      compact: !nudge,
     }),
   ].join('\n');
 

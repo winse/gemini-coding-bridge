@@ -18,7 +18,7 @@ use uuid::Uuid;
 pub const JOB_RING_BUFFER_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per SPEC 8.2
 pub const SHELL_RETURN_BUDGET_BYTES: usize = 32 * 1024; // 32 KiB inline command output budget
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120_000; // 120s per SPEC 8.2
-pub const DEFAULT_UI_WAIT_THRESHOLD_MS: u64 = 10_000; // 10s per SPEC 8.2
+pub const DEFAULT_UI_WAIT_THRESHOLD_MS: u64 = 25_000; // V6 P0.3: 25s default sync wait before background promotion
 pub const MAX_CONCURRENT_JOBS_PER_WORKSPACE: usize = 4; // V3 parallel subagents + background job cap
 
 const ALLOWED_ENV_KEYS: &[&str] = &[
@@ -575,6 +575,7 @@ impl JobManager {
                     "jobId": job_id,
                     "status": "running",
                     "running": true,
+                    "promotedToBackground": true,
                     "timedOut": false,
                     "rtkUsed": rtk_used,
                     "durationMs": st.started_at.elapsed().as_millis() as u64,

@@ -2,7 +2,8 @@ use crate::error::{HostError, HostResult};
 use crate::filesystem::compute_sha256_prefixed;
 use crate::filesystem::edit::{commit_prepared_edits, prepare_edit_files, prepare_write_file};
 use crate::filesystem::read::{
-    execute_list_files, execute_project_info, execute_read_files, execute_search,
+    collect_workspace_bootstrap, execute_list_files, execute_project_info, execute_read_files,
+    execute_search,
 };
 use crate::filesystem::safe_path::resolve_workspace_path;
 use crate::history::AccountHistoryStore;
@@ -464,10 +465,16 @@ impl HostServer {
             .map(str::to_string);
 
         self.sync_workspaces_from_disk();
-        let project_name = {
+        let (project_name, canonical_root) = {
             let ws = self.inner.workspaces.read().unwrap();
-            ws.get_authorized(workspace_id)?.name.clone()
+            let auth = ws.get_authorized(workspace_id)?;
+            (auth.name.clone(), auth.root_path.clone())
         };
+        let include_bootstrap = parent_session_id.is_none()
+            || params
+                .get("includeBootstrap")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
         let mut requested_mode: PermissionMode = params
             .get("mode")
@@ -520,10 +527,14 @@ impl HostServer {
             .write()
             .unwrap()
             .insert(session_id.to_string(), session.clone());
-        Ok(json!({
+        let mut out = json!({
             "session": session,
             "projectName": project_name
-        }))
+        });
+        if include_bootstrap {
+            out["bootstrap"] = collect_workspace_bootstrap(&canonical_root, &project_name);
+        }
+        Ok(out)
     }
 
     async fn handle_session_close(&self, params: &Value) -> HostResult<Value> {

@@ -358,9 +358,13 @@ export async function sendMessageToGemini(
       return { confirmed: immediate };
     }
 
-    const waitEnd = Date.now() + Math.max(0, maxWaitMs);
+    const pollStartedAt = Date.now();
+    const waitEnd = pollStartedAt + Math.max(0, maxWaitMs);
+    const fastIntervalMs = Math.min(15, pollIntervalMs);
     while (Date.now() < waitEnd) {
-      await delay(Math.min(pollIntervalMs, Math.max(1, waitEnd - Date.now())));
+      const elapsed = Date.now() - pollStartedAt;
+      const stepMs = elapsed < 120 ? fastIntervalMs : pollIntervalMs;
+      await delay(Math.min(stepMs, Math.max(1, waitEnd - Date.now())));
       const check = readDomSnapshot(doc, opts.getHref(), opts.documentId);
       const guard = validatePreconditions(check, expected);
       if (guard) return { aborted: guard };

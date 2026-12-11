@@ -73,7 +73,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
     this.win = opts.win ?? window;
     this.documentId =
       opts.documentId ?? `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    this.debounceMs = opts.debounceMs ?? 120;
+    this.debounceMs = opts.debounceMs ?? 60;
     this.stabilityCheckMs = opts.stabilityCheckMs ?? 180;
     this.cloudStabilityCheckMs =
       opts.cloudStabilityCheckMs ?? Math.max(450, (opts.stabilityCheckMs ?? 180) * 3);
@@ -207,7 +207,11 @@ export class DomGeminiAdapter implements PlatformAdapter {
     let stabilityTimer: ReturnType<typeof setTimeout> | null = null;
     let candidateText: string | null = null;
     const maxDebounceWaitMs =
-      this.debounceMs < 100 ? Math.max(this.debounceMs * 2, 20) : Math.max(this.debounceMs * 2, 240);
+      this.debounceMs < 60
+        ? Math.max(this.debounceMs * 2, 20)
+        : this.debounceMs <= 100
+          ? Math.max(this.debounceMs * 3, 180)
+          : Math.max(this.debounceMs * 2, 240);
 
     const evaluateDom = () => {
       const snap = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
@@ -310,6 +314,16 @@ export class DomGeminiAdapter implements PlatformAdapter {
         clearTimeout(stabilityTimer);
       }
 
+      const hasClosedSingleFenceInText =
+        snap.gcbCodeBlocks.length === 0 &&
+        /```gcb\s*\n[\s\S]*?\}\s*\n```/.test(snap.text);
+      const isFastPathClosedGcb =
+        !isUnclosedFence &&
+        !isEmptyVisibleReply &&
+        !this.sawCloudActivityInCurrentTurn &&
+        ((snap.gcbCodeBlocks.length === 1 && snap.gcbCodeBlocks[0]!.trim().endsWith('}')) ||
+          hasClosedSingleFenceInText);
+
       const effectiveWaitMs = isUnclosedFence
         ? this.truncatedFenceGraceMs
         : isEmptyVisibleReply
@@ -318,7 +332,9 @@ export class DomGeminiAdapter implements PlatformAdapter {
             : Math.round(this.emptyReplyGraceMs * 2.5)
           : this.sawCloudActivityInCurrentTurn
             ? this.cloudStabilityCheckMs
-            : this.stabilityCheckMs;
+            : isFastPathClosedGcb
+              ? Math.min(this.stabilityCheckMs, 40)
+              : this.stabilityCheckMs;
 
       stabilityTimer = setTimeout(() => {
         const recheck = readDomSnapshot(this.doc, this.win.location.href, this.documentId);

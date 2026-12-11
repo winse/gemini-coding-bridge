@@ -66,7 +66,7 @@ export class DomAIStudioAdapter implements PlatformAdapter {
     this.win = opts.win ?? window;
     this.documentId =
       opts.documentId ?? `aistudio-doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    this.debounceMs = opts.debounceMs ?? 120;
+    this.debounceMs = opts.debounceMs ?? 60;
     this.stabilityCheckMs = opts.stabilityCheckMs ?? 500;
     this.noEnvelopeGraceMs =
       opts.noEnvelopeGraceMs ??
@@ -241,7 +241,11 @@ export class DomAIStudioAdapter implements PlatformAdapter {
     let stabilityTimer: ReturnType<typeof setTimeout> | null = null;
     let candidateText: string | null = null;
     const maxDebounceWaitMs =
-      this.debounceMs < 100 ? Math.max(this.debounceMs * 2, 20) : Math.max(this.debounceMs * 2, 240);
+      this.debounceMs < 60
+        ? Math.max(this.debounceMs * 2, 20)
+        : this.debounceMs <= 100
+          ? Math.max(this.debounceMs * 3, 180)
+          : Math.max(this.debounceMs * 2, 240);
 
     const evaluateDom = () => {
       const fullSnap = readAIStudioSnapshot(this.doc, this.win.location.href, this.documentId);
@@ -355,9 +359,17 @@ export class DomAIStudioAdapter implements PlatformAdapter {
         clearTimeout(stabilityTimer);
       }
 
+      const isFastPathClosedGcb =
+        !isStreamingGcb &&
+        snap.gcbCodeBlocks.length === 1 &&
+        !hasUnclosedGcbFence(snap.text) &&
+        snap.gcbCodeBlocks[0]!.trim().endsWith('}');
+
       const effectiveWaitMs =
         snap.gcbCodeBlocks.length > 0
-          ? this.stabilityCheckMs
+          ? isFastPathClosedGcb
+            ? Math.min(this.stabilityCheckMs, 50)
+            : this.stabilityCheckMs
           : isStreamingGcb
             ? this.streamingGcbGraceMs
             : isEmptyVisibleReply

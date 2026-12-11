@@ -1037,6 +1037,7 @@ export class AgentRuntime {
           enableSubagents: Boolean(this.orchestrator),
           mcpTools: activeMcpTools,
           readOnlyMcpOnly,
+          bootstrap: bound.bootstrap,
         });
 
     if (input.approvalPolicy !== undefined) {
@@ -1369,6 +1370,7 @@ export class AgentRuntime {
         enableSubagents: Boolean(this.orchestrator),
         mcpTools: activeMcpTools,
         readOnlyMcpOnly,
+        bootstrap: bound.bootstrap,
       });
       cp.pendingOutboundText = `（请结合上方已有对话历史继续处理以下请求）\n${bootstrapPrompt}`;
       cp.protocolBootstrapped = true;
@@ -1796,6 +1798,7 @@ export class AgentRuntime {
           enableSubagents: Boolean(this.orchestrator),
           mcpTools: activeMcpTools,
           readOnlyMcpOnly,
+          bootstrap: bound.bootstrap,
         });
         outboundText = hasZeroSentUserTurns
           ? prompt
@@ -5026,7 +5029,24 @@ export class AgentRuntime {
           }
         } else if (call.name === 'run_command') {
           cmdCount += 1;
-          this.updateTestStatusFromCommand(call, resultItem.data);
+          if (resultItem.data.running === true && typeof resultItem.data.jobId === 'string') {
+            this.jobReactor.registerStartedJob({
+              jobId: resultItem.data.jobId,
+              sessionId: resolvedTarget.sessionId,
+              workspaceId: resolvedTarget.workspaceId,
+              commandLine:
+                extractCommandLineFromArgs(call.args) ??
+                String(resultItem.data.command ?? resultItem.data.jobId),
+              stdoutCursor: Number(resultItem.data.stdoutCursor ?? 0),
+              stderrCursor: Number(resultItem.data.stderrCursor ?? 0),
+            });
+            if (!resultItem.data.note) {
+              resultItem.data.note =
+                'Command still running in background; completion will be auto-delivered to mailbox (no need to poll unless streaming logs needed)';
+            }
+          } else {
+            this.updateTestStatusFromCommand(call, resultItem.data);
+          }
         }
       } else if (resultItem.error) {
         const parsedLocks = parseFileLockError(resultItem.error);
@@ -5725,7 +5745,13 @@ export class AgentRuntime {
         approvalId,
       });
 
-      if (call.name === 'run_command' && data.running === true && typeof data.jobId === 'string') {
+      if (
+        call.name === 'run_command' &&
+        data.running === true &&
+        typeof data.jobId === 'string' &&
+        data.promotedToBackground !== true &&
+        call.args.backgroundOnTimeout !== true
+      ) {
         data = await this.drainRunningJobToCompletion(
           data.jobId,
           String(data.stdout ?? ''),

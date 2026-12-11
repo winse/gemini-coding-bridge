@@ -202,9 +202,11 @@ export async function sendMessageToAIStudio(
         break;
       }
 
-      const confirmEnd = Math.min(deadline, Date.now() + 650);
+      const confirmStart = Date.now();
+      const confirmEnd = Math.min(deadline, confirmStart + 650);
       while (Date.now() < confirmEnd) {
-        await new Promise((r) => setTimeout(r, 50));
+        const stepMs = Date.now() - confirmStart < 120 ? 15 : 50;
+        await new Promise((r) => setTimeout(r, Math.min(stepMs, Math.max(1, confirmEnd - Date.now()))));
         const check = readAIStudioSnapshot(doc, options.getHref(), options.documentId);
         if (isSubmitted(check, baseline)) {
           confirmedSnap = check;

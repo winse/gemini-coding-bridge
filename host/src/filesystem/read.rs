@@ -130,6 +130,268 @@ pub fn execute_project_info(canonical_root: &Path, project_name: &str) -> HostRe
     }))
 }
 
+
+pub const BOOTSTRAP_MAX_TREE_ENTRIES: usize = 120;
+pub const BOOTSTRAP_MAX_GIT_STATUS_LINES: usize = 30;
+pub const BOOTSTRAP_MAX_INSTRUCTION_BYTES: usize = 6 * 1024;
+pub const BOOTSTRAP_GIT_TIMEOUT_MS: u64 = 300;
+
+fn run_git_quick(canonical_root: &Path, args: &[&str], timeout_ms: u64) -> Option<String> {
+    let mut child = std::process::Command::new("git")
+        .args(args)
+        .current_dir(canonical_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                return Some(out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
+
+fn extract_package_scripts(canonical_root: &Path) -> Vec<String> {
+    let mut scripts = Vec::new();
+    let candidates = [
+        ("", canonical_root.join("package.json")),
+        ("extension/", canonical_root.join("extension").join("package.json")),
+        ("frontend/", canonical_root.join("frontend").join("package.json")),
+        ("web/", canonical_root.join("web").join("package.json")),
+    ];
+    for (prefix, path) in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(obj) = val.get("scripts").and_then(|v| v.as_object()) {
+                    let mut keys: Vec<&String> = obj.keys().collect();
+                    keys.sort();
+                    for k in keys.into_iter().take(12) {
+                        if prefix.is_empty() {
+                            scripts.push(format!("npm run {k}"));
+                        } else {
+                            scripts.push(format!("({prefix}) npm run {k}"));
+                        }
+                    }
+                }
+            }
+        }
+        if scripts.len() >= 16 {
+            break;
+        }
+    }
+    scripts
+}
+
+fn extract_cargo_members(canonical_root: &Path) -> Vec<String> {
+    let mut members = Vec::new();
+    for rel in ["Cargo.toml", "host/Cargo.toml"] {
+        let path = canonical_root.join(rel);
+        if let Ok(raw) = fs::read_to_string(&path) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("name = ") {
+                    let name = rest.trim_matches('"').trim_matches('\'');
+                    if !name.is_empty() {
+                        members.push(format!("{rel}: {name}"));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    members
+}
+
+fn extract_markdown_headings(text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+                if (1..=3).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+                    let title = trimmed.trim();
+                    let clipped = if title.chars().count() > 80 {
+                        format!("{}...", title.chars().take(77).collect::<String>())
+                    } else {
+                        title.to_string()
+                    };
+                    return Some(format!("L{}: {clipped}", idx + 1));
+                }
+            }
+            None
+        })
+        .take(24)
+        .collect()
+}
+
+fn load_project_instructions(canonical_root: &Path) -> Option<Value> {
+    for fname in ["AGENTS.md", "GEMINI.md", "CLAUDE.md"] {
+        let p = canonical_root.join(fname);
+        if !p.is_file() {
+            continue;
+        }
+        if is_sensitive_relative_path(Path::new(fname)) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        if raw.trim().is_empty() || contains_secret_material(&raw).is_some() {
+            continue;
+        }
+        let total_bytes = raw.len();
+        if total_bytes <= BOOTSTRAP_MAX_INSTRUCTION_BYTES {
+            return Some(json!({
+                "path": fname,
+                "content": raw,
+                "truncated": false,
+                "totalBytes": total_bytes
+            }));
+        }
+        let headings = extract_markdown_headings(&raw);
+        let mut kept = String::new();
+        let mut kept_lines = 0usize;
+        for line in raw.lines() {
+            if kept.len() + line.len() + 1 > BOOTSTRAP_MAX_INSTRUCTION_BYTES {
+                break;
+            }
+            if !kept.is_empty() {
+                kept.push('\n');
+            }
+            kept.push_str(line);
+            kept_lines += 1;
+        }
+        return Some(json!({
+            "path": fname,
+            "content": kept,
+            "truncated": true,
+            "keptLines": kept_lines,
+            "totalBytes": total_bytes,
+            "headings": headings
+        }));
+    }
+    None
+}
+
+/// V6 P0.1: Collect a compact (<10 KiB, <120ms) workspace bootstrap snapshot for first-turn injection.
+pub fn collect_workspace_bootstrap(canonical_root: &Path, project_name: &str) -> Value {
+    let started = Instant::now();
+    let project_info = execute_project_info(canonical_root, project_name).unwrap_or_else(|_| {
+        json!({
+            "projectName": project_name,
+            "os": std::env::consts::OS,
+            "languages": [],
+            "topEntries": []
+        })
+    });
+    let languages = project_info
+        .get("languages")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    let scripts = extract_package_scripts(canonical_root);
+    let cargo_members = extract_cargo_members(canonical_root);
+
+    // Depth-2 directory tree (capped at BOOTSTRAP_MAX_TREE_ENTRIES)
+    let walker = build_workspace_walker(canonical_root, canonical_root, Some(2));
+    let mut tree: Vec<String> = Vec::new();
+    let mut total_tree_seen = 0usize;
+    for entry in walker.flatten() {
+        if entry.path() == canonical_root {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(canonical_root) else {
+            continue;
+        };
+        if rel.starts_with(".gcb") || is_sensitive_relative_path(rel) {
+            continue;
+        }
+        total_tree_seen += 1;
+        if tree.len() < BOOTSTRAP_MAX_TREE_ENTRIES {
+            let mut rel_str = rel.to_string_lossy().replace('\\', "/");
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                rel_str.push('/');
+            }
+            tree.push(rel_str);
+        }
+    }
+    let tree_truncated_count = total_tree_seen.saturating_sub(tree.len());
+
+    // Quick Git snapshot (300ms timeout)
+    let git = if canonical_root.join(".git").exists() {
+        let branch = run_git_quick(
+            canonical_root,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            BOOTSTRAP_GIT_TIMEOUT_MS,
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+        let status_raw = run_git_quick(
+            canonical_root,
+            &["status", "--porcelain", "-uno"],
+            BOOTSTRAP_GIT_TIMEOUT_MS,
+        );
+        let (status_lines, status_truncated) = match status_raw {
+            Some(raw) => {
+                let all: Vec<String> = raw
+                    .lines()
+                    .map(|l| l.trim_end().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let trunc = all.len().saturating_sub(BOOTSTRAP_MAX_GIT_STATUS_LINES);
+                (all.into_iter().take(BOOTSTRAP_MAX_GIT_STATUS_LINES).collect(), trunc)
+            }
+            None => (Vec::new(), 0),
+        };
+        Some(json!({
+            "branch": branch,
+            "status": status_lines,
+            "statusTruncatedCount": status_truncated
+        }))
+    } else {
+        None
+    };
+
+    let instructions = load_project_instructions(canonical_root);
+
+    json!({
+        "projectName": project_name,
+        "os": std::env::consts::OS,
+        "languages": languages,
+        "scripts": scripts,
+        "cargoMembers": cargo_members,
+        "tree": tree,
+        "treeTruncatedCount": tree_truncated_count,
+        "git": git,
+        "instructions": instructions,
+        "durationMs": started.elapsed().as_millis() as u64
+    })
+}
+
 pub fn execute_list_files(canonical_root: &Path, args: &Value) -> HostResult<Value> {
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let depth = args

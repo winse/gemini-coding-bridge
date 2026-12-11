@@ -33,6 +33,30 @@ export interface HostHelloInfo {
   capabilities: string[];
 }
 
+export interface WorkspaceBootstrapSnapshot {
+  projectName?: string;
+  os?: string;
+  languages?: string[];
+  scripts?: string[];
+  cargoMembers?: string[];
+  tree?: string[];
+  treeTruncatedCount?: number;
+  git?: {
+    branch?: string | null;
+    status?: string[];
+    statusTruncatedCount?: number;
+  } | null;
+  instructions?: {
+    path: string;
+    content: string;
+    truncated?: boolean;
+    keptLines?: number;
+    totalBytes?: number;
+    headings?: string[];
+  } | null;
+  durationMs?: number;
+}
+
 export interface WorkspaceSummary {
   workspaceId: string;
   name: string;
@@ -108,7 +132,8 @@ export interface ToolClient {
     mode: PermissionMode;
     scopePaths?: string[];
     agentAllowedCommands?: string[];
-  }): Promise<{ projectName: string }>;
+    includeBootstrap?: boolean;
+  }): Promise<{ projectName: string; bootstrap?: WorkspaceBootstrapSnapshot }>;
   closeSession(sessionId: string): Promise<void>;
   listLeases?(workspaceId: string): Promise<PathLeaseInfo[]>;
   releaseLeases?(params: {
@@ -370,9 +395,17 @@ export class NativeHostClient implements ToolClient {
     mode: PermissionMode;
     scopePaths?: string[];
     agentAllowedCommands?: string[];
-  }): Promise<{ projectName: string }> {
+    includeBootstrap?: boolean;
+  }): Promise<{ projectName: string; bootstrap?: WorkspaceBootstrapSnapshot }> {
     const res = await this.transport.request('session.bind', params, 10_000);
-    return { projectName: String(res.projectName ?? 'workspace') };
+    const bootstrap =
+      res.bootstrap && typeof res.bootstrap === 'object'
+        ? (res.bootstrap as WorkspaceBootstrapSnapshot)
+        : undefined;
+    return {
+      projectName: String(res.projectName ?? 'workspace'),
+      ...(bootstrap ? { bootstrap } : {}),
+    };
   }
 
   async closeSession(sessionId: string): Promise<void> {
