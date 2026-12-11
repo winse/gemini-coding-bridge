@@ -25,6 +25,7 @@ export interface WorkbenchModelPickerOptions {
   initialSelection?: PersistedModelSelection | null;
   initialOptions?: ModelPickerOptionInfo[];
   initialReadOnly?: boolean;
+  initialTaskRunning?: boolean;
 }
 
 export interface WorkbenchModelPickerHandle {
@@ -36,9 +37,15 @@ export interface WorkbenchModelPickerHandle {
     restoreOnNextSync?: boolean;
     readOnly?: boolean;
   }): void;
+  setTaskRunning(running: boolean, contextKey?: string | null): void;
   flushPendingSelection(): void;
   dispose(): void;
 }
+
+export const MID_RUN_MODEL_SWITCH_NOTICE_TEXT =
+  '当前对话进行中，切换模型将在下一轮对话生效。在对话中途更改模型会降低性能，且可能导致积分消耗增加。';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
 function buildOptimisticLabelForPrimary(
   opt: ModelPickerOptionInfo,
@@ -197,6 +204,139 @@ export function mountWorkbenchModelPicker(
   let popoverEl: HTMLDivElement | null = null;
   let submenuPopoverEl: HTMLDivElement | null = null;
   let submenuCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  let taskRunning = Boolean(options.initialTaskRunning);
+  let taskContextKey: string | null = null;
+  let midRunNoticeVisible = false;
+  let noticeEl: HTMLDivElement | null = null;
+
+  function normalizeDisplayKey(
+    label: string | null | undefined,
+    subLabel?: string | null,
+  ): string {
+    const raw = (label ?? '').replace(/\s+/g, ' ').trim();
+    if (!raw) return '';
+    const formatted =
+      formatModelDisplayLabel(resolveModelDisplayLabel(raw, snapshot.options, subLabel)) || raw;
+    return formatted.replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function createNoticeInfoIcon(): SVGSVGElement {
+    const svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 18 18');
+    svg.setAttribute('width', '18');
+    svg.setAttribute('height', '18');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'wb-model-switch-notice-icon');
+
+    const bg = doc.createElementNS(SVG_NS, 'circle');
+    bg.setAttribute('cx', '9');
+    bg.setAttribute('cy', '9');
+    bg.setAttribute('r', '8.2');
+    bg.setAttribute('fill', 'currentColor');
+
+    const dot = doc.createElementNS(SVG_NS, 'circle');
+    dot.setAttribute('cx', '9');
+    dot.setAttribute('cy', '5.6');
+    dot.setAttribute('r', '1.05');
+    dot.setAttribute('fill', '#ffffff');
+
+    const stem = doc.createElementNS(SVG_NS, 'rect');
+    stem.setAttribute('x', '8.15');
+    stem.setAttribute('y', '7.9');
+    stem.setAttribute('width', '1.7');
+    stem.setAttribute('height', '4.8');
+    stem.setAttribute('rx', '0.85');
+    stem.setAttribute('fill', '#ffffff');
+
+    svg.append(bg, dot, stem);
+    return svg;
+  }
+
+  function createNoticeCloseIcon(): SVGSVGElement {
+    const svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 14 14');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+
+    const l1 = doc.createElementNS(SVG_NS, 'line');
+    l1.setAttribute('x1', '3.5');
+    l1.setAttribute('y1', '3.5');
+    l1.setAttribute('x2', '10.5');
+    l1.setAttribute('y2', '10.5');
+    const l2 = doc.createElementNS(SVG_NS, 'line');
+    l2.setAttribute('x1', '10.5');
+    l2.setAttribute('y1', '3.5');
+    l2.setAttribute('x2', '3.5');
+    l2.setAttribute('y2', '10.5');
+    svg.append(l1, l2);
+    return svg;
+  }
+
+  function resolveNoticeHost(): HTMLElement {
+    return (
+      root.querySelector<HTMLElement>('.wb-stream-wrap') ??
+      root.querySelector<HTMLElement>('.wb-center') ??
+      root
+    );
+  }
+
+  function syncNoticeDom(): void {
+    if (!midRunNoticeVisible) {
+      if (noticeEl) {
+        noticeEl.remove();
+        noticeEl = null;
+      }
+      return;
+    }
+    const host = resolveNoticeHost();
+    if (!noticeEl) {
+      const banner = doc.createElement('div');
+      banner.className = 'wb-model-switch-notice';
+      banner.dataset.testid = 'wb-model-switch-notice';
+      banner.setAttribute('role', 'status');
+      banner.setAttribute('aria-live', 'polite');
+
+      const textEl = doc.createElement('span');
+      textEl.className = 'wb-model-switch-notice-text';
+      textEl.textContent = MID_RUN_MODEL_SWITCH_NOTICE_TEXT;
+
+      const closeBtn = doc.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'wb-model-switch-notice-close';
+      closeBtn.dataset.testid = 'wb-model-switch-notice-close';
+      closeBtn.title = '关闭提示';
+      closeBtn.setAttribute('aria-label', '关闭提示');
+      closeBtn.appendChild(createNoticeCloseIcon());
+      closeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hideMidRunNotice();
+      });
+
+      banner.append(createNoticeInfoIcon(), textEl, closeBtn);
+      noticeEl = banner;
+    }
+    if (noticeEl.parentElement !== host) {
+      host.appendChild(noticeEl);
+    }
+  }
+
+  function showMidRunNotice(): void {
+    midRunNoticeVisible = true;
+    syncNoticeDom();
+  }
+
+  function hideMidRunNotice(): void {
+    midRunNoticeVisible = false;
+    if (noticeEl) {
+      noticeEl.remove();
+      noticeEl = null;
+    }
+  }
 
   function getLiveModelButton(): HTMLButtonElement | null {
     return root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
@@ -420,6 +560,16 @@ export function mountWorkbenchModelPicker(
           updatedAtMs: Date.now(),
         };
 
+    const prevEffectiveLabel = snapshot.currentLabel || desiredSelection?.currentLabel || null;
+    const prevDisplayKey = normalizeDisplayKey(
+      prevEffectiveLabel,
+      existingSub?.label ?? desiredSelection?.submenuLabel,
+    );
+    const nextDisplayKey = normalizeDisplayKey(optimisticLabel, nextDesired.submenuLabel);
+    const modelActuallyChanged =
+      Boolean(nextDisplayKey) &&
+      (prevDisplayKey !== nextDisplayKey || !selectionsRoughlyEqual(desiredSelection, nextDesired));
+
     desiredSelection = nextDesired;
     needsInitialRestore = false;
     pendingSelection = null;
@@ -436,6 +586,9 @@ export function mountWorkbenchModelPicker(
       }),
     };
     selecting = true;
+    if (modelActuallyChanged && taskRunning) {
+      showMidRunNotice();
+    }
     controller.onSelectionChanged?.(nextDesired, 'user');
     syncButtonDom();
 
@@ -446,6 +599,9 @@ export function mountWorkbenchModelPicker(
         if (!updated || updated.applied === false || updated.triggerDisabled) {
           // Page picker is temporarily locked/disabled (e.g. mid-stream); queue for automatic sync.
           pendingSelection = nextDesired;
+          if (modelActuallyChanged && (taskRunning || updated?.triggerDisabled)) {
+            showMidRunNotice();
+          }
           if (updated && updated.options.length > 0) {
             mergeSnapshot(updated, { preserveCurrentLabel: true });
           }
@@ -919,6 +1075,9 @@ export function mountWorkbenchModelPicker(
   };
 
   const observer = new MutationObserver(() => {
+    if (midRunNoticeVisible && (!noticeEl || !noticeEl.isConnected || !root.contains(noticeEl))) {
+      syncNoticeDom();
+    }
     if (cachedModelBtn && cachedModelBtn.isConnected && root.contains(cachedModelBtn)) {
       return;
     }
@@ -935,6 +1094,8 @@ export function mountWorkbenchModelPicker(
   return {
     updateSnapshot(next: ModelPickerSnapshot) {
       if (readOnlyMode || next.readOnly) {
+        const prevReadOnlyKey = (snapshot.modelId || snapshot.currentLabel || '').trim().toLowerCase();
+        const nextReadOnlyKey = (next.modelId || next.currentLabel || '').trim().toLowerCase();
         closePopover();
         pendingSelection = null;
         needsInitialRestore = false;
@@ -951,6 +1112,9 @@ export function mountWorkbenchModelPicker(
               ? { modelId: snapshot.modelId }
               : {}),
         };
+        if (taskRunning && prevReadOnlyKey && nextReadOnlyKey && prevReadOnlyKey !== nextReadOnlyKey) {
+          showMidRunNotice();
+        }
         syncButtonDom();
         return;
       }
@@ -1004,6 +1168,7 @@ export function mountWorkbenchModelPicker(
         }
       } else {
         const prevLabel = snapshot.currentLabel;
+        const prevDisplayKey = normalizeDisplayKey(prevLabel, desiredSelection?.submenuLabel);
         mergeSnapshot(next);
         if (
           !selecting &&
@@ -1012,6 +1177,13 @@ export function mountWorkbenchModelPicker(
           next.currentLabel !== prevLabel
         ) {
           const derived = deriveSelectionFromSnapshot(snapshot, desiredSelection);
+          const nextDisplayKey = normalizeDisplayKey(
+            derived?.currentLabel ?? next.currentLabel,
+            derived?.submenuLabel,
+          );
+          if (taskRunning && prevDisplayKey && nextDisplayKey && prevDisplayKey !== nextDisplayKey) {
+            showMidRunNotice();
+          }
           if (derived && !selectionsRoughlyEqual(derived, desiredSelection)) {
             desiredSelection = derived;
             controller.onSelectionChanged?.(derived, 'page');
@@ -1134,6 +1306,7 @@ export function mountWorkbenchModelPicker(
       }
       if (readOnlyMode) {
         closePopover();
+        hideMidRunNotice();
         desiredSelection = null;
         pendingSelection = null;
         needsInitialRestore = false;
@@ -1176,12 +1349,24 @@ export function mountWorkbenchModelPicker(
         if (btn) renderPopover(btn);
       }
     },
+    setTaskRunning(running: boolean, contextKey?: string | null) {
+      const nextRunning = Boolean(running);
+      if (contextKey !== undefined && contextKey !== taskContextKey) {
+        taskContextKey = contextKey;
+        hideMidRunNotice();
+      }
+      taskRunning = nextRunning;
+      if (!taskRunning) {
+        hideMidRunNotice();
+      }
+    },
     flushPendingSelection() {
       if (isReadOnly()) return;
       flushPendingSelectionInternal();
     },
     dispose() {
       closePopover();
+      hideMidRunNotice();
       observer.disconnect();
       doc.removeEventListener('click', onDocClick);
       doc.removeEventListener('keydown', onKeyDown);

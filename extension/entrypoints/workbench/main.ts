@@ -706,6 +706,10 @@ function bootstrapWorkbench(): void {
       modelPickerUi.flushPendingSelection();
     }
     lastModelRunState = nextRunState;
+    modelPickerUi.setTaskRunning(
+      !isExternalConv && isLatestTaskActiveRun(),
+      `${nextPlatform}:${nextTabId ?? ''}:${nextConvKey ?? ''}`,
+    );
     imagePrewarmer.handleContextChanged({
       tabId: isExternalConv ? null : nextTabId,
       conversationKey: nextConvKey,

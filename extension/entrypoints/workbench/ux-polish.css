@@ -3298,7 +3298,84 @@ body,
   .wb-layout.left-overlay-open.left-overlay-entering .wb-left,
   .wb-layout.hide-left.left-overlay-open.left-overlay-entering .wb-left,
   .wb-left-backdrop,
-  .wb-layout.left-overlay-open.left-overlay-entering .wb-left-backdrop {
+  .wb-layout.left-overlay-open.left-overlay-entering .wb-left-backdrop,
+  .wb-model-switch-notice {
     animation: none;
   }
 }
+
+/* Mid-run model switch floating notice (centered below topbar over chat stream) */
+.wb-model-switch-notice {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  width: max-content;
+  max-width: calc(100% - 28px);
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--bg-surface, #ffffff);
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  box-shadow:
+    0 6px 24px rgba(15, 23, 42, 0.08),
+    0 1px 4px rgba(15, 23, 42, 0.05);
+  color: var(--text-main, #1f2329);
+  font-size: 13px;
+  line-height: 1.45;
+  animation: wb-model-notice-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wb-model-switch-notice-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  display: block;
+  color: var(--text-main, #18181b);
+}
+
+.wb-model-switch-notice-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--text-main, #1f2329);
+  word-break: break-word;
+}
+
+.wb-model-switch-notice-close {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-dim, #71717a);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.wb-model-switch-notice-close:hover,
+.wb-model-switch-notice-close:focus-visible {
+  background: var(--bg-hover, #eceef0);
+  color: var(--text-main, #18181b);
+  outline: none;
+}
+
+@keyframes wb-model-notice-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+

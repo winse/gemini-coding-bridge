@@ -37,7 +37,10 @@ import {
   IMAGE_ONLY_FALLBACK_PROMPT,
   mountWorkbenchComposerImages,
 } from '../src/workbench/composer-images';
-import { mountWorkbenchModelPicker } from '../src/workbench/model-picker-ui';
+import {
+  MID_RUN_MODEL_SWITCH_NOTICE_TEXT,
+  mountWorkbenchModelPicker,
+} from '../src/workbench/model-picker-ui';
 import { mountWorkbenchApp, WorkbenchController } from '../entrypoints/workbench/ui';
 
 class MemoryStore implements CheckpointStore {
@@ -1337,6 +1340,126 @@ describe('2. Two-tier Hierarchical Gemini Model Picker', () => {
       expect(btn.querySelector('.wb-composer-model-name')?.textContent).toBe('Auto');
     });
     expect(btn.querySelector('.wb-composer-model-level')).toBeNull();
+
+    picker.dispose();
+    root.remove();
+  });
+
+  it('shows dismissible floating notice when model changes during an active task and clears it when task ends or context switches', async () => {
+    const options = [
+      { label: 'Auto', description: 'Adapts to your needs', selected: false },
+      { label: 'Everyday help', description: '4 Hydrogen', selected: false },
+      { label: 'Deeper analysis', description: '4 Neon', selected: true },
+      { label: 'Code and complex work', description: '4 Carbon', selected: false },
+      { label: 'Low', description: 'Fast and efficient', submenuParent: 'Thinking level', selected: false },
+      { label: 'High', description: 'Extra thorough', submenuParent: 'Thinking level', selected: true },
+    ];
+
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const wb = mountWorkbenchApp(root, makeUiController());
+    wb.updateState(makeDashboardState());
+
+    let pageLocked = false;
+    const selectModel = vi.fn(async (label: string) => ({
+      currentLabel: pageLocked ? 'Neon High' : label === 'Code and complex work' ? 'Carbon High' : label,
+      options,
+      applied: !pageLocked,
+      triggerDisabled: pageLocked,
+    }));
+    const picker = mountWorkbenchModelPicker(
+      root,
+      {
+        fetchModelPicker: vi.fn(async () => ({ currentLabel: 'Neon High', options })),
+        selectModel,
+      },
+      document,
+      {
+        initialSelection: {
+          currentLabel: 'Neon High',
+          primaryLabel: 'Deeper analysis',
+          submenuParent: 'Thinking level',
+          submenuLabel: 'High',
+          updatedAtMs: Date.now(),
+        },
+        initialOptions: options,
+      },
+    );
+
+    const btn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]')!;
+
+    // 1. Idle task: switching model does NOT show the mid-run notice
+    picker.setTaskRunning(false, 'gemini:1:conv:a');
+    btn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="wb-composer-model-option"]').length).toBe(4);
+    });
+    Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'))
+      .find((el) => el.textContent?.includes('4 Carbon'))!
+      .click();
+    await vi.waitFor(() => {
+      expect(selectModel).toHaveBeenCalledWith('Code and complex work');
+    });
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+    // 2. Active task: re-selecting the already active model does NOT show the notice
+    picker.setTaskRunning(true, 'gemini:1:conv:a');
+    btn.click();
+    Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'))
+      .find((el) => el.textContent?.includes('4 Carbon'))!
+      .click();
+    await vi.waitFor(() => {
+      expect(selectModel).toHaveBeenCalledTimes(2);
+    });
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+    // 3. Active task: switching to a different model displays the notice inside .wb-stream-wrap
+    pageLocked = true;
+    btn.click();
+    Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'))
+      .find((el) => el.textContent?.includes('4 Hydrogen'))!
+      .click();
+    const notice = root.querySelector<HTMLElement>('[data-testid="wb-model-switch-notice"]')!;
+    expect(notice).not.toBeNull();
+    expect(notice.parentElement?.classList.contains('wb-stream-wrap')).toBe(true);
+    expect(notice.textContent).toContain(MID_RUN_MODEL_SWITCH_NOTICE_TEXT);
+    expect(notice.querySelector('.wb-model-switch-notice-icon')).not.toBeNull();
+
+    // 4. Close button dismisses the notice
+    const closeBtn = notice.querySelector<HTMLButtonElement>('[data-testid="wb-model-switch-notice-close"]')!;
+    closeBtn.click();
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+    // 5. Mid-run model change pushed from the page (e.g. user changed it on Gemini/AI Studio page) also shows notice
+    pageLocked = false;
+    picker.updateSnapshot({ currentLabel: 'Hydrogen High', options, triggerDisabled: false });
+    await vi.waitFor(() => {
+      expect(btn.classList.contains('has-pending-model')).toBe(false);
+    });
+    picker.updateSnapshot({ currentLabel: 'Neon High', options, triggerDisabled: false });
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).not.toBeNull();
+
+    // 6. Task completion automatically clears the notice
+    picker.setTaskRunning(false, 'gemini:1:conv:a');
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+    // 7. Read-only platform (AI Studio): mid-run model change on the host page shows notice & hides on context switch
+    picker.setPersistedContext({ readOnly: true, selection: null, options: [] });
+    picker.setTaskRunning(true, 'aistudio:2:conv:b');
+    picker.updateSnapshot({ currentLabel: 'Gemini 2.5 Pro', modelId: 'gemini-2.5-pro', options: [], readOnly: true });
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+    picker.updateSnapshot({ currentLabel: 'Gemini 2.5 Flash', modelId: 'gemini-2.5-flash', options: [], readOnly: true });
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).not.toBeNull();
+    picker.setTaskRunning(true, 'aistudio:2:conv:c');
+    expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+    const uxCss = readFileSync(
+      resolve(__dirname, '../entrypoints/workbench/ux-polish.css'),
+      'utf8',
+    );
+    expect(uxCss).toContain('.wb-model-switch-notice');
+    expect(uxCss).toContain('.wb-model-switch-notice-close');
 
     picker.dispose();
     root.remove();
