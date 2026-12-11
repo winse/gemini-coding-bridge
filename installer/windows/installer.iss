@@ -4,7 +4,7 @@
 
 #define MyAppName "Gemini Coding Bridge Host"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1"
+  #define MyAppVersion "0.2.2"
 #endif
 #define MyAppPublisher "Gemini Coding Bridge Contributors"
 #define MyHostName "com.geminicoding.bridge"

@@ -34,8 +34,11 @@ import {
 import {
   buildInitialTaskPrompt,
   buildProtocolReminderPrompt,
+  buildRefusalSafeRecoveryPrompt,
   buildSubagentTaskPrompt,
+  isAnyModelCapabilityRefusal,
   isLikelyModelRefusal,
+  isRefusalPauseReason,
   isTransientCapabilityDisclaimer,
 } from '../protocol/prompt';
 import { McpCatalogRegistry } from '../mcp/catalog';
@@ -75,8 +78,10 @@ import {
 import {
   ApprovalPolicy,
   normalizeApprovalPolicy,
+  PersistedModelSelection,
   WebModelPlatform,
 } from '../storage/preferences';
+import type { ComposerImageAttachment } from '../runtime-messages';
 import {
   computeOperationId,
   DEFAULT_AI_TIMEOUT_MS,
@@ -248,11 +253,19 @@ export interface EditAndRerunMessageInput {
   projectId?: string;
   projectNameOverride?: string;
   projectFolders?: ProjectFolderRef[];
+  images?: ComposerImageAttachment[];
+  addedImages?: ComposerImageAttachment[];
+  removedImageNames?: string[];
+  imagesModified?: boolean;
+  desiredModel?: PersistedModelSelection;
+  modelChanged?: boolean;
+  /** Allows returning `method: 'fresh-chat-required'` on Turn 0 when inline turn editor cannot edit images. */
+  allowFreshChatFallback?: boolean;
 }
 
 export interface EditAndRerunMessageResult {
   checkpoint: TaskCheckpoint;
-  method: 'native-edit' | 'composer-draft';
+  method: 'native-edit' | 'composer-draft' | 'fresh-chat-required';
 }
 
 export interface SyncConversationHistoryInput {
@@ -438,7 +451,7 @@ function getLastAssistantProse(cp: TaskCheckpoint | null | undefined): string {
         .join('\n')
         .trim();
       if (!text) continue;
-      if (isTransientCapabilityDisclaimer(text) || isLikelyModelRefusal(text)) {
+      if (isAnyModelCapabilityRefusal(text)) {
         if (!fallback) fallback = text;
         continue;
       }
@@ -479,23 +492,56 @@ export function isSessionDegraded(cp: Pick<TaskCheckpoint, 'round' | 'cumulative
   };
 }
 
+function isRefusalOrProtocolNoiseText(text: string | null | undefined): boolean {
+  const trimmed = text?.replace(/\s+/g, ' ').trim() ?? '';
+  if (!trimmed) return false;
+  if (isRefusalPauseReason(trimmed)) return true;
+  return /连续协议漂移熔断|协议格式漂移|自动协议提醒|协议漂移自动自愈|DRIFT_|TYPE_[A-F]_|未附带\s*`{0,3}gcb|未输出\s*gcb|缺少.*gcb|已生成协议(?:校准)?提醒/i.test(
+    trimmed,
+  );
+}
+
+function extractSubstantiveUserGoalFromMessages(
+  messages: readonly ChatMessage[] | undefined,
+): string {
+  if (!messages || messages.length === 0) return '';
+  let fallback = '';
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'user') continue;
+    const text = m.parts
+      .filter((p): p is { kind: 'text'; text: string } => p.kind === 'text')
+      .map((p) => p.text.trim())
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+    if (!text) continue;
+    if (!fallback) fallback = text;
+    if (!isPureContinuationCue(text)) {
+      return text;
+    }
+  }
+  return fallback;
+}
+
 /** V6 P2.3: Build a compact, structured Checkpoint Handoff prompt for starting a clean fresh session. */
 export function buildCheckpointHandoffPrompt(cp: TaskCheckpoint): string {
-  const firstUserMsg = cp.messages?.find((m) => m.role === 'user');
-  const originalGoal = firstUserMsg
-    ? firstUserMsg.parts
-        .filter((p): p is { kind: 'text'; text: string } => p.kind === 'text')
-        .map((p) => p.text)
-        .join('\n')
-        .trim()
-        .slice(0, 1200)
-    : cp.title || cp.recentSummary || '继续完成当前任务';
+  const extractedGoal = extractSubstantiveUserGoalFromMessages(cp.messages);
+  const originalGoal = (
+    extractedGoal ||
+    cp.title ||
+    (!isRefusalOrProtocolNoiseText(cp.recentSummary) ? cp.recentSummary : '') ||
+    '继续完成当前任务'
+  ).slice(0, 1200);
+  const cleanSummary = !isRefusalOrProtocolNoiseText(cp.recentSummary)
+    ? cp.recentSummary || '正在推进中'
+    : '正在推进中';
   const modifiedList =
     cp.modifiedFiles.length > 0 ? cp.modifiedFiles.slice(0, 24).join(', ') : '（暂无已修改文件）';
   return [
     '[Checkpoint Handoff · 新会话接续上下文]',
     `原任务目标：${originalGoal}`,
-    `当前进度摘要（已执行 ${cp.round} 轮）：${cp.recentSummary || '正在推进中'}`,
+    `当前进度摘要（已执行 ${cp.round} 轮）：${cleanSummary}`,
     `已修改文件：${modifiedList}`,
     `当前测试状态：${cp.testStatus}`,
     '请基于上述进度继续完成剩余开发与验证工作，避免重复已完成步骤。',
@@ -1172,6 +1218,8 @@ export class AgentRuntime {
       pauseReason: willAutoSend ? null : `待人工确认发送初始任务至 ${platformLabel}`,
       routeMismatchPaused: false,
       driftPaused: false,
+      refusalPaused: false,
+      consecutiveCapabilityRefusals: 0,
       platformBlockedPaused: false,
       aiQuestion: null,
       finalSummary: null,
@@ -1250,6 +1298,8 @@ export class AgentRuntime {
     cp.pauseReason = null;
     cp.routeMismatchPaused = false;
     cp.driftPaused = false;
+    cp.refusalPaused = false;
+    cp.consecutiveCapabilityRefusals = 0;
     cp.platformBlockedPaused = false;
     cp.aiQuestion = null;
     cp.pendingNextRound = nextRound;
@@ -1386,10 +1436,19 @@ export class AgentRuntime {
 
     const priorMissedProtocol =
       isMissingProtocolPause(cp) || this.lastCompletedTurnMissedEnvelope;
+    const rawLastSnapText = snap.gcbCodeBlocks.length === 0 ? snap.text : '';
+    const priorWasRefusal =
+      Boolean(cp.refusalPaused) ||
+      (cp.consecutiveCapabilityRefusals ?? 0) > 0 ||
+      isRefusalPauseReason(cp.pauseReason) ||
+      isAnyModelCapabilityRefusal(rawLastSnapText);
+    const activeUserTaskGoal = this.getActiveUserTaskIntentText(cp);
     const priorAssistantProse =
-      getLastAssistantProse(cp) || (snap.gcbCodeBlocks.length === 0 ? snap.text : '');
+      getLastAssistantProse(cp) ||
+      (!isAnyModelCapabilityRefusal(rawLastSnapText) ? rawLastSnapText : '');
     const needsMissingEnvelopeReminder =
       priorMissedProtocol ||
+      priorWasRefusal ||
       (isPureContinuationCue(trimmed) &&
         snap.gcbCodeBlocks.length === 0 &&
         snap.text.trim().length > 0 &&
@@ -1403,6 +1462,7 @@ export class AgentRuntime {
     cp.pauseReason = null;
     cp.routeMismatchPaused = false;
     cp.driftPaused = false;
+    cp.refusalPaused = false;
     cp.platformBlockedPaused = false;
     cp.aiQuestion = null;
     cp.pendingApproval = null;
@@ -1469,18 +1529,52 @@ export class AgentRuntime {
       });
       cp.pendingOutboundText = `（请结合上方已有对话历史继续处理以下请求）\n${bootstrapPrompt}`;
       cp.protocolBootstrapped = true;
-    } else if (needsMissingEnvelopeReminder) {
-      const hintedTools = inferHintedToolsFromProse(priorAssistantProse);
+    } else if (priorWasRefusal) {
+      const effectiveGoal =
+        isPureContinuationCue(trimmed) && activeUserTaskGoal ? activeUserTaskGoal : trimmed;
+      const hintedTools = inferHintedToolsFromProse(priorAssistantProse || effectiveGoal);
       cp.pendingOutboundText = [
         '[用户追问 · 请在当前会话上下文基础上继续]',
         trimmed,
         '',
         `[本轮标识] v=1 | session="${cp.sessionId}" | request="${nextReq}" | round=${nextRound}`,
+        buildRefusalSafeRecoveryPrompt({
+          session: cp.sessionId,
+          request: nextReq,
+          round: nextRound,
+          projectName: cp.projectName,
+          os: cp.os,
+          mode: cp.mode,
+          enableSubagents: !this.subagentContext,
+          preferredTool: hintedTools[0],
+          hintedTools,
+          taskContext: effectiveGoal,
+          recentProgress: priorAssistantProse,
+          omitHeader: true,
+          omitRoundIdentity: true,
+        }),
+      ].join('\n');
+    } else if (needsMissingEnvelopeReminder) {
+      const effectiveGoal =
+        isPureContinuationCue(trimmed) && activeUserTaskGoal ? activeUserTaskGoal : trimmed;
+      const hintedTools = inferHintedToolsFromProse(priorAssistantProse || effectiveGoal);
+      const taskGoalLine =
+        isPureContinuationCue(trimmed) && activeUserTaskGoal && activeUserTaskGoal !== trimmed
+          ? `[当前任务目标] ${activeUserTaskGoal.replace(/\s+/g, ' ').trim().slice(0, 180)}`
+          : '';
+      cp.pendingOutboundText = [
+        '[用户追问 · 请在当前会话上下文基础上继续]',
+        trimmed,
+        '',
+        `[本轮标识] v=1 | session="${cp.sessionId}" | request="${nextReq}" | round=${nextRound}`,
+        taskGoalLine,
         buildMissingEnvelopeGuidance(
           { session: cp.sessionId, request: nextReq, round: nextRound },
           hintedTools,
         ),
-      ].join('\n');
+      ]
+        .filter((line, idx) => line !== '' || idx === 2)
+        .join('\n');
     } else {
       cp.pendingOutboundText = [
         '[用户追问 · 请在当前会话上下文基础上继续]',
@@ -1954,6 +2048,8 @@ export class AgentRuntime {
       cp.pauseReason = null;
       cp.routeMismatchPaused = false;
       cp.driftPaused = false;
+      cp.refusalPaused = false;
+      cp.consecutiveCapabilityRefusals = 0;
       cp.platformBlockedPaused = false;
       cp.nativeConfirmationPending = null;
       this.clearStreamingPreview(cp);
@@ -1969,10 +2065,23 @@ export class AgentRuntime {
       this.adapter.markTurnBaseline(snap);
       await this.persistAndEmit();
 
+      if (
+        this.adapter.syncComposerImages &&
+        (input.imagesModified || (input.images && input.images.length > 0))
+      ) {
+        await this.adapter.syncComposerImages({
+          images: input.images ?? [],
+          ...(input.addedImages ? { addedImages: input.addedImages } : {}),
+          ...(input.removedImageNames ? { removedImageNames: input.removedImageNames } : {}),
+          ...(input.imagesModified ? { imagesModified: true } : {}),
+        });
+      }
+
       await this.confirmAndSendPending({
         allowDocumentRebind: true,
         tabId: input.tabId,
         replaceDraft: true,
+        ...(input.desiredModel ? { desiredModel: input.desiredModel } : {}),
       });
 
       return { checkpoint: this.current!, method: 'composer-draft' };
@@ -2011,9 +2120,29 @@ export class AgentRuntime {
       userTurnIndex: domUserTurnIndex,
       domMessageKey: targetMsg.domMessageKey ?? input.domMessageKey,
       targetSessionId: cp.sessionId,
+      ...(input.desiredModel ? { desiredModel: input.desiredModel } : {}),
+      ...(input.modelChanged ? { modelChanged: true } : {}),
+      ...(input.images ? { images: input.images } : {}),
+      ...(input.addedImages ? { addedImages: input.addedImages } : {}),
+      ...(input.removedImageNames ? { removedImageNames: input.removedImageNames } : {}),
+      ...(input.imagesModified ? { imagesModified: true } : {}),
     });
 
     if (editResult.method !== 'native-edit') {
+      if (editResult.imagesUnsupportedInInlineEditor) {
+        const isFirstUserTurn = targetUserPos === 0;
+        if (isFirstUserTurn && input.allowFreshChatFallback) {
+          return { checkpoint: cp, method: 'fresh-chat-required' };
+        }
+        const detailReason =
+          input.addedImages && input.addedImages.length > 0
+            ? `左侧 ${platformLabel} 页面的历史追问原地编辑不支持新增图片${isFirstUserTurn ? '' : '（仅首条消息可自动重开新对话附带图片）'}；请移除新增图片后重试，或在底部输入框直接附带图片发送`
+            : `左侧 ${platformLabel} 页面的历史追问原地编辑不支持移除已发送图片${isFirstUserTurn ? '' : '（仅首条消息可自动重开新对话替换图片）'}；请保留原图仅修改文字/模型，或在底部输入框重新发送`;
+        if (stoppedGeneration || wasActive) {
+          await this.transitionToPaused(`未能原地编辑消息：${detailReason}`);
+        }
+        throw new Error(detailReason);
+      }
       const reason =
         editResult.reason ??
         `未能在左侧 ${platformLabel} 页面找到该消息的「编辑」按钮（不会重复追加历史卡片）`;
@@ -2123,6 +2252,8 @@ export class AgentRuntime {
     cp.pauseReason = null;
     cp.routeMismatchPaused = false;
     cp.driftPaused = false;
+    cp.refusalPaused = false;
+    cp.consecutiveCapabilityRefusals = 0;
     cp.platformBlockedPaused = false;
     cp.nativeConfirmationPending = null;
     this.clearStreamingPreview(cp);
@@ -2469,6 +2600,7 @@ export class AgentRuntime {
     allowDocumentRebind?: boolean;
     tabId?: number;
     replaceDraft?: boolean;
+    desiredModel?: PersistedModelSelection;
     /** Force re-submitting even when the same round's user message is already the last rendered turn (used on explicit user retry after timeout exhaustion). */
     forceResend?: boolean;
   }): Promise<void> {
@@ -2569,6 +2701,7 @@ export class AgentRuntime {
         cp.pauseReason = null;
         cp.routeMismatchPaused = false;
         cp.driftPaused = false;
+        cp.refusalPaused = false;
         cp.platformBlockedPaused = false;
         cp.aiQuestion = null;
         this.resetAiRetryState(cp);
@@ -2629,6 +2762,7 @@ export class AgentRuntime {
           const sendText = activeAttachment ? activeAttachment.stubText : outboundText;
           const sendOpts = {
             ...(options?.replaceDraft ? { replaceDraft: true } : {}),
+            ...(options?.desiredModel ? { desiredModel: options.desiredModel } : {}),
             ...(activeAttachment ? { attachment: activeAttachment.attachment } : {}),
           };
           receipt = await this.adapter.send(
@@ -2769,6 +2903,7 @@ export class AgentRuntime {
       cp.pauseReason = null;
       cp.routeMismatchPaused = false;
       cp.driftPaused = false;
+      cp.refusalPaused = false;
       cp.platformBlockedPaused = false;
       cp.aiQuestion = null;
       cp.pendingFileLock = null;
@@ -2826,24 +2961,32 @@ export class AgentRuntime {
     const nextRound = cp.round + 1;
     const nextReq = `r${nextRound}`;
     this.normalizeCheckpointRoundLimit(cp, nextRound);
-    const hintedTools = inferHintedToolsFromProse(
-      getLastAssistantProse(cp) || this.getActiveUserTaskIntentText(cp),
-    );
+    const isRefusalRecovery =
+      Boolean(cp.refusalPaused) ||
+      (cp.consecutiveCapabilityRefusals ?? 0) > 0 ||
+      isRefusalPauseReason(cp.pauseReason);
+    const activeTaskGoal = this.getActiveUserTaskIntentText(cp);
+    const recentProse = getLastAssistantProse(cp);
+    const hintedTools = inferHintedToolsFromProse(recentProse || activeTaskGoal);
     cp.pendingOutboundText = buildProtocolReminderPrompt({
       session: cp.sessionId,
       request: nextReq,
       round: nextRound,
       projectName: cp.projectName,
       os: cp.os,
+      mode: cp.mode,
       enableSubagents: !this.subagentContext,
       lastError: cp.pauseReason,
       preferredTool: hintedTools[0],
       hintedTools,
-      taskContext: this.getActiveUserTaskIntentText(cp),
+      taskContext: activeTaskGoal,
+      recentProgress: recentProse,
+      refusalSafe: isRefusalRecovery,
     });
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextReq;
     cp.driftPaused = false;
+    cp.refusalPaused = false;
     cp.routeMismatchPaused = false;
     cp.platformBlockedPaused = false;
     cp.aiQuestion = null;
@@ -3450,6 +3593,7 @@ export class AgentRuntime {
 
       cp.routeMismatchPaused = false;
       cp.driftPaused = false;
+      cp.refusalPaused = false;
       cp.platformBlockedPaused = false;
       cp.aiQuestion = null;
       cp.sendingOutbound = false;
@@ -3543,6 +3687,7 @@ export class AgentRuntime {
     const wasDriftPaused = Boolean(cp.driftPaused);
     cp.routeMismatchPaused = false;
     cp.driftPaused = false;
+    cp.refusalPaused = false;
     cp.platformBlockedPaused = false;
     this.resetAiRetryState(cp);
 
@@ -4086,8 +4231,15 @@ export class AgentRuntime {
         const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
         const isIdleContinuation = !wasActivelyGenerating;
         const isPureContinue = allSteers.length === 1 && isPureContinuationCue(trimmed);
+        const priorWasRefusal =
+          Boolean(cp.refusalPaused) ||
+          (cp.consecutiveCapabilityRefusals ?? 0) > 0 ||
+          isAnyModelCapabilityRefusal(afterStop.gcbCodeBlocks.length === 0 ? afterStop.text : '');
+        const activeTaskGoal = this.getActiveUserTaskIntentText(cp);
+        const recentProse = getLastAssistantProse(cp);
         const needsProtocolGuidance =
           prevTurnMissedGcb ||
+          priorWasRefusal ||
           (isIdleContinuation &&
             isPureContinue &&
             afterStop.gcbCodeBlocks.length === 0 &&
@@ -4097,14 +4249,42 @@ export class AgentRuntime {
           : isPureContinue
             ? '[用户在生成中补充提示 · 请继续当前思路并在末尾输出工具块]'
             : '[用户在生成中直接插队纠偏 · 请立即停止上轮未完成思路并优先遵循]';
-        const guidanceTail = needsProtocolGuidance
-          ? buildMissingEnvelopeGuidance(
-              { session: cp.sessionId, request: nextReq, round: nextRound },
-              inferHintedToolsFromProse(getLastAssistantProse(cp) || afterStop.text),
-            )
-          : '请基于最新指令在同一条回复末尾输出唯一 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识；切勿仅输出纯文本行动预告而不附带代码块。';
+        const effectiveGoal = isPureContinue && activeTaskGoal ? activeTaskGoal : trimmed;
+        const hintedTools = inferHintedToolsFromProse(
+          recentProse || (!isAnyModelCapabilityRefusal(afterStop.text) ? afterStop.text : '') || effectiveGoal,
+        );
+        const guidanceTail = priorWasRefusal
+          ? buildRefusalSafeRecoveryPrompt({
+              session: cp.sessionId,
+              request: nextReq,
+              round: nextRound,
+              projectName: cp.projectName,
+              os: cp.os,
+              mode: cp.mode,
+              enableSubagents: !this.subagentContext,
+              preferredTool: hintedTools[0],
+              hintedTools,
+              taskContext: effectiveGoal,
+              recentProgress: recentProse,
+              omitHeader: true,
+              omitRoundIdentity: true,
+            })
+          : needsProtocolGuidance
+            ? [
+                isPureContinue && activeTaskGoal && activeTaskGoal !== trimmed
+                  ? `[当前任务目标] ${activeTaskGoal.replace(/\s+/g, ' ').trim().slice(0, 180)}`
+                  : '',
+                buildMissingEnvelopeGuidance(
+                  { session: cp.sessionId, request: nextReq, round: nextRound },
+                  hintedTools,
+                ),
+              ]
+                .filter(Boolean)
+                .join('\n')
+            : '请基于最新指令在同一条回复末尾输出唯一 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识；切勿仅输出纯文本行动预告而不附带代码块。';
 
         this.lastCompletedTurnMissedEnvelope = false;
+        cp.refusalPaused = false;
         cp.pendingNextRound = nextRound;
         cp.pendingNextRequestId = nextReq;
         cp.pendingOutboundText = [
@@ -4208,6 +4388,14 @@ export class AgentRuntime {
   buildCompactionHandoff(): string {
     const cp = this.current;
     if (!cp) return '';
+    const originalGoal = (
+      this.getActiveUserTaskIntentText(cp) ||
+      extractSubstantiveUserGoalFromMessages(cp.messages) ||
+      cp.title ||
+      ''
+    )
+      .trim()
+      .slice(0, 1200);
     const filesLine = cp.modifiedFiles.length > 0 ? cp.modifiedFiles.join(', ') : '无';
     const subLines = (cp.subagents ?? [])
       .map(
@@ -4215,19 +4403,29 @@ export class AgentRuntime {
           `- [${s.role}] ${s.subagentId} (${s.status}): ${(s.summary ?? s.currentActivity).slice(0, 140)}`,
       )
       .join('\n');
-    const recentLogs = cp.logs
+    const cleanLogs = cp.logs
+      .filter((l) => !isRefusalOrProtocolNoiseText(l.summary))
       .slice(-8)
       .map((l) => `- [R${l.round}] ${l.summary}`)
       .join('\n');
+    const cleanPauseReason =
+      cp.pauseReason && !isRefusalOrProtocolNoiseText(cp.pauseReason) ? cp.pauseReason : '';
+    const lastProse = getLastAssistantProse(cp);
+    const cleanLastProse =
+      lastProse && !isRefusalOrProtocolNoiseText(lastProse)
+        ? lastProse.replace(/\s+/g, ' ').trim().slice(0, 400)
+        : '';
     return [
       `# 会话交接摘要（项目：${cp.projectName} · 原会话 ${cp.sessionId}）`,
+      originalGoal ? `- 原任务目标：${originalGoal}` : '',
       `- 已完成轮次：${formatRoundLabel(cp.round, cp.maxRounds)}`,
       `- 已修改文件：${filesLine}`,
       `- Host 权威测试状态：${cp.testStatus}`,
-      cp.pauseReason ? `- 当前状态/卡点：${cp.pauseReason}` : '',
+      cleanPauseReason ? `- 当前状态/卡点：${cleanPauseReason}` : '',
       subLines ? `## 子代理产出摘要\n${subLines}` : '',
+      cleanLastProse ? `## 上一阶段代码分析/进度摘要\n${cleanLastProse}` : '',
       '## 最近关键进展',
-      recentLogs || '- 无',
+      cleanLogs || '- 无',
       '\n请基于上述上下文在新会话中继续推进未完成目标。',
     ]
       .filter(Boolean)
@@ -4722,18 +4920,22 @@ export class AgentRuntime {
       const priorAssistantProse = getLastAssistantProse(cp);
       const trimmedProse = cleanProse.trim();
       const refusalDetected = isLikelyModelRefusal(trimmedProse);
-      const questionDetected = Boolean(trimmedProse) && isLikelyPlainTextQuestion(trimmedProse);
+      const capabilityDisclaimerDetected =
+        !refusalDetected && isTransientCapabilityDisclaimer(trimmedProse);
+      const anyCapabilityRefusal = refusalDetected || capabilityDisclaimerDetected;
+      const questionDetected =
+        Boolean(trimmedProse) && !anyCapabilityRefusal && isLikelyPlainTextQuestion(trimmedProse);
       const hasRunningJobs =
         this.jobReactor.hasRunningJobs() && !this.stopRequested && !this.pauseRequested;
 
-      if (trimmedProse && (hasRunningJobs || refusalDetected || questionDetected)) {
+      if (trimmedProse && (hasRunningJobs || anyCapabilityRefusal || questionDetected)) {
         this.pushMessage({
           id: `msg-a-${Date.now().toString(36)}`,
           role: 'assistant',
           round: cp.round,
           timestampMs: Date.now(),
           parts: [{ kind: 'text', text: trimmedProse }],
-          isDriftRecoveryProse: refusalDetected || undefined,
+          isDriftRecoveryProse: anyCapabilityRefusal || undefined,
         });
       }
       if (hasRunningJobs) {
@@ -4786,7 +4988,7 @@ export class AgentRuntime {
         }
         return;
       }
-      if (this.subagentContext && refusalDetected) {
+      if (this.subagentContext && anyCapabilityRefusal) {
         const excerpt = trimmedProse.slice(0, 180);
         cp.finalSummary = `[子代理触发模型拒答/能力限制] 模型回复：「${excerpt}」。请主代理改用 list_files / search / read_files 在当前主会话中直接完成该子任务，切勿重复派发相同子代理。`;
         this.subagentContext.onPlatformBlocked?.();
@@ -4794,14 +4996,81 @@ export class AgentRuntime {
         await this.transitionToFailed(`模型返回拒答/能力限制：${excerpt}`);
         return;
       }
-      if (refusalDetected) {
+      if (anyCapabilityRefusal) {
         this.lastCompletedTurnMissedEnvelope = true;
-        cp.driftPaused = true;
+        const streak = (cp.consecutiveCapabilityRefusals ?? 0) + 1;
+        cp.consecutiveCapabilityRefusals = streak;
         const excerpt = trimmedProse.slice(0, 120);
-        this.appendLog('error', `模型返回拒答/能力限制：${excerpt}`);
-        await this.transitionToPaused(
-          `模型返回拒答/能力限制（「${excerpt}」），可点击「一键发送完整协议重置」重申由本地扩展执行 JSON 工具块，或切换至备用通道续跑`,
-        );
+
+        // Allow at most 1 calm, pure-text JSON reframe on the FIRST transient text-AI disclaimer.
+        // Hard language-model refusals or 2+ consecutive disclaimers prove the thread context is
+        // poisoned by prior refusal turns: halt immediately and recommend a clean new-session handoff.
+        if (capabilityDisclaimerDetected && streak === 1) {
+          const latestSnap = await this.adapter.snapshot().catch(() => null);
+          const hasComposerDraft = Boolean(latestSnap && latestSnap.draft.trim().length > 0);
+          const uiAvailable = this.uiPanelConnected || Boolean(this.subagentContext);
+          const priorDriftConsumed = this.driftBudget.getRemaining() === 0;
+          if (
+            this.missingEnvelopeBudget.canAutoRemind({
+              autoSend: cp.autoSend,
+              hasComposerDraft,
+              uiAvailable,
+              priorDriftConsumed,
+            })
+          ) {
+            const step = this.missingEnvelopeBudget.consume(priorDriftConsumed);
+            if (step) {
+              const nextRound = cp.round + 1;
+              const nextReq = `r${nextRound}`;
+              this.normalizeCheckpointRoundLimit(cp, nextRound);
+              const activeTaskGoal = this.getActiveUserTaskIntentText(cp);
+              const hintedTools = inferHintedToolsFromProse(priorAssistantProse || activeTaskGoal);
+              const effectiveHints =
+                hintedTools.length > 0 ? hintedTools : (['read_files', 'edit_files', 'search'] as const);
+              const reminderPrompt = buildRefusalSafeRecoveryPrompt({
+                session: cp.sessionId,
+                request: nextReq,
+                round: nextRound,
+                projectName: cp.projectName,
+                os: cp.os,
+                mode: cp.mode,
+                enableSubagents: !this.subagentContext,
+                preferredTool: effectiveHints[0],
+                hintedTools: effectiveHints,
+                taskContext: activeTaskGoal,
+                recentProgress: priorAssistantProse,
+              });
+              const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+              this.appendLog(
+                'protocol',
+                `[能力限制单次纯文本自愈 1/1] 检测到瞬时文本限制回复，已改用纯文本 JSON 提示重试`,
+                trimmedProse.slice(0, 600),
+              );
+              cp.pendingOutboundText = reminderPrompt;
+              cp.pendingNextRound = nextRound;
+              cp.pendingNextRequestId = nextReq;
+              cp.driftPaused = false;
+              cp.refusalPaused = false;
+              cp.pauseReason = null;
+              cp.state = 'SEND_RESULT';
+              cp.sendingOutbound = true;
+              cp.phaseStartedAtMs = Date.now();
+              cp.currentActivity = `检测到 ${platformLabel} 短暂能力限制提示，正在尝试 1 次纯文本 JSON 提醒恢复...`;
+              await this.persistAndEmit();
+              await this.confirmAndSendPending();
+              return;
+            }
+          }
+        }
+
+        cp.driftPaused = true;
+        cp.refusalPaused = true;
+        this.appendLog('error', `模型返回拒答/能力限制（连续第 ${streak} 次）：${excerpt}`);
+        const pauseMsg =
+          streak >= 2
+            ? `当前会话已连续 ${streak} 次触发模型拒答/能力限制（「${excerpt}」），上下文已被拒答记录污染，继续在本会话内发送提醒通常无法修正；推荐点击「新会话无损接续 →」在干净新会话续跑，或切换至备用通道`
+            : `模型返回拒答/能力限制（「${excerpt}」），推荐点击「新会话无损接续 →」在干净新会话续跑，或尝试「纯文本格式重试」/ 切换至备用通道`;
+        await this.transitionToPaused(pauseMsg);
         return;
       }
       if (questionDetected) {
@@ -4861,6 +5130,8 @@ export class AgentRuntime {
 
     if (!env) return;
     this.lastCompletedTurnMissedEnvelope = false;
+    cp.consecutiveCapabilityRefusals = 0;
+    cp.refusalPaused = false;
 
     if (env.type === 'ask') {
       if (cleanProse && cleanProse.trim() !== env.question.trim()) {
@@ -6847,6 +7118,7 @@ export class AgentRuntime {
           taskContext: this.getActiveUserTaskIntentText(cp),
           projectName: cp.projectName,
           os: cp.os,
+          mode: cp.mode,
           enableSubagents: !this.subagentContext,
           lastError: reason,
         });
@@ -6885,6 +7157,7 @@ export class AgentRuntime {
         taskContext: this.getActiveUserTaskIntentText(cp),
         projectName: cp.projectName,
         os: cp.os,
+        mode: cp.mode,
         enableSubagents: !this.subagentContext,
         lastError: reason,
       });
@@ -7834,6 +8107,7 @@ export class AgentRuntime {
   private getActiveUserTaskIntentText(cp: TaskCheckpoint): string {
     const messages = cp.messages ?? [];
     let latestTask = '';
+    let fallbackTask = '';
     const trailingSteers: string[] = [];
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const msg = messages[i];
@@ -7842,15 +8116,23 @@ export class AgentRuntime {
         const part = msg.parts[j];
         if (!part) continue;
         if (part.kind === 'steering' && part.text.trim()) {
-          trailingSteers.unshift(part.text.trim());
+          if (!isPureContinuationCue(part.text.trim())) {
+            trailingSteers.unshift(part.text.trim());
+          }
         } else if (part.kind === 'text' && part.text.trim()) {
-          latestTask = part.text.trim();
-          break;
+          const text = part.text.trim();
+          if (!fallbackTask) {
+            fallbackTask = text;
+          }
+          if (!isPureContinuationCue(text)) {
+            latestTask = text;
+            break;
+          }
         }
       }
       if (latestTask) break;
     }
-    return [latestTask, ...trailingSteers].filter(Boolean).join('\n');
+    return [latestTask || fallbackTask, ...trailingSteers].filter(Boolean).join('\n');
   }
 
   private pushMessage(msg: ChatMessage): void {

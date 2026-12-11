@@ -238,6 +238,10 @@ export interface TaskCheckpoint {
   pauseReason: string | null;
   routeMismatchPaused?: boolean;
   driftPaused?: boolean;
+  /** True when `PAUSED` specifically due to model capability refusal ("I am a language model / text AI"). */
+  refusalPaused?: boolean;
+  /** Consecutive capability-refusal/disclaimer turns observed without a valid GCB envelope. */
+  consecutiveCapabilityRefusals?: number;
   platformBlockedPaused?: boolean;
   /** True when `PAUSED` specifically because model reply timed out after exhausting all automatic retries and requires user confirmation. */
   timeoutPaused?: boolean;

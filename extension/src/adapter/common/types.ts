@@ -1,3 +1,6 @@
+import type { ComposerImageAttachment } from '../../runtime-messages';
+import type { PersistedModelSelection } from '../../storage/preferences';
+
 export interface ConversationSnapshot {
   route: string;
   conversationKey: string;
@@ -109,6 +112,15 @@ export interface SendMessageOptions {
   attachment?: TextAttachmentPayload;
   /** Optional override for attachment upload settle timeout (default 6000ms, mainly for tests). */
   attachmentSettleTimeoutMs?: number;
+  /** Optional explicit model selection to apply before sending (e.g. chosen in history editor). */
+  desiredModel?: PersistedModelSelection;
+}
+
+export interface SyncComposerImagesParams {
+  images: ComposerImageAttachment[];
+  addedImages?: ComposerImageAttachment[];
+  removedImageNames?: string[];
+  imagesModified?: boolean;
 }
 
 export interface EditUserTurnParams {
@@ -117,11 +129,20 @@ export interface EditUserTurnParams {
   userTurnIndex: number;
   domMessageKey?: string;
   targetSessionId?: string;
+  desiredModel?: PersistedModelSelection;
+  /** True when the user explicitly selected/switched a model in the inline history editor. */
+  modelChanged?: boolean;
+  images?: ComposerImageAttachment[];
+  addedImages?: ComposerImageAttachment[];
+  removedImageNames?: string[];
+  imagesModified?: boolean;
 }
 
 export interface EditUserTurnResult {
   method: 'native-edit' | 'not-found';
   reason?: string;
+  /** True when the turn was editable in-place, but the page's inline turn editor does not support image edits. */
+  imagesUnsupportedInInlineEditor?: boolean;
   /** Number of assistant turns strictly preceding the edited user turn in DOM order. */
   baselineAssistantCount?: number;
   /** Stable messageKey of the assistant turn immediately preceding the edited user turn. */
@@ -167,6 +188,8 @@ export interface PlatformAdapter {
   markTurnBaseline(snapshot: ConversationSnapshot): void;
   readTranscript?(): Promise<ConversationTranscript>;
   editUserTurn?(params: EditUserTurnParams): Promise<EditUserTurnResult>;
+  /** Synchronizes page composer image previews before re-sending an edited unsent draft. */
+  syncComposerImages?(params: SyncComposerImagesParams): Promise<void>;
   /** Safely clicks a native Retry / Regenerate / Rerun button for the active failed or stopped turn without touching historical rounds. */
   retryLastTurn?(options?: RetryLastTurnOptions): Promise<RetryLastTurnResult>;
 }

@@ -1744,8 +1744,12 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
 
     const expandedLeftBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-left"]')!;
     const expandedRightBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!;
+    const brandBar = root.querySelector('.wb-brand-bar');
     expect(expandedLeftBtn.closest('.wb-brand-bar')).not.toBeNull();
-    expect(root.querySelector('.wb-brand-bar')?.firstElementChild).toBe(expandedLeftBtn);
+    expect(brandBar?.firstElementChild?.classList.contains('wb-brand-title')).toBe(true);
+    expect(brandBar?.firstElementChild?.nextElementSibling?.classList.contains('wb-pill')).toBe(true);
+    expect(brandBar?.firstElementChild?.nextElementSibling?.textContent).toBe('V7');
+    expect(brandBar?.lastElementChild).toBe(expandedLeftBtn);
     expect(root.querySelector('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')).toBeNull();
     expect(expandedRightBtn.closest('.wb-right-header')).not.toBeNull();
     expect(root.querySelector('.wb-right-header')?.firstElementChild).toBe(expandedRightBtn);

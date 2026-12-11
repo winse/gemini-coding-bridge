@@ -39,6 +39,17 @@ export interface WorkbenchModelPickerHandle {
   }): void;
   setTaskRunning(running: boolean, contextKey?: string | null): void;
   flushPendingSelection(): void;
+  /** Creates a synchronized model selector button (e.g. inside the historical message inline editor). */
+  createInlineTriggerButton(opts?: { testid?: string; className?: string }): {
+    button: HTMLButtonElement;
+    dispose(): void;
+  };
+  /** Returns the current desired model selection when editable, or null in read-only mode. */
+  getDesiredSelection(): PersistedModelSelection | null;
+  /** Returns true if the model selection popover is currently open. */
+  isMenuOpen(): boolean;
+  /** Closes the model selection popover if open. */
+  closeMenu(): void;
   dispose(): void;
 }
 
@@ -204,6 +215,8 @@ export function mountWorkbenchModelPicker(
   let popoverEl: HTMLDivElement | null = null;
   let submenuPopoverEl: HTMLDivElement | null = null;
   let submenuCloseTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeAnchorBtn: HTMLButtonElement | null = null;
+  const externalTriggers = new Set<HTMLButtonElement>();
   let taskRunning = Boolean(options.initialTaskRunning);
   let taskContextKey: string | null = null;
   let midRunNoticeVisible = false;
@@ -342,6 +355,13 @@ export function mountWorkbenchModelPicker(
     return root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
   }
 
+  function getActiveAnchorButton(): HTMLButtonElement | null {
+    if (activeAnchorBtn && activeAnchorBtn.isConnected) {
+      return activeAnchorBtn;
+    }
+    return getLiveModelButton();
+  }
+
   function clearSubmenuCloseTimer(): void {
     if (submenuCloseTimer !== null) {
       clearTimeout(submenuCloseTimer);
@@ -377,6 +397,7 @@ export function mountWorkbenchModelPicker(
   function closePopover(): void {
     closeSubmenu();
     menuOpen = false;
+    activeAnchorBtn = null;
     if (popoverEl) {
       popoverEl.remove();
       popoverEl = null;
@@ -384,6 +405,11 @@ export function mountWorkbenchModelPicker(
     const btn = getLiveModelButton();
     if (btn) {
       btn.setAttribute('aria-expanded', 'false');
+    }
+    for (const trig of externalTriggers) {
+      if (trig.isConnected && !isReadOnly()) {
+        trig.setAttribute('aria-expanded', 'false');
+      }
     }
   }
 
@@ -513,7 +539,7 @@ export function mountWorkbenchModelPicker(
         applyingPending = false;
         syncButtonDom();
         if (menuOpen) {
-          const liveBtn = getLiveModelButton();
+          const liveBtn = getActiveAnchorButton();
           if (liveBtn) renderPopover(liveBtn);
         }
       });
@@ -736,9 +762,11 @@ export function mountWorkbenchModelPicker(
     const rawLeft = fitsRight ? popRect.right + gap : popRect.left - subW - gap;
     const left = Math.max(8, Math.min(rawLeft, winW - subW - 8));
 
-    // Align submenu bottom near the trigger row / main popover bottom (like Gemini Web Fig. 3).
-    const anchorBottom = Math.max(trigRect.bottom + 6, popRect.bottom);
-    const rawTop = anchorBottom - subH;
+    // Align submenu vertically near trigger row, adapting to downward vs upward main popover placement.
+    const rawTop =
+      popoverEl.dataset.placement === 'bottom'
+        ? trigRect.top - 6
+        : Math.max(trigRect.bottom + 6, popRect.bottom) - subH;
     const top = Math.max(8, Math.min(rawTop, winH - subH - 8));
 
     subPop.style.left = `${Math.round(left)}px`;
@@ -884,13 +912,41 @@ export function mountWorkbenchModelPicker(
 
     const r = anchorBtn.getBoundingClientRect();
     const winW = window.innerWidth || doc.documentElement?.clientWidth || 1280;
+    const winH = window.innerHeight || doc.documentElement?.clientHeight || 800;
     const popW = pop.offsetWidth || 236;
     const popH = pop.offsetHeight || 160;
     const left = Math.max(8, Math.min(r.right - popW, winW - popW - 8));
-    const top = Math.max(8, r.top - popH - 6);
+    const spaceAbove = r.top - 8;
+    const spaceBelow = winH - r.bottom - 8;
+    let top: number;
+    let placement: 'top' | 'bottom' = 'top';
+    if (spaceAbove >= popH + 6) {
+      top = r.top - popH - 6;
+      placement = 'top';
+    } else if (spaceBelow >= popH + 6) {
+      top = r.bottom + 6;
+      placement = 'bottom';
+    } else if (spaceBelow > spaceAbove) {
+      top = Math.max(8, Math.min(r.bottom + 6, winH - popH - 8));
+      placement = 'bottom';
+    } else {
+      top = Math.max(8, r.top - popH - 6);
+      placement = 'top';
+    }
     pop.style.left = `${Math.round(left)}px`;
     pop.style.top = `${Math.round(top)}px`;
+    pop.dataset.placement = placement;
 
+    activeAnchorBtn = anchorBtn;
+    const mainBtn = getLiveModelButton();
+    if (mainBtn && mainBtn !== anchorBtn && !isReadOnly()) {
+      mainBtn.setAttribute('aria-expanded', 'false');
+    }
+    for (const trig of externalTriggers) {
+      if (trig !== anchorBtn && trig.isConnected && !isReadOnly()) {
+        trig.setAttribute('aria-expanded', 'false');
+      }
+    }
     anchorBtn.setAttribute('aria-expanded', 'true');
 
     if (reopenTrigger) {
@@ -898,11 +954,11 @@ export function mountWorkbenchModelPicker(
     }
   }
 
-  function createModelButton(): HTMLButtonElement {
+  function createModelButton(opts?: { testid?: string; className?: string }): HTMLButtonElement {
     const btn = doc.createElement('button');
     btn.type = 'button';
-    btn.className = 'wb-btn wb-btn-ghost wb-composer-model-btn';
-    btn.dataset.testid = 'wb-composer-model-btn';
+    btn.className = `wb-btn wb-btn-ghost wb-composer-model-btn ${opts?.className ?? ''}`.trim();
+    btn.dataset.testid = opts?.testid ?? 'wb-composer-model-btn';
     btn.title = '切换模型（运行中也可随时修改，将在下一轮请求前自动生效）';
 
     const labelSpan = doc.createElement('span');
@@ -919,11 +975,12 @@ export function mountWorkbenchModelPicker(
         closePopover();
         return;
       }
-      if (menuOpen) {
+      if (menuOpen && activeAnchorBtn === btn) {
         closePopover();
         return;
       }
       menuOpen = true;
+      activeAnchorBtn = btn;
       const hasCachedPrimary = snapshot.options.some((o) => !o.submenuParent);
       // If we already fetched or hydrated the model list, open immediately without blocking on left page!
       if (hasFetchedFullMenu && hasCachedPrimary) {
@@ -962,7 +1019,7 @@ export function mountWorkbenchModelPicker(
         .finally(() => {
           loading = false;
           syncButtonDom();
-          const liveBtn = getLiveModelButton();
+          const liveBtn = getActiveAnchorButton();
           if (menuOpen && liveBtn && !isReadOnly()) {
             renderPopover(liveBtn);
           }
@@ -974,20 +1031,7 @@ export function mountWorkbenchModelPicker(
 
   let cachedModelBtn: HTMLButtonElement | null = null;
 
-  function syncButtonDom(): void {
-    const compRight = root.querySelector<HTMLElement>('.wb-composer-right');
-    if (!compRight) {
-      cachedModelBtn = null;
-      return;
-    }
-
-    let btn = compRight.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
-    if (!btn) {
-      btn = createModelButton();
-      compRight.prepend(btn);
-    }
-    cachedModelBtn = btn;
-
+  function renderButtonState(btn: HTMLButtonElement): void {
     const readonly = isReadOnly();
     const labelSpan = btn.querySelector<HTMLElement>('.wb-composer-model-label');
     const nextLabel = readonly
@@ -1027,7 +1071,8 @@ export function mountWorkbenchModelPicker(
       btn.setAttribute('aria-disabled', 'true');
       btn.removeAttribute('aria-expanded');
       btn.classList.remove('gcb-ux-pending', 'has-pending-model');
-      const fullDisplay = formatModelDisplayLabel({ modelName: displayName, thinkingLevel: displayLevel }) || displayName;
+      const fullDisplay =
+        formatModelDisplayLabel({ modelName: displayName, thinkingLevel: displayLevel }) || displayName;
       btn.title = snapshot.currentLabel
         ? `当前模型：${fullDisplay}${snapshot.modelId ? ` (${snapshot.modelId})` : ''} · 从 AI Studio 面板读取，暂不支持在此修改`
         : '暂未检测到 AI Studio Run settings 面板中的模型配置（暂不支持在此修改）';
@@ -1049,9 +1094,28 @@ export function mountWorkbenchModelPicker(
     btn.title = pendingSelection
       ? `已选定「${pendingDisplay}」，将在页面空闲或下一轮请求前自动切换生效`
       : '切换模型（运行中也可随时修改，将在下一轮请求前自动生效）';
-    const expandedStr = String(menuOpen);
+    const expandedStr = String(menuOpen && activeAnchorBtn === btn);
     if (btn.getAttribute('aria-expanded') !== expandedStr) {
       btn.setAttribute('aria-expanded', expandedStr);
+    }
+  }
+
+  function syncButtonDom(): void {
+    const compRight = root.querySelector<HTMLElement>('.wb-composer-right');
+    if (compRight) {
+      let btn = compRight.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]');
+      if (!btn) {
+        btn = createModelButton();
+        compRight.prepend(btn);
+      }
+      cachedModelBtn = btn;
+      renderButtonState(btn);
+    } else {
+      cachedModelBtn = null;
+    }
+
+    for (const trig of externalTriggers) {
+      renderButtonState(trig);
     }
   }
 
@@ -1062,6 +1126,9 @@ export function mountWorkbenchModelPicker(
     if (submenuPopoverEl && target && submenuPopoverEl.contains(target)) return;
     const btn = getLiveModelButton();
     if (btn && target && btn.contains(target)) return;
+    for (const trig of externalTriggers) {
+      if (target && trig.contains(target)) return;
+    }
     closePopover();
   };
 
@@ -1192,7 +1259,7 @@ export function mountWorkbenchModelPicker(
       }
       syncButtonDom();
       if (menuOpen) {
-        const btn = getLiveModelButton();
+        const btn = getActiveAnchorButton();
         if (btn) renderPopover(btn);
       }
     },
@@ -1345,7 +1412,7 @@ export function mountWorkbenchModelPicker(
       }
       syncButtonDom();
       if (menuOpen) {
-        const btn = getLiveModelButton();
+        const btn = getActiveAnchorButton();
         if (btn) renderPopover(btn);
       }
     },
@@ -1364,8 +1431,37 @@ export function mountWorkbenchModelPicker(
       if (isReadOnly()) return;
       flushPendingSelectionInternal();
     },
+    createInlineTriggerButton(triggerOpts) {
+      const btn = createModelButton({
+        testid: triggerOpts?.testid ?? 'wb-inline-edit-model-btn',
+        className: triggerOpts?.className,
+      });
+      externalTriggers.add(btn);
+      renderButtonState(btn);
+      return {
+        button: btn,
+        dispose() {
+          if (activeAnchorBtn === btn) {
+            closePopover();
+          }
+          externalTriggers.delete(btn);
+        },
+      };
+    },
+    getDesiredSelection() {
+      if (isReadOnly()) return null;
+      const base = pendingSelection ?? desiredSelection ?? deriveSelectionFromSnapshot(snapshot, null);
+      return base ? { ...base } : null;
+    },
+    isMenuOpen() {
+      return menuOpen;
+    },
+    closeMenu() {
+      closePopover();
+    },
     dispose() {
       closePopover();
+      externalTriggers.clear();
       hideMidRunNotice();
       observer.disconnect();
       doc.removeEventListener('click', onDocClick);

@@ -165,6 +165,12 @@ export type BackgroundToContentMessage =
       userTurnIndex: number;
       domMessageKey?: string;
       targetSessionId?: string;
+      desiredModel?: PersistedModelSelection;
+      modelChanged?: boolean;
+      images?: ComposerImageAttachment[];
+      addedImages?: ComposerImageAttachment[];
+      removedImageNames?: string[];
+      imagesModified?: boolean;
     }
   | { channel: 'gcb:content-cmd'; cmd: 'getSidebarConversations' }
   | {
@@ -365,6 +371,12 @@ export type SidePanelActionPayload =
       userTurnIndex: number;
       messageId?: string;
       domMessageKey?: string;
+      images?: ComposerImageAttachment[];
+      addedImages?: ComposerImageAttachment[];
+      removedImageNames?: string[];
+      imagesModified?: boolean;
+      modelSelection?: PersistedModelSelection;
+      modelChanged?: boolean;
     }
   | {
       channel: 'gcb:ui-action';

@@ -1,5 +1,6 @@
 import { InPageWorkbenchMode } from '../runtime-messages';
 import { WebModelPlatform } from '../storage/preferences';
+import { isExtensionContextValid } from './extension-context';
 
 export const INPAGE_WORKBENCH_HOST_ID = 'gcb-inpage-workbench-host';
 
@@ -27,6 +28,8 @@ export interface InPageWorkbenchHostOptions {
   initialPageSupported?: boolean;
   /** Optional callback invoked whenever the in-page workbench mode changes. */
   onModeChange?: (mode: InPageWorkbenchMode) => void;
+  /** Optional callback invoked if the host detects that the extension context was invalidated. */
+  onContextInvalidated?: () => void;
 }
 
 export interface InPageWorkbenchHostHandle {
@@ -37,6 +40,7 @@ export interface InPageWorkbenchHostHandle {
   scheduleReopenAfterReload(): void;
   setLauncherSuppressed(suppressed: boolean): void;
   setStatusDot(kind: 'idle' | 'busy' | 'warn'): void;
+  handleContextInvalidated(): void;
   dispose(): void;
 }
 
@@ -306,6 +310,7 @@ export function mountInPageWorkbenchHost(
   let modeBeforeUnsupported: InPageWorkbenchMode | null = null;
   let hasLocalModeMutation = false;
   let restoredFromSessionReopen = false;
+  let contextInvalidated = false;
   let disposed = false;
   let iframeEl: HTMLIFrameElement | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -329,8 +334,18 @@ export function mountInPageWorkbenchHost(
     }, 5000);
   }
 
+  function notifyContextInvalidated(): void {
+    if (contextInvalidated) return;
+    contextInvalidated = true;
+    try {
+      options.onContextInvalidated?.();
+    } catch {
+      // Ignore observer callback errors
+    }
+  }
+
   function persistLayout(): void {
-    if (!isHostInteractive()) return;
+    if (contextInvalidated || !isHostInteractive()) return;
     try {
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         const payload: PersistedLayout = {
@@ -353,7 +368,7 @@ export function mountInPageWorkbenchHost(
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
         void Promise.resolve(chrome.storage.local.get(STORAGE_KEY_LAYOUT))
           .then((data) => {
-            if (disposed) return;
+            if (disposed || contextInvalidated) return;
             const saved = (data as Record<string, unknown> | undefined)?.[STORAGE_KEY_LAYOUT] as
               | PersistedLayout
               | undefined;
@@ -421,6 +436,19 @@ export function mountInPageWorkbenchHost(
   }
 
   function ensureIframe(): boolean {
+    if (contextInvalidated) {
+      showReloadToast('扩展刚更新或已重载，请按 F5 刷新当前页面后重新打开主工作台。');
+      return false;
+    }
+    if (!options.resolveIframeUrl && typeof chrome !== 'undefined' && !isExtensionContextValid()) {
+      if (iframeEl) {
+        iframeEl.remove();
+        iframeEl = null;
+      }
+      notifyContextInvalidated();
+      showReloadToast('扩展刚更新或已重载，请按 F5 刷新当前页面后重新打开主工作台。');
+      return false;
+    }
     if (iframeEl && iframeEl.isConnected) return true;
     let srcUrl: string;
     try {
@@ -428,9 +456,13 @@ export function mountInPageWorkbenchHost(
         srcUrl = options.resolveIframeUrl();
       } else {
         const base = chrome.runtime.getURL('/workbench.html');
+        if (!base || base.startsWith('chrome-extension://invalid/')) {
+          throw new Error('Extension context invalidated.');
+        }
         srcUrl = `${base}?embedded=1&platform=${encodeURIComponent(options.platform)}`;
       }
     } catch {
+      notifyContextInvalidated();
       showReloadToast('扩展刚更新或已重载，请按 F5 刷新当前页面后重新打开主工作台。');
       return false;
     }
@@ -737,6 +769,29 @@ export function mountInPageWorkbenchHost(
           : kind === 'warn'
             ? 'gcb-launcher-dot warn'
             : 'gcb-launcher-dot';
+    },
+    handleContextInvalidated() {
+      if (disposed) return;
+      contextInvalidated = true;
+      if (!hostEl.isConnected) {
+        disposed = true;
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+          toastTimer = null;
+        }
+        win.removeEventListener('resize', onWindowResize);
+        win.removeEventListener('keydown', onKeyDown);
+        return;
+      }
+      if (iframeEl) {
+        iframeEl.remove();
+        iframeEl = null;
+      }
+      statusDot.className = 'gcb-launcher-dot warn';
+      if (mode !== 'hidden') {
+        applyMode('hidden', { persist: false });
+        showReloadToast('扩展刚更新或已重载，请按 F5 刷新当前页面后重新打开主工作台。');
+      }
     },
     dispose() {
       disposed = true;

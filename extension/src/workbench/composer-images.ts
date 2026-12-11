@@ -13,9 +13,17 @@ export interface WorkbenchComposerImagesOptions {
 
 export interface WorkbenchComposerImagesHandle {
   getImages(): ComposerImageAttachment[];
+  getSentImagesForPrompt(promptText: string): ComposerImageAttachment[];
   consumeImagesForSubmit(promptText?: string): ComposerImageAttachment[];
   restoreImages(images: ComposerImageAttachment[]): void;
   remapSentImagesPrompt(oldPromptText: string, newPromptText: string): void;
+  setSentImagesForPrompt(
+    promptText: string,
+    nextImages: ComposerImageAttachment[],
+    oldPromptText?: string,
+  ): void;
+  openLightbox(img: ComposerImageAttachment): void;
+  isLightboxOpen(): boolean;
   setImagePrewarmState(imageId: string, state: ComposerImagePrewarmState, detail?: string): void;
   addFiles(files: FileList | File[]): Promise<number>;
   clear(opts?: { silent?: boolean }): void;
@@ -487,9 +495,10 @@ export function mountWorkbenchComposerImages(
     const inComposer = Boolean(target?.closest('.wb-composer'));
     if (!inComposer) {
       if (!root.querySelector('.wb-composer')) return;
+      if (root.querySelector('.wb-inline-edit-box')) return;
       if (
         target?.closest(
-          'input, textarea, select, [contenteditable="true"], .wb-modal, .wb-msg-edit-box, [data-testid="wb-img-lightbox"]',
+          'input, textarea, select, [contenteditable="true"], .wb-modal, .wb-msg-edit-box, .wb-inline-edit-box, [data-testid="wb-img-lightbox"]',
         )
       ) {
         return;
@@ -571,6 +580,8 @@ export function mountWorkbenchComposerImages(
 
   const onCaptureKeyDown = (e: KeyboardEvent) => {
     if (lightboxEl && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
       closeLightbox();
       return;
     }
@@ -640,9 +651,49 @@ export function mountWorkbenchComposerImages(
   syncComposerDom();
   syncSentBubbleThumbnails();
 
+  function refreshMatchingBubbles(promptTexts: readonly (string | undefined)[]): void {
+    const keys = new Set<string>();
+    const compactKeys = new Set<string>();
+    for (const raw of promptTexts) {
+      if (!raw) continue;
+      const k = normalizePromptKey(raw);
+      const ck = normalizePromptCompactKey(raw);
+      if (k) keys.add(k);
+      if (ck) compactKeys.add(ck);
+    }
+    if (keys.size === 0 && compactKeys.size === 0) return;
+
+    const bubbles = Array.from(root.querySelectorAll<HTMLElement>('.wb-user-bubble'));
+    const toResync: HTMLElement[] = [];
+    for (const bubble of bubbles) {
+      const textEl = bubble.querySelector<HTMLElement>('.wb-user-bubble-content') ?? bubble;
+      const rawCandidate =
+        bubble.dataset.rawUserText ??
+        bubble.closest<HTMLElement>('[data-raw-user-text]')?.dataset.rawUserText ??
+        textEl.textContent ??
+        '';
+      const k = normalizePromptKey(rawCandidate);
+      const ck = normalizePromptCompactKey(rawCandidate);
+      if ((k && keys.has(k)) || (ck && compactKeys.has(ck))) {
+        const existingRow = bubble.querySelector('[data-testid="wb-user-bubble-images"]');
+        if (existingRow) existingRow.remove();
+        bubble.removeAttribute('data-gcb-imgs-attached');
+        checkedBubbleVersion.delete(bubble);
+        toResync.push(bubble);
+      }
+    }
+    if (toResync.length > 0) {
+      syncSentBubbleThumbnails(toResync);
+    }
+  }
+
   return {
     getImages() {
       return [...images];
+    },
+    getSentImagesForPrompt(promptText: string) {
+      const found = findSentImagesForPrompt(promptText);
+      return found ? found.map((img) => ({ ...img })) : [];
     },
     consumeImagesForSubmit(promptText?: string) {
       if (images.length === 0) return [];
@@ -677,6 +728,45 @@ export function mountWorkbenchComposerImages(
       sentImagesVersion += 1;
       saveCachedSentImages(sentImagesByPrompt);
       syncSentBubbleThumbnails();
+    },
+    setSentImagesForPrompt(
+      promptText: string,
+      nextImages: ComposerImageAttachment[],
+      oldPromptText?: string,
+    ) {
+      const nextKey = normalizePromptKey(promptText);
+      const oldKey = oldPromptText ? normalizePromptKey(oldPromptText) : '';
+      if (nextImages.length > 0 && nextKey) {
+        sentImagesByPrompt.set(
+          nextKey,
+          nextImages.map((img) => ({ ...img })),
+        );
+      } else {
+        if (nextKey) sentImagesByPrompt.delete(nextKey);
+        if (oldKey && oldKey === nextKey) sentImagesByPrompt.delete(oldKey);
+        const targetCompact = normalizePromptCompactKey(promptText);
+        if (targetCompact) {
+          for (const storedKey of Array.from(sentImagesByPrompt.keys())) {
+            if (normalizePromptCompactKey(storedKey) === targetCompact) {
+              sentImagesByPrompt.delete(storedKey);
+            }
+          }
+        }
+      }
+      sentImagesVersion += 1;
+      saveCachedSentImages(sentImagesByPrompt);
+      refreshMatchingBubbles([promptText, oldPromptText]);
+      syncSentBubbleThumbnails();
+      queueMicrotask(() => {
+        refreshMatchingBubbles([promptText, oldPromptText]);
+        syncSentBubbleThumbnails();
+      });
+    },
+    openLightbox(img: ComposerImageAttachment) {
+      openLightbox(img);
+    },
+    isLightboxOpen() {
+      return Boolean(lightboxEl && lightboxEl.isConnected);
     },
     setImagePrewarmState(imageId: string, state: ComposerImagePrewarmState, detail?: string) {
       if (state === 'idle') {

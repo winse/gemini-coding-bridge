@@ -17,6 +17,7 @@ import {
   getApprovalPolicyMeta,
 } from '../../src/approval/policy-view';
 import { PermissionMode, WorkspaceSummary } from '../../src/native/client';
+import { isRefusalPauseReason } from '../../src/protocol/prompt';
 import { SubagentRoleName } from '../../src/protocol/schemas';
 import {
   extractStreamingGcbPreview,
@@ -366,6 +367,8 @@ export function mountWorkbenchApp(
   let persistentStreamEl: HTMLElement | null = null;
   let persistentStreamInnerEl: HTMLElement | null = null;
   let persistentScrollBtnEl: HTMLButtonElement | null = null;
+  let persistentHandoffLampRailEl: HTMLElement | null = null;
+  let persistentHandoffLampBtnEl: HTMLButtonElement | null = null;
   let persistentComposerWrapEl: HTMLElement | null = null;
   let persistentTextareaEl: HTMLTextAreaElement | null = null;
   let persistentComposerActionSync: (() => void) | null = null;
@@ -560,6 +563,14 @@ export function mountWorkbenchApp(
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let resumeInFlight = false;
   let protocolResetInFlight = false;
+  let simpleContinueInFlight = false;
+  let handoffInFlight = false;
+  let handoffPopoverOpen = false;
+  let handoffPopoverEl: HTMLDivElement | null = null;
+  let handoffClickedInCurrentRun = false;
+  let lastHandoffSessionId: string | null = null;
+  let lastHandoffTaskWasActive = false;
+  let lastHandoffPopoverSig: string | null = null;
   let fileLockActionInFlight: FileLockDecisionAction | null = null;
   let modeMenuOpen = false;
   let modePopoverEl: HTMLDivElement | null = null;
@@ -693,31 +704,44 @@ export function mountWorkbenchApp(
     return node;
   }
 
-  // Floating tooltip (position: fixed) so it is never clipped by the topbar's overflow.
+  // Floating tooltip (position: fixed) so it is never clipped by the topbar's or stream's overflow.
   let tipNode: HTMLDivElement | null = null;
+  let activeTipTarget: HTMLElement | null = null;
   function showTip(target: HTMLElement): void {
     const text = target.dataset.tip;
     if (!text) return;
-    if (!tipNode) {
+    if (!tipNode || !tipNode.isConnected) {
       tipNode = document.createElement('div');
       tipNode.className = 'wb-float-tip';
+      tipNode.dataset.testid = 'wb-float-tooltip';
       tipNode.setAttribute('role', 'tooltip');
       document.body.appendChild(tipNode);
     }
+    activeTipTarget = target;
     tipNode.textContent = text;
     tipNode.style.display = 'block';
     const r = target.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
     const tw = tipNode.offsetWidth;
     const th = tipNode.offsetHeight;
     let left = r.left + r.width / 2 - tw / 2;
-    left = Math.max(6, Math.min(left, window.innerWidth - tw - 6));
+    left = Math.max(6, Math.min(left, vw - tw - 6));
     let top = r.bottom + 6;
-    if (top + th > window.innerHeight - 6) top = r.top - th - 6;
+    if (top + th > vh - 6) top = r.top - th - 6;
+    top = Math.max(6, top);
     tipNode.style.left = `${Math.round(left)}px`;
     tipNode.style.top = `${Math.round(top)}px`;
   }
-  function hideTip(): void {
-    if (tipNode) tipNode.style.display = 'none';
+  function hideTip(remove = false): void {
+    activeTipTarget = null;
+    if (!tipNode) return;
+    if (remove) {
+      tipNode.remove();
+      tipNode = null;
+    } else {
+      tipNode.style.display = 'none';
+    }
   }
 
   // Rich floating tooltip card for left sidebar session rows (positioned to the right of the row).
@@ -809,14 +833,28 @@ export function mountWorkbenchApp(
   root.addEventListener('mouseover', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
-    // Fast-path: stream messages never contain topbar tooltips or sidebar session rows,
-    // avoiding 3-5 ancestor `.closest()` scans per mouseover while scrolling long histories.
+    // Fast-path: inside chat stream, only do O(1) direct/parent `data-tip` checks instead of
+    // ancestor `.closest()` scans while scrolling long histories.
     if (persistentStreamEl && persistentStreamEl.contains(target)) {
       if (activeSessionTipKey !== null) hideSessionTip();
+      const streamTip = target.dataset?.tip
+        ? target
+        : target.parentElement?.dataset?.tip
+          ? target.parentElement
+          : null;
+      if (streamTip) {
+        showTip(streamTip);
+      } else if (activeTipTarget !== null) {
+        hideTip();
+      }
       return;
     }
-    const tool = target.closest?.('.wb-tool') as HTMLElement | null;
-    if (tool) showTip(tool);
+    const tipTarget = target.closest?.('.wb-tool, [data-tip]') as HTMLElement | null;
+    if (tipTarget) {
+      showTip(tipTarget);
+    } else if (activeTipTarget !== null) {
+      hideTip();
+    }
     const actionBtn = target.closest?.('.wb-sidebar-row-icon-btn') as HTMLElement | null;
     if (actionBtn) {
       hideSessionTip();
@@ -832,9 +870,22 @@ export function mountWorkbenchApp(
   root.addEventListener('mouseout', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
-    if (persistentStreamEl && persistentStreamEl.contains(target)) return;
-    const tool = target.closest?.('.wb-tool') as HTMLElement | null;
-    if (tool) hideTip();
+    if (persistentStreamEl && persistentStreamEl.contains(target)) {
+      if (activeTipTarget !== null) {
+        const related = (e as MouseEvent).relatedTarget as Node | null;
+        if (!related || !activeTipTarget.contains(related)) {
+          hideTip();
+        }
+      }
+      return;
+    }
+    const tipTarget = target.closest?.('.wb-tool, [data-tip]') as HTMLElement | null;
+    if (tipTarget) {
+      const related = (e as MouseEvent).relatedTarget as Node | null;
+      if (!related || !tipTarget.contains(related)) {
+        hideTip();
+      }
+    }
     const sessionRow = target.closest?.('.wb-sidebar-item') as HTMLElement | null;
     if (sessionRow) {
       const related = (e as MouseEvent).relatedTarget as Node | null;
@@ -845,8 +896,8 @@ export function mountWorkbenchApp(
   });
   root.addEventListener('focusin', (e) => {
     const target = e.target as HTMLElement | null;
-    const tool = target?.closest?.('.wb-tool') as HTMLElement | null;
-    if (tool) showTip(tool);
+    const tipTarget = target?.closest?.('.wb-tool, [data-tip]') as HTMLElement | null;
+    if (tipTarget) showTip(tipTarget);
     const sessionBtn = target?.closest?.('.wb-sidebar-item-btn') as HTMLElement | null;
     const sessionRow = sessionBtn?.closest?.('.wb-sidebar-item') as HTMLElement | null;
     if (sessionRow) showSessionTip(sessionRow);
@@ -855,8 +906,18 @@ export function mountWorkbenchApp(
     hideTip();
     hideSessionTip();
   });
-  root.addEventListener('mousedown', () => hideSessionTip());
-  root.addEventListener('scroll', () => hideSessionTip(), { capture: true, passive: true });
+  root.addEventListener('mousedown', () => {
+    hideTip();
+    hideSessionTip();
+  });
+  root.addEventListener(
+    'scroll',
+    () => {
+      hideTip();
+      hideSessionTip();
+    },
+    { capture: true, passive: true },
+  );
 
   function showToast(msg: string): void {
     toastMsg = msg;
@@ -2507,6 +2568,126 @@ export function mountWorkbenchApp(
     if (btn) btn.setAttribute('aria-expanded', 'false');
   }
 
+  function closeHandoffPopover(): void {
+    handoffPopoverOpen = false;
+    lastHandoffPopoverSig = null;
+    if (handoffPopoverEl) {
+      handoffPopoverEl.remove();
+      handoffPopoverEl = null;
+    }
+    const btn =
+      persistentHandoffLampBtnEl ??
+      root.querySelector<HTMLButtonElement>('[data-testid="wb-handoff-lamp-btn"]');
+    if (btn) {
+      btn.setAttribute('aria-expanded', 'false');
+      btn.classList.remove('open');
+      const tipText = btn.dataset.handoffTip;
+      if (tipText) {
+        btn.dataset.tip = tipText;
+      }
+    }
+  }
+
+  function renderHandoffPopover(anchorBtn: HTMLButtonElement): void {
+    if (handoffPopoverEl) {
+      handoffPopoverEl.remove();
+      handoffPopoverEl = null;
+    }
+    const activeCp = state?.checkpoint ?? null;
+    if (!handoffPopoverOpen || !anchorBtn.isConnected || !activeCp) return;
+    const deg = isSessionDegraded(activeCp);
+    if (!deg.degraded) {
+      closeHandoffPopover();
+      return;
+    }
+
+    const ttftPart = deg.avgTtftMs ? ` · 平均首字延迟 ${(deg.avgTtftMs / 1000).toFixed(1)}s` : '';
+    const pop = el('div', 'wb-handoff-popover') as HTMLDivElement;
+    pop.dataset.testid = 'wb-handoff-popover';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', '新会话接续优化建议');
+
+    const head = el('div', 'wb-handoff-popover-head');
+    const titleWrap = el('div', 'wb-handoff-popover-title-wrap');
+    const titleIcon = el('span', 'wb-handoff-popover-badge');
+    titleIcon.appendChild(createWorkbenchIcon('lightbulb', 'wb-svg-icon'));
+    titleWrap.append(titleIcon, el('span', 'wb-handoff-popover-title', '会话优化建议'));
+
+    const closeBtn = el('button', 'wb-handoff-popover-close') as HTMLButtonElement;
+    closeBtn.type = 'button';
+    closeBtn.dataset.testid = 'wb-handoff-popover-close';
+    closeBtn.setAttribute('aria-label', '关闭会话优化提示');
+    closeBtn.appendChild(createWorkbenchIcon('x', 'wb-svg-icon'));
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeHandoffPopover();
+      render();
+    });
+    head.append(titleWrap, closeBtn);
+
+    const summary = el(
+      'div',
+      'wb-handoff-popover-summary',
+      `会话较长（${deg.reason}${ttftPart}）· 建议新会话接续以保持响应速度`,
+    );
+    const desc = el(
+      'div',
+      'wb-handoff-popover-desc',
+      '将自动打包原任务目标、当前进度摘要与已修改文件列表，在干净的新会话中无缝续跑。',
+    );
+
+    const actions = el('div', 'wb-handoff-popover-actions');
+    const handoffBtn = el(
+      'button',
+      'wb-btn wb-btn-primary wb-handoff-popover-cta',
+      handoffInFlight ? '正在开启新会话接续...' : '开启新会话接续 (Checkpoint Handoff)',
+    ) as HTMLButtonElement;
+    handoffBtn.type = 'button';
+    handoffBtn.disabled = handoffInFlight;
+    handoffBtn.dataset.testid = 'wb-btn-checkpoint-handoff';
+    handoffBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (handoffInFlight) return;
+      const latestCp = state?.checkpoint;
+      if (!latestCp) return;
+      handoffInFlight = true;
+      const prompt = buildCheckpointHandoffPrompt(latestCp);
+      closeHandoffPopover();
+      handoffClickedInCurrentRun = false;
+      render();
+      void (async () => {
+        if (controller.resetSession) {
+          await controller.resetSession({ forceInPlace: true });
+        }
+        await controller.startTask(prompt);
+      })()
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err)))
+        .finally(() => {
+          handoffInFlight = false;
+          render();
+        });
+    });
+    actions.appendChild(handoffBtn);
+
+    pop.append(head, summary, desc, actions);
+    document.body.appendChild(pop);
+    handoffPopoverEl = pop;
+    lastHandoffPopoverSig = `${activeCp.sessionId}|${activeCp.round}|${deg.injectedKiB}|${deg.avgTtftMs ?? ''}|${handoffInFlight}`;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+    anchorBtn.classList.add('open');
+    delete anchorBtn.dataset.tip;
+    hideTip();
+
+    const r = anchorBtn.getBoundingClientRect();
+    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const popW = pop.offsetWidth || 356;
+    const popH = pop.offsetHeight || 168;
+    const left = Math.max(8, Math.min(r.right - popW, winW - popW - 8));
+    const top = Math.max(8, r.top - popH - 10);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
   function closeQueueMoreMenu(): void {
     openQueueMenuId = null;
     if (queueMenuPopoverEl) {
@@ -2733,8 +2914,11 @@ export function mountWorkbenchApp(
       clearLeftOverlayEntering();
       closeModePopover();
       closeApprovalPopover();
+      closeHandoffPopover();
       closeQueueMoreMenu();
       closeSidebarMenu();
+      hideTip(true);
+      hideSessionTip(true);
       document.removeEventListener('click', onDocPopoverClick);
       document.removeEventListener('keydown', onDocPopoverKeyDown);
       return;
@@ -2756,6 +2940,17 @@ export function mountWorkbenchApp(
         !(btn && target && btn.contains(target))
       ) {
         closeApprovalPopover();
+      }
+    }
+    if (handoffPopoverOpen) {
+      const hBtn =
+        persistentHandoffLampBtnEl ?? root.querySelector('[data-testid="wb-handoff-lamp-btn"]');
+      if (
+        !(handoffPopoverEl && target && handoffPopoverEl.contains(target)) &&
+        !(hBtn && target && hBtn.contains(target))
+      ) {
+        closeHandoffPopover();
+        render();
       }
     }
     if (openQueueMenuId !== null) {
@@ -2789,23 +2984,34 @@ export function mountWorkbenchApp(
       clearLeftOverlayEntering();
       closeModePopover();
       closeApprovalPopover();
+      closeHandoffPopover();
       closeQueueMoreMenu();
       closeSidebarMenu();
       activeProjectModal?.close();
+      hideTip(true);
       hideSessionTip(true);
       document.removeEventListener('click', onDocPopoverClick);
       document.removeEventListener('keydown', onDocPopoverKeyDown);
       return;
     }
     if (e.key === 'Escape') {
+      hideTip();
       hideSessionTip();
+      const hadHandoff = handoffPopoverOpen;
       const hadPopover =
-        modeMenuOpen || approvalMenuOpen || openQueueMenuId !== null || openSidebarMenu !== null;
+        modeMenuOpen ||
+        approvalMenuOpen ||
+        handoffPopoverOpen ||
+        openQueueMenuId !== null ||
+        openSidebarMenu !== null;
       if (modeMenuOpen) closeModePopover();
       if (approvalMenuOpen) closeApprovalPopover();
+      if (handoffPopoverOpen) closeHandoffPopover();
       if (openQueueMenuId !== null) closeQueueMoreMenu();
       if (openSidebarMenu !== null) closeSidebarMenu();
-      if (!hadPopover && leftOverlayOpen) {
+      if (hadHandoff) {
+        render();
+      } else if (!hadPopover && leftOverlayOpen) {
         leftOverlayOpen = false;
         render();
       }
@@ -2853,8 +3059,10 @@ export function mountWorkbenchApp(
       finishPaneResize();
       closeModePopover();
       closeApprovalPopover();
+      closeHandoffPopover();
       closeQueueMoreMenu();
       closeSidebarMenu();
+      hideTip(true);
       hideSessionTip(true);
       document.removeEventListener('click', onDocPopoverClick);
       document.removeEventListener('keydown', onDocPopoverKeyDown);
@@ -2884,6 +3092,12 @@ export function mountWorkbenchApp(
     if (approvalMenuOpen) {
       const aBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-approval-policy-btn"]');
       if (aBtn) renderApprovalPopover(aBtn);
+    }
+    if (handoffPopoverOpen) {
+      const hBtn =
+        persistentHandoffLampBtnEl ??
+        root.querySelector<HTMLButtonElement>('[data-testid="wb-handoff-lamp-btn"]');
+      if (hBtn) renderHandoffPopover(hBtn);
     }
     if (openSidebarMenu) {
       closeSidebarMenu();
@@ -3575,14 +3789,48 @@ export function mountWorkbenchApp(
     }
   }
 
+  async function handleSimpleContinueClick(): Promise<void> {
+    if (simpleContinueInFlight) return;
+    simpleContinueInFlight = true;
+    stickyBottom = true;
+    showScrollBtn = false;
+    pinStreamToBottom();
+    render();
+    try {
+      if (controller.continueTask) {
+        await controller.continueTask('继续', true);
+      } else {
+        await controller.startTask('继续');
+      }
+      showToast('已发送「继续」，正在等待模型回复。');
+    } catch (err) {
+      showToast(`发送「继续」失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      simpleContinueInFlight = false;
+      render();
+    }
+  }
+
   async function handleFailoverTo(targetPlatform: WebModelPlatform): Promise<void> {
     if (!controller.failoverPlatform) return;
     const label = targetPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+    const currentActivePlatform: WebModelPlatform =
+      state?.checkpoint?.platform ??
+      state?.activeTabGemini?.platform ??
+      state?.preferences.preferredPlatform ??
+      'gemini';
+    const isSamePlatformHandoff = targetPlatform === currentActivePlatform;
     try {
       await controller.failoverPlatform(targetPlatform);
-      showToast(`已切换至 ${label} 通道并携带会话上下文续跑。`);
+      showToast(
+        isSamePlatformHandoff
+          ? `已在干净新 ${label} 会话携带任务上下文续跑。`
+          : `已切换至 ${label} 通道并携带会话上下文续跑。`,
+      );
     } catch (err) {
-      showToast(`切换通道失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(
+        `${isSamePlatformHandoff ? '新会话接续' : '切换通道'}失败：${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -4552,6 +4800,8 @@ export function mountWorkbenchApp(
     let stream = persistentStreamEl;
     let streamInner = persistentStreamInnerEl;
     let scrollBtn = persistentScrollBtnEl;
+    let handoffLampRail = persistentHandoffLampRailEl;
+    let handoffLampBtn = persistentHandoffLampBtnEl;
     let compWrap = persistentComposerWrapEl;
     let rightPane = persistentRightPaneEl;
     let rHeader = persistentRightHeaderEl;
@@ -4569,6 +4819,8 @@ export function mountWorkbenchApp(
       !stream ||
       !streamInner ||
       !scrollBtn ||
+      !handoffLampRail ||
+      !handoffLampBtn ||
       !compWrap ||
       !rightPane ||
       rightPane.parentElement !== layout ||
@@ -4664,7 +4916,40 @@ export function mountWorkbenchApp(
         true,
       );
 
-      streamWrap.append(stream, scrollBtn);
+      handoffLampRail = el('div', 'wb-handoff-lamp-rail');
+      handoffLampRail.dataset.testid = 'wb-handoff-lamp-rail';
+      handoffLampRail.hidden = true;
+      const handoffLampInner = el('div', 'wb-handoff-lamp-rail-inner');
+      handoffLampBtn = el('button', 'wb-handoff-lamp-btn') as HTMLButtonElement;
+      handoffLampBtn.type = 'button';
+      handoffLampBtn.dataset.testid = 'wb-handoff-lamp-btn';
+      handoffLampBtn.setAttribute('aria-haspopup', 'dialog');
+      handoffLampBtn.setAttribute('aria-expanded', 'false');
+      handoffLampBtn.setAttribute('aria-label', '会话接续优化建议');
+      const lampIconWrap = el('span', 'wb-handoff-lamp-icon-wrap');
+      lampIconWrap.appendChild(createWorkbenchIcon('lightbulb', 'wb-svg-icon wb-handoff-lamp-icon'));
+      handoffLampBtn.appendChild(lampIconWrap);
+      const boundHandoffLampBtn = handoffLampBtn;
+      handoffLampBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hideTip();
+        handoffClickedInCurrentRun = true;
+        if (handoffPopoverOpen && handoffPopoverEl) {
+          closeHandoffPopover();
+        } else {
+          closeModePopover();
+          closeApprovalPopover();
+          closeQueueMoreMenu();
+          closeSidebarMenu();
+          handoffPopoverOpen = true;
+          renderHandoffPopover(boundHandoffLampBtn);
+        }
+        render();
+      });
+      handoffLampInner.appendChild(handoffLampBtn);
+      handoffLampRail.appendChild(handoffLampInner);
+
+      streamWrap.append(stream, scrollBtn, handoffLampRail);
       compWrap = el('div', 'wb-composer-wrap');
       centerPane.append(topbar, streamWrap, compWrap);
 
@@ -4688,6 +4973,8 @@ export function mountWorkbenchApp(
       persistentStreamEl = stream;
       persistentStreamInnerEl = streamInner;
       persistentScrollBtnEl = scrollBtn;
+      persistentHandoffLampRailEl = handoffLampRail;
+      persistentHandoffLampBtnEl = handoffLampBtn;
       persistentComposerWrapEl = compWrap;
       persistentTextareaEl = null;
       persistentComposerActionSync = null;
@@ -4898,13 +5185,13 @@ export function mountWorkbenchApp(
     const prevSessList = leftPane.querySelector<HTMLElement>('.wb-session-list');
     prevSessScrollTop = prevSessList ? prevSessList.scrollTop : 0;
     const brandBar = el('div', 'wb-brand-bar');
+    brandBar.append(
+      el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
+      el('span', 'wb-pill', 'V7'),
+    );
     if (leftEffectivelyOpen) {
       brandBar.appendChild(createToggleLeftBtn());
     }
-    brandBar.append(
-      el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
-      el('span', 'wb-pill', 'V5'),
-    );
 
     const makeFilterIconBtn = (): HTMLButtonElement => {
       const btn = el(
@@ -4925,6 +5212,7 @@ export function mountWorkbenchApp(
         } else {
           closeModePopover();
           closeApprovalPopover();
+          closeHandoffPopover();
           closeQueueMoreMenu();
           openSidebarMenu = { kind: 'filter' };
           renderSidebarMenuPopover(btn);
@@ -5159,6 +5447,7 @@ export function mountWorkbenchApp(
         } else {
           closeModePopover();
           closeApprovalPopover();
+          closeHandoffPopover();
           closeQueueMoreMenu();
           openSidebarMenu = { kind: 'session', compositeKey: item.compositeKey };
           renderSidebarMenuPopover(moreBtn);
@@ -5377,6 +5666,7 @@ export function mountWorkbenchApp(
           } else {
             closeModePopover();
             closeApprovalPopover();
+            closeHandoffPopover();
             closeQueueMoreMenu();
             openSidebarMenu = { kind: 'project', projectKey: group.projectKey };
             renderSidebarMenuPopover(projMoreBtn);
@@ -7357,6 +7647,8 @@ export function mountWorkbenchApp(
           aiQuestion: cp.aiQuestion ?? null,
           pauseReason: cp.pauseReason ?? null,
           driftPaused: Boolean(cp.driftPaused),
+          refusalPaused: Boolean(cp.refusalPaused),
+          consecutiveCapabilityRefusals: cp.consecutiveCapabilityRefusals ?? 0,
           timeoutPaused: Boolean(cp.timeoutPaused),
           platformBlockedPaused: Boolean(cp.platformBlockedPaused),
           aiTimeoutRetryCount: cp.aiTimeoutRetryCount ?? 0,
@@ -7367,6 +7659,7 @@ export function mountWorkbenchApp(
           viewingSubagentId: viewingSubagent?.subagentId ?? null,
           resumeInFlight,
           protocolResetInFlight,
+          simpleContinueInFlight,
           hasReset: Boolean(controller.resetSession),
           hasProtocolReminder: Boolean(controller.sendProtocolReminder),
           hasFailover: Boolean(controller.failoverPlatform),
@@ -7383,8 +7676,17 @@ export function mountWorkbenchApp(
           const hasUnsentDraftForRound = Boolean(
             !isBoundConversationMismatch && state?.activeTabGemini?.hasUnsentCurrentRoundDraft,
           );
+          const isRefusalPaused = Boolean(
+            !cp.aiQuestion &&
+              !isBoundConversationMismatch &&
+              !cp.platformBlockedPaused &&
+              !cp.timeoutPaused &&
+              (cp.refusalPaused || isRefusalPauseReason(cp.pauseReason)),
+          );
+          const refusalStreak = cp.consecutiveCapabilityRefusals ?? 0;
           const isPlainTextMissingToolPause = Boolean(
             !cp.driftPaused &&
+              !isRefusalPaused &&
               !cp.aiQuestion &&
               !cp.timeoutPaused &&
               !cp.platformBlockedPaused &&
@@ -7404,11 +7706,15 @@ export function mountWorkbenchApp(
                   ? timeoutRetryMax > 0
                     ? `⚠ 模型回复连续超时（已自动重试 ${timeoutRetryCount}/${timeoutRetryMax} 次）· 请你确认`
                     : '⚠ 模型回复超时 · 请你确认'
-                  : cp.driftPaused
-                    ? '⚠ 协议漂移自动保护已暂停 · 可一键重置协议或切换通道'
-                    : isPlainTextMissingToolPause
-                      ? '任务已暂停 · 模型未输出工具代码块'
-                      : '任务已暂停 · 需要你介入';
+                  : isRefusalPaused
+                    ? refusalStreak >= 2
+                      ? '⚠ 当前会话已触发模型能力限制循环 · 建议新会话无损接续'
+                      : '⚠ 模型触发能力限制/拒答 · 可新会话无损接续或纯文本重试'
+                    : cp.driftPaused
+                      ? '⚠ 协议漂移自动保护已暂停 · 可一键重置协议或切换通道'
+                      : isPlainTextMissingToolPause
+                        ? '任务已暂停 · 模型未输出工具代码块'
+                        : '任务已暂停 · 需要你介入';
           card.append(
             el('strong', undefined, pausedHeadline),
             el('div', 'wb-muted', cp.pauseReason ?? '请查看原因后决定是否继续。'),
@@ -7425,8 +7731,11 @@ export function mountWorkbenchApp(
           const btns = el('div', 'wb-composer-left');
           btns.style.flexWrap = 'wrap';
 
+          const activePlatform: WebModelPlatform = cp.platform ?? currentPlatform;
+          const activePlatformLabel =
+            activePlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
           const altPlatform: WebModelPlatform =
-            (cp.platform ?? currentPlatform) === 'aistudio' ? 'gemini' : 'aistudio';
+            activePlatform === 'aistudio' ? 'gemini' : 'aistudio';
           const altPlatformLabel =
             altPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
 
@@ -7469,18 +7778,43 @@ export function mountWorkbenchApp(
             }
           }
 
+          const showCleanHandoffBtn = Boolean(
+            isRefusalPaused && !isBoundConversationMismatch && controller.failoverPlatform,
+          );
+          if (showCleanHandoffBtn) {
+            const cleanHandoffBtn = el(
+              'button',
+              'wb-btn wb-btn-attention',
+              `新会话无损接续（${activePlatformLabel}）→`,
+            );
+            cleanHandoffBtn.type = 'button';
+            cleanHandoffBtn.dataset.testid = 'wb-btn-clean-handoff';
+            cleanHandoffBtn.title =
+              '打开干净的新对话并自动携带已清理的任务上下文继续执行，彻底摆脱当前会话的拒答历史污染';
+            cleanHandoffBtn.addEventListener('click', () => {
+              void handleFailoverTo(activePlatform);
+            });
+            btns.appendChild(cleanHandoffBtn);
+          }
+
           const showProtocolResetBtn = Boolean(
-            (cp.driftPaused || isPlainTextMissingToolPause) &&
+            (cp.driftPaused || isRefusalPaused || isPlainTextMissingToolPause) &&
               !isBoundConversationMismatch &&
               controller.sendProtocolReminder,
           );
           if (showProtocolResetBtn) {
             const remindLabel = protocolResetInFlight
               ? '正在发送协议提醒...'
-              : cp.driftPaused
-                ? '一键发送完整协议重置 →'
-                : '提醒输出工具块并继续 →';
-            const remindBtn = el('button', 'wb-btn wb-btn-attention', remindLabel);
+              : isRefusalPaused
+                ? '纯文本格式重试 →'
+                : cp.driftPaused
+                  ? '一键发送完整协议重置 →'
+                  : '提醒输出工具块并继续 →';
+            const remindBtn = el(
+              'button',
+              showCleanHandoffBtn ? 'wb-btn' : 'wb-btn wb-btn-attention',
+              remindLabel,
+            );
             remindBtn.type = 'button';
             remindBtn.disabled = protocolResetInFlight;
             remindBtn.dataset.testid = 'wb-btn-protocol-reset';
@@ -7492,9 +7826,11 @@ export function mountWorkbenchApp(
                 .sendProtocolReminder!()
                 .then(() =>
                   showToast(
-                    cp.driftPaused
-                      ? '已生成并提交完整 GCB/1 协议重置提醒。'
-                      : '已提醒模型补发 gcb 工具代码块并继续。',
+                    isRefusalPaused
+                      ? '已发送纯文本 JSON 格式提醒尝试恢复。'
+                      : cp.driftPaused
+                        ? '已生成并提交完整 GCB/1 协议重置提醒。'
+                        : '已提醒模型补发 gcb 工具代码块并继续。',
                   ),
                 )
                 .catch((err) => showToast(err instanceof Error ? err.message : String(err)))
@@ -7522,11 +7858,12 @@ export function mountWorkbenchApp(
 
           if (!isBoundConversationMismatch) {
             const isTimeoutConfirm = Boolean(cp.timeoutPaused && !hasUnsentDraftForRound);
+            const isResumeListeningLabel = !hasUnsentDraftForRound && !isTimeoutConfirm;
             const resumeBtn = el(
               'button',
               hasUnsentDraftForRound || isTimeoutConfirm
                 ? 'wb-btn wb-btn-attention'
-                : showProtocolResetBtn
+                : showProtocolResetBtn || showCleanHandoffBtn
                   ? 'wb-btn'
                   : 'wb-btn wb-btn-primary',
               resumeInFlight
@@ -7546,10 +7883,16 @@ export function mountWorkbenchApp(
             resumeBtn.type = 'button';
             resumeBtn.disabled = resumeInFlight;
             resumeBtn.dataset.testid = 'wb-btn-resume';
-            if (showProtocolResetBtn && !hasUnsentDraftForRound && !isTimeoutConfirm) {
-              resumeBtn.title = '仅当你已在左侧网页手动回复后，用于重新监听新回复';
+            if (isResumeListeningLabel) {
+              const listenTip =
+                '不发送新消息，仅恢复监听左侧网页的新回复（适用于你已在左侧手动回复/重新生成，或模型仍在输出时继续接管）';
+              resumeBtn.dataset.tip = listenTip;
+              resumeBtn.setAttribute('aria-description', listenTip);
             }
-            resumeBtn.addEventListener('click', () => void handleResumeClick(false));
+            resumeBtn.addEventListener('click', () => {
+              hideTip();
+              void handleResumeClick(false);
+            });
             btns.appendChild(resumeBtn);
           }
 
@@ -7560,6 +7903,26 @@ export function mountWorkbenchApp(
             void handleSubmitComposer();
           });
           btns.appendChild(compactBtn);
+
+          if (!isBoundConversationMismatch) {
+            const simpleContinueBtn = el(
+              'button',
+              'wb-btn',
+              simpleContinueInFlight ? '正在发送...' : '发送「继续」',
+            );
+            simpleContinueBtn.type = 'button';
+            simpleContinueBtn.disabled = simpleContinueInFlight;
+            simpleContinueBtn.dataset.testid = 'wb-btn-send-continue';
+            const continueTip =
+              '直接向当前会话发送简单「继续」，让模型沿着当前上下文继续推进任务';
+            simpleContinueBtn.dataset.tip = continueTip;
+            simpleContinueBtn.setAttribute('aria-description', continueTip);
+            simpleContinueBtn.addEventListener('click', () => {
+              hideTip();
+              void handleSimpleContinueClick();
+            });
+            btns.appendChild(simpleContinueBtn);
+          }
 
           if (cp.timeoutPaused) {
             const stopBtn = el('button', 'wb-btn wb-btn-danger', '停止任务');
@@ -7578,39 +7941,67 @@ export function mountWorkbenchApp(
       });
     }
 
-    // V6 P2.3: Non-intrusive long-session degradation banner with one-click Checkpoint Handoff
-    if (cp && !viewingSubagent) {
-      const deg = isSessionDegraded(cp);
-      if (deg.degraded) {
-        const degSig = `${cp.round}|${deg.injectedKiB}|${deg.avgTtftMs ?? ''}`;
-        streamDescriptors.push({
-          key: 'v6-session-degradation-banner',
-          sig: degSig,
-          build: () => {
-            const card = el('div', 'wb-action-card');
-            card.dataset.testid = 'wb-session-degradation-banner';
-            const ttftPart = deg.avgTtftMs ? ` · 平均首字延迟 ${(deg.avgTtftMs / 1000).toFixed(1)}s` : '';
-            card.append(
-              el('strong', undefined, `会话较长（${deg.reason}${ttftPart}）· 建议新会话接续以保持响应速度`),
-            );
-            const btns = el('div', 'wb-composer-left');
-            const handoffBtn = el('button', 'wb-btn wb-btn-primary', '开启新会话接续 (Checkpoint Handoff)');
-            handoffBtn.type = 'button';
-            handoffBtn.dataset.testid = 'wb-btn-checkpoint-handoff';
-            handoffBtn.addEventListener('click', () => {
-              const prompt = buildCheckpointHandoffPrompt(cp);
-              void (async () => {
-                if (controller.resetSession) {
-                  await controller.resetSession({ forceInPlace: true });
-                }
-                await controller.startTask(prompt);
-              })().catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-            });
-            btns.appendChild(handoffBtn);
-            card.appendChild(btns);
-            return card;
-          },
-        });
+    // V6 P2.3: Non-intrusive animated lightbulb hint docked above composer right side.
+    // Clicking opens the Checkpoint Handoff popover; if never clicked, disappears once task finishes.
+    const handoffSessionId = cp?.sessionId ?? null;
+    const isTaskInProgressForHandoff = Boolean(
+      cp &&
+        cp.state !== 'COMPLETED' &&
+        cp.state !== 'IDLE' &&
+        cp.state !== 'FAILED' &&
+        cp.state !== 'STOPPING',
+    );
+    if (handoffSessionId !== lastHandoffSessionId) {
+      lastHandoffSessionId = handoffSessionId;
+      handoffClickedInCurrentRun = false;
+      if (handoffPopoverOpen) closeHandoffPopover();
+    } else if (!lastHandoffTaskWasActive && isTaskInProgressForHandoff) {
+      handoffClickedInCurrentRun = false;
+      if (handoffPopoverOpen) closeHandoffPopover();
+    }
+    lastHandoffTaskWasActive = isTaskInProgressForHandoff;
+
+    const handoffDeg = cp && !viewingSubagent ? isSessionDegraded(cp) : null;
+    const showHandoffLamp = Boolean(
+      cp &&
+        handoffDeg?.degraded &&
+        (isTaskInProgressForHandoff || handoffClickedInCurrentRun),
+    );
+    handoffLampRail.hidden = !showHandoffLamp;
+    if (showHandoffLamp && cp && handoffDeg) {
+      const ttftPart = handoffDeg.avgTtftMs
+        ? ` · 平均首字延迟 ${(handoffDeg.avgTtftMs / 1000).toFixed(1)}s`
+        : '';
+      const lampTip = `会话较长（${handoffDeg.reason}${ttftPart}）· 点击查看新会话接续优化建议`;
+      handoffLampBtn.dataset.handoffTip = lampTip;
+      if (handoffPopoverOpen) {
+        delete handoffLampBtn.dataset.tip;
+      } else {
+        handoffLampBtn.dataset.tip = lampTip;
+      }
+      handoffLampBtn.classList.toggle('open', handoffPopoverOpen);
+      handoffLampBtn.classList.toggle(
+        'is-pulsing',
+        !handoffPopoverOpen && isTaskInProgressForHandoff,
+      );
+      handoffLampBtn.setAttribute('aria-expanded', String(handoffPopoverOpen));
+
+      const nextPopoverSig = `${cp.sessionId}|${cp.round}|${handoffDeg.injectedKiB}|${handoffDeg.avgTtftMs ?? ''}|${handoffInFlight}`;
+      if (
+        handoffPopoverOpen &&
+        (!handoffPopoverEl || !handoffPopoverEl.isConnected || nextPopoverSig !== lastHandoffPopoverSig)
+      ) {
+        renderHandoffPopover(handoffLampBtn);
+      }
+    } else {
+      handoffLampBtn.classList.remove('open', 'is-pulsing');
+      delete handoffLampBtn.dataset.tip;
+      delete handoffLampBtn.dataset.handoffTip;
+      if (activeTipTarget === handoffLampBtn) {
+        hideTip();
+      }
+      if (handoffPopoverOpen) {
+        closeHandoffPopover();
       }
     }
 
@@ -7804,6 +8195,7 @@ export function mountWorkbenchApp(
             } else {
               closeModePopover();
               closeApprovalPopover();
+              closeHandoffPopover();
               closeSidebarMenu();
               openQueueMenuId = qItem.id;
               renderQueueMoreMenu(qItem, moreBtn);
@@ -7888,6 +8280,7 @@ export function mountWorkbenchApp(
         closeModePopover();
       } else {
         closeApprovalPopover();
+        closeHandoffPopover();
         closeQueueMoreMenu();
         closeSidebarMenu();
         modeMenuOpen = true;
@@ -7919,6 +8312,7 @@ export function mountWorkbenchApp(
         closeApprovalPopover();
       } else {
         closeModePopover();
+        closeHandoffPopover();
         closeQueueMoreMenu();
         closeSidebarMenu();
         approvalMenuOpen = true;

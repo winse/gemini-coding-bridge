@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { DomGeminiAdapter, sendMessageToGemini } from '../src/adapter';
 import {
   buildUpdatedPromptText,
+  bumpGcbRerunTag,
   editUserTurnInPage,
   parseGcbPromptIdentity,
 } from '../src/adapter/common/turn-editor';
@@ -15,13 +16,19 @@ import {
   PlatformAdapter,
   SendMessageOptions,
   SendReceipt,
+  SyncComposerImagesParams,
 } from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
 import { ToolClient } from '../src/native/client';
 import { buildInitialTaskPrompt } from '../src/protocol/prompt';
+import { classifyDomUserTurn } from '../src/storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
-import { mountWorkbenchComposerImages } from '../src/workbench/composer-images';
+import {
+  IMAGE_ONLY_FALLBACK_PROMPT,
+  mountWorkbenchComposerImages,
+} from '../src/workbench/composer-images';
 import { mountWorkbenchMessageEditor } from '../src/workbench/message-editor-ui';
+import { mountWorkbenchModelPicker } from '../src/workbench/model-picker-ui';
 
 class MemoryCheckpointStore implements CheckpointStore {
   readonly byId = new Map<string, TaskCheckpoint>();
@@ -96,6 +103,7 @@ class FakeEditableAdapter implements PlatformAdapter {
     options?: SendMessageOptions;
   }> = [];
   readonly editCalls: EditUserTurnParams[] = [];
+  readonly syncImageCalls: SyncComposerImagesParams[] = [];
   stopCount = 0;
   editHandler: (params: EditUserTurnParams) => Promise<EditUserTurnResult> = async () => ({
     method: 'not-found',
@@ -178,6 +186,10 @@ class FakeEditableAdapter implements PlatformAdapter {
   async editUserTurn(params: EditUserTurnParams): Promise<EditUserTurnResult> {
     this.editCalls.push(params);
     return this.editHandler(params);
+  }
+
+  async syncComposerImages(params: SyncComposerImagesParams): Promise<void> {
+    this.syncImageCalls.push(params);
   }
 
   async stopGeneration(): Promise<void> {
@@ -1063,5 +1075,504 @@ describe('edit-and-rerun flow (turn-editor, sender, adapter, runtime, workbench 
     editorUi.dispose();
     root.remove();
     imgRoot.remove();
+  });
+
+  it('embeds synchronized model picker and image management (existing/paste/remove/zoom/fallback) in historical inline editor', async () => {
+    document.body.innerHTML = '';
+    sessionStorage.clear();
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const buildWorkbenchDom = () => {
+      root.innerHTML = `
+        <div class="wb-stream">
+          <div class="wb-msg wb-msg-user" data-msg-id="msg-img-1" data-dom-message-key="u:0" data-raw-user-text="节点展开后的胶囊自适应高度">
+            <div class="wb-user-bubble" data-raw-user-text="节点展开后的胶囊自适应高度">
+              <div class="wb-user-bubble-content">节点展开后的胶囊自适应高度</div>
+            </div>
+            <div class="wb-msg-actions user"></div>
+          </div>
+        </div>
+        <div class="wb-composer">
+          <textarea data-testid="wb-composer-input"></textarea>
+          <div class="wb-composer-bar">
+            <div class="wb-composer-left"></div>
+            <div class="wb-composer-right"><button type="button" data-testid="wb-composer-submit">发送</button></div>
+          </div>
+        </div>
+      `;
+    };
+    buildWorkbenchDom();
+
+    const selectModelMock = vi.fn(async (label: string) => ({
+      currentLabel: label,
+      applied: true,
+      options: [
+        { label: 'Pro', description: '深度推理', selected: label === 'Pro' },
+        { label: 'Fast', description: '快速响应', selected: label === 'Fast' },
+      ],
+    }));
+
+    const modelPicker = mountWorkbenchModelPicker(
+      root,
+      {
+        fetchModelPicker: vi.fn(async () => ({
+          currentLabel: 'Pro',
+          options: [
+            { label: 'Pro', description: '深度推理', selected: true },
+            { label: 'Fast', description: '快速响应', selected: false },
+          ],
+        })),
+        selectModel: selectModelMock,
+      },
+      document,
+      {
+        initialSelection: { currentLabel: 'Pro', primaryLabel: 'Pro', updatedAtMs: 1 },
+        initialOptions: [
+          { label: 'Pro', description: '深度推理', selected: true },
+          { label: 'Fast', description: '快速响应', selected: false },
+        ],
+      },
+    );
+
+    const composerImages = mountWorkbenchComposerImages(root);
+    const origPng = new File([new Uint8Array([137, 80, 78, 71, 1])], 'orig.png', { type: 'image/png' });
+    await composerImages.addFiles([origPng]);
+    composerImages.consumeImagesForSubmit('节点展开后的胶囊自适应高度');
+
+    // Bubble should display the original image thumbnail
+    await vi.waitFor(() => {
+      expect(root.querySelectorAll('.wb-user-bubble [data-testid="wb-user-bubble-images"] img')).toHaveLength(1);
+    });
+
+    const rerunFromMessage = vi.fn(async (params) => {
+      if (params.imagesModified) {
+        composerImages.setSentImagesForPrompt(params.newText, params.images ?? [], params.originalText);
+      }
+    });
+
+    const editorUi = mountWorkbenchMessageEditor(
+      root,
+      { rerunFromMessage },
+      document,
+      {
+        modelPicker,
+        images: {
+          getSentImagesForPrompt: (text) => composerImages.getSentImagesForPrompt(text),
+          openLightbox: (img) => composerImages.openLightbox(img),
+          isLightboxOpen: () => composerImages.isLightboxOpen(),
+        },
+      },
+    );
+
+    // Open inline editor
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-user-msg-edit"]')!.click();
+    const inlineModelBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-inline-edit-model-btn"]')!;
+    const inlineAddImgBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-inline-edit-add-image"]')!;
+    expect(inlineModelBtn).not.toBeNull();
+    expect(inlineAddImgBtn).not.toBeNull();
+    expect(inlineModelBtn.textContent).toContain('Pro');
+    expect(root.querySelectorAll('[data-testid="wb-inline-edit-img-chip"]')).toHaveLength(1);
+
+    // Simulate inline editor near top of viewport -> popover opens downward instead of clipping off top!
+    vi.spyOn(inlineModelBtn, 'getBoundingClientRect').mockReturnValue({
+      top: 40,
+      bottom: 66,
+      left: 300,
+      right: 420,
+      width: 120,
+      height: 26,
+      x: 300,
+      y: 40,
+      toJSON: () => ({}),
+    });
+
+    // Open model popover from inline editor and verify Escape closes popover without closing inline edit box
+    inlineModelBtn.click();
+    const menuEl = document.body.querySelector<HTMLElement>('[data-testid="wb-composer-model-menu"]')!;
+    expect(menuEl).not.toBeNull();
+    expect(menuEl.dataset.placement).toBe('bottom');
+
+    const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-inline-edit-textarea"]')!;
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(document.body.querySelector('[data-testid="wb-composer-model-menu"]')).toBeNull();
+    expect(root.querySelector('[data-testid="wb-inline-edit-box"]')).not.toBeNull();
+
+    // Re-open model menu and switch to Fast -> syncs both inline & main composer model buttons
+    inlineModelBtn.click();
+    const fastOpt = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'),
+    ).find((el) => el.textContent?.includes('Fast'))!;
+    fastOpt.click();
+
+    expect(selectModelMock).toHaveBeenCalledWith('Fast');
+    expect(inlineModelBtn.textContent).toContain('Fast');
+    expect(root.querySelector<HTMLElement>('[data-testid="wb-composer-model-btn"]')!.textContent).toContain('Fast');
+
+    // Paste a screenshot inside inline edit textarea -> goes ONLY to inline editor, NOT bottom composer!
+    const pastedPng = new File([new Uint8Array([137, 80, 78, 71, 2])], 'pasted.png', { type: 'image/png' });
+    const pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(pasteEvt, 'clipboardData', {
+      configurable: true,
+      value: {
+        items: [{ kind: 'file', type: pastedPng.type, getAsFile: () => pastedPng }],
+        files: [pastedPng],
+        getData: () => '',
+      },
+    });
+    ta.dispatchEvent(pasteEvt);
+    await vi.waitFor(() => {
+      expect(root.querySelectorAll('[data-testid="wb-inline-edit-img-chip"]')).toHaveLength(2);
+    });
+    expect(composerImages.getImages()).toHaveLength(0);
+
+    // Lightbox open + Escape closes ONLY lightbox, keeping inline edit box open!
+    root.querySelector<HTMLImageElement>('[data-testid="wb-inline-edit-img-chip"] img')!.click();
+    expect(document.body.querySelector('[data-testid="wb-img-lightbox"]')).not.toBeNull();
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(document.body.querySelector('[data-testid="wb-img-lightbox"]')).toBeNull();
+    expect(root.querySelector('[data-testid="wb-inline-edit-box"]')).not.toBeNull();
+
+    // Background full re-render preserves BOTH draft text AND attached images AND model button!
+    ta.value = '';
+    ta.dispatchEvent(new Event('input'));
+    buildWorkbenchDom();
+    await vi.waitFor(() => {
+      expect(root.querySelectorAll('[data-testid="wb-inline-edit-img-chip"]')).toHaveLength(2);
+      expect(root.querySelector('[data-testid="wb-inline-edit-model-btn"]')?.textContent).toContain('Fast');
+    });
+
+    // Remove original image (orig.png), leave only pasted.png, submit with empty text -> uses IMAGE_ONLY_FALLBACK_PROMPT
+    const removeOrigBtn = root.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-inline-edit-img-chip"][data-origin="existing"] [data-testid="wb-inline-edit-img-remove"]',
+    )!;
+    removeOrigBtn.click();
+    expect(root.querySelectorAll('[data-testid="wb-inline-edit-img-chip"]')).toHaveLength(1);
+
+    const submitBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-inline-edit-submit"]')!;
+    expect(submitBtn.disabled).toBe(false);
+    submitBtn.click();
+
+    await vi.waitFor(() => {
+      expect(rerunFromMessage).toHaveBeenCalledTimes(1);
+    });
+    const callArg = rerunFromMessage.mock.calls[0]![0];
+    expect(callArg.originalText).toBe('节点展开后的胶囊自适应高度');
+    expect(callArg.newText).toBe(IMAGE_ONLY_FALLBACK_PROMPT);
+    expect(callArg.imagesModified).toBe(true);
+    expect(callArg.images).toHaveLength(1);
+    expect(callArg.images![0]!.name).toBe('pasted.png');
+    expect(callArg.addedImages).toHaveLength(1);
+    expect(callArg.addedImages![0]!.name).toBe('pasted.png');
+    expect(callArg.removedImageNames).toEqual(['orig.png']);
+    expect(callArg.modelSelection?.currentLabel).toBe('Fast');
+    expect(callArg.modelChanged).toBe(true);
+    expect(composerImages.getSentImagesForPrompt(IMAGE_ONLY_FALLBACK_PROMPT).map((i) => i.name)).toEqual([
+      'pasted.png',
+    ]);
+
+    editorUi.dispose();
+    composerImages.dispose();
+    modelPicker.dispose();
+    root.remove();
+  });
+
+  it('unlocks native Update via rerun tag when only model changed, supports inline image upload when host accepts it, and flags unsupported inline image upload cleanly', async () => {
+    const pngBase64 =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+    // 1) bumpGcbRerunTag stays invisible to classifyDomUserTurn and parseGcbPromptIdentity
+    const wrapped = buildInitialTaskPrompt({
+      session: 's-m',
+      request: 'r1',
+      round: 1,
+      projectName: 'demo',
+      os: 'windows',
+      userTask: '优化布局',
+    });
+    const bumped1 = bumpGcbRerunTag(wrapped)!;
+    expect(bumped1).toContain('round=1 | rerun=1');
+    expect(parseGcbPromptIdentity(bumped1)).toEqual({ sessionId: 's-m', requestId: 'r1', round: 1 });
+    expect(classifyDomUserTurn(bumped1).extractedUserPrompt).toBe('优化布局');
+    expect(bumpGcbRerunTag(bumped1)).toContain('round=1 | rerun=2');
+
+    // 2) Model-only change on a GCB prompt unlocks disabled Update button cleanly
+    document.body.innerHTML = '';
+    const u0 = document.createElement('user-query');
+    u0.textContent = wrapped;
+    const editBtn = document.createElement('button');
+    editBtn.setAttribute('aria-label', 'Edit prompt');
+    u0.appendChild(editBtn);
+    document.body.appendChild(u0);
+
+    let submittedVal = '';
+    editBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.value = wrapped;
+      const updateBtn = document.createElement('button');
+      updateBtn.textContent = 'Update';
+      updateBtn.disabled = true;
+      ta.addEventListener('input', () => {
+        updateBtn.disabled = ta.value === wrapped;
+      });
+      updateBtn.addEventListener('click', () => {
+        submittedVal = ta.value;
+        u0.textContent = ta.value;
+        ta.remove();
+        updateBtn.remove();
+      });
+      u0.append(ta, updateBtn);
+    });
+
+    const modelOnlyRes = await editUserTurnInPage(document, 'gemini', {
+      originalText: '优化布局',
+      newText: '优化布局',
+      userTurnIndex: 0,
+      modelChanged: true,
+    });
+    expect(modelOnlyRes.method).toBe('native-edit');
+    expect(submittedVal).toContain('round=1 | rerun=1');
+
+    // 3) Host inline editor that accepts pasted images succeeds natively
+    document.body.innerHTML = '';
+    const turnWithUpload = document.createElement('ms-chat-turn');
+    turnWithUpload.setAttribute('data-turn-role', 'user');
+    turnWithUpload.textContent = '原始描述';
+    const aiEditBtn = document.createElement('button');
+    aiEditBtn.setAttribute('aria-label', 'Edit');
+    turnWithUpload.appendChild(aiEditBtn);
+    document.body.appendChild(turnWithUpload);
+
+    aiEditBtn.addEventListener('click', () => {
+      const container = document.createElement('div');
+      container.className = 'edit-container';
+      const ta = document.createElement('textarea');
+      ta.value = '原始描述';
+      ta.addEventListener('paste', (e) => {
+        const files = (e as ClipboardEvent).clipboardData?.files;
+        if (files && files.length > 0) {
+          const preview = document.createElement('ms-image-preview');
+          preview.textContent = files[0]!.name;
+          container.appendChild(preview);
+        }
+      });
+      const saveBtn = document.createElement('button');
+      saveBtn.textContent = 'Update';
+      saveBtn.addEventListener('click', () => {
+        container.remove();
+      });
+      container.append(ta, saveBtn);
+      turnWithUpload.appendChild(container);
+    });
+
+    const inlineImgOk = await editUserTurnInPage(document, 'aistudio', {
+      originalText: '原始描述',
+      newText: '附带新图描述',
+      userTurnIndex: 0,
+      imagesModified: true,
+      addedImages: [{ id: 'n1', name: 'new.png', mimeType: 'image/png', dataUrl: pngBase64 }],
+    });
+    expect(inlineImgOk.method).toBe('native-edit');
+
+    // 4) Text-only Gemini inline editor cancels cleanly and sets imagesUnsupportedInInlineEditor=true
+    document.body.innerHTML = '';
+    const gemTurn = document.createElement('user-query');
+    gemTurn.textContent = '文字需求';
+    const gemEditBtn = document.createElement('button');
+    gemEditBtn.setAttribute('aria-label', 'Edit prompt');
+    gemTurn.appendChild(gemEditBtn);
+    document.body.appendChild(gemTurn);
+
+    let gemCancelled = false;
+    gemEditBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.value = '文字需求';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', () => {
+        gemCancelled = true;
+        ta.remove();
+        cancelBtn.remove();
+      });
+      gemTurn.append(ta, cancelBtn);
+    });
+
+    const gemImgRes = await editUserTurnInPage(document, 'gemini', {
+      originalText: '文字需求',
+      newText: '带图文字需求',
+      userTurnIndex: 0,
+      imagesModified: true,
+      addedImages: [{ id: 'n2', name: 'shot.png', mimeType: 'image/png', dataUrl: pngBase64 }],
+    });
+    expect(gemImgRes.method).toBe('not-found');
+    expect(gemImgRes.imagesUnsupportedInInlineEditor).toBe(true);
+    expect(gemCancelled).toBe(true);
+  });
+
+  it('syncs composer images & desiredModel on unsent draft edits, signals fresh-chat-required for Turn 0 unsupported inline images, and blocks Turn 1+ cleanly', async () => {
+    const pngBase64 =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    const newImg = { id: 'img-new', name: 'extra.png', mimeType: 'image/png', dataUrl: pngBase64 };
+    const desiredModel = { currentLabel: 'Pro 高', primaryLabel: 'Pro', submenuParent: '思考深度', submenuLabel: '高', updatedAtMs: 1 };
+
+    // A) Unsent draft -> syncComposerImages + desiredModel forwarded to send()
+    const draftAdapter = new FakeEditableAdapter({
+      conversationKey: 'conv:new',
+      documentId: 'doc-draft',
+      userTurnCount: 0,
+      draft: buildInitialTaskPrompt({
+        session: 's-d',
+        request: 'r1',
+        round: 1,
+        projectName: 'demo-app',
+        os: 'windows',
+        userTask: '初始需求',
+      }),
+    });
+    const draftStore = new MemoryCheckpointStore();
+    await draftStore.saveCheckpoint({
+      sessionId: 's-d',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: { tabId: 1, documentId: 'doc-draft', conversationKey: 'conv:new', workspaceId: 'ws-1' },
+      mode: 'agent',
+      autoSend: true,
+      state: 'PAUSED',
+      round: 1,
+      maxRounds: 50,
+      requestId: 'r1',
+      pendingOutboundText: '[用户需求]\n初始需求',
+      pendingNextRequestId: 'r1',
+      pendingNextRound: 1,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: 'USER_REJECTED',
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [{ id: 'm1', role: 'user', round: 1, timestampMs: 1, parts: [{ kind: 'text', text: '初始需求' }] }],
+      updatedAtMs: 1,
+    });
+    const draftRuntime = new AgentRuntime(draftAdapter, createFakeHost(), draftStore);
+    await draftRuntime.recover();
+
+    const draftRes = await draftRuntime.editAndRerunMessage({
+      originalText: '初始需求',
+      newText: '改完并加图',
+      userTurnIndex: 0,
+      messageId: 'm1',
+      images: [newImg],
+      addedImages: [newImg],
+      imagesModified: true,
+      desiredModel,
+      modelChanged: true,
+    });
+    expect(draftRes.method).toBe('composer-draft');
+    expect(draftAdapter.syncImageCalls).toHaveLength(1);
+    expect(draftAdapter.syncImageCalls[0]!.images).toEqual([newImg]);
+    expect(draftAdapter.sentCalls[0]!.options).toEqual({ replaceDraft: true, desiredModel });
+    draftRuntime.dispose();
+
+    // B) Sent multi-turn chat -> Turn 0 returns fresh-chat-required; Turn 1 throws clear guidance without dropping history
+    const sentAdapter = new FakeEditableAdapter({
+      route: '/app/chat-img',
+      conversationKey: 'conv:chat-img',
+      documentId: 'doc-img',
+      userTurnCount: 2,
+      assistantTurnCount: 2,
+      assistantMessageKey: 'a:m-1',
+    });
+    sentAdapter.transcript = {
+      route: '/app/chat-img',
+      conversationKey: 'conv:chat-img',
+      documentId: 'doc-img',
+      generating: false,
+      turns: [
+        { role: 'user', index: 0, messageKey: 'u:0', rawText: '第一问', extractedUserPrompt: '第一问', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 0, messageKey: 'a:m-0', rawText: '第一答', displayProse: '第一答', gcbCodeBlocks: [] },
+        { role: 'user', index: 1, messageKey: 'u:1', rawText: '第二问', extractedUserPrompt: '第二问', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 1, messageKey: 'a:m-1', rawText: '第二答', displayProse: '第二答', gcbCodeBlocks: [] },
+      ],
+    };
+    sentAdapter.editHandler = async () => ({
+      method: 'not-found',
+      imagesUnsupportedInInlineEditor: true,
+      reason: '左侧 Gemini 页面的历史消息原地编辑暂不支持新增图片',
+    });
+
+    const sentStore = new MemoryCheckpointStore();
+    await sentStore.saveCheckpoint({
+      sessionId: 's-img',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: { tabId: 1, documentId: 'doc-img', conversationKey: 'conv:chat-img', route: '/app/chat-img', workspaceId: 'ws-1' },
+      mode: 'agent',
+      autoSend: true,
+      state: 'COMPLETED',
+      round: 2,
+      maxRounds: 50,
+      requestId: 'r2',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: '第二答',
+      logs: [],
+      messages: [
+        { id: 'u0', role: 'user', round: 1, timestampMs: 1, domMessageKey: 'u:0', parts: [{ kind: 'text', text: '第一问' }] },
+        { id: 'a0', role: 'assistant', round: 1, timestampMs: 2, domMessageKey: 'a:m-0', parts: [{ kind: 'text', text: '第一答' }] },
+        { id: 'u1', role: 'user', round: 2, timestampMs: 3, domMessageKey: 'u:1', parts: [{ kind: 'text', text: '第二问' }] },
+        { id: 'a1', role: 'assistant', round: 2, timestampMs: 4, domMessageKey: 'a:m-1', parts: [{ kind: 'text', text: '第二答' }] },
+      ],
+      updatedAtMs: 5,
+    });
+
+    const sentRuntime = new AgentRuntime(sentAdapter, createFakeHost(), sentStore);
+    await sentRuntime.recover();
+
+    // Turn 0 -> fresh-chat-required!
+    const t0Res = await sentRuntime.editAndRerunMessage({
+      originalText: '第一问',
+      newText: '第一问加图',
+      userTurnIndex: 0,
+      messageId: 'u0',
+      images: [newImg],
+      addedImages: [newImg],
+      imagesModified: true,
+      desiredModel,
+      allowFreshChatFallback: true,
+    });
+    expect(t0Res.method).toBe('fresh-chat-required');
+    expect(sentAdapter.editCalls[0]!.desiredModel).toEqual(desiredModel);
+
+    // Turn 1 -> throws helpful explanation without mutating checkpoint messages!
+    await expect(
+      sentRuntime.editAndRerunMessage({
+        originalText: '第二问',
+        newText: '第二问加图',
+        userTurnIndex: 1,
+        messageId: 'u1',
+        images: [newImg],
+        addedImages: [newImg],
+        imagesModified: true,
+        allowFreshChatFallback: true,
+      }),
+    ).rejects.toThrow('仅首条消息可自动重开新对话附带图片');
+    expect(sentRuntime.getCheckpoint()?.messages).toHaveLength(4);
+    sentRuntime.dispose();
   });
 });

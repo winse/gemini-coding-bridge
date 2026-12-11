@@ -771,6 +771,10 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
             : '继续监听',
       );
       resumeBtn.dataset.testid = 'btn-resume';
+      if (!isConvMismatch && !cp.timeoutPaused) {
+        resumeBtn.title =
+          '不发送新消息，仅恢复监听左侧网页的新回复（适用于你已在左侧手动回复/重新生成，或模型仍在输出时继续接管）';
+      }
       resumeBtn.addEventListener('click', () => {
         void runAction(() => actions.resume());
       });

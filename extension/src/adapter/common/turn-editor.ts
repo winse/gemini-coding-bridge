@@ -1,3 +1,4 @@
+import { ComposerImageAttachment } from '../../runtime-messages';
 import { classifyDomUserTurn } from '../../storage/history-sync';
 import { WebModelPlatform } from '../../storage/preferences';
 import { computeAIStudioTurnKey, deriveAIStudioConversationKey } from '../aistudio/reader';
@@ -6,6 +7,7 @@ import { computeStableMessageKey, deriveConversationKey } from '../gemini/reader
 import { GEMINI_SELECTORS } from '../gemini/selectors';
 import { extractAssistantText, extractUserTurnBlockText } from './display';
 import { isButtonInteractable, isElementVisible, isInsideGcbUi, queryAllOrdered } from './dom';
+import { dataUrlToFile } from './image-uploader';
 import { populateComposer } from './payload';
 import { EditUserTurnParams, EditUserTurnResult } from './types';
 
@@ -97,6 +99,47 @@ const RERUN_BUTTON_SELECTORS = [
   'button[aria-label*="重新运行"]',
   'button[aria-label*="重新执行"]',
   'button[aria-label*="重新生成"]',
+];
+
+const INLINE_IMAGE_PREVIEW_SELECTORS = [
+  'uploader-file-preview',
+  'file-preview-chip',
+  'ms-image-preview',
+  '[data-test-id*="image-preview"]',
+  '[data-test-id*="file-preview"]',
+  '.file-preview-container img',
+  'img[src^="blob:"]',
+  'img[src^="data:"]',
+];
+
+const INLINE_IMAGE_CHIP_SELECTOR =
+  'uploader-file-preview, file-preview-chip, ms-image-preview, [data-test-id*="image-preview"], [data-test-id*="file-preview"], .file-preview-container';
+
+const INLINE_IMAGE_BUSY_SELECTORS = [
+  'mat-progress-spinner',
+  'mat-spinner',
+  '[role="progressbar"]',
+  '[aria-busy="true"]',
+  '.uploading',
+];
+
+const INLINE_IMAGE_REMOVE_BTN_SELECTORS = [
+  'button[aria-label*="remove" i]',
+  'button[aria-label*="delete" i]',
+  'button[aria-label*="cancel" i]',
+  'button[aria-label*="close" i]',
+  'button[aria-label*="discard" i]',
+  'button[aria-label*="移除"]',
+  'button[aria-label*="删除"]',
+  'button[aria-label*="刪除"]',
+  'button[aria-label*="取消"]',
+  'button[aria-label*="关闭"]',
+  'button[aria-label*="關閉"]',
+  'button[data-test-id*="remove" i]',
+  'button[data-test-id*="delete" i]',
+  'button[data-test-id*="cancel" i]',
+  'button.remove-button',
+  'button.cancel-button',
 ];
 
 const INITIAL_TASK_MARKERS = ['[用户需求]', '[当前任务需求]', '【用户任务】'] as const;
@@ -227,6 +270,285 @@ export function rewriteGcbPromptSession(text: string, targetSessionId: string): 
     .join(`session="${trimmedTarget}"`)
     .split(`"session":"${parsed.sessionId}"`)
     .join(`"session":"${trimmedTarget}"`);
+}
+
+/**
+ * Bumps a harmless `rerun=N` metadata suffix on the `[本轮标识]` line so native editors
+ * that disable their Update button when text is unchanged still enable re-execution after a model switch.
+ * Invisible to `classifyDomUserTurn` and fully compatible with `parseGcbPromptIdentity`.
+ */
+export function bumpGcbRerunTag(text: string): string | null {
+  const re = /(\[本轮标识\]\s*v=1\s*\|[^\n]*?round\s*=\s*\d+)(?:\s*\|\s*rerun=(\d+))?/;
+  const match = text.match(re);
+  if (!match) return null;
+  const nextCount = match[2] ? Number(match[2]) + 1 : 1;
+  return text.replace(re, `$1 | rerun=${nextCount}`);
+}
+
+function buildInlineDataTransfer(
+  files: File[],
+): DataTransfer | { files: File[]; items: Array<{ kind: string; type: string; getAsFile: () => File }> } {
+  if (typeof DataTransfer === 'function') {
+    const dt = new DataTransfer();
+    for (const f of files) {
+      dt.items.add(f);
+    }
+    return dt;
+  }
+  return {
+    files,
+    items: files.map((f) => ({
+      kind: 'file',
+      type: f.type,
+      getAsFile: () => f,
+    })),
+  };
+}
+
+function countInlineEditorImagePreviews(scopes: readonly (HTMLElement | null)[]): number {
+  const seen = new Set<Element>();
+  for (const scope of scopes) {
+    if (!scope || !scope.isConnected) continue;
+    for (const sel of INLINE_IMAGE_PREVIEW_SELECTORS) {
+      for (const el of Array.from(scope.querySelectorAll(sel))) {
+        if (!isExcludedElement(el)) {
+          seen.add(el);
+        }
+      }
+    }
+  }
+  const all = Array.from(seen);
+  return all.filter((el) => !all.some((other) => other !== el && el.contains(other))).length;
+}
+
+function isInlineEditorUploadBusy(scopes: readonly (HTMLElement | null)[]): boolean {
+  for (const scope of scopes) {
+    if (!scope || !scope.isConnected) continue;
+    for (const sel of INLINE_IMAGE_BUSY_SELECTORS) {
+      for (const el of Array.from(scope.querySelectorAll(sel))) {
+        if (!isExcludedElement(el)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function waitForInlinePreviewIncrease(
+  scopes: readonly (HTMLElement | null)[],
+  baselineCount: number,
+  baselineBusy: boolean,
+  timeoutMs = 300,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    if (
+      countInlineEditorImagePreviews(scopes) > baselineCount ||
+      (!baselineBusy && isInlineEditorUploadBusy(scopes))
+    ) {
+      return true;
+    }
+    await sleep(35);
+  }
+  return (
+    countInlineEditorImagePreviews(scopes) > baselineCount ||
+    (!baselineBusy && isInlineEditorUploadBusy(scopes))
+  );
+}
+
+async function waitForInlineUploadSettle(
+  scopes: readonly (HTMLElement | null)[],
+  timeoutMs = 3000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    if (!isInlineEditorUploadBusy(scopes)) return;
+    await sleep(50);
+  }
+}
+
+function findInlineFileInput(scopes: readonly (HTMLElement | null)[]): HTMLInputElement | null {
+  for (const scope of scopes) {
+    if (!scope || !scope.isConnected) continue;
+    const inputs = Array.from(scope.querySelectorAll<HTMLInputElement>('input[type="file"]')).filter(
+      (el) => !isExcludedElement(el) && !el.disabled,
+    );
+    if (inputs.length > 0) {
+      return (
+        inputs.find((i) => !i.accept || i.accept.includes('image') || i.accept === '*/*') ??
+        inputs[0]!
+      );
+    }
+  }
+  return null;
+}
+
+async function tryRemoveInlineEditorImages(
+  scopes: readonly (HTMLElement | null)[],
+  removedNames: readonly string[],
+): Promise<number> {
+  if (removedNames.length === 0) return 0;
+  const chipsSet = new Set<HTMLElement>();
+  for (const scope of scopes) {
+    if (!scope || !scope.isConnected) continue;
+    for (const el of Array.from(scope.querySelectorAll<HTMLElement>(INLINE_IMAGE_CHIP_SELECTOR))) {
+      if (!isExcludedElement(el)) chipsSet.add(el);
+    }
+  }
+  const allChips = Array.from(chipsSet);
+  const chips = allChips.filter((el) => !allChips.some((other) => other !== el && el.contains(other)));
+  if (chips.length === 0) return 0;
+
+  const findChipRemoveBtn = (chip: HTMLElement): HTMLButtonElement | null => {
+    for (const sel of INLINE_IMAGE_REMOVE_BTN_SELECTORS) {
+      const btn = chip.querySelector<HTMLButtonElement>(sel);
+      if (btn && !btn.disabled && !isExcludedElement(btn)) return btn;
+    }
+    const buttons = Array.from(chip.querySelectorAll<HTMLButtonElement>('button')).filter(
+      (b) => !b.disabled && !isExcludedElement(b),
+    );
+    return buttons.length === 1 ? buttons[0]! : null;
+  };
+
+  const targets = new Set<HTMLElement>();
+  for (const name of removedNames) {
+    const norm = name.trim().toLowerCase();
+    if (!norm) continue;
+    const matched = chips.find((chip) => {
+      if (targets.has(chip)) return false;
+      const textBag = [
+        chip.getAttribute('aria-label') ?? '',
+        chip.getAttribute('title') ?? '',
+        chip.textContent ?? '',
+        ...Array.from(chip.querySelectorAll('img')).map((img) => img.getAttribute('alt') ?? ''),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return textBag.includes(norm);
+    });
+    if (matched) targets.add(matched);
+  }
+  if (targets.size === 0) {
+    for (const chip of chips.slice(0, removedNames.length)) {
+      if (findChipRemoveBtn(chip)) targets.add(chip);
+    }
+  }
+
+  let removedCount = 0;
+  for (const chip of Array.from(targets).reverse()) {
+    const btn = findChipRemoveBtn(chip);
+    if (btn) {
+      btn.click();
+      removedCount += 1;
+      await sleep(25);
+    }
+  }
+  return removedCount;
+}
+
+async function tryAttachImagesToInlineEditor(
+  editor: HTMLElement,
+  scopes: readonly (HTMLElement | null)[],
+  addedImages: readonly ComposerImageAttachment[],
+): Promise<{ accepted: boolean; delta: number }> {
+  if (addedImages.length === 0) return { accepted: true, delta: 0 };
+  const files = addedImages.map(dataUrlToFile);
+  const baseline = countInlineEditorImagePreviews(scopes);
+  const baselineBusy = isInlineEditorUploadBusy(scopes);
+
+  const dispatchPaste = () => {
+    const dt = buildInlineDataTransfer(files);
+    let evt: Event;
+    if (typeof ClipboardEvent === 'function') {
+      try {
+        evt = new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt as DataTransfer,
+        });
+      } catch {
+        evt = new Event('paste', { bubbles: true, cancelable: true });
+      }
+    } else {
+      evt = new Event('paste', { bubbles: true, cancelable: true });
+    }
+    if (!('clipboardData' in evt) || !(evt as ClipboardEvent).clipboardData?.files?.length) {
+      try {
+        Object.defineProperty(evt, 'clipboardData', { value: dt, configurable: true });
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      editor.focus({ preventScroll: true });
+    } catch {
+      editor.focus();
+    }
+    editor.dispatchEvent(evt);
+  };
+
+  dispatchPaste();
+  let increased = await waitForInlinePreviewIncrease(scopes, baseline, baselineBusy, 260);
+
+  if (!increased) {
+    const fileInput = findInlineFileInput(scopes);
+    if (fileInput) {
+      const dt = buildInlineDataTransfer(files);
+      let assigned = false;
+      if (typeof DataTransfer === 'function' && dt instanceof DataTransfer) {
+        try {
+          fileInput.files = dt.files;
+          assigned = fileInput.files?.length === files.length;
+        } catch {
+          assigned = false;
+        }
+      }
+      if (!assigned) {
+        try {
+          Object.defineProperty(fileInput, 'files', { value: dt.files, configurable: true });
+        } catch {
+          // ignore
+        }
+      }
+      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      increased = await waitForInlinePreviewIncrease(scopes, baseline, baselineBusy, 260);
+    }
+  }
+
+  if (!increased) {
+    const dropTarget = scopes.find((s): s is HTMLElement => Boolean(s && s.isConnected)) ?? editor;
+    const dt = buildInlineDataTransfer(files);
+    let evt: Event;
+    if (typeof DragEvent === 'function') {
+      try {
+        evt = new DragEvent('drop', {
+          bubbles: true,
+          cancelable: true,
+          dataTransfer: dt as DataTransfer,
+        });
+      } catch {
+        evt = new Event('drop', { bubbles: true, cancelable: true });
+      }
+    } else {
+      evt = new Event('drop', { bubbles: true, cancelable: true });
+    }
+    if (!('dataTransfer' in evt) || !(evt as DragEvent).dataTransfer?.files?.length) {
+      try {
+        Object.defineProperty(evt, 'dataTransfer', { value: dt, configurable: true });
+      } catch {
+        // ignore
+      }
+    }
+    dropTarget.dispatchEvent(evt);
+    increased = await waitForInlinePreviewIncrease(scopes, baseline, baselineBusy, 260);
+  }
+
+  if (increased) {
+    await waitForInlineUploadSettle(scopes, 3000);
+  }
+  const after = countInlineEditorImagePreviews(scopes);
+  const delta = Math.max(0, after - baseline);
+  return { accepted: delta > 0, delta };
 }
 
 export function buildUpdatedPromptText(
@@ -815,22 +1137,62 @@ export async function editUserTurnInPage(
       '.edit-container, .query-edit-container, form, user-query, ms-chat-turn, div.conversation-container',
     ) as HTMLElement | null) ?? editor.parentElement;
 
-  const currentVal =
-    editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement
-      ? editor.value
-      : (editor.textContent ?? '');
-  const updatedVal = buildUpdatedPromptText(currentVal, params.originalText, params.newText, {
-    targetSessionId: params.targetSessionId,
-  });
-
-  populateComposer(doc, editor, updatedVal);
-  editor.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-
   const updateScopes: Array<ParentNode | null> = [
     editorContainer,
     turnEl.isConnected ? turnEl : null,
     searchScope.isConnected ? searchScope : null,
   ];
+  const inlineMediaScopes: Array<HTMLElement | null> = [
+    editorContainer,
+    turnEl.isConnected ? turnEl : null,
+  ];
+
+  // Handle inline image edits strictly scoped to the turn editor (never leaking into the main composer).
+  if (params.imagesModified) {
+    const removedNames = params.removedImageNames ?? [];
+    const addedImages = params.addedImages ?? [];
+
+    if (removedNames.length > 0) {
+      const removedCount = await tryRemoveInlineEditorImages(inlineMediaScopes, removedNames);
+      if (removedCount === 0 && addedImages.length === 0) {
+        cancelInlineEdit(editor, updateScopes);
+        return {
+          method: 'not-found',
+          imagesUnsupportedInInlineEditor: true,
+          reason:
+            platform === 'gemini'
+              ? '左侧 Gemini 页面的历史消息原地编辑暂不支持移除已发送图片'
+              : '左侧 AI Studio 页面的历史消息原地编辑未找到移除图片按钮',
+        };
+      }
+    }
+
+    if (addedImages.length > 0) {
+      const attachRes = await tryAttachImagesToInlineEditor(editor, inlineMediaScopes, addedImages);
+      if (!attachRes.accepted) {
+        cancelInlineEdit(editor, updateScopes);
+        return {
+          method: 'not-found',
+          imagesUnsupportedInInlineEditor: true,
+          reason:
+            platform === 'gemini'
+              ? '左侧 Gemini 页面的历史消息原地编辑暂不支持新增图片'
+              : '左侧 AI Studio 页面的历史消息原地编辑未检测到新增图片成功',
+        };
+      }
+    }
+  }
+
+  const currentVal =
+    editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement
+      ? editor.value
+      : (editor.textContent ?? '');
+  let updatedVal = buildUpdatedPromptText(currentVal, params.originalText, params.newText, {
+    targetSessionId: params.targetSessionId,
+  });
+
+  populateComposer(doc, editor, updatedVal);
+  editor.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
 
   let updateBtn: HTMLButtonElement | null = null;
   let sawDisabledUpdate = false;
@@ -845,12 +1207,39 @@ export async function editUserTurnInPage(
     await sleep(35);
   }
 
+  // If the user switched model (or modified inline images) without changing text and the host page
+  // kept Update disabled, bump an internal `[本轮标识] ... | rerun=N` tag so the form enables cleanly.
+  if (
+    !updateBtn &&
+    sawDisabledUpdate &&
+    (params.modelChanged || params.imagesModified) &&
+    normalizeCompare(updatedVal) === normalizeCompare(currentVal)
+  ) {
+    const bumped = bumpGcbRerunTag(updatedVal);
+    if (bumped && bumped !== updatedVal) {
+      updatedVal = bumped;
+      populateComposer(doc, editor, updatedVal);
+      editor.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+      const retryDeadline = Date.now() + 360;
+      while (Date.now() <= retryDeadline) {
+        const found = findUpdateButton(updateScopes);
+        if (found.enabled) {
+          updateBtn = found.enabled;
+          break;
+        }
+        await sleep(35);
+      }
+    }
+  }
+
   if (!updateBtn) {
     cancelInlineEdit(editor, updateScopes);
     if (sawDisabledUpdate && normalizeCompare(updatedVal) === normalizeCompare(currentVal)) {
       return {
         method: 'not-found',
-        reason: '提示词内容未修改，左侧页面的「更新」按钮处于禁用状态；请修改内容后再重新执行',
+        reason: params.modelChanged
+          ? '提示词内容未修改，左侧页面的「更新」按钮处于禁用状态；切换模型后请微调内容再重新执行'
+          : '提示词内容未修改，左侧页面的「更新」按钮处于禁用状态；请修改内容后再重新执行',
       };
     }
     return {

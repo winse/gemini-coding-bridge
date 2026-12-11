@@ -32,6 +32,11 @@ import {
   mountConversationNavigationGuard,
 } from '../src/inpage/navigation-guard';
 import { readAccountIdentity } from '../src/adapter/common/account';
+import {
+  createContentScriptContextGuard,
+  isExtensionContextInvalidatedError,
+  isExtensionContextValid,
+} from '../src/inpage/extension-context';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import { mountNativeDomCompactor } from '../src/adapter/common/native-dom-compactor';
 import { loadPreferences } from '../src/storage/preferences';
@@ -47,8 +52,13 @@ export default defineContentScript({
   runAt: 'document_idle',
   allFrames: false,
 
-  main() {
+  main(ctx) {
     if (window.top !== window) {
+      return;
+    }
+
+    const contextGuard = createContentScriptContextGuard(ctx);
+    if (!contextGuard.isValid()) {
       return;
     }
 
@@ -59,6 +69,7 @@ export default defineContentScript({
       enabled: true,
       isGenerating: () => isPageGenerating,
     });
+    contextGuard.onInvalidated(() => domCompactor.dispose({ preserveDom: true }));
     const initialPageSupported = isLiveModelPageSupported('gemini', window.location.href, document);
     const inPageWorkbench = mountInPageWorkbenchHost({
       platform: 'gemini',
@@ -66,21 +77,45 @@ export default defineContentScript({
       onModeChange(nextMode) {
         domCompactor.setWorkbenchOccluded(nextMode === 'full');
       },
+      onContextInvalidated() {
+        contextGuard.markInvalidated();
+      },
     });
+    contextGuard.onInvalidated(() => inPageWorkbench.handleContextInvalidated());
     domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
     void loadPreferences()
       .then((prefs) => {
+        if (!contextGuard.isValid()) return;
         domCompactor.setEnabled(prefs.compactNativePageHistory !== false);
         domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
       })
       .catch(() => {});
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-      chrome.storage.onChanged.addListener((changes, area) => {
+      const onStorageChanged = (
+        changes: Record<string, chrome.storage.StorageChange>,
+        area: string,
+      ) => {
+        if (!contextGuard.isValid()) return;
         if (area !== 'local' || !changes.gcb_preferences_v1?.newValue) return;
         const nextPrefs = changes.gcb_preferences_v1.newValue as { compactNativePageHistory?: boolean };
         domCompactor.setEnabled(nextPrefs.compactNativePageHistory !== false);
         domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
-      });
+      };
+      try {
+        chrome.storage.onChanged.addListener(onStorageChanged);
+        contextGuard.onInvalidated(() => {
+          try {
+            chrome.storage.onChanged.removeListener(onStorageChanged);
+          } catch {
+            // Extension context already invalidated
+          }
+        });
+      } catch (err) {
+        if (isExtensionContextInvalidatedError(err) || !isExtensionContextValid()) {
+          contextGuard.markInvalidated();
+          return;
+        }
+      }
     }
     const navGuard = mountConversationNavigationGuard({
       platform: 'gemini',
@@ -90,9 +125,10 @@ export default defineContentScript({
           targetUrl: target.targetUrl,
           isNewChat: Boolean(target.isNewChat),
         };
-        chrome.runtime.sendMessage(msg).catch(() => {});
+        void contextGuard.sendMessage(msg);
       },
     });
+    contextGuard.onInvalidated(() => navGuard.dispose());
 
     let lastReportedModelLabel: string | null = null;
     let lastReportedModelDisabled: boolean | undefined = undefined;
@@ -100,7 +136,7 @@ export default defineContentScript({
       mp: ReturnType<typeof readModelPickerSnapshot>,
       force = false,
     ) => {
-      if (!mp.currentLabel) return;
+      if (!contextGuard.isValid() || !mp.currentLabel) return;
       const disabled = Boolean(mp.triggerDisabled);
       if (
         force ||
@@ -113,16 +149,17 @@ export default defineContentScript({
           channel: 'gcb:model-picker-changed',
           modelPicker: mp,
         };
-        chrome.runtime.sendMessage(mMsg).catch(() => {});
+        void contextGuard.sendMessage(mMsg);
       }
     };
     const emitModelPickerIfChanged = () => {
-      if (!inPageWorkbench.isPageSupported()) return;
+      if (!contextGuard.isValid() || !inPageWorkbench.isPageSupported()) return;
       reportModelPickerSnapshot(readModelPickerSnapshot(document, 'gemini'));
     };
     const pageSupport = watchSupportedModelPage({
       platform: 'gemini',
       onChange(supported) {
+        if (!contextGuard.isValid()) return;
         inPageWorkbench.setPageSupported(supported);
         if (!supported) {
           navGuard.updateState({ active: false });
@@ -131,20 +168,27 @@ export default defineContentScript({
           void adapter
             .snapshot()
             .then((snapshot) => {
+              if (!contextGuard.isValid()) return;
               const msg: ContentToBackgroundMessage = {
                 channel: 'gcb:adapter-event',
                 event: { type: 'snapshot', snapshot },
               };
-              return chrome.runtime.sendMessage(msg);
+              return contextGuard.sendMessage(msg);
             })
             .catch(() => {});
         }
       },
     });
-    setInterval(emitModelPickerIfChanged, 1200);
-    setTimeout(emitModelPickerIfChanged, 400);
+    contextGuard.onInvalidated(() => pageSupport.dispose());
+    const modelPickerInterval = setInterval(emitModelPickerIfChanged, 1200);
+    const modelPickerInitTimer = setTimeout(emitModelPickerIfChanged, 400);
+    contextGuard.onInvalidated(() => {
+      clearInterval(modelPickerInterval);
+      clearTimeout(modelPickerInitTimer);
+    });
 
-    adapter.observe((event) => {
+    const stopObserving = adapter.observe((event) => {
+      if (!contextGuard.isValid()) return;
       isPageGenerating = Boolean(event.snapshot.generating);
       if (!isPageGenerating) {
         domCompactor.scan();
@@ -160,21 +204,28 @@ export default defineContentScript({
         channel: 'gcb:adapter-event',
         event,
       };
-      chrome.runtime.sendMessage(msg).catch(() => {});
+      void contextGuard.sendMessage(msg);
     });
+    contextGuard.onInvalidated(() => stopObserving());
 
-    chrome.runtime.onMessage.addListener(
-      (raw: unknown, sender, sendResponse) => {
-        if (sender.id !== chrome.runtime.id) {
-          return false;
-        }
-        if (!raw || typeof raw !== 'object') {
-          return false;
-        }
-        const msg = raw as Partial<BackgroundToContentMessage>;
-        if (msg.channel !== 'gcb:content-cmd') {
-          return false;
-        }
+    const onRuntimeMessage = (
+      raw: unknown,
+      sender: chrome.runtime.MessageSender,
+      rawSendResponse: (response?: unknown) => void,
+    ) => {
+      const runtimeId = contextGuard.getRuntimeId();
+      if (!runtimeId || sender.id !== runtimeId) {
+        return false;
+      }
+      if (!raw || typeof raw !== 'object') {
+        return false;
+      }
+      const msg = raw as Partial<BackgroundToContentMessage>;
+      if (msg.channel !== 'gcb:content-cmd') {
+        return false;
+      }
+      const sendResponse = (payload: unknown) =>
+        contextGuard.safeSendResponse(rawSendResponse, payload);
 
         void (async () => {
           try {
@@ -416,6 +467,18 @@ export default defineContentScript({
               typeof msg.originalText === 'string' &&
               typeof msg.newText === 'string'
             ) {
+              if (msg.desiredModel) {
+                try {
+                  const appliedPicker = await ensureModelSelectionApplied(
+                    document,
+                    'gemini',
+                    msg.desiredModel,
+                  );
+                  reportModelPickerSnapshot(appliedPicker);
+                } catch {
+                  // Best-effort model sync before editing; never block rerun
+                }
+              }
               const result = await editUserTurnInPage(
                 document,
                 'gemini',
@@ -427,6 +490,14 @@ export default defineContentScript({
                     typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
                   targetSessionId:
                     typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
+                  desiredModel: msg.desiredModel,
+                  modelChanged: Boolean(msg.modelChanged),
+                  images: Array.isArray(msg.images) ? msg.images : undefined,
+                  addedImages: Array.isArray(msg.addedImages) ? msg.addedImages : undefined,
+                  removedImageNames: Array.isArray(msg.removedImageNames)
+                    ? msg.removedImageNames
+                    : undefined,
+                  imagesModified: Boolean(msg.imagesModified),
                 },
                 window.location.href,
               );
@@ -454,7 +525,21 @@ export default defineContentScript({
         })();
 
         return true;
-      },
-    );
+      };
+
+    try {
+      chrome.runtime.onMessage.addListener(onRuntimeMessage);
+      contextGuard.onInvalidated(() => {
+        try {
+          chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+        } catch {
+          // Extension context already invalidated
+        }
+      });
+    } catch (err) {
+      if (isExtensionContextInvalidatedError(err) || !isExtensionContextValid()) {
+        contextGuard.markInvalidated();
+      }
+    }
   },
 });

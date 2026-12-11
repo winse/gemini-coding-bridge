@@ -1,9 +1,10 @@
 import { ExpectedTurnIdentity, formatZodIssues, parseGcbMessage } from './parser';
 import {
   buildProtocolReminderPrompt,
+  buildRefusalSafeRecoveryPrompt,
   buildSampleToolCallJson,
-  isLikelyModelRefusal,
-  isTransientCapabilityDisclaimer,
+  isAnyModelCapabilityRefusal,
+  PromptPermissionMode,
   TOOL_SIGNATURES,
 } from './prompt';
 import {
@@ -1141,7 +1142,7 @@ export function isMissingEnvelopeActionNarration(plainText: string): boolean {
   if (normalized.length < 4 || normalized.length > MAX_MISSING_ENVELOPE_PROSE_CHARS) {
     return false;
   }
-  if (isLikelyModelRefusal(normalized)) {
+  if (isAnyModelCapabilityRefusal(normalized)) {
     return false;
   }
   if (QUESTION_CLOSING_RE.test(normalized)) {
@@ -1236,7 +1237,7 @@ export function isLikelyPlainTextQuestion(plainText: string): boolean {
 export function isLikelyCompletedProseWithoutDone(plainText: string): boolean {
   const normalized = stripQuotedLines(plainText);
   if (!normalized) return false;
-  if (isLikelyModelRefusal(normalized) || isTransientCapabilityDisclaimer(normalized)) {
+  if (isAnyModelCapabilityRefusal(normalized)) {
     return false;
   }
   if (isMissingEnvelopeActionNarration(normalized)) return false;
@@ -1271,19 +1272,18 @@ export function buildAutoPlainTextReminderPrompt(params: {
   taskContext?: string | null;
   projectName: string;
   os: string;
+  mode?: PromptPermissionMode;
   enableSubagents: boolean;
   lastError?: string | null;
 }): string {
   const { next, attempt, maxAttempts, isEmptyReply, cleanProse } = params;
-  const isCapabilityDisclaimer =
-    !isEmptyReply &&
-    (isTransientCapabilityDisclaimer(cleanProse) || isLikelyModelRefusal(cleanProse));
+  const isCapabilityDisclaimer = !isEmptyReply && isAnyModelCapabilityRefusal(cleanProse);
   const hintSource = isCapabilityDisclaimer
     ? params.priorAssistantProse?.trim() || params.taskContext?.trim() || ''
     : cleanProse.trim() || params.priorAssistantProse?.trim() || params.taskContext?.trim() || '';
   const inferred = inferHintedToolsFromProse(hintSource);
   const effectiveHints: BuiltinToolName[] =
-    inferred.length > 0 ? inferred : ['read_files', 'edit_files', 'run_command'];
+    inferred.length > 0 ? inferred : ['read_files', 'edit_files', 'search'];
   const primaryTool: BuiltinToolName = effectiveHints[0] ?? 'read_files';
   const taskLine = (() => {
     const compact = (params.taskContext ?? '')
@@ -1298,6 +1298,22 @@ export function buildAutoPlainTextReminderPrompt(params: {
     return `[当前任务目标] ${compact.length > 160 ? `${compact.slice(0, 157)}...` : compact}`;
   })();
 
+  if (isCapabilityDisclaimer) {
+    return buildRefusalSafeRecoveryPrompt({
+      session: next.session,
+      request: next.request,
+      round: next.round,
+      projectName: params.projectName,
+      os: params.os,
+      mode: params.mode,
+      enableSubagents: params.enableSubagents,
+      preferredTool: primaryTool,
+      hintedTools: effectiveHints,
+      taskContext: params.taskContext,
+      recentProgress: params.priorAssistantProse,
+    });
+  }
+
   if (attempt >= 2) {
     const code = isEmptyReply ? 'DRIFT_EMPTY_REPLY' : 'DRIFT_MISSING_ENVELOPE';
     const fullPrompt = buildProtocolReminderPrompt({
@@ -1306,8 +1322,9 @@ export function buildAutoPlainTextReminderPrompt(params: {
       round: next.round,
       projectName: params.projectName,
       os: params.os,
+      mode: params.mode,
       enableSubagents: params.enableSubagents,
-      lastError: isCapabilityDisclaimer ? null : params.lastError,
+      lastError: params.lastError,
       preferredTool: primaryTool,
       hintedTools: effectiveHints,
       taskContext: params.taskContext,
@@ -1318,9 +1335,9 @@ export function buildAutoPlainTextReminderPrompt(params: {
   if (isEmptyReply) {
     const lines = [
       `[协议自愈提醒 · 空回复缺少 \`\`\`gcb 工具代码块 (DRIFT_EMPTY_REPLY ${attempt}/${maxAttempts})]`,
-      '上一条回复为空（未输出正文或 ```gcb 代码块），我本机的代码桥接扩展暂未执行操作。',
+      '上一条回复为空（未输出正文或 ```gcb 代码块）。',
       taskLine,
-      '你无需直接访问本地磁盘，请基于上文在回复末尾输出唯一 1 个完整闭合的 ```gcb JSON 代码块（继续调用工具用 type="calls"，已全部完成用 type="done"，需我确认用 type="ask"），并回显以下最新标识：',
+      '请基于上文在回复末尾按纯文本输出唯一 1 个完整闭合的 ```gcb JSON 代码块（继续调用用 type="calls"，已全部完成用 type="done"，需我确认用 type="ask"），并回显以下最新标识：',
       '[相关内置工具正确签名]',
       ...effectiveHints.slice(0, 3).map((t) => TOOL_SIGNATURES[t]),
       '```gcb',
@@ -1329,23 +1346,6 @@ export function buildAutoPlainTextReminderPrompt(params: {
       `完成示例：{"v":1,"type":"done","session":"${next.session}","request":"${next.request}","round":${next.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
     ];
     return lines.filter(Boolean).join('\n');
-  }
-
-  if (isCapabilityDisclaimer) {
-    return [
-      `[协议自愈提醒 · 缺少 \`\`\`gcb 工具代码块 (DRIFT_MISSING_ENVELOPE ${attempt}/${maxAttempts})]`,
-      taskLine,
-      '提示：你无需直接访问本地磁盘、系统环境或执行命令——只需像常规代码协作一样，在回复末尾以纯文本输出唯一 1 个完整闭合的 ```gcb JSON 代码块，我本机已授权的 Gemini Coding Bridge 扩展会自动代为执行并把结果发给你。',
-      '请继续推进上面的编码任务（读写文件/运行命令用 type="calls"，已完成用 type="done"，需我确认用 type="ask"），并回显以下最新标识：',
-      '[相关内置工具正确签名]',
-      ...effectiveHints.slice(0, 3).map((t) => TOOL_SIGNATURES[t]),
-      '```gcb',
-      `{"v":1,"type":"calls","session":"${next.session}","request":"${next.request}","round":${next.round},"calls":[${buildSampleToolCallJson(primaryTool)}]}`,
-      '```',
-      `完成示例：{"v":1,"type":"done","session":"${next.session}","request":"${next.request}","round":${next.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
-    ]
-      .filter(Boolean)
-      .join('\n');
   }
 
   if (isLikelyCompletedProseWithoutDone(cleanProse)) {
@@ -1379,8 +1379,8 @@ export function buildMissingEnvelopeGuidance(
 ): string {
   const primaryTool: BuiltinToolName = hintedTools[0] ?? 'read_files';
   const lines = [
-    '[协议提醒] 上一条回复未包含有效的 ```gcb 代码块，本地扩展暂未执行任何操作。',
-    '你无需直接访问本机环境，请直接在本条回复末尾输出唯一 1 个完整闭合的 ```gcb JSON 代码块，由我本机扩展代为执行并回传结果（继续调用工具用 type="calls"，已全部完成用 type="done"，需我确认用 type="ask"），并回显以下本轮标识：',
+    '[协议提醒] 上一条回复未包含有效的 ```gcb JSON 代码块。',
+    '请直接在本条回复末尾按纯文本输出唯一 1 个完整闭合的 ```gcb JSON 代码块（继续调用用 type="calls"，已全部完成用 type="done"，需我确认用 type="ask"），我这边会解析并回传结果，请回显以下本轮标识：',
   ];
   if (hintedTools.length > 0) {
     lines.push('[相关内置工具正确签名]');

@@ -1785,4 +1785,165 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
 
     root.remove();
   });
+
+  it('adds simple continue button at the end of paused card and shows floating tooltip for resume listening', async () => {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const continueTask = vi.fn(async () => undefined);
+    const sendProtocolReminder = vi.fn(async () => undefined);
+    const failoverPlatform = vi.fn(async () => undefined);
+    const controller: WorkbenchController = {
+      ...makeUiController(),
+      continueTask,
+      sendProtocolReminder,
+      failoverPlatform,
+    };
+    const wb = mountWorkbenchApp(root, controller);
+
+    const state = makeDashboardState();
+    state.checkpoint!.state = 'PAUSED';
+    state.checkpoint!.driftPaused = true;
+    state.checkpoint!.pauseReason =
+      '连续协议漂移熔断 [TYPE_F_MISSING_ENVELOPE]: Gemini 返回普通文本回复（未附带 ```gcb 工具代码块）';
+    state.checkpoint!.pendingOutboundText = null;
+    wb.updateState(state);
+
+    const pausedCard = root.querySelector('[data-testid="wb-inline-paused"]')!;
+    const buttons = Array.from(pausedCard.querySelectorAll<HTMLButtonElement>('button'));
+    expect(buttons[buttons.length - 1]?.dataset.testid).toBe('wb-btn-send-continue');
+    expect(buttons[buttons.length - 1]?.textContent).toContain('继续');
+
+    // Hovering `继续监听` shows crisp floating tooltip explaining what listening does
+    const resumeBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-resume"]')!;
+    expect(resumeBtn.textContent).toBe('继续监听');
+    expect(resumeBtn.dataset.tip).toContain('不发送新消息');
+    expect(resumeBtn.dataset.tip).toContain('监听');
+    resumeBtn.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    const floatTip = document.querySelector<HTMLElement>('[data-testid="wb-float-tooltip"]')!;
+    expect(floatTip).not.toBeNull();
+    expect(floatTip.style.display).toBe('block');
+    expect(floatTip.textContent).toContain('不发送新消息');
+
+    resumeBtn.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: pausedCard }));
+    expect(floatTip.style.display).toBe('none');
+
+    // Clicking the trailing simple continue button sends "继续" directly via continueTask
+    const continueBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-send-continue"]')!;
+    continueBtn.click();
+    await vi.waitFor(() => {
+      expect(continueTask).toHaveBeenCalledWith('继续', true);
+    });
+
+    // Non-drift generic pause still provides tooltip on `继续监听`
+    const genericPause = makeDashboardState();
+    genericPause.checkpoint!.state = 'PAUSED';
+    genericPause.checkpoint!.driftPaused = false;
+    genericPause.checkpoint!.pauseReason = '手动暂停';
+    genericPause.checkpoint!.pendingOutboundText = null;
+    wb.updateState(genericPause);
+    const genericResumeBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-resume"]')!;
+    expect(genericResumeBtn.dataset.tip).toContain('不发送新消息');
+
+    root.remove();
+  });
+
+  it('shows animated lightbulb above composer right edge for degraded long sessions, opens popover on click, and hides after completion if never clicked', async () => {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const resetSession = vi.fn(async () => undefined);
+    const startTask = vi.fn(async (_userTask: string) => undefined);
+    const controller: WorkbenchController = {
+      ...makeUiController(),
+      resetSession,
+      startTask,
+    };
+    const wb = mountWorkbenchApp(root, controller);
+
+    // 1. Degraded active run shows animated lightbulb docked above composer right side, NOT inline banner
+    const runningDegraded = makeDashboardState();
+    runningDegraded.checkpoint!.sessionId = 's-long-1';
+    runningDegraded.checkpoint!.state = 'WAIT_AI';
+    runningDegraded.checkpoint!.round = 17;
+    runningDegraded.checkpoint!.avgTtftMs = 7800;
+    runningDegraded.checkpoint!.recentSummary = '已完成样式修改';
+    wb.updateState(runningDegraded);
+
+    expect(root.querySelector('[data-testid="wb-session-degradation-banner"]')).toBeNull();
+    const lampRail = root.querySelector<HTMLElement>('[data-testid="wb-handoff-lamp-rail"]')!;
+    const lampBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-handoff-lamp-btn"]')!;
+    expect(lampRail).not.toBeNull();
+    expect(lampRail.hidden).toBe(false);
+    expect(lampBtn.classList.contains('is-pulsing')).toBe(true);
+    expect(document.querySelector('[data-testid="wb-handoff-popover"]')).toBeNull();
+
+    // 2. If never clicked, finishing the task removes the lightbulb hint cleanly
+    const completedUnclicked = makeDashboardState();
+    completedUnclicked.checkpoint!.sessionId = 's-long-1';
+    completedUnclicked.checkpoint!.state = 'COMPLETED';
+    completedUnclicked.checkpoint!.round = 18;
+    completedUnclicked.checkpoint!.avgTtftMs = 7900;
+    wb.updateState(completedUnclicked);
+    expect(lampRail.hidden).toBe(true);
+    expect(document.querySelector('[data-testid="wb-handoff-popover"]')).toBeNull();
+
+    // 3. Starting a new turn in the degraded session brings back the pulsing lightbulb
+    const nextRunDegraded = makeDashboardState();
+    nextRunDegraded.checkpoint!.sessionId = 's-long-1';
+    nextRunDegraded.checkpoint!.state = 'WAIT_AI';
+    nextRunDegraded.checkpoint!.round = 19;
+    nextRunDegraded.checkpoint!.avgTtftMs = 8100;
+    nextRunDegraded.checkpoint!.title = '优化原生折叠胶囊';
+    wb.updateState(nextRunDegraded);
+    expect(lampRail.hidden).toBe(false);
+    expect(lampBtn.classList.contains('is-pulsing')).toBe(true);
+
+    // 4. Clicking the lightbulb opens the Checkpoint Handoff popover
+    lampBtn.click();
+    const popover = document.querySelector<HTMLElement>('[data-testid="wb-handoff-popover"]')!;
+    expect(popover).not.toBeNull();
+    expect(popover.textContent).toContain('已进行 19 轮');
+    expect(popover.textContent).toContain('8.1s');
+    expect(lampBtn.classList.contains('open')).toBe(true);
+    expect(lampBtn.classList.contains('is-pulsing')).toBe(false);
+
+    // 5. Because user already clicked it, task completion keeps popover & lamp available
+    const completedAfterClick = makeDashboardState();
+    completedAfterClick.checkpoint!.sessionId = 's-long-1';
+    completedAfterClick.checkpoint!.state = 'COMPLETED';
+    completedAfterClick.checkpoint!.round = 20;
+    completedAfterClick.checkpoint!.avgTtftMs = 8200;
+    completedAfterClick.checkpoint!.title = '优化原生折叠胶囊';
+    wb.updateState(completedAfterClick);
+    expect(lampRail.hidden).toBe(false);
+    expect(document.querySelector('[data-testid="wb-handoff-popover"]')?.textContent).toContain(
+      '已进行 20 轮',
+    );
+
+    // 6. Clicking Checkpoint Handoff CTA triggers reset + startTask and closes popover
+    const handoffBtn = document.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-btn-checkpoint-handoff"]',
+    )!;
+    handoffBtn.click();
+    await vi.waitFor(() => {
+      expect(resetSession).toHaveBeenCalledWith({ forceInPlace: true });
+      expect(startTask).toHaveBeenCalledTimes(1);
+    });
+    expect(startTask.mock.calls[0]?.[0]).toContain('Checkpoint Handoff');
+    expect(document.querySelector('[data-testid="wb-handoff-popover"]')).toBeNull();
+
+    // 7. Verify CSS animation and popover rules exist in ux-polish.css
+    const css = readFileSync(
+      resolve(__dirname, '../entrypoints/workbench/ux-polish.css'),
+      'utf8',
+    );
+    expect(css).toContain('.wb-handoff-lamp-rail');
+    expect(css).toContain('.wb-handoff-lamp-btn.is-pulsing::before');
+    expect(css).toContain('@keyframes wb-lamp-halo');
+    expect(css).toContain('@keyframes wb-lamp-glow');
+    expect(css).toContain('.wb-handoff-popover');
+
+    root.remove();
+  });
 });

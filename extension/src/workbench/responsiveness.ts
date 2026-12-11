@@ -203,6 +203,10 @@ export function enhanceUiResponsiveness(
     // Brief tactile pending marker for async action buttons (cleared on next state push or timeout)
     if (
       btn.dataset.testid !== 'wb-composer-model-btn' &&
+      btn.dataset.testid !== 'wb-inline-edit-model-btn' &&
+      btn.dataset.testid !== 'wb-composer-add-image' &&
+      btn.dataset.testid !== 'wb-inline-edit-add-image' &&
+      !btn.classList.contains('wb-composer-model-btn') &&
       (btn.classList.contains('wb-btn') ||
         btn.classList.contains('gcb-btn') ||
         btn.classList.contains('wb-mode-btn') ||

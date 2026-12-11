@@ -23,6 +23,7 @@ import {
   RetryLastTurnResult,
   SendMessageOptions,
   SendReceipt,
+  SyncComposerImagesParams,
 } from '../src/adapter/common/types';
 import { AgentRuntime, isActiveAgentState, isUnsentGcbDraftForRound } from '../src/agent/loop';
 import {
@@ -665,7 +666,10 @@ class TabMessagingAdapter implements PlatformAdapter {
   ): Promise<SendReceipt> {
     const { tabId, platform } = await this.resolveActiveOrBoundTab();
     const prefs = await loadPreferences().catch(() => null);
-    const desiredModel = platform === 'aistudio' ? undefined : prefs?.selectedModelByPlatform?.[platform];
+    const desiredModel =
+      platform === 'aistudio'
+        ? undefined
+        : (options?.desiredModel ?? prefs?.selectedModelByPlatform?.[platform]);
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
       cmd: 'send',
@@ -713,7 +717,12 @@ class TabMessagingAdapter implements PlatformAdapter {
   }
 
   async editUserTurn(params: EditUserTurnParams): Promise<EditUserTurnResult> {
-    const { tabId } = await this.resolveActiveOrBoundTab();
+    const { tabId, platform } = await this.resolveActiveOrBoundTab();
+    const prefs = await loadPreferences().catch(() => null);
+    const desiredModel =
+      platform === 'aistudio'
+        ? undefined
+        : (params.desiredModel ?? prefs?.selectedModelByPlatform?.[platform]);
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
       cmd: 'editUserTurn',
@@ -722,6 +731,12 @@ class TabMessagingAdapter implements PlatformAdapter {
       userTurnIndex: params.userTurnIndex,
       ...(params.domMessageKey ? { domMessageKey: params.domMessageKey } : {}),
       ...(params.targetSessionId ? { targetSessionId: params.targetSessionId } : {}),
+      ...(desiredModel ? { desiredModel } : {}),
+      ...(params.modelChanged ? { modelChanged: true } : {}),
+      ...(params.images ? { images: params.images } : {}),
+      ...(params.addedImages ? { addedImages: params.addedImages } : {}),
+      ...(params.removedImageNames ? { removedImageNames: params.removedImageNames } : {}),
+      ...(params.imagesModified ? { imagesModified: true } : {}),
     };
     const resp = await sendTopFrameContentCmd<
       ({ ok: true } & EditUserTurnResult) | { ok: false; error?: string }
@@ -734,6 +749,97 @@ class TabMessagingAdapter implements PlatformAdapter {
     }
     const { ok: _ok, ...result } = resp;
     return result;
+  }
+
+  async syncComposerImages(params: SyncComposerImagesParams): Promise<void> {
+    const { tabId } = await this.resolveActiveOrBoundTab();
+    const inspected = await sendTopFrameContentCmd<{
+      ok: boolean;
+      previewCount?: number;
+      busy?: boolean;
+    }>(tabId, {
+      channel: 'gcb:content-cmd',
+      cmd: 'inspectAttachedImages',
+      waitForSettleMs: 3_000,
+    }).catch(() => null);
+    const existingPreviews =
+      inspected?.ok && typeof inspected.previewCount === 'number' ? inspected.previewCount : 0;
+
+    if (params.imagesModified) {
+      const removedCount = params.removedImageNames?.length ?? 0;
+      const addedImages = params.addedImages ?? [];
+      if (removedCount > 0) {
+        if (existingPreviews > 0) {
+          await sendTopFrameContentCmd(tabId, {
+            channel: 'gcb:content-cmd',
+            cmd: 'removeAttachedImages',
+            removeAll: true,
+            preserveFocus: false,
+          }).catch(() => null);
+        }
+        if (params.images.length > 0) {
+          const imgResp = await sendTopFrameContentCmd<{ ok: boolean; error?: string }>(tabId, {
+            channel: 'gcb:content-cmd',
+            cmd: 'attachImages',
+            images: params.images,
+            preserveFocus: false,
+            uploadSettleTimeoutMs: 6_000,
+          }).catch(() => null);
+          if (imgResp && imgResp.ok === false) {
+            throw new Error(imgResp.error ?? '图片上传到左侧页面失败');
+          }
+        }
+        return;
+      }
+      if (addedImages.length > 0) {
+        const expectedExisting = Math.max(0, params.images.length - addedImages.length);
+        if (existingPreviews === expectedExisting) {
+          const imgResp = await sendTopFrameContentCmd<{ ok: boolean; error?: string }>(tabId, {
+            channel: 'gcb:content-cmd',
+            cmd: 'attachImages',
+            images: addedImages,
+            preserveFocus: false,
+            uploadSettleTimeoutMs: 6_000,
+          }).catch(() => null);
+          if (imgResp && imgResp.ok === false) {
+            throw new Error(imgResp.error ?? '新增图片上传到左侧页面失败');
+          }
+        } else {
+          if (existingPreviews > 0) {
+            await sendTopFrameContentCmd(tabId, {
+              channel: 'gcb:content-cmd',
+              cmd: 'removeAttachedImages',
+              removeAll: true,
+              preserveFocus: false,
+            }).catch(() => null);
+          }
+          const imgResp = await sendTopFrameContentCmd<{ ok: boolean; error?: string }>(tabId, {
+            channel: 'gcb:content-cmd',
+            cmd: 'attachImages',
+            images: params.images,
+            preserveFocus: false,
+            uploadSettleTimeoutMs: 6_000,
+          }).catch(() => null);
+          if (imgResp && imgResp.ok === false) {
+            throw new Error(imgResp.error ?? '图片上传到左侧页面失败');
+          }
+        }
+        return;
+      }
+    }
+
+    if (params.images.length > 0 && existingPreviews === 0) {
+      const imgResp = await sendTopFrameContentCmd<{ ok: boolean; error?: string }>(tabId, {
+        channel: 'gcb:content-cmd',
+        cmd: 'attachImages',
+        images: params.images,
+        preserveFocus: false,
+        uploadSettleTimeoutMs: 6_000,
+      }).catch(() => null);
+      if (imgResp && imgResp.ok === false) {
+        throw new Error(imgResp.error ?? '图片上传到左侧页面失败');
+      }
+    }
   }
 
   async stopGeneration(): Promise<void> {
@@ -1376,10 +1482,11 @@ export default defineBackground({
 
     async function findExistingPlatformTab(
       targetPlatform: WebModelPlatform,
-      opts?: { preferIdle?: boolean; preferBlankNewChat?: boolean },
+      opts?: { preferIdle?: boolean; preferBlankNewChat?: boolean; excludeTabId?: number },
     ): Promise<ModelTabRef | null> {
       const isEligible = (tab: chrome.tabs.Tab): tab is chrome.tabs.Tab & { id: number } =>
         typeof tab.id === 'number' &&
+        (opts?.excludeTabId === undefined || tab.id !== opts.excludeTabId) &&
         !workerAdaptersByTabId.has(tab.id) &&
         (!opts?.preferIdle || !sessionManager.isTabRunning(tab.id)) &&
         (!opts?.preferBlankNewChat ||
@@ -1409,12 +1516,18 @@ export default defineBackground({
     async function findOrCreatePlatformTab(
       targetPlatform: WebModelPlatform,
       activateTab = false,
-      opts?: { preferIdle?: boolean; preferBlankNewChat?: boolean; url?: string },
+      opts?: {
+        preferIdle?: boolean;
+        preferBlankNewChat?: boolean;
+        url?: string;
+        excludeTabId?: number;
+      },
     ): Promise<{ tabId: number; created: boolean }> {
       if (!opts?.url) {
         const existing = await findExistingPlatformTab(targetPlatform, {
           preferIdle: opts?.preferIdle,
           preferBlankNewChat: opts?.preferBlankNewChat,
+          excludeTabId: opts?.excludeTabId,
         });
         if (existing) {
           if (activateTab) {
@@ -2677,11 +2790,11 @@ export default defineBackground({
                   await prevSlot.runtime.stop();
                 }
 
-                // Never hijack another actively running or external conversation tab when failing over!
+                // Never hijack another actively running, external, or the poisoned source tab when failing over!
                 const { tabId: targetTabId } = await findOrCreatePlatformTab(
                   targetPlatform,
                   isEmbedded || isSidePanel,
-                  { preferIdle: true, preferBlankNewChat: true },
+                  { preferIdle: true, preferBlankNewChat: true, excludeTabId: prevSlot?.tabId },
                 );
                 await probeReady(targetTabId, targetPlatform);
                 if (isEmbedded) {
@@ -3763,11 +3876,23 @@ export default defineBackground({
                 break;
               }
               case 'editAndRerunMessage': {
-                const prefs = await loadPreferences();
+                let prefs = await loadPreferences();
                 const target = await resolveSenderTargetTab(sender, msg.targetTabId);
                 if (!target) {
                   throw new Error('当前无历史会话可编辑，请直接在底部输入框发送新任务');
                 }
+                if (msg.modelSelection && target.platform !== 'aistudio') {
+                  prefs = await savePreferences({
+                    selectedModelByPlatform: {
+                      ...(prefs.selectedModelByPlatform ?? {}),
+                      [target.platform]: msg.modelSelection,
+                    },
+                  });
+                }
+                const effectiveDesiredModel =
+                  target.platform === 'aistudio'
+                    ? undefined
+                    : (msg.modelSelection ?? prefs.selectedModelByPlatform?.[target.platform]);
                 const slot = sessionManager.getOrCreateSlot(target.tabId, target.platform);
                 const cp = slot.runtime.getCheckpoint();
                 if (!cp) {
@@ -3802,7 +3927,93 @@ export default defineBackground({
                   tabId: target.tabId,
                   workspaceId: wsIdForEdit,
                   ...projMetaForEdit,
+                  ...(msg.images ? { images: msg.images } : {}),
+                  ...(msg.addedImages ? { addedImages: msg.addedImages } : {}),
+                  ...(msg.removedImageNames ? { removedImageNames: msg.removedImageNames } : {}),
+                  ...(msg.imagesModified ? { imagesModified: true } : {}),
+                  ...(effectiveDesiredModel ? { desiredModel: effectiveDesiredModel } : {}),
+                  ...(msg.modelChanged ? { modelChanged: true } : {}),
+                  allowFreshChatFallback: true,
                 });
+
+                if (editRes.method === 'fresh-chat-required') {
+                  // Turn 0 with modified images on a platform whose inline turn editor doesn't accept image uploads:
+                  // cleanly navigate the current tab to a fresh chat, apply the chosen model, upload the full image set, and re-run!
+                  const newChatUrl = getPlatformNewChatUrl(target.platform);
+                  const navResp = await sendTopFrameContentCmd<{
+                    ok: boolean;
+                    method?: 'spa' | 'reload';
+                  }>(target.tabId, {
+                    channel: 'gcb:content-cmd',
+                    cmd: 'navigateConversation',
+                    conversationKey: 'conv:new',
+                    url: newChatUrl,
+                  }).catch(() => null);
+                  if (!navResp?.ok || navResp.method === 'reload') {
+                    await chrome.tabs.update(target.tabId, { url: newChatUrl });
+                  }
+                  await probeReady(target.tabId, target.platform, 12_000);
+                  const settleDeadline = Date.now() + 5_000;
+                  while (Date.now() < settleDeadline) {
+                    const snapResp = await sendTopFrameContentCmd<{
+                      ok: boolean;
+                      snapshot?: ConversationSnapshot;
+                    }>(target.tabId, {
+                      channel: 'gcb:content-cmd',
+                      cmd: 'snapshot',
+                    }).catch(() => null);
+                    if (
+                      snapResp?.ok &&
+                      snapResp.snapshot?.conversationKey === 'conv:new' &&
+                      snapResp.snapshot.composerReady !== false
+                    ) {
+                      break;
+                    }
+                    await new Promise((r) => setTimeout(r, 120));
+                  }
+                  if (effectiveDesiredModel && target.platform !== 'aistudio') {
+                    await sendTopFrameContentCmd(target.tabId, {
+                      channel: 'gcb:content-cmd',
+                      cmd: 'applyModelSelection',
+                      selection: effectiveDesiredModel,
+                    }).catch(() => null);
+                  }
+                  if (msg.images && msg.images.length > 0) {
+                    const imgResp = await sendTopFrameContentCmd<{ ok: boolean; error?: string }>(
+                      target.tabId,
+                      {
+                        channel: 'gcb:content-cmd',
+                        cmd: 'attachImages',
+                        images: msg.images,
+                        preserveFocus: false,
+                        uploadSettleTimeoutMs: 6_000,
+                      },
+                    ).catch(() => null);
+                    if (imgResp && imgResp.ok === false) {
+                      throw new Error(imgResp.error ?? '图片上传到新建对话失败');
+                    }
+                  }
+                  await slot.runtime.resetSession();
+                  const startAccount = await resolveTabAccount(target.tabId).catch(() => null);
+                  await slot.runtime.startTask({
+                    tabId: target.tabId,
+                    workspaceId: wsIdForEdit ?? cp.binding.workspaceId,
+                    ...(startAccount ? { accountKey: startAccount.accountKey } : {}),
+                    ...projMetaForEdit,
+                    userTask: msg.newText,
+                    mode: prefs.mode,
+                    approvalPolicy: prefs.approvalPolicy,
+                    autoSend: prefs.autoSend,
+                    agentAllowedCommands: prefs.agentAllowedCommands,
+                    platform: target.platform,
+                  });
+                  recentSessionsDirty = true;
+                  const nextState = await stateFor(target);
+                  await broadcastDashboardState();
+                  sendResponse({ ok: true, method: 'new-chat-rerun', state: nextState });
+                  break;
+                }
+
                 recentSessionsDirty = true;
                 const nextState = await stateFor(target);
                 await broadcastDashboardState();

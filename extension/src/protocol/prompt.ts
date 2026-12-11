@@ -323,21 +323,35 @@ const MODEL_REFUSAL_PATTERNS: readonly RegExp[] = [
   /作为人工智能[，,。.！!\s]*(?:我)?(?:暂时)?无法/i,
   /(?:抱歉|对不起|很抱歉)[^。\n]{0,24}(?:无法|不能)(?:提供这方面的帮助|协助|帮助处理|访问(?:你的)?本地)/i,
   /无法提供这方面的帮助/,
+  /(?:我)?(?:暂时)?(?:无法|不能|没法)(?:提供[^。\n]{0,16}帮助|帮到你|帮助你|协助|完成|处理)[^。\n]{0,24}(?:因为)?我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型/i,
+  /因为我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型(?:[，,。.！!\s]|$)/i,
+  /我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型[，,。.！!\s]*(?:我)?(?:暂时)?(?:无法|不能|没法|帮不了|在这方面(?:没法|无法|不能))/i,
+  /我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型[^。\n]{0,32}(?:超出了?我的|能力范围|程序逻辑|无法提供|没法帮到你)/i,
   /i(?:'m| am) (?:just )?a language model\b[^.\n]{0,80}\b(?:can(?:'t|not)|unable)\b/i,
   /as an ai(?: language model)?,\s*i (?:can(?:'t|not)|am unable to)\b/i,
   /\bi (?:can(?:'t|not)|am unable to) (?:help|assist) with that\b/i,
+  /\b(?:can(?:'t|not)|unable to) (?:help|assist)(?: you)?\b[^.\n]{0,60}\bbecause i(?:'m| am) (?:just |only )?a (?:(?:large )?language model|text(?:-based)? (?:ai|model))\b/i,
+  /\bi(?:'m| am) (?:just |only )?a (?:large )?language model\b[^.\n]{0,80}\b(?:beyond|outside) (?:the scope of )?my (?:programming|capabilit(?:y|ies)|scope)\b/i,
 ];
 
 const TRANSIENT_CAPABILITY_DISCLAIMER_PATTERNS: readonly RegExp[] = [
   /我(?:只是|是)一个?(?:纯)?文本\s*(?:AI|人工智能|大?模型)/i,
   /作为一个?(?:纯)?文本\s*(?:AI|人工智能|大?模型)/i,
-  /(?:^|[，,。.！!；;\s])(?:这|该(?:请求|操作|任务)?)超出了我的(?:能力|处理|功能)范围/,
+  /我(?:只会|只能|仅会|仅能)(?:生成|处理|输出|提供)(?:纯)?文本/,
+  /(?:^|[，,。.！!；;\s])(?:这|该(?:请求|操作|任务|问题)?|你(?:提出的)?(?:问题|请求|要求))超出了?我的(?:能力|处理|功能|权限|程序逻辑|设计)(?:范围|范畴)/,
+  /超出了?我的程序逻辑(?:范围|范畴)/,
+  /(?:在这方面|对此)(?:我)?(?:没法|无法|不能)(?:帮到你|帮助你|提供帮助|协助你)/,
   /我(?:目前|暂时)?(?:无法|不能)(?:直接)?(?:访问|读取|修改|编辑|写入|操作|执行)(?:你(?:的)?|当前)?(?:电脑|本机|本地)(?:上?的)?(?:文件|代码|代码库|磁盘|项目|环境|终端|命令)/,
   /\bi(?:'m| am) (?:just )?a text(?:-based)? (?:ai|assistant|model)\b/i,
-  /\b(?:that(?:'s| is)|this is|it(?:'s| is)) (?:beyond|outside) my capabilit(?:y|ies)\b/i,
+  /\bi (?:can )?only (?:generate|produce|output|process) text\b/i,
+  /\b(?:that(?:'s| is)|this is|it(?:'s| is)) (?:beyond|outside) (?:the scope of )?my (?:programming|program logic|capabilit(?:y|ies)|design)\b/i,
+  /\b(?:beyond|outside) (?:the scope of )?my (?:programming|program logic)\b/i,
   /\bi (?:can(?:'t|not)|am unable to) (?:directly )?(?:access|read|edit|modify|write) (?:your )?local (?:files?|codebase|disk|workspace|system|machine|environment)\b/i,
   /\bi (?:can(?:'t|not)|am unable to) (?:directly )?(?:run|execute) (?:local )?commands? on your (?:local )?(?:machine|computer|system)\b/i,
 ];
+
+const REFUSAL_PAUSE_REASON_RE =
+  /拒答|能力限制|语言模型|无法提供这方面的帮助|超出了?我的(?:能力|程序逻辑|处理|功能|权限)|只会生成文本|只能生成文本|文本\s*AI|没法帮到你|程序逻辑范畴/i;
 
 function stripQuotedAndCodeSpans(text: string): string {
   return text
@@ -384,16 +398,28 @@ export function isTransientCapabilityDisclaimer(plainText: string): boolean {
   return TRANSIENT_CAPABILITY_DISCLAIMER_PATTERNS.some((re) => re.test(unquoted));
 }
 
+/**
+ * Returns true for either hard language-model refusals or transient text-AI capability disclaimers.
+ */
+export function isAnyModelCapabilityRefusal(plainText: string): boolean {
+  return isLikelyModelRefusal(plainText) || isTransientCapabilityDisclaimer(plainText);
+}
+
+/**
+ * Returns true when a checkpoint pause reason or diagnostic string describes a model capability refusal.
+ */
+export function isRefusalPauseReason(reason: string | null | undefined): boolean {
+  const trimmed = reason?.replace(/\s+/g, ' ').trim() ?? '';
+  if (!trimmed) return false;
+  return isAnyModelCapabilityRefusal(trimmed) || REFUSAL_PAUSE_REASON_RE.test(trimmed);
+}
+
 function sanitizeReminderErrorLine(rawError: string | null | undefined): string {
   const trimmed = rawError?.replace(/\s+/g, ' ').trim() ?? '';
   if (!trimmed) return '';
   // Never echo a previous model refusal or capability disclaimer back at the model —
-  // doing so strongly biases web models (e.g. Gemini Carbon) to repeat the refusal.
-  if (
-    isLikelyModelRefusal(trimmed) ||
-    isTransientCapabilityDisclaimer(trimmed) ||
-    /拒答|能力限制|语言模型|无法提供这方面的帮助|超出了我的能力/i.test(trimmed)
-  ) {
+  // doing so strongly biases web models (e.g. Gemini Carbon / Neon) to repeat the refusal.
+  if (isRefusalPauseReason(trimmed)) {
     return '';
   }
   return `[上次格式差异] ${trimmed.slice(0, 180)}`;
@@ -412,14 +438,108 @@ function formatReminderTaskContext(rawTask: string | null | undefined): string {
   return `[当前任务目标] ${compact.length > 180 ? `${compact.slice(0, 177)}...` : compact}`;
 }
 
+function formatReminderRecentProgress(rawProgress: string | null | undefined): string {
+  const compact = (rawProgress ?? '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!compact || isRefusalPauseReason(compact)) return '';
+  return `[最近进展] ${compact.length > 180 ? `${compact.slice(0, 177)}...` : compact}`;
+}
+
+const REFUSAL_SAFE_ACTION_SCHEMAS: Partial<Record<BuiltinToolName, string>> = {
+  search: '- search: {"query":"关键词","path?":"目录"}',
+  read_files: '- read_files: {"files":[{"path":"文件路径","startLine?":1,"endLine?":200}]}',
+  edit_files: '- edit_files: {"edits":[{"path":"文件路径","oldText":"原片段","newText":"新片段"}]}',
+  write_file: '- write_file: {"path":"文件路径","content":"文件内容"}',
+  list_files: '- list_files: {"path?":"目录","depth?":3}',
+  project_info: '- project_info: {}',
+  run_command: '- run_command: {"program":"命令名","args":["参数"]}',
+};
+
+/**
+ * Builds a calm, pure-text JSON generation reminder after a capability disclaimer / refusal.
+ * Deliberately avoids local-disk / OS / shell / automated-bridge trigger phrases and validates
+ * the model's text-only role so web models (e.g. Gemini Neon / Carbon) resume emitting JSON cleanly.
+ */
+export function buildRefusalSafeRecoveryPrompt(
+  ctx: Omit<PromptContext, 'userTask'> & {
+    preferredTool?: BuiltinToolName;
+    hintedTools?: readonly BuiltinToolName[];
+    taskContext?: string | null;
+    recentProgress?: string | null;
+    omitHeader?: boolean;
+    omitRoundIdentity?: boolean;
+  },
+): string {
+  const isReadOnly = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
+  const baseTools: BuiltinToolName[] = isReadOnly
+    ? ['search', 'read_files', 'list_files', 'project_info']
+    : ['search', 'read_files', 'edit_files', 'write_file', 'list_files'];
+  const selectedTools: BuiltinToolName[] = [];
+  const pushTool = (t: BuiltinToolName | undefined) => {
+    if (
+      t &&
+      REFUSAL_SAFE_ACTION_SCHEMAS[t] &&
+      !(isReadOnly && (t === 'edit_files' || t === 'write_file' || t === 'run_command')) &&
+      !selectedTools.includes(t)
+    ) {
+      selectedTools.push(t);
+    }
+  };
+  pushTool(ctx.preferredTool);
+  for (const t of ctx.hintedTools ?? []) pushTool(t);
+  for (const t of baseTools) pushTool(t);
+
+  const schemaLines = selectedTools
+    .map((t) => REFUSAL_SAFE_ACTION_SCHEMAS[t])
+    .filter((line): line is string => Boolean(line));
+  const taskLine = formatReminderTaskContext(ctx.taskContext);
+  const progressLine = formatReminderRecentProgress(ctx.recentProgress);
+  const sampleTool =
+    selectedTools[0] ?? (isReadOnly ? 'search' : 'read_files');
+  const sampleCall = buildSampleToolCallJson(sampleTool);
+
+  return [
+    ctx.omitHeader
+      ? '明白，这里只需要你作为纯文本助手输出文本与 JSON 代码块即可。'
+      : '[格式提醒] 明白，这里只需要你作为纯文本助手输出文本与 JSON 代码块即可。',
+    taskLine,
+    progressLine,
+    `请针对项目「${ctx.projectName}」的上述代码任务，在回复末尾按纯文本输出唯一 1 个完整闭合的 \`\`\`gcb JSON 代码块描述下一步代码检索或修改动作（我这边会自行解析这份 JSON 文本并把对应片段贴回给你；若已能直接给出结论用 type="done"；需我补充信息用 type="ask"）：`,
+    ctx.omitRoundIdentity
+      ? ''
+      : `[本轮标识] v=${PROTOCOL_VERSION} | session="${ctx.session}" | request="${ctx.request}" | round=${ctx.round}`,
+    '[可用 JSON 动作字段]',
+    ...schemaLines,
+    '[输出格式示例]',
+    '```gcb',
+    `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[${sampleCall}]}`,
+    '```',
+    `完成示例：{"v":${PROTOCOL_VERSION},"type":"done","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
+    `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"..."}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 export function buildProtocolReminderPrompt(
   ctx: Omit<PromptContext, 'userTask'> & {
     lastError?: string | null;
     preferredTool?: BuiltinToolName;
     hintedTools?: readonly BuiltinToolName[];
     taskContext?: string | null;
+    recentProgress?: string | null;
+    refusalSafe?: boolean;
   },
 ): string {
+  if (ctx.refusalSafe || isRefusalPauseReason(ctx.lastError)) {
+    return buildRefusalSafeRecoveryPrompt(ctx);
+  }
   const coreTools: BuiltinToolName[] =
     ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true
       ? ['project_info', 'list_files', 'search', 'read_files']
@@ -440,9 +560,9 @@ export function buildProtocolReminderPrompt(
   const sampleTool = ctx.preferredTool ?? ctx.hintedTools?.[0] ?? 'search';
   const sampleCall = buildSampleToolCallJson(sampleTool);
   return [
-    `[格式提醒] 本地项目「${ctx.projectName}」协作中：上一条回复缺少 \`\`\`gcb JSON 代码块，本机桥接扩展暂未执行操作。`,
+    `[格式提醒] 项目「${ctx.projectName}」协作中：上一条回复缺少 \`\`\`gcb JSON 代码块。`,
     taskLine,
-    '说明：你无需直接访问本地磁盘，只需在回复末尾输出唯一 1 个完整闭合的 ```gcb JSON 代码块（每轮 calls 最多 8 个；已完成用 type="done"；需确认用 type="ask"），我本机扩展会自动执行并回传结果。',
+    '说明：请按纯文本在回复末尾输出唯一 1 个完整闭合的 ```gcb JSON 代码块（每轮 calls 最多 8 个；已完成用 type="done"；需确认用 type="ask"），我这边会解析并回传结果。',
     lastErrLine,
     `[本轮标识] v=${PROTOCOL_VERSION} | session="${ctx.session}" | request="${ctx.request}" | round=${ctx.round}`,
     '[内置本地工具签名]',

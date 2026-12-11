@@ -1175,15 +1175,30 @@ body,
 }
 
 .wb-inline-edit-box {
-  width: min(100%, 640px);
+  width: min(100%, 720px);
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  padding: 10px 12px;
+  border-radius: var(--radius-xl);
+  padding: 9px 12px 7px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+  gap: 6px;
+  box-shadow: var(--shadow-float);
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.wb-inline-edit-box:focus-within {
+  border-color: #a1a1aa;
+}
+
+.wb-inline-edit-box.gcb-drag-over {
+  border-color: var(--ink-primary);
+  background: var(--bg-subtle);
+  box-shadow: 0 0 0 2px rgba(24, 24, 27, 0.08);
+}
+
+.wb-inline-edit-image-strip[hidden] {
+  display: none;
 }
 
 .wb-inline-edit-textarea {
@@ -1192,23 +1207,22 @@ body,
   max-height: 240px;
   overflow-y: hidden;
   box-sizing: border-box;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  padding: 2px 2px 4px;
   font-family: inherit;
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 14.5px;
+  line-height: 1.55;
   color: var(--text-main);
-  background: var(--bg-subtle);
+  background: transparent;
   resize: none;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
   outline: none;
 }
 
-.wb-inline-edit-textarea:focus {
-  border-color: var(--ink-primary);
-  background: var(--bg-surface);
+.wb-inline-edit-textarea::placeholder {
+  color: var(--text-dim);
 }
 
 .wb-inline-edit-error {
@@ -1217,8 +1231,8 @@ body,
   color: #b91c1c;
   background: #fef2f2;
   border: 1px solid #fecaca;
-  border-radius: 6px;
-  padding: 6px 8px;
+  border-radius: 8px;
+  padding: 6px 9px;
 }
 
 .wb-inline-edit-error[hidden] {
@@ -1229,27 +1243,59 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
+}
+
+.wb-inline-edit-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .wb-inline-edit-hint {
   font-size: 11.5px;
-  color: var(--text-sub);
+  color: var(--text-dim);
+  white-space: nowrap;
 }
 
 .wb-inline-edit-btns {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
 }
 
-.wb-inline-edit-btns .wb-btn {
-  min-height: 26px;
-  height: 28px;
-  padding: 2px 11px;
+.wb-inline-edit-actions .wb-btn {
+  min-height: 24px;
+  height: 26px;
+  padding: 2px 10px;
   font-size: 12px;
   border-radius: 6px;
+}
+
+.wb-inline-edit-actions .wb-composer-add-img-btn {
+  padding: 2px 8px;
+  gap: 4px;
+}
+
+.wb-inline-edit-actions .wb-composer-model-btn {
+  padding: 0 9px 0 10px;
+  font-size: 12.5px;
+  line-height: 1;
+}
+
+.wb-inline-edit-actions .wb-composer-model-btn.is-readonly {
+  padding: 0 10px;
+}
+
+@container wb-center (max-width: 600px) {
+  .wb-inline-edit-hint {
+    display: none;
+  }
 }
 
 /* ==========================================================================
@@ -3299,7 +3345,11 @@ body,
   .wb-layout.hide-left.left-overlay-open.left-overlay-entering .wb-left,
   .wb-left-backdrop,
   .wb-layout.left-overlay-open.left-overlay-entering .wb-left-backdrop,
-  .wb-model-switch-notice {
+  .wb-model-switch-notice,
+  .wb-handoff-lamp-btn,
+  .wb-handoff-lamp-btn.is-pulsing::before,
+  .wb-handoff-lamp-btn.is-pulsing .wb-handoff-lamp-icon,
+  .wb-handoff-popover {
     animation: none;
   }
 }
@@ -3376,6 +3426,285 @@ body,
   to {
     opacity: 1;
     transform: translate(-50%, 0);
+  }
+}
+
+/* ==========================================================================
+   Long-Session Checkpoint Handoff: Animated Lightbulb Trigger & Popover
+   Docked above the right edge of the composer without disturbing input/IME.
+   ========================================================================== */
+.wb-handoff-lamp-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 10px;
+  padding: 0 28px;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.wb-handoff-lamp-rail[hidden] {
+  display: none !important;
+}
+
+.wb-handoff-lamp-rail-inner {
+  max-width: 748px;
+  margin: 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  padding-right: 4px;
+}
+
+.wb-handoff-lamp-btn {
+  position: relative;
+  pointer-events: auto;
+  appearance: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid #f5c969;
+  background: linear-gradient(180deg, #fffdf2 0%, #fef3c7 100%);
+  color: #d97706;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  box-shadow:
+    0 3px 12px rgba(217, 119, 6, 0.2),
+    0 1px 3px rgba(15, 23, 42, 0.08);
+  animation: wb-lamp-enter 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease,
+    transform 90ms ease;
+}
+
+.wb-handoff-lamp-btn:hover,
+.wb-handoff-lamp-btn:focus-visible {
+  background: linear-gradient(180deg, #fef9c3 0%, #fde68a 100%);
+  border-color: #f59e0b;
+  color: #b45309;
+  transform: translateY(-1px);
+  box-shadow:
+    0 5px 16px rgba(217, 119, 6, 0.28),
+    0 1px 4px rgba(15, 23, 42, 0.08);
+  outline: none;
+}
+
+.wb-handoff-lamp-btn:active {
+  transform: translateY(0) scale(0.95);
+}
+
+.wb-handoff-lamp-btn.open {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #b45309;
+  box-shadow:
+    0 0 0 3px rgba(245, 158, 11, 0.18),
+    0 3px 10px rgba(217, 119, 6, 0.16);
+}
+
+.wb-handoff-lamp-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 1;
+}
+
+.wb-handoff-lamp-icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.wb-handoff-lamp-btn.is-pulsing::before {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 999px;
+  border: 2px solid rgba(245, 158, 11, 0.52);
+  background: rgba(254, 243, 199, 0.28);
+  pointer-events: none;
+  animation: wb-lamp-halo 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.wb-handoff-lamp-btn.is-pulsing .wb-handoff-lamp-icon {
+  animation: wb-lamp-glow 2.2s ease-in-out infinite;
+}
+
+@keyframes wb-lamp-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wb-lamp-halo {
+  0% {
+    opacity: 0.78;
+    transform: scale(0.96);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(1.42);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.42);
+  }
+}
+
+@keyframes wb-lamp-glow {
+  0%,
+  100% {
+    transform: scale(1) rotate(0deg);
+    filter: drop-shadow(0 0 0 rgba(245, 158, 11, 0));
+  }
+  30% {
+    transform: scale(1.1) rotate(-5deg);
+    filter: drop-shadow(0 0 5px rgba(245, 158, 11, 0.65));
+  }
+  50% {
+    transform: scale(1.12) rotate(5deg);
+    filter: drop-shadow(0 0 6px rgba(245, 158, 11, 0.8));
+  }
+  70% {
+    transform: scale(1.05) rotate(-2deg);
+    filter: drop-shadow(0 0 3px rgba(245, 158, 11, 0.4));
+  }
+}
+
+@container wb-center (max-width: 560px) {
+  .wb-handoff-lamp-rail {
+    padding: 0 16px;
+  }
+}
+
+.wb-handoff-popover {
+  position: fixed;
+  z-index: 2147483001;
+  width: min(364px, calc(100vw - 20px));
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.14),
+    0 2px 6px rgba(0, 0, 0, 0.05);
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: wb-handoff-pop-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.wb-handoff-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-handoff-popover-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.wb-handoff-popover-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #fef3c7;
+  border: 1px solid #fde68a;
+  color: #d97706;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.wb-handoff-popover-badge .wb-svg-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.wb-handoff-popover-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+  line-height: 1.3;
+}
+
+.wb-handoff-popover-close {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.wb-handoff-popover-close:hover,
+.wb-handoff-popover-close:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-main);
+  outline: none;
+}
+
+.wb-handoff-popover-summary {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-main);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.wb-handoff-popover-desc {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+
+.wb-handoff-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.wb-handoff-popover-cta {
+  width: 100%;
+}
+
+@keyframes wb-handoff-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 

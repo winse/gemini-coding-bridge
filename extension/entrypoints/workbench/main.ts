@@ -902,27 +902,6 @@ function bootstrapWorkbench(): void {
     },
   });
 
-  mountWorkbenchMessageEditor(root, {
-    async rerunFromMessage({ originalText, newText, userTurnIndex, messageId, domMessageKey }) {
-      const r = await sendScopedAction<{
-        ok: boolean;
-        method?: 'native-edit' | 'composer-draft';
-        state?: BridgeDashboardState;
-        error?: string;
-      }>({
-        channel: 'gcb:ui-action',
-        action: 'editAndRerunMessage',
-        originalText,
-        newText,
-        userTurnIndex,
-        ...(messageId ? { messageId } : {}),
-        ...(domMessageKey ? { domMessageKey } : {}),
-      });
-      composerImages.remapSentImagesPrompt(originalText, newText);
-      if (r.state) applyState(r.state);
-    },
-  });
-
   const uploadPendingImagesToPage = async (promptText: string): Promise<ComposerImageAttachment[]> => {
     const pending = composerImages.consumeImagesForSubmit(promptText);
     if (pending.length === 0) return [];
@@ -1037,6 +1016,61 @@ function bootstrapWorkbench(): void {
       initialOptions: initialReadOnlyModel
         ? undefined
         : initialLocalUi.cachedModelOptionsByPlatform?.[initialPlatform],
+    },
+  );
+
+  mountWorkbenchMessageEditor(
+    root,
+    {
+      async rerunFromMessage({
+        originalText,
+        newText,
+        userTurnIndex,
+        messageId,
+        domMessageKey,
+        images,
+        addedImages,
+        removedImageNames,
+        imagesModified,
+        modelSelection,
+        modelChanged,
+      }) {
+        const r = await sendScopedAction<{
+          ok: boolean;
+          method?: 'native-edit' | 'composer-draft' | 'new-chat-rerun';
+          state?: BridgeDashboardState;
+          error?: string;
+        }>({
+          channel: 'gcb:ui-action',
+          action: 'editAndRerunMessage',
+          originalText,
+          newText,
+          userTurnIndex,
+          ...(messageId ? { messageId } : {}),
+          ...(domMessageKey ? { domMessageKey } : {}),
+          ...(images ? { images } : {}),
+          ...(addedImages ? { addedImages } : {}),
+          ...(removedImageNames ? { removedImageNames } : {}),
+          ...(imagesModified ? { imagesModified } : {}),
+          ...(modelSelection ? { modelSelection } : {}),
+          ...(modelChanged ? { modelChanged } : {}),
+        });
+        if (imagesModified) {
+          composerImages.setSentImagesForPrompt(newText, images ?? [], originalText);
+        } else {
+          composerImages.remapSentImagesPrompt(originalText, newText);
+        }
+        if (r.state) applyState(r.state);
+      },
+    },
+    document,
+    {
+      modelPicker: modelPickerUi,
+      images: {
+        getSentImagesForPrompt: (text) => composerImages.getSentImagesForPrompt(text),
+        openLightbox: (img) => composerImages.openLightbox(img),
+        isLightboxOpen: () => composerImages.isLightboxOpen(),
+      },
     },
   );
 

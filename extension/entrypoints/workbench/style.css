@@ -202,13 +202,13 @@ body,
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  justify-content: flex-start;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .wb-brand-title {
-  flex: 1;
+  flex: 0 1 auto;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-main);
@@ -221,6 +221,10 @@ body,
 
 .wb-brand-bar .wb-pill {
   flex-shrink: 0;
+}
+
+.wb-brand-bar .wb-pane-toggle-btn {
+  margin-left: auto;
 }
 
 .wb-left-section {
@@ -2412,7 +2416,7 @@ ul.md-list-nested ul.md-list-nested {
 }
 
 .wb-left > .wb-brand-bar {
-  padding: 0 12px 0 8px;
+  padding: 0 8px 0 12px;
   gap: 6px;
 }
 

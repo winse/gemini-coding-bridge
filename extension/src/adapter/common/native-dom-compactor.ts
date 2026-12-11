@@ -12,6 +12,8 @@ import { collectAIStudioTurns } from '../aistudio/reader';
 import { AISTUDIO_SELECTORS } from '../aistudio/selectors';
 
 export type CompactorPlatform = 'gemini' | 'aistudio';
+export type CompactorPillKind = 'call' | 'result' | 'done' | 'ask' | 'event' | 'notice';
+export type CompactorPillAlign = 'start' | 'end';
 
 export const COMPACTOR_STYLE_ID = 'gcb-native-dom-compactor-style';
 export const COMPACTOR_PILL_ATTR = 'data-gcb-compactor-pill';
@@ -39,11 +41,11 @@ export interface NativeDomCompactorHandle {
   setEnabled(enabled: boolean): void;
   isEnabled(): boolean;
   setWorkbenchOccluded(occluded: boolean): void;
-  dispose(): void;
+  dispose(options?: { preserveDom?: boolean }): void;
 }
 
 const COMPACTOR_CSS = `
-.${COMPACTOR_COLLAPSED_CLASS} {
+.${COMPACTOR_COLLAPSED_CLASS}:not([data-gcb-expanded="true"]) {
   display: block !important;
   max-height: 0 !important;
   overflow: hidden !important;
@@ -54,38 +56,114 @@ const COMPACTOR_CSS = `
   border-width: 0 !important;
 }
 
-.${COMPACTOR_COLLAPSED_CLASS}[data-gcb-expanded="true"] {
-  max-height: none !important;
-  overflow: visible !important;
-  opacity: 1 !important;
-  pointer-events: auto !important;
-  margin: revert !important;
-  padding: revert !important;
-  border-width: revert !important;
+[data-gcb-pill-layout="stack"] {
+  flex-direction: column !important;
+}
+
+[data-gcb-pill-layout="stack"][data-gcb-user-expanded="true"] {
+  gap: 6px;
 }
 
 .gcb-compactor-pill {
-  display: inline-flex;
+  --gcb-pill-bg: rgba(128, 128, 128, 0.12);
+  --gcb-pill-bg-hover: rgba(128, 128, 128, 0.2);
+  --gcb-pill-border: rgba(128, 128, 128, 0.32);
+  --gcb-pill-border-hover: rgba(128, 128, 128, 0.5);
+  --gcb-pill-accent: currentColor;
+  display: flex;
   align-items: center;
+  align-self: flex-start !important;
+  justify-self: start !important;
+  flex: 0 0 auto !important;
   gap: 6px;
+  width: fit-content;
   max-width: 100%;
-  margin: 4px 0;
+  height: auto !important;
+  min-height: 0 !important;
+  box-sizing: border-box;
+  margin: 4px auto 4px 0;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid rgba(128, 128, 128, 0.28);
-  background: rgba(128, 128, 128, 0.1);
+  border: 1px solid var(--gcb-pill-border);
+  background: var(--gcb-pill-bg);
   color: inherit;
+  color: color-mix(in srgb, currentColor 52%, var(--gcb-pill-accent) 48%);
   font-family: inherit;
   font-size: 12px;
   line-height: 1.4;
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
-  opacity: 0.88;
-  transition: background 120ms ease, opacity 120ms ease;
+  opacity: 0.92;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
-.gcb-compactor-pill:hover {
-  background: rgba(128, 128, 128, 0.18);
+.gcb-compactor-pill[data-gcb-pill-align="start"] {
+  align-self: flex-start !important;
+  justify-self: start !important;
+  margin-left: 0 !important;
+  margin-right: auto !important;
+}
+
+.gcb-compactor-pill[data-gcb-pill-align="end"] {
+  align-self: flex-end !important;
+  justify-self: end !important;
+  margin-left: auto !important;
+  margin-right: 0 !important;
+}
+
+.gcb-compactor-pill[data-gcb-pill-kind="call"] {
+  --gcb-pill-bg: rgba(96, 165, 250, 0.12);
+  --gcb-pill-bg-hover: rgba(96, 165, 250, 0.2);
+  --gcb-pill-border: rgba(96, 165, 250, 0.34);
+  --gcb-pill-border-hover: rgba(96, 165, 250, 0.54);
+  --gcb-pill-accent: #60a5fa;
+}
+
+.gcb-compactor-pill[data-gcb-pill-kind="result"] {
+  --gcb-pill-bg: rgba(52, 211, 153, 0.12);
+  --gcb-pill-bg-hover: rgba(52, 211, 153, 0.2);
+  --gcb-pill-border: rgba(52, 211, 153, 0.34);
+  --gcb-pill-border-hover: rgba(52, 211, 153, 0.54);
+  --gcb-pill-accent: #34d399;
+}
+
+.gcb-compactor-pill[data-gcb-pill-kind="done"] {
+  --gcb-pill-bg: rgba(167, 139, 250, 0.12);
+  --gcb-pill-bg-hover: rgba(167, 139, 250, 0.2);
+  --gcb-pill-border: rgba(167, 139, 250, 0.34);
+  --gcb-pill-border-hover: rgba(167, 139, 250, 0.54);
+  --gcb-pill-accent: #a78bfa;
+}
+
+.gcb-compactor-pill[data-gcb-pill-kind="ask"] {
+  --gcb-pill-bg: rgba(251, 191, 36, 0.13);
+  --gcb-pill-bg-hover: rgba(251, 191, 36, 0.22);
+  --gcb-pill-border: rgba(251, 191, 36, 0.36);
+  --gcb-pill-border-hover: rgba(251, 191, 36, 0.56);
+  --gcb-pill-accent: #f59e0b;
+}
+
+.gcb-compactor-pill[data-gcb-pill-kind="event"] {
+  --gcb-pill-bg: rgba(56, 189, 248, 0.12);
+  --gcb-pill-bg-hover: rgba(56, 189, 248, 0.2);
+  --gcb-pill-border: rgba(56, 189, 248, 0.34);
+  --gcb-pill-border-hover: rgba(56, 189, 248, 0.54);
+  --gcb-pill-accent: #38bdf8;
+}
+
+.gcb-compactor-pill[data-gcb-pill-kind="notice"] {
+  --gcb-pill-bg: rgba(251, 146, 60, 0.12);
+  --gcb-pill-bg-hover: rgba(251, 146, 60, 0.2);
+  --gcb-pill-border: rgba(251, 146, 60, 0.34);
+  --gcb-pill-border-hover: rgba(251, 146, 60, 0.54);
+  --gcb-pill-accent: #fb923c;
+}
+
+.gcb-compactor-pill:hover,
+.gcb-compactor-pill[data-gcb-pill-expanded="true"] {
+  background: var(--gcb-pill-bg-hover);
+  border-color: var(--gcb-pill-border-hover);
   opacity: 1;
 }
 
@@ -107,7 +185,11 @@ html[${WORKBENCH_OCCLUDED_ATTR}="true"] .${COMPACTOR_OFFSCREEN_CLASS} {
 `;
 
 function ensureCompactorStyle(doc: Document): void {
-  if (doc.getElementById(COMPACTOR_STYLE_ID)) {
+  const existing = doc.getElementById(COMPACTOR_STYLE_ID);
+  if (existing) {
+    if (existing.textContent !== COMPACTOR_CSS) {
+      existing.textContent = COMPACTOR_CSS;
+    }
     return;
   }
   const style = doc.createElement('style');
@@ -139,37 +221,162 @@ function extractRoundNumberFromText(text: string): number | null {
   return null;
 }
 
-function summarizeGcbCallBlock(codeText: string): { callCount: number; toolSummary: string } {
+function classifyUserEnvelopeKind(text: string): { kind: CompactorPillKind; title: string } {
+  if (
+    /\[(?:协议自愈提醒|格式提醒|系统节奏提醒|文件锁冲突)/.test(text) ||
+    text.includes('上一条回复中的 GCB/1 协议块缺失或格式无效')
+  ) {
+    return { kind: 'notice', title: 'GCB 协议提醒' };
+  }
+  if (/\[(?:后台异步作业|后台等待已唤醒)/.test(text)) {
+    return { kind: 'event', title: 'GCB 后台通知' };
+  }
+  return { kind: 'result', title: 'GCB 工具结果' };
+}
+
+function summarizeAssistantGcbBlock(codeText: string): {
+  kind: CompactorPillKind;
+  collapsedLabel: string;
+  expandedLabel: string;
+} {
   try {
-    const parsed = JSON.parse(codeText) as { calls?: Array<{ tool?: unknown }> };
+    const parsed = JSON.parse(codeText) as {
+      type?: unknown;
+      kind?: unknown;
+      calls?: Array<{ name?: unknown; tool?: unknown }>;
+    };
+    const blockType = typeof parsed?.type === 'string' ? parsed.type : typeof parsed?.kind === 'string' ? parsed.kind : '';
+    if (blockType === 'done') {
+      return {
+        kind: 'done',
+        collapsedLabel: '⚙ GCB 完成回执 · 点击展开',
+        expandedLabel: '⚙ GCB 完成回执 · 点击收起',
+      };
+    }
+    if (blockType === 'ask') {
+      return {
+        kind: 'ask',
+        collapsedLabel: '⚙ GCB 确认请求 · 点击展开',
+        expandedLabel: '⚙ GCB 确认请求 · 点击收起',
+      };
+    }
     if (Array.isArray(parsed?.calls) && parsed.calls.length > 0) {
       const names: string[] = [];
       for (const call of parsed.calls) {
-        if (typeof call?.tool === 'string' && call.tool.trim()) {
-          const t = call.tool.trim();
+        const rawName = typeof call?.name === 'string' ? call.name : typeof call?.tool === 'string' ? call.tool : '';
+        if (rawName.trim()) {
+          const t = rawName.trim();
           if (!names.includes(t)) {
             names.push(t);
           }
         }
       }
       const toolSummary =
-        names.length > 3 ? `${names.slice(0, 3).join(', ')} +${names.length - 3}` : names.join(', ');
+        names.length > 3 ? `${names.slice(0, 3).join(', ')} +${names.length - 3}` : names.join(', ') || 'tool';
       return {
-        callCount: parsed.calls.length,
-        toolSummary: toolSummary || 'tool',
+        kind: 'call',
+        collapsedLabel: `⚙ GCB 工具调用 · ${parsed.calls.length} 项 (${toolSummary}) · 点击展开`,
+        expandedLabel: `⚙ GCB 工具调用 · ${parsed.calls.length} 项 (${toolSummary}) · 点击收起`,
       };
     }
   } catch {
     // Fallback to regex extraction below
   }
-  const toolMatches = Array.from(codeText.matchAll(/"tool"\s*:\s*"([^"]+)"/g)).map((m) => m[1]);
+  if (/"(?:type|kind)"\s*:\s*"done"/.test(codeText)) {
+    return {
+      kind: 'done',
+      collapsedLabel: '⚙ GCB 完成回执 · 点击展开',
+      expandedLabel: '⚙ GCB 完成回执 · 点击收起',
+    };
+  }
+  if (/"(?:type|kind)"\s*:\s*"ask"/.test(codeText)) {
+    return {
+      kind: 'ask',
+      collapsedLabel: '⚙ GCB 确认请求 · 点击展开',
+      expandedLabel: '⚙ GCB 确认请求 · 点击收起',
+    };
+  }
+  const toolMatches = Array.from(codeText.matchAll(/"(?:name|tool)"\s*:\s*"([^"]+)"/g)).map((m) => m[1]);
   const unique = Array.from(new Set(toolMatches));
   const callCount = Math.max(1, toolMatches.length);
   const toolSummary =
     unique.length > 3
       ? `${unique.slice(0, 3).join(', ')} +${unique.length - 3}`
       : unique.join(', ') || 'gcb';
-  return { callCount, toolSummary };
+  return {
+    kind: 'call',
+    collapsedLabel: `⚙ GCB 工具调用 · ${callCount} 项 (${toolSummary}) · 点击展开`,
+    expandedLabel: `⚙ GCB 工具调用 · ${callCount} 项 (${toolSummary}) · 点击收起`,
+  };
+}
+
+const NATIVE_EXPAND_TEXT_RE =
+  /\b(?:expand(?:\s+(?:text|message|prompt|more|all))?|show\s+(?:more|all|full)|view\s+(?:more|all|full)|see\s+more)\b|展开(?:文本|全文|全部|更多)?|展開(?:文字|全文|全部|更多)?|显示(?:更多|全部|完整)|顯示(?:更多|全部|完整)/i;
+
+const NATIVE_COLLAPSE_OR_OTHER_RE =
+  /\b(?:collapse|show\s+less|hide|edit|modify|copy|delete|remove|share|more\s+(?:options|actions)|menu|feedback|good|bad|redo|rerun|re-run|retry|listen|audio|download|close|dismiss|thinking|thoughts?|reasoning)\b|收起|折叠|折疊|更少|隐藏|隱藏|编辑|編輯|复制|複製|删除|刪除|分享|菜单|選單|反馈|回饋|重试|重試|思考|推理/i;
+
+const NATIVE_EXPAND_ICON_RE = /^(?:expand_more|keyboard_arrow_down|arrow_drop_down|stat_minus_1)$/i;
+const NATIVE_COLLAPSE_ICON_RE = /^(?:expand_less|keyboard_arrow_up|arrow_drop_up|stat_1)$/i;
+
+function isNativeExpandTextButton(btn: HTMLElement): boolean {
+  if (isInsideGcbUi(btn) || isInsideThoughts(btn)) return false;
+  if (btn instanceof HTMLButtonElement && btn.disabled) return false;
+  if (btn.getAttribute('aria-disabled') === 'true') return false;
+  if (btn.getAttribute('aria-expanded') === 'true') return false;
+
+  const labelParts = [
+    btn.getAttribute('aria-label') ?? '',
+    btn.getAttribute('mattooltip') ?? '',
+    btn.getAttribute('title') ?? '',
+    btn.getAttribute('data-tooltip') ?? '',
+    btn.textContent ?? '',
+  ]
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const iconEl = btn.querySelector<HTMLElement>('mat-icon, [fonticon], [data-mat-icon-name]');
+  const iconName = (
+    iconEl?.getAttribute('fonticon') ??
+    iconEl?.getAttribute('data-mat-icon-name') ??
+    iconEl?.textContent ??
+    ''
+  ).trim();
+
+  if (iconName && NATIVE_COLLAPSE_ICON_RE.test(iconName)) {
+    return false;
+  }
+  if (labelParts && NATIVE_COLLAPSE_OR_OTHER_RE.test(labelParts)) {
+    return false;
+  }
+  if (labelParts && NATIVE_EXPAND_TEXT_RE.test(labelParts)) {
+    return true;
+  }
+  if (iconName && NATIVE_EXPAND_ICON_RE.test(iconName)) {
+    const cls = `${btn.className ?? ''} ${btn.getAttribute('data-test-id') ?? ''}`;
+    if (btn.getAttribute('aria-expanded') === 'false' || /expand|toggle|more|truncat/i.test(cls)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function expandNativeTruncatedBlocks(targets: HTMLElement[]): number {
+  let clicked = 0;
+  const seen = new Set<HTMLElement>();
+  for (const target of targets) {
+    if (target.getAttribute('data-gcb-expanded') !== 'true') continue;
+    const buttons = Array.from(target.querySelectorAll<HTMLElement>('button, [role="button"]'));
+    for (const btn of buttons) {
+      if (seen.has(btn)) continue;
+      seen.add(btn);
+      if (!isNativeExpandTextButton(btn)) continue;
+      btn.click();
+      clicked += 1;
+    }
+  }
+  return clicked;
 }
 
 function hasActiveInlineEditor(turnEl: HTMLElement): boolean {
@@ -189,12 +396,15 @@ function createCompactorPill(
   expandedLabel: string,
   targets: HTMLElement[],
   ownerEl: HTMLElement,
+  opts: { kind: CompactorPillKind; align: CompactorPillAlign },
 ): HTMLButtonElement {
   const btn = doc.createElement('button');
   btn.type = 'button';
   btn.className = 'gcb-compactor-pill';
   btn.setAttribute('data-gcb-ui', 'true');
   btn.setAttribute(COMPACTOR_PILL_ATTR, 'true');
+  btn.setAttribute('data-gcb-pill-kind', opts.kind);
+  btn.setAttribute('data-gcb-pill-align', opts.align);
   btn.setAttribute('aria-hidden', 'true');
   btn.setAttribute('tabindex', '-1');
   btn.setAttribute('data-gcb-pill-label', collapsedLabel);
@@ -219,9 +429,24 @@ function createCompactorPill(
     }
     if (nextExpanded) {
       ownerEl.setAttribute('data-gcb-user-expanded', 'true');
+      btn.setAttribute('data-gcb-pill-expanded', 'true');
       btn.setAttribute('data-gcb-pill-label', expandedLabel);
+      const expandedImmediately = expandNativeTruncatedBlocks(targets);
+      if (expandedImmediately === 0) {
+        const schedule = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb: () => void) => setTimeout(cb, 0);
+        schedule(() => {
+          if (btn.getAttribute('data-gcb-pill-expanded') !== 'true') return;
+          if (expandNativeTruncatedBlocks(targets) === 0) {
+            setTimeout(() => {
+              if (btn.getAttribute('data-gcb-pill-expanded') !== 'true') return;
+              expandNativeTruncatedBlocks(targets);
+            }, 80);
+          }
+        });
+      }
     } else {
       ownerEl.removeAttribute('data-gcb-user-expanded');
+      btn.removeAttribute('data-gcb-pill-expanded');
       btn.setAttribute('data-gcb-pill-label', collapsedLabel);
     }
   });
@@ -247,6 +472,7 @@ function restoreCompactedTurn(el: HTMLElement): void {
   }
   el.removeAttribute('data-gcb-compacted');
   el.removeAttribute('data-gcb-user-expanded');
+  el.removeAttribute('data-gcb-pill-layout');
 }
 
 function collectPlatformTurns(
@@ -379,7 +605,10 @@ function compactUserEnvelopeTurn(
       const collapsedLabel = `⚙ GCB 工具结果 · 第 ${round} 轮 · ${formatSizeKb(bytes)} · 点击展开`;
       const expandedLabel = `⚙ GCB 工具结果 · 第 ${round} 轮 · 点击收起`;
       container.classList.add(COMPACTOR_COLLAPSED_CLASS);
-      const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, [container], userEl);
+      const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, [container], userEl, {
+        kind: 'result',
+        align: 'end',
+      });
       container.parentElement?.insertBefore(pill, container);
       compactedAny = true;
     }
@@ -391,8 +620,9 @@ function compactUserEnvelopeTurn(
 
   const bytes = utf8ByteLength(rawText);
   const round = extractRoundNumberFromText(rawText) ?? fallbackRoundIndex;
-  const collapsedLabel = `⚙ GCB 工具结果 · 第 ${round} 轮 · ${formatSizeKb(bytes)} · 点击展开`;
-  const expandedLabel = `⚙ GCB 工具结果 · 第 ${round} 轮 · 点击收起`;
+  const { kind: envelopeKind, title: envelopeTitle } = classifyUserEnvelopeKind(rawText);
+  const collapsedLabel = `⚙ ${envelopeTitle} · 第 ${round} 轮 · ${formatSizeKb(bytes)} · 点击展开`;
+  const expandedLabel = `⚙ ${envelopeTitle} · 第 ${round} 轮 · 点击收起`;
 
   // Prefer collapsing direct element children inside `userEl` so the pill lives cleanly inside `userEl`.
   const payloadChildren = Array.from(userEl.children).filter(
@@ -411,16 +641,23 @@ function compactUserEnvelopeTurn(
     for (const child of payloadChildren) {
       child.classList.add(COMPACTOR_COLLAPSED_CLASS);
     }
-    const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, payloadChildren, userEl);
+    const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, payloadChildren, userEl, {
+      kind: envelopeKind,
+      align: 'end',
+    });
     userEl.insertBefore(pill, userEl.firstChild);
     userEl.setAttribute('data-gcb-compacted', 'user-envelope');
+    userEl.setAttribute('data-gcb-pill-layout', 'stack');
     return true;
   }
 
   // Flat text node inside `userEl`: collapse `userEl` itself and insert pill as immediate previous sibling.
   if (userEl.parentElement) {
     userEl.classList.add(COMPACTOR_COLLAPSED_CLASS);
-    const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, [userEl], userEl);
+    const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, [userEl], userEl, {
+      kind: envelopeKind,
+      align: 'end',
+    });
     pill.setAttribute('data-gcb-pill-owner', 'sibling');
     userEl.parentElement.insertBefore(pill, userEl);
     userEl.setAttribute('data-gcb-compacted', 'user-envelope');
@@ -443,15 +680,20 @@ function compactAssistantGcbBlocks(
 
   let count = 0;
   for (const { container, codeText } of blocks) {
+    const summary = summarizeAssistantGcbBlock(codeText);
     if (container.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
       count += 1;
       continue;
     }
-    const { callCount, toolSummary } = summarizeGcbCallBlock(codeText);
-    const collapsedLabel = `⚙ GCB 工具调用 · ${callCount} 项 (${toolSummary}) · 点击展开`;
-    const expandedLabel = `⚙ GCB 工具调用 · ${callCount} 项 (${toolSummary}) · 点击收起`;
     container.classList.add(COMPACTOR_COLLAPSED_CLASS);
-    const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, [container], assistantEl);
+    const pill = createCompactorPill(
+      doc,
+      summary.collapsedLabel,
+      summary.expandedLabel,
+      [container],
+      assistantEl,
+      { kind: summary.kind, align: 'start' },
+    );
     container.parentElement?.insertBefore(pill, container);
     count += 1;
   }
@@ -568,6 +810,9 @@ export function clearNativePageCompaction(doc: Document): void {
   for (const node of Array.from(doc.querySelectorAll('[data-gcb-user-expanded]'))) {
     node.removeAttribute('data-gcb-user-expanded');
   }
+  for (const node of Array.from(doc.querySelectorAll('[data-gcb-pill-layout]'))) {
+    node.removeAttribute('data-gcb-pill-layout');
+  }
 }
 
 export function mountNativeDomCompactor(
@@ -577,6 +822,7 @@ export function mountNativeDomCompactor(
   const throttleMs = Math.max(50, options.throttleMs ?? 150);
   let enabled = options.enabled !== false;
   let disposed = false;
+  let ownsOccludedAttr = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let observer: MutationObserver | null = null;
 
@@ -675,11 +921,13 @@ export function mountNativeDomCompactor(
       if (occluded && enabled) {
         ensureCompactorStyle(doc);
         doc.documentElement?.setAttribute(WORKBENCH_OCCLUDED_ATTR, 'true');
+        ownsOccludedAttr = true;
       } else {
         doc.documentElement?.removeAttribute(WORKBENCH_OCCLUDED_ATTR);
+        ownsOccludedAttr = false;
       }
     },
-    dispose() {
+    dispose(disposeOptions?: { preserveDom?: boolean }) {
       disposed = true;
       if (timer !== null) {
         clearTimeout(timer);
@@ -687,8 +935,13 @@ export function mountNativeDomCompactor(
       }
       observer?.disconnect();
       observer = null;
-      clearNativePageCompaction(doc);
-      doc.documentElement?.removeAttribute(WORKBENCH_OCCLUDED_ATTR);
+      if (!disposeOptions?.preserveDom) {
+        clearNativePageCompaction(doc);
+      }
+      if (ownsOccludedAttr || !disposeOptions?.preserveDom) {
+        doc.documentElement?.removeAttribute(WORKBENCH_OCCLUDED_ATTR);
+        ownsOccludedAttr = false;
+      }
     },
   };
 }

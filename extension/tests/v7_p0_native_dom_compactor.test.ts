@@ -5,6 +5,7 @@ import {
   COMPACTOR_COLLAPSED_CLASS,
   COMPACTOR_OFFSCREEN_CLASS,
   COMPACTOR_PILL_ATTR,
+  COMPACTOR_STYLE_ID,
   WORKBENCH_OCCLUDED_ATTR,
   compactNativePageHistoryOnce,
   mountNativeDomCompactor,
@@ -105,14 +106,39 @@ describe('V7 P0: Native DOM Compactor (Gemini & AI Studio)', () => {
       expect(pill.getAttribute('data-gcb-pill-label')).toContain('⚙ GCB');
     }
 
-    // Verify click-to-expand and click-to-collapse
+    // Verify click-to-expand and click-to-collapse + intrinsic pill sizing, alignment & distinct colors without muting turns
+    const styleEl = doc.getElementById(COMPACTOR_STYLE_ID);
+    expect(styleEl?.textContent).toContain('align-self: flex-start !important;');
+    expect(styleEl?.textContent).toContain('align-self: flex-end !important;');
+    expect(styleEl?.textContent).toContain('flex: 0 0 auto !important;');
+    expect(styleEl?.textContent).toContain('height: auto !important;');
+    expect(styleEl?.textContent).toContain('[data-gcb-pill-layout="stack"]');
+    expect(styleEl?.textContent).toContain('flex-direction: column !important;');
+    expect(styleEl?.textContent).toContain('[data-gcb-pill-kind="call"]');
+    expect(styleEl?.textContent).toContain('[data-gcb-pill-kind="result"]');
+    expect(styleEl?.textContent).toContain('[data-gcb-pill-kind="done"]');
+    expect(styleEl?.textContent).toContain('[data-gcb-pill-kind="ask"]');
+    expect(styleEl?.textContent).toContain('[data-gcb-pill-kind="notice"]');
+    expect(styleEl?.textContent).toContain('[data-gcb-pill-kind="event"]');
+    expect(styleEl?.textContent).not.toContain('data-gcb-muted-turn');
+    expect(styleEl?.textContent).toContain(`.${COMPACTOR_COLLAPSED_CLASS}:not([data-gcb-expanded="true"])`);
+
     const u2Pill = u2.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+    const a1Pill = a1.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
     const u2Body = u2.querySelector<HTMLElement>(`.${COMPACTOR_COLLAPSED_CLASS}`)!;
+    expect(u2.getAttribute('data-gcb-pill-layout')).toBe('stack');
+    expect(u2Pill.getAttribute('data-gcb-pill-kind')).toBe('result');
+    expect(u2Pill.getAttribute('data-gcb-pill-align')).toBe('end');
+    expect(a1Pill.getAttribute('data-gcb-pill-kind')).toBe('call');
+    expect(a1Pill.getAttribute('data-gcb-pill-align')).toBe('start');
+    expect(a1.getAttribute('data-gcb-muted-turn')).toBeNull();
     u2Pill.click();
     expect(u2Body.getAttribute('data-gcb-expanded')).toBe('true');
     expect(u2.getAttribute('data-gcb-user-expanded')).toBe('true');
+    expect(u2Pill.getAttribute('data-gcb-pill-expanded')).toBe('true');
     u2Pill.click();
     expect(u2Body.getAttribute('data-gcb-expanded')).toBeNull();
+    expect(u2Pill.getAttribute('data-gcb-pill-expanded')).toBeNull();
 
     // Verify offscreen content-visibility class only on non-tail container (first conversation-container)
     const containers = Array.from(doc.querySelectorAll('.conversation-container'));
@@ -149,6 +175,7 @@ describe('V7 P0: Native DOM Compactor (Gemini & AI Studio)', () => {
 
     compactNativePageHistoryOnce(doc, 'gemini', { generating: false });
     expect(u1.getAttribute('data-gcb-compacted')).toBeNull();
+    expect(u1.getAttribute('data-gcb-pill-layout')).toBeNull();
     expect(u1.querySelector(`.${COMPACTOR_COLLAPSED_CLASS}`)).toBeNull();
     expect(u1.querySelector(`[${COMPACTOR_PILL_ATTR}="true"]`)).toBeNull();
   });
@@ -214,7 +241,157 @@ describe('V7 P0: Native DOM Compactor (Gemini & AI Studio)', () => {
     handle.setEnabled(false);
     expect(doc.querySelectorAll(`[${COMPACTOR_PILL_ATTR}="true"]`).length).toBe(0);
     expect(doc.querySelectorAll(`.${COMPACTOR_COLLAPSED_CLASS}`).length).toBe(0);
+    expect(doc.querySelectorAll('[data-gcb-pill-layout]').length).toBe(0);
+    expect(doc.querySelectorAll('[data-gcb-muted-turn]').length).toBe(0);
     handle.dispose();
     expect(doc.documentElement.getAttribute(WORKBENCH_OCCLUDED_ATTR)).toBeNull();
+  });
+
+  it('classifies done/ask/notice/event pills with distinct kinds, alignments, tool names, and preserves main-content brightness', () => {
+    const callByName = JSON.stringify({
+      v: 1,
+      type: 'calls',
+      session: 'sess_v7_roles',
+      request: 'r1',
+      round: 1,
+      calls: [{ id: 'c1', name: 'edit_files', args: {} }],
+    });
+    const doneJson = JSON.stringify({
+      v: 1,
+      type: 'done',
+      session: 'sess_v7_roles',
+      request: 'r2',
+      round: 2,
+      summary: 'all done',
+      tests: 'passed',
+    });
+    const askJson = JSON.stringify({
+      v: 1,
+      type: 'ask',
+      session: 'sess_v7_roles',
+      request: 'r3',
+      round: 3,
+      question: 'confirm?',
+    });
+    const dom = new JSDOM(
+      `<!DOCTYPE html><html><body>
+        <div class="conversation-container">
+          <user-query id="u1"><div class="query-text">[协议自愈提醒 · 缺少代码块] round 1</div></user-query>
+          <model-response id="a1">
+            <p>修改文件中。</p>
+            <code-block data-lang="gcb"><pre><code class="language-gcb">${callByName}</code></pre></code-block>
+          </model-response>
+        </div>
+        <div class="conversation-container">
+          <user-query id="u2"><div class="query-text">[后台异步作业/子代理完成事件通知] round 2</div></user-query>
+          <model-response id="a2">
+            <p>这是最终主体回复内容。</p>
+            <code-block data-lang="gcb"><pre><code class="language-gcb">${doneJson}</code></pre></code-block>
+          </model-response>
+        </div>
+        <div class="conversation-container">
+          <user-query id="u3"><div class="query-text">${makeGcbEnvelopeText(3)}</div></user-query>
+          <model-response id="a3">
+            <p>请确认是否继续？</p>
+            <code-block data-lang="gcb"><pre><code class="language-gcb">${askJson}</code></pre></code-block>
+          </model-response>
+        </div>
+        <div class="conversation-container">
+          <user-query id="u4"><div class="query-text">尾轮</div></user-query>
+          <model-response id="a4"><p>尾轮回复</p></model-response>
+        </div>
+      </body></html>`,
+      { url: 'https://gemini.google.com/app/testroles' },
+    );
+    const doc = dom.window.document as Document;
+    compactNativePageHistoryOnce(doc, 'gemini', { generating: false });
+
+    const u1Pill = doc.getElementById('u1')!.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+    const u2Pill = doc.getElementById('u2')!.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+    const u3Pill = doc.getElementById('u3')!.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+    const a1 = doc.getElementById('a1')!;
+    const a2 = doc.getElementById('a2')!;
+    const a3 = doc.getElementById('a3')!;
+    const a1Pill = a1.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+    const a2Pill = a2.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+    const a3Pill = a3.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+
+    expect(u1Pill.getAttribute('data-gcb-pill-kind')).toBe('notice');
+    expect(u1Pill.getAttribute('data-gcb-pill-align')).toBe('end');
+    expect(u2Pill.getAttribute('data-gcb-pill-kind')).toBe('event');
+    expect(u2Pill.getAttribute('data-gcb-pill-align')).toBe('end');
+    expect(u3Pill.getAttribute('data-gcb-pill-kind')).toBe('result');
+    expect(u3Pill.getAttribute('data-gcb-pill-align')).toBe('end');
+
+    expect(a1Pill.getAttribute('data-gcb-pill-kind')).toBe('call');
+    expect(a1Pill.getAttribute('data-gcb-pill-align')).toBe('start');
+    expect(a1Pill.getAttribute('data-gcb-pill-label')).toContain('(edit_files)');
+    expect(a1.getAttribute('data-gcb-muted-turn')).toBeNull();
+
+    expect(a2Pill.getAttribute('data-gcb-pill-kind')).toBe('done');
+    expect(a2Pill.getAttribute('data-gcb-pill-align')).toBe('start');
+    expect(a2.getAttribute('data-gcb-muted-turn')).toBeNull();
+
+    expect(a3Pill.getAttribute('data-gcb-pill-kind')).toBe('ask');
+    expect(a3Pill.getAttribute('data-gcb-pill-align')).toBe('start');
+    expect(a3.getAttribute('data-gcb-muted-turn')).toBeNull();
+  });
+
+  it('automatically triggers native Expand text button when expanding a collapsed user envelope without re-collapsing on second expand', () => {
+    const dom = new JSDOM(
+      `<!DOCTYPE html><html><body>
+        <div class="conversation-container">
+          <user-query id="u1">
+            <div class="query-content">
+              <div class="query-text">${makeGcbEnvelopeText(1)}</div>
+              <button id="native-expand" type="button" aria-label="Expand text" aria-expanded="false">
+                <mat-icon fonticon="expand_more">expand_more</mat-icon>
+              </button>
+              <button id="native-copy" type="button" aria-label="Copy">Copy</button>
+            </div>
+          </user-query>
+          <model-response id="a1"><p>ok</p></model-response>
+        </div>
+        <div class="conversation-container">
+          <user-query id="u2"><div class="query-text">尾轮</div></user-query>
+          <model-response id="a2"><p>尾轮回复</p></model-response>
+        </div>
+      </body></html>`,
+      { url: 'https://gemini.google.com/app/testexpandtext' },
+    );
+    const doc = dom.window.document as Document;
+    let expandClicks = 0;
+    let copyClicks = 0;
+    const nativeExpand = doc.getElementById('native-expand')!;
+    const nativeCopy = doc.getElementById('native-copy')!;
+    nativeExpand.addEventListener('click', () => {
+      expandClicks += 1;
+      const expanded = nativeExpand.getAttribute('aria-expanded') === 'true';
+      nativeExpand.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+      nativeExpand.setAttribute('aria-label', expanded ? 'Expand text' : 'Collapse text');
+      const icon = nativeExpand.querySelector('mat-icon');
+      if (icon) {
+        icon.setAttribute('fonticon', expanded ? 'expand_more' : 'expand_less');
+        icon.textContent = expanded ? 'expand_more' : 'expand_less';
+      }
+    });
+    nativeCopy.addEventListener('click', () => {
+      copyClicks += 1;
+    });
+
+    compactNativePageHistoryOnce(doc, 'gemini', { generating: false });
+    const u1Pill = doc.getElementById('u1')!.querySelector<HTMLButtonElement>(`[${COMPACTOR_PILL_ATTR}="true"]`)!;
+
+    // First expand: auto-clicks native Expand text once, never clicks Copy
+    u1Pill.click();
+    expect(expandClicks).toBe(1);
+    expect(copyClicks).toBe(0);
+    expect(nativeExpand.getAttribute('aria-expanded')).toBe('true');
+
+    // Collapse & expand again: native text is already expanded, must NOT click Collapse text
+    u1Pill.click();
+    u1Pill.click();
+    expect(expandClicks).toBe(1);
+    expect(nativeExpand.getAttribute('aria-expanded')).toBe('true');
   });
 });
