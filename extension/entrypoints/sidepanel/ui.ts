@@ -17,13 +17,14 @@ import { renderUsageCard } from '../../src/sidepanel/usage-card';
 import { PermissionMode } from '../../src/native/client';
 import { BridgeDashboardState, LiveTaskSummary } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
-import { ApprovalPolicy, FollowUpBehavior } from '../../src/storage/preferences';
+import { ApprovalPolicy, FollowUpBehavior, WebModelPlatform } from '../../src/storage/preferences';
 
 export interface SidePanelActions {
   extensionId?: string;
   openSetupPage?(): Promise<void>;
   openActivityPage?(): Promise<void>;
   openWorkbenchPage?(): Promise<void>;
+  openTaskTab?(tabId: number, platform?: WebModelPlatform): Promise<void>;
   switchTask?(task: LiveTaskSummary): Promise<void>;
   checkConnection(): Promise<void>;
   openUsagePage?(): Promise<void>;
@@ -808,6 +809,36 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       render();
     });
     controls.appendChild(detailBtn);
+
+    const matchingLiveTask = cp
+      ? (state.activeTasks ?? []).find((t) => t.sessionId === cp.sessionId)
+      : undefined;
+    const taskTabId =
+      (matchingLiveTask && matchingLiveTask.tabId > 0 ? matchingLiveTask.tabId : null) ??
+      (cp && typeof cp.binding.tabId === 'number' && cp.binding.tabId > 0
+        ? cp.binding.tabId
+        : null) ??
+      state.activeTabGemini?.tabId ??
+      null;
+    const taskPlatform =
+      matchingLiveTask?.platform ??
+      cp?.platform ??
+      state.activeTabGemini?.platform ??
+      state.preferences.preferredPlatform;
+    const isViewingOtherBrowserTab =
+      typeof taskTabId === 'number' &&
+      state.browserActiveTabId !== undefined &&
+      state.browserActiveTabId !== taskTabId;
+    if (cp && cp.state !== 'IDLE' && isViewingOtherBrowserTab && actions.openTaskTab) {
+      const openTabBtn = el('button', 'gcb-btn', '打开 ↗');
+      openTabBtn.type = 'button';
+      openTabBtn.dataset.testid = 'btn-open-task-tab';
+      openTabBtn.title = '跳转到当前任务对应的模型页签';
+      openTabBtn.addEventListener('click', () => {
+        void runAction(() => actions.openTaskTab!(taskTabId, taskPlatform));
+      });
+      controls.appendChild(openTabBtn);
+    }
     statusCard.appendChild(controls);
 
     if (!isRunningActive || cp?.state === 'COMPLETED') {

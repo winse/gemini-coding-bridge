@@ -70,20 +70,119 @@ export function isHiddenWithinTurn(node: Element, turnRoot: Element): boolean {
   return false;
 }
 
+const HOST_MODAL_DIALOG_SELECTOR =
+  'mat-dialog-container, [role="dialog"], [role="alertdialog"], dialog[open]';
+
+const HOST_MODAL_OVERLAY_SELECTOR = [
+  HOST_MODAL_DIALOG_SELECTOR,
+  '[aria-modal="true"]',
+  '.cdk-overlay-container .cdk-overlay-backdrop.cdk-overlay-backdrop-showing',
+  '.cdk-overlay-container .cdk-overlay-pane',
+  '.mat-drawer-backdrop.mat-drawer-shown',
+].join(', ');
+
+function isOverlayNodeActive(node: Element): boolean {
+  if (isInsideGcbUi(node)) return false;
+  if (node.hasAttribute('hidden') || node.closest('[hidden]')) {
+    return false;
+  }
+  if (node.classList.contains('cdk-overlay-pane') && node.childElementCount === 0) {
+    return false;
+  }
+  const view = node.ownerDocument?.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    try {
+      let cur: Element | null = node;
+      let depth = 0;
+      while (cur && depth < 12) {
+        const style = view.getComputedStyle(cur);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.visibility === 'collapse'
+        ) {
+          return false;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    } catch {
+      // Ignore detached node style lookup errors
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns active host-page modal dialogs / overlay backdrops outside GCB UI
+ * (e.g. Gemini Web / AI Studio Angular Material rename, delete, or share dialogs).
+ */
+export function collectActiveHostModalOverlays(doc: Document): Element[] {
+  const candidates = Array.from(doc.querySelectorAll<Element>(HOST_MODAL_OVERLAY_SELECTOR));
+  if (candidates.length === 0) return [];
+  const active: Element[] = [];
+  for (const node of candidates) {
+    if (isOverlayNodeActive(node)) {
+      active.push(node);
+    }
+  }
+  return active;
+}
+
+export function hasActiveHostModalOverlay(doc: Document): boolean {
+  return collectActiveHostModalOverlays(doc).length > 0;
+}
+
+export function isInsideHostModalDialog(el: Element | null): boolean {
+  const dlg = el?.closest(HOST_MODAL_DIALOG_SELECTOR) ?? null;
+  return Boolean(dlg && !isInsideGcbUi(dlg));
+}
+
 export function isElementVisible(el: Element): boolean {
   if (isInsideGcbUi(el)) return false;
   if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') {
     return false;
   }
-  if (el.closest('[hidden], [aria-hidden="true"]')) {
-    return false;
+  const doc = el.ownerDocument;
+  let cachedOverlays: Element[] | null = null;
+  let ancestor: Element | null = el.parentElement;
+  while (ancestor) {
+    if (ancestor.hasAttribute('hidden')) {
+      return false;
+    }
+    if (ancestor.getAttribute('aria-hidden') === 'true') {
+      if (
+        ancestor.classList.contains('cdk-visually-hidden') ||
+        ancestor.classList.contains('sr-only') ||
+        ancestor.classList.contains('visually-hidden')
+      ) {
+        return false;
+      }
+      // Angular Material / WAI-ARIA modal dialogs (e.g. Gemini sidebar Rename dialog)
+      // set `aria-hidden="true"` on top-level background containers (such as `<chat-app>`)
+      // for screen-reader isolation while keeping the chat UI visually visible behind the dialog.
+      if (cachedOverlays === null) {
+        cachedOverlays = doc ? collectActiveHostModalOverlays(doc) : [];
+      }
+      const parent = ancestor.parentElement;
+      const isModalBackgroundHidden = Boolean(
+        parent &&
+          cachedOverlays.some(
+            (overlay) => !ancestor!.contains(overlay) && parent.contains(overlay),
+          ),
+      );
+      if (!isModalBackgroundHidden) {
+        return false;
+      }
+    }
+    ancestor = ancestor.parentElement;
   }
-  const view = el.ownerDocument?.defaultView;
+  const view = doc?.defaultView;
   if (view && typeof view.getComputedStyle === 'function') {
     try {
       let cur: Element | null = el;
       let depth = 0;
-      while (cur && depth < 12) {
+      while (cur && cur !== doc?.documentElement && depth < 32) {
         const style = view.getComputedStyle(cur);
         if (
           style.display === 'none' ||

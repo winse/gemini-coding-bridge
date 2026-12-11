@@ -224,6 +224,8 @@ export interface BridgeDashboardState {
      */
     isExternalConversation?: boolean;
   } | null;
+  /** Currently active tab ID in the focused browser window (may be a non-model page). */
+  browserActiveTabId?: number | null;
   inPageWorkbenchMode?: InPageWorkbenchMode;
   /** Google account whose durable history database backs this view (per-account sessions). */
   account?: AccountIdentity | null;

@@ -14,6 +14,7 @@ import {
   isElementVisible,
   isHiddenWithinTurn,
   isInsideGcbUi,
+  isInsideHostModalDialog,
   isInsideThoughts,
   PLATFORM_BLOCK_KEYWORDS,
   queryAllOrdered,
@@ -124,12 +125,13 @@ export function readConversationTranscript(
     doc,
     GEMINI_SELECTORS.stopButtons,
     (btn) =>
-      btn.getAttribute('data-gcb-role') === 'stop-button' ||
-      !btn.closest('model-response, [data-message-author-role="model"]'),
+      !isInsideHostModalDialog(btn) &&
+      (btn.getAttribute('data-gcb-role') === 'stop-button' ||
+        !btn.closest('model-response, [data-message-author-role="model"]')),
   );
   const generating = Boolean(
     (stopBtn && !stopBtn.disabled && stopBtn.getAttribute('aria-disabled') !== 'true') ||
-      queryFirstVisible(doc, GEMINI_SELECTORS.streamingIndicators) ||
+      queryFirstVisible(doc, GEMINI_SELECTORS.streamingIndicators, (el) => !isInsideHostModalDialog(el)) ||
       (lastAssistant &&
         (lastAssistant.getAttribute('data-streaming') === 'true' ||
           lastAssistant.getAttribute('aria-busy') === 'true')),
@@ -199,7 +201,11 @@ export function readConversationTranscript(
 }
 
 export function readComposerDraft(doc: Document): string {
-  const input = queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
+  const input = queryFirstVisible<HTMLElement>(
+    doc,
+    GEMINI_SELECTORS.composerInputs,
+    (el) => !isInsideHostModalDialog(el),
+  );
   if (!input) return '';
   if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
     return input.value.trim();
@@ -339,8 +345,9 @@ export function readDomSnapshot(
     doc,
     GEMINI_SELECTORS.stopButtons,
     (btn) =>
-      btn.getAttribute('data-gcb-role') === 'stop-button' ||
-      !btn.closest('model-response, [data-message-author-role="model"]'),
+      !isInsideHostModalDialog(btn) &&
+      (btn.getAttribute('data-gcb-role') === 'stop-button' ||
+        !btn.closest('model-response, [data-message-author-role="model"]')),
   );
   const stopGeneratingActive = Boolean(
     stopBtn && !stopBtn.disabled && stopBtn.getAttribute('aria-disabled') !== 'true',
@@ -359,7 +366,7 @@ export function readDomSnapshot(
         queryFirstVisible(lastAssistant, ['[aria-busy="true"]'], (el) => !isInsideThoughts(el))),
   );
   const busyIndicator = Boolean(
-    queryFirstVisible(doc, GEMINI_SELECTORS.streamingIndicators) ||
+    queryFirstVisible(doc, GEMINI_SELECTORS.streamingIndicators, (el) => !isInsideHostModalDialog(el)) ||
       (lastAssistant && lastAssistant.getAttribute('data-streaming') === 'true') ||
       assistantAriaBusy ||
       cloudToolBusy,
@@ -384,7 +391,11 @@ export function readDomSnapshot(
     }
   }
 
-  const composerEl = queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
+  const composerEl = queryFirstVisible<HTMLElement>(
+    doc,
+    GEMINI_SELECTORS.composerInputs,
+    (el) => !isInsideHostModalDialog(el),
+  );
   const composerReady = Boolean(composerEl);
   const draft = composerEl
     ? composerEl instanceof HTMLTextAreaElement || composerEl instanceof HTMLInputElement

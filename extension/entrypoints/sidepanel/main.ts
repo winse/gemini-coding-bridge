@@ -5,6 +5,7 @@ import {
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
 import { FileLockDecisionAction, ResolveFileLockResult } from '../../src/agent/file-lock';
+import { WebModelPlatform } from '../../src/storage/preferences';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import { mountSidePanelApp } from './ui';
 
@@ -37,6 +38,15 @@ function bootstrap(): void {
     },
     async openWorkbenchPage() {
       await sendUiAction({ channel: 'gcb:ui-action', action: 'openWorkbenchPage' });
+    },
+    async openTaskTab(tabId: number, platform?: WebModelPlatform) {
+      const r = await sendUiAction({
+        channel: 'gcb:ui-action',
+        action: 'focusGeminiTab',
+        tabId,
+        platform,
+      });
+      if (r.state) app.updateState(r.state);
     },
     async switchTask(task: LiveTaskSummary) {
       const r = await sendUiAction({

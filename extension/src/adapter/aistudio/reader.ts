@@ -14,6 +14,7 @@ import {
   isElementVisible,
   isHiddenWithinTurn,
   isInsideGcbUi,
+  isInsideHostModalDialog,
   isInsideThoughts,
   isScreenReaderHiddenWithinTurn,
   PLATFORM_BLOCK_KEYWORDS,
@@ -87,7 +88,7 @@ export function findAIStudioComposer(root: ParentNode): HTMLElement | null {
   for (const sel of AISTUDIO_SELECTORS.composerInputs) {
     const matches = root.querySelectorAll<HTMLElement>(sel);
     for (const el of matches) {
-      if (isInsideMonacoEditor(el)) {
+      if (isInsideMonacoEditor(el) || isInsideHostModalDialog(el)) {
         continue;
       }
       if (isElementVisible(el)) {
@@ -105,7 +106,7 @@ export function findVisibleAIStudioButton(
   for (const sel of selectors) {
     const matches = root.querySelectorAll<HTMLButtonElement>(sel);
     for (const btn of matches) {
-      if (isInsideMonacoEditor(btn)) continue;
+      if (isInsideMonacoEditor(btn) || isInsideHostModalDialog(btn)) continue;
       if (isElementVisible(btn)) {
         return btn;
       }
@@ -388,7 +389,7 @@ export function extractAIStudioAssistantGcbBlocks(el: HTMLElement, rawText: stri
 
 function isTurnShowingBusyIndicator(doc: Document, lastAssistant: HTMLElement | null): boolean {
   const docBusyNodes = Array.from(doc.querySelectorAll<HTMLElement>(AISTUDIO_BUSY_DOC_SELECTOR));
-  if (docBusyNodes.some((n) => !isInsideMonacoEditor(n) && isElementVisible(n))) {
+  if (docBusyNodes.some((n) => !isInsideMonacoEditor(n) && !isInsideHostModalDialog(n) && isElementVisible(n))) {
     return true;
   }
   if (!lastAssistant) {

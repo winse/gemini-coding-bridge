@@ -102,6 +102,16 @@ export default defineContentScript({
           navGuard.updateState({ active: false });
         } else {
           emitModelPickerIfChanged();
+          void adapter
+            .snapshot()
+            .then((snapshot) => {
+              const msg: ContentToBackgroundMessage = {
+                channel: 'gcb:adapter-event',
+                event: { type: 'snapshot', snapshot },
+              };
+              return chrome.runtime.sendMessage(msg);
+            })
+            .catch(() => {});
         }
       },
     });

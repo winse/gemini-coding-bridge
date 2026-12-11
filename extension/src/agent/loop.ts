@@ -533,6 +533,10 @@ export class AgentRuntime {
   private uiPanelConnected = true;
   private pauseRequested = false;
   private pausedByRouteSwitch = false;
+  private pausedByUser = false;
+  private stoppedByUser = false;
+  private pausedByUiDisconnect = false;
+  private liveReconcileInFlight = false;
   private lastCompletedTurnMissedEnvelope = false;
   private activeToolBatch = false;
   private activeSubagentWait = false;
@@ -815,6 +819,8 @@ export class AgentRuntime {
   ): Promise<void> {
     this.pauseRequested = true;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.clearAiTimer();
 
     if (this.approvalResolver) {
@@ -864,9 +870,15 @@ export class AgentRuntime {
   setUiPanelConnected(connected: boolean): void {
     this.uiPanelConnected = connected;
     if (!connected && this.current && !this.subagentContext) {
-      this.pauseRequested = true;
+      if (!this.pauseRequested) {
+        this.pausedByUiDisconnect = true;
+        this.pauseRequested = true;
+      }
       this.appendLog('info', 'Side Panel 已关闭：当前批准操作完成后将暂停发送下一轮');
       void this.persistAndEmit();
+    } else if (connected && this.pausedByUiDisconnect) {
+      this.pausedByUiDisconnect = false;
+      this.pauseRequested = false;
     }
   }
 
@@ -1002,6 +1014,9 @@ export class AgentRuntime {
     }
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.lastCompletedTurnMissedEnvelope = false;
     this.activeToolBatch = false;
     this.pendingFileLockBatch = null;
@@ -1196,6 +1211,9 @@ export class AgentRuntime {
 
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.stopRequested = false;
     this.consecutivePollErrors = 0;
     this.unsentDraftPollHits = 0;
@@ -1266,6 +1284,9 @@ export class AgentRuntime {
     this.resetAiRetryState(cp);
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.stopRequested = false;
     this.consecutivePollErrors = 0;
     this.ignoredPreEditSignatures.clear();
@@ -1890,6 +1911,9 @@ export class AgentRuntime {
       this.missingEnvelopeBudget.reset();
       this.pauseRequested = false;
       this.pausedByRouteSwitch = false;
+      this.pausedByUser = false;
+      this.stoppedByUser = false;
+      this.pausedByUiDisconnect = false;
       this.lastCompletedTurnMissedEnvelope = false;
       this.stopRequested = false;
       this.consecutivePollErrors = 0;
@@ -2041,6 +2065,9 @@ export class AgentRuntime {
     this.resetAiRetryState(cp);
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.stopRequested = false;
     this.consecutivePollErrors = 0;
     this.unsentDraftPollHits = 0;
@@ -2149,6 +2176,9 @@ export class AgentRuntime {
     this.pollCandidateSig = null;
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.lastCompletedTurnMissedEnvelope = false;
     this.activeToolBatch = false;
     this.pendingFileLockBatch = null;
@@ -2508,6 +2538,9 @@ export class AgentRuntime {
         cp.binding.route = preSnap.route;
         this.pauseRequested = false;
         this.pausedByRouteSwitch = false;
+        this.pausedByUser = false;
+        this.stoppedByUser = false;
+        this.pausedByUiDisconnect = false;
         this.consecutivePollErrors = 0;
         this.unsentDraftPollHits = 0;
         this.pollCandidateSig = null;
@@ -2553,6 +2586,9 @@ export class AgentRuntime {
       }
 
       this.pauseRequested = false;
+      this.pausedByUser = false;
+      this.stoppedByUser = false;
+      this.pausedByUiDisconnect = false;
       const wasNewConversation = cp.binding.conversationKey === 'conv:new';
       if (wasNewConversation) {
         this.awaitingInitialRouteUpgrade = true;
@@ -2683,6 +2719,9 @@ export class AgentRuntime {
       }
 
       this.pausedByRouteSwitch = false;
+      this.pausedByUser = false;
+      this.stoppedByUser = false;
+      this.pausedByUiDisconnect = false;
       this.consecutivePollErrors = 0;
       cp.round = targetRound;
       cp.requestId = targetRequestId;
@@ -2739,6 +2778,9 @@ export class AgentRuntime {
     }
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.stopRequested = false;
     this.consecutivePollErrors = 0;
     this.transientErrorPollHits = 0;
@@ -2849,6 +2891,9 @@ export class AgentRuntime {
     this.failureTracker.reset();
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.stopRequested = false;
 
     if (!(await this.ensureHostSessionBound(cp))) {
@@ -3115,6 +3160,8 @@ export class AgentRuntime {
   async pause(reason = '用户已暂停任务'): Promise<void> {
     this.pauseRequested = true;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = true;
+    this.pausedByUiDisconnect = false;
     this.clearAiTimer();
     if (this.current) {
       this.current.routeMismatchPaused = false;
@@ -3124,6 +3171,273 @@ export class AgentRuntime {
     } else if (this.current) {
       this.current.pauseReason = reason;
       await this.persistAndEmit();
+    }
+  }
+
+  private isWorkbenchRunningLocalCommands(cp: TaskCheckpoint): boolean {
+    return Boolean(
+      this.activeToolBatch ||
+        this.activeJobWait ||
+        this.activeSubagentWait ||
+        this.sendInFlight ||
+        this.approvalResolver ||
+        cp.pendingApproval ||
+        cp.pendingFileLock ||
+        cp.sendingOutbound ||
+        cp.state === 'EXECUTE' ||
+        cp.state === 'WAIT_JOBS' ||
+        cp.state === 'WAIT_SUBAGENTS' ||
+        cp.state === 'APPROVAL' ||
+        cp.state === 'CHECKPOINT' ||
+        cp.state === 'PARSE' ||
+        cp.state === 'BINDING' ||
+        cp.state === 'SEND_RESULT' ||
+        cp.state === 'STOPPING',
+    );
+  }
+
+  private isStaleRecoverableOutbound(cp: TaskCheckpoint): boolean {
+    const text = cp.pendingOutboundText;
+    if (!text) return false;
+    // Never silently discard real unsubmitted local tool results, job wakeups, or file-lock confirmations.
+    if (
+      text.includes('以下为本地工具执行结果（GCB/1') ||
+      text.includes('以下为本地工具执行结果(GCB/1') ||
+      text.includes('[后台异步作业/子代理完成事件通知]') ||
+      text.includes('[后台等待已唤醒]') ||
+      text.includes('[文件锁冲突处理确认]')
+    ) {
+      return false;
+    }
+    if (cp.pendingNextRound === null || cp.pendingNextRound === cp.round) {
+      return true;
+    }
+    return Boolean(
+      cp.driftPaused ||
+        text.includes('[协议自愈提醒') ||
+        text.includes('[格式提醒]') ||
+        text.includes('上一条回复中的 GCB/1 协议块缺失或格式无效'),
+    );
+  }
+
+  private syncLiveStreamingPreviewFromSnapshot(
+    cp: TaskCheckpoint,
+    snap: ConversationSnapshot,
+  ): void {
+    const pendingThought =
+      snap.pendingAssistantTurn && snap.generating
+        ? (snap.thinkingStatus ?? '').trim() || null
+        : null;
+    if (pendingThought) {
+      cp.streamingText = null;
+      cp.streamingThought = pendingThought;
+      cp.streamingInFence = false;
+      cp.streamingPreview = null;
+      return;
+    }
+    if (this.isStaleHistoricalSnapshot(snap, cp)) {
+      return;
+    }
+    const baseCount = cp.waitBaselineCount ?? 0;
+    const baseKey = cp.waitBaselineKey ?? null;
+    const hasNew =
+      this.hasMatchingGcbEnvelope(snap, cp) ||
+      snap.assistantTurnCount > baseCount ||
+      (snap.assistantMessageKey !== null &&
+        snap.assistantMessageKey !== baseKey &&
+        snap.assistantTurnCount >= Math.max(1, baseCount));
+    if (!hasNew) {
+      return;
+    }
+    const nextThought = (snap.thinkingStatus ?? '').trim() || null;
+    const hasContentOrFence = snap.text.length > 0 || Boolean(snap.streamingGcbBlock);
+    if (!hasContentOrFence && !nextThought) {
+      return;
+    }
+    const filtered = hasContentOrFence
+      ? filterStreamingGcbFence(snap.displayProse ?? snap.text)
+      : null;
+    const rawFrag = snap.streamingGcbRaw || filtered?.rawGcbFragment || '';
+    cp.streamingText = filtered?.visibleProse || null;
+    cp.streamingThought = nextThought;
+    cp.streamingInFence = Boolean(snap.streamingGcbBlock || filtered?.inGcbFence);
+    cp.streamingPreview = rawFrag ? (extractStreamingGcbPreview(rawFrag) ?? null) : null;
+  }
+
+  /**
+   * Reconciles a stopped (`PAUSED`) Workbench checkpoint against the live left-pane
+   * Gemini / AI Studio conversation state before applying follow-up logic:
+   * 1. First inspect the left conversation's live state (`generating` / `cloudToolBusy` / `nativeConfirmationPending`).
+   * 2. Verify the Workbench is NOT running local commands/tools and is itself in a stopped (`PAUSED`) state.
+   * 3. Sync conversation state from the left session, then combine with Workbench own state
+   *    (respecting explicit user Stop/Pause, `UNKNOWN_OUTCOME` audits, and real unsubmitted local tool results)
+   *    to seamlessly re-enter `WAIT_AI` and resume live streaming/polling when left Gemini is still running.
+   */
+  async reconcileWithLivePageSnapshot(
+    snap: ConversationSnapshot,
+    options?: {
+      platform?: WebModelPlatform;
+      tabId?: number;
+      source?: 'adapter_event' | 'dashboard_sync' | 'history_sync' | 'ui_reconnect';
+    },
+  ): Promise<boolean> {
+    if (this.subagentContext || this.liveReconcileInFlight) {
+      return false;
+    }
+    const cp = this.current;
+    if (!cp || isExternalNonWorkbenchCheckpoint(cp)) {
+      return false;
+    }
+    if (options?.platform && (cp.platform ?? 'gemini') !== options.platform) {
+      return false;
+    }
+
+    // Step 1: First inspect the left Gemini / AI Studio conversation state.
+    const leftRunning = Boolean(
+      snap.generating || snap.cloudToolBusy || snap.nativeConfirmationPending,
+    );
+    if (!leftRunning) {
+      return false;
+    }
+
+    // Step 2: Confirm the Workbench is NOT running local commands and is itself already stopped (`PAUSED`).
+    if (this.isWorkbenchRunningLocalCommands(cp) || cp.state !== 'PAUSED') {
+      return false;
+    }
+    if (this.stoppedByUser || this.pausedByUser) {
+      return false;
+    }
+    if ((cp.operations ?? []).some((op) => op.status === 'UNKNOWN')) {
+      return false;
+    }
+
+    this.liveReconcileInFlight = true;
+    try {
+      await this.tryLockInitialRouteUpgrade(snap);
+      if (this.current !== cp || cp.state !== 'PAUSED' || this.isWorkbenchRunningLocalCommands(cp)) {
+        return false;
+      }
+
+      const sameConversation =
+        cp.binding.conversationKey === 'conv:new'
+          ? snap.conversationKey === 'conv:new' && snap.documentId === cp.binding.documentId
+          : snap.conversationKey === cp.binding.conversationKey;
+      if (!sameConversation) {
+        return false;
+      }
+
+      // Step 3: Sync session state from left Gemini, then combine with Workbench own state.
+      let promotedPendingOutbound = false;
+      let clearedStalePendingOutbound = false;
+      if (cp.pendingOutboundText) {
+        const targetRound = cp.pendingNextRound ?? cp.round;
+        const targetRequestId = cp.pendingNextRequestId ?? cp.requestId;
+        const alreadySubmitted =
+          snap.draft.length === 0 &&
+          matchesGcbOutboundIdentity(snap.lastUserText, {
+            sessionId: cp.sessionId,
+            requestId: targetRequestId,
+            round: targetRound,
+          });
+        if (alreadySubmitted) {
+          cp.round = targetRound;
+          cp.requestId = targetRequestId;
+          cp.lastSubmittedOutboundText = cp.pendingOutboundText;
+          cp.pendingOutboundText = null;
+          cp.pendingNextRound = null;
+          cp.pendingNextRequestId = null;
+          promotedPendingOutbound = true;
+        } else if (this.isStaleRecoverableOutbound(cp)) {
+          cp.pendingOutboundText = null;
+          cp.pendingNextRound = null;
+          cp.pendingNextRequestId = null;
+          clearedStalePendingOutbound = true;
+        } else {
+          // Real unsubmitted local tool results or user follow-up must not be discarded.
+          return false;
+        }
+      }
+
+      if (
+        snap.conversationKey !== 'conv:new' &&
+        snap.documentId &&
+        snap.documentId !== cp.binding.documentId
+      ) {
+        cp.binding.documentId = snap.documentId;
+      }
+      if (snap.route) {
+        cp.binding.route = snap.route;
+      }
+      if (typeof options?.tabId === 'number') {
+        cp.binding.tabId = options.tabId;
+      }
+      const incomingTitle = snap.conversationTitle?.trim();
+      if (incomingTitle && !cp.title) {
+        cp.title = incomingTitle;
+      }
+
+      if (cp.driftPaused && cp.messages && cp.messages.length > 0) {
+        const lastMsg = cp.messages[cp.messages.length - 1];
+        if (
+          lastMsg &&
+          lastMsg.role === 'assistant' &&
+          lastMsg.round === cp.round &&
+          lastMsg.isDriftRecoveryProse === true
+        ) {
+          cp.messages.pop();
+        }
+      }
+
+      const currentSig = this.computeTurnSignature(snap);
+      if (
+        promotedPendingOutbound ||
+        clearedStalePendingOutbound ||
+        cp.driftPaused ||
+        cp.lastProcessedTurnSignature === currentSig
+      ) {
+        cp.lastProcessedTurnSignature = null;
+      }
+
+      if (this.isStaleHistoricalSnapshot(snap, cp)) {
+        cp.waitBaselineCount = snap.assistantTurnCount;
+        cp.waitBaselineKey = snap.assistantMessageKey;
+      }
+
+      this.pauseRequested = false;
+      this.pausedByRouteSwitch = false;
+      this.pausedByUiDisconnect = false;
+      this.consecutivePollErrors = 0;
+      this.transientErrorPollHits = 0;
+      this.unsentDraftPollHits = 0;
+      this.pollCandidateSig = null;
+      this.pollCandidateHits = 0;
+
+      cp.routeMismatchPaused = false;
+      cp.driftPaused = false;
+      cp.platformBlockedPaused = false;
+      cp.aiQuestion = null;
+      cp.sendingOutbound = false;
+      cp.pauseReason = null;
+      cp.nativeConfirmationPending = snap.nativeConfirmationPending ?? null;
+      this.resetAiRetryState(cp);
+
+      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      cp.state = 'WAIT_AI';
+      cp.phaseStartedAtMs = Date.now();
+      cp.currentActivity = snap.nativeConfirmationPending
+        ? `等待你在 ${platformLabel} 网页端确认云端连接器操作：${snap.nativeConfirmationPending}`
+        : `检测到左侧 ${platformLabel} 会话仍在运行中，已自动同步并继续监听第 ${cp.round} 轮回复...`;
+      this.clearStreamingPreview(cp);
+      this.syncLiveStreamingPreviewFromSnapshot(cp, snap);
+      this.appendLog(
+        'info',
+        `已同步左侧 ${platformLabel} 运行中状态 (${options?.source ?? 'sync'})，继续监听第 ${cp.round} 轮回复`,
+      );
+      await this.persistAndEmit();
+      this.armAiTimeout(snap);
+      return true;
+    } finally {
+      this.liveReconcileInFlight = false;
     }
   }
 
@@ -3182,10 +3496,15 @@ export class AgentRuntime {
     }
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
+    this.stopRequested = false;
     this.consecutivePollErrors = 0;
     this.transientErrorPollHits = 0;
     this.unsentDraftPollHits = 0;
     const wasTimeoutPaused = Boolean(cp.timeoutPaused);
+    const wasDriftPaused = Boolean(cp.driftPaused);
     cp.routeMismatchPaused = false;
     cp.driftPaused = false;
     cp.platformBlockedPaused = false;
@@ -3209,19 +3528,52 @@ export class AgentRuntime {
 
     if (cp.pendingOutboundText) {
       const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
-      const willAutoSend = cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
-      cp.state = 'SEND_RESULT';
-      cp.sendingOutbound = willAutoSend;
-      cp.phaseStartedAtMs = Date.now();
-      cp.currentActivity = willAutoSend
-        ? `正在自动发送待发内容至 ${platformLabel}...`
-        : `待发内容已就绪，等待确认发送至 ${platformLabel}`;
-      cp.pauseReason = willAutoSend ? null : `待你确认发送至 ${platformLabel}`;
-      await this.persistAndEmit();
-      if (willAutoSend) {
-        await this.confirmAndSendPending();
+      const targetRound = cp.pendingNextRound ?? cp.round;
+      const targetRequestId = cp.pendingNextRequestId ?? cp.requestId;
+      const alreadySubmitted =
+        snap.draft.length === 0 &&
+        matchesGcbOutboundIdentity(snap.lastUserText, {
+          sessionId: cp.sessionId,
+          requestId: targetRequestId,
+          round: targetRound,
+        });
+      const leftGenerating = Boolean(snap.generating || snap.cloudToolBusy);
+      if (alreadySubmitted) {
+        cp.round = targetRound;
+        cp.requestId = targetRequestId;
+        cp.lastSubmittedOutboundText = cp.pendingOutboundText;
+        cp.pendingOutboundText = null;
+        cp.pendingNextRound = null;
+        cp.pendingNextRequestId = null;
+        cp.lastProcessedTurnSignature = null;
+      } else if (leftGenerating && this.isStaleRecoverableOutbound(cp)) {
+        cp.pendingOutboundText = null;
+        cp.pendingNextRound = null;
+        cp.pendingNextRequestId = null;
+        cp.lastProcessedTurnSignature = null;
+      } else if (leftGenerating) {
+        cp.state = 'SEND_RESULT';
+        cp.sendingOutbound = false;
+        cp.phaseStartedAtMs = Date.now();
+        cp.pauseReason = `左侧 ${platformLabel} 正在生成回复，待生成完成后再发送待发结果`;
+        cp.currentActivity = cp.pauseReason;
+        await this.persistAndEmit();
+        return;
+      } else {
+        const willAutoSend = cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
+        cp.state = 'SEND_RESULT';
+        cp.sendingOutbound = willAutoSend;
+        cp.phaseStartedAtMs = Date.now();
+        cp.currentActivity = willAutoSend
+          ? `正在自动发送待发内容至 ${platformLabel}...`
+          : `待发内容已就绪，等待确认发送至 ${platformLabel}`;
+        cp.pauseReason = willAutoSend ? null : `待你确认发送至 ${platformLabel}`;
+        await this.persistAndEmit();
+        if (willAutoSend) {
+          await this.confirmAndSendPending();
+        }
+        return;
       }
-      return;
     }
 
     if (this.activeSubagentWait) {
@@ -3290,7 +3642,13 @@ export class AgentRuntime {
       cp.waitBaselineCount = snap.assistantTurnCount;
       cp.waitBaselineKey = snap.assistantMessageKey;
     }
+    if ((snap.generating || snap.cloudToolBusy) && (wasDriftPaused || cp.lastProcessedTurnSignature === this.computeTurnSignature(snap))) {
+      cp.lastProcessedTurnSignature = null;
+    }
     this.clearStreamingPreview(cp);
+    if (snap.generating || snap.cloudToolBusy) {
+      this.syncLiveStreamingPreviewFromSnapshot(cp, snap);
+    }
     cp.state = 'WAIT_AI';
     cp.phaseStartedAtMs = Date.now();
     cp.currentActivity = `继续监听第 ${cp.round} 轮回复...`;
@@ -3363,7 +3721,10 @@ export class AgentRuntime {
 
   async stop(): Promise<void> {
     this.stopRequested = true;
+    this.stoppedByUser = true;
     this.pauseRequested = true;
+    this.pausedByUser = false;
+    this.pausedByUiDisconnect = false;
     this.clearAiTimer();
 
     if (this.approvalResolver) {
@@ -3878,6 +4239,14 @@ export class AgentRuntime {
           event.snapshot.documentId === cp.binding.documentId
         ) {
           await this.resume({ deferImmediateTurnCheck: true });
+        } else if (
+          !this.subagentContext &&
+          cp.state === 'PAUSED' &&
+          (event.snapshot.generating ||
+            event.snapshot.cloudToolBusy ||
+            Boolean(event.snapshot.nativeConfirmationPending))
+        ) {
+          await this.reconcileWithLivePageSnapshot(event.snapshot, { source: 'adapter_event' });
         }
         return;
       }
@@ -3942,6 +4311,18 @@ export class AgentRuntime {
       await this.tryLockInitialRouteUpgrade(event.snapshot);
       this.maybeClearIgnoredPreEditSignatures(event.snapshot, cp);
       if (
+        !this.subagentContext &&
+        cp.state === 'PAUSED' &&
+        (event.snapshot.generating ||
+          event.snapshot.cloudToolBusy ||
+          Boolean(event.snapshot.nativeConfirmationPending))
+      ) {
+        const synced = await this.reconcileWithLivePageSnapshot(event.snapshot, {
+          source: 'adapter_event',
+        });
+        if (synced) return;
+      }
+      if (
         cp.nativeConfirmationPending &&
         !event.snapshot.nativeConfirmationPending &&
         event.snapshot.documentId === cp.binding.documentId &&
@@ -3954,6 +4335,17 @@ export class AgentRuntime {
     }
 
     if (event.type === 'turn_streaming') {
+      if (cp.state === 'PAUSED') {
+        if (
+          !this.subagentContext &&
+          (event.snapshot.generating ||
+            event.snapshot.cloudToolBusy ||
+            Boolean(event.snapshot.nativeConfirmationPending))
+        ) {
+          await this.reconcileWithLivePageSnapshot(event.snapshot, { source: 'adapter_event' });
+        }
+        return;
+      }
       if (cp.state !== 'WAIT_AI') return;
       await this.tryLockInitialRouteUpgrade(event.snapshot);
       if (
@@ -4150,7 +4542,45 @@ export class AgentRuntime {
           'protocol',
           `fence_tag_normalized：自动归一化围栏标签 (${driftDiag.originalFenceTag} -> gcb)，零轮次无损执行`,
         );
-      } else if (driftDiag.kind === 'recoverable_drift') {
+      }
+
+      // Before treating a non-envelope turn as protocol drift, plain text, or a pause condition,
+      // re-check the live left-pane Gemini / AI Studio session state so transient DOM glitches
+      // (such as opening a sidebar Rename dialog) never interrupt a still-running generation.
+      if (!env) {
+        const liveSnap = await this.adapter.snapshot().catch(() => null);
+        if (
+          this.current === cp &&
+          !this.stopRequested &&
+          !this.pauseRequested &&
+          liveSnap &&
+          liveSnap.documentId === cp.binding.documentId &&
+          (liveSnap.conversationKey === cp.binding.conversationKey ||
+            (cp.binding.conversationKey === 'conv:new' && liveSnap.conversationKey !== 'conv:new')) &&
+          (liveSnap.generating || liveSnap.cloudToolBusy || Boolean(liveSnap.nativeConfirmationPending))
+        ) {
+          await this.tryLockInitialRouteUpgrade(liveSnap);
+          cp.lastProcessedTurnSignature = null;
+          cp.nativeConfirmationPending = liveSnap.nativeConfirmationPending ?? null;
+          cp.state = 'WAIT_AI';
+          cp.phaseStartedAtMs = Date.now();
+          const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+          cp.currentActivity = liveSnap.nativeConfirmationPending
+            ? `等待你在 ${platformLabel} 网页端确认云端连接器操作：${liveSnap.nativeConfirmationPending}`
+            : `检测到左侧 ${platformLabel} 仍在生成第 ${cp.round} 轮回复，继续监听...`;
+          this.clearStreamingPreview(cp);
+          this.syncLiveStreamingPreviewFromSnapshot(cp, liveSnap);
+          this.appendLog(
+            'info',
+            `复检左侧 ${platformLabel} 会话仍在运行中，忽略提前结束信号并继续监听`,
+          );
+          await this.persistAndEmit();
+          this.armAiTimeout(liveSnap);
+          return;
+        }
+      }
+
+      if (!env && driftDiag.kind === 'recoverable_drift') {
         if (driftDiag.driftType === 'TYPE_F_MISSING_ENVELOPE') {
           const priorAssistantProse = getLastAssistantProse(cp);
           const preservedProse = stripRenderedGcbBlocks(baseProseSource, gcbCodeBlocks);
@@ -4613,6 +5043,9 @@ export class AgentRuntime {
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
+    if (this.needsHostRebind && !(await this.ensureHostSessionBound(cp))) {
+      return;
+    }
     this.activeToolBatch = true;
     try {
       await this.executeToolBatchInner(
@@ -5468,6 +5901,7 @@ export class AgentRuntime {
         subagentId: this.subagentContext?.subagentId,
       },
     );
+    this.activeToolBatch = false;
     await this.transitionToPaused(baseReason);
   }
 

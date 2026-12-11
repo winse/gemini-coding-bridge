@@ -1,6 +1,11 @@
 import { WebModelPlatform } from '../../storage/preferences';
 import { findAIStudioComposer, normalizeAIStudioPathname } from '../aistudio/reader';
-import { isElementVisible, isInsideGcbUi } from './dom';
+import {
+  hasActiveHostModalOverlay,
+  isElementVisible,
+  isInsideGcbUi,
+  isInsideHostModalDialog,
+} from './dom';
 import { GEMINI_SELECTORS } from '../gemini/selectors';
 
 /**
@@ -111,7 +116,7 @@ export function hasVisibleModelComposer(
   for (const sel of GEMINI_SELECTORS.composerInputs) {
     const matches = doc.querySelectorAll<HTMLElement>(sel);
     for (const el of matches) {
-      if (isInsideGcbUi(el)) continue;
+      if (isInsideGcbUi(el) || isInsideHostModalDialog(el)) continue;
       if (isElementVisible(el)) {
         return true;
       }
@@ -208,6 +213,14 @@ export function watchSupportedModelPage(
     // URL is allowed, but no visible composer right now.
     if (!supported) {
       // Never turn on before a composer actually exists.
+      composerMissingSinceMs = null;
+      clearGraceTimer();
+      return supported;
+    }
+
+    // Previously supported on a valid chat URL:
+    // Never collapse the workbench while a host modal overlay (e.g. Rename/Delete/Share dialog) is open.
+    if (hasActiveHostModalOverlay(doc)) {
       composerMissingSinceMs = null;
       clearGraceTimer();
       return supported;

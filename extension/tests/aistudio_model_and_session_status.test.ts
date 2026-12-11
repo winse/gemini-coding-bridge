@@ -176,6 +176,87 @@ describe('SidePanel session status semantic color styling', () => {
 
     root.remove();
   });
+
+  it('shows an Open button at the end of task controls only when viewing the panel from another browser tab', () => {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const openTaskTab = vi.fn(async () => undefined);
+    const actions: SidePanelActions = {
+      ...makeSidePanelActions(),
+      openTaskTab,
+    };
+    const app = mountSidePanelApp(root, actions);
+
+    const pausedCp: TaskCheckpoint = {
+      ...makeCheckpoint('conv:active'),
+      platform: 'gemini',
+      binding: {
+        tabId: 12,
+        documentId: 'doc-12',
+        conversationKey: 'conv:active',
+        workspaceId: 'ws-1',
+      },
+      state: 'PAUSED',
+      round: 10,
+      timeoutPaused: true,
+    };
+
+    // 1. On another browser tab (e.g. GitHub tab 99) -> show Open button as the last control
+    app.updateState(
+      makeDashboardState({
+        browserActiveTabId: 99,
+        activeTabGemini: {
+          tabId: 12,
+          platform: 'gemini',
+          conversationKey: 'conv:active',
+          documentId: 'doc-12',
+          generating: false,
+          hasDraft: false,
+        },
+        checkpoint: pausedCp,
+      }),
+    );
+    const openBtn = root.querySelector<HTMLButtonElement>('[data-testid="btn-open-task-tab"]');
+    expect(openBtn).not.toBeNull();
+    expect(openBtn!.textContent).toBe('打开 ↗');
+    const controlsParent = openBtn!.parentElement!;
+    const buttons = Array.from(controlsParent.querySelectorAll('button'));
+    expect(buttons[buttons.length - 1]).toBe(openBtn);
+    expect(buttons[buttons.length - 2]?.dataset.testid).toBe('btn-toggle-details');
+
+    openBtn!.click();
+    expect(openTaskTab).toHaveBeenCalledTimes(1);
+    expect(openTaskTab).toHaveBeenCalledWith(12, 'gemini');
+
+    // 2. When already on the task tab (tab 12) -> hide Open button
+    app.updateState(
+      makeDashboardState({
+        browserActiveTabId: 12,
+        activeTabGemini: {
+          tabId: 12,
+          platform: 'gemini',
+          conversationKey: 'conv:active',
+          documentId: 'doc-12',
+          generating: false,
+          hasDraft: false,
+        },
+        checkpoint: pausedCp,
+      }),
+    );
+    expect(root.querySelector('[data-testid="btn-open-task-tab"]')).toBeNull();
+
+    // 3. When no active task (IDLE) even on another tab -> hide Open button
+    app.updateState(
+      makeDashboardState({
+        browserActiveTabId: 99,
+        checkpoint: { ...pausedCp, state: 'IDLE' },
+      }),
+    );
+    expect(root.querySelector('[data-testid="btn-open-task-tab"]')).toBeNull();
+
+    root.remove();
+  });
 });
 
 describe('AI Studio Run settings model detection and read-only Workbench display', () => {

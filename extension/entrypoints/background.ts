@@ -1821,6 +1821,27 @@ export default defineBackground({
           slot.selectedWorkspaceId = synced.binding.workspaceId;
         }
 
+        // First inspect left Gemini/AI Studio live state: if the Workbench is not running local commands
+        // and is currently stopped (`PAUSED`) while the bound left conversation is still generating,
+        // synchronize session state and resume live listening before any further UI/recovery handling.
+        if (
+          synced &&
+          synced.state === 'PAUSED' &&
+          (snap.generating || snap.cloudToolBusy || Boolean(snap.nativeConfirmationPending))
+        ) {
+          const reconciled = await slot.runtime
+            .reconcileWithLivePageSnapshot(snap, {
+              platform: resolved.platform,
+              tabId: resolved.tabId,
+              source: 'history_sync',
+            })
+            .catch(() => false);
+          if (reconciled) {
+            recentSessionsDirty = true;
+            return slot.runtime.getCheckpoint();
+          }
+        }
+
         if (
           opts.retryIfEmpty &&
           isKnownWorkbenchConv &&
@@ -1999,6 +2020,26 @@ export default defineBackground({
       }
     });
 
+    function hasNonEmbeddedUiPorts(): boolean {
+      for (const port of uiPorts) {
+        if (!portHostTabs.has(port)) return true;
+      }
+      return false;
+    }
+
+    async function resolveFocusedBrowserTabId(): Promise<number | null> {
+      const focused = await chrome.tabs
+        .query({ active: true, lastFocusedWindow: true })
+        .catch(() => []);
+      const focusedId = focused.find((t) => typeof t.id === 'number')?.id;
+      if (typeof focusedId === 'number') return focusedId;
+      const current = await chrome.tabs
+        .query({ active: true, currentWindow: true })
+        .catch(() => []);
+      const currentId = current.find((t) => typeof t.id === 'number')?.id;
+      return typeof currentId === 'number' ? currentId : null;
+    }
+
     chrome.tabs.onActivated?.addListener((activeInfo) => {
       if (uiPorts.size === 0 || workerAdaptersByTabId.has(activeInfo.tabId)) {
         return;
@@ -2007,7 +2048,12 @@ export default defineBackground({
         .get(activeInfo.tabId)
         .then(async (tabInfo) => {
           const p = detectPlatformFromUrl(tabInfo?.url);
-          if (!p) return;
+          if (!p) {
+            if (hasNonEmbeddedUiPorts()) {
+              await broadcastDashboardState();
+            }
+            return;
+          }
           // Side Panel tracks whichever Gemini/AI Studio tab the user focuses — even while other tabs run!
           sidePanelFocusTabId = activeInfo.tabId;
           if (!sessionManager.isTabRunning(activeInfo.tabId)) {
@@ -2016,6 +2062,17 @@ export default defineBackground({
           await broadcastDashboardState();
         })
         .catch(() => undefined);
+    });
+
+    chrome.windows?.onFocusChanged?.addListener((windowId) => {
+      if (
+        windowId === chrome.windows.WINDOW_ID_NONE ||
+        uiPorts.size === 0 ||
+        !hasNonEmbeddedUiPorts()
+      ) {
+        return;
+      }
+      void broadcastDashboardState();
     });
 
     async function buildDashboardState(
@@ -2073,6 +2130,27 @@ export default defineBackground({
                   cp = ownerCp;
                   mirroredFromSibling = true;
                 }
+              }
+            }
+            if (
+              !mirroredFromSibling &&
+              slot &&
+              cp &&
+              cp.state === 'PAUSED' &&
+              (liveSnapshot.generating ||
+                liveSnapshot.cloudToolBusy ||
+                Boolean(liveSnapshot.nativeConfirmationPending))
+            ) {
+              const syncedRunning = await slot.runtime
+                .reconcileWithLivePageSnapshot(liveSnapshot, {
+                  platform: target.platform,
+                  tabId: target.tabId,
+                  source: 'dashboard_sync',
+                })
+                .catch(() => false);
+              if (syncedRunning) {
+                recentSessionsDirty = true;
+                cp = slot.runtime.getCheckpoint();
               }
             }
             activeTabGemini = {
@@ -2183,6 +2261,7 @@ export default defineBackground({
           : {}),
       };
 
+      const browserActiveTabId = await resolveFocusedBrowserTabId();
       const recentSessions = await getRecentSessionsCached(account?.accountKey);
       const activeTasks = sessionManager.listLiveTaskSummaries(account?.accountKey);
       if (target && liveSnapshot && activeTabGemini) {
@@ -2221,6 +2300,7 @@ export default defineBackground({
         mcpHub: mcpCatalog.getSnapshot(),
         mcpImportCandidates,
         activeTabGemini,
+        browserActiveTabId,
         inPageWorkbenchMode,
         account,
         checkpoint: cp,
@@ -2549,14 +2629,27 @@ export default defineBackground({
                   sendResponse({ ok: true, state: await stateFor(senderHostTab) });
                   break;
                 }
+                let focusedTarget: ModelTabRef | undefined;
                 if (typeof msg.tabId === 'number') {
-                  await activateTabAndWindow(msg.tabId);
-                } else {
+                  const existingTab = await chrome.tabs.get(msg.tabId).catch(() => null);
+                  if (existingTab && typeof existingTab.id === 'number') {
+                    await activateTabAndWindow(existingTab.id);
+                    const resolved = await resolveModelTabById(existingTab.id);
+                    if (resolved) {                      recordClientFocus(sender, resolved.tabId);
+                      focusedTarget = resolved;
+                    }
+                  }
+                }
+                if (!focusedTarget) {
                   const prefs = await loadPreferences();
                   const targetPlatform = msg.platform ?? prefs.preferredPlatform ?? 'gemini';
-                  await findOrCreatePlatformTab(targetPlatform, true);
+                  const found = await findOrCreatePlatformTab(targetPlatform, true);
+                  focusedTarget = { tabId: found.tabId, platform: targetPlatform };
+                  recordClientFocus(sender, found.tabId);
                 }
-                sendResponse({ ok: true, state: await stateFor() });
+                const nextState = await stateFor(focusedTarget);
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state: nextState });
                 break;
               }
               case 'failoverPlatform': {
