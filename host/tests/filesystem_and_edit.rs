@@ -127,7 +127,10 @@ async fn blocks_symlink_escape_binary_files_and_respects_gcbignore() {
     assert!(list_res.ok);
     let entries = list_res.result.unwrap()["entries"].as_array().unwrap().clone();
     let paths: Vec<&str> = entries.iter().map(|e| e["path"].as_str().unwrap()).collect();
-    assert!(paths.contains(&"src/app.ts"));
+    assert!(
+        paths.contains(&"src/app.ts"),
+        "expected src/app.ts in list_files entries, got: {paths:?}"
+    );
     assert!(!paths.iter().any(|p| p.contains("node_modules")));
     assert!(!paths.iter().any(|p| p.contains("ignored_dir")));
 

@@ -858,6 +858,7 @@ impl HostServer {
         .await?;
 
         if !applied.is_empty() {
+            self.inner.search_index.invalidate(&parent_root);
             let mut sessions = self.inner.sessions.write().unwrap();
             if let Some(parent_sess) = sessions.get_mut(&wt_rec.parent_session_id) {
                 for p in &applied {
@@ -1601,11 +1602,14 @@ impl HostServer {
                     .await
                 {
                     Ok(res_val) => {
+                        let running = res_val
+                            .get("running")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if !running {
+                            self.inner.search_index.invalidate(&root);
+                        }
                         if is_test_command_label(&spec.label) {
-                            let running = res_val
-                                .get("running")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
                             if !running {
                                 let code = res_val
                                     .get("exitCode")
@@ -1681,6 +1685,16 @@ impl HostServer {
 
         let running = res.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
         if !running {
+            if let Ok(root) = self
+                .inner
+                .workspaces
+                .read()
+                .unwrap()
+                .get_authorized(workspace_id)
+                .map(|w| w.root_path.clone())
+            {
+                self.inner.search_index.invalidate(&root);
+            }
             if let Some(code) = res.get("exitCode").and_then(|v| v.as_i64()) {
                 let cmd_label = res.get("command").and_then(|v| v.as_str()).unwrap_or("");
                 let mut sessions = self.inner.sessions.write().unwrap();
@@ -1816,6 +1830,9 @@ impl HostServer {
             .inner
             .snapshots
             .restore_checkpoint(session_id, checkpoint_id, &root)?;
+        if !restored.is_empty() {
+            self.inner.search_index.invalidate(&root);
+        }
         Ok(json!({ "ok": true, "restoredFiles": restored }))
     }
 

@@ -4,11 +4,18 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const INDEX_TTL_SECS: u64 = 30;
 const MAX_INDEXED_ENTRIES: usize = 40_000;
+/// Guard window for coarse filesystem mtime clocks (e.g. Windows NTFS ~15.6ms timer tick,
+/// Linux coarse jiffies). If a directory or ignore-file mtime falls within this window around
+/// the scan interval, a concurrent or same-tick write may not have advanced its mtime past
+/// the scan timestamp, so we treat the snapshot as racily clean and rebuild.
+const COARSE_MTIME_SAFETY_WINDOW: Duration = Duration::from_millis(50);
+const MAX_STALE_CHECK_DIRS: usize = 256;
 
 const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -36,13 +43,20 @@ pub struct IndexedEntry {
 pub struct WorkspaceIndex {
     pub entries: Vec<IndexedEntry>,
     pub built_at: Instant,
-    pub built_at_sys: std::time::SystemTime,
+    pub built_at_sys: SystemTime,
     pub frecency: HashMap<String, f64>,
+    built_finished_sys: SystemTime,
+    root_mtime: Option<SystemTime>,
+    ignore_mtimes: [Option<SystemTime>; 2],
+    dir_mtimes: Vec<(String, Option<SystemTime>)>,
+    seq: u64,
+    invalidated: bool,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceIndexManager {
     inner: Arc<RwLock<HashMap<PathBuf, WorkspaceIndex>>>,
+    next_seq: Arc<AtomicU64>,
 }
 
 fn should_skip_generated_dir(rel: &Path) -> bool {
@@ -112,9 +126,155 @@ fn collect_git_active_paths(canonical_root: &Path) -> HashSet<String> {
     active
 }
 
-fn build_workspace_index_parallel(canonical_root: &Path) -> Vec<IndexedEntry> {
+fn snapshot_ignore_mtimes(canonical_root: &Path) -> [Option<SystemTime>; 2] {
+    [
+        fs::metadata(canonical_root.join(".gcbignore"))
+            .and_then(|m| m.modified())
+            .ok(),
+        fs::metadata(canonical_root.join(".gitignore"))
+            .and_then(|m| m.modified())
+            .ok(),
+    ]
+}
+
+fn is_mtime_racy(mtime: SystemTime, started_sys: SystemTime, finished_sys: SystemTime) -> bool {
+    let lower_ok = match started_sys.checked_sub(COARSE_MTIME_SAFETY_WINDOW) {
+        Some(win_start) => mtime >= win_start,
+        None => true,
+    };
+    let upper_ok = match finished_sys.checked_add(COARSE_MTIME_SAFETY_WINDOW) {
+        Some(win_end) => mtime <= win_end,
+        None => true,
+    };
+    lower_ok && upper_ok
+}
+
+fn is_dir_stale(
+    dir_path: &Path,
+    recorded: Option<SystemTime>,
+    started_sys: SystemTime,
+    finished_sys: SystemTime,
+) -> bool {
+    let Ok(current) = fs::metadata(dir_path).and_then(|m| m.modified()) else {
+        return true;
+    };
+    if recorded != Some(current) {
+        return true;
+    }
+    is_mtime_racy(current, started_sys, finished_sys)
+}
+
+fn is_optional_file_stale(
+    path: &Path,
+    recorded: Option<SystemTime>,
+    started_sys: SystemTime,
+    finished_sys: SystemTime,
+) -> bool {
+    let current = fs::metadata(path).and_then(|m| m.modified()).ok();
+    if current != recorded {
+        return true;
+    }
+    match current {
+        Some(mt) => is_mtime_racy(mt, started_sys, finished_sys),
+        None => false,
+    }
+}
+
+fn is_index_fresh(idx: &WorkspaceIndex, canonical_root: &Path, target_dir: &Path) -> bool {
+    if idx.invalidated
+        || idx.entries.is_empty()
+        || idx.built_at.elapsed() >= Duration::from_secs(INDEX_TTL_SECS)
+    {
+        return false;
+    }
+
+    if is_dir_stale(
+        canonical_root,
+        idx.root_mtime,
+        idx.built_at_sys,
+        idx.built_finished_sys,
+    ) {
+        return false;
+    }
+
+    if is_optional_file_stale(
+        &canonical_root.join(".gcbignore"),
+        idx.ignore_mtimes[0],
+        idx.built_at_sys,
+        idx.built_finished_sys,
+    ) || is_optional_file_stale(
+        &canonical_root.join(".gitignore"),
+        idx.ignore_mtimes[1],
+        idx.built_at_sys,
+        idx.built_finished_sys,
+    ) {
+        return false;
+    }
+
+    let target_rel_prefix: Option<String> = if target_dir != canonical_root {
+        let Ok(rel) = target_dir.strip_prefix(canonical_root) else {
+            return false;
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        if norm.is_empty() {
+            None
+        } else {
+            let mut cur_rel = norm.as_str();
+            loop {
+                let recorded = idx
+                    .dir_mtimes
+                    .iter()
+                    .find(|(p, _)| p == cur_rel)
+                    .and_then(|(_, mt)| *mt);
+                if is_dir_stale(
+                    &canonical_root.join(cur_rel),
+                    recorded,
+                    idx.built_at_sys,
+                    idx.built_finished_sys,
+                ) {
+                    return false;
+                }
+                match cur_rel.rsplit_once('/') {
+                    Some((parent, _)) if !parent.is_empty() => cur_rel = parent,
+                    _ => break,
+                }
+            }
+            Some(format!("{norm}/"))
+        }
+    } else {
+        None
+    };
+
+    let mut checked = 0usize;
+    for (rel_dir, recorded_mt) in &idx.dir_mtimes {
+        if let Some(ref pref) = target_rel_prefix {
+            if !rel_dir.starts_with(pref) {
+                continue;
+            }
+        }
+        if is_dir_stale(
+            &canonical_root.join(rel_dir),
+            *recorded_mt,
+            idx.built_at_sys,
+            idx.built_finished_sys,
+        ) {
+            return false;
+        }
+        checked += 1;
+        if checked >= MAX_STALE_CHECK_DIRS {
+            break;
+        }
+    }
+
+    true
+}
+
+fn build_workspace_index_parallel(
+    canonical_root: &Path,
+) -> (Vec<IndexedEntry>, Vec<(String, Option<SystemTime>)>) {
     let git_active = Arc::new(collect_git_active_paths(canonical_root));
-    let collected: Arc<Mutex<Vec<IndexedEntry>>> = Arc::new(Mutex::new(Vec::with_capacity(512)));
+    let collected: Arc<Mutex<(Vec<IndexedEntry>, Vec<(String, Option<SystemTime>)>)>> =
+        Arc::new(Mutex::new((Vec::with_capacity(512), Vec::with_capacity(64))));
     let root_owned = canonical_root.to_path_buf();
 
     let mut builder = WalkBuilder::new(canonical_root);
@@ -175,19 +335,21 @@ fn build_workspace_index_parallel(canonical_root: &Path) -> Vec<IndexedEntry> {
             let lower_path = rel_norm.to_ascii_lowercase();
             let is_dir = meta.is_dir();
             let size = if meta.is_file() { meta.len() } else { 0 };
-            let mtime_ms = meta
-                .modified()
-                .ok()
+            let modified_sys = meta.modified().ok();
+            let mtime_ms = modified_sys
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let is_git_active = git_active.contains(&rel_norm);
 
             let mut guard = collected.lock().unwrap();
-            if guard.len() >= MAX_INDEXED_ENTRIES {
+            if guard.0.len() >= MAX_INDEXED_ENTRIES {
                 return ignore::WalkState::Quit;
             }
-            guard.push(IndexedEntry {
+            if is_dir {
+                guard.1.push((rel_norm.clone(), modified_sys));
+            }
+            guard.0.push(IndexedEntry {
                 relative_path: rel_norm,
                 lower_path,
                 is_dir,
@@ -199,11 +361,17 @@ fn build_workspace_index_parallel(canonical_root: &Path) -> Vec<IndexedEntry> {
         })
     });
 
-    let mut entries = Arc::try_unwrap(collected)
+    let (mut entries, mut dir_mtimes) = Arc::try_unwrap(collected)
         .map(|m| m.into_inner().unwrap())
         .unwrap_or_else(|arc| arc.lock().unwrap().clone());
     entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    entries
+    dir_mtimes.sort_by(|a, b| {
+        a.0.matches('/')
+            .count()
+            .cmp(&b.0.matches('/').count())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    (entries, dir_mtimes)
 }
 
 impl WorkspaceIndexManager {
@@ -211,22 +379,48 @@ impl WorkspaceIndexManager {
         Self::default()
     }
 
-    pub fn warm_workspace(&self, canonical_root: &Path) {
-        let entries = build_workspace_index_parallel(canonical_root);
+    fn build_and_store(&self, canonical_root: &Path) -> Option<WorkspaceIndex> {
+        let build_seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let started_at = Instant::now();
+        let started_sys = SystemTime::now();
+        let root_mtime = fs::metadata(canonical_root).and_then(|m| m.modified()).ok();
+        let ignore_mtimes = snapshot_ignore_mtimes(canonical_root);
+        let (entries, dir_mtimes) = build_workspace_index_parallel(canonical_root);
+        let finished_sys = SystemTime::now();
+
         let mut map = self.inner.write().unwrap();
+        if let Some(existing) = map.get(canonical_root) {
+            if existing.seq > build_seq {
+                // A newer build, invalidation, or write-through mutation landed while we walked.
+                return if existing.invalidated {
+                    None
+                } else {
+                    Some(existing.clone())
+                };
+            }
+        }
         let existing_frecency = map
             .get(canonical_root)
             .map(|idx| idx.frecency.clone())
             .unwrap_or_default();
-        map.insert(
-            canonical_root.to_path_buf(),
-            WorkspaceIndex {
-                entries,
-                built_at: Instant::now(),
-                built_at_sys: std::time::SystemTime::now(),
-                frecency: existing_frecency,
-            },
-        );
+        let fresh = WorkspaceIndex {
+            entries,
+            built_at: started_at,
+            built_at_sys: started_sys,
+            frecency: existing_frecency,
+            built_finished_sys: finished_sys,
+            root_mtime,
+            ignore_mtimes,
+            dir_mtimes,
+            seq: build_seq,
+            invalidated: false,
+        };
+        map.insert(canonical_root.to_path_buf(), fresh.clone());
+        Some(fresh)
+    }
+
+    pub fn warm_workspace(&self, canonical_root: &Path) {
+        let _ = self.build_and_store(canonical_root);
     }
 
     pub fn warm_workspace_async(&self, canonical_root: PathBuf) {
@@ -234,6 +428,32 @@ impl WorkspaceIndexManager {
         std::thread::spawn(move || {
             mgr.warm_workspace(&canonical_root);
         });
+    }
+
+    pub fn invalidate(&self, canonical_root: &Path) {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut map = self.inner.write().unwrap();
+        if let Some(idx) = map.get_mut(canonical_root) {
+            idx.seq = idx.seq.max(seq);
+            idx.invalidated = true;
+        } else {
+            let now_sys = SystemTime::now();
+            map.insert(
+                canonical_root.to_path_buf(),
+                WorkspaceIndex {
+                    entries: Vec::new(),
+                    built_at: Instant::now(),
+                    built_at_sys: now_sys,
+                    frecency: HashMap::new(),
+                    built_finished_sys: now_sys,
+                    root_mtime: None,
+                    ignore_mtimes: [None, None],
+                    dir_mtimes: Vec::new(),
+                    seq,
+                    invalidated: true,
+                },
+            );
+        }
     }
 
     pub fn get_or_build(&self, canonical_root: &Path) -> WorkspaceIndex {
@@ -244,49 +464,58 @@ impl WorkspaceIndexManager {
         {
             let map = self.inner.read().unwrap();
             if let Some(idx) = map.get(canonical_root) {
-                if !idx.entries.is_empty()
-                    && idx.built_at.elapsed() < Duration::from_secs(INDEX_TTL_SECS)
-                {
-                    let root_stale = fs::metadata(canonical_root)
-                        .and_then(|m| m.modified())
-                        .map(|t| t >= idx.built_at_sys)
-                        .unwrap_or(false);
-                    let target_stale = if target_dir != canonical_root {
-                        fs::metadata(target_dir)
-                            .and_then(|m| m.modified())
-                            .map(|t| t >= idx.built_at_sys)
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if !root_stale && !target_stale {
-                        return idx.clone();
-                    }
+                if is_index_fresh(idx, canonical_root, target_dir) {
+                    return idx.clone();
                 }
             }
         }
-        self.warm_workspace(canonical_root);
-        self.inner
+        if let Some(fresh) = self.build_and_store(canonical_root) {
+            return fresh;
+        }
+        if let Some(fresh) = self.build_and_store(canonical_root) {
+            return fresh;
+        }
+        let started_at = Instant::now();
+        let started_sys = SystemTime::now();
+        let root_mtime = fs::metadata(canonical_root).and_then(|m| m.modified()).ok();
+        let ignore_mtimes = snapshot_ignore_mtimes(canonical_root);
+        let (entries, dir_mtimes) = build_workspace_index_parallel(canonical_root);
+        let finished_sys = SystemTime::now();
+        let frecency = self
+            .inner
             .read()
             .unwrap()
             .get(canonical_root)
-            .cloned()
-            .unwrap_or_else(|| WorkspaceIndex {
-                entries: Vec::new(),
-                built_at: Instant::now(),
-                built_at_sys: std::time::SystemTime::now(),
-                frecency: HashMap::new(),
-            })
+            .map(|idx| idx.frecency.clone())
+            .unwrap_or_default();
+        WorkspaceIndex {
+            entries,
+            built_at: started_at,
+            built_at_sys: started_sys,
+            frecency,
+            built_finished_sys: finished_sys,
+            root_mtime,
+            ignore_mtimes,
+            dir_mtimes,
+            seq: 0,
+            invalidated: false,
+        }
     }
 
     /// Write-through update & frecency bump on read/edit/write.
     pub fn record_access(&self, canonical_root: &Path, rel_path: &str, boost: f64, mutated: bool) {
         let norm = rel_path.replace('\\', "/");
+        let new_seq = if mutated {
+            Some(self.next_seq.fetch_add(1, Ordering::SeqCst) + 1)
+        } else {
+            None
+        };
         let mut map = self.inner.write().unwrap();
         if let Some(idx) = map.get_mut(canonical_root) {
             let entry_score = idx.frecency.entry(norm.clone()).or_insert(0.0);
             *entry_score = (*entry_score + boost).min(20.0);
-            if mutated {
+            if let Some(seq) = new_seq {
+                idx.seq = idx.seq.max(seq);
                 let abs = canonical_root.join(&norm);
                 if let Ok(meta) = fs::metadata(&abs) {
                     let size = if meta.is_file() { meta.len() } else { 0 };
@@ -313,14 +542,53 @@ impl WorkspaceIndexManager {
                     }
                 }
             }
+        } else {
+            let mut frecency = HashMap::new();
+            frecency.insert(norm, boost.min(20.0));
+            let now_sys = SystemTime::now();
+            map.insert(
+                canonical_root.to_path_buf(),
+                WorkspaceIndex {
+                    entries: Vec::new(),
+                    built_at: Instant::now(),
+                    built_at_sys: now_sys,
+                    frecency,
+                    built_finished_sys: now_sys,
+                    root_mtime: None,
+                    ignore_mtimes: [None, None],
+                    dir_mtimes: Vec::new(),
+                    seq: new_seq.unwrap_or(0),
+                    invalidated: true,
+                },
+            );
         }
     }
 
     pub fn remove_path(&self, canonical_root: &Path, rel_path: &str) {
         let norm = rel_path.replace('\\', "/");
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut map = self.inner.write().unwrap();
         if let Some(idx) = map.get_mut(canonical_root) {
+            idx.seq = idx.seq.max(seq);
             idx.entries.retain(|e| e.relative_path != norm);
+            idx.dir_mtimes.retain(|(p, _)| p != &norm);
+        } else {
+            let now_sys = SystemTime::now();
+            map.insert(
+                canonical_root.to_path_buf(),
+                WorkspaceIndex {
+                    entries: Vec::new(),
+                    built_at: Instant::now(),
+                    built_at_sys: now_sys,
+                    frecency: HashMap::new(),
+                    built_finished_sys: now_sys,
+                    root_mtime: None,
+                    ignore_mtimes: [None, None],
+                    dir_mtimes: Vec::new(),
+                    seq,
+                    invalidated: true,
+                },
+            );
         }
     }
 }
@@ -514,4 +782,90 @@ pub fn fuzzy_subsequence_score(haystack_lower: &str, needle_lower: &str) -> Opti
     // Prefer shorter basename/paths when scores tie
     score -= (h.len() as i64) / 4;
     Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn async_warm_race_and_subdirectory_writes_never_hide_new_files() {
+        for _ in 0..40 {
+            let dir = TempDir::new().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let mgr = WorkspaceIndexManager::new();
+
+            // Simulate session.bind warming concurrently with rapid filesystem population
+            mgr.warm_workspace_async(root.clone());
+
+            fs::write(root.join(".gcbignore"), "ignored_dir/\n").unwrap();
+            fs::create_dir_all(root.join("ignored_dir")).unwrap();
+            fs::write(root.join("ignored_dir/skip.ts"), "export const x = 1;").unwrap();
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(root.join("src/app.ts"), "export const ok = true;\n").unwrap();
+
+            let idx = mgr.get_or_build(&root);
+            let paths: Vec<&str> = idx.entries.iter().map(|e| e.relative_path.as_str()).collect();
+            assert!(
+                paths.contains(&"src/app.ts"),
+                "expected src/app.ts in index, got {paths:?}"
+            );
+            assert!(!paths.iter().any(|p| p.contains("ignored_dir")));
+        }
+    }
+
+    #[test]
+    fn subdirectory_file_addition_and_gcbignore_edit_invalidate_cached_index() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/initial.ts"), "export const a = 1;\n").unwrap();
+
+        // Wait past the coarse mtime safety window so the first cached snapshot settles cleanly.
+        std::thread::sleep(Duration::from_millis(80));
+        let mgr = WorkspaceIndexManager::new();
+        let first = mgr.get_or_build(&root);
+        let first_seq = first.seq;
+        assert!(first.entries.iter().any(|e| e.relative_path == "src/initial.ts"));
+
+        // Steady-state lookup should hit the cached index without rebuilding.
+        let cached = mgr.get_or_build(&root);
+        assert_eq!(cached.seq, first_seq);
+
+        // Creating a file inside an existing subdirectory only updates `src/` mtime, not root mtime.
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(root.join("src/added.ts"), "export const b = 2;\n").unwrap();
+        let after_add = mgr.get_or_build(&root);
+        assert!(after_add.seq > first_seq);
+        assert!(after_add.entries.iter().any(|e| e.relative_path == "src/added.ts"));
+
+        // Wait past coarse window, then edit .gcbignore to ignore `src/added.ts`.
+        std::thread::sleep(Duration::from_millis(80));
+        let settled = mgr.get_or_build(&root);
+        let settled_seq = settled.seq;
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(root.join(".gcbignore"), "src/added.ts\n").unwrap();
+        let after_ignore = mgr.get_or_build(&root);
+        assert!(after_ignore.seq > settled_seq);
+        assert!(!after_ignore.entries.iter().any(|e| e.relative_path == "src/added.ts"));
+        assert!(after_ignore.entries.iter().any(|e| e.relative_path == "src/initial.ts"));
+    }
+
+    #[test]
+    fn invalidate_preserves_frecency_and_forces_rebuild() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+
+        std::thread::sleep(Duration::from_millis(80));
+        let mgr = WorkspaceIndexManager::new();
+        let first = mgr.get_or_build(&root);
+        mgr.record_access(&root, "main.rs", 3.0, false);
+        mgr.invalidate(&root);
+
+        let rebuilt = mgr.get_or_build(&root);
+        assert!(rebuilt.seq > first.seq);
+        assert_eq!(rebuilt.frecency.get("main.rs").copied(), Some(3.0));
+    }
 }
