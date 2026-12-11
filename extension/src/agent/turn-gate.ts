@@ -76,26 +76,88 @@ export function detectSameRoundPathDependency(calls: ToolCallItem[]): string | n
   return null;
 }
 
+export interface RoundExecutionPipeline {
+  /** Independent read-only calls that can run in parallel before any dependent mutations. */
+  initialParallelReads: ToolCallItem[];
+  /** Ordered sequence of mutations, commands, orchestration, and post-mutation dependent reads. */
+  sequentialCalls: ToolCallItem[];
+}
+
+/**
+ * V6 P1.3: Partition same-round calls into a safe parallel-read prefix + sequential pipeline,
+ * allowing patterns like `read_files + edit_files + run_command` or `edit_files + read_files`
+ * to execute cleanly within a single round instead of rejecting with INVALID_ARGS.
+ */
+export function partitionRoundExecutionPipeline(
+  calls: ToolCallItem[],
+  isReadOnly: (call: ToolCallItem) => boolean,
+): RoundExecutionPipeline {
+  const initialParallelReads: ToolCallItem[] = [];
+  const sequentialCalls: ToolCallItem[] = [];
+  const mutatedPaths = new Set<string>();
+  let sawShellMutation = false;
+
+  for (const call of calls) {
+    const paths = extractTargetPaths(call).map((p) => p.replace(/\\/g, '/'));
+    if (isReadOnly(call)) {
+      const dependsOnPriorMutation =
+        sawShellMutation || paths.some((p) => mutatedPaths.has(p));
+      if (dependsOnPriorMutation) {
+        sequentialCalls.push(call);
+      } else {
+        initialParallelReads.push(call);
+      }
+    } else {
+      sequentialCalls.push(call);
+      if (call.name === 'run_command' || call.name === 'start_job') {
+        sawShellMutation = true;
+      } else {
+        for (const p of paths) {
+          mutatedPaths.add(p);
+        }
+      }
+    }
+  }
+  return { initialParallelReads, sequentialCalls };
+}
+
+export interface BatchFailureEntry {
+  toolName: string;
+  code: string;
+  message: string;
+  argsDigest?: string;
+}
+
+const PATCH_CONFLICT_RETRY_THRESHOLD = 3;
+
 export class FailureRepeatTracker {
   private lastSignature: string | null = null;
   private count = 0;
 
   constructor(private readonly threshold = DEFAULT_MAX_IDENTICAL_FAILURES) {}
 
-  recordBatchFailures(failures: Array<{ toolName: string; code: string; message: string }>): boolean {
+  recordBatchFailures(failures: BatchFailureEntry[]): boolean {
     if (failures.length === 0) {
       this.lastSignature = null;
       this.count = 0;
       return false;
     }
-    const sig = failures.map((f) => `${f.toolName}:${f.code}:${f.message}`).join('|');
+    const sig = failures
+      .map((f) => `${f.toolName}:${f.code}:${f.argsDigest ?? ''}:${f.message}`)
+      .join('|');
     if (sig === this.lastSignature) {
       this.count += 1;
     } else {
       this.lastSignature = sig;
       this.count = 1;
     }
-    return this.count >= this.threshold;
+    const isRecoverablePatchOnly = failures.every(
+      (f) => f.code === 'PATCH_CONFLICT' || f.code === 'FILE_CHANGED',
+    );
+    const effectiveThreshold = isRecoverablePatchOnly
+      ? Math.max(this.threshold, PATCH_CONFLICT_RETRY_THRESHOLD)
+      : this.threshold;
+    return this.count >= effectiveThreshold;
   }
 
   reset(): void {

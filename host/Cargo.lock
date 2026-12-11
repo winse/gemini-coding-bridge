@@ -152,10 +152,12 @@ dependencies = [
 name = "gcb-host"
 version = "0.2.1"
 dependencies = [
+ "aho-corasick",
  "globset",
  "hex",
  "ignore",
  "libc",
+ "memchr",
  "regex",
  "serde",
  "serde_json",

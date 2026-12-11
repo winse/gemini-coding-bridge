@@ -126,6 +126,16 @@ export const SubagentTaskSpecSchema = z
 
 export type SubagentTaskSpec = z.infer<typeof SubagentTaskSpecSchema>;
 
+export const InlineVerifySpecSchema = z
+  .object({
+    program: z.string().min(1),
+    args: z.array(z.string()).optional(),
+    cwd: z.string().min(1).optional(),
+    timeoutMs: z.number().int().min(500).max(300_000).optional(),
+    rollbackOnFail: z.boolean().optional(),
+  })
+  .strict();
+
 export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
   project_info: z
     .object({
@@ -144,15 +154,21 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
   search: z
     .object({
       folder: z.string().min(1).max(160).optional(),
-      query: z.string().min(1).max(256),
+      query: z.string().min(1).max(256).optional(),
+      queries: z.array(z.string().min(1).max(256)).min(1).max(8).optional(),
       mode: z.enum(['literal', 'regex', 'name']).optional(),
+      caseSensitive: z.boolean().optional(),
       path: z.string().min(1).optional(),
       glob: z.string().optional(),
       contextLines: z.number().int().min(0).max(10).optional(),
       limit: z.number().int().min(1).max(500).optional(),
       cursor: z.string().optional(),
     })
-    .strict(),
+    .strict()
+    .refine(
+      (val) => Boolean(val.query || (val.queries && val.queries.length > 0)),
+      { message: 'Provide either query or queries (1..=8)' },
+    ),
   read_files: z
     .object({
       folder: z.string().min(1).max(160).optional(),
@@ -163,6 +179,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
               path: z.string().min(1),
               startLine: z.number().int().min(1).optional(),
               endLine: z.number().int().min(1).optional(),
+              outlineOnly: z.boolean().optional(),
             })
             .strict(),
         )
@@ -178,14 +195,30 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
           z
             .object({
               path: z.string().min(1),
-              oldText: z.string().min(1),
-              newText: z.string(),
-              expectedHash: z.string().min(1),
+              oldText: z.string().min(1).optional(),
+              newText: z.string().optional(),
+              expectedHash: z.string().min(1).optional(),
+              replaceAll: z.boolean().optional(),
+              occurrence: z.number().int().min(1).optional(),
+              startLine: z.number().int().min(1).optional(),
+              endLine: z.number().int().min(1).optional(),
+              renameTo: z.string().min(1).optional(),
             })
-            .strict(),
+            .strict()
+            .refine(
+              (e) =>
+                Boolean(e.renameTo) ||
+                (e.oldText !== undefined && e.newText !== undefined) ||
+                (e.startLine !== undefined && e.newText !== undefined && Boolean(e.expectedHash)),
+              {
+                message:
+                  'Each edit requires (oldText + newText), (startLine + newText + expectedHash), or renameTo',
+              },
+            ),
         )
         .min(1)
         .max(MAX_EDIT_FILES_BATCH),
+      verify: InlineVerifySpecSchema.optional(),
     })
     .strict(),
   write_file: z
@@ -194,6 +227,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
       path: z.string().min(1),
       content: z.string(),
       expectedHash: z.string().min(1).optional(),
+      verify: InlineVerifySpecSchema.optional(),
     })
     .strict(),
   run_command: z
@@ -206,6 +240,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
       cwd: z.string().min(1).optional(),
       timeoutMs: z.number().int().min(500).max(3_600_000).optional(),
       waitMs: z.number().int().min(100).max(60_000).optional(),
+      backgroundOnTimeout: z.boolean().optional(),
     })
     .strict()
     .refine(

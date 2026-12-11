@@ -41,13 +41,13 @@ export const TOOL_SIGNATURES: Record<BuiltinToolName, string> = {
   project_info: '- project_info({}) -> 项目语言与顶层摘要（args 须传 {}）',
   list_files: '- list_files({path?, depth?, limit?, cursor?}) -> 默认 depth=3、limit=500（最大 2000）',
   search:
-    '- search({query, mode?:"literal"|"regex"|"name", path?, glob?, contextLines?, limit?, cursor?}) -> 支持 path 或 glob 限定目录，contextLines(0-10) 可直接带出上下文减少二次读文件',
+    '- search({query? | queries?:string[1..8], mode?:"literal"|"regex"|"name", caseSensitive?, path?, glob?, contextLines?, limit?, cursor?}) -> 常驻索引毫秒级检索，支持多词批量 queries、Smart-Case 与定义行优先排序；零命中自动提供大小写变体与模糊路径 fallback',
   read_files:
-    '- read_files({files:[{path, startLine?, endLine?}]}) -> 单次最多 12 个文件（单文件默认整读上限 96 KiB，无需按百行切片；仅超大文件续读或精确定位时传 startLine/endLine），返回内容与 hash',
+    '- read_files({files:[{path, startLine?, endLine?, outlineOnly?}]}) -> 单次最多 12 个文件（单文件默认整读上限 96 KiB；大文件探路可传 outlineOnly:true 仅提取符号大纲），返回内容与 hash',
   edit_files:
-    '- edit_files({edits:[{path, oldText, newText, expectedHash}]}) -> 单次最多 16 处修改（支持同文件多段按序修改与跨文件批量修改）；oldText须唯一精确匹配；expectedHash须原样复用最近一次read_files返回的hash',
+    '- edit_files({edits:[{path, oldText?, newText?, expectedHash?, replaceAll?, occurrence?, startLine?, endLine?, renameTo?}], verify?:{program, args?, cwd?, timeoutMs?, rollbackOnFail?}}) -> 单次最多 16 处修改；支持缩进自适应三级匹配、expectedHash可选（纯行号替换时expectedHash须原样复用最近一次read_files返回的hash）、replaceAll/occurrence、renameTo 及内联 verify+失败自动回滚',
   write_file:
-    '- write_file({path, content, expectedHash?}) -> 新建文件可省expectedHash；覆盖已有文件须传read_files返回的expectedHash',
+    '- write_file({path, content, expectedHash?, verify?}) -> 新建文件可省expectedHash；覆盖已有文件须传read_files返回的expectedHash；支持内联 verify',
   run_command:
     '- run_command({program, args?, cwd?, timeoutMs?, waitMs?}) 或 ({shell:"powershell"|"cmd", script}) -> 默认同步等待 25s，超时自动无缝转后台并在完成后推送通知（日常构建/测试首选）',
   start_job:

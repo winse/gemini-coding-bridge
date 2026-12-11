@@ -80,10 +80,11 @@ import {
   DEFAULT_MAX_AI_TIMEOUT_RETRIES,
   DEFAULT_MAX_ROUNDS,
   DEFAULT_MAX_SEND_RETRIES,
-  detectSameRoundPathDependency,
+  BatchFailureEntry,
   FailureRepeatTracker,
   formatRoundLabel,
   hasRoundLimit,
+  partitionRoundExecutionPipeline,
   READ_ONLY_CONCURRENCY,
 } from './turn-gate';
 import {
@@ -4513,21 +4514,7 @@ export class AgentRuntime {
       }
     }
 
-    const depConflict = detectSameRoundPathDependency(env.calls);
-    if (depConflict) {
-      const conflictResults: ToolResultItem[] = env.calls.map((c) => ({
-        id: c.id,
-        ok: false,
-        error: {
-          code: 'INVALID_ARGS',
-          message: depConflict,
-          retryable: true,
-        },
-      }));
-      await this.stageNextRoundResults(conflictResults, '同轮读写依赖冲突，已要求拆轮');
-      return;
-    }
-
+    // V6 P1.3: Same-round read/write/command dependencies are executed sequentially via partitionRoundExecutionPipeline
     await this.executeToolBatch(env.calls, assistantMessageKey, cleanProse);
   }
 
@@ -4572,9 +4559,17 @@ export class AgentRuntime {
     for (const prev of resumeBatch?.state.completedResults ?? []) {
       resultsById.set(prev.id, prev);
     }
-    const failuresForGate: Array<{ toolName: string; code: string; message: string }> = [
+    const failuresForGate: BatchFailureEntry[] = [
       ...(resumeBatch?.state.failuresForGate ?? []),
     ];
+    const safeArgsDigest = (args: Record<string, unknown>): string => {
+      try {
+        const s = JSON.stringify(args);
+        return s.length > 240 ? s.slice(0, 240) : s;
+      } catch {
+        return '';
+      }
+    };
     const spawnedGroups: Array<{ mode: 'parallel' | 'chain'; ids: string[] }> = [
       ...(resumeBatch?.state.spawnedGroups ?? []),
     ];
@@ -4591,8 +4586,9 @@ export class AgentRuntime {
       }
       return false;
     };
-    const readCalls = calls.filter((c) => isReadOnlyCall(c) && !resultsById.has(c.id));
-    const sequentialCalls = calls.filter((c) => !isReadOnlyCall(c));
+    const pipeline = partitionRoundExecutionPipeline(calls, isReadOnlyCall);
+    const readCalls = pipeline.initialParallelReads.filter((c) => !resultsById.has(c.id));
+    const sequentialCalls = pipeline.sequentialCalls;
     const nextPendingSeq = sequentialCalls.find((c) => !resultsById.has(c.id));
 
     const isPureReadBatch = readCalls.length > 0 && sequentialCalls.length === 0;
@@ -4639,6 +4635,7 @@ export class AgentRuntime {
               toolName: call.name,
               code: item.error.code,
               message: item.error.message,
+              argsDigest: safeArgsDigest(call.args),
             });
           }
         }),
@@ -4650,11 +4647,58 @@ export class AgentRuntime {
       }
     }
 
-    // 2. Run orchestration, mutating, and job-control calls sequentially in declared order
+    // 2. Run orchestration, mutating, dependent-read, and job-control calls sequentially in declared order
+    let priorFileMutationFailed = false;
     for (let seqIdx = 0; seqIdx < sequentialCalls.length; seqIdx++) {
       const call = sequentialCalls[seqIdx]!;
       if (resultsById.has(call.id)) continue;
       if (this.stopRequested) return;
+
+      // V6 P1.3: Post-mutation dependent read-only calls run in declared sequential order
+      if (isReadOnlyCall(call)) {
+        const readOpId = computeOperationId(cp.sessionId, cp.round, assistantMessageKey, call.id);
+        const readTracked: TrackedOperation = {
+          operationId: readOpId,
+          callId: call.id,
+          toolName: call.name,
+          status: 'IN_FLIGHT',
+          summary: `${call.name}`,
+        };
+        cp.operations.push(readTracked);
+        const item = await this.invokeSingleCall(call, readOpId, undefined);
+        readTracked.status = item.ok ? 'SUCCEEDED' : 'FAILED';
+        readTracked.result = compactTrackedResult(item);
+        resultsById.set(call.id, item);
+        if (item.ok) {
+          if (call.name === 'read_files' && Array.isArray((item.data as { files?: unknown[] })?.files)) {
+            readCount += ((item.data as { files: unknown[] }).files).length;
+          } else {
+            readCount += 1;
+          }
+        } else if (item.error) {
+          failuresForGate.push({
+            toolName: call.name,
+            code: item.error.code,
+            message: item.error.message,
+            argsDigest: safeArgsDigest(call.args),
+          });
+        }
+        continue;
+      }
+
+      // V6 P1.3: Skip dependent shell commands if an earlier file edit/write in the same round failed
+      if (priorFileMutationFailed && (call.name === 'run_command' || call.name === 'start_job')) {
+        resultsById.set(call.id, {
+          id: call.id,
+          ok: false,
+          error: {
+            code: 'INVALID_ARGS',
+            message: 'SKIPPED_DUE_TO_PRIOR_FAILURE: 同轮前置文件修改失败，已跳过后续命令执行',
+            retryable: true,
+          },
+        });
+        continue;
+      }
 
       // V3 Subagent Orchestration Virtual Tools
       if (ORCHESTRATION_TOOLS.has(call.name)) {
@@ -4803,10 +4847,14 @@ export class AgentRuntime {
             return;
           }
           resultsById.set(call.id, { id: call.id, ok: false, error: rpcErr });
+          if (call.name === 'edit_files' || call.name === 'write_file') {
+            priorFileMutationFailed = true;
+          }
           failuresForGate.push({
             toolName: call.name,
             code: rpcErr.code,
             message: rpcErr.message,
+            argsDigest: safeArgsDigest(call.args),
           });
           this.appendLog('error', `预览失败 (${call.name})：${rpcErr.message}`);
           continue;
@@ -5084,10 +5132,14 @@ export class AgentRuntime {
           );
           return;
         }
+        if (call.name === 'edit_files' || call.name === 'write_file') {
+          priorFileMutationFailed = true;
+        }
         failuresForGate.push({
           toolName: call.name,
           code: resultItem.error.code,
           message: resultItem.error.message,
+          argsDigest: safeArgsDigest(call.args),
         });
       }
 
@@ -5405,7 +5457,7 @@ export class AgentRuntime {
       editCount: number;
       cmdCount: number;
       subCount: number;
-      failuresForGate: Array<{ toolName: string; code: string; message: string }>;
+      failuresForGate: BatchFailureEntry[];
       bypassFailurePause?: boolean;
       outboundHeader?: string;
     },

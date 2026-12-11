@@ -1,8 +1,14 @@
 use crate::error::{ErrorCode, HostError, HostResult};
 use crate::filesystem::compute_sha256_prefixed;
+use crate::filesystem::index::{
+    compute_smart_case, fuzzy_subsequence_score, generate_case_variants, is_definition_line,
+    score_search_match, WorkspaceIndexManager,
+};
 use crate::filesystem::safe_path::{resolve_workspace_path, verify_opened_regular_file};
 use crate::policy::{contains_secret_material, is_sensitive_relative_path};
+use aho_corasick::AhoCorasickBuilder;
 use globset::{Glob, GlobMatcher};
+use memchr::memmem;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::{json, Value};
@@ -392,6 +398,90 @@ pub fn collect_workspace_bootstrap(canonical_root: &Path, project_name: &str) ->
     })
 }
 
+
+pub fn execute_list_files_with_index(
+    canonical_root: &Path,
+    args: &Value,
+    index_mgr: Option<&WorkspaceIndexManager>,
+) -> HostResult<Value> {
+    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+    let depth = args
+        .get("depth")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3)
+        .clamp(1, 12) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_LIST_LIMIT as u64)
+        .clamp(1, MAX_LIST_LIMIT as u64) as usize;
+    let offset = args
+        .get("cursor")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let resolved = resolve_workspace_path(canonical_root, raw_path, true, false, true)?;
+    if !resolved.absolute.exists() || !resolved.absolute.is_dir() {
+        return Err(HostError::invalid_path(format!(
+            "Directory '{}' does not exist",
+            resolved.relative
+        )));
+    }
+    let explicitly_listing_gcb = resolved.relative.starts_with(".gcb");
+    if let (Some(mgr), false) = (index_mgr, explicitly_listing_gcb) {
+        let idx = mgr.get_or_build_for_dir(canonical_root, &resolved.absolute);
+        let prefix = if resolved.relative == "." || resolved.relative.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", resolved.relative.trim_end_matches('/'))
+        };
+        let mut all_items = Vec::new();
+        for entry in &idx.entries {
+            let sub = if prefix.is_empty() {
+                entry.relative_path.as_str()
+            } else if let Some(rest) = entry.relative_path.strip_prefix(&prefix) {
+                rest
+            } else {
+                continue;
+            };
+            if sub.is_empty() {
+                continue;
+            }
+            let rel_depth = sub.split('/').count();
+            if rel_depth > depth {
+                continue;
+            }
+            all_items.push(json!({
+                "path": entry.relative_path,
+                "kind": if entry.is_dir { "dir" } else { "file" },
+                "size": entry.size
+            }));
+        }
+        let total = all_items.len();
+        let slice_end = (offset + limit).min(total);
+        let page = if offset < total {
+            all_items[offset..slice_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let truncated = slice_end < total;
+        let next_cursor = if truncated {
+            Some(slice_end.to_string())
+        } else {
+            None
+        };
+        return Ok(json!({
+            "path": resolved.relative,
+            "entries": page,
+            "total": total,
+            "truncated": truncated,
+            "nextCursor": next_cursor
+        }));
+    }
+    execute_list_files(canonical_root, args)
+}
+
 pub fn execute_list_files(canonical_root: &Path, args: &Value) -> HostResult<Value> {
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let depth = args
@@ -480,16 +570,47 @@ pub fn execute_list_files(canonical_root: &Path, args: &Value) -> HostResult<Val
 }
 
 pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> {
-    let query = args
-        .get("query")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| HostError::invalid_args("search requires non-empty 'query'"))?;
-    if query.len() > 256 {
-        return Err(HostError::invalid_args(
-            "search query exceeds maximum length of 256 characters",
-        ));
+    execute_search_with_index(canonical_root, args, None)
+}
+
+pub fn execute_search_with_index(
+    canonical_root: &Path,
+    args: &Value,
+    index_mgr: Option<&WorkspaceIndexManager>,
+) -> HostResult<Value> {
+    let mut queries: Vec<String> = Vec::new();
+    if let Some(arr) = args.get("queries").and_then(|v| v.as_array()) {
+        for q in arr {
+            if let Some(s) = q.as_str().filter(|s| !s.is_empty()) {
+                if s.len() > 256 {
+                    return Err(HostError::invalid_args(
+                        "search query exceeds maximum length of 256 characters",
+                    ));
+                }
+                queries.push(s.to_string());
+            }
+        }
+        if queries.is_empty() || queries.len() > 8 {
+            return Err(HostError::invalid_args(
+                "search 'queries' must contain 1..=8 non-empty strings",
+            ));
+        }
+    } else {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HostError::invalid_args("search requires non-empty 'query' or 'queries'"))?;
+        if query.len() > 256 {
+            return Err(HostError::invalid_args(
+                "search query exceeds maximum length of 256 characters",
+            ));
+        }
+        queries.push(query.to_string());
     }
+
+    let is_multi_query = args.get("queries").is_some();
+    let primary_query = queries[0].as_str();
 
     let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("literal");
     if !matches!(mode, "literal" | "regex" | "name") {
@@ -497,6 +618,17 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
             "search 'mode' must be 'literal', 'regex', or 'name'",
         ));
     }
+
+    let explicit_case = args.get("caseSensitive").and_then(|v| v.as_bool());
+    let case_sensitive = if mode == "literal" {
+        if is_multi_query {
+            explicit_case.unwrap_or_else(|| queries.iter().any(|q| q.chars().any(|c| c.is_uppercase())))
+        } else {
+            compute_smart_case(primary_query, explicit_case)
+        }
+    } else {
+        explicit_case.unwrap_or(true)
+    };
 
     let limit = args
         .get("limit")
@@ -520,20 +652,26 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (scan_start, path_targets_gcb, single_target_file) = if let Some(p) = raw_path_str {
-        let resolved = resolve_workspace_path(canonical_root, p, true, false, true)?;
-        if !resolved.absolute.exists() {
-            return Err(HostError::invalid_path(format!(
-                "Search path '{}' does not exist",
-                resolved.relative
-            )));
-        }
-        let targets_gcb = resolved.relative.starts_with(".gcb");
-        let is_file = resolved.absolute.is_file();
-        (resolved.absolute, targets_gcb, is_file)
-    } else {
-        (canonical_root.to_path_buf(), false, false)
-    };
+    let (scan_start, rel_prefix_filter, path_targets_gcb, single_target_file) =
+        if let Some(p) = raw_path_str {
+            let resolved = resolve_workspace_path(canonical_root, p, true, false, true)?;
+            if !resolved.absolute.exists() {
+                return Err(HostError::invalid_path(format!(
+                    "Search path '{}' does not exist",
+                    resolved.relative
+                )));
+            }
+            let targets_gcb = resolved.relative.starts_with(".gcb");
+            let is_file = resolved.absolute.is_file();
+            let prefix = if resolved.relative == "." || resolved.relative.is_empty() {
+                None
+            } else {
+                Some(resolved.relative.clone())
+            };
+            (resolved.absolute, prefix, targets_gcb, is_file)
+        } else {
+            (canonical_root.to_path_buf(), None, false, false)
+        };
 
     let raw_glob_str = args
         .get("glob")
@@ -555,7 +693,8 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
 
     let compiled_regex = if mode == "regex" {
         Some(
-            RegexBuilder::new(query)
+            RegexBuilder::new(primary_query)
+                .case_insensitive(!case_sensitive)
                 .size_limit(1 << 20)
                 .dfa_size_limit(1 << 20)
                 .build()
@@ -565,32 +704,147 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         None
     };
 
-    let query_lower = if mode == "name" {
-        Some(query.to_lowercase())
+    let ac_literal = if mode == "literal" && (is_multi_query || !case_sensitive) {
+        Some(
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(!case_sensitive)
+                .build(&queries)
+                .map_err(|e| HostError::invalid_args(format!("Failed building search automaton: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let simd_finder = if mode == "literal" && !is_multi_query && case_sensitive {
+        Some(memmem::Finder::new(primary_query.as_bytes()))
     } else {
         None
     };
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut matches = Vec::new();
-    let mut scanned_files: usize = 0;
-    let mut truncated = false;
-    let target_collect = offset + limit + 1;
 
-    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    // Gather candidate files (prefer warm in-memory WorkspaceIndex for sub-2ms lookup!)
+    struct CandidateFile {
+        abs_path: PathBuf,
+        rel_norm: String,
+        lower_path: String,
+        size: u64,
+        git_active: bool,
+        frecency: f64,
+    }
+
+    let mut candidates: Vec<CandidateFile> = Vec::new();
     if single_target_file {
-        candidate_paths.push(scan_start);
+        if let Ok(rel) = scan_start.strip_prefix(canonical_root) {
+            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if !is_sensitive_relative_path(rel) && (allow_gcb || !rel.starts_with(".gcb")) {
+                if let Ok(meta) = fs::symlink_metadata(&scan_start) {
+                    if meta.is_file() {
+                        candidates.push(CandidateFile {
+                            abs_path: scan_start.clone(),
+                            lower_path: rel_norm.to_ascii_lowercase(),
+                            rel_norm,
+                            size: meta.len(),
+                            git_active: false,
+                            frecency: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+    } else if let (Some(mgr), false) = (index_mgr, allow_gcb) {
+        let idx = mgr.get_or_build_for_dir(canonical_root, &scan_start);
+        let dir_prefix = rel_prefix_filter
+            .as_deref()
+            .map(|p| format!("{}/", p.trim_end_matches('/')));
+        for entry in &idx.entries {
+            if entry.is_dir {
+                continue;
+            }
+            if let Some(ref pref) = dir_prefix {
+                if !entry.relative_path.starts_with(pref) {
+                    continue;
+                }
+            }
+            if let Some(ref gm) = glob_matcher {
+                if !gm.is_match(&entry.relative_path) {
+                    continue;
+                }
+            }
+            let frec = idx.frecency.get(&entry.relative_path).copied().unwrap_or(0.0);
+            candidates.push(CandidateFile {
+                abs_path: canonical_root.join(&entry.relative_path),
+                rel_norm: entry.relative_path.clone(),
+                lower_path: entry.lower_path.clone(),
+                size: entry.size,
+                git_active: entry.git_active,
+                frecency: frec,
+            });
+        }
     } else {
         let walker = build_workspace_walker(canonical_root, &scan_start, None);
         for entry in walker.flatten() {
             if Instant::now() > deadline {
                 return Err(HostError::timeout("Search timed out scanning workspace"));
             }
-            candidate_paths.push(entry.into_path());
+            let entry_path = entry.into_path();
+            let Ok(rel) = entry_path.strip_prefix(canonical_root) else {
+                continue;
+            };
+            if rel.as_os_str().is_empty() || is_sensitive_relative_path(rel) {
+                continue;
+            }
+            if !allow_gcb && rel.starts_with(".gcb") {
+                continue;
+            }
+            let rel_norm = rel.to_string_lossy().replace('\\', "/");
+            if let Some(ref gm) = glob_matcher {
+                if !gm.is_match(&rel_norm) {
+                    continue;
+                }
+            }
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if let Ok(resolved) = fs::canonicalize(&entry_path) {
+                    if !resolved.starts_with(canonical_root) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            candidates.push(CandidateFile {
+                abs_path: entry_path,
+                lower_path: rel_norm.to_ascii_lowercase(),
+                rel_norm,
+                size: meta.len(),
+                git_active: false,
+                frecency: 0.0,
+            });
         }
     }
 
-    for entry_path in candidate_paths {
+    struct ScoredMatch {
+        score: i64,
+        path: String,
+        line: usize,
+        query_idx: usize,
+        value: Value,
+    }
+
+    let mut scored_matches: Vec<ScoredMatch> = Vec::new();
+    let mut scanned_files: usize = 0;
+    let mut truncated = false;
+    // Collect a generous ranking pool so top definitions are never starved by early alphabetical imports
+    let collect_cap = (offset + limit + 1).max(300).min(1500);
+
+    let queries_lower: Vec<String> = queries.iter().map(|q| q.to_ascii_lowercase()).collect();
+
+    for cand in &candidates {
         if Instant::now() > deadline {
             return Err(HostError::timeout("Search timed out scanning workspace"));
         }
@@ -598,61 +852,38 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
             truncated = true;
             break;
         }
-        let Ok(rel) = entry_path.strip_prefix(canonical_root) else {
-            continue;
-        };
-        if rel.as_os_str().is_empty() || is_sensitive_relative_path(rel) {
-            continue;
-        }
-        if !allow_gcb && rel.starts_with(".gcb") {
-            continue;
-        }
-        let rel_norm = rel.to_string_lossy().replace('\\', "/");
-        if let Some(ref gm) = glob_matcher {
-            if !gm.is_match(&rel_norm) {
-                continue;
-            }
-        }
-
-        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            if let Ok(resolved) = fs::canonicalize(&entry_path) {
-                if !resolved.starts_with(canonical_root) {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-        }
-        if !meta.is_file() {
-            continue;
-        }
-
         scanned_files += 1;
+
         if mode == "name" {
-            if rel_norm
-                .to_lowercase()
-                .contains(query_lower.as_deref().unwrap_or(""))
-            {
-                matches.push(json!({
-                    "path": rel_norm,
-                    "line": 1,
-                    "snippet": rel_norm
-                }));
-                if matches.len() >= target_collect {
-                    truncated = true;
-                    break;
+            for (qi, ql) in queries_lower.iter().enumerate() {
+                if cand.lower_path.contains(ql.as_str()) {
+                    let score = score_search_match(false, cand.git_active, cand.frecency, &cand.rel_norm)
+                        + if cand.lower_path.ends_with(ql.as_str()) { 200 } else { 0 };
+                    scored_matches.push(ScoredMatch {
+                        score,
+                        path: cand.rel_norm.clone(),
+                        line: 1,
+                        query_idx: qi,
+                        value: json!({
+                            "path": cand.rel_norm,
+                            "line": 1,
+                            "snippet": cand.rel_norm,
+                            "query": queries[qi]
+                        }),
+                    });
                 }
+            }
+            if scored_matches.len() >= collect_cap {
+                truncated = true;
+                break;
             }
             continue;
         }
 
-        if meta.len() > MAX_RAW_SEARCHABLE_FILE_BYTES {
+        if cand.size > MAX_RAW_SEARCHABLE_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = fs::read(&entry_path) else {
+        let Ok(bytes) = fs::read(&cand.abs_path) else {
             continue;
         };
         if bytes.contains(&0) {
@@ -662,11 +893,16 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
             continue;
         };
 
-        // Fast prefilter before running full secret regex sweep: identical security guarantee
-        // because no match can be emitted from a secret-bearing file, while skipping non-matching
-        // files ~20-50x faster.
         let file_matches = match mode {
-            "literal" => content.contains(query),
+            "literal" => {
+                if let Some(ref finder) = simd_finder {
+                    finder.find(content.as_bytes()).is_some()
+                } else if let Some(ref ac) = ac_literal {
+                    ac.is_match(content)
+                } else {
+                    false
+                }
+            }
             "regex" => compiled_regex
                 .as_ref()
                 .map(|r| r.is_match(content))
@@ -676,7 +912,6 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
         if !file_matches {
             continue;
         }
-
         if contains_secret_material(content).is_some() {
             continue;
         }
@@ -687,18 +922,49 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
             .collect();
 
         for (idx, line) in lines.iter().enumerate() {
-            let matched = match mode {
-                "literal" => line.contains(query),
-                "regex" => compiled_regex.as_ref().map(|r| r.is_match(line)).unwrap_or(false),
-                _ => false,
-            };
-            if matched {
-                let snippet: String = line.trim().chars().take(300).collect();
+            let mut matched_q_indices: Vec<usize> = Vec::new();
+            match mode {
+                "literal" => {
+                    if let Some(ref finder) = simd_finder {
+                        if finder.find(line.as_bytes()).is_some() {
+                            matched_q_indices.push(0);
+                        }
+                    } else if let Some(ref ac) = ac_literal {
+                        for mat in ac.find_iter(line) {
+                            let pid = mat.pattern().as_usize();
+                            if !matched_q_indices.contains(&pid) {
+                                matched_q_indices.push(pid);
+                            }
+                        }
+                    }
+                }
+                "regex" => {
+                    if compiled_regex.as_ref().map(|r| r.is_match(line)).unwrap_or(false) {
+                        matched_q_indices.push(0);
+                    }
+                }
+                _ => {}
+            }
+
+            if matched_q_indices.is_empty() {
+                continue;
+            }
+            let is_def = is_definition_line(line);
+            let score = score_search_match(is_def, cand.git_active, cand.frecency, &cand.rel_norm);
+            let snippet: String = line.trim().chars().take(300).collect();
+
+            for qi in matched_q_indices {
                 let mut item = json!({
-                    "path": rel_norm,
+                    "path": cand.rel_norm,
                     "line": idx + 1,
                     "snippet": snippet
                 });
+                if is_multi_query {
+                    item["query"] = json!(queries[qi]);
+                }
+                if is_def {
+                    item["isDefinition"] = json!(true);
+                }
                 if context_lines > 0 {
                     let ctx_start = idx.saturating_sub(context_lines);
                     let ctx_end = (idx + context_lines).min(lines.len().saturating_sub(1));
@@ -708,40 +974,158 @@ pub fn execute_search(canonical_root: &Path, args: &Value) -> HostResult<Value> 
                             format!("{}: {}", i + 1, clipped)
                         })
                         .collect();
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("context".to_string(), json!(ctx));
-                    }
+                    item["context"] = json!(ctx);
                 }
-                matches.push(item);
-                if matches.len() >= target_collect {
+                scored_matches.push(ScoredMatch {
+                    score,
+                    path: cand.rel_norm.clone(),
+                    line: idx + 1,
+                    query_idx: qi,
+                    value: item,
+                });
+                if scored_matches.len() >= collect_cap {
                     truncated = true;
                     break;
                 }
             }
+            if scored_matches.len() >= collect_cap {
+                break;
+            }
         }
-        if matches.len() >= target_collect {
+        if scored_matches.len() >= collect_cap {
             break;
         }
     }
 
-    let has_more = matches.len() > offset + limit || truncated;
-    let slice_end = (offset + limit).min(matches.len());
-    let page = if offset < matches.len() {
-        matches[offset..slice_end].to_vec()
+    // FFF-grade ranking: highest score first, deterministic path/line tie-break
+    scored_matches.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+
+    // Zero-hit smart fallback (camelCase/snake_case/kebab-case variants + fuzzy path subsequence)
+    let mut fallback_matches: Vec<Value> = Vec::new();
+    let mut fallback_kind: Option<&'static str> = None;
+    if scored_matches.is_empty() && mode != "regex" {
+        let mut variants: Vec<String> = Vec::new();
+        for q in &queries {
+            for v in generate_case_variants(q) {
+                if !variants.contains(&v) {
+                    variants.push(v);
+                }
+            }
+        }
+        if mode == "literal" && !variants.is_empty() {
+            if let Ok(ac_var) = AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(&variants)
+            {
+                for cand in candidates.iter().take(4000) {
+                    if cand.size > MAX_RAW_SEARCHABLE_FILE_BYTES {
+                        continue;
+                    }
+                    let Ok(bytes) = fs::read(&cand.abs_path) else {
+                        continue;
+                    };
+                    if bytes.contains(&0) {
+                        continue;
+                    }
+                    let Ok(content) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    if !ac_var.is_match(content) || contains_secret_material(content).is_some() {
+                        continue;
+                    }
+                    for (idx, raw_line) in content.split('\n').enumerate() {
+                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        if let Some(m) = ac_var.find(line) {
+                            let snippet: String = line.trim().chars().take(240).collect();
+                            fallback_matches.push(json!({
+                                "path": cand.rel_norm,
+                                "line": idx + 1,
+                                "snippet": snippet,
+                                "matchedVariant": variants[m.pattern().as_usize()],
+                                "fallback": "smart_fuzzy"
+                            }));
+                            if fallback_matches.len() >= 15 {
+                                break;
+                            }
+                        }
+                    }
+                    if fallback_matches.len() >= 15 {
+                        break;
+                    }
+                }
+            }
+        }
+        if fallback_matches.is_empty() {
+            let needle_lower = primary_query.to_ascii_lowercase();
+            let mut fuzzy_paths: Vec<(i64, &CandidateFile)> = candidates
+                .iter()
+                .filter_map(|c| {
+                    fuzzy_subsequence_score(&c.lower_path, &needle_lower).map(|sc| {
+                        (
+                            sc + score_search_match(false, c.git_active, c.frecency, &c.rel_norm) / 10,
+                            c,
+                        )
+                    })
+                })
+                .collect();
+            fuzzy_paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel_norm.cmp(&b.1.rel_norm)));
+            for (_, cand) in fuzzy_paths.into_iter().take(12) {
+                fallback_matches.push(json!({
+                    "path": cand.rel_norm,
+                    "line": 1,
+                    "snippet": cand.rel_norm,
+                    "fallback": "smart_fuzzy"
+                }));
+            }
+        }
+        if !fallback_matches.is_empty() {
+            fallback_kind = Some("smart_fuzzy");
+        }
+    }
+
+    let has_more = scored_matches.len() > offset + limit || truncated;
+    let slice_end = (offset + limit).min(scored_matches.len());
+    let page: Vec<Value> = if offset < scored_matches.len() {
+        scored_matches[offset..slice_end]
+            .iter()
+            .map(|m| m.value.clone())
+            .collect()
     } else {
         Vec::new()
     };
-    let next_cursor = if matches.len() > offset + limit {
+    let next_cursor = if scored_matches.len() > offset + limit {
         Some((offset + limit).to_string())
     } else {
         None
     };
 
-    Ok(json!({
+    let mut resp = json!({
         "matches": page,
         "truncated": has_more,
         "nextCursor": next_cursor
-    }))
+    });
+    if is_multi_query {
+        let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
+        for q in &queries {
+            grouped.insert(q.clone(), Vec::new());
+        }
+        for m in scored_matches.iter().take(limit) {
+            if let Some(bucket) = grouped.get_mut(&queries[m.query_idx]) {
+                bucket.push(m.value.clone());
+            }
+        }
+        resp["queryResults"] = json!(grouped);
+    }
+    if let Some(kind) = fallback_kind {
+        resp["fallback"] = json!(kind);
+        resp["fallbackMatches"] = json!(fallback_matches);
+    }
+    Ok(resp)
 }
 
 struct CachedReadFile {
@@ -899,6 +1283,7 @@ enum PreparedReadEntry {
         cache_key: PathBuf,
         start_line: usize,
         requested_end_line: Option<usize>,
+        outline_only: bool,
         demand_bytes: usize,
     },
     Failed {
@@ -942,6 +1327,10 @@ pub fn execute_read_files(canonical_root: &Path, args: &Value) -> HostResult<Val
             .get("endLine")
             .and_then(|v| v.as_u64())
             .map(|n| n.max(start_line as u64) as usize);
+        let outline_only = item
+            .get("outlineOnly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let cache_key = if let Some(existing_key) = path_key_cache.get(raw_path) {
             existing_key.clone()
@@ -998,7 +1387,8 @@ pub fn execute_read_files(canonical_root: &Path, args: &Value) -> HostResult<Val
             cache_key,
             start_line,
             requested_end_line,
-            demand_bytes,
+            outline_only,
+            demand_bytes: if outline_only { 3072 } else { demand_bytes },
         });
     }
 
@@ -1042,10 +1432,61 @@ pub fn execute_read_files(canonical_root: &Path, args: &Value) -> HostResult<Val
                 cache_key,
                 start_line,
                 requested_end_line,
+                outline_only,
                 ..
             } => {
                 let cached = &file_cache[&cache_key];
                 let total_lines = cached.total_lines;
+                if outline_only {
+                    let mut outline_lines: Vec<String> = Vec::new();
+                    let mut used = 0usize;
+                    let mut outline_truncated = false;
+                    for (idx, raw_line) in cached.text.split('\n').enumerate() {
+                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        let trimmed = line.trim();
+                        if trimmed.is_empty()
+                            || trimmed.starts_with("//")
+                            || (trimmed.starts_with('#') && !cached.relative.ends_with(".md"))
+                        {
+                            continue;
+                        }
+                        let is_heading = cached.relative.ends_with(".md") && trimmed.starts_with('#');
+                        let indent = line.len() - line.trim_start().len();
+                        let is_method_sig = indent <= 4
+                            && (trimmed.starts_with("async ")
+                                || trimmed.starts_with("public ")
+                                || trimmed.starts_with("private ")
+                                || trimmed.starts_with("protected ")
+                                || trimmed.starts_with("static "))
+                            && trimmed.contains('(')
+                            && !trimmed.starts_with("if ")
+                            && !trimmed.starts_with("for ")
+                            && !trimmed.starts_with("while ");
+                        if is_definition_line(line) || is_heading || is_method_sig {
+                            let clipped: String = trimmed.chars().take(120).collect();
+                            let entry_line = format!("L{}: {}", idx + 1, clipped);
+                            if used + entry_line.len() + 1 > 3072 {
+                                outline_truncated = true;
+                                break;
+                            }
+                            used += entry_line.len() + 1;
+                            outline_lines.push(entry_line);
+                        }
+                    }
+                    results.push(json!({
+                        "path": cached.relative,
+                        "ok": true,
+                        "outlineOnly": true,
+                        "encoding": cached.encoding,
+                        "lineEnding": cached.line_ending,
+                        "hash": cached.full_hash,
+                        "totalLines": total_lines,
+                        "symbolCount": outline_lines.len(),
+                        "truncated": outline_truncated,
+                        "text": outline_lines.join("\n")
+                    }));
+                    continue;
+                }
                 let lines: Vec<&str> = cached
                     .text
                     .split('\n')

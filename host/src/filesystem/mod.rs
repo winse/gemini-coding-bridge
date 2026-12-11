@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod index;
 pub mod read;
 pub mod safe_path;
 

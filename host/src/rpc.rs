@@ -1,9 +1,12 @@
 use crate::error::{HostError, HostResult};
 use crate::filesystem::compute_sha256_prefixed;
-use crate::filesystem::edit::{commit_prepared_edits, prepare_edit_files, prepare_write_file};
+use crate::filesystem::edit::{
+    commit_prepared_edits, prepare_edit_files, prepare_write_file, rollback_prepared_edits,
+};
+use crate::filesystem::index::WorkspaceIndexManager;
 use crate::filesystem::read::{
-    collect_workspace_bootstrap, execute_list_files, execute_project_info, execute_read_files,
-    execute_search,
+    collect_workspace_bootstrap, execute_list_files_with_index, execute_project_info,
+    execute_read_files, execute_search_with_index,
 };
 use crate::filesystem::safe_path::resolve_workspace_path;
 use crate::history::AccountHistoryStore;
@@ -60,6 +63,7 @@ struct HostInner {
     jobs: JobManager,
     mcp: McpHubManager,
     output_filter: OutputFilterManager,
+    search_index: WorkspaceIndexManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
     started_at_ms: u64,
 }
@@ -90,6 +94,7 @@ impl HostServer {
                 jobs: JobManager::new(),
                 mcp,
                 output_filter,
+                search_index: WorkspaceIndexManager::new(),
                 sessions: RwLock::new(HashMap::new()),
                 started_at_ms: now_ms(),
             }),
@@ -531,6 +536,7 @@ impl HostServer {
             "session": session,
             "projectName": project_name
         });
+        self.inner.search_index.warm_workspace_async(canonical_root.clone());
         if include_bootstrap {
             out["bootstrap"] = collect_workspace_bootstrap(&canonical_root, &project_name);
         }
@@ -1065,11 +1071,24 @@ impl HostServer {
                 let root_owned = root.clone();
                 let project_owned = project_name.clone();
                 let args_owned = args.clone();
+                let index_mgr = self.inner.search_index.clone();
                 tokio::task::spawn_blocking(move || match tool_owned.as_str() {
                     "project_info" => execute_project_info(&root_owned, &project_owned),
-                    "list_files" => execute_list_files(&root_owned, &args_owned),
-                    "search" => execute_search(&root_owned, &args_owned),
-                    "read_files" => execute_read_files(&root_owned, &args_owned),
+                    "list_files" => execute_list_files_with_index(&root_owned, &args_owned, Some(&index_mgr)),
+                    "search" => execute_search_with_index(&root_owned, &args_owned, Some(&index_mgr)),
+                    "read_files" => {
+                        let res = execute_read_files(&root_owned, &args_owned)?;
+                        if let Some(files) = res.get("files").and_then(|v| v.as_array()) {
+                            for f in files {
+                                if f.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                    if let Some(p) = f.get("path").and_then(|v| v.as_str()) {
+                                        index_mgr.record_access(&root_owned, p, 1.0, false);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(res)
+                    }
                     _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_owned}'"))),
                 })
                 .await
@@ -1187,10 +1206,29 @@ impl HostServer {
                     (vec![single], prev)
                 };
 
-                let rel_paths: Vec<String> = prepared_edits
-                    .iter()
-                    .map(|e| e.relative_path.clone())
-                    .collect();
+                let verify_spec_and_rollback = if let Some(v_obj) = args.get("verify") {
+                    let v_spec =
+                        parse_and_validate_command(&root, v_obj, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
+                    let rollback_on_fail = v_obj
+                        .get("rollbackOnFail")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    Some((v_spec, rollback_on_fail))
+                } else {
+                    None
+                };
+
+                let mut rel_paths: Vec<String> = Vec::with_capacity(prepared_edits.len());
+                for e in &prepared_edits {
+                    if !rel_paths.contains(&e.relative_path) {
+                        rel_paths.push(e.relative_path.clone());
+                    }
+                    if let Some(ref dest) = e.rename_to {
+                        if !rel_paths.contains(dest) {
+                            rel_paths.push(dest.clone());
+                        }
+                    }
+                }
 
                 // Preserve Ask-mode PERMISSION_DENIED and missing-token APPROVAL_REQUIRED ordering,
                 // while checking path leases before consuming a single-use approval token.
@@ -1247,25 +1285,124 @@ impl HostServer {
                 );
 
                 match commit_prepared_edits(&root, &prepared_edits) {
-                    Ok((res_val, after_hashes)) => {
+                    Ok((mut res_val, after_hashes)) => {
+                        // Write-through search index update
+                        for pe in &prepared_edits {
+                            if let Some(ref dest) = pe.rename_to {
+                                if dest != &pe.relative_path {
+                                    self.inner.search_index.remove_path(&root, &pe.relative_path);
+                                }
+                                self.inner.search_index.record_access(&root, dest, 2.5, true);
+                            } else {
+                                self.inner
+                                    .search_index
+                                    .record_access(&root, &pe.relative_path, 2.5, true);
+                            }
+                        }
+
+                        let mut final_test_status = "pending_retest".to_string();
+                        let mut rolled_back = false;
+
+                        if let Some((verify_spec, rollback_on_fail)) = verify_spec_and_rollback {
+                            let filter_opts = JobFilterOptions {
+                                operation_id: Some(format!("{operation_id}:verify")),
+                                enable_builtin_compactor: self
+                                    .inner
+                                    .output_filter
+                                    .builtin_compactor_enabled(),
+                                rtk_binary: self.inner.output_filter.active_rtk_binary(),
+                            };
+                            match self
+                                .inner
+                                .jobs
+                                .launch_job(
+                                    session_id,
+                                    workspace_id,
+                                    &root,
+                                    verify_spec,
+                                    true,
+                                    filter_opts,
+                                )
+                                .await
+                            {
+                                Ok(verify_res) => {
+                                    let exit_code =
+                                        verify_res.get("exitCode").and_then(|v| v.as_i64());
+                                    let passed = exit_code == Some(0);
+                                    let mut verify_obj = verify_res;
+                                    verify_obj["passed"] = json!(passed);
+                                    res_val["verify"] = verify_obj;
+                                    if passed {
+                                        final_test_status = "passed".to_string();
+                                    } else {
+                                        final_test_status = "failed".to_string();
+                                        if rollback_on_fail {
+                                            if let Ok(restored) =
+                                                rollback_prepared_edits(&root, &prepared_edits)
+                                            {
+                                                rolled_back = true;
+                                                res_val["rolledBack"] = json!(true);
+                                                res_val["restoredFiles"] = json!(restored);
+                                                for pe in &prepared_edits {
+                                                    if let Some(ref dest) = pe.rename_to {
+                                                        if dest != &pe.relative_path {
+                                                            self.inner
+                                                                .search_index
+                                                                .remove_path(&root, dest);
+                                                        }
+                                                    }
+                                                    self.inner.search_index.record_access(
+                                                        &root,
+                                                        &pe.relative_path,
+                                                        1.0,
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(verr) => {
+                                    final_test_status = "failed".to_string();
+                                    res_val["verify"] = json!({
+                                        "ok": false,
+                                        "error": verr.message
+                                    });
+                                    if rollback_on_fail {
+                                        if let Ok(restored) =
+                                            rollback_prepared_edits(&root, &prepared_edits)
+                                        {
+                                            rolled_back = true;
+                                            res_val["rolledBack"] = json!(true);
+                                            res_val["restoredFiles"] = json!(restored);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         {
                             let mut sessions = self.inner.sessions.write().unwrap();
                             if let Some(sess_mut) = sessions.get_mut(session_id) {
-                                for path in after_hashes.keys() {
-                                    if !sess_mut.modified_files.contains(path) {
-                                        sess_mut.modified_files.push(path.clone());
+                                if !rolled_back {
+                                    for path in after_hashes.keys() {
+                                        if !sess_mut.modified_files.contains(path) {
+                                            sess_mut.modified_files.push(path.clone());
+                                        }
                                     }
                                 }
-                                sess_mut.last_test_status = "pending_retest".to_string();
+                                sess_mut.last_test_status = final_test_status.clone();
                             }
                             if let Some(ref pid) = sess.parent_session_id {
                                 if let Some(parent_mut) = sessions.get_mut(pid) {
-                                    for path in after_hashes.keys() {
-                                        if !parent_mut.modified_files.contains(path) {
-                                            parent_mut.modified_files.push(path.clone());
+                                    if !rolled_back {
+                                        for path in after_hashes.keys() {
+                                            if !parent_mut.modified_files.contains(path) {
+                                                parent_mut.modified_files.push(path.clone());
+                                            }
                                         }
                                     }
-                                    parent_mut.last_test_status = "pending_retest".to_string();
+                                    parent_mut.last_test_status = final_test_status;
                                 }
                             }
                         }
