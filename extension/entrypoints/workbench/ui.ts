@@ -1,5 +1,9 @@
 import { formatDurationMs } from '../../src/activity/model';
 import {
+  buildCheckpointHandoffPrompt,
+  isSessionDegraded,
+} from '../../src/agent/loop';
+import {
   FileLockDecisionAction,
   formatLockDisplayPath,
   groupFileLocksByOwner,
@@ -7572,6 +7576,42 @@ export function mountWorkbenchApp(
           return card;
         },
       });
+    }
+
+    // V6 P2.3: Non-intrusive long-session degradation banner with one-click Checkpoint Handoff
+    if (cp && !viewingSubagent) {
+      const deg = isSessionDegraded(cp);
+      if (deg.degraded) {
+        const degSig = `${cp.round}|${deg.injectedKiB}|${deg.avgTtftMs ?? ''}`;
+        streamDescriptors.push({
+          key: 'v6-session-degradation-banner',
+          sig: degSig,
+          build: () => {
+            const card = el('div', 'wb-action-card');
+            card.dataset.testid = 'wb-session-degradation-banner';
+            const ttftPart = deg.avgTtftMs ? ` · 平均首字延迟 ${(deg.avgTtftMs / 1000).toFixed(1)}s` : '';
+            card.append(
+              el('strong', undefined, `会话较长（${deg.reason}${ttftPart}）· 建议新会话接续以保持响应速度`),
+            );
+            const btns = el('div', 'wb-composer-left');
+            const handoffBtn = el('button', 'wb-btn wb-btn-primary', '开启新会话接续 (Checkpoint Handoff)');
+            handoffBtn.type = 'button';
+            handoffBtn.dataset.testid = 'wb-btn-checkpoint-handoff';
+            handoffBtn.addEventListener('click', () => {
+              const prompt = buildCheckpointHandoffPrompt(cp);
+              void (async () => {
+                if (controller.resetSession) {
+                  await controller.resetSession({ forceInPlace: true });
+                }
+                await controller.startTask(prompt);
+              })().catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            });
+            btns.appendChild(handoffBtn);
+            card.appendChild(btns);
+            return card;
+          },
+        });
+      }
     }
 
     const streamMutated = reconcileKeyedChildren(streamInner, streamDescriptors, streamNodeCache);

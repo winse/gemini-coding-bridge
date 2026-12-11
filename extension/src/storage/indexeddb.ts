@@ -102,6 +102,14 @@ export interface SubagentSummaryRecord {
   errorMessage?: string | null;
   readFiles?: string[];
   modifiedFiles: string[];
+  /** V6 P2.3: Cumulative UTF-8 bytes injected across turns in this session (for degradation warning). */
+  cumulativeInjectedBytes?: number;
+  /** V6 P2.3: Most recent turn Time-To-First-Token in milliseconds. */
+  lastTurnTtftMs?: number;
+  /** V6 P2.3: Running average Time-To-First-Token in milliseconds across turns. */
+  avgTtftMs?: number;
+  /** V6 P2.3: Number of TTFT samples recorded in this session. */
+  ttftSampleCount?: number;
   testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
   startedAtMs: number;
   finishedAtMs?: number;
@@ -218,6 +226,14 @@ export interface TaskCheckpoint {
   phaseStartedAtMs?: number;
   recentSummary: string;
   modifiedFiles: string[];
+  /** V6 P2.3: Cumulative UTF-8 bytes injected across turns in this session. */
+  cumulativeInjectedBytes?: number;
+  /** V6 P2.3: Most recent turn Time-To-First-Token in milliseconds. */
+  lastTurnTtftMs?: number;
+  /** V6 P2.3: Running average Time-To-First-Token in milliseconds across turns. */
+  avgTtftMs?: number;
+  /** V6 P2.3: Number of TTFT samples recorded in this session. */
+  ttftSampleCount?: number;
   testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
   pauseReason: string | null;
   routeMismatchPaused?: boolean;

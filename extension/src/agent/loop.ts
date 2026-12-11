@@ -21,7 +21,8 @@ import {
   inferHintedToolsFromProse,
   isLikelyPlainTextQuestion,
 } from '../protocol/drift-detector';
-import { encodeResultsEnvelope } from '../protocol/encoder';
+import { encodeResultsEnvelope, utf8ByteLength } from '../protocol/encoder';
+import { SpeculativePrefetchCache } from './prefetch-cache';
 import { parseGcbMessage } from '../protocol/parser';
 import {
   extractStreamingGcbPreview,
@@ -441,10 +442,67 @@ function getLastAssistantProse(cp: TaskCheckpoint | null | undefined): string {
   return fallback;
 }
 
+export const SESSION_DEGRADATION_ROUND_THRESHOLD = 15;
+export const SESSION_DEGRADATION_BYTES_THRESHOLD = 450 * 1024;
+
+export interface SessionDegradationInfo {
+  degraded: boolean;
+  reason?: string;
+  round: number;
+  injectedKiB: number;
+  avgTtftMs?: number;
+}
+
+/** V6 P2.3: Detect when a web session has grown long enough to risk TTFT/context degradation. */
+export function isSessionDegraded(cp: Pick<TaskCheckpoint, 'round' | 'cumulativeInjectedBytes' | 'avgTtftMs'>): SessionDegradationInfo {
+  const bytes = cp.cumulativeInjectedBytes ?? 0;
+  const injectedKiB = Math.round(bytes / 1024);
+  const reasons: string[] = [];
+  if (cp.round > SESSION_DEGRADATION_ROUND_THRESHOLD) {
+    reasons.push(`已进行 ${cp.round} 轮`);
+  }
+  if (bytes > SESSION_DEGRADATION_BYTES_THRESHOLD) {
+    reasons.push(`累计注入约 ${injectedKiB} KiB`);
+  }
+  return {
+    degraded: reasons.length > 0,
+    reason: reasons.length > 0 ? reasons.join('，') : undefined,
+    round: cp.round,
+    injectedKiB,
+    avgTtftMs: cp.avgTtftMs,
+  };
+}
+
+/** V6 P2.3: Build a compact, structured Checkpoint Handoff prompt for starting a clean fresh session. */
+export function buildCheckpointHandoffPrompt(cp: TaskCheckpoint): string {
+  const firstUserMsg = cp.messages?.find((m) => m.role === 'user');
+  const originalGoal = firstUserMsg
+    ? firstUserMsg.parts
+        .filter((p): p is { kind: 'text'; text: string } => p.kind === 'text')
+        .map((p) => p.text)
+        .join('\n')
+        .trim()
+        .slice(0, 1200)
+    : cp.title || cp.recentSummary || '继续完成当前任务';
+  const modifiedList =
+    cp.modifiedFiles.length > 0 ? cp.modifiedFiles.slice(0, 24).join(', ') : '（暂无已修改文件）';
+  return [
+    '[Checkpoint Handoff · 新会话接续上下文]',
+    `原任务目标：${originalGoal}`,
+    `当前进度摘要（已执行 ${cp.round} 轮）：${cp.recentSummary || '正在推进中'}`,
+    `已修改文件：${modifiedList}`,
+    `当前测试状态：${cp.testStatus}`,
+    '请基于上述进度继续完成剩余开发与验证工作，避免重复已完成步骤。',
+  ].join('\n');
+}
+
 export class AgentRuntime {
   private current: TaskCheckpoint | null = null;
   private readonly listeners = new Set<StateListener>();
   private readonly failureTracker = new FailureRepeatTracker();
+  private readonly prefetchCache = new SpeculativePrefetchCache();
+  private currentTurnWaitStartedAtMs: number | null = null;
+  private currentTurnTtftRecorded = false;
   private readonly loopGuard = new AutonomousLoopGuard();
   private readonly driftBudget = new DriftRecoveryBudget();
   private readonly missingEnvelopeBudget = new MissingEnvelopeReminderBudget();
@@ -3940,6 +3998,31 @@ export class AgentRuntime {
         return;
       }
       this.noteAiStreamActivity(event.snapshot);
+      // V6 P2.3: Record TTFT on first streaming token/content of the turn
+      if (!this.currentTurnTtftRecorded && this.currentTurnWaitStartedAtMs !== null) {
+        const ttftMs = Math.max(0, Date.now() - this.currentTurnWaitStartedAtMs);
+        const prevCount = cp.ttftSampleCount ?? 0;
+        const prevAvg = cp.avgTtftMs ?? ttftMs;
+        cp.lastTurnTtftMs = ttftMs;
+        cp.ttftSampleCount = prevCount + 1;
+        cp.avgTtftMs = Math.round((prevAvg * prevCount + ttftMs) / (prevCount + 1));
+        this.currentTurnTtftRecorded = true;
+      }
+      // V6 P2.2: Speculatively prefetch closed read-only gcb calls while AI finishes streaming
+      if (event.snapshot.text.includes('```')) {
+        this.prefetchCache.maybePrefetchFromStreamingText(
+          event.snapshot.text,
+          { session: cp.sessionId, request: cp.requestId, round: cp.round },
+          (prefetchCall) =>
+            this.invokeSingleCall(
+              prefetchCall,
+              computeOperationId(cp.sessionId, cp.round, event.snapshot.assistantMessageKey, prefetchCall.id),
+              undefined,
+              undefined,
+              true,
+            ),
+        );
+      }
       const hasContentOrFence =
         event.snapshot.text.length > 0 || Boolean(event.snapshot.streamingGcbBlock);
       const filtered = hasContentOrFence
@@ -5725,6 +5808,7 @@ export class AgentRuntime {
       folderLabel: string | null;
       isSecondary: boolean;
     },
+    fromPrefetch = false,
   ): Promise<ToolResultItem> {
     if (!this.current) {
       return {
@@ -5734,6 +5818,13 @@ export class AgentRuntime {
       };
     }
     const cp = this.current;
+
+    if (!fromPrefetch) {
+      const prefetched = this.prefetchCache.consume(cp.sessionId, cp.requestId, cp.round, call);
+      if (prefetched) {
+        return prefetched;
+      }
+    }
 
     const startedAtMs = Date.now();
     const readOnlyOnly =
@@ -5986,8 +6077,14 @@ export class AgentRuntime {
     cp.state = 'CHECKPOINT';
     cp.recentSummary = summaryLine;
 
+    this.prefetchCache.clear();
     const nextRound = cp.round + 1;
     const nextRequest = `r${nextRound}`;
+    const isSingleFileRead =
+      results.length === 1 &&
+      results[0]?.ok === true &&
+      Array.isArray((results[0].data as { files?: unknown[] } | undefined)?.files) &&
+      ((results[0].data as { files: unknown[] }).files.length === 1);
     const encoded = encodeResultsEnvelope({
       session: cp.sessionId,
       request: cp.requestId,
@@ -5996,6 +6093,7 @@ export class AgentRuntime {
       nextRequest,
       nextRound,
       platform: cp.platform,
+      budgetMode: isSingleFileRead ? 'hard' : 'soft',
     });
 
     let outbound = encoded.formattedMessage;
@@ -6011,6 +6109,9 @@ export class AgentRuntime {
       cp.steeringQueue = [];
       outbound = `[用户在执行中补充的新指令，请优先遵循]\n${steerBlock}\n\n${outbound}`;
     }
+    cp.cumulativeInjectedBytes = (cp.cumulativeInjectedBytes ?? 0) + utf8ByteLength(outbound);
+    this.currentTurnWaitStartedAtMs = Date.now();
+    this.currentTurnTtftRecorded = false;
     cp.pendingOutboundText = outbound;
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextRequest;

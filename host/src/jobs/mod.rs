@@ -1,7 +1,7 @@
 use crate::error::{HostError, HostResult};
 use crate::filesystem::safe_path::resolve_workspace_path;
 use crate::output_filter::rtk::{maybe_rewrite_for_rtk, strip_rtk_stderr_noise};
-use crate::output_filter::{clean_terminal_hygiene, process_command_output, ProcessedCommandOutput};
+use crate::output_filter::{clean_terminal_hygiene, process_command_output_with_exit_code, ProcessedCommandOutput};
 use crate::policy::redact_secrets;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -787,7 +787,7 @@ fn ensure_final_processed(job: &ManagedJob, st: &mut JobSharedState) -> Processe
     let out_full = String::from_utf8_lossy(&raw_out);
     let err_full = String::from_utf8_lossy(&raw_err);
 
-    let processed = process_command_output(
+    let processed = process_command_output_with_exit_code(
         Some(&job.workspace_root),
         &job.log_id,
         &out_full,
@@ -795,6 +795,7 @@ fn ensure_final_processed(job: &ManagedJob, st: &mut JobSharedState) -> Processe
         (SHELL_RETURN_BUDGET_BYTES * 5) / 10,
         job.enable_compactor,
         job.rtk_used,
+        st.exit_code,
     );
     st.final_processed = Some(processed.clone());
     processed

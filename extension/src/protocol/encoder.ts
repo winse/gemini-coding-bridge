@@ -1,6 +1,7 @@
 import { consumePendingLoopGuardNudge } from '../agent/loop-guard';
 import { buildTurnProtocolFooter } from './prompt';
 import {
+  getSoftTurnPayloadBudgetBytes,
   getTurnPayloadBudgetBytes,
   PROTOCOL_VERSION,
   ResultsEnvelope,
@@ -254,11 +255,15 @@ export function encodeResultsEnvelope(params: {
   nextRound: number;
   platform?: 'gemini' | 'aistudio';
   maxPayloadBytes?: number;
+  /** V6 P2.1: 'soft' uses 64 KiB (Gemini) / 128 KiB (AI Studio) for routine turns; 'hard' (default) uses 160/320 KiB. */
+  budgetMode?: 'soft' | 'hard';
 }): { formattedMessage: string; envelope: ResultsEnvelope } {
   const maxPayloadBytes =
     typeof params.maxPayloadBytes === 'number' && params.maxPayloadBytes > 0
       ? params.maxPayloadBytes
-      : getTurnPayloadBudgetBytes(params.platform);
+      : params.budgetMode === 'soft'
+        ? getSoftTurnPayloadBudgetBytes(params.platform)
+        : getTurnPayloadBudgetBytes(params.platform);
 
   let candidateResults: ToolResultItem[] = structuredClone(params.results);
 

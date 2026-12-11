@@ -4,12 +4,18 @@ export const PROTOCOL_VERSION = 1 as const;
 export const MAX_CALLS_PER_ROUND = 8 as const;
 export const MAX_READ_FILES_BATCH = 12 as const;
 export const MAX_EDIT_FILES_BATCH = 16 as const;
-export const MAX_TURN_PAYLOAD_BYTES = 160 * 1024; // 160 KiB default / Gemini Web single-turn budget
-export const MAX_TURN_PAYLOAD_BYTES_AISTUDIO = 320 * 1024; // 320 KiB Google AI Studio single-turn budget
+export const MAX_TURN_PAYLOAD_BYTES = 160 * 1024; // 160 KiB default / Gemini Web single-turn hard budget
+export const MAX_TURN_PAYLOAD_BYTES_AISTUDIO = 320 * 1024; // 320 KiB Google AI Studio single-turn hard budget
+export const SOFT_TURN_PAYLOAD_BYTES = 64 * 1024; // 64 KiB V6 P2.1 Gemini Web routine-turn soft budget
+export const SOFT_TURN_PAYLOAD_BYTES_AISTUDIO = 128 * 1024; // 128 KiB V6 P2.1 AI Studio routine-turn soft budget
 export const MAX_RPC_FRAME_BYTES = 768 * 1024; // 768 KiB Native Messaging frame cap (< Chrome 1 MiB Host->Chrome limit)
 
 export function getTurnPayloadBudgetBytes(platform?: 'gemini' | 'aistudio'): number {
   return platform === 'aistudio' ? MAX_TURN_PAYLOAD_BYTES_AISTUDIO : MAX_TURN_PAYLOAD_BYTES;
+}
+
+export function getSoftTurnPayloadBudgetBytes(platform?: 'gemini' | 'aistudio'): number {
+  return platform === 'aistudio' ? SOFT_TURN_PAYLOAD_BYTES_AISTUDIO : SOFT_TURN_PAYLOAD_BYTES;
 }
 
 export const LOCAL_MCP_PREFIX = 'local_mcp__' as const;

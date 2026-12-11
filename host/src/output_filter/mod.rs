@@ -425,6 +425,44 @@ fn cap_ui_tail(text: &str, max_bytes: usize) -> String {
 /// 4. Applies Semantic Test/Build Compactor (when `enable_compactor` is true)
 /// 5. Enforces AI byte budget while preserving error diagnostics & summary lines
 /// 6. Spills 100% lossless full log to `.gcb/logs/cmd-<id>.log` whenever any folding/truncation occurred
+/// V6 P2.1: Aggressive folding for successful (`exitCode == 0`) outputs exceeding 4 KiB.
+/// Preserves head lines, summary lines, and tail lines while spilling the full raw log to `.gcb/logs/`.
+fn fold_large_success_stream(text: &str, threshold_bytes: usize) -> (String, usize) {
+    if text.len() <= threshold_bytes {
+        return (text.to_string(), 0);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= 28 {
+        return (text.to_string(), 0);
+    }
+    let head_end = 8usize.min(lines.len());
+    let tail_start = lines.len().saturating_sub(15).max(head_end);
+    let mut out: Vec<String> = Vec::with_capacity(32);
+    for l in &lines[..head_end] {
+        out.push((*l).to_string());
+    }
+    let mut kept_mid_summaries = Vec::new();
+    let mut omitted = 0usize;
+    for l in &lines[head_end..tail_start] {
+        if is_preserved_diagnostic_or_summary_line(l) && kept_mid_summaries.len() < 8 {
+            kept_mid_summaries.push((*l).to_string());
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 {
+        out.push(format!(
+            "[GCB Success-Folded: {} middle lines omitted (exitCode=0, >4 KiB)]",
+            omitted
+        ));
+    }
+    out.extend(kept_mid_summaries);
+    for l in &lines[tail_start..] {
+        out.push((*l).to_string());
+    }
+    (out.join("\n"), omitted)
+}
+
 pub fn process_command_output(
     workspace_root: Option<&Path>,
     log_id: &str,
@@ -433,6 +471,28 @@ pub fn process_command_output(
     max_stream_bytes: usize,
     enable_compactor: bool,
     rtk_used: bool,
+) -> ProcessedCommandOutput {
+    process_command_output_with_exit_code(
+        workspace_root,
+        log_id,
+        raw_stdout,
+        raw_stderr,
+        max_stream_bytes,
+        enable_compactor,
+        rtk_used,
+        None,
+    )
+}
+
+pub fn process_command_output_with_exit_code(
+    workspace_root: Option<&Path>,
+    log_id: &str,
+    raw_stdout: &str,
+    raw_stderr: &str,
+    max_stream_bytes: usize,
+    enable_compactor: bool,
+    rtk_used: bool,
+    exit_code: Option<i32>,
 ) -> ProcessedCommandOutput {
     let pre_err = if rtk_used {
         strip_rtk_stderr_noise(raw_stderr)
@@ -460,10 +520,25 @@ pub fn process_command_output(
         (clean_err.clone(), 0)
     };
 
-    let (mut ai_stdout, trunc_out) = budget_stream_preserving_errors(&sem_out, max_stream_bytes);
-    let (ai_stderr, trunc_err) = budget_stream_preserving_errors(&sem_err, max_stream_bytes);
+    let (folded_out, extra_omitted_out, eff_budget_out) =
+        if enable_compactor && exit_code == Some(0) && sem_out.len() > 4096 {
+            let (f, om) = fold_large_success_stream(&sem_out, 4096);
+            (f, om, max_stream_bytes.min(4096))
+        } else {
+            (sem_out, 0, max_stream_bytes)
+        };
+    let (folded_err, extra_omitted_err, eff_budget_err) =
+        if enable_compactor && exit_code == Some(0) && sem_err.len() > 4096 {
+            let (f, om) = fold_large_success_stream(&sem_err, 4096);
+            (f, om, max_stream_bytes.min(4096))
+        } else {
+            (sem_err, 0, max_stream_bytes)
+        };
 
-    let omitted_lines = omitted_out + omitted_err;
+    let (mut ai_stdout, trunc_out) = budget_stream_preserving_errors(&folded_out, eff_budget_out);
+    let (ai_stderr, trunc_err) = budget_stream_preserving_errors(&folded_err, eff_budget_err);
+
+    let omitted_lines = omitted_out + omitted_err + extra_omitted_out + extra_omitted_err;
     let hygiene_saved = (clean_out.len() + clean_err.len()) < raw_bytes.saturating_sub(64);
     let was_compacted_or_truncated =
         omitted_lines > 0 || trunc_out || trunc_err || hygiene_saved;
