@@ -117,6 +117,14 @@ export interface BridgePreferences {
    * and synced before each outgoing agent request.
    */
   selectedModelByPlatform?: SelectedModelByPlatform;
+  /**
+   * V7 P0: Collapse historical GCB envelopes and code blocks on the native web page (default `true`).
+   */
+  compactNativePageHistory?: boolean;
+  /**
+   * V7 P1: Upload large (>16 KiB) tool result payloads as `.txt` attachments when supported (default `true`).
+   */
+  largePayloadAsAttachment?: boolean;
 }
 
 export const MIN_WORKER_CONCURRENCY = 1;
@@ -133,6 +141,8 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   preferredPlatform: 'gemini',
   aiTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   aiTimeoutMaxRetries: DEFAULT_AI_TIMEOUT_MAX_RETRIES,
+  compactNativePageHistory: true,
+  largePayloadAsAttachment: true,
 };
 
 const STORAGE_KEY = 'gcb_preferences_v1';
@@ -169,6 +179,8 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     merged.maxConcurrentWorkers = clampConcurrency(merged.maxConcurrentWorkers);
     merged.preferredPlatform = normalizePlatform(merged.preferredPlatform);
     merged.aiTimeoutMs = clampPreferenceAiTimeoutMs(merged.aiTimeoutMs);
+    merged.compactNativePageHistory = merged.compactNativePageHistory !== false;
+    merged.largePayloadAsAttachment = merged.largePayloadAsAttachment !== false;
     merged.aiTimeoutMaxRetries = clampRetryCount(
       merged.aiTimeoutMaxRetries,
       DEFAULT_AI_TIMEOUT_MAX_RETRIES,
@@ -203,6 +215,8 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
   next.maxConcurrentWorkers = clampConcurrency(next.maxConcurrentWorkers);
   next.preferredPlatform = normalizePlatform(next.preferredPlatform);
   next.aiTimeoutMs = clampPreferenceAiTimeoutMs(next.aiTimeoutMs);
+  next.compactNativePageHistory = next.compactNativePageHistory !== false;
+  next.largePayloadAsAttachment = next.largePayloadAsAttachment !== false;
   next.aiTimeoutMaxRetries = clampRetryCount(
     next.aiTimeoutMaxRetries,
     DEFAULT_AI_TIMEOUT_MAX_RETRIES,
