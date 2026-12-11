@@ -71,12 +71,23 @@ export interface ConversationBinding {
   workspaceId: string;
 }
 
+export interface TextAttachmentPayload {
+  filename: string;
+  content: string;
+  mimeType: string;
+  fallbackFullText: string;
+}
+
 export interface SendReceipt {
   ok: boolean;
   submittedAtMs: number;
   userMessageKey: string | null;
   assistantBaselineKey: string | null;
   assistantBaselineCount: number;
+  /** V7 P1: True when payload was submitted via `.txt` attachment transport. */
+  attachmentUsed?: boolean;
+  /** V7 P1: True when `.txt` attachment transport failed/timed out and fell back to plain text. */
+  attachmentFallbackUsed?: boolean;
   error?: {
     code: string;
     message: string;
@@ -94,6 +105,10 @@ export type AdapterEvent =
 export interface SendMessageOptions {
   /** Allow replacing an existing draft inside the composer (used when editing an unsent turn). */
   replaceDraft?: boolean;
+  /** V7 P1: Optional `.txt` attachment payload for large tool results (>16 KiB). */
+  attachment?: TextAttachmentPayload;
+  /** Optional override for attachment upload settle timeout (default 6000ms, mainly for tests). */
+  attachmentSettleTimeoutMs?: number;
 }
 
 export interface EditUserTurnParams {

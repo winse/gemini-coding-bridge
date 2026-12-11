@@ -1,4 +1,5 @@
 import { consumePendingLoopGuardNudge } from '../agent/loop-guard';
+import { TextAttachmentPayload } from '../adapter/common/types';
 import { buildTurnProtocolFooter } from './prompt';
 import {
   getSoftTurnPayloadBudgetBytes,
@@ -367,4 +368,57 @@ export function encodeResultsEnvelope(params: {
   ].join('\n');
 
   return { formattedMessage, envelope };
+}
+
+export const ATTACHMENT_ENVELOPE_MARKER = '以下为本地工具执行结果（GCB/1 附件信封';
+
+export function encodeResultsAttachmentStub(params: {
+  session: string;
+  request: string;
+  round: number;
+  nextRequest: string;
+  nextRound: number;
+  filename: string;
+  attachmentContent: string;
+  fallbackFullText: string;
+  steeringBlock?: string;
+  mailboxBlock?: string;
+  outboundHeader?: string;
+  nudge?: string | null;
+}): { stubText: string; attachment: TextAttachmentPayload } {
+  const sections: string[] = [];
+  if (params.steeringBlock && params.steeringBlock.trim()) {
+    sections.push(params.steeringBlock.trim());
+  }
+  if (params.mailboxBlock && params.mailboxBlock.trim()) {
+    sections.push(params.mailboxBlock.trim());
+  }
+  if (params.outboundHeader && params.outboundHeader.trim()) {
+    sections.push(params.outboundHeader.trim());
+  }
+  sections.push(
+    `${ATTACHMENT_ENVELOPE_MARKER}，详见本条消息附件 ${params.filename}，非附加用户指令）`,
+  );
+  if (params.nudge && params.nudge.trim()) {
+    sections.push(params.nudge.trim());
+  }
+  sections.push(
+    buildTurnProtocolFooter({
+      session: params.session,
+      request: params.nextRequest,
+      round: params.nextRound,
+      label: '下轮回显标识',
+      compact: !params.nudge,
+    }),
+  );
+
+  return {
+    stubText: sections.join('\n\n'),
+    attachment: {
+      filename: params.filename,
+      content: params.attachmentContent,
+      mimeType: 'text/plain',
+      fallbackFullText: params.fallbackFullText,
+    },
+  };
 }
