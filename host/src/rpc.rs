@@ -17,7 +17,9 @@ use crate::jobs::{
 use crate::journal::{OperationJournal, OperationState};
 use crate::leases::PathLeaseRegistry;
 use crate::mcp::{McpHubManager, McpServerConfig, LOCAL_MCP_PREFIX};
+use crate::dock::coordinator::DockCoordinator;
 use crate::mcp_server::LoopbackMcpManager;
+use crate::transport::OutboundNativeFrame;
 use crate::output_filter::OutputFilterManager;
 use crate::policy::{
     assess_command_risks, classify_tool, compute_json_digest, PermissionMode, PolicyEngine,
@@ -45,6 +47,8 @@ pub struct BoundSession {
     pub session_id: String,
     pub parent_session_id: Option<String>,
     pub workspace_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_root: Option<PathBuf>,
     pub mode: PermissionMode,
     pub scope_paths: Option<Vec<String>>,
     pub bound_at_ms: u64,
@@ -64,6 +68,7 @@ struct HostInner {
     jobs: JobManager,
     mcp: McpHubManager,
     loopback_mcp: LoopbackMcpManager,
+    dock: DockCoordinator,
     output_filter: OutputFilterManager,
     search_index: WorkspaceIndexManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
@@ -96,6 +101,7 @@ impl HostServer {
                 jobs: JobManager::new(),
                 mcp,
                 loopback_mcp: LoopbackMcpManager::new(),
+                dock: DockCoordinator::new(),
                 output_filter,
                 search_index: WorkspaceIndexManager::new(),
                 sessions: RwLock::new(HashMap::new()),
@@ -104,7 +110,40 @@ impl HostServer {
         })
     }
 
+    pub fn attach_outbound_sender(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<OutboundNativeFrame>,
+    ) {
+        self.inner.dock.attach_outbound_sender(tx);
+        self.inner.loopback_mcp.sync_daemon_extension_state(true);
+    }
+
+    pub fn detach_outbound_sender(&self) {
+        self.inner.dock.detach_outbound_sender();
+        self.inner.loopback_mcp.sync_daemon_extension_state(false);
+    }
+
+    pub fn is_extension_connected(&self) -> bool {
+        self.inner.dock.is_extension_connected()
+    }
+
+    pub async fn ensure_loopback_mcp_started(&self) {
+        let st = self.inner.loopback_mcp.status();
+        if !st.enabled {
+            let _ = self
+                .inner
+                .loopback_mcp
+                .configure(self.clone(), true, None, false)
+                .await;
+        } else {
+            self.inner
+                .loopback_mcp
+                .sync_daemon_extension_state(self.is_extension_connected());
+        }
+    }
+
     pub async fn shutdown(&self) {
+        self.detach_outbound_sender();
         self.inner.jobs.shutdown_all().await;
         self.inner.mcp.shutdown_all().await;
         self.inner.loopback_mcp.shutdown();
@@ -189,6 +228,21 @@ impl HostServer {
             "logs.clear" => self.handle_logs_clear(),
             "mcp_server.status" => self.handle_mcp_server_status(),
             "mcp_server.configure" => self.handle_mcp_server_configure(params).await,
+            "dock.task.ack" => self.inner.dock.handle_task_ack(params),
+            "dock.task.progress" => self.inner.dock.handle_task_progress(params),
+            "dock.task.finish" => self.inner.dock.handle_task_finish(params),
+            "dock.status" => Ok(self.inner.dock.status_report(
+                params.get("taskId").and_then(|v| v.as_str()),
+                params.get("all").and_then(|v| v.as_bool()).unwrap_or(false),
+            )),
+            "dock.cancel" => {
+                let target = params
+                    .get("taskId")
+                    .or_else(|| params.get("convId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                self.cancel_dock_task_and_resources(target).await
+            }
             other => Err(HostError::invalid_protocol(format!(
                 "Unknown RPC method '{other}'"
             ))),
@@ -221,6 +275,7 @@ impl HostServer {
                 "worktree.gitIsolation",
                 "mcp.nativeClientHub",
                 "mcp.loopbackServer",
+                "dock.reverseControl",
                 "output.dualLayerCompactor",
                 "rpc.asyncMultiplexed",
                 "jobs.boundedProcessTree",
@@ -271,100 +326,6 @@ impl HostServer {
         Ok(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
     }
 
-    /// Resolves an authorized workspace and executes a tool call coming from the local
-    /// Loopback `/mcp` server, reusing the FFF-class in-memory search index and PathLeaseRegistry.
-    pub async fn execute_loopback_mcp_tool(
-        &self,
-        query_workspace: Option<&str>,
-        tool_name: &str,
-        args: &Value,
-    ) -> HostResult<Value> {
-        self.sync_workspaces_from_disk();
-        let requested_ws = args
-            .get("folder")
-            .or_else(|| args.get("workspace"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| query_workspace.map(str::trim).filter(|s| !s.is_empty()));
-
-        let (workspace_id, root, project_name) = {
-            let reg = self.inner.workspaces.read().unwrap();
-            let active = reg.list_active();
-            let chosen_id = if let Some(selector) = requested_ws {
-                active
-                    .into_iter()
-                    .find(|w| {
-                        w.workspace_id == selector
-                            || w.name.eq_ignore_ascii_case(selector)
-                            || w.display_hint.eq_ignore_ascii_case(selector)
-                    })
-                    .map(|w| w.workspace_id)
-                    .ok_or_else(|| {
-                        HostError::permission_denied(format!(
-                            "Workspace '{selector}' is not authorized in GCB"
-                        ))
-                    })?
-            } else if active.len() == 1 {
-                active[0].workspace_id.clone()
-            } else if active.is_empty() {
-                return Err(HostError::permission_denied(
-                    "No authorized workspace in GCB; authorize a folder first",
-                ));
-            } else {
-                return Err(HostError::invalid_args(
-                    "Multiple workspaces are authorized; specify ?workspace=<id|name> or arguments.folder",
-                ));
-            };
-            let full = reg.get_authorized(&chosen_id)?;
-            (full.workspace_id.clone(), full.root_path.clone(), full.name.clone())
-        };
-
-        match tool_name {
-            "project_info" | "list_files" | "search" | "read_files" => {
-                let tool_owned = tool_name.to_string();
-                let args_owned = args.clone();
-                let index_mgr = self.inner.search_index.clone();
-                tokio::task::spawn_blocking(move || match tool_owned.as_str() {
-                    "project_info" => execute_project_info(&root, &project_name),
-                    "list_files" => execute_list_files_with_index(&root, &args_owned, Some(&index_mgr)),
-                    "search" => execute_search_with_index(&root, &args_owned, Some(&index_mgr)),
-                    "read_files" => execute_read_files(&root, &args_owned),
-                    _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_owned}'"))),
-                })
-                .await
-                .map_err(|e| HostError::unknown_outcome(format!("Blocking task panicked: {e}")))?
-            }
-            "edit_files" | "write_file" => {
-                let (prepared, _preview) = if tool_name == "edit_files" {
-                    prepare_edit_files(&root, args)?
-                } else {
-                    let (single, prev) = prepare_write_file(&root, args)?;
-                    (vec![single], prev)
-                };
-                let rel_paths: Vec<String> = prepared.iter().map(|e| e.relative_path.clone()).collect();
-                // Enforce mutual exclusion against active web Agent sessions holding file leases
-                self.inner.leases.lock().unwrap().check_can_acquire(
-                    &workspace_id,
-                    "mcp-loopback",
-                    &rel_paths,
-                    None,
-                )?;
-                let committed = commit_prepared_edits(&root, &prepared).map_err(|(e, _)| e)?;
-                for p in &rel_paths {
-                    self.inner.search_index.record_access(&root, p, 2.0, true);
-                }
-                Ok(json!({
-                    "applied": true,
-                    "workspaceId": workspace_id,
-                    "files": committed
-                }))
-            }
-            other => Err(HostError::tool_not_found(format!(
-                "Tool '{other}' is not exposed on loopback /mcp endpoint"
-            ))),
-        }
-    }
 
     fn handle_output_set_config(&self, params: &Value) -> HostResult<Value> {
         let enable_builtin = params.get("enableBuiltinCompactor").and_then(|v| v.as_bool());
@@ -552,7 +513,7 @@ impl HostServer {
                 .collect()
         };
         for sid in affected_sessions {
-            self.inner.jobs.stop_all_for_session(&sid).await;
+            let _ = self.inner.jobs.stop_all_for_session(&sid).await;
             self.inner.policy.lock().unwrap().revoke_session(&sid);
             self.inner.leases.lock().unwrap().release_session(&sid);
             self.inner.sessions.write().unwrap().remove(&sid);
@@ -645,10 +606,23 @@ impl HostServer {
                 .register_agent_command_signatures(session_id, sigs);
         }
 
+        // Preserve any pre-bound Dock session effective_root if re-binding the same session_id & workspace_id,
+        // otherwise lock irreversibly to this workspace's canonical_root.
+        let locked_root = self
+            .inner
+            .sessions
+            .read()
+            .unwrap()
+            .get(session_id)
+            .filter(|prev| prev.workspace_id == workspace_id)
+            .and_then(|prev| prev.effective_root.clone())
+            .unwrap_or_else(|| canonical_root.clone());
+
         let session = BoundSession {
             session_id: session_id.to_string(),
             parent_session_id,
             workspace_id: workspace_id.to_string(),
+            effective_root: Some(locked_root.clone()),
             mode: requested_mode,
             scope_paths,
             bound_at_ms: now_ms(),
@@ -664,9 +638,9 @@ impl HostServer {
             "session": session,
             "projectName": project_name
         });
-        self.inner.search_index.warm_workspace_async(canonical_root.clone());
+        self.inner.search_index.warm_workspace_async(locked_root.clone());
         if include_bootstrap {
-            out["bootstrap"] = collect_workspace_bootstrap(&canonical_root, &project_name);
+            out["bootstrap"] = collect_workspace_bootstrap(&locked_root, &project_name);
         }
         Ok(out)
     }
@@ -686,7 +660,7 @@ impl HostServer {
 
         let mut closed_any = false;
         for sid in to_close {
-            self.inner.jobs.stop_all_for_session(&sid).await;
+            let _ = self.inner.jobs.stop_all_for_session(&sid).await;
             self.inner.policy.lock().unwrap().revoke_session(&sid);
             self.inner.leases.lock().unwrap().release_session(&sid);
             if self.inner.sessions.write().unwrap().remove(&sid).is_some() {
@@ -935,7 +909,11 @@ impl HostServer {
         self.sync_workspaces_from_disk();
         let ws_guard = self.inner.workspaces.read().unwrap();
         let ws = ws_guard.get_authorized(workspace_id)?;
-        Ok((sess, ws.root_path.clone(), ws.name.clone()))
+        let effective_root = sess
+            .effective_root
+            .clone()
+            .unwrap_or_else(|| ws.root_path.clone());
+        Ok((sess, effective_root, ws.name.clone()))
     }
 
     async fn handle_tool_preview(&self, params: &Value) -> HostResult<Value> {
@@ -1685,14 +1663,22 @@ impl HostServer {
 
         let running = res.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
         if !running {
-            if let Ok(root) = self
+            let sess_root = self
                 .inner
-                .workspaces
+                .sessions
                 .read()
                 .unwrap()
-                .get_authorized(workspace_id)
-                .map(|w| w.root_path.clone())
-            {
+                .get(session_id)
+                .and_then(|s| s.effective_root.clone());
+            if let Some(root) = sess_root.or_else(|| {
+                self.inner
+                    .workspaces
+                    .read()
+                    .unwrap()
+                    .get_authorized(workspace_id)
+                    .ok()
+                    .map(|w| w.root_path.clone())
+            }) {
                 self.inner.search_index.invalidate(&root);
             }
             if let Some(code) = res.get("exitCode").and_then(|v| v.as_i64()) {
@@ -1871,6 +1857,8 @@ impl HostServer {
         Ok(json!({ "ok": true }))
     }
 
+
+
     fn handle_logs_clear(&self) -> HostResult<Value> {
         let active: Vec<String> = self.inner.sessions.read().unwrap().keys().cloned().collect();
         let removed = self.inner.journal.lock().unwrap().clear_completed(&active)?;
@@ -1904,3 +1892,6 @@ fn is_test_command_label(label: &str) -> bool {
         || lower.contains("jest")
         || lower.contains("cargo check")
 }
+
+#[path = "rpc_dock.rs"]
+mod rpc_dock;

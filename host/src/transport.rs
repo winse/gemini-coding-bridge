@@ -239,3 +239,67 @@ pub async fn write_response_frame<W: AsyncWrite + Unpin>(
         .map_err(|e| HostError::new(ErrorCode::HostUnavailable, format!("Stdout flush error: {e}"), false))?;
     Ok(())
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCommandFrame {
+    pub v: u32,
+    pub kind: &'static str,
+    pub cmd_id: String,
+    pub method: String,
+    pub params: Value,
+}
+
+impl HostCommandFrame {
+    pub fn new(
+        cmd_id: impl Into<String>,
+        method: impl Into<String>,
+        params: Value,
+    ) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            kind: "host_command",
+            cmd_id: cmd_id.into(),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum OutboundNativeFrame {
+    Response(RpcResponse),
+    Command(HostCommandFrame),
+}
+
+pub fn encode_host_command(cmd: &HostCommandFrame) -> HostResult<Vec<u8>> {
+    let payload = serde_json::to_vec(cmd)
+        .map_err(|e| HostError::invalid_protocol(format!("Failed to serialize host command: {e}")))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(HostError::output_limit(format!(
+            "Outgoing host_command frame ({} bytes) exceeds {} KiB cap",
+            payload.len(),
+            MAX_FRAME_BYTES / 1024
+        )));
+    }
+    Ok(frame_bytes(&payload))
+}
+
+pub async fn write_outbound_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &OutboundNativeFrame,
+) -> HostResult<()> {
+    let framed = match frame {
+        OutboundNativeFrame::Response(resp) => encode_rpc_response(resp)?,
+        OutboundNativeFrame::Command(cmd) => encode_host_command(cmd)?,
+    };
+    writer
+        .write_all(&framed)
+        .await
+        .map_err(|e| HostError::new(ErrorCode::HostUnavailable, format!("Stdout write error: {e}"), false))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| HostError::new(ErrorCode::HostUnavailable, format!("Stdout flush error: {e}"), false))?;
+    Ok(())
+}

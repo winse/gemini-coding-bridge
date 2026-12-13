@@ -201,6 +201,14 @@ export interface LiveTaskSummary {
   hasPendingOutbound?: boolean;
   isAutoSending?: boolean;
   needsAttention?: boolean;
+  /** V8 Dock external caller agent badge (e.g. 'Antigravity', 'Cursor', 'Codex'). */
+  dockCallerAgent?: string;
+  /** V8 Dock bound workspace root path. */
+  dockWorkspaceRoot?: string;
+  /** V8 Dock task ID. */
+  dockTaskId?: string;
+  /** V8 Dock conversation ID. */
+  dockConvId?: string;
   updatedAtMs: number;
 }
 
@@ -281,6 +289,8 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'steerQueuedFollowUp'; id: string }
   | { channel: 'gcb:ui-action'; action: 'steerSubagent'; subagentId: string; instruction: string }
   | { channel: 'gcb:ui-action'; action: 'stopSubagent'; subagentId: string }
+  | { channel: 'gcb:ui-action'; action: 'stopDockTask'; taskId: string }
+  | { channel: 'gcb:ui-action'; action: 'takeOverDockTask'; taskId: string; tabId?: number }
   | { channel: 'gcb:ui-action'; action: 'applySubagentWorktree'; subagentId: string }
   | { channel: 'gcb:ui-action'; action: 'discardSubagentWorktree'; subagentId: string }
   | { channel: 'gcb:ui-action'; action: 'stopBackgroundJob'; jobId: string }
@@ -348,6 +358,10 @@ export type SidePanelActionPayload =
         aiTimeoutMs?: number;
         aiTimeoutMaxRetries?: number;
         selectedModelByPlatform?: BridgePreferences['selectedModelByPlatform'];
+        dockEnabled?: boolean;
+        dockDefaultPlatform?: WebModelPlatform;
+        dockMaxConcurrentSlots?: number;
+        dockAutoApproveSafeEdits?: boolean;
       };
     }
   | {

@@ -283,6 +283,14 @@ export interface TaskCheckpoint {
   protocolBootstrapped?: boolean;
   /** True when this checkpoint was synthesized purely from page DOM (no tool logs/modifiedFiles yet). */
   domSynthesized?: boolean;
+  /** V8 Dock external caller badge (e.g. 'Antigravity', 'Cursor', 'Codex', 'Claude Code'). */
+  dockCallerAgent?: string;
+  /** V8 Dock bound workspace root hint shown in sidebar / inspector. */
+  dockWorkspaceRoot?: string;
+  /** V8 Dock task identifier for stop / takeover actions. */
+  dockTaskId?: string;
+  /** V8 Dock conversation identifier (`conv_dock_*`). */
+  dockConvId?: string;
   updatedAtMs: number;
 }
 

@@ -24,12 +24,13 @@ import {
   loadWorkbenchUiStateSync,
   patchWorkbenchUiState,
 } from '../../src/workbench/workbench-state';
+import { DockUiController, enhanceWorkbenchWithDockUi } from '../../src/workbench/dock-workbench-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import {
   createBidirectionalNewChatSync,
   navigateModelTabToNewChat,
 } from '../../src/workbench/session-sync';
-import { mountWorkbenchApp } from './ui';
+import { mountWorkbenchApp, WorkbenchController } from './ui';
 
 async function sendAction<T = { ok: boolean; state?: BridgeDashboardState; error?: string }>(
   msg: SidePanelActionMessage,
@@ -96,11 +97,7 @@ function bootstrapWorkbench(): void {
   const isLatestExternalConversation = (): boolean =>
     Boolean(sessionSync.getLatestState()?.activeTabGemini?.isExternalConversation);
 
-  const app = enhanceUiResponsiveness(
-    root,
-    mountWorkbenchApp(
-    root,
-    {
+  const workbenchController: WorkbenchController & DockUiController = {
       async openSetupPage() {
         await sendScopedAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
       },
@@ -525,6 +522,30 @@ function bootstrapWorkbench(): void {
       });
       if (r.state) applyState(r.state);
     },
+    async stopDockTask(taskId) {
+      const r = await sendScopedAction({
+        channel: 'gcb:ui-action',
+        action: 'stopDockTask',
+        taskId,
+      });
+      if (r.state) applyState(r.state);
+    },
+    async takeOverDockTask(taskId) {
+      const r = await sendScopedAction<{
+        ok: boolean;
+        tabId?: number | null;
+        state?: BridgeDashboardState;
+      }>({
+        channel: 'gcb:ui-action',
+        action: 'takeOverDockTask',
+        taskId,
+      });
+      if (!embedded && typeof r.tabId === 'number' && r.tabId > 0) {
+        setFocusedModelTab(r.tabId);
+      }
+      if (r.state) applyState(r.state);
+      return r.tabId ?? null;
+    },
     async applySubagentWorktree(subagentId) {
       const r = await sendScopedAction<{
         ok: boolean;
@@ -615,8 +636,14 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
       return r.restoredFiles;
     },
-    },
-    { embedded },
+  };
+
+  const app = enhanceUiResponsiveness(
+    root,
+    enhanceWorkbenchWithDockUi(
+      root,
+      workbenchController,
+      mountWorkbenchApp(root, workbenchController, { embedded }),
     ),
   );
 

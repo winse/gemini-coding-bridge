@@ -1,7 +1,7 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
 import { PROTOCOL_VERSION, ToolName } from '../protocol/schemas';
 import type { TaskCheckpoint } from '../storage/indexeddb';
-import { NativeTransport } from './transport';
+import { HostCommandEnvelope, NativeTransport } from './transport';
 
 /** Code points per `history.put` / `history.get` chunk (must stay below the 256 KiB frame cap). */
 export const HISTORY_CHUNK_CHARS = 32_000;
@@ -215,6 +215,32 @@ export interface ToolClient {
     enableRtk?: boolean;
   }): Promise<OutputFilterSnapshot>;
   onDisconnect(cb: (reason: string) => void): () => void;
+  onHostCommand?(cb: (cmd: HostCommandEnvelope) => void): () => void;
+  dockTaskAck?(params: {
+    taskId: string;
+    convId?: string;
+    tabId: number;
+    platform: string;
+    pool?: Array<Record<string, unknown>>;
+  }): Promise<void>;
+  dockTaskProgress?(params: {
+    taskId: string;
+    convId?: string;
+    tabId?: number;
+    stage: 'queued' | 'booting_tab' | 'thinking' | 'running_tools' | 'writing_result';
+    round?: number;
+    thinkingSummary?: string;
+    toolCallsCount?: number;
+    pool?: Array<Record<string, unknown>>;
+  }): Promise<void>;
+  dockTaskFinish?(params: {
+    taskId: string;
+    convId?: string;
+    status: 'completed' | 'failed' | 'cancelled' | 'timeout';
+    finalReply?: string;
+    error?: string;
+    pool?: Array<Record<string, unknown>>;
+  }): Promise<void>;
 }
 
 export class NativeHostClient implements ToolClient {
@@ -222,6 +248,44 @@ export class NativeHostClient implements ToolClient {
 
   onDisconnect(cb: (reason: string) => void): () => void {
     return this.transport.onDisconnect(cb);
+  }
+
+  onHostCommand(cb: (cmd: HostCommandEnvelope) => void): () => void {
+    return this.transport.onHostCommand(cb);
+  }
+
+  async dockTaskAck(params: {
+    taskId: string;
+    convId?: string;
+    tabId: number;
+    platform: string;
+    pool?: Array<Record<string, unknown>>;
+  }): Promise<void> {
+    await this.transport.request('dock.task.ack', params, 10_000);
+  }
+
+  async dockTaskProgress(params: {
+    taskId: string;
+    convId?: string;
+    tabId?: number;
+    stage: 'queued' | 'booting_tab' | 'thinking' | 'running_tools' | 'writing_result';
+    round?: number;
+    thinkingSummary?: string;
+    toolCallsCount?: number;
+    pool?: Array<Record<string, unknown>>;
+  }): Promise<void> {
+    await this.transport.request('dock.task.progress', params, 10_000);
+  }
+
+  async dockTaskFinish(params: {
+    taskId: string;
+    convId?: string;
+    status: 'completed' | 'failed' | 'cancelled' | 'timeout';
+    finalReply?: string;
+    error?: string;
+    pool?: Array<Record<string, unknown>>;
+  }): Promise<void> {
+    await this.transport.request('dock.task.finish', params, 15_000);
   }
 
   async hello(): Promise<HostHelloInfo> {

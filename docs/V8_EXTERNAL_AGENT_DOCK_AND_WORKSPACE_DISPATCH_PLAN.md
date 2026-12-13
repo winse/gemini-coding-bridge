@@ -1,6 +1,6 @@
 # V8 外部 Agent 反向控制（GeminiDock 模式）、双向 MCP 桥接与工作区强隔离执行计划
 
-* **状态**：设计就绪 · 待分阶段编码执行（承接 V7 `v0.2.2` Loopback `/mcp` 与 `ManagedWorkerTabPool` 基线）
+* **状态**：已完成全阶段实现与自动化测试验证（P0–P3 全部落地，承接 V7 `v0.2.2` Loopback `/mcp` 与 `ManagedWorkerTabPool` 基线）
 * **日期**：2026-12-13
 * **落库路径**：`docs/V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md`
 * **核心聚焦**：

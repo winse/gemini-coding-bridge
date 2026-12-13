@@ -745,7 +745,7 @@ impl JobManager {
         }
     }
 
-    pub async fn stop_all_for_session(&self, session_id: &str) {
+    pub async fn stop_all_for_session(&self, session_id: &str) -> usize {
         let matched: Vec<ManagedJob> = {
             let guard = self.jobs.read().unwrap();
             guard
@@ -754,13 +754,16 @@ impl JobManager {
                 .cloned()
                 .collect()
         };
+        let mut stopped = 0usize;
         for job in matched {
             let mut st = job.state.lock().await;
             if st.status == JobStatus::Running {
                 st.stopped_by_user = true;
                 terminate_process_tree(&st);
+                stopped += 1;
             }
         }
+        stopped
     }
 
     pub async fn shutdown_all(&self) {

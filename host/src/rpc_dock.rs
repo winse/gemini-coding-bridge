@@ -1,0 +1,579 @@
+use super::*;
+use crate::dock::coordinator::{RegisterDockTaskInput, DEFAULT_DOCK_TIMEOUT_SEC};
+use crate::dock::mailbox::TaskMailbox;
+use crate::mcp_server::LoopbackClientContext;
+use crate::workspace_resolver::{
+    resolve_workspace, verify_followup_workspace, WorkspaceAuthScope, WorkspaceCandidateInput,
+    WorkspaceError,
+};
+
+impl HostServer {
+    pub async fn execute_loopback_mcp_tool(
+        &self,
+        query_workspace: Option<&str>,
+        tool_name: &str,
+        args: &Value,
+    ) -> HostResult<Value> {
+        let ctx = LoopbackClientContext {
+            query_workspace: query_workspace.map(str::to_string),
+            client_cwd: None,
+            client_roots: Vec::new(),
+            client_name: None,
+        };
+        self.execute_loopback_mcp_tool_with_context(&ctx, tool_name, args)
+            .await
+    }
+
+    /// Executes an MCP tool call from Loopback `/mcp` (or `gcb-host mcp-stdio` proxy),
+    /// supporting both V7 local index/edit tools and V8 Dock reverse orchestration tools.
+    pub async fn execute_loopback_mcp_tool_with_context(
+        &self,
+        client_ctx: &LoopbackClientContext,
+        tool_name: &str,
+        args: &Value,
+    ) -> HostResult<Value> {
+        match tool_name {
+            "gcb_status" => {
+                let task_id = args.get("task_id").and_then(|v| v.as_str());
+                let include_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                return Ok(self.inner.dock.status_report(task_id, include_all));
+            }
+            "gcb_cancel" => {
+                let key = args
+                    .get("task_id")
+                    .or_else(|| args.get("conv_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        HostError::invalid_args("gcb_cancel requires 'task_id' or 'conv_id'")
+                    })?;
+                return self.cancel_dock_task_and_resources(key).await;
+            }
+            "gcb_dispatch" => {
+                return self.handle_mcp_gcb_dispatch(client_ctx, args).await;
+            }
+            "gcb_followup" => {
+                return self.handle_mcp_gcb_followup(client_ctx, args).await;
+            }
+            _ => {}
+        }
+
+        // If `workspace_dir` / `dir` / `cwd` or MCP `roots/list` / `client_cwd` is supplied as a filesystem path,
+        // resolve via `workspace_resolver` first; otherwise preserve V7 `?workspace=<id|name>` / `arguments.folder` selector compatibility.
+        self.sync_workspaces_from_disk();
+        let explicit_path_arg = args
+            .get("workspace_dir")
+            .or_else(|| args.get("dir"))
+            .or_else(|| args.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if explicit_path_arg.is_some()
+            || !client_ctx.client_roots.is_empty()
+            || client_ctx.client_cwd.is_some()
+        {
+            if args
+                .get("folder")
+                .or_else(|| args.get("workspace"))
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || client_ctx
+                    .query_workspace
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                // Let explicit V7 workspace ID/name selector run below if explicit_path_arg was not set
+                if explicit_path_arg.is_some() {
+                    let (ws_id, eff_root, proj_name, _) =
+                        self.resolve_authorized_dock_workspace(explicit_path_arg, client_ctx)?;
+                    return self
+                        .execute_local_mcp_fs_tool(&ws_id, eff_root, proj_name, tool_name, args)
+                        .await;
+                }
+            } else {
+                let (ws_id, eff_root, proj_name, _) =
+                    self.resolve_authorized_dock_workspace(explicit_path_arg, client_ctx)?;
+                return self
+                    .execute_local_mcp_fs_tool(&ws_id, eff_root, proj_name, tool_name, args)
+                    .await;
+            }
+        }
+
+        let query_workspace = client_ctx.query_workspace.as_deref();
+        self.sync_workspaces_from_disk();
+        let requested_ws = args
+            .get("folder")
+            .or_else(|| args.get("workspace"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| query_workspace.map(str::trim).filter(|s| !s.is_empty()));
+
+        let (workspace_id, root, project_name) = {
+            let reg = self.inner.workspaces.read().unwrap();
+            let active = reg.list_active();
+            let chosen_id = if let Some(selector) = requested_ws {
+                active
+                    .into_iter()
+                    .find(|w| {
+                        w.workspace_id == selector
+                            || w.name.eq_ignore_ascii_case(selector)
+                            || w.display_hint.eq_ignore_ascii_case(selector)
+                    })
+                    .map(|w| w.workspace_id)
+                    .ok_or_else(|| {
+                        HostError::permission_denied(format!(
+                            "Workspace '{selector}' is not authorized in GCB"
+                        ))
+                    })?
+            } else if active.len() == 1 {
+                active[0].workspace_id.clone()
+            } else if active.is_empty() {
+                return Err(HostError::permission_denied(
+                    "No authorized workspace in GCB; authorize a folder first",
+                ));
+            } else {
+                return Err(HostError::invalid_args(
+                    "Multiple workspaces are authorized; specify ?workspace=<id|name> or arguments.folder",
+                ));
+            };
+            let full = reg.get_authorized(&chosen_id)?;
+            (full.workspace_id.clone(), full.root_path.clone(), full.name.clone())
+        };
+
+        self.execute_local_mcp_fs_tool(&workspace_id, root, project_name, tool_name, args)
+            .await
+    }
+
+    async fn execute_local_mcp_fs_tool(
+        &self,
+        workspace_id: &str,
+        root: PathBuf,
+        project_name: String,
+        tool_name: &str,
+        args: &Value,
+    ) -> HostResult<Value> {
+        match tool_name {
+            "project_info" | "list_files" | "search" | "read_files" => {
+                let tool_owned = tool_name.to_string();
+                let args_owned = args.clone();
+                let index_mgr = self.inner.search_index.clone();
+                tokio::task::spawn_blocking(move || match tool_owned.as_str() {
+                    "project_info" => execute_project_info(&root, &project_name),
+                    "list_files" => execute_list_files_with_index(&root, &args_owned, Some(&index_mgr)),
+                    "search" => execute_search_with_index(&root, &args_owned, Some(&index_mgr)),
+                    "read_files" => execute_read_files(&root, &args_owned),
+                    _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_owned}'"))),
+                })
+                .await
+                .map_err(|e| HostError::unknown_outcome(format!("Blocking task panicked: {e}")))?
+            }
+            "edit_files" | "write_file" => {
+                let (prepared, _preview) = if tool_name == "edit_files" {
+                    prepare_edit_files(&root, args)?
+                } else {
+                    let (single, prev) = prepare_write_file(&root, args)?;
+                    (vec![single], prev)
+                };
+                let rel_paths: Vec<String> = prepared.iter().map(|e| e.relative_path.clone()).collect();
+                // Enforce mutual exclusion against active web Agent sessions holding file leases
+                self.inner.leases.lock().unwrap().check_can_acquire(
+                    workspace_id,
+                    "mcp-loopback",
+                    &rel_paths,
+                    None,
+                )?;
+                let committed = commit_prepared_edits(&root, &prepared).map_err(|(e, _)| e)?;
+                for p in &rel_paths {
+                    self.inner.search_index.record_access(&root, p, 2.0, true);
+                }
+                Ok(json!({
+                    "applied": true,
+                    "workspaceId": workspace_id,
+                    "files": committed
+                }))
+            }
+            other => Err(HostError::tool_not_found(format!(
+                "Tool '{other}' is not exposed on loopback /mcp endpoint"
+            ))),
+        }
+    }
+
+    fn map_workspace_resolver_error(err: WorkspaceError) -> HostError {
+        match err {
+            WorkspaceError::WorkspaceRequired(_) | WorkspaceError::WorkspaceAmbiguousRoots { .. } => {
+                HostError::invalid_args(err.to_string())
+            }
+            WorkspaceError::WorkspaceNotAuthorized { .. } => {
+                HostError::permission_denied(err.to_string())
+            }
+            WorkspaceError::WorkspaceMismatch { .. } => {
+                HostError::session_mismatch(err.to_string())
+            }
+            WorkspaceError::InvalidPath(_) => HostError::invalid_path(err.to_string()),
+        }
+    }
+
+    fn resolve_authorized_dock_workspace(
+        &self,
+        explicit_dir: Option<&str>,
+        client_ctx: &LoopbackClientContext,
+    ) -> HostResult<(String, PathBuf, String, bool)> {
+        self.sync_workspaces_from_disk();
+        let specs = self
+            .inner
+            .workspaces
+            .read()
+            .unwrap()
+            .list_authorized_root_specs();
+        let resolved = resolve_workspace(&WorkspaceCandidateInput {
+            explicit_dir,
+            mcp_roots: &client_ctx.client_roots,
+            client_cwd: client_ctx.client_cwd.as_deref(),
+            authorized_specs: Some(&specs),
+        })
+        .map_err(Self::map_workspace_resolver_error)?;
+
+        let parent_ws_id = resolved.matched_workspace_id.ok_or_else(|| {
+            HostError::permission_denied("WORKSPACE_NOT_AUTHORIZED: No matching authorized workspace")
+        })?;
+
+        let summary = match resolved.scope {
+            WorkspaceAuthScope::Exact => {
+                let guard = self.inner.workspaces.read().unwrap();
+                let rec = guard.get_authorized(&parent_ws_id)?;
+                crate::workspace::WorkspacePublicSummary::from(rec)
+            }
+            WorkspaceAuthScope::ScopedChild => self
+                .inner
+                .workspaces
+                .write()
+                .unwrap()
+                .ensure_scoped_child_workspace(&parent_ws_id, &resolved.effective_root)?,
+            WorkspaceAuthScope::Unchecked => {
+                return Err(HostError::permission_denied(
+                    "WORKSPACE_NOT_AUTHORIZED: Unchecked workspace scope",
+                ));
+            }
+        };
+
+        let canonical_effective = self
+            .inner
+            .workspaces
+            .read()
+            .unwrap()
+            .get_authorized(&summary.workspace_id)?
+            .root_path
+            .clone();
+
+        Ok((
+            summary.workspace_id,
+            canonical_effective,
+            summary.name,
+            resolved.workspace_outside_client_roots,
+        ))
+    }
+
+    /// Pre-binds a Dock session with an immutable `effective_root` so every file/command tool call
+    /// from that worker tab is strictly jailed to its assigned directory.
+    pub fn bind_dock_session_direct(
+        &self,
+        session_id: &str,
+        workspace_id: &str,
+        effective_root: PathBuf,
+        mode: PermissionMode,
+    ) -> HostResult<BoundSession> {
+        self.sync_workspaces_from_disk();
+        let _ = self
+            .inner
+            .workspaces
+            .read()
+            .unwrap()
+            .get_authorized(workspace_id)?;
+
+        let session = BoundSession {
+            session_id: session_id.to_string(),
+            parent_session_id: None,
+            workspace_id: workspace_id.to_string(),
+            effective_root: Some(effective_root.clone()),
+            mode,
+            scope_paths: None,
+            bound_at_ms: now_ms(),
+            modified_files: Vec::new(),
+            last_test_status: "not_run".to_string(),
+        };
+        self.inner
+            .sessions
+            .write()
+            .unwrap()
+            .insert(session_id.to_string(), session.clone());
+        self.inner.search_index.warm_workspace_async(effective_root);
+        Ok(session)
+    }
+
+    async fn handle_mcp_gcb_dispatch(
+        &self,
+        client_ctx: &LoopbackClientContext,
+        args: &Value,
+    ) -> HostResult<Value> {
+        let brief_text = args
+            .get("brief_text")
+            .or_else(|| args.get("brief"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HostError::invalid_args("gcb_dispatch requires non-empty 'brief_text'"))?;
+
+        let explicit_dir = args
+            .get("workspace_dir")
+            .or_else(|| args.get("dir"))
+            .or_else(|| args.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (base_ws_id, workspace_root, _proj_name, outside_roots) =
+            self.resolve_authorized_dock_workspace(explicit_dir, client_ctx)?;
+
+        let target = args
+            .get("target")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+        let model = args
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mode_raw = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("edit");
+        let perm_mode = if mode_raw.eq_ignore_ascii_case("read_only") || mode_raw.eq_ignore_ascii_case("ask") {
+            PermissionMode::Ask
+        } else {
+            PermissionMode::Edit
+        };
+        let mode_label = if perm_mode == PermissionMode::Ask {
+            "read_only".to_string()
+        } else {
+            "edit".to_string()
+        };
+        let use_worktree = args
+            .get("use_worktree")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let timeout_sec = args
+            .get("timeout_sec")
+            .or_else(|| args.get("timeout"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_DOCK_TIMEOUT_SEC)
+            .clamp(5, 3600);
+        let auto_approve_safe_edits = args.get("auto_approve_safe_edits").and_then(|v| v.as_bool());
+        let caller_agent = client_ctx
+            .client_name
+            .clone()
+            .or_else(|| {
+                args.get("caller_agent")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "external-mcp".to_string());
+
+        let short_uid = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let task_id = format!("{}-{short_uid}", now_ms());
+        let conv_id = format!("conv_dock_{short_uid}");
+        let session_id = format!("sess_dock_{short_uid}");
+
+        // Optional isolated Git Worktree creation (V8 P2)
+        let (bound_ws_id, effective_root, worktree_path, worktree_ws_id) = if use_worktree {
+            let wt_dir = create_git_worktree(
+                &self.inner.data_dir,
+                &workspace_root,
+                &session_id,
+                &task_id,
+            )
+            .await?;
+            let wt_summary = self
+                .inner
+                .workspaces
+                .write()
+                .unwrap()
+                .register_ephemeral_worktree(&base_ws_id, &task_id, &wt_dir)?;
+            let wt_rec = WorktreeRecord {
+                worktree_workspace_id: wt_summary.workspace_id.clone(),
+                parent_workspace_id: base_ws_id.clone(),
+                parent_session_id: session_id.clone(),
+                subagent_id: task_id.clone(),
+                root_path: wt_dir.clone(),
+            };
+            self.inner
+                .worktrees
+                .write()
+                .unwrap()
+                .insert(wt_summary.workspace_id.clone(), wt_rec);
+            (
+                wt_summary.workspace_id.clone(),
+                wt_dir.clone(),
+                Some(wt_dir),
+                Some(wt_summary.workspace_id),
+            )
+        } else {
+            (base_ws_id, workspace_root.clone(), None, None)
+        };
+
+        let effective_perm = if auto_approve_safe_edits == Some(true) && perm_mode == PermissionMode::Edit {
+            PermissionMode::Agent
+        } else {
+            perm_mode
+        };
+
+        self.bind_dock_session_direct(
+            &session_id,
+            &bound_ws_id,
+            effective_root.clone(),
+            effective_perm,
+        )?;
+        if auto_approve_safe_edits == Some(true) && perm_mode == PermissionMode::Edit {
+            self.inner
+                .policy
+                .lock()
+                .unwrap()
+                .register_dock_safe_auto_approve(&session_id, true);
+        }
+
+        let mailbox = TaskMailbox::create(
+            &effective_root,
+            &workspace_root,
+            worktree_path.as_deref(),
+            Some(task_id.clone()),
+            &conv_id,
+            &caller_agent,
+            &target,
+            brief_text,
+        )
+        .map_err(|e| HostError::permission_denied(format!("Failed creating .gcb-task mailbox: {e}")))?;
+
+        let (notify, _cmd_id) = self.inner.dock.register_and_dispatch(RegisterDockTaskInput {
+            task_id: task_id.clone(),
+            conv_id: conv_id.clone(),
+            session_id: session_id.clone(),
+            workspace_id: bound_ws_id,
+            workspace_root,
+            effective_root,
+            worktree_path,
+            worktree_workspace_id: worktree_ws_id,
+            caller_agent,
+            target,
+            model,
+            mode: mode_label,
+            auto_approve_safe_edits,
+            timeout_sec,
+            workspace_outside_client_roots: outside_roots,
+            mailbox,
+        })?;
+
+        self.await_dock_task_with_snapshots(&task_id, notify, timeout_sec)
+            .await
+    }
+
+    async fn handle_mcp_gcb_followup(
+        &self,
+        _client_ctx: &LoopbackClientContext,
+        args: &Value,
+    ) -> HostResult<Value> {
+        let conv_id = required_str(args, "conv_id")?;
+        let text = required_str(args, "text")?;
+        let requested_dir = args
+            .get("workspace_dir")
+            .or_else(|| args.get("dir"))
+            .or_else(|| args.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let timeout_sec = args
+            .get("timeout_sec")
+            .or_else(|| args.get("timeout"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_DOCK_TIMEOUT_SEC)
+            .clamp(5, 3600);
+
+        let (task_id, _session_id, _ws_id, workspace_root, effective_root, _wt_path, prev_turn) =
+            self.inner
+                .dock
+                .lookup_conv_binding(conv_id)
+                .ok_or_else(|| HostError::invalid_args(format!("Unknown Dock conv_id '{conv_id}'")))?;
+
+        // Enforce strict workspace consistency against original bound workspace_root (or worktree effective_root)
+        if let Err(err) = verify_followup_workspace(conv_id, &workspace_root, requested_dir) {
+            if verify_followup_workspace(conv_id, &effective_root, requested_dir).is_err() {
+                return Err(Self::map_workspace_resolver_error(err));
+            }
+        }
+
+        let next_round = prev_turn + 1;
+        let mailbox =
+            TaskMailbox::create_followup_round(&effective_root, &task_id, next_round, text)
+                .map_err(|e| {
+                    HostError::permission_denied(format!(
+                        "Failed writing follow-up mailbox round {next_round}: {e}"
+                    ))
+                })?;
+
+        let (resolved_task_id, notify, _cmd_id) =
+            self.inner
+                .dock
+                .dispatch_followup(conv_id, mailbox, timeout_sec)?;
+
+        self.await_dock_task_with_snapshots(&resolved_task_id, notify, timeout_sec)
+            .await
+    }
+
+    async fn await_dock_task_with_snapshots(
+        &self,
+        task_id: &str,
+        notify: Arc<tokio::sync::Notify>,
+        timeout_sec: u64,
+    ) -> HostResult<Value> {
+        let host_clone = self.clone();
+        self.inner
+            .dock
+            .wait_for_task_completion(task_id, notify, timeout_sec, move |sid, _eff_root, _wt| {
+                host_clone
+                    .inner
+                    .sessions
+                    .read()
+                    .unwrap()
+                    .get(sid)
+                    .map(|s| s.modified_files.clone())
+                    .unwrap_or_default()
+            })
+            .await
+    }
+
+    pub(super) async fn cancel_dock_task_and_resources(&self, task_id_or_conv: &str) -> HostResult<Value> {
+        let (task_id, conv_id, session_id, workspace_id) =
+            self.inner.dock.cancel_task(task_id_or_conv)?;
+        let stopped_jobs = self.inner.jobs.stop_all_for_session(&session_id).await;
+        let released = self
+            .inner
+            .leases
+            .lock()
+            .unwrap()
+            .release_paths(&workspace_id, None, Some(&session_id));
+        Ok(json!({
+            "cancelled": true,
+            "task_id": task_id,
+            "conv_id": conv_id,
+            "released_leases": released.len(),
+            "stopped_jobs": stopped_jobs
+        }))
+    }
+}

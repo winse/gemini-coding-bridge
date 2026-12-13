@@ -66,6 +66,8 @@ pub struct PolicyEngine {
     approvals: HashMap<String, ApprovalGrant>,
     /// Exact command signatures pre-approved for Agent mode in a bound session: session_id -> set of signatures
     agent_allowed_commands: HashMap<String, HashSet<String>>,
+    /// V8 Dock sessions opted into `autoApproveSafeEdits`: auto-approves risk-free commands, blocks/prompts risky ones.
+    dock_safe_command_sessions: HashSet<String>,
 }
 
 impl Default for PolicyEngine {
@@ -79,6 +81,7 @@ impl PolicyEngine {
         Self {
             approvals: HashMap::new(),
             agent_allowed_commands: HashMap::new(),
+            dock_safe_command_sessions: HashSet::new(),
         }
     }
 
@@ -87,8 +90,17 @@ impl PolicyEngine {
             .insert(session_id.to_string(), signatures.into_iter().collect());
     }
 
+    pub fn register_dock_safe_auto_approve(&mut self, session_id: &str, enabled: bool) {
+        if enabled {
+            self.dock_safe_command_sessions.insert(session_id.to_string());
+        } else {
+            self.dock_safe_command_sessions.remove(session_id);
+        }
+    }
+
     pub fn revoke_session(&mut self, session_id: &str) {
         self.agent_allowed_commands.remove(session_id);
+        self.dock_safe_command_sessions.remove(session_id);
         self.approvals.retain(|_, g| g.session_id != session_id);
     }
 
@@ -193,10 +205,13 @@ impl PolicyEngine {
                     current_expected_hashes,
                 ),
                 PermissionMode::Agent => {
+                    let risks = assess_command_risks(args);
+                    if risks.is_empty() && self.dock_safe_command_sessions.contains(session_id) {
+                        return Ok(());
+                    }
                     // Agent mode ONLY auto-allows exact pre-approved program+args signatures without high-risk flags.
                     // Script mode and high-risk commands always require explicit per-call approval.
                     if let Some(sig) = extract_exact_command_signature(args) {
-                        let risks = assess_command_risks(args);
                         let allowed = self
                             .agent_allowed_commands
                             .get(session_id)

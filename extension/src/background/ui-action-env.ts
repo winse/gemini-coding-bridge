@@ -1,0 +1,120 @@
+import { AccountIdentity } from '../adapter/common/account';
+import { MultiTaskSessionManager, TabSessionSlot } from '../agent/session-manager';
+import { GeminiUsageService } from './gemini-usage-service';
+import { McpCatalogRegistry, McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
+import {
+  HostHelloInfo,
+  NativeHostClient,
+  OutputFilterSnapshot,
+  WorkspaceSummary,
+} from '../native/client';
+import {
+  BridgeDashboardState,
+  InPageWorkbenchMode,
+  SidePanelActionMessage,
+} from '../runtime-messages';
+import { HostMirroredCheckpointStore } from '../storage/host-mirror-store';
+import { TaskCheckpoint } from '../storage/indexeddb';
+import { WebModelPlatform } from '../storage/preferences';
+import { LocalProjectRecord, ProjectFolderRef } from '../storage/projects';
+import { DockDispatcher } from '../subagent/dock-dispatcher';
+import { ManagedWorkerTabPool } from '../subagent/tab-pool';
+import { ModelTabRef, TabMessagingAdapter } from './tab-adapter';
+
+export interface BackgroundActionEnv {
+  readonly hostClient: NativeHostClient;
+  readonly store: HostMirroredCheckpointStore;
+  readonly mcpCatalog: McpCatalogRegistry;
+  readonly workerAdaptersByTabId: Map<number, TabMessagingAdapter>;
+  readonly workerPool: ManagedWorkerTabPool;
+  readonly sessionManager: MultiTaskSessionManager<TabMessagingAdapter>;
+  readonly dockDispatcher: DockDispatcher;
+  readonly pendingDraftWorkspaceIds: Set<string>;
+  readonly uiPorts: Set<chrome.runtime.Port>;
+  readonly usageService: GeminiUsageService;
+
+  hostConnected: boolean;
+  hostError: string | null;
+  hostInfo: HostHelloInfo | null;
+  outputFilter: OutputFilterSnapshot | null;
+  workspaces: WorkspaceSummary[];
+  projects: LocalProjectRecord[];
+  mcpHub: McpHubSnapshot;
+  mcpImportCandidates: McpImportCandidate[];
+  uiDisconnectTimer: ReturnType<typeof setTimeout> | null;
+  recentSessionsDirty: boolean;
+
+  resolveTabAccount(tabId: number, opts?: { waitForEmail?: boolean }): Promise<AccountIdentity | null>;
+  refreshToolbarBadge(): void;
+  pullProjectsFromHost(): Promise<void>;
+  syncProjectsWithWorkspaces(opts?: { pullFromHost?: boolean }): Promise<LocalProjectRecord[]>;
+  resolveRuntimeProjectInfo(opts: {
+    projectId?: string | null;
+    workspaceId?: string | null;
+  }): {
+    projectId?: string;
+    projectNameOverride?: string;
+    projectFolders?: ProjectFolderRef[];
+  };
+  clearDeletedProjectOnSlots(deletedProjectId: string, replacementProjectId: string | null): void;
+  probeReady(tabId: number, platform: WebModelPlatform, timeoutMs?: number): Promise<void>;
+  readTabWorkbenchMode(tabId: number): Promise<InPageWorkbenchMode | null>;
+  ensureInPageWorkbenchOpen(
+    tabId: number,
+    platform: WebModelPlatform,
+    preferredMode?: InPageWorkbenchMode | null,
+    waitTimeoutMs?: number,
+  ): Promise<void>;
+  resolveModelTabById(tabId: number): Promise<ModelTabRef | null>;
+  resolveActiveModelTabAnyPlatform(): Promise<ModelTabRef | null>;
+  findExistingPlatformTab(
+    targetPlatform: WebModelPlatform,
+    opts?: { preferIdle?: boolean; preferBlankNewChat?: boolean; excludeTabId?: number },
+  ): Promise<ModelTabRef | null>;
+  findOrCreatePlatformTab(
+    targetPlatform: WebModelPlatform,
+    activateTab?: boolean,
+    opts?: {
+      preferIdle?: boolean;
+      preferBlankNewChat?: boolean;
+      url?: string;
+      excludeTabId?: number;
+    },
+  ): Promise<{ tabId: number; created: boolean }>;
+  recordClientFocus(sender: chrome.runtime.MessageSender | undefined, modelTabId: number | null): void;
+  resolveSenderTargetTab(
+    sender: chrome.runtime.MessageSender | undefined,
+    explicitTabId?: number,
+    opts?: { fallbackAnyTab?: boolean; platformOverride?: WebModelPlatform },
+  ): Promise<ModelTabRef | null>;
+  resolveControlSlot(
+    sender: chrome.runtime.MessageSender | undefined,
+    explicitTabId?: number,
+  ): Promise<{ slot: TabSessionSlot<TabMessagingAdapter>; target: ModelTabRef } | null>;
+  hasPersistedWorkbenchConversation(
+    platform: WebModelPlatform,
+    conversationKey: string,
+    accountKey?: string | null,
+  ): Promise<boolean>;
+  syncTabConversationHistory(
+    target: ModelTabRef | null | undefined,
+    opts?: { retryIfEmpty?: boolean; ignoreSuppression?: boolean },
+  ): Promise<TaskCheckpoint | null>;
+  refreshHostConnection(): Promise<void>;
+  buildDashboardState(
+    preferredTarget?: ModelTabRef | null,
+    opts?: { includeInPageMode?: boolean; allowCachedSidebar?: boolean },
+  ): Promise<BridgeDashboardState>;
+  broadcastDashboardState(): Promise<void>;
+}
+
+export interface UiActionInvocation {
+  msg: SidePanelActionMessage;
+  sender: chrome.runtime.MessageSender;
+  sendResponse: (response?: unknown) => void;
+  senderHostTab: ModelTabRef | null;
+  isEmbedded: boolean;
+  isStandaloneWorkbench: boolean;
+  isSidePanel: boolean;
+  stateFor: (explicitTarget?: ModelTabRef | null) => Promise<BridgeDashboardState>;
+}

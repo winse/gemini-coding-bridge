@@ -9,6 +9,8 @@ import { DEFAULT_WORKER_CONCURRENCY } from './roles';
 export interface WorkerAcquireContext {
   platform?: WebModelPlatform;
   ownerTabId?: number;
+  /** Optional explicit URL when recovering a closed Dock conversation tab by its saved conversation URL. */
+  resumeUrl?: string;
 }
 
 export interface WorkerLease {
@@ -36,6 +38,7 @@ export interface WorkerPoolStatus {
 
 export interface WorkerTabPool {
   acquire(subagentId: string, context?: WorkerAcquireContext): Promise<WorkerLease>;
+  reacquireParked?(slotId: string): Promise<WorkerLease | null>;
   getStatus(): WorkerPoolStatus;
   setMaxConcurrency(limit: number): void;
   degradeToSerial(): void;
@@ -169,6 +172,57 @@ export class ManagedWorkerTabPool implements WorkerTabPool {
       this.emitStatus();
       throw err;
     }
+  }
+
+  async reacquireParked(slotId: string): Promise<WorkerLease | null> {
+    if (!this.parkedSlots.has(slotId)) {
+      return null;
+    }
+    if (this.activeCount >= this.effectiveLimit) {
+      await new Promise<void>((resolve) => {
+        this.waitQueue.push(resolve);
+        this.emitStatus();
+      });
+    }
+    const slot = this.parkedSlots.get(slotId);
+    if (!slot) {
+      this.pumpQueue();
+      return null;
+    }
+    this.parkedSlots.delete(slotId);
+    this.activeCount += 1;
+    this.liveSlots.set(slot.slotId, slot);
+    this.emitStatus();
+
+    let released = false;
+    let destroyed = false;
+    const destroyTab = async (): Promise<void> => {
+      if (destroyed) return;
+      destroyed = true;
+      this.liveSlots.delete(slot.slotId);
+      this.parkedSlots.delete(slot.slotId);
+      await slot.destroy().catch(() => undefined);
+    };
+
+    return {
+      slotId: slot.slotId,
+      tabId: slot.tabId,
+      adapter: slot.adapter,
+      release: async (keepTabForFollowup = true) => {
+        if (released) return;
+        released = true;
+        this.liveSlots.delete(slot.slotId);
+        if (keepTabForFollowup && !destroyed) {
+          this.parkedSlots.set(slot.slotId, slot);
+        } else {
+          await destroyTab();
+        }
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        this.pumpQueue();
+        this.emitStatus();
+      },
+      destroyTab,
+    };
   }
 
   async disposeAll(): Promise<void> {
