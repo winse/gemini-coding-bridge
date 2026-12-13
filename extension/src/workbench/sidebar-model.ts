@@ -55,6 +55,10 @@ export interface SidebarSessionItem {
   isArchived: boolean;
   hasLocalCheckpoint: boolean;
   hasNativeEntry: boolean;
+  dockCallerAgent?: string;
+  dockWorkspaceRoot?: string;
+  dockTaskId?: string;
+  dockConvId?: string;
 }
 
 export interface SidebarProjectGroup {
@@ -622,6 +626,10 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
       isArchived,
       hasLocalCheckpoint: true,
       hasNativeEntry: Boolean(native),
+      ...(s.dockCallerAgent ? { dockCallerAgent: s.dockCallerAgent } : {}),
+      ...(s.dockWorkspaceRoot ? { dockWorkspaceRoot: s.dockWorkspaceRoot } : {}),
+      ...(s.dockTaskId ? { dockTaskId: s.dockTaskId } : {}),
+      ...(s.dockConvId ? { dockConvId: s.dockConvId } : {}),
     });
   }
 
@@ -681,6 +689,18 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
       isArchived,
       hasLocalCheckpoint: true,
       hasNativeEntry: Boolean(native),
+      ...(cp.dockCallerAgent ?? existing?.dockCallerAgent
+        ? { dockCallerAgent: cp.dockCallerAgent ?? existing?.dockCallerAgent }
+        : {}),
+      ...(cp.dockWorkspaceRoot ?? existing?.dockWorkspaceRoot
+        ? { dockWorkspaceRoot: cp.dockWorkspaceRoot ?? existing?.dockWorkspaceRoot }
+        : {}),
+      ...(cp.dockTaskId ?? existing?.dockTaskId
+        ? { dockTaskId: cp.dockTaskId ?? existing?.dockTaskId }
+        : {}),
+      ...(cp.dockConvId ?? existing?.dockConvId
+        ? { dockConvId: cp.dockConvId ?? existing?.dockConvId }
+        : {}),
     });
   }
 
@@ -749,6 +769,18 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
       isArchived,
       hasLocalCheckpoint: true,
       hasNativeEntry: Boolean(native),
+      ...(lt.dockCallerAgent ?? existing?.dockCallerAgent
+        ? { dockCallerAgent: lt.dockCallerAgent ?? existing?.dockCallerAgent }
+        : {}),
+      ...(lt.dockWorkspaceRoot ?? existing?.dockWorkspaceRoot
+        ? { dockWorkspaceRoot: lt.dockWorkspaceRoot ?? existing?.dockWorkspaceRoot }
+        : {}),
+      ...(lt.dockTaskId ?? existing?.dockTaskId
+        ? { dockTaskId: lt.dockTaskId ?? existing?.dockTaskId }
+        : {}),
+      ...(lt.dockConvId ?? existing?.dockConvId
+        ? { dockConvId: lt.dockConvId ?? existing?.dockConvId }
+        : {}),
     });
   }
 
