@@ -125,6 +125,22 @@ export interface BridgePreferences {
    * V7 P1: Upload large (>16 KiB) tool result payloads as `.txt` attachments when supported (default `true`).
    */
   largePayloadAsAttachment?: boolean;
+  /**
+   * V8 P2: Enable external Agent reverse dispatch (GeminiDock mode via `gcb-host mcp-stdio` / `/mcp`, default `true`).
+   */
+  dockEnabled?: boolean;
+  /**
+   * V8 P2: Default target platform when external Agent calls `gcb_dispatch` with `target: 'auto'` (default `'gemini'`).
+   */
+  dockDefaultPlatform?: WebModelPlatform;
+  /**
+   * V8 P2: Maximum concurrent background Dock worker slots (`1..16`, default `3`).
+   */
+  dockMaxConcurrentSlots?: number;
+  /**
+   * V8 P2: Allow Dock subagents to auto-approve routine safe edits and risk-free test commands (default `false`; risky commands always block).
+   */
+  dockAutoApproveSafeEdits?: boolean;
 }
 
 export const MIN_WORKER_CONCURRENCY = 1;
@@ -143,6 +159,10 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   aiTimeoutMaxRetries: DEFAULT_AI_TIMEOUT_MAX_RETRIES,
   compactNativePageHistory: true,
   largePayloadAsAttachment: true,
+  dockEnabled: true,
+  dockDefaultPlatform: 'gemini',
+  dockMaxConcurrentSlots: 3,
+  dockAutoApproveSafeEdits: false,
 };
 
 const STORAGE_KEY = 'gcb_preferences_v1';
@@ -181,6 +201,10 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     merged.aiTimeoutMs = clampPreferenceAiTimeoutMs(merged.aiTimeoutMs);
     merged.compactNativePageHistory = merged.compactNativePageHistory !== false;
     merged.largePayloadAsAttachment = merged.largePayloadAsAttachment !== false;
+    merged.dockEnabled = merged.dockEnabled !== false;
+    merged.dockDefaultPlatform = normalizePlatform(merged.dockDefaultPlatform ?? merged.preferredPlatform);
+    merged.dockMaxConcurrentSlots = clampConcurrency(merged.dockMaxConcurrentSlots ?? merged.maxConcurrentWorkers);
+    merged.dockAutoApproveSafeEdits = merged.dockAutoApproveSafeEdits === true;
     merged.aiTimeoutMaxRetries = clampRetryCount(
       merged.aiTimeoutMaxRetries,
       DEFAULT_AI_TIMEOUT_MAX_RETRIES,
@@ -217,6 +241,10 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
   next.aiTimeoutMs = clampPreferenceAiTimeoutMs(next.aiTimeoutMs);
   next.compactNativePageHistory = next.compactNativePageHistory !== false;
   next.largePayloadAsAttachment = next.largePayloadAsAttachment !== false;
+    next.dockEnabled = next.dockEnabled !== false;
+    next.dockDefaultPlatform = normalizePlatform(next.dockDefaultPlatform ?? next.preferredPlatform);
+    next.dockMaxConcurrentSlots = clampConcurrency(next.dockMaxConcurrentSlots ?? next.maxConcurrentWorkers);
+    next.dockAutoApproveSafeEdits = next.dockAutoApproveSafeEdits === true;
   next.aiTimeoutMaxRetries = clampRetryCount(
     next.aiTimeoutMaxRetries,
     DEFAULT_AI_TIMEOUT_MAX_RETRIES,
