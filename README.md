@@ -54,21 +54,19 @@
 
 ### 接入外部宿主 Agent（Antigravity / Cursor / Codex / Claude Code）
 
-希望在主力 IDE / CLI Agent 中把独立子任务、联网调研、长上下文审查或跨模块补测派发给浏览器里的 Gemini Web / AI Studio 后台执行时，只需 3 步：
+希望在主力 IDE / CLI Agent 中把独立子任务、联网调研、长上下文审查或跨模块补测派发给浏览器里的 Gemini Web / AI Studio 后台执行时，**无需提前手动开浏览器，也无需提前用命令行逐个授权目录**，只需一步写入配置即可开箱即用：
 
 ```bash
-# 1. 授权工作区或顶层项目父目录（--allow-subdirectories 允许按子仓库自动收窄隔离作用域）
-gcb-setup authorize-dir /path/to/projects --allow-subdirectories
-
-# 2. 一键写入 MCP 配置（gcb-host mcp-stdio）并投放防套娃 Skill（~/.agents/skills/gcb-dock/SKILL.md）
-#    可选目标：antigravity | cursor | codex | claude | all（支持 --dry-run 预览）
+# 一键写入 MCP 配置（gcb-host mcp-stdio）并投放防套娃 Skill（~/.agents/skills/gcb-dock/SKILL.md）
+# 可选目标：antigravity | cursor | codex | claude | all（支持 --dry-run 预览）
 gcb-setup install-agent all
 
-# 3. 体检确认 Chrome Native Host、daemon.json、Loopback 端点与各宿主配置均已就绪
-gcb-setup doctor-agent
+# 【多账号 / 独立浏览器实例可选】绑定专属 Chrome User Data Dir 与 Profile（支持环境变量 GCB_CHROME_USER_DATA_DIR / GCB_CHROME_PROFILE_DIRECTORY）：
+gcb-setup install-agent all --chrome-user-data-dir "D:\chrome-gemini-work" --chrome-profile "Profile 1"
 ```
 
-保持 Chrome 打开后，外部 Agent 即可直接调用 `gcb_dispatch`（支持 `use_worktree: true` 并发零冲突改码）、`gcb_followup`（复用同一 `conv_id` 多轮追问）、`gcb_status` 与 `gcb_cancel`，也可随时运行 `gcb-setup resolve-workspace --dir <path>` 预检路径归属与授权状态。
+- **浏览器离线自动拉起 + 多账号数据目录隔离**：调用 `gcb_dispatch` 等工具时，若未检测到本地 `gcb-host` 端口，会自动拉起 Chrome 打开 `https://gemini.google.com/app`（或 AI Studio，自动透传 `GCB_CHROME_USER_DATA_DIR` / `GCB_CHROME_PROFILE_DIRECTORY` / `GCB_CHROME_BIN`）并等待扩展连接就绪，彻底消除 `GCB_BROWSER_OFFLINE` 前置负担。
+- **未授权目录按需弹窗一键加入**：首次向新项目目录派活时，无需提前跑 `authorize-dir`；`gcb-host` 检测到目录未授权会自动弹出系统原生确认窗口，点击确认即自动加入授权工作区（支持子目录自动收窄隔离）并无缝继续执行任务（无头/批量场景仍保留 `gcb-setup authorize-dir <path> --allow-subdirectories` 与 `gcb-setup doctor-agent`）。
 
 ### 开始写代码
 
