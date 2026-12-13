@@ -33,11 +33,11 @@ cargo build --release --bin gcb-host --bin gcb-setup
 
 1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，加载 `extension/.output/chrome-mv3`。
 2. 打开扩展侧边栏右上角 **设置** 管理面板（或首次安装自动弹出的绑定页），在 **Chrome 扩展固定 ID** 栏点击 **复制 ID**。
-3. 双击运行 `host\target\release\gcb-setup.exe`（或 `installer\windows\Launch-Setup.cmd`）：
-   - 点击 **粘贴剪贴板** 填入 32 位扩展 ID（程序自动校验格式并检测本地 `gcb-host.exe`）。
-   - 可选浏览选择一个初始本地项目目录。
-   - 点击 **一键绑定并初始化**，自动完成二进制同步部署、写入 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
-4. 回到 Chrome 扩展侧边栏 **设置** 管理面板即可查看本地 Host 握手元数据，并随时授权或撤销本地项目目录。
+3. 双击运行 `host\target\release\gcb-setup.exe`（或 `installer\windows\Launch-Setup.cmd`），在桌面控制中心一站式完成：
+   - **卡片 1 · Native Host 与 Chrome 扩展绑定**：点击 **粘贴剪贴板** 填入 32 位扩展 ID，点击 **一键绑定并初始化 Host**，自动完成二进制同步部署、写入 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
+   - **卡片 2 · GCB Dock 外部 Agent 协同与多账号 Chrome**：勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），可选填入多账号专属 Chrome 数据目录（`--user-data-dir`）与 Profile 子目录名，点击 **一键写入 / 更新外部 Agent Dock 配置**。
+   - **卡片 3 · 已授权本地项目目录管理**：可视化查看所有已授权目录、添加工程或顶层父目录、一键切换「子目录自动收窄派发」或撤销授权（未提前添加的目录在首次派活时也会自动弹窗确认加入）。
+4. 回到浏览器扩展 **初始化与配置页（`setup.html`）** 或侧边栏 **设置**，还可按需微调 **第一次会话（Round 1）启动注入内容**（技术栈/2层目录树、Git 分支状态、`AGENTS.md`/`GEMINI.md`/`CLAUDE.md` 项目规范、本地 MCP 工具摘要）、默认执行权限档位以及 Dock 后台并发标签页数。
 
 ## 4. 命令行自注册与诊断（CLI / Inno Setup）
 
