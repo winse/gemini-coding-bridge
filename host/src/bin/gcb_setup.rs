@@ -1,13 +1,35 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(windows)]
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 {
+        attach_parent_console_if_cli();
+        if let Some(code) = gcb_host::setup::try_handle_v8_agent_cli(&args) {
+            std::process::exit(code);
+        }
+    }
     win_gui::run();
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("gcb-setup GUI is built for Windows. On Unix/macOS, use `gcb-host register --extension-id <32-char-id>`.");
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = gcb_host::setup::try_handle_v8_agent_cli(&args) {
+        std::process::exit(code);
+    }
+    eprintln!(
+        "gcb-setup CLI subcommands: `install-agent [antigravity|cursor|codex|claude|all] [--dry-run]`, `authorize-dir <path> [--allow-subdirectories]`, `resolve-workspace --dir <path>`, `doctor-agent`.
+(Windows GUI mode runs on Windows; for Native Host binding on Unix/macOS use `gcb-host register --extension-id <32-char-id>`.)"
+    );
     std::process::exit(1);
 }
 
