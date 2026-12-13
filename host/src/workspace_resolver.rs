@@ -606,6 +606,17 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// Builds a spec-conforming `file://` URI for a local directory on both
+    /// Unix (`file:///tmp/x`) and Windows (`file:///C:/x`).
+    fn file_uri(path: &Path) -> String {
+        let slashed = path.to_string_lossy().replace('\\', "/");
+        if slashed.starts_with('/') {
+            format!("file://{slashed}")
+        } else {
+            format!("file:///{slashed}")
+        }
+    }
+
     #[test]
     fn decodes_windows_verbatim_and_utf8_file_uris() {
         let p = parse_path_or_file_uri("file:///d%3A/work/%E9%A1%B9%E7%9B%AE/my%20app").unwrap();
@@ -632,7 +643,7 @@ mod tests {
         fs::create_dir_all(&dir_l2).unwrap();
         fs::create_dir_all(&dir_l3).unwrap();
 
-        let l2_uri = format!("file://{}", dir_l2.to_string_lossy());
+        let l2_uri = file_uri(&dir_l2);
         let mcp_roots = vec![l2_uri];
 
         // 1. L1 explicit_dir beats L2 mcp_roots and L3 client_cwd
@@ -661,8 +672,8 @@ mod tests {
 
         // 3. Multi-root MCP workspace without explicit_dir -> WORKSPACE_REQUIRED
         let multi_roots = vec![
-            format!("file://{}", dir_l1.to_string_lossy()),
-            format!("file://{}", dir_l2.to_string_lossy()),
+            file_uri(&dir_l1),
+            file_uri(&dir_l2),
         ];
         let err_multi = resolve_workspace(&WorkspaceCandidateInput {
             explicit_dir: None,
