@@ -204,7 +204,8 @@ pub fn discover_chrome_executable(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Builds the exact command line arguments passed to the Chrome binary for multi-account support.
+/// Builds the exact command line arguments passed to Chrome / Edge for multi-account support
+/// and zero background tab throttling / window-occlusion freezing during long streaming tasks.
 pub fn build_chrome_launch_args(cfg: &ResolvedBrowserLaunch) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(ref data_dir) = cfg.user_data_dir {
@@ -215,6 +216,12 @@ pub fn build_chrome_launch_args(cfg: &ResolvedBrowserLaunch) -> Vec<String> {
         if !trimmed.is_empty() {
             args.push(format!("--profile-directory={trimmed}"));
         }
+    }
+    if env::var("GCB_CHROME_ALLOW_THROTTLING").as_deref() != Ok("1") {
+        args.push("--disable-background-timer-throttling".to_string());
+        args.push("--disable-renderer-backgrounding".to_string());
+        args.push("--disable-backgrounding-occluded-windows".to_string());
+        args.push("--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling".to_string());
     }
     args.push("--new-tab".to_string());
     args.push(cfg.target_url.clone());
@@ -402,6 +409,10 @@ mod tests {
             vec![
                 "--user-data-dir=/tmp/chrome-acct-2",
                 "--profile-directory=Profile 2",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
                 "--new-tab",
                 "https://gemini.google.com/app"
             ]
