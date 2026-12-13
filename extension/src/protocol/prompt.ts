@@ -1,3 +1,4 @@
+import { getActiveRoundOneBootstrapOptions } from './bootstrap-config';
 import { buildProgressiveMcpPromptSection, McpToolDescriptor } from '../mcp/catalog';
 import type { WorkspaceBootstrapSnapshot } from '../native/client';
 import { BuiltinToolName, PROTOCOL_VERSION, SubagentRoleName, ToolName } from './schemas';
@@ -19,6 +20,12 @@ export interface PromptContext {
   mcpTools?: McpToolDescriptor[];
   readOnlyMcpOnly?: boolean;
   bootstrap?: WorkspaceBootstrapSnapshot;
+  bootstrapOptions?: {
+    includeTree?: boolean;
+    includeGitStatus?: boolean;
+    includeProjectInstructions?: boolean;
+    includeMcpTools?: boolean;
+  };
 }
 
 export interface SubagentPromptContext {
@@ -100,52 +107,65 @@ export function buildTurnProtocolFooter(params: {
   ].join('\n');
 }
 
-function formatWorkspaceBootstrapSection(bootstrap?: WorkspaceBootstrapSnapshot): string[] {
+function formatWorkspaceBootstrapSection(
+  bootstrap?: WorkspaceBootstrapSnapshot,
+  opts?: PromptContext['bootstrapOptions'],
+): string[] {
   if (!bootstrap) return [];
-  const lines: string[] = [
-    '[工作区快照（已预加载，无需重复调用 project_info / 顶层 list_files）]',
-  ];
-  if (bootstrap.languages && bootstrap.languages.length > 0) {
-    lines.push(`- 技术栈: ${bootstrap.languages.join(', ')}`);
+  const incTree = opts?.includeTree !== false;
+  const incGit = opts?.includeGitStatus !== false;
+  const incInstr = opts?.includeProjectInstructions !== false;
+  if (!incTree && !incGit && !incInstr) return [];
+
+  const bodyLines: string[] = [];
+  if (incTree) {
+    if (bootstrap.languages && bootstrap.languages.length > 0) {
+      bodyLines.push(`- 技术栈: ${bootstrap.languages.join(', ')}`);
+    }
+    if (bootstrap.scripts && bootstrap.scripts.length > 0) {
+      bodyLines.push(`- 可用脚本: ${bootstrap.scripts.join(' | ')}`);
+    }
+    if (bootstrap.cargoMembers && bootstrap.cargoMembers.length > 0) {
+      bodyLines.push(`- Cargo: ${bootstrap.cargoMembers.join(' | ')}`);
+    }
   }
-  if (bootstrap.scripts && bootstrap.scripts.length > 0) {
-    lines.push(`- 可用脚本: ${bootstrap.scripts.join(' | ')}`);
-  }
-  if (bootstrap.cargoMembers && bootstrap.cargoMembers.length > 0) {
-    lines.push(`- Cargo: ${bootstrap.cargoMembers.join(' | ')}`);
-  }
-  if (bootstrap.git) {
+  if (incGit && bootstrap.git) {
     const branch = bootstrap.git.branch ? `分支=${bootstrap.git.branch}` : '分支=unknown';
     const statusList = bootstrap.git.status ?? [];
     if (statusList.length === 0) {
-      lines.push(`- Git: ${branch}（工作区干净）`);
+      bodyLines.push(`- Git: ${branch}（工作区干净）`);
     } else {
       const more =
         bootstrap.git.statusTruncatedCount && bootstrap.git.statusTruncatedCount > 0
           ? ` (+${bootstrap.git.statusTruncatedCount} more)`
           : '';
-      lines.push(`- Git: ${branch} | 变更(${statusList.length}${more}): ${statusList.slice(0, 15).join(', ')}`);
+      bodyLines.push(`- Git: ${branch} | 变更(${statusList.length}${more}): ${statusList.slice(0, 15).join(', ')}`);
     }
   }
-  if (bootstrap.tree && bootstrap.tree.length > 0) {
+  if (incTree && bootstrap.tree && bootstrap.tree.length > 0) {
     const more =
       bootstrap.treeTruncatedCount && bootstrap.treeTruncatedCount > 0
         ? ` ... (+${bootstrap.treeTruncatedCount} more)`
         : '';
-    lines.push(`- 顶层目录(depth≤2): ${bootstrap.tree.join(', ')}${more}`);
+    bodyLines.push(`- 顶层目录(depth≤2): ${bootstrap.tree.join(', ')}${more}`);
   }
-  if (bootstrap.instructions && bootstrap.instructions.content) {
+  if (incInstr && bootstrap.instructions && bootstrap.instructions.content) {
     const instr = bootstrap.instructions;
-    lines.push(`[项目规范 ${instr.path}${instr.truncated ? '（已截断前 6 KiB，可按需 read_files 续读）' : ''}]`);
+    bodyLines.push(`[项目规范 ${instr.path}${instr.truncated ? '（已截断前 6 KiB，可按需 read_files 续读）' : ''}]`);
     if (instr.truncated && instr.headings && instr.headings.length > 0) {
-      lines.push(`章节索引: ${instr.headings.join(' | ')}`);
+      bodyLines.push(`章节索引: ${instr.headings.join(' | ')}`);
     }
-    lines.push(instr.content);
+    bodyLines.push(instr.content);
   }
-  return lines;
+  if (bodyLines.length === 0) return [];
+  return [
+    '[工作区快照（已预加载，无需重复调用 project_info / 顶层 list_files）]',
+    ...bodyLines,
+  ];
 }
 
 export function buildInitialTaskPrompt(ctx: PromptContext): string {
+  const effectiveBootstrapOpts = ctx.bootstrapOptions ?? getActiveRoundOneBootstrapOptions();
   const isReadOnlyMode = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
   const enableSub = ctx.enableSubagents !== false;
   const builtinToolNames: BuiltinToolName[] = isReadOnlyMode
@@ -186,7 +206,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
 
   const toolLines = builtinToolNames.map((name) => getToolSignature(name, ctx.os));
 
-  const mcpLines = buildProgressiveMcpPromptSection(ctx.mcpTools ?? [], {
+  const mcpLines = effectiveBootstrapOpts.includeMcpTools === false ? [] : buildProgressiveMcpPromptSection(ctx.mcpTools ?? [], {
     readOnlyOnly: ctx.readOnlyMcpOnly ?? isReadOnlyMode,
   });
 
@@ -230,7 +250,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     `[本轮标识] v=${PROTOCOL_VERSION} | session="${ctx.session}" | request="${ctx.request}" | round=${ctx.round}`,
     `[环境信息] 项目="${ctx.projectName}" | OS="${ctx.os}"${isReadOnlyMode ? ' | 模式="ask(只读)"' : ''}`,
     ...multiFolderLines,
-    ...formatWorkspaceBootstrapSection(ctx.bootstrap),
+    ...formatWorkspaceBootstrapSection(ctx.bootstrap, effectiveBootstrapOpts),
     '[内置本地工具签名]',
     ...toolLines,
     ...mcpLines,

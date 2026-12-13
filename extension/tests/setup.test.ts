@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { isTrustedExtensionUiSender } from '../entrypoints/background';
 import { mountSetupPageApp } from '../entrypoints/setup/ui';
 import { mountSidePanelApp } from '../entrypoints/sidepanel/ui';
+import { buildInitialTaskPrompt } from '../src/protocol/prompt';
 import { BridgeDashboardState } from '../src/runtime-messages';
 import {
   buildDirectHostCliCommand,
@@ -40,7 +41,7 @@ function makeDashboardState(
     hostError: null,
     hostInfo: {
       hostName: NATIVE_HOST_ID,
-      hostVersion: '0.1.0',
+      hostVersion: '0.2.2',
       protocolVersion: 1,
       os: 'windows',
       arch: 'x86_64',
@@ -54,14 +55,36 @@ function makeDashboardState(
         name: 'order-service',
         displayHint: 'D:\\workspace\\order-service',
         allowSendToGemini: true,
+        allowSubdirectoryDispatch: true,
         lastUsedAtMs: 1700000000000,
       },
     ],
+    dockAgentStatus: {
+      antigravity: true,
+      cursor: true,
+      codex: false,
+      claude: false,
+      skillInstalled: true,
+      skillPath: 'C:\\Users\\demo\\.agents\\skills\\gcb-dock\\SKILL.md',
+      chromeUserDataDir: null,
+      chromeProfileDirectory: null,
+      daemonOnline: true,
+      daemonPort: 17890,
+      extensionConnected: true,
+    },
     preferences: {
       mode: 'edit',
       autoSend: false,
       selectedWorkspaceId: 'ws_demo',
       agentAllowedCommands: ['git status --short'],
+      bootstrapIncludeTree: true,
+      bootstrapIncludeGitStatus: true,
+      bootstrapIncludeProjectInstructions: true,
+      bootstrapIncludeMcpTools: true,
+      dockEnabled: true,
+      dockDefaultPlatform: 'gemini',
+      dockMaxConcurrentSlots: 3,
+      dockAutoApproveSafeEdits: false,
     },
     activeTabGemini: null,
     checkpoint: null,
@@ -168,19 +191,37 @@ describe('Background Sender Guard: isTrustedExtensionUiSender', () => {
   });
 });
 
-describe('Streamlined Setup UI Component (Rust gcb-setup.exe Flow)', () => {
-  it('replaces script copy panels with gcb-setup.exe binding flow and completes handshake + preferences', async () => {
+describe('Organized 4-Section Setup Control Center UI', () => {
+  it('renders Host binding, First-Session (Round-1) bootstrap anatomy, Authorized Directories controls, and GCB Dock config', async () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
 
     let savedPatch: unknown = null;
-    const mockState = makeDashboardState();
+    let installedDockArgs: unknown = null;
+    let toggledSubdirArgs: [string, boolean] | null = null;
+    let mockState = makeDashboardState();
     const checkConnection = vi.fn(async () => mockState);
 
     mountSetupPageApp(root, {
       detectedExtensionId: VALID_EXT_ID,
       checkConnection,
       pickWorkspace: checkConnection,
+      updateWorkspaceOptions: vi.fn(async (wsId, allowSub) => {
+        toggledSubdirArgs = [wsId, allowSub];
+        mockState = makeDashboardState({
+          workspaces: [
+            {
+              ...mockState.workspaces[0]!,
+              allowSubdirectoryDispatch: allowSub,
+            },
+          ],
+        });
+        return mockState;
+      }),
+      installDockAgent: vi.fn(async (params) => {
+        installedDockArgs = params;
+        return mockState;
+      }),
       async savePreferences(patch) {
         savedPatch = patch;
         return checkConnection();
@@ -191,7 +232,10 @@ describe('Streamlined Setup UI Component (Rust gcb-setup.exe Flow)', () => {
     expect(root.querySelector('[data-testid="card-generated-script"]')).toBeNull();
     expect(root.querySelector('[data-testid="generated-code-box"]')).toBeNull();
     expect(root.querySelector('[data-testid="card-desktop-bind"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="first-session-anatomy"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="card-dock-setup"]')).not.toBeNull();
     expect(root.textContent).toContain('gcb-setup.exe');
+    expect(root.textContent).toContain('第一次会话（Round 1）启动内容');
 
     expect(root.textContent).toContain('✓ 1. 复制扩展 ID');
     expect(root.textContent).toContain('○ 2. gcb-setup.exe 绑定握手');
@@ -213,29 +257,107 @@ describe('Streamlined Setup UI Component (Rust gcb-setup.exe Flow)', () => {
       root.querySelector<HTMLButtonElement>('[data-testid="btn-save-and-open-gemini"]')!.disabled,
     ).toBe(true);
 
+    // Complete Host handshake
     root.querySelector<HTMLButtonElement>('[data-testid="btn-verify-handshake"]')!.click();
     await vi.waitFor(() => {
       expect(root.textContent).toContain('✓ 2. gcb-setup.exe 绑定握手');
       expect(root.textContent).toContain('✓ 3. 项目已授权');
       expect(root.textContent).toContain('order-service');
+      expect(root.textContent).toContain('子目录自动收窄 ✓');
     });
 
-    expect(
-      root.querySelector<HTMLButtonElement>('[data-testid="btn-setup-pick-workspace"]')!.disabled,
-    ).toBe(false);
-    expect(
-      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.disabled,
-    ).toBe(false);
-    expect(
-      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-and-open-gemini"]')!.disabled,
-    ).toBe(false);
+    // Toggle Round-1 Git status off and save preferences
+    const gitBootstrapChk = root.querySelector<HTMLInputElement>(
+      '[data-testid="check-bootstrap-git"]',
+    )!;
+    expect(gitBootstrapChk.checked).toBe(true);
+    gitBootstrapChk.click();
 
     root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.click();
     await vi.waitFor(() => {
-      expect(savedPatch).toMatchObject({ mode: 'agent', autoSend: false });
+      expect(savedPatch).toMatchObject({
+        mode: 'agent',
+        autoSend: false,
+        bootstrapIncludeTree: true,
+        bootstrapIncludeGitStatus: false,
+        bootstrapIncludeProjectInstructions: true,
+        bootstrapIncludeMcpTools: true,
+      });
+      expect(root.textContent).toContain('已保存首轮注入与默认策略');
+    });
+
+    // Toggle workspace subdirectory narrowing directly from Setup UI
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-toggle-subdir-ws_demo"]')!.click();
+    await vi.waitFor(() => {
+      expect(toggledSubdirArgs).toEqual(['ws_demo', false]);
+      expect(root.textContent).toContain('仅精确根目录');
+    });
+
+    // Configure Multi-Account Chrome User Data Dir & 1-click install Dock agents
+    const chromeDirIn = root.querySelector<HTMLInputElement>(
+      '[data-testid="input-dock-chrome-data-dir"]',
+    )!;
+    chromeDirIn.value = 'D:\\chrome-gemini-acct2';
+    chromeDirIn.dispatchEvent(new Event('input'));
+
+    const chromeProfIn = root.querySelector<HTMLInputElement>(
+      '[data-testid="input-dock-chrome-profile"]',
+    )!;
+    chromeProfIn.value = 'Profile 2';
+    chromeProfIn.dispatchEvent(new Event('input'));
+
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-install-dock-agents"]')!.click();
+    await vi.waitFor(() => {
+      expect(installedDockArgs).toEqual({
+        target: 'antigravity,cursor,codex,claude',
+        chromeUserDataDir: 'D:\\chrome-gemini-acct2',
+        chromeProfileDirectory: 'Profile 2',
+      });
     });
 
     root.remove();
+  });
+
+  it('respects Round-1 bootstrapOptions toggles inside buildInitialTaskPrompt', () => {
+    const sampleBootstrap = {
+      languages: ['Rust (Cargo)', 'TypeScript'],
+      scripts: ['test', 'build'],
+      tree: ['src/', 'Cargo.toml'],
+      git: { branch: 'main', status: [' M src/lib.rs'] },
+      instructions: { path: 'AGENTS.md', content: 'Always run cargo test.' },
+    };
+
+    const fullPrompt = buildInitialTaskPrompt({
+      session: 's1',
+      request: 'r1',
+      round: 1,
+      projectName: 'demo',
+      os: 'windows',
+      userTask: 'Fix bug',
+      bootstrap: sampleBootstrap,
+    });
+    expect(fullPrompt).toContain('技术栈: Rust (Cargo), TypeScript');
+    expect(fullPrompt).toContain('Git: 分支=main');
+    expect(fullPrompt).toContain('[项目规范 AGENTS.md]');
+
+    const minimalPrompt = buildInitialTaskPrompt({
+      session: 's1',
+      request: 'r1',
+      round: 1,
+      projectName: 'demo',
+      os: 'windows',
+      userTask: 'Fix bug',
+      bootstrap: sampleBootstrap,
+      bootstrapOptions: {
+        includeTree: false,
+        includeGitStatus: false,
+        includeProjectInstructions: false,
+        includeMcpTools: false,
+      },
+    });
+    expect(minimalPrompt).not.toContain('技术栈:');
+    expect(minimalPrompt).not.toContain('Git: 分支=main');
+    expect(minimalPrompt).not.toContain('[项目规范 AGENTS.md]');
   });
 
   it('locks downstream steps progressively when extension ID is invalid or workspace is missing', async () => {
@@ -322,7 +444,7 @@ describe('SidePanel Settings Management Panel (Migrated Metadata)', () => {
     const panel = root.querySelector('[data-testid="panel-settings"]')!;
     expect(panel).not.toBeNull();
     expect(panel.querySelector('[data-testid="settings-extension-id"]')!.textContent).toBe(VALID_EXT_ID);
-    expect(panel.querySelector('[data-testid="settings-host-meta"]')!.textContent).toContain('v0.1.0');
+    expect(panel.querySelector('[data-testid="settings-host-meta"]')!.textContent).toContain('v0.2.2');
     expect(panel.querySelector('[data-testid="settings-host-meta"]')!.textContent).toContain('GCB/1');
     expect(panel.querySelector('[data-testid="settings-workspace-item"]')!.textContent).toContain('order-service');
 
