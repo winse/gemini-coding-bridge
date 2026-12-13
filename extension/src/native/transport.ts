@@ -18,6 +18,14 @@ export interface RpcResponseEnvelope {
   error?: ProtocolError;
 }
 
+export interface HostCommandEnvelope {
+  v: 1;
+  kind: 'host_command';
+  cmdId: string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
 export interface NativePortLike {
   postMessage(message: unknown): void;
   disconnect(): void;
@@ -54,6 +62,7 @@ export class NativeTransport {
   private seq = 0;
   private readonly pending = new Map<string, PendingCall>();
   private readonly disconnectListeners = new Set<(reason: string) => void>();
+  private readonly hostCommandListeners = new Set<(cmd: HostCommandEnvelope) => void>();
   private readonly portFactory: NativePortFactory;
 
   constructor(portFactory?: NativePortFactory) {
@@ -78,6 +87,11 @@ export class NativeTransport {
   onDisconnect(listener: (reason: string) => void): () => void {
     this.disconnectListeners.add(listener);
     return () => this.disconnectListeners.delete(listener);
+  }
+
+  onHostCommand(listener: (cmd: HostCommandEnvelope) => void): () => void {
+    this.hostCommandListeners.add(listener);
+    return () => this.hostCommandListeners.delete(listener);
   }
 
   ensureConnected(): NativePortLike {
@@ -165,8 +179,37 @@ export class NativeTransport {
 
   private handleIncoming(raw: unknown): void {
     if (!raw || typeof raw !== 'object') return;
+    const obj = raw as Record<string, unknown>;
+    if (obj.v !== PROTOCOL_VERSION) return;
+
+    // V8 bidirectional reverse control frame (`Host -> Extension`)
+    if (
+      obj.kind === 'host_command' &&
+      typeof obj.cmdId === 'string' &&
+      typeof obj.method === 'string'
+    ) {
+      const cmd: HostCommandEnvelope = {
+        v: PROTOCOL_VERSION,
+        kind: 'host_command',
+        cmdId: obj.cmdId,
+        method: obj.method,
+        params:
+          obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
+            ? (obj.params as Record<string, unknown>)
+            : {},
+      };
+      for (const listener of this.hostCommandListeners) {
+        try {
+          listener(cmd);
+        } catch {
+          // Isolate listener errors from forward RPC multiplexing
+        }
+      }
+      return;
+    }
+
     const msg = raw as Partial<RpcResponseEnvelope>;
-    if (msg.v !== PROTOCOL_VERSION || typeof msg.id !== 'string') return;
+    if (typeof msg.id !== 'string') return;
 
     const entry = this.pending.get(msg.id);
     if (!entry) return;
