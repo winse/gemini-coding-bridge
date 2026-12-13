@@ -87,6 +87,26 @@ gcb-setup install-agent all \
 }
 ```
 
+
+## 2.5 浏览器后台常驻与防休眠节流优化（必看 · 防止切后台断流或卡住）
+
+现代浏览器默认启用 **后台标签页休眠与资源节流（Background Tab Throttling）**，操作系统也带有 **窗口遮挡检测（Window Occlusion）**。当你切到其他软件、把浏览器最小化或全屏遮挡时，浏览器可能冻结后台 JS 计时器与流式渲染，导致长回答暂停、切回才一次性刷出甚至连接超时。
+
+除了扩展已自动将工作标签页设为 `autoDiscardable: false`、且 `gcb-host` 自动拉起实例时已附加防节流启动参数外，强烈建议在你的日常浏览器中花 **3 分钟** 完成以下一次性白名单配置（`setup.html` 卡片 5 与 `gcb-setup.exe` 卡片 4 均内置了一键复制按钮）：
+
+### 方法一：Google Chrome 浏览器
+1. **打开性能设置**：地址栏输入 `chrome://settings/performance` 并回车（或右上角 `⋮ -> 设置 -> 性能`）。
+2. **加入常驻活跃白名单**：在「常规 -> **始终让这些网站保持活跃状态**」点击 **添加**，手动添加 `gemini.google.com`（若同时使用 AI Studio 可一并添加 `aistudio.google.com`）。
+3. **关闭节能模式**：向下滚到「电源」区块，关闭 **节能模式（Energy Saver）**（尤其笔记本未插电时会强行限频后台网页 CPU）。
+
+### 方法二：Microsoft Edge 浏览器
+1. **进入系统和性能**：地址栏输入 `edge://settings/system` 并回车（或右上角 `⋯ -> 设置 -> 系统和性能 -> 优化性能`）。
+2. **排除睡眠标签页**：在「睡眠标签页 -> **从不将这些网站置于睡眠状态**」点击 **添加**，输入 `gemini.google.com`（与 `aistudio.google.com`）保存。
+3. **关闭效率模式**：将页面上方的 **效率模式（Efficiency Mode）** 关闭（右上角绿色叶子图标消失）。
+
+### 额外实用技巧：独立小窗口防系统遮挡（Window Occlusion）
+如果浏览器被**最小化**或被另一个最大化窗口**100% 完全盖住**，Windows / macOS 系统仍可能暂停其后台渲染。在执行长代码生成、Deep Research 或后台 Dock 任务时，可在扩展 `setup.html` 点击 **「一键弹出 Gemini 独立常驻小窗」**（或手动把标签页拖成独立小窗口），**不要点最小化**，让它在屏幕角落露出一小角或放在副屏上，即可彻底避免被系统判定为遮挡冻结。
+
 ## 3. 日常使用场景与宿主 Prompt 示例
 
 接入完成后，在 Cursor、Antigravity、Codex 或 Claude Code 中直接用自然语言指挥主控 Agent 派活即可（`~/.agents/skills/gcb-dock/SKILL.md` 会自动引导主控 Agent 传入规范的绝对路径 `workspace_dir` 与高信噪比任务书）：

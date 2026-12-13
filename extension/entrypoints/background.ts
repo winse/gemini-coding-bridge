@@ -302,6 +302,9 @@ export default defineBackground({
         if (typeof workerTabId !== 'number') {
           throw new Error(`无法创建后台 ${getPlatformDisplayName(workerPlatform)} 工作标签页`);
         }
+        if (typeof chrome.tabs?.update === 'function') {
+          void chrome.tabs.update(workerTabId, { autoDiscardable: false }).catch(() => undefined);
+        }
 
         workerTabGroupId = await groupBackgroundWorkerTab({
           workerTabId,
@@ -1792,6 +1795,9 @@ export default defineBackground({
         ensureHostConnectedInBackground();
         const msg = raw as ContentToBackgroundMessage;
         const tabId = sender.tab.id;
+        if (sender.tab.autoDiscardable !== false && typeof chrome.tabs?.update === 'function') {
+          void chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => undefined);
+        }
         const workerTarget = workerAdaptersByTabId.get(tabId);
         if (workerTarget) {
           workerTarget.dispatchFromTrustedTab(tabId, sender.documentId, msg.event, senderPlatform);

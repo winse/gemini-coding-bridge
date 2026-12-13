@@ -198,6 +198,7 @@ describe('Organized 4-Section Setup Control Center UI', () => {
 
     let savedPatch: unknown = null;
     let installedDockArgs: unknown = null;
+    let compactWindowUrl: string | undefined;
     let toggledSubdirArgs: [string, boolean] | null = null;
     let mockState = makeDashboardState();
     const checkConnection = vi.fn(async () => mockState);
@@ -227,6 +228,7 @@ describe('Organized 4-Section Setup Control Center UI', () => {
         return checkConnection();
       },
       openGeminiWeb: vi.fn(async () => undefined),
+      openCompactGeminiWindow: vi.fn(async (u) => { compactWindowUrl = u; }),
     });
 
     expect(root.querySelector('[data-testid="card-generated-script"]')).toBeNull();
@@ -234,6 +236,15 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     expect(root.querySelector('[data-testid="card-desktop-bind"]')).not.toBeNull();
     expect(root.querySelector('[data-testid="first-session-anatomy"]')).not.toBeNull();
     expect(root.querySelector('[data-testid="card-dock-setup"]')).not.toBeNull();
+    const keepAliveCard = root.querySelector('[data-testid="card-browser-keepalive"]');
+    expect(keepAliveCard).not.toBeNull();
+    expect(keepAliveCard!.textContent).toContain('chrome://settings/performance');
+    expect(keepAliveCard!.textContent).toContain('edge://settings/system');
+    expect(keepAliveCard!.textContent).toContain('Window Occlusion');
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-open-compact-gemini-window"]')!.click();
+    await vi.waitFor(() => {
+      expect(compactWindowUrl).toBe('https://gemini.google.com/app');
+    });
     expect(root.textContent).toContain('gcb-setup.exe');
     expect(root.textContent).toContain('第一次会话（Round 1）启动内容');
 

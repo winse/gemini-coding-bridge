@@ -71,6 +71,21 @@ function bootstrapSetup(): void {
         window.open('https://gemini.google.com/app', '_blank', 'noopener');
       }
     },
+    async openCompactGeminiWindow(url = 'https://gemini.google.com/app') {
+      if (typeof chrome !== 'undefined' && chrome.windows?.create) {
+        await chrome.windows.create({
+          url,
+          type: 'normal',
+          width: 1020,
+          height: 760,
+          focused: true,
+        });
+      } else if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
+        await chrome.tabs.create({ url });
+      } else {
+        window.open(url, '_blank', 'noopener,width=1020,height=760');
+      }
+    },
   });
 
   void sendAction({ channel: 'gcb:ui-action', action: 'checkConnection' })

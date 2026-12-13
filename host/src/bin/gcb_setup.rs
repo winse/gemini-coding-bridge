@@ -33,7 +33,12 @@ fn main() {
 }
 
 #[cfg(windows)]
+#[path = "gcb_setup/dialogs.rs"]
+mod win_dialogs;
+
+#[cfg(windows)]
 mod win_gui {
+    use super::win_dialogs::{pick_path_dialog, read_clipboard_text, show_browser_keepalive_guide, write_clipboard_text};
     use gcb_host::resolve_default_data_dir;
     use gcb_host::setup::{
         discover_host_executable, inspect_setup_snapshot, run_authorize_dir,
@@ -62,10 +67,10 @@ mod win_gui {
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
+        CloseClipboard, GetClipboardData, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::UI::Controls::{
         InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
     };
@@ -138,6 +143,12 @@ mod win_gui {
     const ID_BTN_ADD_WS: i32 = 305;
     const ID_BTN_TOGGLE_SUBDIRS: i32 = 306;
     const ID_BTN_REVOKE_WS: i32 = 307;
+
+    // Card 4 / Bar: Browser Keep-Alive & Anti-Throttling
+    const ID_BTN_COPY_CHROME_PERF: i32 = 410;
+    const ID_BTN_COPY_EDGE_PERF: i32 = 411;
+    const ID_BTN_COPY_GEMINI_DOMAIN: i32 = 412;
+    const ID_BTN_KEEPALIVE_GUIDE: i32 = 413;
 
     // Footer & Diagnostics
     const ID_BTN_DOCTOR: i32 = 401;
@@ -384,34 +395,6 @@ mod win_gui {
     fn listbox_set_selected(hwnd: HWND, idx: usize) {
         unsafe {
             SendMessageW(hwnd, LB_SETCURSEL, idx, 0);
-        }
-    }
-
-    fn read_clipboard_text(owner: HWND) -> Option<String> {
-        unsafe {
-            if OpenClipboard(owner) == 0 {
-                return None;
-            }
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            let result = if !handle.is_null() {
-                let ptr = GlobalLock(handle) as *const u16;
-                if !ptr.is_null() {
-                    let mut len = 0usize;
-                    while *ptr.add(len) != 0 && len < 4096 {
-                        len += 1;
-                    }
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    let text = OsString::from_wide(slice).to_string_lossy().into_owned();
-                    GlobalUnlock(handle);
-                    Some(text)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            CloseClipboard();
-            result
         }
     }
 
@@ -899,124 +882,6 @@ mod win_gui {
                 ptr::null(),
                 SW_SHOWNORMAL,
             );
-        }
-    }
-
-    fn pick_path_dialog(owner: HWND, title: &str, pick_folder: bool) -> Option<PathBuf> {
-        const IID_IFILE_DIALOG: GUID = GUID::from_u128(0x42f85136_db7e_439c_85f1_e4075d135fc8);
-
-        #[repr(C)]
-        struct IFileDialog {
-            lp_vtbl: *const IFileDialogVtbl,
-        }
-        #[repr(C)]
-        struct IFileDialogVtbl {
-            _qi: *const c_void,
-            _ar: *const c_void,
-            release: unsafe extern "system" fn(*mut c_void) -> u32,
-            show: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
-            _sft: *const c_void,
-            _sfti: *const c_void,
-            _gfti: *const c_void,
-            _adv: *const c_void,
-            _unadv: *const c_void,
-            set_options: unsafe extern "system" fn(*mut c_void, FILEOPENDIALOGOPTIONS) -> HRESULT,
-            get_options:
-                unsafe extern "system" fn(*mut c_void, *mut FILEOPENDIALOGOPTIONS) -> HRESULT,
-            _sdf: *const c_void,
-            _sf: *const c_void,
-            _gf: *const c_void,
-            _gcs: *const c_void,
-            _sfn: *const c_void,
-            _gfn: *const c_void,
-            set_title: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
-            _sok: *const c_void,
-            _sfnl: *const c_void,
-            get_result: unsafe extern "system" fn(*mut c_void, *mut *mut IShellItem) -> HRESULT,
-            _ap: *const c_void,
-            _sde: *const c_void,
-            _cls: *const c_void,
-            _scg: *const c_void,
-            _ccd: *const c_void,
-            _sfil: *const c_void,
-        }
-        #[repr(C)]
-        struct IShellItem {
-            lp_vtbl: *const IShellItemVtbl,
-        }
-        #[repr(C)]
-        struct IShellItemVtbl {
-            _qi: *const c_void,
-            _ar: *const c_void,
-            release: unsafe extern "system" fn(*mut c_void) -> u32,
-            _bth: *const c_void,
-            _gp: *const c_void,
-            get_display_name: unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT,
-            _ga: *const c_void,
-            _cmp: *const c_void,
-        }
-
-        unsafe {
-            let hr_com = CoInitializeEx(
-                ptr::null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-            );
-            let need_uninit = hr_com == S_OK || hr_com == S_FALSE;
-            let mut raw: *mut c_void = ptr::null_mut();
-            let hr = CoCreateInstance(
-                &FileOpenDialog,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IFILE_DIALOG,
-                &mut raw,
-            );
-            if hr < 0 || raw.is_null() {
-                if need_uninit {
-                    CoUninitialize();
-                }
-                return None;
-            }
-            let dlg = raw.cast::<IFileDialog>();
-            let mut opts: FILEOPENDIALOGOPTIONS = 0;
-            let _ = ((*(*dlg).lp_vtbl).get_options)(dlg.cast(), &mut opts);
-            opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
-            if pick_folder {
-                opts |= FOS_PICKFOLDERS;
-            } else {
-                opts |= FOS_FILEMUSTEXIST;
-            }
-            let _ = ((*(*dlg).lp_vtbl).set_options)(dlg.cast(), opts);
-            let title_w = to_wide(title);
-            let _ = ((*(*dlg).lp_vtbl).set_title)(dlg.cast(), title_w.as_ptr());
-
-            let mut selected = None;
-            if ((*(*dlg).lp_vtbl).show)(dlg.cast(), owner) >= 0 {
-                let mut item: *mut IShellItem = ptr::null_mut();
-                if ((*(*dlg).lp_vtbl).get_result)(dlg.cast(), &mut item) >= 0 && !item.is_null() {
-                    let mut raw_path: PWSTR = ptr::null_mut();
-                    if ((*(*item).lp_vtbl).get_display_name)(
-                        item.cast(),
-                        SIGDN_FILESYSPATH,
-                        &mut raw_path,
-                    ) >= 0
-                        && !raw_path.is_null()
-                    {
-                        let mut len = 0usize;
-                        while *raw_path.add(len) != 0 {
-                            len += 1;
-                        }
-                        let slice = std::slice::from_raw_parts(raw_path, len);
-                        selected = Some(PathBuf::from(OsString::from_wide(slice)));
-                        CoTaskMemFree(raw_path.cast());
-                    }
-                    ((*(*item).lp_vtbl).release)(item.cast());
-                }
-            }
-            ((*(*dlg).lp_vtbl).release)(dlg.cast());
-            if need_uninit {
-                CoUninitialize();
-            }
-            selected
         }
     }
 
@@ -1638,7 +1503,86 @@ mod win_gui {
         state.card_controls.push(chk_subdirs);
 
         // =========================================================================
-        // Bottom Diagnostics & Log Area (y=608..730)
+        // Card 4 (x=20..920, y=604..686): 4. 浏览器后台常驻与防休眠节流优化
+        // =========================================================================
+        let c4_title = create_child(
+            hwnd,
+            hinst,
+            "STATIC",
+            "4. 浏览器后台常驻与防休眠节流（防切后台断流：加白名单 + 关节能/效率模式 + 独立小窗不最小化）",
+            SS_LEFT,
+            0,
+            s(34),
+            s(614),
+            s(872),
+            s(18),
+            0,
+        );
+        set_font(c4_title, state.font_section);
+        state.card_controls.push(c4_title);
+
+        let btn_cp_chrome = create_child(
+            hwnd,
+            hinst,
+            "BUTTON",
+            "复制 chrome://settings/performance",
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            s(34),
+            s(642),
+            s(242),
+            s(28),
+            ID_BTN_COPY_CHROME_PERF,
+        );
+        set_font(btn_cp_chrome, state.font_regular);
+
+        let btn_cp_edge = create_child(
+            hwnd,
+            hinst,
+            "BUTTON",
+            "复制 edge://settings/system",
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            s(284),
+            s(642),
+            s(208),
+            s(28),
+            ID_BTN_COPY_EDGE_PERF,
+        );
+        set_font(btn_cp_edge, state.font_regular);
+
+        let btn_cp_dom = create_child(
+            hwnd,
+            hinst,
+            "BUTTON",
+            "复制白名单 gemini.google.com",
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            s(500),
+            s(642),
+            s(208),
+            s(28),
+            ID_BTN_COPY_GEMINI_DOMAIN,
+        );
+        set_font(btn_cp_dom, state.font_regular);
+
+        let btn_ka_guide = create_child(
+            hwnd,
+            hinst,
+            "BUTTON",
+            "查看常驻设置与独立小窗指南",
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            s(716),
+            s(642),
+            s(190),
+            s(28),
+            ID_BTN_KEEPALIVE_GUIDE,
+        );
+        set_font(btn_ka_guide, state.font_bold);
+
+        // =========================================================================
+        // Bottom Diagnostics & Log Area (y=696..820)
         // =========================================================================
         let btn_doctor = create_child(
             hwnd,
@@ -1648,7 +1592,7 @@ mod win_gui {
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             0,
             s(20),
-            s(608),
+            s(696),
             s(176),
             s(30),
             ID_BTN_DOCTOR,
@@ -1663,7 +1607,7 @@ mod win_gui {
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             0,
             s(204),
-            s(608),
+            s(696),
             s(186),
             s(30),
             ID_BTN_OPEN_DIR,
@@ -1674,11 +1618,11 @@ mod win_gui {
             hwnd,
             hinst,
             "STATIC",
-            "提示：浏览器扩展「初始化与配置页」同样支持实时调整首轮会话注入项、Dock 并发槽位与授权目录。",
+            "提示：浏览器扩展「初始化与配置页」同样内置首轮会话注入开关、Dock 配置与一键弹出常驻小窗按钮。",
             SS_LEFT,
             0,
             s(404),
-            s(614),
+            s(702),
             s(516),
             s(20),
             0,
@@ -1699,9 +1643,9 @@ mod win_gui {
                 | ES_AUTOVSCROLL as u32,
             0,
             s(20),
-            s(644),
+            s(732),
             s(900),
-            s(92),
+            s(88),
             ID_EDIT_LOG,
         );
         set_font(edit_log, state.font_mono);
@@ -1783,6 +1727,17 @@ mod win_gui {
                         state.s(408),
                         state.s(920),
                         state.s(596),
+                        state.s(10),
+                        state.s(10),
+                    );
+
+                    // Card 4 (Full Width: Browser Keep-Alive & Anti-Throttling)
+                    RoundRect(
+                        hdc,
+                        state.s(20),
+                        state.s(604),
+                        state.s(920),
+                        state.s(684),
                         state.s(10),
                         state.s(10),
                     );
@@ -1943,6 +1898,33 @@ mod win_gui {
                         (ID_BTN_OPEN_DIR, BN_CLICKED) => {
                             open_install_dir(hwnd, state);
                         }
+                        (ID_BTN_COPY_CHROME_PERF, BN_CLICKED) => {
+                            if write_clipboard_text(hwnd, "chrome://settings/performance") {
+                                set_text(
+                                    state.edit_log,
+                                    "✓ 已复制 chrome://settings/performance —— 粘贴到 Chrome 地址栏回车，将 gemini.google.com 加入「始终让这些网站保持活跃状态」并关闭「节能模式」。",
+                                );
+                            }
+                        }
+                        (ID_BTN_COPY_EDGE_PERF, BN_CLICKED) => {
+                            if write_clipboard_text(hwnd, "edge://settings/system") {
+                                set_text(
+                                    state.edit_log,
+                                    "✓ 已复制 edge://settings/system —— 粘贴到 Edge 地址栏回车，将 gemini.google.com 加入「从不将这些网站置于睡眠状态」并关闭「效率模式」。",
+                                );
+                            }
+                        }
+                        (ID_BTN_COPY_GEMINI_DOMAIN, BN_CLICKED) => {
+                            if write_clipboard_text(hwnd, "gemini.google.com") {
+                                set_text(
+                                    state.edit_log,
+                                    "✓ 已复制 gemini.google.com —— 请粘贴到浏览器性能设置的常驻/防睡眠白名单输入框中（若同时使用 AI Studio 也建议添加 aistudio.google.com）。",
+                                );
+                            }
+                        }
+                        (ID_BTN_KEEPALIVE_GUIDE, BN_CLICKED) => {
+                            show_browser_keepalive_guide(hwnd);
+                        }
                         _ => {}
                     }
                 }
@@ -1990,7 +1972,7 @@ mod win_gui {
             RegisterClassExW(&wc);
 
             let win_w = 956;
-            let win_h = 786;
+            let win_h = 870;
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
             let x = (screen_w - win_w).max(0) / 2;
