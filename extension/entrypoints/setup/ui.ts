@@ -41,6 +41,7 @@ export interface SetupPageController {
   }): Promise<BridgeDashboardState>;
   savePreferences(patch: SetupPreferencesPatch): Promise<BridgeDashboardState>;
   openGeminiWeb(): Promise<void>;
+  openCompactGeminiWindow?(url?: string): Promise<void>;
 }
 
 /**
@@ -964,6 +965,154 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     grid.append(leftCol, rightCol);
     shell.appendChild(grid);
+
+    // =========================================================================
+    // Section 5 (Full-Width Bottom): 浏览器后台常驻与防休眠节流优化（Chrome / Edge / 独立小窗）
+    // =========================================================================
+    const keepAliveCard = el('section', 'panel-card keepalive-banner-card');
+    keepAliveCard.dataset.testid = 'card-browser-keepalive';
+    keepAliveCard.appendChild(
+      makeCardHeader(
+        '5',
+        '浏览器后台常驻与防休眠节流设置（防止后台长任务断流 / 卡住）',
+        el('span', 'badge-ok', '✓ 扩展已自动开启 autoDiscardable=false 与离线防节流启动参数'),
+      ),
+    );
+    keepAliveCard.appendChild(
+      el(
+        'p',
+        'card-desc',
+        '当你切换标签页、最小化窗口或被全屏软件遮挡时，浏览器的后台标签页节流（Background Tab Throttling）与系统窗口遮挡检测可能冻结网页 JS 和流式渲染，导致长任务暂停或切回才刷新。按下方 3 分钟完成一次浏览器性能白名单设置即可彻底解除限制：',
+      ),
+    );
+
+    const kaCols = el('div', 'keepalive-cols');
+
+    // Column 1: Google Chrome
+    const chromeBox = el('div', 'keepalive-box');
+    const chromeHead = el('div', 'keepalive-box-head');
+    chromeHead.appendChild(el('strong', 'field-label', '方法一：Google Chrome 浏览器（约 3 分钟）'));
+    const copyChromeUrlBtn = el('button', 'btn btn-xs', '复制 chrome://settings/performance');
+    copyChromeUrlBtn.type = 'button';
+    copyChromeUrlBtn.dataset.testid = 'btn-copy-chrome-perf-url';
+    copyChromeUrlBtn.addEventListener('click', () => {
+      void navigator.clipboard?.writeText('chrome://settings/performance');
+      setFeedback('已复制 chrome://settings/performance，请粘贴到浏览器地址栏并回车打开。');
+    });
+    chromeHead.appendChild(copyChromeUrlBtn);
+    chromeBox.append(
+      chromeHead,
+      el(
+        'div',
+        'keepalive-step',
+        '1. 打开性能设置：右上角「⋮ → 设置 → 性能」，或复制上方地址粘贴到地址栏回车（确认看到常规 / 内存 / 电源区块）。',
+      ),
+      el(
+        'div',
+        'keepalive-step',
+        '2. 加入常驻活跃白名单：在「常规 → 始终让这些网站保持活跃状态」点击添加，手动输入 gemini.google.com 与 aistudio.google.com（浏览器不再回收内存）。',
+      ),
+      el(
+        'div',
+        'keepalive-step',
+        '3. 关闭节能模式：滚至「电源」区块关闭「节能模式（Energy Saver）」（尤其笔记本未插电时会强行限频后台 CPU）。',
+      ),
+      el(
+        'div',
+        'keepalive-verify',
+        '验证：让 Gemini 生成长回答并切到其他标签页等待数秒再切回，回答已顺畅生成完毕无中断。',
+      ),
+    );
+
+    // Column 2: Microsoft Edge
+    const edgeBox = el('div', 'keepalive-box');
+    const edgeHead = el('div', 'keepalive-box-head');
+    edgeHead.appendChild(el('strong', 'field-label', '方法二：Microsoft Edge 浏览器（约 3 分钟）'));
+    const copyEdgeUrlBtn = el('button', 'btn btn-xs', '复制 edge://settings/system');
+    copyEdgeUrlBtn.type = 'button';
+    copyEdgeUrlBtn.dataset.testid = 'btn-copy-edge-perf-url';
+    copyEdgeUrlBtn.addEventListener('click', () => {
+      void navigator.clipboard?.writeText('edge://settings/system');
+      setFeedback('已复制 edge://settings/system，请粘贴到 Edge 地址栏并回车打开。');
+    });
+    edgeHead.appendChild(copyEdgeUrlBtn);
+    edgeBox.append(
+      edgeHead,
+      el(
+        'div',
+        'keepalive-step',
+        '1. 进入系统与性能：右上角「⋯ → 设置 → 系统和性能 → 优化性能」，或复制上方地址粘贴到地址栏回车。',
+      ),
+      el(
+        'div',
+        'keepalive-step',
+        '2. 排除睡眠标签页：在「睡眠标签页 → 从不将这些网站置于睡眠状态」点击添加 gemini.google.com 与 aistudio.google.com（后台图标不再变灰）。',
+      ),
+      el(
+        'div',
+        'keepalive-step',
+        '3. 关闭效率模式：将页面上方「效率模式（Efficiency Mode）」关闭（右上角绿色叶子图标消失，解除后台脚本计时器限制）。',
+      ),
+      el(
+        'div',
+        'keepalive-verify',
+        '快捷复制白名单域名：点击下方按钮可一键复制域名直接粘贴进白名单输入框。',
+      ),
+    );
+
+    const domainBtnRow = el('div', 'btn-row');
+    const copyGeminiDomainBtn = el('button', 'btn btn-xs', '复制 gemini.google.com');
+    copyGeminiDomainBtn.type = 'button';
+    copyGeminiDomainBtn.dataset.testid = 'btn-copy-domain-gemini';
+    copyGeminiDomainBtn.addEventListener('click', () => {
+      void navigator.clipboard?.writeText('gemini.google.com');
+      setFeedback('已复制域名：gemini.google.com');
+    });
+    const copyAiStudioDomainBtn = el('button', 'btn btn-xs', '复制 aistudio.google.com');
+    copyAiStudioDomainBtn.type = 'button';
+    copyAiStudioDomainBtn.addEventListener('click', () => {
+      void navigator.clipboard?.writeText('aistudio.google.com');
+      setFeedback('已复制域名：aistudio.google.com');
+    });
+    domainBtnRow.append(copyGeminiDomainBtn, copyAiStudioDomainBtn);
+    edgeBox.appendChild(domainBtnRow);
+
+    // Column 3: Independent Non-Minimized Window Trick (Anti Window-Occlusion)
+    const occBox = el('div', 'keepalive-box tip');
+    occBox.append(
+      el('strong', 'field-label', '实用技巧：独立小窗口防系统遮挡（Window Occlusion）'),
+      el(
+        'div',
+        'keepalive-step',
+        'Windows 与 macOS 具有系统级「窗口遮挡检测」：若将浏览器最小化，或用另一个全屏窗口完全盖住它，操作系统仍可能暂停后台网页渲染。',
+      ),
+      el(
+        'div',
+        'keepalive-step',
+        '执行 Deep Research、长代码生成或 GCB Dock 后台任务时，建议将 Gemini 单独拉成独立小窗口，不要点最小化，在屏幕角落露出一小角或放在副屏上；通过 gcb-host 自动拉起的实例也已默认注入防遮挡参数。',
+      ),
+    );
+    const popWinRow = el('div', 'btn-row');
+    const popGeminiWinBtn = el('button', 'btn btn-xs btn-primary', '一键弹出 Gemini 独立常驻小窗 ↗');
+    popGeminiWinBtn.type = 'button';
+    popGeminiWinBtn.dataset.testid = 'btn-open-compact-gemini-window';
+    popGeminiWinBtn.addEventListener('click', () => {
+      void (async () => {
+        if (controller.openCompactGeminiWindow) {
+          await controller.openCompactGeminiWindow('https://gemini.google.com/app');
+        } else {
+          await controller.openGeminiWeb();
+        }
+        setFeedback('已打开 Gemini 独立常驻窗口（请勿最小化，留在副屏或桌面角落露出即可防遮挡休眠）。');
+      })();
+    });
+    popWinRow.appendChild(popGeminiWinBtn);
+    occBox.appendChild(popWinRow);
+
+    kaCols.append(chromeBox, edgeBox, occBox);
+    keepAliveCard.appendChild(kaCols);
+
+    shell.appendChild(keepAliveCard);
     root.appendChild(shell);
   }
 
