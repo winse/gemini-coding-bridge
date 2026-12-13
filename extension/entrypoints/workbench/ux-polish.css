@@ -2114,6 +2114,7 @@ body,
 }
 
 .wb-sidebar-project-head {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2132,7 +2133,27 @@ body,
 }
 
 .wb-sidebar-project-head.is-selected {
-  color: var(--text-main);
+  background: transparent;
+  color: var(--text-link-hover);
+}
+
+.wb-sidebar-project-head.is-selected::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--accent-dot);
+  pointer-events: none;
+}
+
+.wb-sidebar-project-head.is-selected:hover,
+.wb-sidebar-project-head.is-selected.menu-open {
+  background: var(--bg-hover);
+  color: var(--text-link-hover);
 }
 
 .wb-sidebar-project-btn {
@@ -2157,7 +2178,7 @@ body,
 }
 
 .wb-sidebar-project-head.is-selected .wb-sidebar-project-btn {
-  font-weight: 560;
+  font-weight: 700;
 }
 
 .wb-sidebar-folder-icon {
@@ -2167,9 +2188,12 @@ body,
   flex-shrink: 0;
 }
 
-.wb-sidebar-project-head.is-selected .wb-sidebar-folder-icon,
 .wb-sidebar-project-head:hover .wb-sidebar-folder-icon {
   color: var(--text-sub);
+}
+
+.wb-sidebar-project-head.is-selected .wb-sidebar-folder-icon {
+  color: var(--accent-dot);
 }
 
 .wb-sidebar-project-name {
@@ -2185,6 +2209,10 @@ body,
   color: var(--text-dim);
   transform: rotate(28deg);
   flex-shrink: 0;
+}
+
+.wb-sidebar-project-head.is-selected .wb-sidebar-proj-pin {
+  color: var(--accent-dot);
 }
 
 .wb-sidebar-proj-pin .wb-svg-icon {
@@ -2203,8 +2231,18 @@ body,
 }
 
 .wb-sidebar-project-head.is-selected .wb-sidebar-project-actions {
-  opacity: 0.72;
+  opacity: 0.9;
   pointer-events: auto;
+}
+
+.wb-sidebar-project-head.is-selected .wb-sidebar-row-icon-btn {
+  color: var(--text-link-hover);
+}
+
+.wb-sidebar-project-head.is-selected .wb-sidebar-row-icon-btn:hover,
+.wb-sidebar-project-head.is-selected .wb-sidebar-row-icon-btn.active {
+  background: rgba(0, 0, 0, 0.08);
+  color: #1e40af;
 }
 
 .wb-sidebar-project-head:hover .wb-sidebar-project-actions,
@@ -2771,6 +2809,12 @@ body,
   font-weight: 550;
   line-height: 1;
   flex-shrink: 0;
+}
+
+.wb-sidebar-project-head.is-selected .wb-sidebar-proj-folder-count {
+  background: transparent;
+  border-color: rgba(37, 99, 235, 0.45);
+  color: var(--text-link-hover);
 }
 
 .wb-sidebar-project-head.is-dragging,

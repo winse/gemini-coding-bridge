@@ -10,9 +10,9 @@ export function consumePendingLoopGuardNudge(): string | null {
 
 export interface DoomLoopVerdict {
   tripped: boolean;
-  kind?: 'identical_calls' | 'identical_error' | 'no_progress' | 'long_exploration';
+  kind?: 'identical_calls' | 'identical_error' | 'no_progress';
   reason?: string;
-  /** Soft non-blocking system reminder injected into next round's tool results to help the AI converge before tripping. */
+  /** Soft non-blocking system reminder injected into next round's tool results to help the AI converge without pausing. */
   nudgeMessage?: string;
 }
 
@@ -68,18 +68,25 @@ function stableStringify(val: unknown): string {
 
 function extractExplorationKeys(call: ToolCallItem): string[] {
   const args = call.args ?? {};
+  const folder = normalizePath(args.folder ?? '');
   switch (call.name) {
     case 'read_files': {
       if (!Array.isArray(args.files)) return [];
       const keys: string[] = [];
       for (const item of args.files) {
         if (!item || typeof item !== 'object') continue;
-        const rec = item as { path?: unknown; startLine?: unknown; endLine?: unknown };
+        const rec = item as {
+          path?: unknown;
+          startLine?: unknown;
+          endLine?: unknown;
+          outlineOnly?: unknown;
+        };
         const p = normalizePath(rec.path);
         if (!p) continue;
         const start = typeof rec.startLine === 'number' ? rec.startLine : '';
         const end = typeof rec.endLine === 'number' ? rec.endLine : '';
-        keys.push(`read:${p}:${start}:${end}`);
+        const outline = rec.outlineOnly === true ? 'outline' : 'full';
+        keys.push(`read:${folder}\0${p}\0${start}\0${end}\0${outline}`);
       }
       return keys;
     }
@@ -88,22 +95,49 @@ function extractExplorationKeys(call: ToolCallItem): string[] {
       const depth = args.depth ?? '';
       const limit = args.limit ?? '';
       const cursor = args.cursor ?? '';
-      return [`list:${p}:${depth}:${limit}:${cursor}`];
+      return [`list:${folder}\0${p}\0${depth}\0${limit}\0${cursor}`];
     }
     case 'search': {
-      const query = String(args.query ?? '').trim();
+      const queries: string[] = [];
+      if (Array.isArray(args.queries)) {
+        for (const item of args.queries) {
+          const q = String(item ?? '').trim();
+          if (q) queries.push(q);
+        }
+      }
+      if (queries.length === 0) {
+        const single = String(args.query ?? '').trim();
+        if (single) queries.push(single);
+      }
+      if (queries.length === 0) return [];
       const mode = String(args.mode ?? 'literal');
+      const caseSensitive =
+        typeof args.caseSensitive === 'boolean' ? String(args.caseSensitive) : '';
       const path = normalizePath(args.path ?? '');
       const glob = String(args.glob ?? '');
       const contextLines = typeof args.contextLines === 'number' ? args.contextLines : '';
+      const limit = typeof args.limit === 'number' ? args.limit : '';
       const cursor = String(args.cursor ?? '');
-      return query ? [`search:${mode}:${path}:${glob}:${contextLines}:${query}:${cursor}`] : [];
+      return queries.map(
+        (q) =>
+          `search:${folder}\0${mode}\0${caseSensitive}\0${path}\0${glob}\0${contextLines}\0${limit}\0${q}\0${cursor}`,
+      );
     }
     case 'project_info':
-      return ['project_info'];
+      return [`project_info:${folder}`];
     case 'run_command':
     case 'start_job':
       return [`cmd:${call.name}:${stableStringify(args)}`];
+    case 'poll_job':
+      return [`job:poll:${stableStringify(args)}`];
+    case 'stop_job': {
+      const jobId = String(args.jobId ?? '').trim();
+      return jobId ? [`job:stop:${jobId}`] : [];
+    }
+    case 'stop_subagent': {
+      const id = String(args.id ?? '').trim();
+      return id ? [`sub:stop:${id}`] : [];
+    }
     case 'tool_lookup':
     case 'get_tool_schema':
       return [`meta:${call.name}:${stableStringify(args)}`];
@@ -117,16 +151,16 @@ function extractExplorationKeys(call: ToolCallItem): string[] {
 
 /**
  * OpenCode-inspired Doom-Loop & No-Progress Circuit Breaker ("知进退").
- * Distinguishes productive forward exploration (reading new files, searching unseen queries,
- * listing new directories, running passing diagnostic commands) from genuine spinning:
+ * Distinguishes productive forward exploration (reading new files/ranges/outlines, searching unseen
+ * queries, listing new directories, running passing diagnostic commands, advancing job polls) from
+ * genuine repetition/spinning:
  * 1. 3 consecutive identical tool call batches (exact same tool + args)
  * 2. 3 consecutive rounds hitting the exact same error signature
- * 3. N consecutive stagnant rounds (default 6) with zero edits AND zero novel successful exploration
+ * 3. N consecutive stagnant rounds (default 6) with zero edits AND zero novel successful progress
  *    (catches A->B->A->B re-read loops, repeated empty searches, or failing retries)
- * 4. For mutation tasks only: soft check-in after M consecutive rounds (default 12) of novel
- *    read-only exploration with no file edits yet. Pure read-only contexts (Ask mode, explore/reviewer
- *    subagents, or read-only analysis tasks like "分析一下当前的代码库") are never interrupted for
- *    reading brand-new code.
+ * 4. Continuous non-repeating exploration/execution is NEVER paused for manual confirmation. For
+ *    mutation tasks only, an optional soft non-blocking rhythm nudge may be appended every M rounds
+ *    (default 12, 0 disables) to encourage batching/convergence while letting the run keep going.
  */
 export class AutonomousLoopGuard {
   private lastCallSignature: string | null = null;
@@ -145,7 +179,7 @@ export class AutonomousLoopGuard {
     private readonly maxIdenticalErrors = 3,
     private readonly maxStagnantRounds = 6,
     private readonly maxVerificationRejections = 2,
-    private readonly maxNovelExplorationRounds = 18,
+    private readonly novelExplorationNudgeInterval = 12,
   ) {}
 
   reset(): void {
@@ -178,16 +212,16 @@ export class AutonomousLoopGuard {
       : null;
 
     for (const key of Array.from(this.seenExplorationKeys)) {
-      if (key.startsWith('cmd:')) {
+      if (key.startsWith('cmd:') || key.startsWith('job:poll:')) {
         this.seenExplorationKeys.delete(key);
         continue;
       }
       if (normalizedEdited && normalizedEdited.size > 0 && key.startsWith('read:')) {
-        const rest = key.slice('read:'.length);
-        const lastColon = rest.lastIndexOf(':');
-        const prevColon = lastColon >= 0 ? rest.lastIndexOf(':', lastColon - 1) : -1;
-        const filePath = prevColon >= 0 ? rest.slice(0, prevColon) : rest;
-        if (normalizedEdited.has(filePath)) {
+        const parts = key.slice('read:'.length).split('\0');
+        const folder = parts[0] ?? '';
+        const filePath = parts[1] ?? '';
+        const qualified = folder ? `${folder}/${filePath}` : filePath;
+        if (normalizedEdited.has(filePath) || normalizedEdited.has(qualified)) {
           this.seenExplorationKeys.delete(key);
         }
       }
@@ -264,25 +298,14 @@ export class AutonomousLoopGuard {
     if (novelCount > 0) {
       this.stagnantRounds = 0;
       this.novelExplorationStreak += 1;
-      if (!context?.readOnlyContext) {
-        if (this.novelExplorationStreak >= this.maxNovelExplorationRounds) {
-          return {
-            tripped: true,
-            kind: 'long_exploration',
-            reason: `已连续阅读/探索 ${this.novelExplorationStreak} 轮新代码（累计 ${this.seenExplorationKeys.size} 项），暂未开始修改文件；若仍在调研点击「确认发送」即可继续，或直接输入 @文件 聚焦目标范围`,
-          };
-        }
-        const firstNudgeAt = Math.max(6, Math.floor(this.maxNovelExplorationRounds * 0.5));
-        const finalNudgeAt = Math.max(firstNudgeAt + 2, this.maxNovelExplorationRounds - 2);
-        if (
-          this.novelExplorationStreak === firstNudgeAt ||
-          this.novelExplorationStreak === finalNudgeAt
-        ) {
-          const remaining = this.maxNovelExplorationRounds - this.novelExplorationStreak;
-          const nudgeMessage = `[系统节奏提醒] 本次任务已连续只读探索 ${this.novelExplorationStreak} 轮（累计 ${this.seenExplorationKeys.size} 项，距自动暂停还剩 ${remaining} 轮）。若确需补读文件请用单次 read_files 合并整读（最多 12 个文件、省略 startLine/endLine，每轮最多 8 个调用）；若已具备最小可行信息，请本轮简明列出改动计划与假设，直接通过 \`\`\`gcb 代码块（type="calls"）输出 edit_files（支持同文件多段与最多 16 处合并修改）/ write_file 交由用户本机扩展执行；仅存在关键歧义时输出 type="ask" 向用户确认。`;
-          pendingLoopGuardNudge = nudgeMessage;
-          return { tripped: false, nudgeMessage };
-        }
+      if (
+        !context?.readOnlyContext &&
+        this.novelExplorationNudgeInterval > 0 &&
+        this.novelExplorationStreak % this.novelExplorationNudgeInterval === 0
+      ) {
+        const nudgeMessage = `[系统节奏提醒] 本次任务已连续只读探索 ${this.novelExplorationStreak} 轮（累计 ${this.seenExplorationKeys.size} 项）。若仍需调研可继续，建议优先用单次 read_files 合并整读（最多 12 个文件、省略 startLine/endLine，每轮最多 8 个调用）；若已具备最小可行信息，请简明列出改动计划与假设，直接通过 \`\`\`gcb 代码块（type="calls"）输出 edit_files（支持同文件多段与最多 16 处合并修改）/ write_file 交由用户本机扩展执行；仅存在关键歧义时输出 type="ask" 向用户确认。`;
+        pendingLoopGuardNudge = nudgeMessage;
+        return { tripped: false, nudgeMessage };
       }
       return { tripped: false };
     }

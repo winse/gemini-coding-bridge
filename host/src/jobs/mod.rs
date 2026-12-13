@@ -163,11 +163,23 @@ impl Default for JobManager {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandTimeoutPolicy {
+    /// Background jobs (`start_job`): never time out; run until natural exit or explicit `stop_job`.
+    UnlimitedBackground,
+    /// Interactive commands (`run_command`): unlimited by default and once promoted to a background job;
+    /// an explicit positive `timeoutMs` within the synchronous `waitMs` window still enforces a sync timeout.
+    SyncOptionalUnlimitedBackground,
+    /// Synchronous inline commands (e.g., `edit_files` / `write_file` `verify`): bounded default and cap.
+    Bounded { default_ms: u64, max_ms: u64 },
+}
+
 #[derive(Debug, Clone)]
 pub struct ValidatedCommandSpec {
     pub label: String,
     pub cwd_rel: String,
-    pub timeout_ms: u64,
+    /// `None` means unlimited execution duration (never auto-killed by timeout).
+    pub timeout_ms: Option<u64>,
     pub wait_ms: u64,
     pub mode: CommandLaunchMode,
 }
@@ -183,6 +195,20 @@ pub fn parse_and_validate_command(
     args: &Value,
     default_wait_ms: u64,
 ) -> HostResult<ValidatedCommandSpec> {
+    parse_and_validate_command_with_policy(
+        canonical_root,
+        args,
+        default_wait_ms,
+        CommandTimeoutPolicy::SyncOptionalUnlimitedBackground,
+    )
+}
+
+pub fn parse_and_validate_command_with_policy(
+    canonical_root: &Path,
+    args: &Value,
+    default_wait_ms: u64,
+    timeout_policy: CommandTimeoutPolicy,
+) -> HostResult<ValidatedCommandSpec> {
     let raw_cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
     let resolved_cwd = resolve_workspace_path(canonical_root, raw_cwd, true, false, false)?;
     if !resolved_cwd.absolute.exists() || !resolved_cwd.absolute.is_dir() {
@@ -192,17 +218,48 @@ pub fn parse_and_validate_command(
         )));
     }
 
-    let timeout_ms = args
-        .get("timeoutMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS)
-        .clamp(500, 3_600_000);
-
-    let wait_ms = args
+    let raw_wait_ms = args
         .get("waitMs")
         .and_then(|v| v.as_u64())
         .unwrap_or(default_wait_ms)
-        .min(timeout_ms);
+        .clamp(100, 60_000);
+
+    let timeout_ms = match timeout_policy {
+        CommandTimeoutPolicy::UnlimitedBackground => None,
+        CommandTimeoutPolicy::SyncOptionalUnlimitedBackground => {
+            match args.get("timeoutMs").and_then(|v| v.as_u64()) {
+                None | Some(0) => None,
+                Some(raw) => {
+                    let clamped = raw.max(500);
+                    // Only enforce an explicit timeout within the synchronous wait window.
+                    // Once a command runs past `waitMs` and promotes to a background job,
+                    // background jobs are never killed by a timeout.
+                    if clamped <= raw_wait_ms {
+                        Some(clamped)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        CommandTimeoutPolicy::Bounded { default_ms, max_ms } => {
+            let clamped = args
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v > 0)
+                .unwrap_or(default_ms)
+                .clamp(500, max_ms);
+            Some(clamped)
+        }
+    };
+
+    let wait_ms = match timeout_policy {
+        CommandTimeoutPolicy::Bounded { .. } => {
+            timeout_ms.map(|t| raw_wait_ms.min(t)).unwrap_or(raw_wait_ms)
+        }
+        CommandTimeoutPolicy::UnlimitedBackground
+        | CommandTimeoutPolicy::SyncOptionalUnlimitedBackground => raw_wait_ms,
+    };
 
     let has_program = args.get("program").and_then(|v| v.as_str()).is_some();
     let has_shell = args.get("shell").and_then(|v| v.as_str()).is_some()
@@ -471,9 +528,17 @@ impl JobManager {
 
         let state_wait = Arc::clone(&shared);
         let notify_wait = Arc::clone(&notify);
-        let timeout_dur = Duration::from_millis(spec.timeout_ms);
+        let effective_timeout_ms = if wait_for_completion {
+            spec.timeout_ms
+        } else {
+            None
+        };
+        let timeout_dur = effective_timeout_ms.map(Duration::from_millis);
         tokio::spawn(async move {
-            let wait_res = tokio::time::timeout(timeout_dur, child.wait()).await;
+            let wait_res = match timeout_dur {
+                Some(dur) => tokio::time::timeout(dur, child.wait()).await,
+                None => Ok(child.wait().await),
+            };
             match wait_res {
                 Ok(Ok(exit_status)) => {
                     let _ = tokio::join!(out_reader, err_reader);
@@ -542,7 +607,11 @@ impl JobManager {
             }));
         }
 
-        let deadline = Instant::now() + Duration::from_millis(spec.wait_ms);
+        let deadline = if effective_timeout_ms.is_some_and(|t| t <= spec.wait_ms) {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(spec.wait_ms))
+        };
         loop {
             let notified = notify.notified();
             {
@@ -551,42 +620,46 @@ impl JobManager {
                     return Ok(format_terminal_command_output(&managed, &mut st));
                 }
             }
-            let now = Instant::now();
-            if now >= deadline {
-                let mut st = shared.lock().await;
-                if st.status != JobStatus::Running {
-                    return Ok(format_terminal_command_output(&managed, &mut st));
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    let mut st = shared.lock().await;
+                    if st.status != JobStatus::Running {
+                        return Ok(format_terminal_command_output(&managed, &mut st));
+                    }
+                    let (out_bytes, out_next, _) =
+                        st.stdout_ring.read_from_cursor(0, SHELL_RETURN_BUDGET_BYTES / 2);
+                    let (err_bytes, err_next, _) =
+                        st.stderr_ring.read_from_cursor(0, SHELL_RETURN_BUDGET_BYTES / 2);
+                    let raw_err = String::from_utf8_lossy(&err_bytes);
+                    let filtered_err = if rtk_used {
+                        strip_rtk_stderr_noise(&raw_err)
+                    } else {
+                        raw_err.to_string()
+                    };
+                    let (out_clean, out_redacted) =
+                        redact_secrets(&clean_terminal_hygiene(&String::from_utf8_lossy(&out_bytes)));
+                    let (err_clean, err_redacted) =
+                        redact_secrets(&clean_terminal_hygiene(&filtered_err));
+                    return Ok(json!({
+                        "jobId": job_id,
+                        "status": "running",
+                        "running": true,
+                        "promotedToBackground": true,
+                        "timedOut": false,
+                        "rtkUsed": rtk_used,
+                        "durationMs": st.started_at.elapsed().as_millis() as u64,
+                        "stdout": out_clean,
+                        "stderr": err_clean,
+                        "stdoutCursor": out_next,
+                        "stderrCursor": err_next,
+                        "redacted": out_redacted || err_redacted
+                    }));
                 }
-                let (out_bytes, out_next, _) =
-                    st.stdout_ring.read_from_cursor(0, SHELL_RETURN_BUDGET_BYTES / 2);
-                let (err_bytes, err_next, _) =
-                    st.stderr_ring.read_from_cursor(0, SHELL_RETURN_BUDGET_BYTES / 2);
-                let raw_err = String::from_utf8_lossy(&err_bytes);
-                let filtered_err = if rtk_used {
-                    strip_rtk_stderr_noise(&raw_err)
-                } else {
-                    raw_err.to_string()
-                };
-                let (out_clean, out_redacted) =
-                    redact_secrets(&clean_terminal_hygiene(&String::from_utf8_lossy(&out_bytes)));
-                let (err_clean, err_redacted) =
-                    redact_secrets(&clean_terminal_hygiene(&filtered_err));
-                return Ok(json!({
-                    "jobId": job_id,
-                    "status": "running",
-                    "running": true,
-                    "promotedToBackground": true,
-                    "timedOut": false,
-                    "rtkUsed": rtk_used,
-                    "durationMs": st.started_at.elapsed().as_millis() as u64,
-                    "stdout": out_clean,
-                    "stderr": err_clean,
-                    "stdoutCursor": out_next,
-                    "stderrCursor": err_next,
-                    "redacted": out_redacted || err_redacted
-                }));
+                let _ = tokio::time::timeout(deadline - now, notified).await;
+            } else {
+                notified.await;
             }
-            let _ = tokio::time::timeout(deadline - now, notified).await;
         }
     }
 

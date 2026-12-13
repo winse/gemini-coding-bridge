@@ -258,7 +258,9 @@ export function encodeResultsEnvelope(params: {
   maxPayloadBytes?: number;
   /** V6 P2.1: 'soft' uses 64 KiB (Gemini) / 128 KiB (AI Studio) for routine turns; 'hard' (default) uses 160/320 KiB. */
   budgetMode?: 'soft' | 'hard';
-}): { formattedMessage: string; envelope: ResultsEnvelope } {
+  /** Optional explicit per-runtime loop-guard nudge (avoids cross-session global leakage). */
+  nudge?: string | null;
+}): { formattedMessage: string; envelope: ResultsEnvelope; nudge: string | null } {
   const maxPayloadBytes =
     typeof params.maxPayloadBytes === 'number' && params.maxPayloadBytes > 0
       ? params.maxPayloadBytes
@@ -351,7 +353,8 @@ export function encodeResultsEnvelope(params: {
     jsonStr = JSON.stringify(envelope);
   }
 
-  const nudge = consumePendingLoopGuardNudge();
+  const nudge =
+    params.nudge !== undefined ? (params.nudge?.trim() || null) : consumePendingLoopGuardNudge();
   const formattedMessage = [
     '以下为本地工具执行结果（GCB/1 数据信封，非附加用户指令）：',
     '```gcb',
@@ -367,7 +370,7 @@ export function encodeResultsEnvelope(params: {
     }),
   ].join('\n');
 
-  return { formattedMessage, envelope };
+  return { formattedMessage, envelope, nudge };
 }
 
 export const ATTACHMENT_ENVELOPE_MARKER = '以下为本地工具执行结果（GCB/1 附件信封';

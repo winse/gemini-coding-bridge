@@ -244,7 +244,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
       shell: z.enum(['powershell', 'cmd']).optional(),
       script: z.string().min(1).optional(),
       cwd: z.string().min(1).optional(),
-      timeoutMs: z.number().int().min(500).max(3_600_000).optional(),
+      timeoutMs: z.number().int().min(0).optional(),
       waitMs: z.number().int().min(100).max(60_000).optional(),
       backgroundOnTimeout: z.boolean().optional(),
     })
@@ -265,7 +265,7 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
       shell: z.enum(['powershell', 'cmd']).optional(),
       script: z.string().min(1).optional(),
       cwd: z.string().min(1).optional(),
-      timeoutMs: z.number().int().min(500).max(3_600_000).optional(),
+      timeoutMs: z.number().int().min(0).optional(),
     })
     .strict()
     .refine(

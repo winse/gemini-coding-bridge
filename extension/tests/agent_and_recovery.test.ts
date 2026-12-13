@@ -932,4 +932,80 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
     expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
     runtime.dispose();
   });
+
+  it('never pauses mutation tasks during 22+ continuous non-repeating exploration rounds and still catches genuine repetition', async () => {
+    const adapter = new MockPlatformAdapter();
+    const host = new MockHostToolClient();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+
+    const runtime = new AgentRuntime(adapter, host, store);
+    const cp0 = await runtime.startTask({
+      tabId: 10,
+      workspaceId: 'ws-java',
+      userTask: '深入重构整个订单与结算模块',
+      mode: 'edit',
+      autoSend: true,
+    });
+    const sessionId = cp0.sessionId;
+
+    // 22 consecutive non-repeating rounds (past the old 18-round hard cap!) must NEVER pause
+    for (let r = 1; r <= 22; r += 1) {
+      const call =
+        r === 20
+          ? { id: `c${r}`, name: 'search', args: { queries: ['OrderService', 'BillingEngine'] } }
+          : r === 21
+            ? { id: `c${r}`, name: 'read_files', args: { files: [{ path: 'src/BigModule.java', outlineOnly: true }] } }
+            : r === 22
+              ? { id: `c${r}`, name: 'read_files', args: { files: [{ path: 'src/BigModule.java' }] } }
+              : { id: `c${r}`, name: 'read_files', args: { files: [{ path: `src/Module${r}.java` }] } };
+
+      adapter.emitAssistantGcbReply({
+        v: 1,
+        type: 'calls',
+        session: sessionId,
+        request: `r${r}`,
+        round: r,
+        calls: [call],
+      });
+
+      for (let i = 0; i < 80; i += 1) {
+        const c = runtime.getCheckpoint();
+        if (c?.state === 'WAIT_AI' && c.round === r + 1) break;
+        if (c?.state === 'PAUSED') break;
+        await new Promise((res) => setTimeout(res, 10));
+      }
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+      expect(runtime.getCheckpoint()?.round).toBe(r + 1);
+      expect(runtime.getCheckpoint()?.pauseReason).toBeNull();
+    }
+
+    // Round 12 emitted a gentle non-blocking rhythm nudge without any auto-pause countdown
+    const round12Outbound = adapter.sentMessages[12] ?? '';
+    expect(round12Outbound).toContain('[系统节奏提醒]');
+    expect(round12Outbound).not.toContain('距自动暂停');
+
+    // Now simulate genuine repetition: 3 consecutive identical calls MUST still pause
+    for (let k = 0; k < 3; k += 1) {
+      const r = 23 + k;
+      adapter.emitAssistantGcbReply({
+        v: 1,
+        type: 'calls',
+        session: sessionId,
+        request: `r${r}`,
+        round: r,
+        calls: [{ id: `dup${k}`, name: 'read_files', args: { files: [{ path: 'src/Module1.java' }] } }],
+      });
+      for (let i = 0; i < 80; i += 1) {
+        const c = runtime.getCheckpoint();
+        if (k < 2 && c?.state === 'WAIT_AI' && c.round === r + 1) break;
+        if (k === 2 && c?.state === 'PAUSED') break;
+        await new Promise((res) => setTimeout(res, 10));
+      }
+    }
+    expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('疑似陷入死循环');
+
+    runtime.dispose();
+  });
 });

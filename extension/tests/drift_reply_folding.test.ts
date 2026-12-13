@@ -140,15 +140,16 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
   });
 
   it('places the convergence nudge after the GCB/1 results envelope and filters legacy prefixes in history sync', () => {
-    const guard = new AutonomousLoopGuard(3, 3, 6, 2, 18);
+    const guard = new AutonomousLoopGuard(3, 3, 6, 2, 12);
     let firedNudge: string | undefined;
-    for (let i = 1; i <= 9; i += 1) {
+    for (let i = 1; i <= 12; i += 1) {
       const verdict = guard.recordToolBatch(
         [{ id: `c${i}`, name: 'read_files', args: { files: [{ path: `src/file_${i}.ts` }] } }],
         false,
         [],
         { readOnlyContext: false },
       );
+      expect(verdict.tripped).toBe(false);
       if (verdict.nudgeMessage) {
         firedNudge = verdict.nudgeMessage;
       }
@@ -156,14 +157,15 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     expect(firedNudge).toContain('[系统节奏提醒]');
     expect(firedNudge).toContain('```gcb');
     expect(firedNudge).toContain('本机扩展执行');
+    expect(firedNudge).not.toContain('距自动暂停');
 
     const { formattedMessage } = encodeResultsEnvelope({
       session: 's-1',
-      request: 'r9',
-      round: 9,
-      nextRequest: 'r10',
-      nextRound: 10,
-      results: [{ id: 'c9', ok: true, data: { files: [] } }],
+      request: 'r12',
+      round: 12,
+      nextRequest: 'r13',
+      nextRound: 13,
+      results: [{ id: 'c12', ok: true, data: { files: [] } }],
     });
     const envIdx = formattedMessage.indexOf('以下为本地工具执行结果（GCB/1');
     const nudgeIdx = formattedMessage.indexOf('[系统节奏提醒]');

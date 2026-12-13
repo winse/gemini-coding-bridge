@@ -114,7 +114,11 @@ import {
   StreamRetryStepResult,
   StreamRetryTracker,
 } from './retry-policy';
-import { AutonomousLoopGuard, isReadOnlyAnalysisTask } from './loop-guard';
+import {
+  AutonomousLoopGuard,
+  consumePendingLoopGuardNudge,
+  isReadOnlyAnalysisTask,
+} from './loop-guard';
 import { BackgroundJobReactor } from './job-reactor';
 import {
   DriftRecoveryBudget,
@@ -6341,7 +6345,12 @@ export class AgentRuntime {
         failedCallIds.add(c.id);
         continue;
       }
-      if (c.name === 'search' && Array.isArray(data?.matches) && data.matches.length === 0) {
+      if (
+        c.name === 'search' &&
+        Array.isArray(data?.matches) &&
+        data.matches.length === 0 &&
+        (!Array.isArray(data?.fallbackMatches) || data.fallbackMatches.length === 0)
+      ) {
         emptyResultCallIds.add(c.id);
       } else if (
         c.name === 'list_files' &&
@@ -6350,6 +6359,13 @@ export class AgentRuntime {
       ) {
         emptyResultCallIds.add(c.id);
       } else if (c.name === 'read_files' && Array.isArray(data?.files) && data.files.length === 0) {
+        emptyResultCallIds.add(c.id);
+      } else if (
+        c.name === 'poll_job' &&
+        data?.running === true &&
+        !String(data?.stdout ?? '') &&
+        !String(data?.stderr ?? '')
+      ) {
         emptyResultCallIds.add(c.id);
       } else if (c.name === 'edit_files' || c.name === 'write_file') {
         const appliedFiles = Array.isArray(data?.files)
@@ -6386,6 +6402,9 @@ export class AgentRuntime {
         editedPaths,
       },
     );
+    if (doomVerdict.nudgeMessage) {
+      consumePendingLoopGuardNudge();
+    }
     const repeatedFailure = this.failureTracker.recordBatchFailures(failuresForGate);
     await this.stageNextRoundResults(
       orderedResults,
@@ -6393,6 +6412,7 @@ export class AgentRuntime {
       bypassFailurePause ? false : repeatedFailure,
       bypassFailurePause ? undefined : doomVerdict.tripped ? doomVerdict.reason : undefined,
       outboundHeader,
+      doomVerdict.nudgeMessage ?? null,
     );
   }
 
@@ -6811,6 +6831,7 @@ export class AgentRuntime {
     repeatedFailure = false,
     doomReason?: string,
     outboundHeader?: string,
+    nudgeMessage: string | null = null,
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
@@ -6835,6 +6856,7 @@ export class AgentRuntime {
       nextRound,
       platform: cp.platform,
       budgetMode: isSingleFileRead ? 'hard' : 'soft',
+      nudge: nudgeMessage,
     });
 
     let outbound = encoded.formattedMessage;
@@ -6876,6 +6898,7 @@ export class AgentRuntime {
         steeringBlock: steerBlockText,
         mailboxBlock: mailBlockText,
         outboundHeader: outboundHeader?.trim() || undefined,
+        nudge: encoded.nudge,
       });
     } else {
       this.pendingOutboundAttachment = null;

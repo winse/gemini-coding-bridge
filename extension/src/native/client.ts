@@ -84,7 +84,7 @@ export interface ToolPreviewInfo {
   diff?: string;
   command?: string;
   cwd?: string;
-  timeoutMs?: number;
+  timeoutMs?: number | null;
   files?: Array<Record<string, unknown>>;
   expectedHashes: string[];
   risks: string[];

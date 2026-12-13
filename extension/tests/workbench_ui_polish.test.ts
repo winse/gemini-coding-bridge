@@ -2227,4 +2227,383 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
 
     root.remove();
   });
+
+  it('jumps from running background-job live status and running tool card to the exact task card and wraps long job commands', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, makeController());
+
+    const longCmd =
+      'pwsh.exe -NoProfile -File .\\demo\\agri-digital-map-v3\\scripts\\run-smoke-verification-pipeline.ps1 -Resume -Verbose';
+    const baseCheckpoint: TaskCheckpoint = {
+      sessionId: 's-bg-jump',
+      projectName: 'open-foundry',
+      os: 'windows',
+      binding: {
+        tabId: 10,
+        conversationKey: 'conv:bg-jump',
+        documentId: 'doc-bg-jump',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      state: 'WAIT_JOBS',
+      round: 6,
+      maxRounds: 20,
+      requestId: 'r6',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      currentActivity: '正在等待后台命令完成 (job-8a5fd74e63f6)',
+      recentSummary: '正在等待后台命令完成',
+      operations: [
+        {
+          operationId: 'op-poll-1',
+          callId: 'c-poll-1',
+          toolName: 'poll_job',
+          status: 'IN_FLIGHT',
+          summary: '正在等待后台命令完成 (job-8a5fd74e63f6)',
+        },
+      ],
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      finalSummary: null,
+      aiQuestion: null,
+      logs: [
+        {
+          id: 'log-1',
+          round: 5,
+          timestampMs: 1_700_000_000_000,
+          kind: 'tool',
+          toolName: 'run_command',
+          summary: '执行命令 docker ps',
+          commandLine: 'docker ps',
+          stdout: 'CONTAINER_LIST_OK',
+        },
+      ],
+      messages: [
+        {
+          id: 'm-1',
+          role: 'assistant',
+          round: 5,
+          timestampMs: 1_700_000_001_000,
+          parts: [
+            {
+              kind: 'tool_card',
+              item: {
+                id: 'tc-done',
+                toolName: 'run_command',
+                summary: '执行本地命令：docker ps',
+                status: 'ok',
+                commandLine: 'docker ps',
+              },
+            },
+            {
+              kind: 'tool_card',
+              item: {
+                id: 'tc-bg',
+                toolName: 'run_command',
+                summary: `执行本地命令：${longCmd}`,
+                status: 'ok',
+                commandLine: longCmd,
+              },
+            },
+          ],
+        },
+      ],
+      backgroundJobs: [
+        {
+          jobId: 'job-bf8638f1c134',
+          sessionId: 's-bg-jump',
+          workspaceId: 'ws-1',
+          commandLine: 'Move-Item -LiteralPath .\\demo\\agri-digital-map-v3\\evidence\\old.log',
+          status: 'failed',
+          exitCode: 1,
+          startedAtMs: 1_700_000_000_000,
+          durationMs: 1335_120,
+          stdout: 'failed output',
+          stderr: '',
+          stdoutCursor: 13,
+          stderrCursor: 0,
+        },
+        {
+          jobId: 'job-8a5fd74e63f6',
+          sessionId: 's-bg-jump',
+          workspaceId: 'ws-1',
+          commandLine: longCmd,
+          status: 'running',
+          exitCode: null,
+          startedAtMs: 1_700_001_340_000,
+          durationMs: 199_270,
+          stdout: 'SOURCE_VERIFIED crop_season rows=5730',
+          stderr: '',
+          stdoutCursor: 37,
+          stderrCursor: 0,
+        },
+      ],
+      subagents: [
+        {
+          subagentId: 'coder-1',
+          canonicalPath: '/root/coder-1',
+          parentSessionId: 's-bg-jump',
+          childSessionId: 's-bg-jump-coder-1',
+          role: 'coder',
+          title: '修复脚本路径',
+          prompt: '修复脚本路径',
+          status: 'running',
+          isolation: 'shared',
+          round: 1,
+          maxRounds: 8,
+          summary: null,
+          modifiedFiles: [],
+          testStatus: 'not_run',
+          startedAtMs: 1_700_001_000_000,
+          currentActivity: '正在检查脚本',
+          messages: [],
+          logs: [],
+        },
+      ],
+      streamingText: null,
+      streamingInFence: false,
+      steeringQueue: [],
+      updatedAtMs: 1_700_001_540_000,
+    };
+
+    ui.updateState(makeState({ checkpoint: baseCheckpoint }));
+
+    // Ensure right inspector starts on a DIFFERENT tab (diff) and collapsed
+    const diffTab = root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-diff"]');
+    diffTab?.click();
+    const layout = root.querySelector<HTMLElement>('.wb-layout')!;
+    if (!layout.classList.contains('hide-right')) {
+      root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')?.click();
+    }
+    expect(layout.classList.contains('hide-right')).toBe(true);
+
+    // 1. Live status row for waiting background job is rendered as a clickable button targeting job-8a5fd74e63f6
+    const liveStatus = root.querySelector<HTMLElement>('[data-testid="wb-live-status"]')!;
+    expect(liveStatus).not.toBeNull();
+    expect(liveStatus.tagName).toBe('BUTTON');
+    expect(liveStatus.classList.contains('wb-live-status-clickable')).toBe(true);
+    expect(liveStatus.dataset.jumpTarget).toBe('job:job-8a5fd74e63f6');
+    expect(liveStatus.textContent).toContain('正在等待后台命令完成 (job-8a5fd74e63f6)');
+
+    // Spy scrollIntoView (used as fallback when jsdom bounding rects are 0x0)
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+    try {
+      // Clicking opens right inspector, switches to 任务 (fleet), scrolls to and highlights the exact job card
+      liveStatus.click();
+      expect(layout.classList.contains('hide-right')).toBe(false);
+      const rBody = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
+      expect(rBody.dataset.rightTab).toBe('fleet');
+
+      const targetJobCard = root.querySelector<HTMLElement>(
+        '[data-testid="wb-bg-job-card-job-8a5fd74e63f6"]',
+      )!;
+      expect(targetJobCard).not.toBeNull();
+      expect(targetJobCard.classList.contains('is-jump-target')).toBe(true);
+      expect(targetJobCard.classList.contains('is-jump-highlight')).toBe(true);
+      expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+
+      // Verify real geometry scroll computation (when layout rects are non-zero)
+      const rBodyRectSpy = vi.spyOn(rBody, 'getBoundingClientRect').mockReturnValue({
+        top: 100,
+        bottom: 600,
+        left: 0,
+        right: 360,
+        width: 360,
+        height: 500,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      });
+      const cardRectSpy = vi.spyOn(targetJobCard, 'getBoundingClientRect').mockReturnValue({
+        top: 1400,
+        bottom: 1660,
+        left: 14,
+        right: 346,
+        width: 332,
+        height: 260,
+        x: 14,
+        y: 1400,
+        toJSON: () => ({}),
+      });
+      const scrollToSpy = vi.fn();
+      rBody.scrollTo = scrollToSpy;
+      rBody.scrollTop = 0;
+      liveStatus.click();
+      // Already on fleet overview -> smooth scrollTo targeting relativeTop (1300) - (500 - 260)/3 (80) = 1220
+      expect(scrollToSpy).toHaveBeenCalledWith({ top: 1220, behavior: 'smooth' });
+      rBodyRectSpy.mockRestore();
+      cardRectSpy.mockRestore();
+
+      // 2. Long background job command has auto-wrap class and CSS rules
+      const cmdSpan = targetJobCard.querySelector<HTMLElement>('.wb-tool-name.wb-bg-job-cmd')!;
+      expect(cmdSpan).not.toBeNull();
+      expect(cmdSpan.textContent).toBe(`$ ${longCmd}`);
+
+      const styleCss = readFileSync(
+        resolve(__dirname, '../entrypoints/workbench/style.css'),
+        'utf-8',
+      );
+      expect(styleCss).toMatch(
+        /\.wb-tool-name\.wb-bg-job-cmd \{[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere;[^}]*word-break: break-word;/s,
+      );
+      expect(styleCss).toMatch(/\.wb-fleet-card \{[^}]*min-width: 0;[^}]*max-width: 100%;/s);
+
+      // 3. When already viewing a subagent detail inside fleet tab, clicking WAIT_JOBS (even without explicit jobId in label) returns to overview & scrolls to running job
+      root.querySelector<HTMLButtonElement>('[data-testid="wb-inspector-sub-coder-1"]')!.click();
+      expect(root.querySelector('[data-testid="wb-subagent-detail"]')).not.toBeNull();
+
+      ui.updateState(
+        makeState({
+          checkpoint: {
+            ...baseCheckpoint,
+            currentActivity: '后台异步命令仍在运行，等待退出后自动唤醒主代理...',
+            operations: [],
+          },
+        }),
+      );
+      const genericWaitBtn = root.querySelector<HTMLElement>('[data-testid="wb-live-status"]')!;
+      expect(genericWaitBtn.tagName).toBe('BUTTON');
+      expect(genericWaitBtn.dataset.jumpTarget).toBe('job:job-8a5fd74e63f6');
+      scrollIntoViewSpy.mockClear();
+      genericWaitBtn.click();
+      expect(root.querySelector('[data-testid="wb-subagent-detail"]')).toBeNull();
+      expect(
+        root
+          .querySelector<HTMLElement>('[data-testid="wb-bg-job-card-job-8a5fd74e63f6"]')
+          ?.classList.contains('is-jump-target'),
+      ).toBe(true);
+      expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Clicking WAIT_SUBAGENTS jumps to the active subagent card in 任务 tab
+      ui.updateState(
+        makeState({
+          checkpoint: {
+            ...baseCheckpoint,
+            state: 'WAIT_SUBAGENTS',
+            currentActivity: '正在等待后台子代理汇聚结论',
+            operations: [],
+          },
+        }),
+      );
+      const waitSubBtn = root.querySelector<HTMLElement>('[data-testid="wb-live-status"]')!;
+      expect(waitSubBtn.tagName).toBe('BUTTON');
+      expect(waitSubBtn.dataset.jumpTarget).toBe('sub:coder-1');
+      scrollIntoViewSpy.mockClear();
+      waitSubBtn.click();
+      expect(
+        root
+          .querySelector<HTMLElement>('[data-testid="wb-inspector-sub-coder-1"]')
+          ?.classList.contains('is-jump-target'),
+      ).toBe(true);
+      expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+
+      // 5. Normal WAIT_AI live status remains non-clickable div
+      ui.updateState(
+        makeState({
+          checkpoint: {
+            ...baseCheckpoint,
+            state: 'WAIT_AI',
+            currentActivity: 'Gemini 正在思考…',
+            operations: [],
+          },
+        }),
+      );
+      const aiStatus = root.querySelector<HTMLElement>('[data-testid="wb-live-status"]')!;
+      expect(aiStatus.tagName).toBe('DIV');
+      expect(aiStatus.classList.contains('wb-live-status-clickable')).toBe(false);
+
+      // 6. Clicking a completed non-background run_command opens terminal tab; clicking the running auto-backgrounded run_command jumps to its fleet job card
+      const cmdButtons = root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-tool-card-run_command"]');
+      expect(cmdButtons.length).toBeGreaterThanOrEqual(2);
+      // Completed docker ps -> terminal
+      cmdButtons[0]!.click();
+      expect(root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')?.dataset.rightTab).toBe(
+        'terminal',
+      );
+      // Running longCmd -> fleet job card
+      scrollIntoViewSpy.mockClear();
+      cmdButtons[1]!.click();
+      expect(root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')?.dataset.rightTab).toBe(
+        'fleet',
+      );
+      expect(
+        root
+          .querySelector<HTMLElement>('[data-testid="wb-bg-job-card-job-8a5fd74e63f6"]')
+          ?.classList.contains('is-jump-target'),
+      ).toBe(true);
+      expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+      root.remove();
+    }
+  });
+
+  it('highlights the selected sidebar project prominently with accent styling and aria-current', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, makeController());
+    ui.updateState(
+      makeState({
+        workspaces: [
+          {
+            workspaceId: 'ws-foundry',
+            name: 'foundry',
+            displayHint: 'D:/foundry',
+            allowSendToGemini: true,
+            lastUsedAtMs: 100,
+          },
+          {
+            workspaceId: 'ws-gcb',
+            name: 'gemini-coding-bridge',
+            displayHint: 'D:/gemini-coding-bridge',
+            allowSendToGemini: true,
+            lastUsedAtMs: 200,
+          },
+        ],
+        preferences: {
+          ...makeState().preferences,
+          selectedWorkspaceId: 'ws-gcb',
+        },
+      }),
+    );
+
+    const selectedHead = root.querySelector<HTMLElement>(
+      '[data-testid="wb-sidebar-project"][data-project-key="gemini-coding-bridge"] .wb-sidebar-project-head',
+    )!;
+    const otherHead = root.querySelector<HTMLElement>(
+      '[data-testid="wb-sidebar-project"][data-project-key="foundry"] .wb-sidebar-project-head',
+    )!;
+    expect(selectedHead.classList.contains('is-selected')).toBe(true);
+    expect(selectedHead.querySelector('.wb-sidebar-project-btn')?.getAttribute('aria-current')).toBe(
+      'true',
+    );
+    expect(otherHead.classList.contains('is-selected')).toBe(false);
+    expect(otherHead.querySelector('.wb-sidebar-project-btn')?.getAttribute('aria-current')).toBeNull();
+
+    const uxPolishCss = readFileSync(
+      resolve(__dirname, '../entrypoints/workbench/ux-polish.css'),
+      'utf-8',
+    );
+    expect(uxPolishCss).toMatch(
+      /\.wb-sidebar-project-head\.is-selected \{[^}]*background: transparent;[^}]*color: var\(--text-link-hover\);/s,
+    );
+    expect(uxPolishCss).toMatch(
+      /\.wb-sidebar-project-head\.is-selected \.wb-sidebar-project-btn \{[^}]*font-weight: 700;/s,
+    );
+    expect(uxPolishCss).toMatch(
+      /\.wb-sidebar-project-head\.is-selected::before \{[^}]*background: var\(--accent-dot\);/s,
+    );
+    expect(uxPolishCss).toMatch(
+      /\.wb-sidebar-project-head\.is-selected \.wb-sidebar-folder-icon \{[^}]*color: var\(--accent-dot\);/s,
+    );
+    root.remove();
+  });
 });

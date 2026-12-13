@@ -80,7 +80,7 @@ describe('V2 Autonomous Loop Guard (Doom-Loop, No-Progress & Verification Gate)'
     expect(isReadOnlyAnalysisTask('新增导出 CSV 功能')).toBe(false);
   });
 
-  it('allows continuous novel code reading in read-only context, soft-checks mutation tasks at 12 rounds, catches A-B re-read loops, and resets cleanly on user continue', () => {
+  it('never pauses continuous non-repeating exploration in read-only or mutation tasks, recognizes multi-query/outline/multi-folder/poll progress, and still catches genuine repetition loops', () => {
     // 1. Read-only analysis: 16 rounds of distinct files + distinct line ranges NEVER trip!
     const roGuard = new AutonomousLoopGuard();
     for (let i = 1; i <= 14; i += 1) {
@@ -152,40 +152,87 @@ describe('V2 Autonomous Loop Guard (Doom-Loop, No-Progress & Verification Gate)'
       ).kind,
     ).toBe('no_progress');
 
-    // 3. Mutation task: reading 11 distinct files does NOT interrupt at 6; soft check-in fires at 12;
-    // acknowledging user continue does NOT immediately re-trip on round 13!
+    // 3. Mutation task: continuous novel exploration NEVER trips (even past 18 or 30 rounds!),
+    // only emitting periodic soft non-blocking nudges without any pause countdown.
     const mutGuard = new AutonomousLoopGuard(3, 3, 6, 2, 12);
-    for (let i = 1; i <= 11; i += 1) {
-      expect(
-        mutGuard.recordToolBatch(
-          [{ id: `m${i}`, name: 'read_files', args: { files: [{ path: `pkg/f${i}.ts` }] } }],
-          false,
-          [],
-          { readOnlyContext: false },
-        ).tripped,
-      ).toBe(false);
-    }
-    const twelfth = mutGuard.recordToolBatch(
-      [{ id: 'm12', name: 'read_files', args: { files: [{ path: 'pkg/f12.ts' }] } }],
-      false,
-      [],
-      { readOnlyContext: false },
-    );
-    expect(twelfth.tripped).toBe(true);
-    expect(twelfth.kind).toBe('long_exploration');
-    expect(twelfth.reason).toContain('已连续阅读/探索 12 轮新代码');
-
-    mutGuard.acknowledgeUserContinue();
-    expect(
-      mutGuard.recordToolBatch(
-        [{ id: 'm13', name: 'read_files', args: { files: [{ path: 'pkg/f13.ts' }] } }],
+    let softNudgeCount = 0;
+    for (let i = 1; i <= 30; i += 1) {
+      const verdict = mutGuard.recordToolBatch(
+        [{ id: `m${i}`, name: 'read_files', args: { files: [{ path: `pkg/f${i}.ts` }] } }],
         false,
         [],
         { readOnlyContext: false },
+      );
+      expect(verdict.tripped).toBe(false);
+      if (verdict.nudgeMessage) {
+        softNudgeCount += 1;
+        expect(verdict.nudgeMessage).toContain('[系统节奏提醒]');
+        expect(verdict.nudgeMessage).not.toContain('距自动暂停');
+      }
+    }
+    expect(softNudgeCount).toBe(2); // rounds 12 & 24
+
+    // 4. V6 multi-query search, outlineOnly -> full read, multi-folder reads, and advancing poll_job
+    // all count as genuine non-repeating progress (never falsely increment stagnantRounds!)
+    const strictGuard = new AutonomousLoopGuard(3, 3, 2, 2, 0);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'mq1', name: 'search', args: { queries: ['alpha', 'beta'] } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'mq2', name: 'search', args: { queries: ['gamma', 'delta'] } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'ol1', name: 'read_files', args: { files: [{ path: 'src/big.ts', outlineOnly: true }] } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'ol2', name: 'read_files', args: { files: [{ path: 'src/big.ts' }] } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'mf1', name: 'read_files', args: { folder: 'frontend', files: [{ path: 'src/index.ts' }] } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'mf2', name: 'read_files', args: { folder: 'backend', files: [{ path: 'src/index.ts' }] } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'pj1', name: 'poll_job', args: { jobId: 'job-1', stdoutCursor: 0 } }],
+        false,
+        [],
+      ).tripped,
+    ).toBe(false);
+    expect(
+      strictGuard.recordToolBatch(
+        [{ id: 'pj2', name: 'poll_job', args: { jobId: 'job-1', stdoutCursor: 1024 } }],
+        false,
+        [],
       ).tripped,
     ).toBe(false);
 
-    // 4. Editing a file invalidates its prior read key and cached command keys
+    // 5. Editing a file invalidates its prior read key and cached command keys
     expect(
       mutGuard.recordToolBatch(
         [{ id: 'e1', name: 'edit_files', args: { edits: [{ path: 'pkg/f1.ts' }] } }],

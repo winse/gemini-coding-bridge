@@ -1977,7 +1977,9 @@ ul.md-list-nested ul.md-list-nested {
   }
 
   .wb-gemini-dot,
-  .wb-live-status-row.wb-gemini-status-row {
+  .wb-live-status-row.wb-gemini-status-row,
+  .wb-fleet-card.is-jump-highlight,
+  .wb-fleet-sub-card.is-jump-highlight {
     animation: none;
   }
 
@@ -2007,6 +2009,16 @@ ul.md-list-nested ul.md-list-nested {
   color: var(--text-sub);
   border: 1px solid var(--border);
   white-space: nowrap;
+}
+
+.wb-tool-name.wb-bg-job-cmd {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.45;
+  padding: 3px 7px;
 }
 
 .wb-badge-ok {
@@ -2265,6 +2277,48 @@ ul.md-list-nested ul.md-list-nested {
 .wb-gemini-status-text {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  margin-left: -8px;
+  padding: 5px 10px 5px 8px;
+  border-radius: var(--radius-md);
+  max-width: calc(100% + 8px);
+  transition: background 0.12s ease, border-color 0.12s ease, transform 60ms ease;
+}
+
+button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:hover,
+button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-visible {
+  background: rgba(37, 99, 235, 0.06);
+  border-color: rgba(37, 99, 235, 0.22);
+  outline: none;
+}
+
+button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:active {
+  background: rgba(37, 99, 235, 0.1);
+  transform: scale(0.992);
+}
+
+.wb-live-status-arrow {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-dim);
+  opacity: 0.72;
+  transition: transform 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:hover .wb-live-status-arrow,
+button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-visible .wb-live-status-arrow {
+  color: var(--text-link);
+  opacity: 1;
+  transform: translateX(2px);
 }
 
 .wb-scroll-bottom-btn {
@@ -2616,6 +2670,8 @@ ul.md-list-nested ul.md-list-nested {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
   color: var(--text-main);
 }
 
@@ -2637,6 +2693,7 @@ ul.md-list-nested ul.md-list-nested {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .wb-muted {
@@ -2914,6 +2971,39 @@ ul.md-list-nested ul.md-list-nested {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.wb-fleet-card.is-jump-target,
+.wb-fleet-sub-card.is-jump-target {
+  border-color: rgba(37, 99, 235, 0.55);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16), var(--shadow-card);
+  background: rgba(37, 99, 235, 0.035);
+}
+
+.wb-fleet-card.is-jump-highlight,
+.wb-fleet-sub-card.is-jump-highlight {
+  animation: wb-fleet-jump-pulse 1.5s ease-out;
+}
+
+@keyframes wb-fleet-jump-pulse {
+  0% {
+    border-color: var(--accent-dot);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.28), var(--shadow-card);
+    background: rgba(37, 99, 235, 0.08);
+  }
+  70% {
+    border-color: rgba(37, 99, 235, 0.55);
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14), var(--shadow-card);
+    background: rgba(37, 99, 235, 0.035);
+  }
+  100% {
+    border-color: rgba(37, 99, 235, 0.32);
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0), var(--shadow-card);
+    background: var(--bg-surface);
+  }
 }
 
 .wb-fleet-metrics {

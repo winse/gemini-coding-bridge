@@ -49,9 +49,9 @@ export const TOOL_SIGNATURES: Record<BuiltinToolName, string> = {
   write_file:
     '- write_file({path, content, expectedHash?, verify?}) -> 新建文件可省expectedHash；覆盖已有文件须传read_files返回的expectedHash；支持内联 verify',
   run_command:
-    '- run_command({program, args?, cwd?, timeoutMs?, waitMs?}) 或 ({shell:"powershell"|"cmd", script}) -> 默认同步等待 25s，超时自动无缝转后台并在完成后推送通知（日常构建/测试首选）',
+    '- run_command({program, args?, cwd?, waitMs?, timeoutMs?}) 或 ({shell:"powershell"|"cmd", script}) -> 默认同步等待 25s，超时自动无缝转后台（后台任务不限运行时长，直至自然结束或 stop_job 终止）并在完成后推送通知（日常构建/测试首选）',
   start_job:
-    '- start_job({program, args?, cwd?, timeoutMs?}) -> 仅需立刻脱手并行干别的事时启动后台长驻命令（完成后自动通知，切勿轮询）',
+    '- start_job({program, args?, cwd?}) 或 ({shell:"powershell"|"cmd", script}) -> 仅需立刻脱手并行干别的事时启动后台任务（不限运行时长，直至自然结束或 stop_job 终止；完成后自动通知，切勿轮询）',
   poll_job: '- poll_job({jobId, stdoutCursor?, stderrCursor?})',
   stop_job: '- stop_job({jobId})',
   spawn_subagents:
@@ -71,7 +71,10 @@ function isWindowsOs(os?: string): boolean {
 
 export function getToolSignature(name: BuiltinToolName, os?: string): string {
   if (name === 'run_command' && !isWindowsOs(os)) {
-    return '- run_command({program, args?, cwd?, timeoutMs?}) -> 执行本机命令（避免交互式阻塞命令）';
+    return '- run_command({program, args?, cwd?, waitMs?, timeoutMs?}) -> 执行本机命令，默认同步等待 25s，超时自动无缝转后台且后台任务不限运行时长（避免交互式阻塞命令）';
+  }
+  if (name === 'start_job' && !isWindowsOs(os)) {
+    return '- start_job({program, args?, cwd?}) -> 仅需立刻脱手并行干别的事时启动后台任务（不限运行时长，直至自然结束或 stop_job 终止；完成后自动通知，切勿轮询）';
   }
   return TOOL_SIGNATURES[name];
 }
@@ -212,8 +215,8 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
         '- 工具轮极简静默：输出 type="calls" 时，可见正文最多 1 句短语（≤40 字）简述动作，或直接零正文输出 ```gcb 代码块；切忌在工具轮长篇大论写计划，完整改动汇报仅在 type="done" 或 type="ask" 时输出。',
         '- 直接高密度行动：若工作区快照已给出结构与脚本，首轮直接 search / read_files 定位目标源码，切忌空转 project_info 或逐文件碎片化读取；每轮最多 8 个独立调用（单次 read_files 最多 12 个文件，edit_files 最多 16 处修改）。信息足以实现时按合理默认直接落盘，仅不可逆风险或强歧义时用 type="ask"。',
         enableSub
-          ? '- 命令与并行：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台推送完成通知）；5 个文件以内的常规功能/修 Bug 一律主控直接批量完成，仅跨 3+ 独立子系统并行任务才启用 spawn_subagents。'
-          : '- 命令与排错：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台推送完成通知）；工具失败先分析根因再调整参数，不无限重试相同调用。',
+          ? '- 命令与并行：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台不限时运行并推送完成通知）；5 个文件以内的常规功能/修 Bug 一律主控直接批量完成，仅跨 3+ 独立子系统并行任务才启用 spawn_subagents。'
+          : '- 命令与排错：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台不限时运行并推送完成通知）；工具失败先分析根因再调整参数，不无限重试相同调用。',
         '- 改动验证：修改后运行定向 typecheck/单测确认通过，再输出 type="done"（只读任务 tests 填 "not_run"）。',
       ];
 

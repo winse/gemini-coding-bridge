@@ -1,4 +1,8 @@
 use gcb_host::error::ErrorCode;
+use gcb_host::jobs::{
+    parse_and_validate_command_with_policy, CommandTimeoutPolicy, DEFAULT_COMMAND_TIMEOUT_MS,
+    DEFAULT_UI_WAIT_THRESHOLD_MS,
+};
 use gcb_host::journal::{OperationJournal, OperationState};
 use gcb_host::rpc::HostServer;
 use gcb_host::transport::RpcRequest;
@@ -434,4 +438,345 @@ async fn shell_jobs_support_chinese_output_secret_redaction_long_poll_stop_and_c
             "Grandchild process should be terminated by process-tree cleanup"
         );
     }
+}
+
+#[tokio::test]
+async fn background_jobs_have_no_timeout_limit_while_sync_and_verify_timeouts_still_work() {
+    let data_dir = TempDir::new().unwrap();
+    let ws_dir = TempDir::new().unwrap();
+    std::env::set_var("GCB_ALLOW_EXPLICIT_WORKSPACE_PATH", "1");
+    let canonical_ws = std::fs::canonicalize(ws_dir.path()).unwrap();
+
+    // 1. Policy parsing unit checks
+    let bg_default = parse_and_validate_command_with_policy(
+        &canonical_ws,
+        &json!({ "program": "sh", "args": ["-c", "echo hi"] }),
+        DEFAULT_UI_WAIT_THRESHOLD_MS,
+        CommandTimeoutPolicy::UnlimitedBackground,
+    )
+    .unwrap();
+    assert_eq!(bg_default.timeout_ms, None);
+
+    let bg_with_timeout = parse_and_validate_command_with_policy(
+        &canonical_ws,
+        &json!({ "program": "sh", "args": ["-c", "echo hi"], "timeoutMs": 3_600_000 }),
+        DEFAULT_UI_WAIT_THRESHOLD_MS,
+        CommandTimeoutPolicy::UnlimitedBackground,
+    )
+    .unwrap();
+    assert_eq!(bg_with_timeout.timeout_ms, None);
+
+    let rc_default = parse_and_validate_command_with_policy(
+        &canonical_ws,
+        &json!({ "program": "sh", "args": ["-c", "echo hi"] }),
+        DEFAULT_UI_WAIT_THRESHOLD_MS,
+        CommandTimeoutPolicy::SyncOptionalUnlimitedBackground,
+    )
+    .unwrap();
+    assert_eq!(rc_default.timeout_ms, None);
+
+    let rc_over_wait = parse_and_validate_command_with_policy(
+        &canonical_ws,
+        &json!({ "program": "sh", "args": ["-c", "echo hi"], "timeoutMs": 86_400_000 }),
+        DEFAULT_UI_WAIT_THRESHOLD_MS,
+        CommandTimeoutPolicy::SyncOptionalUnlimitedBackground,
+    )
+    .unwrap();
+    assert_eq!(rc_over_wait.timeout_ms, None);
+
+    let rc_sync_timeout = parse_and_validate_command_with_policy(
+        &canonical_ws,
+        &json!({ "program": "sh", "args": ["-c", "echo hi"], "timeoutMs": 2_000 }),
+        DEFAULT_UI_WAIT_THRESHOLD_MS,
+        CommandTimeoutPolicy::SyncOptionalUnlimitedBackground,
+    )
+    .unwrap();
+    assert_eq!(rc_sync_timeout.timeout_ms, Some(2_000));
+
+    let verify_default = parse_and_validate_command_with_policy(
+        &canonical_ws,
+        &json!({ "program": "sh", "args": ["-c", "echo hi"] }),
+        DEFAULT_UI_WAIT_THRESHOLD_MS,
+        CommandTimeoutPolicy::Bounded {
+            default_ms: DEFAULT_COMMAND_TIMEOUT_MS,
+            max_ms: 300_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(verify_default.timeout_ms, Some(DEFAULT_COMMAND_TIMEOUT_MS));
+
+    let verify_capped = parse_and_validate_command_with_policy(
+        &canonical_ws,
+        &json!({ "program": "sh", "args": ["-c", "echo hi"], "timeoutMs": 900_000 }),
+        DEFAULT_UI_WAIT_THRESHOLD_MS,
+        CommandTimeoutPolicy::Bounded {
+            default_ms: DEFAULT_COMMAND_TIMEOUT_MS,
+            max_ms: 300_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(verify_capped.timeout_ms, Some(300_000));
+
+    // 2. Live RPC checks: start_job never times out even if timeoutMs is passed
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let pick = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "pick-unlim".into(),
+            method: "workspace.pick".into(),
+            params: json!({
+                "allowSendToGemini": true,
+                "testDirectoryPath": ws_dir.path().to_string_lossy()
+            }),
+        })
+        .await;
+    let ws_id = pick.result.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "bind-unlim".into(),
+            method: "session.bind".into(),
+            params: json!({"sessionId": "s-unlim", "workspaceId": ws_id, "mode": "edit"}),
+        })
+        .await;
+
+    let bg_args = json!({
+        "program": "sh",
+        "args": ["-c", "sleep 1.0 && echo SURVIVED_PAST_TIMEOUT"],
+        "timeoutMs": 500
+    });
+    let preview = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "prev-bg".into(),
+            method: "tool.preview".into(),
+            params: json!({
+                "sessionId": "s-unlim",
+                "workspaceId": ws_id,
+                "operationId": "op-bg-unlim",
+                "name": "start_job",
+                "args": bg_args
+            }),
+        })
+        .await;
+    assert!(preview.ok);
+    assert!(preview.result.unwrap()["timeoutMs"].is_null());
+
+    let app_bg = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "app-bg".into(),
+            method: "tool.approve".into(),
+            params: json!({
+                "sessionId": "s-unlim",
+                "workspaceId": ws_id,
+                "operationId": "op-bg-unlim",
+                "name": "start_job",
+                "args": bg_args
+            }),
+        })
+        .await;
+    let app_bg_id = app_bg.result.unwrap()["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let started = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "call-bg".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "s-unlim",
+                "workspaceId": ws_id,
+                "operationId": "op-bg-unlim",
+                "name": "start_job",
+                "args": bg_args,
+                "approvalId": app_bg_id
+            }),
+        })
+        .await;
+    assert!(started.ok);
+    let bg_job_id = started.result.unwrap()["jobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut final_poll = json!({});
+    let mut out_cur = 0u64;
+    let mut err_cur = 0u64;
+    let poll_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut idx = 0usize;
+    while std::time::Instant::now() < poll_deadline {
+        idx += 1;
+        let p = server
+            .handle_request(RpcRequest {
+                v: 1,
+                id: format!("poll-bg-{idx}"),
+                method: "job.poll".into(),
+                params: json!({
+                    "sessionId": "s-unlim",
+                    "workspaceId": ws_id,
+                    "jobId": bg_job_id,
+                    "stdoutCursor": out_cur,
+                    "stderrCursor": err_cur,
+                    "waitMs": 250
+                }),
+            })
+            .await;
+        assert!(p.ok);
+        let val = p.result.unwrap();
+        out_cur = val["stdoutCursor"].as_u64().unwrap_or(out_cur);
+        err_cur = val["stderrCursor"].as_u64().unwrap_or(err_cur);
+        if val["running"] == false {
+            final_poll = val;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_poll["running"], false);
+    assert_eq!(final_poll["exitCode"], 0);
+    assert_eq!(final_poll["timedOut"], false);
+    assert!(final_poll["finalStdout"]
+        .as_str()
+        .unwrap_or("")
+        .contains("SURVIVED_PAST_TIMEOUT"));
+
+    // 3. run_command promoted to background also survives past timeoutMs
+    let promo_args = json!({
+        "program": "sh",
+        "args": ["-c", "sleep 0.9 && echo BG_PROMOTED_SURVIVED"],
+        "waitMs": 150,
+        "timeoutMs": 500
+    });
+    let app_promo = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "app-promo".into(),
+            method: "tool.approve".into(),
+            params: json!({
+                "sessionId": "s-unlim",
+                "workspaceId": ws_id,
+                "operationId": "op-promo-unlim",
+                "name": "run_command",
+                "args": promo_args
+            }),
+        })
+        .await;
+    let app_promo_id = app_promo.result.unwrap()["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let promo = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "call-promo".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "s-unlim",
+                "workspaceId": ws_id,
+                "operationId": "op-promo-unlim",
+                "name": "run_command",
+                "args": promo_args,
+                "approvalId": app_promo_id
+            }),
+        })
+        .await;
+    assert!(promo.ok);
+    let promo_res = promo.result.unwrap();
+    assert_eq!(promo_res["running"], true);
+    assert_eq!(promo_res["promotedToBackground"], true);
+    let promo_job_id = promo_res["jobId"].as_str().unwrap().to_string();
+
+    let mut promo_final = json!({});
+    let mut promo_out_cur = promo_res["stdoutCursor"].as_u64().unwrap_or(0);
+    let mut promo_err_cur = promo_res["stderrCursor"].as_u64().unwrap_or(0);
+    let promo_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut pidx = 0usize;
+    while std::time::Instant::now() < promo_deadline {
+        pidx += 1;
+        let p = server
+            .handle_request(RpcRequest {
+                v: 1,
+                id: format!("poll-promo-{pidx}"),
+                method: "job.poll".into(),
+                params: json!({
+                    "sessionId": "s-unlim",
+                    "workspaceId": ws_id,
+                    "jobId": promo_job_id,
+                    "stdoutCursor": promo_out_cur,
+                    "stderrCursor": promo_err_cur,
+                    "waitMs": 250
+                }),
+            })
+            .await;
+        assert!(p.ok);
+        let val = p.result.unwrap();
+        promo_out_cur = val["stdoutCursor"].as_u64().unwrap_or(promo_out_cur);
+        promo_err_cur = val["stderrCursor"].as_u64().unwrap_or(promo_err_cur);
+        if val["running"] == false {
+            promo_final = val;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(promo_final["running"], false);
+    assert_eq!(promo_final["exitCode"], 0);
+    assert_eq!(promo_final["timedOut"], false);
+    assert!(promo_final["finalStdout"]
+        .as_str()
+        .unwrap_or("")
+        .contains("BG_PROMOTED_SURVIVED"));
+
+    // 4. Synchronous run_command with explicit timeoutMs <= waitMs still times out cleanly
+    let sync_timeout_args = json!({
+        "program": "sh",
+        "args": ["-c", "sleep 10"],
+        "waitMs": 5000,
+        "timeoutMs": 500
+    });
+    let app_sync = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "app-sync-to".into(),
+            method: "tool.approve".into(),
+            params: json!({
+                "sessionId": "s-unlim",
+                "workspaceId": ws_id,
+                "operationId": "op-sync-to",
+                "name": "run_command",
+                "args": sync_timeout_args
+            }),
+        })
+        .await;
+    let app_sync_id = app_sync.result.unwrap()["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sync_res = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "call-sync-to".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "s-unlim",
+                "workspaceId": ws_id,
+                "operationId": "op-sync-to",
+                "name": "run_command",
+                "args": sync_timeout_args,
+                "approvalId": app_sync_id
+            }),
+        })
+        .await;
+    assert!(sync_res.ok);
+    let sync_val = sync_res.result.unwrap();
+    assert_eq!(sync_val["running"], false);
+    assert_eq!(sync_val["timedOut"], true);
+    assert_eq!(sync_val["exitCode"], -1);
 }

@@ -39,6 +39,7 @@ import {
   QueuedFollowUpMessage,
   SubagentRunStatus,
   SubagentSummaryRecord,
+  TaskCheckpoint,
   ToolCallCardItem,
 } from '../../src/storage/indexeddb';
 import {
@@ -449,6 +450,14 @@ export function mountWorkbenchApp(
   let selectedLogIdx: number | null = null;
   let selectedSubagentId: string | null = null;
   let subagentSteerDraft = '';
+  type FleetJumpTarget =
+    | { kind: 'job'; jobId: string }
+    | { kind: 'subagent'; subagentId: string }
+    | { kind: 'fleet_overview' };
+  let pendingFleetJump: { target: FleetJumpTarget; smooth: boolean } | null = null;
+  let activeFleetJumpLanding: { target: FleetJumpTarget; expiresAtMs: number } | null = null;
+  let highlightedFleetKey: string | null = null;
+  let highlightedFleetTimer: ReturnType<typeof setTimeout> | null = null;
   let expandedMcpServers = new Set<string>();
   let mcpJsonDraft = '';
   let showMcpAddForm = false;
@@ -3197,7 +3206,270 @@ export function mountWorkbenchApp(
     }
   }
 
+  function fleetJumpTargetKey(target: FleetJumpTarget): string | null {
+    if (target.kind === 'job') return `job:${target.jobId}`;
+    if (target.kind === 'subagent') return `sub:${target.subagentId}`;
+    return null;
+  }
+
+  function findFleetTargetElement(
+    container: HTMLElement,
+    target: FleetJumpTarget,
+  ): HTMLElement | null {
+    if (target.kind === 'job') {
+      const cards = container.querySelectorAll<HTMLElement>('[data-job-id]');
+      for (const card of cards) {
+        if (card.dataset.jobId === target.jobId) return card;
+      }
+      return null;
+    }
+    if (target.kind === 'subagent') {
+      const cards = container.querySelectorAll<HTMLElement>('[data-subagent-id]');
+      for (const card of cards) {
+        if (card.dataset.subagentId === target.subagentId) return card;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function scrollRightInspectorToElement(
+    container: HTMLElement,
+    targetEl: HTMLElement,
+    smooth: boolean,
+  ): void {
+    const cRect = container.getBoundingClientRect();
+    const tRect = targetEl.getBoundingClientRect();
+    if (cRect.height > 0 && tRect.height > 0) {
+      const relativeTop = tRect.top - cRect.top + container.scrollTop;
+      const desiredTop =
+        tRect.height < cRect.height
+          ? Math.max(0, relativeTop - Math.round((cRect.height - tRect.height) / 3))
+          : Math.max(0, relativeTop - 12);
+      if (smooth && typeof container.scrollTo === 'function') {
+        try {
+          container.scrollTo({ top: desiredTop, behavior: 'smooth' });
+          return;
+        } catch {
+          // fallback below
+        }
+      }
+      container.scrollTop = desiredTop;
+      return;
+    }
+    if (typeof targetEl.scrollIntoView === 'function') {
+      try {
+        targetEl.scrollIntoView({
+          behavior: smooth ? 'smooth' : 'auto',
+          block: 'center',
+          inline: 'nearest',
+        });
+      } catch {
+        targetEl.scrollIntoView();
+      }
+    }
+  }
+
+  function clearFleetHighlight(rBodyEl: HTMLElement | null = persistentRightBodyEl): void {
+    if (highlightedFleetTimer !== null) {
+      clearTimeout(highlightedFleetTimer);
+      highlightedFleetTimer = null;
+    }
+    highlightedFleetKey = null;
+    if (rBodyEl) {
+      for (const node of rBodyEl.querySelectorAll<HTMLElement>(
+        '.is-jump-target, .is-jump-highlight',
+      )) {
+        node.classList.remove('is-jump-target', 'is-jump-highlight');
+      }
+    }
+  }
+
+  function applyFleetHighlight(
+    rBodyEl: HTMLElement,
+    targetEl: HTMLElement,
+    targetKey: string | null,
+  ): void {
+    clearFleetHighlight(rBodyEl);
+    highlightedFleetKey = targetKey;
+    targetEl.classList.add('is-jump-target');
+    // Force reflow so repeated clicks replay the arrival pulse cleanly
+    void targetEl.offsetWidth;
+    targetEl.classList.add('is-jump-highlight');
+    highlightedFleetTimer = setTimeout(() => {
+      highlightedFleetTimer = null;
+      highlightedFleetKey = null;
+      const host = persistentRightBodyEl;
+      if (host) {
+        for (const node of host.querySelectorAll<HTMLElement>(
+          '.is-jump-target, .is-jump-highlight',
+        )) {
+          node.classList.remove('is-jump-target', 'is-jump-highlight');
+        }
+      }
+    }, 1600);
+  }
+
+  function jumpToFleetTask(target: FleetJumpTarget): void {
+    const alreadyOnFleetOverview = showRight && rightTab === 'fleet' && selectedSubagentId === null;
+    selectedSubagentId = null;
+    setRightTabPersisted('fleet', { showInspector: true });
+    pendingFleetJump = { target, smooth: alreadyOnFleetOverview };
+    render();
+  }
+
+  function resolveLiveStatusTaskTarget(
+    cp: TaskCheckpoint | null,
+    label: string,
+    bgJobs: readonly BackgroundJobRecord[],
+    subagents: readonly SubagentSummaryRecord[],
+  ): FleetJumpTarget | null {
+    if (!cp) return null;
+    const isLocalTaskState =
+      cp.state === 'WAIT_JOBS' || cp.state === 'WAIT_SUBAGENTS' || cp.state === 'EXECUTE';
+    if (!isLocalTaskState) return null;
+
+    const text = `${label} ${cp.currentActivity ?? ''}`;
+
+    // 1. Direct match against any known background job ID
+    for (const job of bgJobs) {
+      if (text.includes(job.jobId)) {
+        return { kind: 'job', jobId: job.jobId };
+      }
+    }
+
+    // 2. Explicit job-xxx token in label/activity or activeJobId tracked on checkpoint
+    const jobIdToken = text.match(/\b(job-[a-zA-Z0-9_-]+)\b/)?.[1];
+    if (jobIdToken) {
+      const runningJob = [...bgJobs].reverse().find((j) => j.status === 'running');
+      if (runningJob) return { kind: 'job', jobId: runningJob.jobId };
+      return { kind: 'job', jobId: jobIdToken };
+    }
+    if (cp.activeJobId && bgJobs.some((j) => j.jobId === cp.activeJobId)) {
+      return { kind: 'job', jobId: cp.activeJobId };
+    }
+
+    // 3. Explicit subagent ID mentioned in label/activity
+    for (const sub of subagents) {
+      if (text.includes(sub.subagentId)) {
+        return { kind: 'subagent', subagentId: sub.subagentId };
+      }
+    }
+
+    // 4. Active WAIT_JOBS phase, in-flight job tool call, or job-waiting activity text
+    const hasInFlightJobOp = cp.operations.some(
+      (o) =>
+        o.status === 'IN_FLIGHT' &&
+        (o.toolName === 'poll_job' || o.toolName === 'start_job' || o.toolName === 'stop_job'),
+    );
+    const mentionsBgJob =
+      cp.state === 'WAIT_JOBS' ||
+      hasInFlightJobOp ||
+      /后台命令|后台作业|后台异步命令/.test(text);
+    if (mentionsBgJob) {
+      const runningJob = [...bgJobs].reverse().find((j) => j.status === 'running');
+      const fallbackJob = runningJob ?? bgJobs[bgJobs.length - 1];
+      return fallbackJob ? { kind: 'job', jobId: fallbackJob.jobId } : { kind: 'fleet_overview' };
+    }
+
+    // 5. Active WAIT_SUBAGENTS phase, in-flight subagent tool call, or subagent activity text
+    const hasInFlightSubOp = cp.operations.some(
+      (o) =>
+        o.status === 'IN_FLIGHT' &&
+        (o.toolName === 'spawn_subagents' ||
+          o.toolName === 'wait_subagents' ||
+          o.toolName === 'followup_subagent' ||
+          o.toolName === 'stop_subagent'),
+    );
+    const mentionsSubagent =
+      cp.state === 'WAIT_SUBAGENTS' || hasInFlightSubOp || /子代理/.test(text);
+    if (mentionsSubagent) {
+      const activeSub = [...subagents]
+        .reverse()
+        .find(
+          (s) =>
+            s.status === 'running' || s.status === 'waiting_approval' || s.status === 'queued',
+        );
+      const fallbackSub = activeSub ?? subagents[subagents.length - 1];
+      return fallbackSub
+        ? { kind: 'subagent', subagentId: fallbackSub.subagentId }
+        : { kind: 'fleet_overview' };
+    }
+
+    return null;
+  }
+
+  function createLiveStatusRow(opts: {
+    testid: string;
+    className: string;
+    loaderClass?: string;
+    label: string;
+    target: FleetJumpTarget | null;
+  }): HTMLElement {
+    if (opts.target) {
+      const target = opts.target;
+      const btn = el('button', `${opts.className} wb-live-status-clickable`);
+      btn.type = 'button';
+      btn.dataset.testid = opts.testid;
+      btn.dataset.jumpTarget = fleetJumpTargetKey(target) ?? 'fleet';
+      btn.title =
+        target.kind === 'job'
+          ? `点击定位到右侧「任务」面板中的 ${target.jobId}`
+          : target.kind === 'subagent'
+            ? `点击定位到右侧「任务」面板中的子代理 @${target.subagentId}`
+            : '点击打开右侧「任务」面板查看运行中任务';
+      btn.append(
+        createGeminiThinkingLoader(opts.loaderClass),
+        el('span', 'wb-gemini-status-text is-shimmer', opts.label),
+        createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-live-status-arrow'),
+      );
+      btn.addEventListener('click', () => {
+        jumpToFleetTask(target);
+      });
+      return btn;
+    }
+
+    const row = el('div', opts.className);
+    row.dataset.testid = opts.testid;
+    row.append(
+      createGeminiThinkingLoader(opts.loaderClass),
+      el('span', 'wb-gemini-status-text is-shimmer', opts.label),
+    );
+    return row;
+  }
+
+  function findBackgroundJobForToolItem(
+    item: ToolCallCardItem,
+    bgJobs: readonly BackgroundJobRecord[],
+  ): BackgroundJobRecord | null {
+    if (bgJobs.length === 0) return null;
+    const searchText = `${item.summary ?? ''} ${item.commandLine ?? ''}`;
+    for (const job of bgJobs) {
+      if (searchText.includes(job.jobId)) return job;
+    }
+    if (item.toolName === 'start_job' && item.commandLine) {
+      const runningMatch = [...bgJobs]
+        .reverse()
+        .find((j) => j.status === 'running' && j.commandLine === item.commandLine);
+      if (runningMatch) return runningMatch;
+      const anyMatch = [...bgJobs].reverse().find((j) => j.commandLine === item.commandLine);
+      if (anyMatch) return anyMatch;
+    }
+    if (item.toolName === 'run_command' && item.commandLine) {
+      const runningMatch = [...bgJobs]
+        .reverse()
+        .find((j) => j.status === 'running' && j.commandLine === item.commandLine);
+      if (runningMatch) return runningMatch;
+    }
+    return null;
+  }
+
   function openInspectorForToolItem(item: ToolCallCardItem, fallbackLogs?: ActivityLogEntry[]): void {
+    const matchedBgJob = findBackgroundJobForToolItem(item, state?.checkpoint?.backgroundJobs ?? []);
+    if (matchedBgJob) {
+      jumpToFleetTask({ kind: 'job', jobId: matchedBgJob.jobId });
+      return;
+    }
     showRight = true;
     const logs = state?.checkpoint?.logs ?? fallbackLogs ?? [];
     const toolLogs = [...logs]
@@ -4303,9 +4575,13 @@ export function mountWorkbenchApp(
     } else {
       for (const sub of subagents) {
         const st = formatSubagentStatus(sub.status);
-        const card = el('button', 'wb-fleet-sub-card');
+        const card = el(
+          'button',
+          `wb-fleet-sub-card ${highlightedFleetKey === `sub:${sub.subagentId}` ? 'is-jump-target' : ''}`.trim(),
+        );
         card.type = 'button';
         card.dataset.testid = `wb-inspector-sub-${sub.subagentId}`;
+        card.dataset.subagentId = sub.subagentId;
 
         const top = el('div', 'wb-row');
         const left = el('div', 'wb-subagent-row-title-wrap');
@@ -4351,11 +4627,15 @@ export function mountWorkbenchApp(
       );
     } else {
       for (const job of bgJobs) {
-        const jCard = el('div', 'wb-fleet-card');
+        const jCard = el(
+          'div',
+          `wb-fleet-card ${highlightedFleetKey === `job:${job.jobId}` ? 'is-jump-target' : ''}`.trim(),
+        );
         jCard.dataset.testid = `wb-bg-job-card-${job.jobId}`;
+        jCard.dataset.jobId = job.jobId;
 
         const jTop = el('div', 'wb-row');
-        jTop.appendChild(el('span', 'wb-tool-name', `$ ${job.commandLine}`));
+        jTop.appendChild(el('span', 'wb-tool-name wb-bg-job-cmd', `$ ${job.commandLine}`));
 
         const jRight = el('div', 'wb-composer-left');
         if (job.compactionLabel) {
@@ -4957,6 +5237,11 @@ export function mountWorkbenchApp(
       rHeader = el('div', 'wb-right-header');
       rBody = el('div', 'wb-right-body');
       rBody.dataset.testid = 'wb-right-body';
+      const cancelFleetJumpLanding = () => {
+        activeFleetJumpLanding = null;
+      };
+      rBody.addEventListener('wheel', cancelFleetJumpLanding, { passive: true });
+      rBody.addEventListener('pointerdown', cancelFleetJumpLanding, { passive: true });
       rightPane.append(rHeader, rBody);
 
       const leftResizer = createPaneResizer('left', layout, leftPane, rightPane);
@@ -5024,6 +5309,9 @@ export function mountWorkbenchApp(
       streamInner.replaceChildren();
       scrollBtn.hidden = true;
       syncStickyBottomClass(stream);
+      pendingFleetJump = null;
+      activeFleetJumpLanding = null;
+      clearFleetHighlight(rBody);
     }
 
     layout.classList.toggle('hide-left', !showLeft);
@@ -5584,6 +5872,9 @@ export function mountWorkbenchApp(
       const folderToggle = el('button', 'wb-sidebar-project-btn') as HTMLButtonElement;
       folderToggle.type = 'button';
       folderToggle.setAttribute('aria-expanded', String(!group.isCollapsed));
+      if (group.isSelectedWorkspace) {
+        folderToggle.setAttribute('aria-current', 'true');
+      }
       folderToggle.title = group.displayHint ? `${group.name} (${group.displayHint})` : group.name;
       folderToggle.append(
         createWorkbenchIcon(
@@ -7017,6 +7308,17 @@ export function mountWorkbenchApp(
           : '';
 
     if (cp && (liveVisibleText || liveInFence || activeThoughtHeadline)) {
+      const tailLabel =
+        cp.state === 'WAIT_AI'
+          ? `${livePlatformShort} 正在生成回复…`
+          : cp.currentActivity || '正在处理…';
+      const tailTaskTarget =
+        !liveInFence && isActiveRequestPhase && !activeThoughtHeadline
+          ? resolveLiveStatusTaskTarget(cp, tailLabel, bgJobs, subagents)
+          : null;
+      const tailTaskTargetKey = tailTaskTarget
+        ? (fleetJumpTargetKey(tailTaskTarget) ?? 'fleet')
+        : '';
       const liveTailSig = hashStringFast(
         [
           'streaming',
@@ -7025,6 +7327,7 @@ export function mountWorkbenchApp(
           isActiveRequestPhase ? '1' : '0',
           cp.state,
           cp.currentActivity ?? '',
+          tailTaskTargetKey,
           livePlatformShort,
           hashStringFast(liveVisibleText),
           hashStringFast(activeThoughtHeadline),
@@ -7102,17 +7405,15 @@ export function mountWorkbenchApp(
 
             liveBody.appendChild(previewCard);
           } else if (isActiveRequestPhase && !activeThoughtHeadline) {
-            const tailRow = el('div', 'wb-live-status-row wb-gemini-status-row wb-live-status-tail');
-            tailRow.dataset.testid = 'wb-live-status-tail';
-            const tailLabel =
-              cp.state === 'WAIT_AI'
-                ? `${livePlatformShort} 正在生成回复…`
-                : cp.currentActivity || '正在处理…';
-            tailRow.append(
-              createGeminiThinkingLoader('wb-gemini-loader-sm'),
-              el('span', 'wb-gemini-status-text is-shimmer', tailLabel),
+            liveBody.appendChild(
+              createLiveStatusRow({
+                testid: 'wb-live-status-tail',
+                className: 'wb-live-status-row wb-gemini-status-row wb-live-status-tail',
+                loaderClass: 'wb-gemini-loader-sm',
+                label: tailLabel,
+                target: tailTaskTarget,
+              }),
             );
-            liveBody.appendChild(tailRow);
           }
           liveWrap.appendChild(liveBody);
           return liveWrap;
@@ -7126,18 +7427,20 @@ export function mountWorkbenchApp(
           : cp.state === 'WAIT_AI'
             ? `${livePlatformShort} 正在思考…`
             : '正在执行本地操作…');
+      const liveTaskTarget = resolveLiveStatusTaskTarget(cp, label, bgJobs, subagents);
+      const liveTaskTargetKey = liveTaskTarget
+        ? (fleetJumpTargetKey(liveTaskTarget) ?? 'fleet')
+        : '';
       streamDescriptors.push({
         key: '__live_tail__',
-        sig: `status:${label}`,
-        build: () => {
-          const statusWrap = el('div', 'wb-live-status-row wb-gemini-status-row');
-          statusWrap.dataset.testid = 'wb-live-status';
-          statusWrap.append(
-            createGeminiThinkingLoader(),
-            el('span', 'wb-gemini-status-text is-shimmer', label),
-          );
-          return statusWrap;
-        },
+        sig: `status:${label}|${liveTaskTargetKey}`,
+        build: () =>
+          createLiveStatusRow({
+            testid: 'wb-live-status',
+            className: 'wb-live-status-row wb-gemini-status-row',
+            label,
+            target: liveTaskTarget,
+          }),
       });
     }
 
@@ -8474,6 +8777,7 @@ export function mountWorkbenchApp(
     rBody.dataset.rightTab = rightTab;
     rBody.dataset.rightViewKey = rightBodyViewKey;
 
+    let rightBodyRebuilt = false;
     if (!showRight && rightTab !== 'progress') {
       // Skip building expensive Diff/Logs/Fleet/MCP DOM while the right inspector is collapsed!
       if (lastRightBodyViewKey !== null && lastRightBodyViewKey !== rightBodyViewKey) {
@@ -8579,6 +8883,7 @@ export function mountWorkbenchApp(
         layoutFreshlyMounted || viewKeyChanged || rightBodySignature !== lastRightBodySignature;
 
       if (shouldRebuildRightBody) {
+        rightBodyRebuilt = true;
         const preserveRightScroll = !viewKeyChanged && lastRightBodyViewKey === rightBodyViewKey;
         const prevRightBodyScrollTop = preserveRightScroll ? rBody.scrollTop : 0;
         const prevRightBodyScrollLeft = preserveRightScroll ? rBody.scrollLeft : 0;
@@ -8898,6 +9203,37 @@ export function mountWorkbenchApp(
     if (layoutFreshlyMounted || paneWidthKey !== lastAppliedPaneWidthKey) {
       applyPaneWidths(layout);
       lastAppliedPaneWidthKey = paneWidthKey;
+    }
+    if (pendingFleetJump) {
+      const jump = pendingFleetJump;
+      pendingFleetJump = null;
+      if (showRight && rightTab === 'fleet') {
+        if (jump.target.kind === 'fleet_overview') {
+          rBody.scrollTop = 0;
+          activeFleetJumpLanding = null;
+        } else {
+          const targetEl = findFleetTargetElement(rBody, jump.target);
+          if (targetEl) {
+            scrollRightInspectorToElement(rBody, targetEl, jump.smooth);
+            applyFleetHighlight(rBody, targetEl, fleetJumpTargetKey(jump.target));
+            activeFleetJumpLanding = jump.smooth
+              ? { target: jump.target, expiresAtMs: Date.now() + 550 }
+              : null;
+          } else {
+            activeFleetJumpLanding = null;
+          }
+        }
+      } else {
+        activeFleetJumpLanding = null;
+      }
+    } else if (rightBodyRebuilt && rightTab === 'fleet' && activeFleetJumpLanding) {
+      if (Date.now() < activeFleetJumpLanding.expiresAtMs) {
+        const targetEl = findFleetTargetElement(rBody, activeFleetJumpLanding.target);
+        if (targetEl) {
+          scrollRightInspectorToElement(rBody, targetEl, false);
+        }
+      }
+      activeFleetJumpLanding = null;
     }
     if (rebuiltSessList && prevSessScrollTop > 0) {
       rebuiltSessList.scrollTop = prevSessScrollTop;

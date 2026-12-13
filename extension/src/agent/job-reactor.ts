@@ -35,7 +35,7 @@ export class BackgroundJobReactor {
 
   async waitForJobOrActivity(
     targetJobId?: string,
-    timeoutMs = 300_000,
+    timeoutMs?: number,
   ): Promise<{ interrupted: boolean; job?: BackgroundJobRecord }> {
     const checkDone = (): BackgroundJobRecord | null => {
       if (targetJobId) {
@@ -51,8 +51,8 @@ export class BackgroundJobReactor {
 
     if (targetJobId) {
       const existing = this.jobs.get(targetJobId);
-      if (existing && existing.status !== 'running') {
-        return { interrupted: false, job: structuredClone(existing) };
+      if (!existing || existing.status !== 'running') {
+        return { interrupted: false, job: existing ? structuredClone(existing) : undefined };
       }
     } else if (!this.hasRunningJobs()) {
       const anyFinished = checkDone();
@@ -64,31 +64,40 @@ export class BackgroundJobReactor {
 
     let interrupted = false;
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
+      const hasTimeout =
+        typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         this.waiters.delete(onWake);
-        resolve();
-      }, timeoutMs);
+      };
       const onWake = (isExternalInterrupt = false) => {
         if (isExternalInterrupt) {
           interrupted = true;
-          clearTimeout(timer);
-          this.waiters.delete(onWake);
+          cleanup();
           resolve();
           return;
         }
         if (targetJobId) {
           const rec = this.jobs.get(targetJobId);
           if (!rec || rec.status !== 'running') {
-            clearTimeout(timer);
-            this.waiters.delete(onWake);
+            cleanup();
             resolve();
           }
         } else {
-          clearTimeout(timer);
-          this.waiters.delete(onWake);
+          cleanup();
           resolve();
         }
       };
+      if (hasTimeout) {
+        timer = setTimeout(() => {
+          cleanup();
+          resolve();
+        }, timeoutMs);
+      }
       (onWake as unknown as { __fn: (ext?: boolean) => void }).__fn = onWake;
       this.waiters.add(onWake);
     });
@@ -188,6 +197,9 @@ export class BackgroundJobReactor {
   }
 
   private async monitorLoop(jobId: string): Promise<void> {
+    let consecutiveTransientTimeouts = 0;
+    const maxTransientTimeouts = 5;
+
     while (!this.disposed && this.activePollers.has(jobId)) {
       const rec = this.jobs.get(jobId);
       if (!rec || rec.status !== 'running') {
@@ -204,6 +216,7 @@ export class BackgroundJobReactor {
           stderrCursor: rec.stderrCursor,
           waitMs: Math.min(this.pollIntervalMs, 1000),
         });
+        consecutiveTransientTimeouts = 0;
 
         if (this.disposed || !this.activePollers.has(jobId)) return;
 
@@ -266,6 +279,17 @@ export class BackgroundJobReactor {
 
         this.callbacks.onUpdate(this.getJobs());
       } catch (err) {
+        const errCode = (err as { code?: unknown } | null)?.code;
+        if (
+          errCode === 'TIMEOUT' &&
+          !this.disposed &&
+          this.activePollers.has(jobId) &&
+          consecutiveTransientTimeouts < maxTransientTimeouts
+        ) {
+          consecutiveTransientTimeouts += 1;
+          await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+          continue;
+        }
         rec.status = 'failed';
         rec.stderr = `${rec.stderr}\n${err instanceof Error ? err.message : String(err)}`.trim();
         this.activePollers.delete(jobId);

@@ -811,7 +811,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     root.remove();
   });
 
-  it('provides planning & convergence discipline in initial prompt and emits proactive loop-guard nudges before tripping', () => {
+  it('provides planning & convergence discipline in initial prompt and emits non-blocking loop-guard nudges without pausing novel exploration', () => {
     const prompt = buildInitialTaskPrompt({
       session: 's1',
       request: 'r1',
@@ -825,10 +825,11 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     expect(prompt).toContain('工具轮极简静默');
     expect(DEFAULT_MAX_ROUNDS).toBe(0);
 
-    // 18-round runtime guard emits soft convergence nudges at round 9 & 16 without pausing, then trips at 18
-    const guard = new AutonomousLoopGuard(3, 3, 6, 2, 18);
+    // Continuous non-repeating exploration NEVER pauses (even beyond 18 or 24 rounds),
+    // emitting periodic soft convergence nudges without an auto-pause countdown.
+    const guard = new AutonomousLoopGuard(3, 3, 6, 2, 12);
     let nudges = 0;
-    for (let i = 1; i <= 17; i += 1) {
+    for (let i = 1; i <= 25; i += 1) {
       const verdict = guard.recordToolBatch(
         [{ id: `c${i}`, name: 'read_files', args: { files: [{ path: `src/f${i}.ts` }] } }],
         false,
@@ -839,18 +840,10 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
       if (verdict.nudgeMessage) {
         nudges += 1;
         expect(verdict.nudgeMessage).toContain('[系统节奏提醒]');
+        expect(verdict.nudgeMessage).not.toContain('距自动暂停');
       }
     }
-    expect(nudges).toBe(2);
-
-    const eighteenth = guard.recordToolBatch(
-      [{ id: 'c18', name: 'read_files', args: { files: [{ path: 'src/f18.ts' }] } }],
-      false,
-      [],
-      { readOnlyContext: false },
-    );
-    expect(eighteenth.tripped).toBe(true);
-    expect(eighteenth.kind).toBe('long_exploration');
+    expect(nudges).toBe(2); // rounds 12 & 24
   });
 
   it('updates Activity detail pane locally without rebuilding timeline list or resetting scrollTop', () => {

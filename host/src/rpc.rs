@@ -11,8 +11,8 @@ use crate::filesystem::read::{
 use crate::filesystem::safe_path::resolve_workspace_path;
 use crate::history::AccountHistoryStore;
 use crate::jobs::{
-    parse_and_validate_command, JobFilterOptions, JobManager, DEFAULT_UI_WAIT_THRESHOLD_MS,
-    SHELL_RETURN_BUDGET_BYTES,
+    parse_and_validate_command_with_policy, CommandTimeoutPolicy, JobFilterOptions, JobManager,
+    DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_UI_WAIT_THRESHOLD_MS, SHELL_RETURN_BUDGET_BYTES,
 };
 use crate::journal::{OperationJournal, OperationState};
 use crate::leases::PathLeaseRegistry;
@@ -882,8 +882,8 @@ impl HostServer {
                 { "name": "read_files", "mutating": false, "signature": "read_files(files:[{path, startLine?, endLine?}])" },
                 { "name": "edit_files", "mutating": true, "signature": "edit_files(edits:[{path, oldText, newText, expectedHash}])" },
                 { "name": "write_file", "mutating": true, "signature": "write_file(path, content, expectedHash?)" },
-                { "name": "run_command", "mutating": true, "signature": "run_command(program, args?, cwd='.', timeoutMs=120000) | (shell, script)" },
-                { "name": "start_job", "mutating": true, "signature": "start_job(program, args?, cwd='.', timeoutMs=600000)" },
+                { "name": "run_command", "mutating": true, "signature": "run_command(program, args?, cwd='.', waitMs=25000, timeoutMs?) | (shell, script)" },
+                { "name": "start_job", "mutating": true, "signature": "start_job(program, args?, cwd='.') | (shell, script)" },
                 { "name": "poll_job", "mutating": false, "signature": "poll_job(jobId, stdoutCursor=0, stderrCursor=0, waitMs?)" },
                 { "name": "stop_job", "mutating": false, "signature": "stop_job(jobId)" }
             ]
@@ -1034,8 +1034,17 @@ impl HostServer {
                 }))
             }
             "run_command" | "start_job" => {
-                let spec =
-                    parse_and_validate_command(&root, &args, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
+                let timeout_policy = if tool_name == "start_job" {
+                    CommandTimeoutPolicy::UnlimitedBackground
+                } else {
+                    CommandTimeoutPolicy::SyncOptionalUnlimitedBackground
+                };
+                let spec = parse_and_validate_command_with_policy(
+                    &root,
+                    &args,
+                    DEFAULT_UI_WAIT_THRESHOLD_MS,
+                    timeout_policy,
+                )?;
                 let risks = assess_command_risks(&args);
                 self.inner.journal.lock().unwrap().record_prepared(
                     operation_id,
@@ -1114,7 +1123,17 @@ impl HostServer {
                 "edit_files" => prepare_edit_files(&root, &args)?.1.expected_hashes,
                 "write_file" => prepare_write_file(&root, &args)?.1.expected_hashes,
                 "run_command" | "start_job" => {
-                    let _ = parse_and_validate_command(&root, &args, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
+                    let timeout_policy = if tool_name == "start_job" {
+                        CommandTimeoutPolicy::UnlimitedBackground
+                    } else {
+                        CommandTimeoutPolicy::SyncOptionalUnlimitedBackground
+                    };
+                    let _ = parse_and_validate_command_with_policy(
+                        &root,
+                        &args,
+                        DEFAULT_UI_WAIT_THRESHOLD_MS,
+                        timeout_policy,
+                    )?;
                     Vec::new()
                 }
                 _ => Vec::new(),
@@ -1314,8 +1333,15 @@ impl HostServer {
                 };
 
                 let verify_spec_and_rollback = if let Some(v_obj) = args.get("verify") {
-                    let v_spec =
-                        parse_and_validate_command(&root, v_obj, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
+                    let v_spec = parse_and_validate_command_with_policy(
+                        &root,
+                        v_obj,
+                        DEFAULT_UI_WAIT_THRESHOLD_MS,
+                        CommandTimeoutPolicy::Bounded {
+                            default_ms: DEFAULT_COMMAND_TIMEOUT_MS,
+                            max_ms: 300_000,
+                        },
+                    )?;
                     let rollback_on_fail = v_obj
                         .get("rollbackOnFail")
                         .and_then(|v| v.as_bool())
@@ -1532,8 +1558,17 @@ impl HostServer {
                 }
             }
             ToolCategory::ShellCommand => {
-                let spec =
-                    parse_and_validate_command(&root, &args, DEFAULT_UI_WAIT_THRESHOLD_MS)?;
+                let timeout_policy = if tool_name == "start_job" {
+                    CommandTimeoutPolicy::UnlimitedBackground
+                } else {
+                    CommandTimeoutPolicy::SyncOptionalUnlimitedBackground
+                };
+                let spec = parse_and_validate_command_with_policy(
+                    &root,
+                    &args,
+                    DEFAULT_UI_WAIT_THRESHOLD_MS,
+                    timeout_policy,
+                )?;
                 self.inner.policy.lock().unwrap().authorize_tool_call(
                     mode,
                     workspace_id,

@@ -114,7 +114,9 @@ export function buildApprovalCardModel(preview: ToolPreviewInfo): ApprovalCardMo
     ? [
         `命令: ${preview.command ?? preview.summary}`,
         `工作目录: ${preview.cwd ?? '.'}`,
-        `超时上限: ${Math.round((preview.timeoutMs ?? 120_000) / 1000)} 秒`,
+        typeof preview.timeoutMs === 'number' && preview.timeoutMs > 0
+          ? `超时上限: ${Math.round(preview.timeoutMs / 1000)} 秒`
+          : '超时上限: 不限时（运行至结束或手动终止）',
         ...(preview.risks.length > 0 ? [`风险提示:\n- ${preview.risks.join('\n- ')}`] : ['风险提示: 常规命令（仍以当前系统用户权限运行）']),
       ].join('\n')
     : preview.diff ?? '(无 Diff 内容)';
