@@ -1070,7 +1070,6 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     });
     const copyAiStudioDomainBtn = el('button', 'btn btn-xs', '复制 aistudio.google.com');
     copyAiStudioDomainBtn.type = 'button';
-    copyAiStudioDomainBtn.dataset.testid = 'btn-copy-domain-ai-studio';
     copyAiStudioDomainBtn.dataset.testid = 'btn-copy-domain-aistudio';
     copyAiStudioDomainBtn.addEventListener('click', () => {
       void navigator.clipboard?.writeText('aistudio.google.com');
