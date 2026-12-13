@@ -1,0 +1,423 @@
+use std::env;
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::daemon_state::DaemonRecord;
+
+pub const DEFAULT_GEMINI_URL: &str = "https://gemini.google.com/app";
+pub const DEFAULT_AISTUDIO_URL: &str = "https://aistudio.google.com/prompts/new_chat";
+
+#[derive(Debug, Clone, Default)]
+pub struct BrowserLaunchConfig {
+    /// Custom Chrome executable path (`--chrome-bin` or `GCB_CHROME_BIN`).
+    pub chrome_bin: Option<PathBuf>,
+    /// Custom Chrome User Data Directory for multi-account / isolated browser instances
+    /// (`--chrome-user-data-dir` or `GCB_CHROME_USER_DATA_DIR` / `GCB_CHROME_DATA_DIR`).
+    pub user_data_dir: Option<PathBuf>,
+    /// Optional Chrome profile directory inside user-data-dir (`--chrome-profile` or `GCB_CHROME_PROFILE_DIRECTORY`, e.g. `Default`, `Profile 2`).
+    pub profile_directory: Option<String>,
+    /// Optional custom startup URL (`--chrome-url` or `GCB_CHROME_URL`).
+    pub url_override: Option<String>,
+    /// Disable automatic browser launch (`--no-auto-launch` or `GCB_AUTO_LAUNCH_BROWSER=0`).
+    pub disable_auto_launch: bool,
+    /// Maximum seconds to wait for Chrome + GCB extension + `gcb-host` loopback port to come online.
+    pub wait_timeout_sec: Option<u64>,
+}
+
+impl BrowserLaunchConfig {
+    pub fn resolve_effective(&self, default_target: Option<&str>, call_target: Option<&str>) -> ResolvedBrowserLaunch {
+        let disabled_by_env = env::var("GCB_AUTO_LAUNCH_BROWSER")
+            .ok()
+            .map(|v| {
+                let t = v.trim().to_ascii_lowercase();
+                matches!(t.as_str(), "0" | "false" | "no" | "off")
+            })
+            .unwrap_or(false);
+
+        let chrome_bin = self
+            .chrome_bin
+            .clone()
+            .or_else(|| non_empty_env_path(&["GCB_CHROME_BIN", "CHROME_BIN"]));
+
+        let user_data_dir = self.user_data_dir.clone().or_else(|| {
+            non_empty_env_path(&[
+                "GCB_CHROME_USER_DATA_DIR",
+                "GCB_CHROME_DATA_DIR",
+                "CHROME_USER_DATA_DIR",
+            ])
+        });
+
+        let profile_directory = self.profile_directory.clone().or_else(|| {
+            non_empty_env_str(&["GCB_CHROME_PROFILE_DIRECTORY", "GCB_CHROME_PROFILE"])
+        });
+
+        let target_hint = call_target
+            .filter(|s| !s.trim().is_empty())
+            .or(default_target)
+            .unwrap_or("gemini-web");
+
+        let default_url = if is_aistudio_target(target_hint) {
+            DEFAULT_AISTUDIO_URL
+        } else {
+            DEFAULT_GEMINI_URL
+        };
+
+        let target_url = self
+            .url_override
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| non_empty_env_str(&["GCB_CHROME_URL"]))
+            .unwrap_or_else(|| default_url.to_string());
+
+        let timeout_sec = self
+            .wait_timeout_sec
+            .or_else(|| {
+                env::var("GCB_AUTO_LAUNCH_TIMEOUT_SEC")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(25)
+            .clamp(1, 120);
+
+        ResolvedBrowserLaunch {
+            enabled: !self.disable_auto_launch && !disabled_by_env,
+            chrome_bin,
+            user_data_dir,
+            profile_directory,
+            target_url,
+            wait_timeout: Duration::from_secs(timeout_sec),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedBrowserLaunch {
+    pub enabled: bool,
+    pub chrome_bin: Option<PathBuf>,
+    pub user_data_dir: Option<PathBuf>,
+    pub profile_directory: Option<String>,
+    pub target_url: String,
+    pub wait_timeout: Duration,
+}
+
+fn non_empty_env_str(keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Ok(val) = env::var(k) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn non_empty_env_path(keys: &[&str]) -> Option<PathBuf> {
+    non_empty_env_str(keys).map(PathBuf::from)
+}
+
+fn is_aistudio_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "aistudio" | "ai-studio" | "google-ai-studio"
+    )
+}
+
+pub fn is_daemon_port_reachable(daemon: &DaemonRecord) -> bool {
+    let Ok(addr) = format!("127.0.0.1:{}", daemon.port).parse::<SocketAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(600)).is_ok()
+}
+
+/// Discovers an installed Google Chrome / Chromium / Edge executable on the current OS.
+pub fn discover_chrome_executable(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() || p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Ok(base) = env::var(env_key) {
+                let b = PathBuf::from(base);
+                candidates.push(b.join("Google").join("Chrome").join("Application").join("chrome.exe"));
+                candidates.push(b.join("Chromium").join("Application").join("chrome.exe"));
+                candidates.push(
+                    b.join("Microsoft")
+                        .join("Edge")
+                        .join("Application")
+                        .join("msedge.exe"),
+                );
+            }
+        }
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(found);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ];
+        for c in candidates {
+            let p = PathBuf::from(c);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let names = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "brave-browser",
+        ];
+        if let Ok(path_var) = env::var("PATH") {
+            for dir in env::split_paths(&path_var) {
+                for name in names {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Builds the exact command line arguments passed to the Chrome binary for multi-account support.
+pub fn build_chrome_launch_args(cfg: &ResolvedBrowserLaunch) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(ref data_dir) = cfg.user_data_dir {
+        args.push(format!("--user-data-dir={}", data_dir.display()));
+    }
+    if let Some(ref prof) = cfg.profile_directory {
+        let trimmed = prof.trim();
+        if !trimmed.is_empty() {
+            args.push(format!("--profile-directory={trimmed}"));
+        }
+    }
+    args.push("--new-tab".to_string());
+    args.push(cfg.target_url.clone());
+    args
+}
+
+/// Spawns Chrome detached with the target Gemini / AI Studio URL and optional `--user-data-dir` / `--profile-directory`.
+/// Falls back to OS default URL opener only when no Chrome binary is found AND no custom `user_data_dir` was requested.
+pub fn spawn_browser_for_gemini(cfg: &ResolvedBrowserLaunch) -> io::Result<String> {
+    // Test hook: allow unit/integration tests to simulate browser launch without opening GUI windows
+    if let Ok(hook_script) = env::var("GCB_TEST_BROWSER_LAUNCH_RECORD") {
+        let trimmed = hook_script.trim();
+        if !trimmed.is_empty() {
+            let record = serde_json::json!({
+                "url": cfg.target_url,
+                "userDataDir": cfg.user_data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "profileDirectory": cfg.profile_directory,
+                "chromeBin": cfg.chrome_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            });
+            let _ = std::fs::write(trimmed, serde_json::to_vec_pretty(&record).unwrap_or_default());
+            return Ok(format!("recorded test launch -> {}", cfg.target_url));
+        }
+    }
+
+    if let Some(chrome_exe) = discover_chrome_executable(cfg.chrome_bin.as_deref()) {
+        let args = build_chrome_launch_args(cfg);
+        let mut cmd = Command::new(&chrome_exe);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+
+        let _child = cmd.spawn()?;
+        return Ok(format!("{} {}", chrome_exe.display(), args.join(" ")));
+    }
+
+    if cfg.user_data_dir.is_some() || cfg.profile_directory.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Could not locate Chrome executable while GCB_CHROME_USER_DATA_DIR / GCB_CHROME_PROFILE_DIRECTORY was specified; set GCB_CHROME_BIN to your chrome executable path.",
+        ));
+    }
+
+    // Fallback to OS default browser URL handler when no custom profile dir was requested
+    open_url_with_os_default(&cfg.target_url)?;
+    Ok(format!("os-default-open {}", cfg.target_url))
+}
+
+fn open_url_with_os_default(url: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("rundll32.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+}
+
+/// Ensures a live, TCP-reachable `DaemonRecord` is online. If offline and auto-launch is enabled,
+/// launches Chrome on the Gemini / AI Studio URL (with optional `user-data-dir` / `profile-directory`)
+/// and polls until `gcb-host` writes `daemon.json` and listens on `127.0.0.1:<port>`.
+pub fn ensure_daemon_online_or_launch<F>(
+    mut load_daemon: F,
+    launch_cfg: &ResolvedBrowserLaunch,
+    already_launched_in_session: &mut bool,
+) -> Result<DaemonRecord, String>
+where
+    F: FnMut() -> io::Result<DaemonRecord>,
+{
+    if let Ok(rec) = load_daemon() {
+        if is_daemon_port_reachable(&rec) {
+            return Ok(rec);
+        }
+    }
+
+    if !launch_cfg.enabled {
+        return Err(
+            "GCB host daemon is offline and auto-launch is disabled (GCB_AUTO_LAUNCH_BROWSER=0)."
+                .to_string(),
+        );
+    }
+
+    let mut launch_desc = String::from("waiting for recently launched browser");
+    if !*already_launched_in_session {
+        match spawn_browser_for_gemini(launch_cfg) {
+            Ok(desc) => {
+                *already_launched_in_session = true;
+                launch_desc = desc;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "GCB host daemon is offline and automatic Chrome launch failed: {err}"
+                ));
+            }
+        }
+    }
+
+    let deadline = Instant::now() + launch_cfg.wait_timeout;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        if let Ok(rec) = load_daemon() {
+            if is_daemon_port_reachable(&rec) {
+                return Ok(rec);
+            }
+        }
+    }
+
+    // One final check at deadline
+    if let Ok(rec) = load_daemon() {
+        if is_daemon_port_reachable(&rec) {
+            return Ok(rec);
+        }
+    }
+
+    let data_dir_hint = launch_cfg
+        .user_data_dir
+        .as_ref()
+        .map(|d| {
+            format!(
+                " Ensure the Gemini Coding Bridge extension is installed and bound inside Chrome profile directory '{}'.",
+                d.display()
+            )
+        })
+        .unwrap_or_else(|| {
+            " Ensure the Gemini Coding Bridge extension is enabled and bound via gcb-setup.".to_string()
+        });
+
+    Err(format!(
+        "Auto-launched browser ({launch_desc}) and waited {}s, but GCB loopback daemon still did not come online.{data_dir_hint}",
+        launch_cfg.wait_timeout.as_secs()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_multi_account_chrome_launch_arguments() {
+        let cfg = ResolvedBrowserLaunch {
+            enabled: true,
+            chrome_bin: Some(PathBuf::from("/usr/bin/google-chrome")),
+            user_data_dir: Some(PathBuf::from("/tmp/chrome-acct-2")),
+            profile_directory: Some("Profile 2".to_string()),
+            target_url: DEFAULT_GEMINI_URL.to_string(),
+            wait_timeout: Duration::from_secs(10),
+        };
+        let args = build_chrome_launch_args(&cfg);
+        assert_eq!(
+            args,
+            vec![
+                "--user-data-dir=/tmp/chrome-acct-2",
+                "--profile-directory=Profile 2",
+                "--new-tab",
+                "https://gemini.google.com/app"
+            ]
+        );
+    }
+
+    #[test]
+    fn selects_aistudio_url_when_target_is_aistudio() {
+        let raw = BrowserLaunchConfig::default();
+        let resolved = raw.resolve_effective(Some("aistudio"), None);
+        assert_eq!(resolved.target_url, DEFAULT_AISTUDIO_URL);
+
+        let resolved_call = raw.resolve_effective(None, Some("ai-studio"));
+        assert_eq!(resolved_call.target_url, DEFAULT_AISTUDIO_URL);
+
+        let resolved_gemini = raw.resolve_effective(None, None);
+        assert_eq!(resolved_gemini.target_url, DEFAULT_GEMINI_URL);
+    }
+}

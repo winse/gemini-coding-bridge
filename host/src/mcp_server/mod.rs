@@ -1,3 +1,4 @@
+pub mod browser_launcher;
 pub mod daemon_state;
 pub mod stdio_proxy;
 

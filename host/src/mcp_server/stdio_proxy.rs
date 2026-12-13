@@ -1,4 +1,9 @@
+use super::browser_launcher::{
+    ensure_daemon_online_or_launch, is_daemon_port_reachable, BrowserLaunchConfig,
+};
 use super::daemon_state::{read_daemon_record, read_daemon_record_at, DaemonRecord};
+use super::{exposed_mcp_tools, MCP_PROTOCOL_VERSION};
+use crate::rpc::HOST_VERSION;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::env;
@@ -15,6 +20,7 @@ pub struct StdioProxyOptions {
     pub default_target: Option<String>,
     pub daemon_json_override: Option<PathBuf>,
     pub client_cwd_override: Option<String>,
+    pub browser_launch: BrowserLaunchConfig,
 }
 
 #[derive(Default)]
@@ -24,6 +30,7 @@ struct ProxySessionState {
     client_name: String,
     awaiting_roots_probe: bool,
     deferred_requests: VecDeque<Value>,
+    browser_auto_launched: bool,
 }
 
 pub fn parse_mcp_stdio_cli_args(args: &[String]) -> StdioProxyOptions {
@@ -43,6 +50,30 @@ pub fn parse_mcp_stdio_cli_args(args: &[String]) -> StdioProxyOptions {
                 opts.daemon_json_override = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--chrome-user-data-dir" | "--chrome-data-dir" if i + 1 < args.len() => {
+                opts.browser_launch.user_data_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--chrome-profile" | "--chrome-profile-directory" if i + 1 < args.len() => {
+                opts.browser_launch.profile_directory = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--chrome-bin" if i + 1 < args.len() => {
+                opts.browser_launch.chrome_bin = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--chrome-url" if i + 1 < args.len() => {
+                opts.browser_launch.url_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--auto-launch-timeout-sec" if i + 1 < args.len() => {
+                opts.browser_launch.wait_timeout_sec = args[i + 1].parse::<u64>().ok();
+                i += 2;
+            }
+            "--no-auto-launch" => {
+                opts.browser_launch.disable_auto_launch = true;
+                i += 1;
+            }
             _ => {
                 i += 1;
             }
@@ -51,7 +82,8 @@ pub fn parse_mcp_stdio_cli_args(args: &[String]) -> StdioProxyOptions {
     opts
 }
 
-/// Entrypoint for `gcb-host mcp-stdio`: bridges external Agent stdio JSON-RPC <-> resident `gcb-host` Loopback `/mcp`.
+/// Entrypoint for `gcb-host mcp-stdio`: bridges external Agent stdio JSON-RPC <-> resident `gcb-host` Loopback `/mcp`,
+/// automatically launching Chrome on Gemini Web / AI Studio when the browser daemon is offline.
 pub fn run_mcp_stdio_proxy(opts: StdioProxyOptions) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -114,14 +146,17 @@ pub fn run_mcp_stdio_proxy_streams<R: BufRead, W: Write>(
             state.awaiting_roots_probe = false;
             // Flush any requests deferred while waiting for roots/list response
             while let Some(deferred) = state.deferred_requests.pop_front() {
-                forward_message(&deferred, &state, &client_cwd, &opts, &mut writer)?;
+                forward_message(&deferred, &mut state, &client_cwd, &opts, &mut writer)?;
             }
             continue;
         }
 
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
 
-        // 2. Capture client capabilities (`roots`) and `clientInfo.name` during `initialize`
+        // 2. Capture client capabilities (`roots`) and `clientInfo.name` during `initialize`.
+        // Serve `initialize` / `ping` / `tools/list` locally when daemon is currently asleep so MCP hosts
+        // (Cursor / Antigravity / Codex / Claude Code) ALWAYS register `gcb-dock` tools cleanly without
+        // opening Chrome prematurely before an actual tool call is made!
         if method == "initialize" {
             state.client_supports_roots = msg
                 .pointer("/params/capabilities/roots")
@@ -133,12 +168,67 @@ pub fn run_mcp_stdio_proxy_streams<R: BufRead, W: Write>(
             {
                 state.client_name = name.trim().to_string();
             }
-            // Handle `initialize` directly if daemon is running, or still return clear offline error on tools/call
-            // Actually forwarding `initialize` if daemon is online ensures protocol sync; if daemon is offline,
-            // returning GCB_BROWSER_OFFLINE or completing initialize cleanly?
-            // Let's check: V8 plan says:
-            // "`gcb-host mcp-stdio` automatically reads `daemon.json`, completes `initialize` + `roots/list` probe
-            //  and forwards `tools/list` / `tools/call`; when main process is offline, returns explicit `GCB_BROWSER_OFFLINE` error."
+            if let Ok(daemon) = load_daemon(&opts) {
+                if is_daemon_port_reachable(&daemon) {
+                    forward_message(&msg, &mut state, &client_cwd, &opts, &mut writer)?;
+                    continue;
+                }
+            }
+            if let Some(id) = msg.get("id").cloned() {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "serverInfo": {
+                            "name": "gcb-host",
+                            "version": HOST_VERSION
+                        },
+                        "capabilities": {
+                            "tools": {
+                                "listChanged": false
+                            }
+                        }
+                    }
+                });
+                writeln!(writer, "{resp}")?;
+                writer.flush()?;
+            }
+            continue;
+        }
+
+        if method == "ping" {
+            if let Some(id) = msg.get("id").cloned() {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
+                });
+                writeln!(writer, "{resp}")?;
+                writer.flush()?;
+            }
+            continue;
+        }
+
+        if method == "tools/list" {
+            if let Ok(daemon) = load_daemon(&opts) {
+                if is_daemon_port_reachable(&daemon) {
+                    forward_message(&msg, &mut state, &client_cwd, &opts, &mut writer)?;
+                    continue;
+                }
+            }
+            if let Some(id) = msg.get("id").cloned() {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": exposed_mcp_tools()
+                    }
+                });
+                writeln!(writer, "{resp}")?;
+                writer.flush()?;
+            }
+            continue;
         }
 
         // 3. Probe `roots/list` right after `notifications/initialized` or `notifications/roots/list_changed`
@@ -166,13 +256,13 @@ pub fn run_mcp_stdio_proxy_streams<R: BufRead, W: Write>(
             continue;
         }
 
-        forward_message(&msg, &state, &client_cwd, &opts, &mut writer)?;
+        forward_message(&msg, &mut state, &client_cwd, &opts, &mut writer)?;
     }
 
     // Drain any remaining deferred requests if stdin closed before roots/list reply
     state.awaiting_roots_probe = false;
     while let Some(deferred) = state.deferred_requests.pop_front() {
-        forward_message(&deferred, &state, &client_cwd, &opts, &mut writer)?;
+        forward_message(&deferred, &mut state, &client_cwd, &opts, &mut writer)?;
     }
 
     Ok(())
@@ -193,19 +283,23 @@ fn try_forward_notification(
     opts: &StdioProxyOptions,
 ) -> io::Result<()> {
     let daemon = load_daemon(opts)?;
+    if !is_daemon_port_reachable(&daemon) {
+        return Ok(());
+    }
     let _ = post_loopback_mcp(&daemon, msg, state, client_cwd, opts)?;
     Ok(())
 }
 
 fn forward_message<W: Write>(
     msg: &Value,
-    state: &ProxySessionState,
+    state: &mut ProxySessionState,
     client_cwd: &str,
     opts: &StdioProxyOptions,
     writer: &mut W,
 ) -> io::Result<()> {
     let req_id = msg.get("id").cloned();
     let mut forwarded = msg.clone();
+    let mut call_target: Option<String> = None;
 
     // Inject CLI `--workspace` / `--default-target` defaults into `gcb_dispatch` / `gcb_followup` when omitted
     if forwarded.get("method").and_then(Value::as_str) == Some("tools/call") {
@@ -249,29 +343,48 @@ fn forward_message<W: Write>(
                                 );
                             }
                         }
+                        call_target = args_obj
+                            .get("target")
+                            .and_then(Value::as_str)
+                            .map(String::from);
                     }
                 }
             }
         }
     }
 
-    let daemon = match load_daemon(opts) {
+    let launch_cfg = opts
+        .browser_launch
+        .resolve_effective(opts.default_target.as_deref(), call_target.as_deref());
+
+    let daemon = match ensure_daemon_online_or_launch(
+        || load_daemon(opts),
+        &launch_cfg,
+        &mut state.browser_auto_launched,
+    ) {
         Ok(d) => d,
-        Err(e) => {
+        Err(reason) => {
             if let Some(id) = req_id {
-                write_offline_error(
-                    writer,
-                    id,
-                    &format!(
-                        "GCB_BROWSER_OFFLINE: GCB host daemon is offline ({e}). Please open Chrome with the Gemini Coding Bridge extension connected and at least one Gemini Web or AI Studio tab active."
-                    ),
-                )?;
+                write_offline_error(writer, id, &format!("GCB_BROWSER_OFFLINE: {reason}"))?;
             }
             return Ok(());
         }
     };
 
-    match post_loopback_mcp(&daemon, &forwarded, state, client_cwd, opts) {
+    // Attempt loopback POST; if the previous daemon died in the narrow window right before connect,
+    // allow one automatic browser launch retry before failing.
+    let mut post_res = post_loopback_mcp(&daemon, &forwarded, state, client_cwd, opts);
+    if post_res.is_err() && launch_cfg.enabled && !state.browser_auto_launched {
+        if let Ok(fresh_daemon) = ensure_daemon_online_or_launch(
+            || load_daemon(opts),
+            &launch_cfg,
+            &mut state.browser_auto_launched,
+        ) {
+            post_res = post_loopback_mcp(&fresh_daemon, &forwarded, state, client_cwd, opts);
+        }
+    }
+
+    match post_res {
         Ok((status, body)) => {
             if let Some(id) = req_id {
                 let trimmed_body = body.trim();
@@ -298,7 +411,7 @@ fn forward_message<W: Write>(
                     writer,
                     id,
                     &format!(
-                        "GCB_BROWSER_OFFLINE: Failed to reach GCB loopback /mcp at 127.0.0.1:{}: {err}. Keep Chrome with Gemini Coding Bridge open.",
+                        "GCB_BROWSER_OFFLINE: Failed to reach GCB loopback /mcp at 127.0.0.1:{}: {err}.",
                         daemon.port
                     ),
                 )?;
