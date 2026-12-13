@@ -535,3 +535,537 @@ fn check_windows_hkcu_registry(expected_manifest: &Path) -> bool {
 fn check_windows_hkcu_registry(_expected_manifest: &Path) -> bool {
     skip_windows_registry_ops()
 }
+
+
+pub const GCB_DOCK_SKILL_MARKDOWN: &str = include_str!("../../docs/skills/gcb-dock/SKILL.md");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallAgentItemResult {
+    pub agent: String,
+    pub config_path: String,
+    pub backup_path: Option<String>,
+    pub written: bool,
+    pub dry_run: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallAgentReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub host_exe_path: String,
+    pub skill_path: String,
+    pub skill_written: bool,
+    pub agents: Vec<InstallAgentItemResult>,
+}
+
+fn resolve_user_home_dir(home_override: Option<&Path>) -> HostResult<PathBuf> {
+    if let Some(p) = home_override {
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(env_ovr) = std::env::var("GCB_HOME_OVERRIDE") {
+        if !env_ovr.trim().is_empty() {
+            return Ok(PathBuf::from(env_ovr));
+        }
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| HostError::permission_denied("Cannot determine USERPROFILE/HOME directory"))?;
+    Ok(PathBuf::from(home))
+}
+
+fn backup_and_write_file(target: &Path, content: &str, dry_run: bool) -> HostResult<Option<String>> {
+    let mut backup_path = None;
+    if target.is_file() {
+        let bak = PathBuf::from(format!("{}.bak", target.display()));
+        backup_path = Some(bak.to_string_lossy().into_owned());
+        if !dry_run {
+            let _ = fs::copy(target, &bak);
+        }
+    }
+    if !dry_run {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                HostError::permission_denied(format!(
+                    "Failed creating config directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::write(target, content).map_err(|e| {
+            HostError::permission_denied(format!(
+                "Failed writing config file '{}': {e}",
+                target.display()
+            ))
+        })?;
+    }
+    Ok(backup_path)
+}
+
+fn merge_json_mcp_server(existing_raw: Option<&str>, host_exe: &Path) -> HostResult<String> {
+    let mut root: Value = match existing_raw {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).map_err(|e| {
+            HostError::invalid_protocol(format!("Existing MCP JSON config is malformed: {e}"))
+        })?,
+        _ => json!({}),
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+    let root_obj = root.as_object_mut().unwrap();
+    let servers_entry = root_obj
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| json!({}));
+    if !servers_entry.is_object() {
+        *servers_entry = json!({});
+    }
+    servers_entry.as_object_mut().unwrap().insert(
+        "gcb-dock".to_string(),
+        json!({
+            "command": host_exe.to_string_lossy(),
+            "args": ["mcp-stdio"]
+        }),
+    );
+    let formatted = serde_json::to_string_pretty(&root)
+        .map_err(|e| HostError::invalid_protocol(format!("Serialize MCP JSON failed: {e}")))?;
+    Ok(format!("{formatted}\n"))
+}
+
+fn merge_codex_toml_mcp_server(existing_raw: Option<&str>, host_exe: &Path) -> String {
+    let escaped_exe = host_exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let block = format!(
+        "[mcp_servers.gcb-dock]\ncommand = \"{escaped_exe}\"\nargs = [\"mcp-stdio\"]\n"
+    );
+
+    let Some(raw) = existing_raw.filter(|s| !s.trim().is_empty()) else {
+        return block;
+    };
+
+    // Strip any previous `[mcp_servers.gcb-dock]` or `[mcp_servers."gcb-dock"]` section cleanly while preserving other sections.
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == "[mcp_servers.gcb-dock]" || trimmed == "[mcp_servers.\"gcb-dock\"]" {
+                skipping = true;
+                continue;
+            } else {
+                skipping = false;
+            }
+        }
+        if !skipping {
+            kept_lines.push(line);
+        }
+    }
+    let mut out = kept_lines.join("\n").trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&block);
+    out
+}
+
+pub fn run_install_agent(
+    target_selector: &str,
+    install_dir: &Path,
+    explicit_host_exe: Option<&Path>,
+    home_override: Option<&Path>,
+    dry_run: bool,
+) -> HostResult<InstallAgentReport> {
+    let home = resolve_user_home_dir(home_override)?;
+    let host_exe = explicit_host_exe
+        .map(|p| normalize_manifest_exe_path(p))
+        .or_else(|| discover_host_executable(install_dir))
+        .or_else(|| std::env::current_exe().ok().map(|p| normalize_manifest_exe_path(&p)))
+        .ok_or_else(|| {
+            HostError::invalid_args(
+                "Cannot locate gcb-host executable; pass --host-exe <path> or build gcb-host first",
+            )
+        })?;
+
+    let selector = target_selector.trim().to_ascii_lowercase();
+    let targets: Vec<&str> = match selector.as_str() {
+        "" | "all" => vec!["antigravity", "cursor", "codex", "claude"],
+        "antigravity" => vec!["antigravity"],
+        "cursor" => vec!["cursor"],
+        "codex" => vec!["codex"],
+        "claude" | "claude-code" => vec!["claude"],
+        other => {
+            return Err(HostError::invalid_args(format!(
+                "Unknown agent target '{other}'; expected antigravity | cursor | codex | claude | all"
+            )))
+        }
+    };
+
+    // Anti-recursion rule (V8 §5.3): ALWAYS install SKILL.md into `~/.agents/skills/gcb-dock/SKILL.md`,
+    // NEVER into `~/.gemini/config/skills/`.
+    let skill_path = home
+        .join(".agents")
+        .join("skills")
+        .join("gcb-dock")
+        .join("SKILL.md");
+    let _ = backup_and_write_file(&skill_path, GCB_DOCK_SKILL_MARKDOWN, dry_run)?;
+
+    let mut results = Vec::with_capacity(targets.len());
+    for agent in targets {
+        match agent {
+            "antigravity" => {
+                let cfg_path = home.join(".gemini").join("config").join("mcp_config.json");
+                let existing = fs::read_to_string(&cfg_path).ok();
+                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe)?;
+                let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
+                results.push(InstallAgentItemResult {
+                    agent: "antigravity".to_string(),
+                    config_path: cfg_path.to_string_lossy().into_owned(),
+                    backup_path: bak,
+                    written: !dry_run,
+                    dry_run,
+                    note: "Merged gcb-dock -> `gcb-host mcp-stdio` into Antigravity mcp_config.json".to_string(),
+                });
+            }
+            "cursor" => {
+                let cfg_path = home.join(".cursor").join("mcp.json");
+                let existing = fs::read_to_string(&cfg_path).ok();
+                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe)?;
+                let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
+                results.push(InstallAgentItemResult {
+                    agent: "cursor".to_string(),
+                    config_path: cfg_path.to_string_lossy().into_owned(),
+                    backup_path: bak,
+                    written: !dry_run,
+                    dry_run,
+                    note: "Merged gcb-dock -> `gcb-host mcp-stdio` into Cursor mcp.json".to_string(),
+                });
+            }
+            "codex" => {
+                let cfg_path = home.join(".codex").join("config.toml");
+                let existing = fs::read_to_string(&cfg_path).ok();
+                let merged = merge_codex_toml_mcp_server(existing.as_deref(), &host_exe);
+                let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
+                results.push(InstallAgentItemResult {
+                    agent: "codex".to_string(),
+                    config_path: cfg_path.to_string_lossy().into_owned(),
+                    backup_path: bak,
+                    written: !dry_run,
+                    dry_run,
+                    note: "Merged [mcp_servers.gcb-dock] into Codex config.toml".to_string(),
+                });
+            }
+            "claude" => {
+                let cfg_path = home.join(".claude.json");
+                let existing = fs::read_to_string(&cfg_path).ok();
+                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe)?;
+                let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
+                let cli_cmd = format!(
+                    "claude mcp add --transport stdio gcb-dock -- \"{}\" mcp-stdio",
+                    host_exe.display()
+                );
+                results.push(InstallAgentItemResult {
+                    agent: "claude".to_string(),
+                    config_path: cfg_path.to_string_lossy().into_owned(),
+                    backup_path: bak,
+                    written: !dry_run,
+                    dry_run,
+                    note: format!("Merged gcb-dock into .claude.json (CLI equivalent: `{cli_cmd}`)"),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(InstallAgentReport {
+        ok: true,
+        dry_run,
+        host_exe_path: host_exe.to_string_lossy().into_owned(),
+        skill_path: skill_path.to_string_lossy().into_owned(),
+        skill_written: !dry_run,
+        agents: results,
+    })
+}
+
+pub fn run_authorize_dir(
+    data_dir: &Path,
+    dir: &Path,
+    allow_subdirectories: bool,
+) -> HostResult<Value> {
+    if crate::workspace_resolver::is_degenerate_root(dir) {
+        return Err(HostError::permission_denied(format!(
+            "WORKSPACE_REQUIRED: Refusing to authorize degenerate root/home/system/temp directory '{}'",
+            dir.display()
+        )));
+    }
+    let mut registry = WorkspaceRegistry::load(data_dir)?;
+    let summary = registry.register_directory_with_options(dir, true, allow_subdirectories)?;
+    let canon = registry
+        .get_authorized(&summary.workspace_id)
+        .map(|r| r.root_path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(json!({
+        "ok": true,
+        "workspace": summary,
+        "canonicalPath": canon,
+        "allowSubdirectoryDispatch": allow_subdirectories
+    }))
+}
+
+pub fn run_resolve_workspace_cli(data_dir: &Path, dir: &str) -> HostResult<Value> {
+    let registry = WorkspaceRegistry::load(data_dir)?;
+    let specs = registry.list_authorized_root_specs();
+    match crate::workspace_resolver::resolve_workspace(
+        &crate::workspace_resolver::WorkspaceCandidateInput {
+            explicit_dir: Some(dir),
+            mcp_roots: &[],
+            client_cwd: None,
+            authorized_specs: Some(&specs),
+        },
+    ) {
+        Ok(res) => Ok(json!({
+            "ok": true,
+            "authorized": true,
+            "matchedWorkspaceId": res.matched_workspace_id,
+            "authorizedRoot": res.authorized_root,
+            "effectiveRoot": res.effective_root,
+            "gitRoot": res.git_root,
+            "scope": res.scope.as_str(),
+            "source": res.source
+        })),
+        Err(err) => Ok(json!({
+            "ok": false,
+            "authorized": false,
+            "errorCode": err.code_str(),
+            "message": err.to_string()
+        })),
+    }
+}
+
+pub fn run_doctor_agent(
+    install_dir: &Path,
+    data_dir: &Path,
+    home_override: Option<&Path>,
+) -> Value {
+    let base_doctor = run_setup_doctor(install_dir, data_dir);
+    let home = resolve_user_home_dir(home_override).unwrap_or_else(|_| PathBuf::from("."));
+    let skill_path = home
+        .join(".agents")
+        .join("skills")
+        .join("gcb-dock")
+        .join("SKILL.md");
+    let forbidden_skill_path = home
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("gcb-dock");
+
+    let daemon_status = match crate::mcp_server::daemon_state::read_daemon_record() {
+        Ok(rec) => {
+            let addr_ok = format!("127.0.0.1:{}", rec.port)
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| {
+                    std::net::TcpStream::connect_timeout(
+                        &addr,
+                        std::time::Duration::from_millis(500),
+                    )
+                    .is_ok()
+                })
+                .unwrap_or(false);
+            json!({
+                "daemonJsonFound": true,
+                "pid": rec.pid,
+                "port": rec.port,
+                "loopbackPortReachable": addr_ok,
+                "extensionConnected": rec.extension_connected
+            })
+        }
+        Err(e) => json!({
+            "daemonJsonFound": false,
+            "loopbackPortReachable": false,
+            "extensionConnected": false,
+            "detail": e.to_string()
+        }),
+    };
+
+    let check_json_cfg = |p: PathBuf| -> bool {
+        fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.pointer("/mcpServers/gcb-dock").cloned())
+            .is_some()
+    };
+    let codex_configured = fs::read_to_string(home.join(".codex").join("config.toml"))
+        .map(|s| s.contains("[mcp_servers.gcb-dock]") || s.contains("[mcp_servers.\"gcb-dock\"]"))
+        .unwrap_or(false);
+
+    json!({
+        "nativeHost": base_doctor,
+        "daemon": daemon_status,
+        "skill": {
+            "path": skill_path.to_string_lossy(),
+            "installed": skill_path.is_file(),
+            "antiRecursionClean": !forbidden_skill_path.exists()
+        },
+        "agentConfigs": {
+            "antigravity": check_json_cfg(home.join(".gemini").join("config").join("mcp_config.json")),
+            "cursor": check_json_cfg(home.join(".cursor").join("mcp.json")),
+            "codex": codex_configured,
+            "claude": check_json_cfg(home.join(".claude.json"))
+        }
+    })
+}
+
+/// Shared CLI dispatcher for V8 setup subcommands (`install-agent`, `resolve-workspace`, `authorize-dir`, `doctor-agent`),
+/// callable from both `gcb-setup` and `gcb-host`.
+pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
+    let sub = args.get(1)?.as_str();
+    if !matches!(
+        sub,
+        "install-agent" | "resolve-workspace" | "authorize-dir" | "doctor-agent"
+    ) {
+        return None;
+    }
+
+    let default_dir = crate::resolve_default_data_dir();
+    let mut install_dir = default_dir.clone();
+    let mut data_dir = default_dir;
+    let mut host_exe: Option<PathBuf> = None;
+    let mut home_dir: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut allow_subdirs = false;
+    let mut dir_arg: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--install-dir" if i + 1 < args.len() => {
+                install_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--data-dir" if i + 1 < args.len() => {
+                data_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--host-exe" if i + 1 < args.len() => {
+                host_exe = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--home-dir" if i + 1 < args.len() => {
+                home_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--dir" if i + 1 < args.len() => {
+                dir_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--allow-subdirectories" => {
+                allow_subdirs = true;
+                i += 1;
+            }
+            "--no-subdirectories" => {
+                allow_subdirs = false;
+                i += 1;
+            }
+            other if !other.starts_with("--") => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    match sub {
+        "install-agent" => {
+            let target = positional.first().map(String::as_str).unwrap_or("all");
+            match run_install_agent(
+                target,
+                &install_dir,
+                host_exe.as_deref(),
+                home_dir.as_deref(),
+                dry_run,
+            ) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    Some(1)
+                }
+            }
+        }
+        "authorize-dir" => {
+            let raw_dir = dir_arg
+                .or_else(|| positional.into_iter().next())
+                .unwrap_or_default();
+            if raw_dir.trim().is_empty() {
+                eprintln!("Usage: gcb-setup authorize-dir <path> [--allow-subdirectories]");
+                return Some(1);
+            }
+            // Note: when `--allow-subdirectories` is omitted, default to true if flag wasn't negated?
+            // Let's honor explicit `--allow-subdirectories` (or default true unless `--no-subdirectories`? Wait:
+            // CLI spec: `gcb-setup authorize-dir <path> [--allow-subdirectories]`. If `--allow-subdirectories` is passed -> true;
+            // if omitted and not `--no-subdirectories`, let's check if args contained `--no-subdirectories`).
+            let allow = if args.iter().any(|a| a == "--no-subdirectories") {
+                false
+            } else if allow_subdirs {
+                true
+            } else {
+                true
+            };
+            match run_authorize_dir(&data_dir, Path::new(&raw_dir), allow) {
+                Ok(val) => {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    Some(1)
+                }
+            }
+        }
+        "resolve-workspace" => {
+            let raw_dir = dir_arg
+                .or_else(|| positional.into_iter().next())
+                .unwrap_or_default();
+            if raw_dir.trim().is_empty() {
+                eprintln!("Usage: gcb-setup resolve-workspace --dir <path>");
+                return Some(1);
+            }
+            match run_resolve_workspace_cli(&data_dir, &raw_dir) {
+                Ok(val) => {
+                    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                    Some(if ok { 0 } else { 2 })
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    Some(1)
+                }
+            }
+        }
+        "doctor-agent" => {
+            let report = run_doctor_agent(&install_dir, &data_dir, home_dir.as_deref());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+            Some(0)
+        }
+        _ => None,
+    }
+}
