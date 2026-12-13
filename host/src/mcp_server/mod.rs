@@ -1,5 +1,12 @@
+pub mod daemon_state;
+pub mod stdio_proxy;
+
 use crate::error::{HostError, HostResult};
 use crate::rpc::{HostServer, HOST_VERSION};
+use crate::workspace::now_ms;
+use daemon_state::{
+    format_iso_utc_approx, remove_daemon_record, write_daemon_record, DaemonRecord,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -16,6 +23,14 @@ pub const DEFAULT_LOOPBACK_MCP_PORT: u16 = 17890;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 128;
 
+#[derive(Debug, Clone, Default)]
+pub struct LoopbackClientContext {
+    pub query_workspace: Option<String>,
+    pub client_cwd: Option<String>,
+    pub client_roots: Vec<String>,
+    pub client_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoopbackMcpStatus {
@@ -27,6 +42,8 @@ pub struct LoopbackMcpStatus {
     pub protocol_version: String,
     pub claude_add_cmd: String,
     pub cursor_config: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_json_path: Option<String>,
 }
 
 struct RunningServer {
@@ -66,6 +83,30 @@ impl LoopbackMcpManager {
         build_status(enabled, port, &guard.token)
     }
 
+    pub fn sync_daemon_extension_state(&self, extension_connected: bool) {
+        let maybe_rec = {
+            let guard = self.state.lock().unwrap();
+            guard.running.as_ref().map(|r| {
+                let ts = now_ms();
+                DaemonRecord {
+                    v: 1,
+                    pid: std::process::id(),
+                    host: "127.0.0.1".to_string(),
+                    port: r.port,
+                    token: guard.token.clone(),
+                    protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+                    started_at: format_iso_utc_approx(ts),
+                    started_at_ms: ts,
+                    version: HOST_VERSION.to_string(),
+                    extension_connected,
+                }
+            })
+        };
+        if let Some(rec) = maybe_rec {
+            let _ = write_daemon_record(&rec);
+        }
+    }
+
     pub async fn configure(
         &self,
         host: HostServer,
@@ -73,7 +114,6 @@ impl LoopbackMcpManager {
         port: Option<u16>,
         rotate_token: bool,
     ) -> HostResult<LoopbackMcpStatus> {
-        // Stop any existing listener first if disabling, changing port, or rotating token
         let old_shutdown = {
             let mut guard = self.state.lock().unwrap();
             if rotate_token {
@@ -101,18 +141,14 @@ impl LoopbackMcpManager {
         }
 
         if !enabled {
+            remove_daemon_record(Some(std::process::id()));
             return Ok(self.status());
         }
 
-        // Check if already running with desired config
         {
             let guard = self.state.lock().unwrap();
-            if guard.running.is_some() {
-                return Ok(build_status(
-                    true,
-                    guard.running.as_ref().unwrap().port,
-                    &guard.token,
-                ));
+            if let Some(ref r) = guard.running {
+                return Ok(build_status(true, r.port, &guard.token));
             }
         }
 
@@ -121,17 +157,45 @@ impl LoopbackMcpManager {
             (guard.configured_port, guard.token.clone())
         };
 
-        // Hard-coded loopback 127.0.0.1 ONLY (never 0.0.0.0 or external interfaces)
+        // Hard-coded loopback 127.0.0.1 ONLY (never 0.0.0.0 or external interfaces).
+        // If default port 17890 is already taken by another process, fall back to ephemeral port 0 when port was not explicitly forced.
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bind_port);
-        let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
-            HostError::unknown_outcome(format!(
-                "Failed to bind local loopback MCP server on 127.0.0.1:{bind_port}: {e}"
-            ))
-        })?;
+        let listener = match TcpListener::bind(bind_addr).await {
+            Ok(l) => l,
+            Err(first_err) if port.is_none() && bind_port != 0 => {
+                let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+                TcpListener::bind(fallback_addr).await.map_err(|_| {
+                    HostError::unknown_outcome(format!(
+                        "Failed to bind local loopback MCP server on 127.0.0.1:{bind_port}: {first_err}"
+                    ))
+                })?
+            }
+            Err(e) => {
+                return Err(HostError::unknown_outcome(format!(
+                    "Failed to bind local loopback MCP server on 127.0.0.1:{bind_port}: {e}"
+                )));
+            }
+        };
         let actual_port = listener
             .local_addr()
             .map_err(|e| HostError::unknown_outcome(format!("Failed reading bound port: {e}")))?
             .port();
+
+        let ext_connected = host.is_extension_connected();
+        let ts = now_ms();
+        let daemon_rec = DaemonRecord {
+            v: 1,
+            pid: std::process::id(),
+            host: "127.0.0.1".to_string(),
+            port: actual_port,
+            token: token.clone(),
+            protocol_version: MCP_PROTOCOL_VERSION.to_string(),
+            started_at: format_iso_utc_approx(ts),
+            started_at_ms: ts,
+            version: HOST_VERSION.to_string(),
+            extension_connected: ext_connected,
+        };
+        let _ = write_daemon_record(&daemon_rec);
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let server_token = token.clone();
@@ -177,6 +241,7 @@ impl LoopbackMcpManager {
         if let Some(tx) = tx {
             let _ = tx.send(());
         }
+        remove_daemon_record(Some(std::process::id()));
     }
 }
 
@@ -209,6 +274,9 @@ fn build_status(enabled: bool, port: u16, token: &str) -> LoopbackMcpStatus {
             }
         }
     });
+    let daemon_json_path = daemon_state::daemon_json_path()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
     LoopbackMcpStatus {
         enabled,
         host: "127.0.0.1".to_string(),
@@ -218,6 +286,7 @@ fn build_status(enabled: bool, port: u16, token: &str) -> LoopbackMcpStatus {
         protocol_version: MCP_PROTOCOL_VERSION.to_string(),
         claude_add_cmd,
         cursor_config,
+        daemon_json_path,
     }
 }
 
@@ -439,6 +508,26 @@ async fn handle_connection(
         .await;
     }
 
+    let client_cwd = headers
+        .get("x-gcb-client-cwd")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let client_roots: Vec<String> = headers
+        .get("x-gcb-client-roots")
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default();
+    let client_name = headers
+        .get("x-gcb-client-name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let client_ctx = LoopbackClientContext {
+        query_workspace,
+        client_cwd,
+        client_roots,
+        client_name,
+    };
+
     let payload: Value = match serde_json::from_slice(&body_buf) {
         Ok(v) => v,
         Err(e) => {
@@ -510,7 +599,7 @@ async fn handle_connection(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match host
-                .execute_loopback_mcp_tool(query_workspace.as_deref(), tool_name, &args)
+                .execute_loopback_mcp_tool_with_context(&client_ctx, tool_name, &args)
                 .await
             {
                 Ok(data) => {
@@ -551,7 +640,7 @@ async fn handle_connection(
     write_http_response(&mut stream, 200, "OK", "application/json", &bytes).await
 }
 
-fn exposed_mcp_tools() -> Value {
+pub fn exposed_mcp_tools() -> Value {
     json!([
         {
             "name": "project_info",
@@ -559,7 +648,8 @@ fn exposed_mcp_tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "folder": { "type": "string", "description": "Optional authorized workspace ID or folder name." }
+                    "folder": { "type": "string", "description": "Optional authorized workspace ID, folder name, or path." },
+                    "workspace_dir": { "type": "string", "description": "Optional explicit project root path." }
                 }
             }
         },
@@ -570,6 +660,7 @@ fn exposed_mcp_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
                     "path": { "type": "string" },
                     "glob": { "type": "string" },
                     "maxEntries": { "type": "integer" }
@@ -583,6 +674,7 @@ fn exposed_mcp_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
                     "query": { "type": "string" },
                     "isRegex": { "type": "boolean" },
                     "path": { "type": "string" },
@@ -599,6 +691,7 @@ fn exposed_mcp_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "outlineOnly": { "type": "boolean" },
                     "startLine": { "type": "integer" },
@@ -614,6 +707,7 @@ fn exposed_mcp_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
                     "edits": { "type": "array", "items": { "type": "object" } }
                 },
                 "required": ["edits"]
@@ -626,11 +720,116 @@ fn exposed_mcp_tools() -> Value {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
                     "path": { "type": "string" },
                     "content": { "type": "string" },
                     "overwrite": { "type": "boolean" }
                 },
                 "required": ["path", "content"]
+            }
+        },
+        {
+            "name": "gcb_dispatch",
+            "description": "Dispatch a coding, testing, research, or architecture review subagent task to a background Gemini Web or Google AI Studio tab via the .gcb-task file mailbox protocol with strict workspace isolation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "brief_text": {
+                        "type": "string",
+                        "description": "Full Markdown task brief (goal, constraints, target files, and verification criteria)."
+                    },
+                    "workspace_dir": {
+                        "type": "string",
+                        "description": "Absolute path to the target project workspace directory (strongly recommended to prevent cross-project misrouting)."
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["gemini-web", "aistudio", "auto"],
+                        "description": "Target web model platform ('gemini-web' for live Google Search grounding, 'aistudio' for ultra-long context, default 'auto')."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional desired model label on the target platform."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["read_only", "edit"],
+                        "description": "Execution permission mode ('read_only' or 'edit', default 'edit')."
+                    },
+                    "use_worktree": {
+                        "type": "boolean",
+                        "description": "When true, creates an isolated Git worktree so the subagent can edit and run tests concurrently without touching the main working tree."
+                    },
+                    "timeout_sec": {
+                        "type": "integer",
+                        "description": "Task timeout in seconds (default 900)."
+                    },
+                    "auto_approve_safe_edits": {
+                        "type": "boolean",
+                        "description": "When true, routine file edits and safe verification commands auto-approve within the isolated workspace boundary."
+                    }
+                },
+                "required": ["brief_text"]
+            }
+        },
+        {
+            "name": "gcb_followup",
+            "description": "Send a follow-up instruction to an existing Dock conversation (conv_id), reusing the exact browser worker tab context and enforcing workspace_dir consistency.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conv_id": {
+                        "type": "string",
+                        "description": "Existing Dock conversation ID returned by gcb_dispatch."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Follow-up prompt or refinement instructions."
+                    },
+                    "workspace_dir": {
+                        "type": "string",
+                        "description": "Project workspace directory (verified against the conversation's original bound workspace)."
+                    },
+                    "timeout_sec": {
+                        "type": "integer",
+                        "description": "Follow-up timeout in seconds (default 900)."
+                    }
+                },
+                "required": ["conv_id", "text"]
+            }
+        },
+        {
+            "name": "gcb_status",
+            "description": "Inspect GCB daemon health, Chrome extension connectivity, background worker tab pool slots, and active/recent Dock tasks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Optional specific task_id or conv_id to inspect."
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "Include full recent task history and worker tab pool state."
+                    }
+                }
+            }
+        },
+        {
+            "name": "gcb_cancel",
+            "description": "Cancel a running or queued Dock task by task_id or conv_id, stopping model generation, terminating active shell jobs, and releasing file leases.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Target Dock task_id to cancel."
+                    },
+                    "conv_id": {
+                        "type": "string",
+                        "description": "Alternative target Dock conv_id to cancel."
+                    }
+                }
             }
         }
     ])
