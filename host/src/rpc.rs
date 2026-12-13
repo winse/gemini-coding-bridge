@@ -191,6 +191,9 @@ impl HostServer {
                 Ok(json!({ "workspaces": list }))
             }
             "workspace.revoke" => self.handle_workspace_revoke(params).await,
+            "workspace.update_options" => self.handle_workspace_update_options(params),
+            "setup.dock_status" => self.handle_setup_dock_status(),
+            "setup.install_agent" => self.handle_setup_install_agent(params),
             "projects.get" => self.handle_projects_get(),
             "projects.set" => self.handle_projects_set(params),
             "history.put" => self.inner.history.put_chunk(params),
@@ -300,31 +303,6 @@ impl HostServer {
         }))
     }
 
-    fn handle_mcp_server_status(&self) -> HostResult<Value> {
-        let st = self.inner.loopback_mcp.status();
-        Ok(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
-    }
-
-    async fn handle_mcp_server_configure(&self, params: &Value) -> HostResult<Value> {
-        let enabled = params
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| HostError::invalid_args("Missing boolean 'enabled'"))?;
-        let port = params
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok());
-        let rotate_token = params
-            .get("rotateToken")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let st = self
-            .inner
-            .loopback_mcp
-            .configure(self.clone(), enabled, port, rotate_token)
-            .await?;
-        Ok(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
-    }
 
 
     fn handle_output_set_config(&self, params: &Value) -> HostResult<Value> {
@@ -469,85 +447,6 @@ impl HostServer {
             .mcp
             .set_project_trust(workspace_id, root.as_deref(), trusted)
             .await
-    }
-
-    async fn handle_workspace_pick(&self, params: &Value) -> HostResult<Value> {
-        let allow_send = params
-            .get("allowSendToGemini")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !allow_send {
-            return Err(HostError::user_rejected(
-                "Workspace cannot be bound without consenting to send selected code/output to Gemini Web",
-            ));
-        }
-
-        let prompt_title = params.get("title").and_then(|v| v.as_str());
-        let chosen_path = if let Some(explicit_test_path) = params
-            .get("testDirectoryPath")
-            .and_then(|v| v.as_str())
-            .filter(|_| std::env::var("GCB_ALLOW_EXPLICIT_WORKSPACE_PATH").as_deref() == Ok("1"))
-        {
-            PathBuf::from(explicit_test_path)
-        } else {
-            pick_native_folder(prompt_title).await?
-        };
-
-        let summary = self
-            .inner
-            .workspaces
-            .write()
-            .unwrap()
-            .register_directory(&chosen_path, allow_send)?;
-        Ok(json!({ "workspace": summary }))
-    }
-
-    async fn handle_workspace_revoke(&self, params: &Value) -> HostResult<Value> {
-        let workspace_id = required_str(params, "workspaceId")?;
-        let affected_sessions: Vec<String> = {
-            let sess_map = self.inner.sessions.read().unwrap();
-            sess_map
-                .values()
-                .filter(|s| s.workspace_id == workspace_id)
-                .map(|s| s.session_id.clone())
-                .collect()
-        };
-        for sid in affected_sessions {
-            let _ = self.inner.jobs.stop_all_for_session(&sid).await;
-            self.inner.policy.lock().unwrap().revoke_session(&sid);
-            self.inner.leases.lock().unwrap().release_session(&sid);
-            self.inner.sessions.write().unwrap().remove(&sid);
-        }
-        let child_wts: Vec<(PathBuf, PathBuf, String)> = {
-            let mut wts = self.inner.worktrees.write().unwrap();
-            let ws = self.inner.workspaces.read().unwrap();
-            let p_root = ws.get_authorized(workspace_id).ok().map(|p| p.root_path.clone());
-            let keys: Vec<String> = wts
-                .values()
-                .filter(|r| r.parent_workspace_id == workspace_id)
-                .map(|r| r.worktree_workspace_id.clone())
-                .collect();
-            let mut out = Vec::new();
-            for k in keys {
-                if let Some(rec) = wts.remove(&k) {
-                    if let Some(ref pr) = p_root {
-                        out.push((pr.clone(), rec.root_path, k));
-                    }
-                }
-            }
-            out
-        };
-        for (p_root, wt_root, wt_id) in child_wts {
-            self.inner.workspaces.write().unwrap().remove_ephemeral(&wt_id);
-            let _ = cleanup_git_worktree(&p_root, &wt_root).await;
-        }
-        self.inner
-            .leases
-            .lock()
-            .unwrap()
-            .release_workspace(workspace_id);
-        self.inner.workspaces.write().unwrap().revoke(workspace_id)?;
-        Ok(json!({ "revoked": true, "workspaceId": workspace_id }))
     }
 
     fn handle_session_bind(&self, params: &Value) -> HostResult<Value> {
