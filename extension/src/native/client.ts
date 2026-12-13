@@ -62,7 +62,38 @@ export interface WorkspaceSummary {
   name: string;
   displayHint: string;
   allowSendToGemini: boolean;
+  allowSubdirectoryDispatch?: boolean;
   lastUsedAtMs: number;
+}
+
+export interface DockAgentConfigSnapshot {
+  antigravity: boolean;
+  cursor: boolean;
+  codex: boolean;
+  claude: boolean;
+  skillInstalled: boolean;
+  skillPath: string;
+  chromeUserDataDir?: string | null;
+  chromeProfileDirectory?: string | null;
+  daemonOnline: boolean;
+  daemonPort?: number | null;
+  extensionConnected: boolean;
+}
+
+export interface InstallDockAgentReport {
+  ok: boolean;
+  dryRun: boolean;
+  hostExePath: string;
+  skillPath: string;
+  skillWritten: boolean;
+  agents: Array<{
+    agent: string;
+    configPath: string;
+    backupPath?: string | null;
+    written: boolean;
+    dryRun: boolean;
+    note: string;
+  }>;
 }
 
 export interface WorktreeDiffInfo {
@@ -122,9 +153,24 @@ export interface SessionExportInfo {
 export interface ToolClient {
   hello(): Promise<HostHelloInfo>;
   health(): Promise<Record<string, unknown>>;
-  pickWorkspace(allowSendToGemini: boolean): Promise<WorkspaceSummary>;
+  pickWorkspace(
+    allowSendToGemini: boolean,
+    opts?: { allowSubdirectoryDispatch?: boolean },
+  ): Promise<WorkspaceSummary>;
   listWorkspaces(): Promise<WorkspaceSummary[]>;
   revokeWorkspace(workspaceId: string): Promise<void>;
+  updateWorkspaceOptions?(params: {
+    workspaceId: string;
+    allowSubdirectoryDispatch?: boolean;
+  }): Promise<WorkspaceSummary>;
+  getDockAgentStatus?(): Promise<DockAgentConfigSnapshot>;
+  installDockAgent?(params: {
+    target?: string;
+    dryRun?: boolean;
+    chromeUserDataDir?: string;
+    chromeProfileDirectory?: string;
+    chromeBin?: string;
+  }): Promise<{ report: InstallDockAgentReport; dockStatus: DockAgentConfigSnapshot }>;
   bindSession(params: {
     sessionId: string;
     parentSessionId?: string;
@@ -297,13 +343,51 @@ export class NativeHostClient implements ToolClient {
     return this.transport.request('health', {}, 5_000);
   }
 
-  async pickWorkspace(allowSendToGemini: boolean): Promise<WorkspaceSummary> {
+  async pickWorkspace(
+    allowSendToGemini: boolean,
+    opts?: { allowSubdirectoryDispatch?: boolean },
+  ): Promise<WorkspaceSummary> {
     const res = await this.transport.request(
       'workspace.pick',
-      { allowSendToGemini },
+      {
+        allowSendToGemini,
+        ...(typeof opts?.allowSubdirectoryDispatch === 'boolean'
+          ? { allowSubdirectoryDispatch: opts.allowSubdirectoryDispatch }
+          : {}),
+      },
       120_000,
     );
     return res.workspace as WorkspaceSummary;
+  }
+
+  async updateWorkspaceOptions(params: {
+    workspaceId: string;
+    allowSubdirectoryDispatch?: boolean;
+  }): Promise<WorkspaceSummary> {
+    const res = await this.transport.request('workspace.update_options', params, 10_000);
+    return res.workspace as WorkspaceSummary;
+  }
+
+  async getDockAgentStatus(): Promise<DockAgentConfigSnapshot> {
+    return (await this.transport.request(
+      'setup.dock_status',
+      {},
+      10_000,
+    )) as unknown as DockAgentConfigSnapshot;
+  }
+
+  async installDockAgent(params: {
+    target?: string;
+    dryRun?: boolean;
+    chromeUserDataDir?: string;
+    chromeProfileDirectory?: string;
+    chromeBin?: string;
+  }): Promise<{ report: InstallDockAgentReport; dockStatus: DockAgentConfigSnapshot }> {
+    return (await this.transport.request(
+      'setup.install_agent',
+      params,
+      20_000,
+    )) as unknown as { report: InstallDockAgentReport; dockStatus: DockAgentConfigSnapshot };
   }
 
   async listWorkspaces(): Promise<WorkspaceSummary[]> {

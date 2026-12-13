@@ -27,11 +27,35 @@ function bootstrapSetup(): void {
     async checkConnection() {
       return sendAction({ channel: 'gcb:ui-action', action: 'checkConnection' });
     },
-    async pickWorkspace() {
-      return sendAction({ channel: 'gcb:ui-action', action: 'pickWorkspace' });
+    async pickWorkspace(allowSubdirectoryDispatch = true) {
+      return sendAction({
+        channel: 'gcb:ui-action',
+        action: 'pickWorkspace',
+        allowSubdirectoryDispatch,
+      });
+    },
+    async selectWorkspace(workspaceId) {
+      return sendAction({ channel: 'gcb:ui-action', action: 'selectWorkspace', workspaceId });
+    },
+    async updateWorkspaceOptions(workspaceId, allowSubdirectoryDispatch) {
+      return sendAction({
+        channel: 'gcb:ui-action',
+        action: 'updateWorkspaceOptions',
+        workspaceId,
+        allowSubdirectoryDispatch,
+      });
     },
     async revokeWorkspace(workspaceId) {
       return sendAction({ channel: 'gcb:ui-action', action: 'revokeWorkspace', workspaceId });
+    },
+    async installDockAgent(params) {
+      return sendAction({
+        channel: 'gcb:ui-action',
+        action: 'installDockAgent',
+        target: params.target,
+        chromeUserDataDir: params.chromeUserDataDir,
+        chromeProfileDirectory: params.chromeProfileDirectory,
+      });
     },
     async savePreferences(patch) {
       return sendAction({

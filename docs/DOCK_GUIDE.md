@@ -6,7 +6,7 @@
 
 ## 1. 一分钟开箱接入（零前置负担）
 
-完成基础扩展安装与 Native Host 绑定（参考 [快速上手](../README.md#快速上手) 或 [Windows 安装指南](./INSTALL_WINDOWS.md)）后，只需运行**一条命令**即可把 `gcb-dock` 接入外部 Agent：
+完成基础扩展安装与 Native Host 绑定（参考 [快速上手](../README.md#快速上手) 或 [Windows 安装指南](./INSTALL_WINDOWS.md)）后，你可以直接在 **Rust 桌面控制中心（`gcb-setup.exe` 右侧卡片 2）** 或 **浏览器扩展初始化配置页（`setup.html` 卡片 4）** 勾选宿主并填写多账号 Chrome 目录后点击 **「一键写入外部 Agent Dock 配置」**，也可以运行**一条命令**完成接入：
 
 ```bash
 # 一次性自动写入 Antigravity / Cursor / Codex / Claude Code 的 MCP 配置，

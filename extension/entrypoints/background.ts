@@ -13,6 +13,7 @@ import { isActiveAgentState, isUnsentGcbDraftForRound } from '../src/agent/loop'
 import { MultiTaskSessionManager, TabSessionSlot } from '../src/agent/session-manager';
 import { McpCatalogRegistry, McpHubSnapshot, McpImportCandidate } from '../src/mcp/catalog';
 import {
+  DockAgentConfigSnapshot,
   HostHelloInfo,
   NativeHostClient,
   OutputFilterSnapshot,
@@ -483,6 +484,7 @@ export default defineBackground({
     let hostInfo: HostHelloInfo | null = null;
     let outputFilter: OutputFilterSnapshot | null = null;
     let workspaces: WorkspaceSummary[] = [];
+    let dockAgentStatus: DockAgentConfigSnapshot | null = null;
     let projects: LocalProjectRecord[] = [];
     let projectsLoaded = false;
     /** Newly picked workspaceIds inside an open Create/Edit Project modal before Save/Cancel. */
@@ -1162,6 +1164,7 @@ export default defineBackground({
           hostInfo.outputFilter ??
           (await hostClient.getOutputFilterConfig().catch(() => null));
         workspaces = await hostClient.listWorkspaces();
+        dockAgentStatus = await hostClient.getDockAgentStatus().catch(() => null);
         await syncProjectsWithWorkspaces({ pullFromHost: true });
         const prefs = await loadPreferences();
         const wsId = prefs.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
@@ -1609,6 +1612,7 @@ export default defineBackground({
         hostInfo,
         outputFilter,
         workspaces,
+        dockAgentStatus,
         projects,
         preferences: effectivePreferences,
         mcpHub: mcpCatalog.getSnapshot(),
@@ -1869,6 +1873,12 @@ export default defineBackground({
           },
           set workspaces(v) {
             workspaces = v;
+          },
+          get dockAgentStatus() {
+            return dockAgentStatus;
+          },
+          set dockAgentStatus(v) {
+            dockAgentStatus = v;
           },
           get projects() {
             return projects;

@@ -4,40 +4,117 @@ import {
   isValidChromeExtensionId,
   parseAllowedCommandSignatures,
 } from '../../src/setup/generator';
+import { ApprovalPolicy, clampConcurrency, WebModelPlatform } from '../../src/storage/preferences';
+
+export interface SetupPreferencesPatch {
+  mode: PermissionMode;
+  approvalPolicy?: ApprovalPolicy;
+  autoSend: boolean;
+  agentAllowedCommands: string[];
+  selectedWorkspaceId?: string | null;
+  compactNativePageHistory?: boolean;
+  largePayloadAsAttachment?: boolean;
+  bootstrapIncludeTree?: boolean;
+  bootstrapIncludeGitStatus?: boolean;
+  bootstrapIncludeProjectInstructions?: boolean;
+  bootstrapIncludeMcpTools?: boolean;
+  dockEnabled?: boolean;
+  dockDefaultPlatform?: WebModelPlatform;
+  dockMaxConcurrentSlots?: number;
+  dockAutoApproveSafeEdits?: boolean;
+}
 
 export interface SetupPageController {
   detectedExtensionId: string;
   checkConnection(): Promise<BridgeDashboardState>;
-  pickWorkspace(): Promise<BridgeDashboardState>;
+  pickWorkspace(allowSubdirectoryDispatch?: boolean): Promise<BridgeDashboardState>;
+  selectWorkspace?(workspaceId: string): Promise<BridgeDashboardState>;
+  updateWorkspaceOptions?(
+    workspaceId: string,
+    allowSubdirectoryDispatch: boolean,
+  ): Promise<BridgeDashboardState>;
   revokeWorkspace?(workspaceId: string): Promise<BridgeDashboardState>;
-  savePreferences(patch: {
-    mode: PermissionMode;
-    autoSend: boolean;
-    agentAllowedCommands: string[];
-    selectedWorkspaceId?: string | null;
+  installDockAgent?(params: {
+    target: string;
+    chromeUserDataDir?: string;
+    chromeProfileDirectory?: string;
   }): Promise<BridgeDashboardState>;
+  savePreferences(patch: SetupPreferencesPatch): Promise<BridgeDashboardState>;
   openGeminiWeb(): Promise<void>;
 }
 
 /**
- * Streamlined Setup & Connection Page (`textContent` only, zero script/command copy).
- * Native Host installation & HKCU binding are now handled natively by the Rust desktop app `gcb-setup.exe`;
- * this page focuses on one-click Extension ID copy, live Host handshake verification, workspace binding, and default preferences.
+ * Organized 4-Section Setup & Control Center Page (`textContent` only):
+ * 1. Native Host 桌面绑定与实时握手 (32-char Extension ID + gcb-setup.exe binding)
+ * 2. 第一次会话（Round 1）启动注入内容与默认安全策略 (Bootstrap anatomy + PermissionMode/Approval/AutoSend)
+ * 3. 已授权本地项目目录管理 (Add / Select Default / Toggle Subdirectory Narrowing / Revoke + On-Demand Popup info)
+ * 4. GCB Dock 外部 Agent 协同与多账号 Chrome 配置 (Dock runtime prefs + Multi-Account Chrome Data Dir + 1-click Agent install)
  */
 export function mountSetupPageApp(root: HTMLElement, controller: SetupPageController) {
   let dashboard: BridgeDashboardState | null = null;
   let feedbackMsg: { text: string; isError?: boolean } | null = null;
   let prefsInitializedFromState = false;
+  let dockEnvInitializedFromState = false;
   let autoPollTimer: ReturnType<typeof setInterval> | null = null;
   let autoPollingActive = false;
   let autoPollAttempts = 0;
 
   const form = {
     extensionId: controller.detectedExtensionId.trim(),
+    // Round-1 First Session Bootstrap & Safety Policies
     mode: 'edit' as PermissionMode,
+    approvalPolicy: 'ask' as ApprovalPolicy,
     autoSend: false,
     agentAllowedCommandsText: 'git status --short\nmvn.cmd test',
+    compactNativePageHistory: true,
+    largePayloadAsAttachment: true,
+    bootstrapIncludeTree: true,
+    bootstrapIncludeGitStatus: true,
+    bootstrapIncludeProjectInstructions: true,
+    bootstrapIncludeMcpTools: true,
+    // Workspace authorization default
+    newWsAllowSubdirs: true,
+    // GCB Dock External Agent & Multi-Account Chrome
+    dockEnabled: true,
+    dockDefaultPlatform: 'gemini' as WebModelPlatform,
+    dockMaxConcurrentSlots: 3,
+    dockAutoApproveSafeEdits: false,
+    dockTargets: {
+      antigravity: true,
+      cursor: true,
+      codex: true,
+      claude: true,
+    },
+    chromeUserDataDir: '',
+    chromeProfileDirectory: '',
   };
+
+  function buildFullPrefsPatch(includeSelectedWorkspace = false): SetupPreferencesPatch {
+    return {
+      mode: form.mode,
+      approvalPolicy: form.approvalPolicy,
+      autoSend: form.autoSend,
+      agentAllowedCommands: parseAllowedCommandSignatures(form.agentAllowedCommandsText),
+      compactNativePageHistory: form.compactNativePageHistory,
+      largePayloadAsAttachment: form.largePayloadAsAttachment,
+      bootstrapIncludeTree: form.bootstrapIncludeTree,
+      bootstrapIncludeGitStatus: form.bootstrapIncludeGitStatus,
+      bootstrapIncludeProjectInstructions: form.bootstrapIncludeProjectInstructions,
+      bootstrapIncludeMcpTools: form.bootstrapIncludeMcpTools,
+      dockEnabled: form.dockEnabled,
+      dockDefaultPlatform: form.dockDefaultPlatform,
+      dockMaxConcurrentSlots: clampConcurrency(form.dockMaxConcurrentSlots),
+      dockAutoApproveSafeEdits: form.dockAutoApproveSafeEdits,
+      ...(includeSelectedWorkspace
+        ? {
+            selectedWorkspaceId:
+              dashboard?.preferences.selectedWorkspaceId ??
+              dashboard?.workspaces[0]?.workspaceId ??
+              null,
+          }
+        : {}),
+    };
+  }
 
   function stopAutoPoll(): void {
     if (autoPollTimer !== null) {
@@ -88,6 +165,15 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     return node;
   }
 
+  function makeCardHeader(num: string, titleText: string, badgeNode?: HTMLElement): HTMLElement {
+    const head = el('div', 'card-head');
+    const grp = el('div', 'card-title-group');
+    grp.append(el('span', 'section-num', num), el('h2', 'card-title', titleText));
+    head.appendChild(grp);
+    if (badgeNode) head.appendChild(badgeNode);
+    return head;
+  }
+
   function setFeedback(text: string, isError = false): void {
     feedbackMsg = { text, isError };
     render();
@@ -97,20 +183,28 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     root.replaceChildren();
     const idValid = isValidChromeExtensionId(form.extensionId);
     const hostConnected = Boolean(dashboard?.hostConnected);
-    const hasWorkspace = (dashboard?.workspaces.length ?? 0) > 0;
+    const workspaces = dashboard?.workspaces ?? [];
+    const hasWorkspace = workspaces.length > 0;
     const hostReady = idValid && hostConnected;
     const workspaceReady = hostReady && hasWorkspace;
+    const dockSt = dashboard?.dockAgentStatus ?? null;
+    const dockConfiguredAny = Boolean(
+      dockSt && (dockSt.antigravity || dockSt.cursor || dockSt.codex || dockSt.claude),
+    );
 
     const shell = el('div', 'setup-shell');
 
+    // =========================================================================
+    // Header & Step Readiness Bar
+    // =========================================================================
     const header = el('header', 'setup-header');
     const titleWrap = el('div', 'setup-title-wrap');
     titleWrap.append(
-      el('h1', 'setup-title', 'Gemini Coding Bridge · 桌面绑定与连接管理'),
+      el('h1', 'setup-title', 'Gemini Coding Bridge · 初始化、首轮会话与 Dock 协同配置台'),
       el(
         'p',
         'setup-subtitle',
-        '复制扩展固定 ID 并在本地 Rust 工具 gcb-setup.exe 中一键绑定，无需拷贝或执行任何脚本命令',
+        '一站式管理本地 gcb-setup.exe 绑定、授权目录作用域、第一次会话（Round 1）注入内容及外部 Agent 反向调度',
       ),
     );
 
@@ -119,6 +213,10 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       { label: '1. 复制扩展 ID', done: idValid },
       { label: '2. gcb-setup.exe 绑定握手', done: hostReady },
       { label: '3. 项目已授权', done: workspaceReady },
+      {
+        label: dockConfiguredAny ? '4. Dock 协同已接入' : '4. Dock 协同 (按需)',
+        done: dockConfiguredAny || (hostReady && form.dockEnabled),
+      },
     ];
     for (const s of steps) {
       stepsBar.appendChild(
@@ -129,25 +227,17 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     const launchGeminiBtn = el(
       'button',
       workspaceReady ? 'btn btn-primary' : 'btn',
-      workspaceReady ? '保存并打开 Gemini 网页端 →' : '完成绑定与项目授权后打开 Gemini',
+      workspaceReady ? '保存全部配置并打开 Gemini →' : '完成绑定与项目授权后打开 Gemini',
     );
     launchGeminiBtn.dataset.testid = 'btn-save-and-open-gemini';
     launchGeminiBtn.disabled = !workspaceReady;
     launchGeminiBtn.addEventListener('click', () => {
       void (async () => {
         try {
-          const next = await controller.savePreferences({
-            mode: form.mode,
-            autoSend: form.autoSend,
-            agentAllowedCommands: parseAllowedCommandSignatures(form.agentAllowedCommandsText),
-            selectedWorkspaceId:
-              dashboard?.preferences.selectedWorkspaceId ??
-              dashboard?.workspaces[0]?.workspaceId ??
-              null,
-          });
+          const next = await controller.savePreferences(buildFullPrefsPatch(true));
           dashboard = next;
           await controller.openGeminiWeb();
-          setFeedback('偏好设置已保存，正在打开 Gemini 网页端。');
+          setFeedback('全部配置已保存，正在打开 Gemini 网页端。');
         } catch (err) {
           setFeedback(err instanceof Error ? err.message : String(err), true);
         }
@@ -171,28 +261,32 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     const leftCol = el('div', 'setup-col');
     const rightCol = el('div', 'setup-col');
 
+    // =========================================================================
+    // Section 1 (Left Top): Native Host 桌面绑定与实时握手
+    // =========================================================================
     const bindCard = el('section', 'panel-card');
     bindCard.dataset.testid = 'card-desktop-bind';
-    const bindHead = el('div', 'card-head');
-    bindHead.append(
-      el('h2', 'card-title', '通过 Rust 桌面工具（gcb-setup.exe）一键绑定'),
-      el('span', idValid ? 'badge-ok' : 'badge-err', idValid ? '✓ 32 位合法 ID' : '扩展 ID 无效'),
+    bindCard.appendChild(
+      makeCardHeader(
+        '1',
+        'Native Host 桌面绑定（gcb-setup.exe）',
+        el('span', idValid ? 'badge-ok' : 'badge-err', idValid ? '✓ 32 位合法 ID' : '扩展 ID 无效'),
+      ),
     );
-    bindCard.appendChild(bindHead);
 
     const prepList = el('div', 'prep-list');
     const p1 = el('div', 'prep-item');
-    p1.append(el('span', 'prep-label', '绑定方式'), el('span', 'prep-val', 'gcb-setup.exe 图形化一键绑定'));
+    p1.append(el('span', 'prep-label', '桌面控制中心'), el('span', 'prep-val', 'gcb-setup.exe 图形化绑定'));
     const p2 = el('div', 'prep-item');
-    p2.append(el('span', 'prep-label', '通信模型'), el('span', 'prep-val', 'stdio 零监听端口 ✓'));
+    p2.append(el('span', 'prep-label', '安全通道'), el('span', 'prep-val', 'stdio + 127.0.0.1 鉴权 ✓'));
     const p3 = el('div', 'prep-item');
-    p3.append(el('span', 'prep-label', '注册表权限'), el('span', 'prep-val', 'HKCU 普通用户免提权 ✓'));
+    p3.append(el('span', 'prep-label', '离线自启动'), el('span', 'prep-val', '调用按需唤醒 Chrome ✓'));
     prepList.append(p1, p2, p3);
     bindCard.appendChild(prepList);
 
     const extGroup = el('div', 'field-group');
     extGroup.appendChild(
-      el('label', 'field-label', 'Chrome 扩展固定 ID（已同步至侧边栏「设置」面板）'),
+      el('label', 'field-label', '当前浏览器实例的 Chrome 扩展固定 ID（多账号不同 Data Dir 请分别绑定对应 ID）'),
     );
     const extInputRow = el('div', 'input-row');
     const extInput = el('input', 'text-input mono') as HTMLInputElement;
@@ -211,40 +305,198 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       setFeedback(
         hostConnected
           ? `已复制扩展 ID：${form.extensionId}`
-          : `已复制扩展 ID：${form.extensionId}。在 gcb-setup.exe 粘贴并点击「一键绑定」后，本页将自动检测握手。`,
+          : `已复制扩展 ID：${form.extensionId}。打开 gcb-setup.exe 点击「一键绑定并初始化 Host」后本页会自动感知握手。`,
       );
     });
     extInputRow.append(extInput, copyIdBtn);
     extGroup.appendChild(extInputRow);
     bindCard.appendChild(extGroup);
 
-    const stepsBox = el('div', 'verify-box');
-    stepsBox.dataset.testid = 'desktop-setup-steps';
-    stepsBox.append(
-      el('div', 'field-label', '两步完成本地绑定（告别拷贝脚本与终端命令）'),
-      el('div', 'field-hint', '① 点击上方「复制 ID」（平时也可随时在侧边栏右上角「设置」中复制）。'),
-      el(
-        'div',
-        'field-hint',
-        '② 双击运行 gcb-setup.exe（位于编译目录 host/target/release/ 或安装包目录），粘贴 ID 后点击「一键绑定并初始化」，自动完成部署、注册表写入与自检。',
-      ),
-    );
-    if (autoPollingActive && !hostConnected) {
-      stepsBox.appendChild(el('span', 'poll-pill', '● 正在自动监听本地 Host 握手…'));
+    const verifyBox = el('div', `verify-box ${hostReady ? 'connected' : ''}`.trim());
+    verifyBox.dataset.testid = 'verify-status-box';
+    if (hostReady && dashboard?.hostInfo) {
+      verifyBox.append(
+        el(
+          'div',
+          'badge-ok',
+          `● 本地 Host 握手成功 · v${dashboard.hostInfo.hostVersion} (${dashboard.hostInfo.os}/${dashboard.hostInfo.arch})`,
+        ),
+        el(
+          'div',
+          'field-hint',
+          `协议: GCB/${dashboard.hostInfo.protocolVersion} · 单帧上限: ${Math.round(dashboard.hostInfo.maxFrameBytes / 1024)} KiB · ${dashboard.hostInfo.privilegeNotice}`,
+        ),
+      );
+    } else {
+      verifyBox.append(
+        el('div', 'badge-err', '○ 尚未检测到本地 Host 响应'),
+        el(
+          'div',
+          'field-hint',
+          dashboard?.hostError
+            ? `诊断信息：${dashboard.hostError}`
+            : '① 复制上方 32 位 ID → ② 双击运行 gcb-setup.exe 点击「一键绑定并初始化 Host」 → ③ 点击下方「1. 检测 Host 握手」。',
+        ),
+      );
+      if (autoPollingActive) {
+        verifyBox.appendChild(el('span', 'poll-pill', '● 正在自动监听本地 Host 握手…'));
+      }
     }
-    bindCard.appendChild(stepsBox);
+    bindCard.appendChild(verifyBox);
+
+    const bindBtnRow = el('div', 'btn-row');
+    const pingBtn = el(
+      'button',
+      'btn btn-primary',
+      hostReady ? '✓ 重新检测 Host 握手' : '1. 检测 Host 握手',
+    );
+    pingBtn.type = 'button';
+    pingBtn.dataset.testid = 'btn-verify-handshake';
+    pingBtn.disabled = !idValid;
+    pingBtn.addEventListener('click', () => {
+      void (async () => {
+        try {
+          dashboard = await controller.checkConnection();
+          if (dashboard.hostConnected) {
+            stopAutoPoll();
+            setFeedback('握手成功！本地 gcb-host 已就绪。');
+          } else {
+            setFeedback(
+              `尚未连接：${dashboard.hostError ?? '请确认已在 gcb-setup.exe 中点击「一键绑定」'}`,
+              true,
+            );
+          }
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : String(err), true);
+        }
+      })();
+    });
+    bindBtnRow.appendChild(pingBtn);
+    bindCard.appendChild(bindBtnRow);
     leftCol.appendChild(bindCard);
 
+    // =========================================================================
+    // Section 2 (Left Bottom): 第一次会话（Round 1）启动内容与默认安全策略
+    // =========================================================================
     const prefCard = el('section', 'panel-card');
     prefCard.dataset.testid = 'card-preferences';
-    prefCard.appendChild(el('h2', 'card-title', '默认安全权限与交互偏好'));
+    prefCard.appendChild(
+      makeCardHeader('2', '第一次会话（Round 1）启动内容与默认策略'),
+    );
+    prefCard.appendChild(
+      el(
+        'p',
+        'card-desc',
+        '新会话第 1 轮发给 Gemini / AI Studio 时由扩展自动组装以下上下文，省去模型盲猜目录与空转探测轮次；你可按需开关各预加载板块：',
+      ),
+    );
+
+    const anatomyGrid = el('div', 'bootstrap-anatomy');
+    anatomyGrid.dataset.testid = 'first-session-anatomy';
+
+    // Fixed Core Item 1: Protocol & Tool Signatures
+    const coreProto = el('div', 'bootstrap-item locked');
+    const coreProtoBody = el('div', 'bootstrap-item-body');
+    coreProtoBody.append(
+      el('span', 'bootstrap-item-title', '✓ GCB/1 协议契约与本地工具签名（必选）'),
+      el(
+        'span',
+        'bootstrap-item-sub',
+        '注入会话 session/request/round 标识、当前模式可用工具（search / read_files / edit_files / run_command 等）及用户原始需求。',
+      ),
+    );
+    coreProto.appendChild(coreProtoBody);
+    anatomyGrid.appendChild(coreProto);
+
+    // Fixed Core Item 2: Hard Security & Secret Redaction Boundary
+    const coreGuard = el('div', 'bootstrap-item guard');
+    const coreGuardBody = el('div', 'bootstrap-item-body');
+    coreGuardBody.append(
+      el('span', 'bootstrap-item-title', '🛡️ 敏感凭据硬隔离与防越界边界（必选）'),
+      el(
+        'span',
+        'bootstrap-item-sub',
+        '强制屏蔽 .env*、私钥 (.pem/.key/id_rsa)、.git/credentials，自动脱敏输出中的 Token/Key，且永不向云端暴露宿主机真实绝对路径前缀。',
+      ),
+    );
+    coreGuard.appendChild(coreGuardBody);
+    anatomyGrid.appendChild(coreGuard);
+
+    // Configurable Bootstrap Toggle Helpers
+    const addBootstrapToggle = (opts: {
+      testId: string;
+      checked: boolean;
+      title: string;
+      desc: string;
+      onChange: (v: boolean) => void;
+    }) => {
+      const box = el('label', 'bootstrap-item');
+      box.style.cursor = 'pointer';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = opts.checked;
+      chk.dataset.testid = opts.testId;
+      chk.addEventListener('change', () => {
+        opts.onChange(chk.checked);
+      });
+      const body = el('div', 'bootstrap-item-body');
+      body.append(
+        el('span', 'bootstrap-item-title', opts.title),
+        el('span', 'bootstrap-item-sub', opts.desc),
+      );
+      box.append(chk, body);
+      anatomyGrid.appendChild(box);
+    };
+
+    addBootstrapToggle({
+      testId: 'check-bootstrap-tree',
+      checked: form.bootstrapIncludeTree,
+      title: '技术栈、构建脚本与 2 层目录树快照',
+      desc: '自动识别语言栈、package.json scripts / Cargo 成员与 depth≤2 目录结构，首轮即可直接精准定位源码。',
+      onChange: (v) => {
+        form.bootstrapIncludeTree = v;
+      },
+    });
+
+    addBootstrapToggle({
+      testId: 'check-bootstrap-git',
+      checked: form.bootstrapIncludeGitStatus,
+      title: 'Git 当前分支与未提交变更摘要',
+      desc: '预加载当前分支名与 git status 变更文件列表（300ms 快速采样），方便模型衔接正在修改的上下文。',
+      onChange: (v) => {
+        form.bootstrapIncludeGitStatus = v;
+      },
+    });
+
+    addBootstrapToggle({
+      testId: 'check-bootstrap-instructions',
+      checked: form.bootstrapIncludeProjectInstructions,
+      title: '项目规范文档（AGENTS / GEMINI / CLAUDE.md）',
+      desc: '若根目录存在规范文件且不含密钥，自动预载前 6 KiB 与章节大纲，让首轮代码风格一步到位。',
+      onChange: (v) => {
+        form.bootstrapIncludeProjectInstructions = v;
+      },
+    });
+
+    addBootstrapToggle({
+      testId: 'check-bootstrap-mcp',
+      checked: form.bootstrapIncludeMcpTools,
+      title: '本地 MCP Hub 已启用工具目录摘要',
+      desc: '注入当前项目已信任的 local_mcp__* 工具列表与按需 Schema 查询指引（密钥仅留在本地 Host）。',
+      onChange: (v) => {
+        form.bootstrapIncludeMcpTools = v;
+      },
+    });
+
+    prefCard.appendChild(anatomyGrid);
 
     const modeGroup = el('div', 'field-group');
+    modeGroup.appendChild(el('span', 'field-label', '新会话默认执行权限档位'));
     const modeCards = el('div', 'mode-cards');
     for (const m of [
-      { id: 'ask', title: 'Ask 只读', desc: '仅允许搜索与读取代码' },
-      { id: 'edit', title: 'Edit 预览审批 (推荐)', desc: '预览 Diff 并逐批确认命令' },
-      { id: 'agent', title: 'Agent 自动编辑', desc: '项目内自动改码 + 白名单命令' },
+      { id: 'ask', title: 'Ask 只读分析', desc: '仅检索与阅读代码，禁改文件与跑命令' },
+      { id: 'edit', title: 'Edit 预览审批 (推荐)', desc: '预览 Diff 并确认修改与命令' },
+      { id: 'agent', title: 'Agent 自动编辑', desc: '授权目录内自动改码 + 白名单命令' },
     ] as const) {
       const card = el(
         'button',
@@ -288,25 +540,38 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     });
     autoSendRow.append(
       autoSendBox,
-      el('span', undefined, '启用自动回传工具结果至 Gemini（默认关闭，建议确认平台规则后再开启）'),
+      el('span', undefined, '启用自动回传工具结果至网页模型（开启后多轮工具调用全自动闭环推进）'),
     );
     prefCard.appendChild(autoSendRow);
 
+    const compactDomRow = el('label', 'check-row');
+    const compactDomBox = document.createElement('input');
+    compactDomBox.type = 'checkbox';
+    compactDomBox.checked = form.compactNativePageHistory;
+    compactDomBox.dataset.testid = 'check-compact-dom';
+    compactDomBox.addEventListener('change', () => {
+      form.compactNativePageHistory = compactDomBox.checked;
+    });
+    compactDomRow.append(
+      compactDomBox,
+      el('span', undefined, '长会话轻量化：自动折叠原生网页历史 GCB 协议块，超 16 KiB 工具输出优先走 .txt 附件传输'),
+    );
+    compactDomBox.addEventListener('change', () => {
+      form.largePayloadAsAttachment = compactDomBox.checked;
+    });
+    prefCard.appendChild(compactDomRow);
+
     const prefBtnRow = el('div', 'btn-row');
-    const savePrefsBtn = el('button', 'btn btn-success', '保存偏好配置');
+    const savePrefsBtn = el('button', 'btn btn-success', '保存首轮会话与偏好配置');
     savePrefsBtn.type = 'button';
     savePrefsBtn.dataset.testid = 'btn-save-preferences';
     savePrefsBtn.disabled = !workspaceReady;
     savePrefsBtn.addEventListener('click', () => {
       void (async () => {
         try {
-          dashboard = await controller.savePreferences({
-            mode: form.mode,
-            autoSend: form.autoSend,
-            agentAllowedCommands: parseAllowedCommandSignatures(form.agentAllowedCommandsText),
-          });
+          dashboard = await controller.savePreferences(buildFullPrefsPatch(false));
           setFeedback(
-            `已保存默认策略（模式：${form.mode.toUpperCase()}，自动回传：${form.autoSend ? '开启' : '关闭'}）。`,
+            `已保存首轮注入与默认策略（模式：${form.mode.toUpperCase()}，自动回传：${form.autoSend ? '开启' : '关闭'}）。`,
           );
         } catch (err) {
           setFeedback(err instanceof Error ? err.message : String(err), true);
@@ -317,95 +582,147 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     prefCard.appendChild(prefBtnRow);
     leftCol.appendChild(prefCard);
 
+    // =========================================================================
+    // Section 3 (Right Top): 授权项目目录管理
+    // =========================================================================
     const verifyCard = el('section', 'panel-card');
     verifyCard.dataset.testid = 'card-live-verify';
-    verifyCard.appendChild(el('h2', 'card-title', '本地 Host 连接与项目授权'));
-
-    const verifyBox = el('div', `verify-box ${hostReady ? 'connected' : ''}`.trim());
-    verifyBox.dataset.testid = 'verify-status-box';
-    if (hostReady && dashboard?.hostInfo) {
-      verifyBox.append(
-        el(
-          'div',
-          'badge-ok',
-          `● 本地 Host 握手成功 · v${dashboard.hostInfo.hostVersion} (${dashboard.hostInfo.os}/${dashboard.hostInfo.arch})`,
-        ),
-        el(
-          'div',
-          'field-hint',
-          `协议版本: GCB/${dashboard.hostInfo.protocolVersion} · 单帧上限: ${Math.round(dashboard.hostInfo.maxFrameBytes / 1024)} KiB · ${dashboard.hostInfo.privilegeNotice}`,
-        ),
-      );
-    } else {
-      verifyBox.append(
-        el('div', 'badge-err', '○ 尚未检测到本地 Host 响应'),
-        el(
-          'div',
-          'field-hint',
-          dashboard?.hostError
-            ? `最近诊断信息：${dashboard.hostError}`
-            : '请在本地运行 gcb-setup.exe 填入左侧扩展 ID 点击「一键绑定」，再点击下方「检测 Host 握手」。',
-        ),
-      );
-    }
-    verifyCard.appendChild(verifyBox);
-
-    const wsBox = el('div', 'field-group');
-    wsBox.appendChild(
-      el('span', 'field-label', `已授权本地工作区 (${dashboard?.workspaces.length ?? 0})`),
-    );
-    if (hasWorkspace && dashboard) {
-      const wsList = el('div', 'ws-list');
-      for (const w of dashboard.workspaces) {
-        const tag = el('span', 'ws-tag', `✓ ${w.name} (${w.displayHint})`);
-        wsList.appendChild(tag);
-      }
-      wsBox.appendChild(wsList);
-    } else {
-      wsBox.appendChild(
+    verifyCard.appendChild(
+      makeCardHeader(
+        '3',
+        `本地 Host 连接与项目授权目录管理 (${workspaces.length})`,
         el(
           'span',
-          'field-hint',
+          hasWorkspace ? 'badge-ok' : 'badge-warn',
+          hasWorkspace ? `✓ 已授权 ${workspaces.length} 个目录` : '支持使用时按需弹窗授权',
+        ),
+      ),
+    );
+    verifyCard.appendChild(
+      el(
+        'p',
+        'card-desc',
+        '你可在此预先授权常用工程目录或顶层父目录（如 E:\\winsegit）；即使未提前添加，外部 Agent 首次访问新目录时也会自动弹出系统原生确认框一键加入。',
+      ),
+    );
+
+    const selectedWsId =
+      dashboard?.preferences.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
+
+    if (hasWorkspace) {
+      const wsList = el('div', 'ws-card-list');
+      for (const w of workspaces) {
+        const isCurrent = w.workspaceId === selectedWsId;
+        const allowSub = w.allowSubdirectoryDispatch !== false;
+        const row = el('div', `ws-row ${isCurrent ? 'selected' : ''}`.trim());
+        row.dataset.testid = 'setup-workspace-row';
+
+        const main = el('div', 'ws-row-main');
+        const titleLine = el('div', 'ws-row-title');
+        titleLine.appendChild(el('span', undefined, w.name));
+        if (isCurrent) {
+          titleLine.appendChild(el('span', 'pill-tag ok', '默认工作区'));
+        }
+        titleLine.appendChild(
+          el(
+            'span',
+            `pill-tag ${allowSub ? 'ok' : ''}`.trim(),
+            allowSub ? '子目录自动收窄 ✓' : '仅精确根目录',
+          ),
+        );
+        main.append(titleLine, el('span', 'ws-row-hint', w.displayHint));
+
+        const actions = el('div', 'ws-row-actions');
+        if (!isCurrent && controller.selectWorkspace) {
+          const selBtn = el('button', 'btn btn-xs', '设为默认');
+          selBtn.type = 'button';
+          selBtn.addEventListener('click', () => {
+            void controller
+              .selectWorkspace!(w.workspaceId)
+              .then((st) => {
+                dashboard = st;
+                setFeedback(`已将「${w.name}」设为默认工作区。`);
+              })
+              .catch((err) => setFeedback(err instanceof Error ? err.message : String(err), true));
+          });
+          actions.appendChild(selBtn);
+        }
+
+        if (controller.updateWorkspaceOptions) {
+          const subBtn = el(
+            'button',
+            'btn btn-xs',
+            allowSub ? '改为仅根目录' : '开启子目录收窄',
+          );
+          subBtn.type = 'button';
+          subBtn.dataset.testid = `btn-toggle-subdir-${w.workspaceId}`;
+          subBtn.title =
+            '开启后，外部 Agent 向该目录下的子项目派活时会自动将读写范围严格收窄锁定到对应子文件夹';
+          subBtn.addEventListener('click', () => {
+            void controller
+              .updateWorkspaceOptions!(w.workspaceId, !allowSub)
+              .then((st) => {
+                dashboard = st;
+                setFeedback(
+                  `已更新「${w.name}」子目录收窄派发策略为：${!allowSub ? '开启' : '关闭'}。`,
+                );
+              })
+              .catch((err) => setFeedback(err instanceof Error ? err.message : String(err), true));
+          });
+          actions.appendChild(subBtn);
+        }
+
+        if (controller.revokeWorkspace) {
+          const revBtn = el('button', 'btn btn-xs btn-danger-ghost', '撤销');
+          revBtn.type = 'button';
+          revBtn.dataset.testid = `btn-revoke-ws-${w.workspaceId}`;
+          revBtn.addEventListener('click', () => {
+            void controller
+              .revokeWorkspace!(w.workspaceId)
+              .then((st) => {
+                dashboard = st;
+                setFeedback(`已撤销目录「${w.name}」的访问授权。`);
+              })
+              .catch((err) => setFeedback(err instanceof Error ? err.message : String(err), true));
+          });
+          actions.appendChild(revBtn);
+        }
+
+        row.append(main, actions);
+        wsList.appendChild(row);
+      }
+      verifyCard.appendChild(wsList);
+    } else {
+      verifyCard.appendChild(
+        el(
+          'div',
+          'verify-box',
           hostReady
-            ? '握手已成功：点击下方「授权本地项目目录」即可绑定工作区（或直接在侧边栏「设置」面板中管理）。'
-            : '完成 gcb-setup.exe 绑定并握手成功后，即可在此或侧边栏「设置」中授权本地项目。',
+            ? '当前暂无预授权目录：点击下方「2. 授权本地项目目录」即可弹窗选择文件夹（推荐直接授权顶层代码父目录，子项目将自动隔离）。'
+            : '请先在左侧卡片 1 完成 gcb-setup.exe 绑定并检测握手成功，即可在此添加和管理授权目录。',
         ),
       );
     }
-    verifyCard.appendChild(wsBox);
 
-    const verifyBtns = el('div', 'btn-row');
-    const pingBtn = el(
-      'button',
-      'btn btn-primary',
-      hostReady ? '✓ 重新检测 Host 握手' : '1. 检测 Host 握手',
-    );
-    pingBtn.type = 'button';
-    pingBtn.dataset.testid = 'btn-verify-handshake';
-    pingBtn.disabled = !idValid;
-    pingBtn.addEventListener('click', () => {
-      void (async () => {
-        try {
-          dashboard = await controller.checkConnection();
-          if (dashboard.hostConnected) {
-            stopAutoPoll();
-            setFeedback('握手成功！本地 gcb-host 已就绪。');
-          } else {
-            setFeedback(
-              `尚未连接：${dashboard.hostError ?? '请确认已在 gcb-setup.exe 中点击「一键绑定」'}`,
-              true,
-            );
-          }
-        } catch (err) {
-          setFeedback(err instanceof Error ? err.message : String(err), true);
-        }
-      })();
+    const newWsSubRow = el('label', 'check-row');
+    const newWsSubChk = document.createElement('input');
+    newWsSubChk.type = 'checkbox';
+    newWsSubChk.checked = form.newWsAllowSubdirs;
+    newWsSubChk.dataset.testid = 'check-new-ws-allow-subdirs';
+    newWsSubChk.addEventListener('change', () => {
+      form.newWsAllowSubdirs = newWsSubChk.checked;
     });
+    newWsSubRow.append(
+      newWsSubChk,
+      el('span', undefined, '新添加目录默认开启「子目录自动收窄隔离」（授权父目录后，子仓库任务互不越界）'),
+    );
+    verifyCard.appendChild(newWsSubRow);
 
+    const wsBtns = el('div', 'btn-row');
     const pickWsBtn = el(
       'button',
-      'btn',
-      workspaceReady ? '+ 继续授权本地项目目录' : '2. 授权本地项目目录',
+      workspaceReady ? 'btn' : 'btn btn-primary',
+      workspaceReady ? '+ 添加更多授权项目目录' : '2. 授权本地项目目录',
     );
     pickWsBtn.type = 'button';
     pickWsBtn.dataset.testid = 'btn-setup-pick-workspace';
@@ -413,32 +730,238 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     pickWsBtn.addEventListener('click', () => {
       void (async () => {
         try {
-          dashboard = await controller.pickWorkspace();
+          dashboard = await controller.pickWorkspace(form.newWsAllowSubdirs);
           setFeedback('项目目录授权成功！');
         } catch (err) {
           setFeedback(err instanceof Error ? err.message : String(err), true);
         }
       })();
     });
-
-    verifyBtns.append(pingBtn, pickWsBtn);
-    verifyCard.appendChild(verifyBtns);
+    wsBtns.appendChild(pickWsBtn);
+    verifyCard.appendChild(wsBtns);
 
     const gateHint = el(
       'div',
       `step-gate-hint ${workspaceReady ? 'done' : ''}`.trim(),
       workspaceReady
-        ? '✓ 全部就绪：扩展固定 ID、本地 Host 连接与项目授权均已同步到侧边栏「设置」管理面板，随时可一键管理。'
+        ? '✓ 核心链路已全部就绪：现在可直接打开 Gemini / AI Studio 写代码，或在下方卡片 4 一键接入外部 IDE / CLI Agent。'
         : !idValid
           ? '① 当前扩展 ID 格式无效，请确认已通过 chrome://extensions 正确加载扩展。'
           : !hostConnected
-            ? '② 请复制左侧 32 位扩展 ID，打开本地 gcb-setup.exe 粘贴并点击「一键绑定」，再检测握手。'
-            : '③ 请点击「2. 授权本地项目目录」完成工作区绑定。',
+            ? '② 请复制左侧 32 位扩展 ID，打开本地 gcb-setup.exe 粘贴并点击「一键绑定」，再点击「1. 检测 Host 握手」。'
+            : '③ 请点击「2. 授权本地项目目录」绑定首个工作区，以解锁偏好保存与网页端跳转。',
     );
     gateHint.dataset.testid = 'step-gate-hint';
     verifyCard.appendChild(gateHint);
-
     rightCol.appendChild(verifyCard);
+
+    // =========================================================================
+    // Section 4 (Right Bottom): GCB Dock 外部 Agent 协同与多账号 Chrome 配置
+    // =========================================================================
+    const dockCard = el('section', 'panel-card');
+    dockCard.dataset.testid = 'card-dock-setup';
+    dockCard.appendChild(
+      makeCardHeader(
+        '4',
+        'GCB Dock 外部 Agent 协同与多账号配置',
+        el(
+          'span',
+          dockConfiguredAny ? 'badge-ok' : 'badge-warn',
+          dockConfiguredAny
+            ? `✓ 防套娃 Skill ${dockSt?.skillInstalled ? '已投放' : '待更新'}`
+            : '可选 · 供 Cursor / Codex / Claude 反向派活',
+        ),
+      ),
+    );
+    dockCard.appendChild(
+      el(
+        'p',
+        'card-desc',
+        '将浏览器后台标签页池封装为标准 MCP 服务（gcb_dispatch / gcb_followup / gcb_status / gcb_cancel），离线自动拉起 Chrome，绝不抢占你正在聊天的前台页面。',
+      ),
+    );
+
+    const dockEnableRow = el('label', 'check-row');
+    const dockEnableChk = document.createElement('input');
+    dockEnableChk.type = 'checkbox';
+    dockEnableChk.checked = form.dockEnabled;
+    dockEnableChk.dataset.testid = 'check-dock-enabled';
+    dockEnableChk.addEventListener('change', () => {
+      form.dockEnabled = dockEnableChk.checked;
+    });
+    dockEnableRow.append(
+      dockEnableChk,
+      el('span', undefined, '启用 GCB Dock 外部 Agent 反向调度监听（本地 127.0.0.1 Bearer Token 鉴权）'),
+    );
+    dockCard.appendChild(dockEnableRow);
+
+    const dockSafeRow = el('label', 'check-row');
+    const dockSafeChk = document.createElement('input');
+    dockSafeChk.type = 'checkbox';
+    dockSafeChk.checked = form.dockAutoApproveSafeEdits;
+    dockSafeChk.dataset.testid = 'check-dock-safe-edits';
+    dockSafeChk.addEventListener('change', () => {
+      form.dockAutoApproveSafeEdits = dockSafeChk.checked;
+    });
+    dockSafeRow.append(
+      dockSafeChk,
+      el('span', undefined, '外部派发会话在隔离工作区内自动放行常规代码编辑与无风险测试命令（高危命令仍拦截）'),
+    );
+    dockCard.appendChild(dockSafeRow);
+
+    const dockRuntimeRow = el('div', 'inline-kv-row');
+    const platGroup = el('div', 'input-row');
+    platGroup.appendChild(el('span', 'field-label', '默认后台平台:'));
+    const platSeg = el('div', 'seg-bar');
+    for (const p of [
+      { id: 'gemini', label: 'Gemini Web' },
+      { id: 'aistudio', label: 'AI Studio' },
+    ] as const) {
+      const b = el('button', `seg-btn ${form.dockDefaultPlatform === p.id ? 'active' : ''}`.trim(), p.label);
+      b.type = 'button';
+      b.dataset.testid = `dock-platform-${p.id}`;
+      b.addEventListener('click', () => {
+        form.dockDefaultPlatform = p.id;
+        render();
+      });
+      platSeg.appendChild(b);
+    }
+    platGroup.appendChild(platSeg);
+
+    const slotsGroup = el('div', 'input-row');
+    slotsGroup.appendChild(el('span', 'field-label', '最大并发后台标签页:'));
+    const slotsInput = el('input', 'text-input mono') as HTMLInputElement;
+    slotsInput.type = 'number';
+    slotsInput.min = '1';
+    slotsInput.max = '16';
+    slotsInput.style.width = '68px';
+    slotsInput.value = String(form.dockMaxConcurrentSlots);
+    slotsInput.dataset.testid = 'input-dock-max-slots';
+    slotsInput.addEventListener('change', () => {
+      form.dockMaxConcurrentSlots = clampConcurrency(Number(slotsInput.value));
+      slotsInput.value = String(form.dockMaxConcurrentSlots);
+    });
+    slotsGroup.appendChild(slotsInput);
+
+    dockRuntimeRow.append(platGroup, slotsGroup);
+    dockCard.appendChild(dockRuntimeRow);
+
+    // Target External Host Checkboxes
+    const targetsGroup = el('div', 'field-group');
+    targetsGroup.appendChild(
+      el('span', 'field-label', '一键写入 MCP 配置与防套娃 Skill (~/.agents/skills/gcb-dock/SKILL.md) 的目标宿主'),
+    );
+    const targetsGrid = el('div', 'agent-targets-grid');
+    for (const ag of [
+      { key: 'antigravity', label: 'Antigravity', installed: dockSt?.antigravity },
+      { key: 'cursor', label: 'Cursor', installed: dockSt?.cursor },
+      { key: 'codex', label: 'Codex CLI', installed: dockSt?.codex },
+      { key: 'claude', label: 'Claude Code', installed: dockSt?.claude },
+    ] as const) {
+      const chip = el('label', 'agent-target-chip');
+      const left = el('span', undefined, ag.label);
+      const rightWrap = el('span', 'input-row');
+      if (ag.installed) {
+        rightWrap.appendChild(el('span', 'pill-tag ok', '已配'));
+      }
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = form.dockTargets[ag.key];
+      chk.dataset.testid = `check-dock-target-${ag.key}`;
+      chk.addEventListener('change', () => {
+        form.dockTargets[ag.key] = chk.checked;
+      });
+      rightWrap.appendChild(chk);
+      chip.append(left, rightWrap);
+      targetsGrid.appendChild(chip);
+    }
+    targetsGroup.appendChild(targetsGrid);
+    dockCard.appendChild(targetsGroup);
+
+    // Multi-Account Chrome User Data Dir & Profile Inputs
+    const chromeGroup = el('div', 'field-group');
+    chromeGroup.appendChild(
+      el(
+        'span',
+        'field-label',
+        '多账号 / 独立 Chrome 实例自动唤醒参数（选填 · 写入宿主 MCP env，离线调用时自动按该目录拉起浏览器）',
+      ),
+    );
+    const chromeInputs = el('div', 'two-col-inputs');
+    const cDirInput = el('input', 'text-input mono') as HTMLInputElement;
+    cDirInput.type = 'text';
+    cDirInput.placeholder = 'Chrome User Data Dir（例 D:\\chrome-gemini-acct2，留空用默认）';
+    cDirInput.value = form.chromeUserDataDir;
+    cDirInput.dataset.testid = 'input-dock-chrome-data-dir';
+    cDirInput.addEventListener('input', () => {
+      form.chromeUserDataDir = cDirInput.value;
+    });
+
+    const cProfInput = el('input', 'text-input mono') as HTMLInputElement;
+    cProfInput.type = 'text';
+    cProfInput.placeholder = 'Profile 子目录（例 Default 或 Profile 1）';
+    cProfInput.value = form.chromeProfileDirectory;
+    cProfInput.dataset.testid = 'input-dock-chrome-profile';
+    cProfInput.addEventListener('input', () => {
+      form.chromeProfileDirectory = cProfInput.value;
+    });
+    chromeInputs.append(cDirInput, cProfInput);
+    chromeGroup.appendChild(chromeInputs);
+    dockCard.appendChild(chromeGroup);
+
+    const dockBtnRow = el('div', 'btn-row');
+    const installDockBtn = el(
+      'button',
+      'btn btn-primary',
+      '一键写入外部 Agent Dock 配置',
+    );
+    installDockBtn.type = 'button';
+    installDockBtn.dataset.testid = 'btn-install-dock-agents';
+    installDockBtn.disabled = !hostReady || !controller.installDockAgent;
+    installDockBtn.addEventListener('click', () => {
+      const selected = (['antigravity', 'cursor', 'codex', 'claude'] as const).filter(
+        (k) => form.dockTargets[k],
+      );
+      if (selected.length === 0) {
+        setFeedback('请至少勾选一个外部宿主 Agent（Antigravity / Cursor / Codex / Claude Code）。', true);
+        return;
+      }
+      void (async () => {
+        try {
+          await controller.savePreferences(buildFullPrefsPatch(false));
+          dashboard = await controller.installDockAgent!({
+            target: selected.join(','),
+            chromeUserDataDir: form.chromeUserDataDir.trim() || undefined,
+            chromeProfileDirectory: form.chromeProfileDirectory.trim() || undefined,
+          });
+          setFeedback(
+            `已成功将 gcb-dock MCP 配置与防套娃 Skill 写入：${selected.join(', ')}！`,
+          );
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : String(err), true);
+        }
+      })();
+    });
+
+    const saveDockPrefsBtn = el('button', 'btn', '仅保存 Dock 运行参数');
+    saveDockPrefsBtn.type = 'button';
+    saveDockPrefsBtn.dataset.testid = 'btn-save-dock-prefs';
+    saveDockPrefsBtn.disabled = !hostReady;
+    saveDockPrefsBtn.addEventListener('click', () => {
+      void (async () => {
+        try {
+          dashboard = await controller.savePreferences(buildFullPrefsPatch(false));
+          setFeedback('已保存 GCB Dock 后台运行策略与并发槽位配置。');
+        } catch (err) {
+          setFeedback(err instanceof Error ? err.message : String(err), true);
+        }
+      })();
+    });
+
+    dockBtnRow.append(installDockBtn, saveDockPrefsBtn);
+    dockCard.appendChild(dockBtnRow);
+    rightCol.appendChild(dockCard);
+
     grid.append(leftCol, rightCol);
     shell.appendChild(grid);
     root.appendChild(shell);
@@ -454,10 +977,31 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       }
       if (!prefsInitializedFromState) {
         prefsInitializedFromState = true;
-        form.mode = next.preferences.mode;
-        form.autoSend = next.preferences.autoSend;
-        if (next.preferences.agentAllowedCommands.length > 0) {
-          form.agentAllowedCommandsText = next.preferences.agentAllowedCommands.join('\n');
+        const p = next.preferences;
+        form.mode = p.mode;
+        form.approvalPolicy = p.approvalPolicy ?? 'ask';
+        form.autoSend = p.autoSend;
+        if (p.agentAllowedCommands.length > 0) {
+          form.agentAllowedCommandsText = p.agentAllowedCommands.join('\n');
+        }
+        form.compactNativePageHistory = p.compactNativePageHistory !== false;
+        form.largePayloadAsAttachment = p.largePayloadAsAttachment !== false;
+        form.bootstrapIncludeTree = p.bootstrapIncludeTree !== false;
+        form.bootstrapIncludeGitStatus = p.bootstrapIncludeGitStatus !== false;
+        form.bootstrapIncludeProjectInstructions = p.bootstrapIncludeProjectInstructions !== false;
+        form.bootstrapIncludeMcpTools = p.bootstrapIncludeMcpTools !== false;
+        form.dockEnabled = p.dockEnabled !== false;
+        form.dockDefaultPlatform = p.dockDefaultPlatform ?? 'gemini';
+        form.dockMaxConcurrentSlots = p.dockMaxConcurrentSlots ?? 3;
+        form.dockAutoApproveSafeEdits = p.dockAutoApproveSafeEdits === true;
+      }
+      if (!dockEnvInitializedFromState && next.dockAgentStatus) {
+        dockEnvInitializedFromState = true;
+        if (next.dockAgentStatus.chromeUserDataDir) {
+          form.chromeUserDataDir = next.dockAgentStatus.chromeUserDataDir;
+        }
+        if (next.dockAgentStatus.chromeProfileDirectory) {
+          form.chromeProfileDirectory = next.dockAgentStatus.chromeProfileDirectory;
         }
       }
       render();

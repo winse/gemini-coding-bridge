@@ -1,3 +1,4 @@
+import { setActiveRoundOneBootstrapOptions } from '../protocol/bootstrap-config';
 import { PermissionMode } from '../native/client';
 import {
   clampPreferenceAiTimeoutMs,
@@ -141,6 +142,22 @@ export interface BridgePreferences {
    * V8 P2: Allow Dock subagents to auto-approve routine safe edits and risk-free test commands (default `false`; risky commands always block).
    */
   dockAutoApproveSafeEdits?: boolean;
+  /**
+   * Round-1 Bootstrap Control: preload tech stack, package scripts & depth-2 directory tree into first turn (default `true`).
+   */
+  bootstrapIncludeTree?: boolean;
+  /**
+   * Round-1 Bootstrap Control: preload Git branch and dirty working-tree summary into first turn (default `true`).
+   */
+  bootstrapIncludeGitStatus?: boolean;
+  /**
+   * Round-1 Bootstrap Control: preload project guidelines (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`) into first turn (default `true`).
+   */
+  bootstrapIncludeProjectInstructions?: boolean;
+  /**
+   * Round-1 Bootstrap Control: expose active local MCP Hub tool catalog in first turn (default `true`).
+   */
+  bootstrapIncludeMcpTools?: boolean;
 }
 
 export const MIN_WORKER_CONCURRENCY = 1;
@@ -163,6 +180,10 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   dockDefaultPlatform: 'gemini',
   dockMaxConcurrentSlots: 3,
   dockAutoApproveSafeEdits: false,
+  bootstrapIncludeTree: true,
+  bootstrapIncludeGitStatus: true,
+  bootstrapIncludeProjectInstructions: true,
+  bootstrapIncludeMcpTools: true,
 };
 
 const STORAGE_KEY = 'gcb_preferences_v1';
@@ -205,6 +226,10 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     merged.dockDefaultPlatform = normalizePlatform(merged.dockDefaultPlatform ?? merged.preferredPlatform);
     merged.dockMaxConcurrentSlots = clampConcurrency(merged.dockMaxConcurrentSlots ?? merged.maxConcurrentWorkers);
     merged.dockAutoApproveSafeEdits = merged.dockAutoApproveSafeEdits === true;
+    merged.bootstrapIncludeTree = merged.bootstrapIncludeTree !== false;
+    merged.bootstrapIncludeGitStatus = merged.bootstrapIncludeGitStatus !== false;
+    merged.bootstrapIncludeProjectInstructions = merged.bootstrapIncludeProjectInstructions !== false;
+    merged.bootstrapIncludeMcpTools = merged.bootstrapIncludeMcpTools !== false;
     merged.aiTimeoutMaxRetries = clampRetryCount(
       merged.aiTimeoutMaxRetries,
       DEFAULT_AI_TIMEOUT_MAX_RETRIES,
@@ -216,6 +241,12 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     } else {
       delete merged.selectedModelByPlatform;
     }
+    setActiveRoundOneBootstrapOptions({
+      includeTree: merged.bootstrapIncludeTree,
+      includeGitStatus: merged.bootstrapIncludeGitStatus,
+      includeProjectInstructions: merged.bootstrapIncludeProjectInstructions,
+      includeMcpTools: merged.bootstrapIncludeMcpTools,
+    });
     return merged;
   }
   return { ...memoryFallback };
@@ -245,6 +276,10 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
     next.dockDefaultPlatform = normalizePlatform(next.dockDefaultPlatform ?? next.preferredPlatform);
     next.dockMaxConcurrentSlots = clampConcurrency(next.dockMaxConcurrentSlots ?? next.maxConcurrentWorkers);
     next.dockAutoApproveSafeEdits = next.dockAutoApproveSafeEdits === true;
+    next.bootstrapIncludeTree = next.bootstrapIncludeTree !== false;
+    next.bootstrapIncludeGitStatus = next.bootstrapIncludeGitStatus !== false;
+    next.bootstrapIncludeProjectInstructions = next.bootstrapIncludeProjectInstructions !== false;
+    next.bootstrapIncludeMcpTools = next.bootstrapIncludeMcpTools !== false;
   next.aiTimeoutMaxRetries = clampRetryCount(
     next.aiTimeoutMaxRetries,
     DEFAULT_AI_TIMEOUT_MAX_RETRIES,
@@ -261,5 +296,11 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
   } else {
     memoryFallback = next;
   }
+  setActiveRoundOneBootstrapOptions({
+    includeTree: next.bootstrapIncludeTree,
+    includeGitStatus: next.bootstrapIncludeGitStatus,
+    includeProjectInstructions: next.bootstrapIncludeProjectInstructions,
+    includeMcpTools: next.bootstrapIncludeMcpTools,
+  });
   return next;
 }
