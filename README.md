@@ -68,6 +68,8 @@ gcb-setup install-agent all --chrome-user-data-dir "D:\chrome-gemini-work" --chr
 - **浏览器离线自动拉起 + 多账号数据目录隔离**：调用 `gcb_dispatch` 等工具时，若未检测到本地 `gcb-host` 端口，会自动拉起 Chrome 打开 `https://gemini.google.com/app`（或 AI Studio，自动透传 `GCB_CHROME_USER_DATA_DIR` / `GCB_CHROME_PROFILE_DIRECTORY` / `GCB_CHROME_BIN`）并等待扩展连接就绪，彻底消除 `GCB_BROWSER_OFFLINE` 前置负担。
 - **未授权目录按需弹窗一键加入**：首次向新项目目录派活时，无需提前跑 `authorize-dir`；`gcb-host` 检测到目录未授权会自动弹出系统原生确认窗口，点击确认即自动加入授权工作区（支持子目录自动收窄隔离）并无缝继续执行任务（无头/批量场景仍保留 `gcb-setup authorize-dir <path> --allow-subdirectories` 与 `gcb-setup doctor-agent`）。
 
+完整的多账号 `user-data-dir` 配置、参数速查、Prompt 示例与排障手册详见 **[GCB Dock 外部 Agent 协同使用指南](./docs/DOCK_GUIDE.md)**。
+
 ### 开始写代码
 
 打开 Gemini 网页版或 Google AI Studio，呼出工作台并选好项目目录与模型，直接发需求即可，例如：
@@ -129,6 +131,7 @@ npm run test:e2e
 
 ## 深入文档
 
+- [GCB Dock（`gcb-dock`）外部 Agent 协同与反向调度使用指南](./docs/DOCK_GUIDE.md)
 - [Windows 11 一站式安装与连接指南](./docs/INSTALL_WINDOWS.md)
 - [V8 外部 Agent 反向控制（GeminiDock 模式）、双向 MCP 桥接与工作区强隔离执行计划](./docs/V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md)
 - [gcb-dock 外部宿主防套娃 Skill 与任务分工指南](./docs/skills/gcb-dock/SKILL.md)

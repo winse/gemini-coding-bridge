@@ -1,0 +1,190 @@
+# GCB Dock（`gcb-dock`）外部 Agent 协同与反向调度使用指南
+
+`gcb-dock` 将浏览器中已登录的 **Gemini 网页版（`gemini.google.com`）** 与 **Google AI Studio（`aistudio.google.com`）** 封装为标准的本地 MCP 子代理服务，供 **Antigravity、Cursor、Codex CLI、Claude Code** 等主力 IDE / CLI Agent 随时派发独立开发、补测、架构审查或联网调研任务。
+
+相比纯 API 子代理或单平台脚本，`gcb-dock` 直接复用现有网页端会员/免费额度，具备**浏览器离线自动唤醒、多账号 Chrome 数据目录隔离、未授权目录按需弹窗加入、会话级路径强锁死、可选 Git Worktree 零冲突并发，以及工作台可视化旁观与人工一键接管**的完整工程闭环。
+
+## 1. 一分钟开箱接入（零前置负担）
+
+完成基础扩展安装与 Native Host 绑定（参考 [快速上手](../README.md#快速上手) 或 [Windows 安装指南](./INSTALL_WINDOWS.md)）后，只需运行**一条命令**即可把 `gcb-dock` 接入外部 Agent：
+
+```bash
+# 一次性自动写入 Antigravity / Cursor / Codex / Claude Code 的 MCP 配置，
+# 并投放防套娃技能文档到 ~/.agents/skills/gcb-dock/SKILL.md
+gcb-setup install-agent all
+```
+
+也可以只针对单一宿主安装，或加 `--dry-run` 先预览将要写入的配置：
+
+```bash
+gcb-setup install-agent cursor
+gcb-setup install-agent codex --dry-run
+```
+
+`install-agent` 会自动为原有配置文件生成 `.bak` 备份并无损合并 `gcb-dock` 条目：
+
+| 宿主 Agent | 自动写入的配置文件路径 | 防套娃 Skill 路径 |
+| :--- | :--- | :--- |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.agents/skills/gcb-dock/SKILL.md` |
+| **Cursor** | `~/.cursor/mcp.json` | `~/.agents/skills/gcb-dock/SKILL.md` |
+| **Codex CLI** | `~/.codex/config.toml` | `~/.agents/skills/gcb-dock/SKILL.md` |
+| **Claude Code** | `~/.claude.json` | `~/.agents/skills/gcb-dock/SKILL.md` |
+
+> **为什么不再需要“提前开着 Chrome”和“提前命令行 `authorize-dir`”？**
+> 1. **离线静默注册 + 调用按需拉起**：Chrome 未打开时，`gcb-host mcp-stdio` 会在本地直接完成 MCP `initialize` 与 `tools/list` 握手（不会在 IDE 启动时无故乱弹浏览器）；只有当宿主真正发起 `gcb_dispatch` 等工具调用且本地端口未在线时，才会自动拉起 Chrome 打开 Gemini / AI Studio 页面并等待扩展连接后无缝续跑。
+> 2. **未授权目录按需原生弹窗**：首次向某个新项目目录派活时，`gcb-host` 检测到该路径尚未授权，会自动弹出操作系统原生置顶确认框（展示调用方 Agent 名称与目录完整路径），点击 **确认 / 授权并加入** 即自动写入授权列表（默认开启子目录收窄派发）并直接继续执行当次任务。
+
+## 2. 多账号与独立 Chrome 实例配置（`user-data-dir`）
+
+如果你有多个 Google / Gemini Advanced / AI Studio 账号，或者希望把「自动化跑代码的后台 Chrome」与「日常浏览网页的主 Chrome」彻底分开，可以通过环境变量或 CLI 参数指定专属的 Chrome 数据目录与 Profile。
+
+### 方式 A：安装宿主配置时一键固化（推荐）
+
+```bash
+# Windows 示例：绑定独立 Chrome 数据目录与 Profile
+gcb-setup install-agent all \
+  --chrome-user-data-dir "D:\chrome-profiles\gemini-worker" \
+  --chrome-profile "Default"
+
+# macOS / Linux 示例：
+gcb-setup install-agent all \
+  --chrome-user-data-dir "$HOME/.chrome-gemini-worker" \
+  --chrome-profile "Profile 1"
+```
+
+执行后，`gcb-setup` 会自动在对应宿主的 `mcpServers.gcb-dock.env`（或 Codex 的 `[mcp_servers.gcb-dock.env]`）中写入环境变量。
+
+> **首次使用新的 `--chrome-user-data-dir` 注意事项**：全新的 Chrome 数据目录是一个干净的浏览器环境。首次使用前，请在该 Chrome 实例里加载一次 Gemini Coding Bridge 扩展、运行一次 `gcb-setup` 绑定该实例的 32 位扩展 ID，并登录对应的 Google 账号；之后每次离线派活都会自动拉起并复用这个独立实例。
+
+### 方式 B：通过环境变量或 `mcp-stdio` 参数灵活覆盖
+
+你可以在终端环境或自定义 MCP JSON 中按项目/按窗口设置以下变量与参数：
+
+| 环境变量 | 等效 `gcb-host mcp-stdio` 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GCB_CHROME_USER_DATA_DIR`（兼容 `GCB_CHROME_DATA_DIR`） | `--chrome-user-data-dir <dir>` | 系统默认 Chrome 配置 | 指定独立的 Chrome `--user-data-dir`，适合多账号并行或专用自动化实例 |
+| `GCB_CHROME_PROFILE_DIRECTORY`（兼容 `GCB_CHROME_PROFILE`） | `--chrome-profile <name>` | 当前上次活动 Profile | 指定同一数据目录下的子账号目录（如 `Default`、`Profile 1`、`Profile 2`） |
+| `GCB_CHROME_BIN` | `--chrome-bin <path>` | 自动探测 Chrome / Chromium / Edge | 显式指定浏览器可执行文件路径（适合便携版 Chrome 或 Canary） |
+| `GCB_CHROME_URL` | `--chrome-url <url>` | `https://gemini.google.com/app`（或 AI Studio） | 自定义自动唤醒时打开的初始页面（例如 `https://gemini.google.com/u/1/app`） |
+| `GCB_AUTO_LAUNCH_TIMEOUT_SEC` | `--auto-launch-timeout-sec <sec>` | `25`（范围 `1..=120`） | 自动拉起浏览器后等待扩展与 Loopback 端口上线的超时秒数 |
+| `GCB_AUTO_LAUNCH_BROWSER` | `--no-auto-launch` | `1`（默认开启） | 设为 `0` / `false` 可关闭自动拉起浏览器（离线时直接返回 `GCB_BROWSER_OFFLINE`） |
+| `GCB_AUTO_PROMPT_AUTHORIZE` | — | `1`（默认开启） | 设为 `0` / `false` 可关闭未授权目录弹窗（未授权时直接返回 `WORKSPACE_NOT_AUTHORIZED`） |
+
+自定义 MCP JSON 配置示例（例如在 Cursor 中同时挂载两个不同 Google 账号的 Dock）：
+
+```json
+{
+  "mcpServers": {
+    "gcb-dock": {
+      "command": "C:\\Users\\you\\AppData\\Local\\GeminiCodingBridge\\gcb-host.exe",
+      "args": ["mcp-stdio"],
+      "env": {
+        "GCB_CHROME_USER_DATA_DIR": "D:\\chrome-profiles\\gemini-acct-a",
+        "GCB_CHROME_PROFILE_DIRECTORY": "Default"
+      }
+    }
+  }
+}
+```
+
+## 3. 日常使用场景与宿主 Prompt 示例
+
+接入完成后，在 Cursor、Antigravity、Codex 或 Claude Code 中直接用自然语言指挥主控 Agent 派活即可（`~/.agents/skills/gcb-dock/SKILL.md` 会自动引导主控 Agent 传入规范的绝对路径 `workspace_dir` 与高信噪比任务书）：
+
+### 场景 1：并行独立开发或补齐单测（`use_worktree: true` 零冲突）
+适合你在主工作区继续改核心逻辑，同时把独立模块重构或补写单元测试外包给后台 Gemini 标签页：
+
+```text
+用 gcb-dock 派一个后台子代理（开启 use_worktree: true），帮我给 src/parser/ 补齐边界单元测试并跑通 npm test，完成后把测试结果和 worktree 路径汇报给我。
+```
+
+### 场景 2：利用 Gemini Web 原生联网能力做最新文档与生态调研（`target: "gemini-web"`）
+适合查询刚发布的 SDK 变更、迁移指南或报错排查，省去主控 Agent 反复盲搜：
+
+```text
+通过 gcb-dock 派发给 gemini-web（mode: read_only）：结合当前仓库 package.json 里的依赖版本，联网核对升级到 Vite 6 和 WXT 最新版有哪些破坏性变更，并列出本仓库需要修改的文件清单。
+```
+
+### 场景 3：利用 Google AI Studio 超长上下文做全仓架构与安全审计（`target: "aistudio"`）
+适合一次性跨几十个文件梳理调用链、并发竞态或权限边界：
+
+```text
+用 gcb-dock 派发给 aistudio（mode: read_only）：全量审查 host/src/ 下的路径解析、软链接校验与子进程工作目录隔离逻辑，排查是否存在越界读写风险并输出审计报告。
+```
+
+### 场景 4：基于 `conv_id` 原地多轮追问（`gcb_followup`）
+首轮 `gcb_dispatch` 返回 `conv_id` 后，后台标签页会保持驻留（`parked`）；即使标签页被意外关闭，追问时也会自动按保存的会话 URL 重新打开恢复上下文：
+
+```text
+在刚才那个 gcb-dock 会话（conv_id）上继续追问：把刚才发现的第 2 个边界问题直接在那个 worktree 里修掉，并重新跑一遍 cargo test 验证。
+```
+
+## 4. MCP 工具接口速查
+
+`gcb-host mcp-stdio` 同时暴露 **4 个 V8 Dock 反向编排工具** 与 **6 个 V7 本地极速检索/编辑工具**。其中 Dock 编排工具参数如下：
+
+### 4.1 `gcb_dispatch` — 派发新任务
+
+| 参数 | 类型 | 必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `brief_text` | `string` | 是 | — | Markdown 格式完整任务书（目标、涉及文件、约束、验收测试命令；模板参考 [`brief-template.md`](./examples/brief-template.md)） |
+| `workspace_dir` | `string` | 强烈建议 | 自动按 MCP `roots/list` 或有效 `cwd` 推断 | 目标项目绝对路径（别名兼容 `dir` / `cwd`）；严禁传 `$HOME` / `/` / `C:\` 等退化根目录 |
+| `target` | `string` | 否 | `"auto"` | 目标网页模型平台：`"gemini-web"` \| `"aistudio"` \| `"auto"` |
+| `model` | `string` | 否 | 页面当前模型 | 期望在目标网页切换的模型名称（如 `"Gemini 2.5 Pro"`） |
+| `mode` | `string` | 否 | `"edit"` | 权限档位：`"read_only"`（仅检索阅读）或 `"edit"`（允许改文件与跑验证命令） |
+| `use_worktree` | `boolean` | 否 | `false` | 设为 `true` 时自动创建独立 Git Worktree，子代理在隔离副本中改码跑测，绝不触碰主工作树或抢占文件锁 |
+| `auto_approve_safe_edits` | `boolean` | 否 | 跟随工作台 Dock 设置（默认 `true`） | 在已隔离的会话目录内自动放行常规代码修改与无风险测试命令；高危命令（删除、外发网络、装包等）仍会拦截确认 |
+| `timeout_sec` | `integer` | 否 | `900` | 单轮超时时间（秒，范围 `5..=3600`） |
+
+**返回结构**：`{ status, task_id, conv_id, session_id, workspace_root, effective_root, worktree_path, result_path, result, changed_files }`。
+
+### 4.2 `gcb_followup` — 复用同一会话多轮追问
+
+| 参数 | 类型 | 必填 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `conv_id` | `string` | 是 | `gcb_dispatch` 返回的会话 ID（如 `conv_dock_...`） |
+| `text` | `string` | 是 | 追加指令或修订要求（自动写入 `.gcb-task/<task_id>/round-N-brief.md`） |
+| `workspace_dir` | `string` | 建议 | 校验是否与该 `conv_id` 初始绑定的工作区一致；若跨仓库混传会立即以 `WORKSPACE_MISMATCH` 阻断防止串台 |
+| `timeout_sec` | `integer` | 否 | 本轮追问超时秒数（默认 `900`） |
+
+### 4.3 `gcb_status` & `gcb_cancel` — 状态巡检与任务中止
+
+- `gcb_status({ task_id?: string, all?: boolean })`：查看当前 `gcb-host` 守护状态、扩展连接情况、后台 Worker 标签页池槽位，以及各任务的轮次、Thinking 摘要和工具调用计数。
+- `gcb_cancel({ task_id?: string, conv_id?: string })`：立即停止对应后台标签页生成、终止该会话关联的本地后台子进程，并释放 `PathLeaseRegistry` 文件写锁。
+
+## 5. 工作区强隔离、`.gcb-task` 信箱与工作台可视化接管
+
+1. **三层路径穿透与父目录子作用域自动收窄**：
+   - 解析顺序固定为：**显式 `workspace_dir`（L1） > MCP `roots/list` 自动嗅探（L2） > 非退化进程 `cwd`（L3）**。
+   - 如果你授权了一个顶层目录（例如 `E:\winsegit`，默认 `allowSubdirectoryDispatch: true`），当向 `E:\winsegit\project-a` 派活时，`gcb-host` 会自动派生一个**仅锁定在 `E:\winsegit\project-a` 的子作用域会话**——该标签页的所有文件读写与终端 `cwd` 均被关在 `project-a` 内，绝无法通过 `../project-b` 越界访问同级仓库。
+2. **`.gcb-task` 文件信箱协议（不污染 Git 状态）**：
+   - 每次派发会在目标有效根目录下生成 `.gcb-task/<task_id>/brief.md`、`meta.json` 与 `result.md`，并在 `.gcb-task/.gitignore` 自动写入 `*`，保证 `git status` 始终干净。
+   - 协调器同时监听 `result.md` 末行 `DONE` 标记与 `AgentRuntime` 轮次结束回执，任一达成即刻收口返回，避免长回复在网页 DOM 中截断或空等。
+3. **工作台实时旁观、一键中止与人工接管**：
+   - 所有外部派发的后台任务均不会抢占你当前正在聊的前台 Gemini / AI Studio 标签页。
+   - 打开任意 GCB 工作台，左侧会话栏与任务列表会实时显示带有来源徽章（如 `Cursor`、`Antigravity`、`Codex`、`Claude Code`）的外部任务进度；遇到需要人工确认的命令锁或想手动介入微调时，点击 **接管** 即可立即暂停自动循环并跳转到对应后台标签页。
+   - 在工作台 **设置 -> 外部 Agent 协同（GCB Dock）** 中，可随时开关外部调度、调整默认平台（Gemini Web / AI Studio）、设置最大并发后台标签页数或切换安全编辑自动放行策略。
+
+## 6. 诊断与常用 CLI 命令（无头 / 批量环境）
+
+虽然日常桌面使用已支持自动拉起 Chrome 与弹窗授权，在脚本化预配或排查连接问题时仍可使用以下 CLI 命令（`gcb-setup` 与 `gcb-host` 均支持）：
+
+```bash
+# 1. 全链路体检：检查 Native Host 注册表/清单、~/.gcb/daemon.json、127.0.0.1 Loopback 端口、防套娃 Skill 及四大宿主配置
+gcb-setup doctor-agent
+
+# 2. 预检某个目录的归一化路径、Git 根目录探测结果及当前授权归属作用域（exact / scoped_child）
+gcb-setup resolve-workspace --dir "E:\winsegit\gemini-coding-bridge"
+
+# 3. 命令行静默预授权顶层代码目录或单个仓库（无需等待首次弹窗）
+gcb-setup authorize-dir "E:\winsegit" --allow-subdirectories
+```
+
+### 常见问题速查
+
+- **自动拉起了新的多账号 Chrome（`GCB_CHROME_USER_DATA_DIR`），但超时仍报 `GCB_BROWSER_OFFLINE`？**
+  请检查该独立 Chrome 数据目录中是否已安装并启用 Gemini Coding Bridge 扩展、是否已登录 Google 账号，以及 `gcb-setup doctor-agent` 中的 `extensionId` 是否与该 Chrome 实例里的扩展 ID 一致（使用源码构建时若未固定公钥，不同数据目录下的开发版扩展 ID 可能不同，只需用 `gcb-setup` 重新绑定该扩展 ID 即可）。
+- **为什么提示 `WORKSPACE_REQUIRED`？**
+  外部宿主未传 `workspace_dir`，且进程默认 `cwd` 落在了 `$HOME` / `%USERPROFILE%` / 系统盘根等危险退化目录。请在调用时传入明确的项目目录绝对路径，或在具体工程文件夹下启动 CLI Agent。
+- **为什么 `gcb_followup` 提示 `WORKSPACE_MISMATCH`？**
+  同一个 `conv_id` 在创建时已硬锁定初始 `workspace_dir`；若要切换到另一个仓库干活，请发起新的 `gcb_dispatch` 会话，切勿在原会话上跨项目追问。
