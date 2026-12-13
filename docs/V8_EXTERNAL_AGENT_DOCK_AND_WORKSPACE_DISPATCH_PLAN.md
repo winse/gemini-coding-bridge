@@ -1,6 +1,6 @@
 # V8 外部 Agent 反向控制（GeminiDock 模式）、双向 MCP 桥接与工作区强隔离执行计划
 
-* **状态**：已完成全阶段实现与自动化测试验证（P0–P3 全部落地，承接 V7 `v0.2.2` Loopback `/mcp` 与 `ManagedWorkerTabPool` 基线）
+* **状态**：已完成全阶段实现、自动化测试验证及零前置体验增强（P0–P3 全部落地 + 离线自动拉起多账号 Chrome + 未授权目录按需原生弹窗授权）
 * **日期**：2026-12-13
 * **落库路径**：`docs/V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md`
 * **核心聚焦**：
@@ -71,7 +71,7 @@
 2. **三态授权匹配（对齐 GCB `PolicyEngine` 安全模型）**：
    * **精确命中**：目标目录等于 `WorkspaceRegistry` 中某条已授权工作区 $\rightarrow$ 直接复用该 `workspaceId`。
    * **命中已授权父目录（对标 `geminidock` `resolve-mount`）**：例如用户预先在 GCB 授权了顶层代码目录 `D:\projects`（标记 `allowSubdirectoryDispatch: true`），当 Cursor 传入 `D:\projects\foo-service` 时，`gcb-host` 自动派生一个**作用域严格收窄至 `D:\projects\foo-service`** 的子工作区绑定（`scope = scoped_child`），确保网页端 Gemini 只能读写 `foo-service` 内部，绝不能越权访问同级兄弟目录 `D:\projects\bar-secret`。
-   * **未授权拦截**：若目标目录不在任何已授权路径下，返回结构化错误 `WORKSPACE_NOT_AUTHORIZED`，并附带可执行的一键授权命令（`gcb-setup authorize-dir "<path>"`）及 GCB 工作台授权提示。
+   * **按需弹窗授权与未授权拦截**：若目标目录不在任何已授权路径下，`gcb-host` 自动弹出系统原生确认框（Windows `MessageBoxW` / macOS `osascript` / Linux `zenity` / `kdialog`）询问是否将该目录加入授权工作区；用户确认后即时落盘 `workspaces.json`（默认开启 `allowSubdirectoryDispatch: true`）并继续执行当次任务，仅在用户拒绝或无头禁用（`GCB_AUTO_PROMPT_AUTHORIZE=0`）时返回 `WORKSPACE_NOT_AUTHORIZED`。
 
 ### 2.3 端到端 Per-Tab / Per-Conv 工作区强隔离（杜绝串台）
 
