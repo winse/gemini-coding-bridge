@@ -37,6 +37,7 @@ cargo build --release --bin gcb-host --bin gcb-setup
    - **卡片 1 · Native Host 与 Chrome 扩展绑定**：点击 **粘贴剪贴板** 填入 32 位扩展 ID，点击 **一键绑定并初始化 Host**，自动完成二进制同步部署、写入 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
    - **卡片 2 · GCB Dock 外部 Agent 协同与多账号 Chrome**：勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），可选填入多账号专属 Chrome 数据目录（`--user-data-dir`）与 Profile 子目录名，点击 **一键写入 / 更新外部 Agent Dock 配置**。
    - **卡片 3 · 已授权本地项目目录管理**：可视化查看所有已授权目录、添加工程或顶层父目录、一键切换「子目录自动收窄派发」或撤销授权（未提前添加的目录在首次派活时也会自动弹窗确认加入）。
+   - **卡片 4 · 浏览器后台常驻与防休眠节流**：一键复制 `chrome://settings/performance` 或 `edge://settings/system` 与 `gemini.google.com` 白名单域名，关闭节能/效率模式，防止切后台时流式生成被浏览器冻结。
 4. 回到浏览器扩展 **初始化与配置页（`setup.html`）** 或侧边栏 **设置**，还可按需微调 **第一次会话（Round 1）启动注入内容**（技术栈/2层目录树、Git 分支状态、`AGENTS.md`/`GEMINI.md`/`CLAUDE.md` 项目规范、本地 MCP 工具摘要）、默认执行权限档位以及 Dock 后台并发标签页数。
 
 ## 4. 命令行自注册与诊断（CLI / Inno Setup）
