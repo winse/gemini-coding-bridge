@@ -604,7 +604,47 @@ fn backup_and_write_file(target: &Path, content: &str, dry_run: bool) -> HostRes
     Ok(backup_path)
 }
 
-fn merge_json_mcp_server(existing_raw: Option<&str>, host_exe: &Path) -> HostResult<String> {
+#[derive(Debug, Clone, Default)]
+pub struct AgentChromeEnvOptions {
+    pub chrome_user_data_dir: Option<String>,
+    pub chrome_profile_directory: Option<String>,
+    pub chrome_bin: Option<String>,
+}
+
+fn build_mcp_env_map(chrome_opts: &AgentChromeEnvOptions) -> serde_json::Map<String, Value> {
+    let mut env_map = serde_json::Map::new();
+    if let Some(ref d) = chrome_opts.chrome_user_data_dir {
+        if !d.trim().is_empty() {
+            env_map.insert(
+                "GCB_CHROME_USER_DATA_DIR".to_string(),
+                Value::String(d.trim().to_string()),
+            );
+        }
+    }
+    if let Some(ref p) = chrome_opts.chrome_profile_directory {
+        if !p.trim().is_empty() {
+            env_map.insert(
+                "GCB_CHROME_PROFILE_DIRECTORY".to_string(),
+                Value::String(p.trim().to_string()),
+            );
+        }
+    }
+    if let Some(ref b) = chrome_opts.chrome_bin {
+        if !b.trim().is_empty() {
+            env_map.insert(
+                "GCB_CHROME_BIN".to_string(),
+                Value::String(b.trim().to_string()),
+            );
+        }
+    }
+    env_map
+}
+
+fn merge_json_mcp_server(
+    existing_raw: Option<&str>,
+    host_exe: &Path,
+    chrome_opts: &AgentChromeEnvOptions,
+) -> HostResult<String> {
     let mut root: Value = match existing_raw {
         Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).map_err(|e| {
             HostError::invalid_protocol(format!("Existing MCP JSON config is malformed: {e}"))
@@ -621,38 +661,61 @@ fn merge_json_mcp_server(existing_raw: Option<&str>, host_exe: &Path) -> HostRes
     if !servers_entry.is_object() {
         *servers_entry = json!({});
     }
-    servers_entry.as_object_mut().unwrap().insert(
-        "gcb-dock".to_string(),
-        json!({
-            "command": host_exe.to_string_lossy(),
-            "args": ["mcp-stdio"]
-        }),
-    );
+    let env_map = build_mcp_env_map(chrome_opts);
+    let mut entry_obj = json!({
+        "command": host_exe.to_string_lossy(),
+        "args": ["mcp-stdio"]
+    });
+    if !env_map.is_empty() {
+        entry_obj["env"] = Value::Object(env_map);
+    }
+    servers_entry
+        .as_object_mut()
+        .unwrap()
+        .insert("gcb-dock".to_string(), entry_obj);
     let formatted = serde_json::to_string_pretty(&root)
         .map_err(|e| HostError::invalid_protocol(format!("Serialize MCP JSON failed: {e}")))?;
     Ok(format!("{formatted}\n"))
 }
 
-fn merge_codex_toml_mcp_server(existing_raw: Option<&str>, host_exe: &Path) -> String {
-    let escaped_exe = host_exe
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let block = format!(
+fn escape_toml_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn merge_codex_toml_mcp_server(
+    existing_raw: Option<&str>,
+    host_exe: &Path,
+    chrome_opts: &AgentChromeEnvOptions,
+) -> String {
+    let escaped_exe = escape_toml_str(&host_exe.to_string_lossy());
+    let mut block = format!(
         "[mcp_servers.gcb-dock]\ncommand = \"{escaped_exe}\"\nargs = [\"mcp-stdio\"]\n"
     );
+    let env_map = build_mcp_env_map(chrome_opts);
+    if !env_map.is_empty() {
+        block.push_str("\n[mcp_servers.gcb-dock.env]\n");
+        for (k, v) in env_map {
+            if let Some(vs) = v.as_str() {
+                block.push_str(&format!("{k} = \"{}\"\n", escape_toml_str(vs)));
+            }
+        }
+    }
 
     let Some(raw) = existing_raw.filter(|s| !s.trim().is_empty()) else {
         return block;
     };
 
-    // Strip any previous `[mcp_servers.gcb-dock]` or `[mcp_servers."gcb-dock"]` section cleanly while preserving other sections.
+    // Strip any previous `[mcp_servers.gcb-dock]` / `[mcp_servers.gcb-dock.env]` section cleanly while preserving other sections.
     let mut kept_lines: Vec<&str> = Vec::new();
     let mut skipping = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if trimmed == "[mcp_servers.gcb-dock]" || trimmed == "[mcp_servers.\"gcb-dock\"]" {
+            if trimmed == "[mcp_servers.gcb-dock]"
+                || trimmed == "[mcp_servers.\"gcb-dock\"]"
+                || trimmed == "[mcp_servers.gcb-dock.env]"
+                || trimmed == "[mcp_servers.\"gcb-dock\".env]"
+            {
                 skipping = true;
                 continue;
             } else {
@@ -677,6 +740,24 @@ pub fn run_install_agent(
     explicit_host_exe: Option<&Path>,
     home_override: Option<&Path>,
     dry_run: bool,
+) -> HostResult<InstallAgentReport> {
+    run_install_agent_with_chrome_opts(
+        target_selector,
+        install_dir,
+        explicit_host_exe,
+        home_override,
+        dry_run,
+        &AgentChromeEnvOptions::default(),
+    )
+}
+
+pub fn run_install_agent_with_chrome_opts(
+    target_selector: &str,
+    install_dir: &Path,
+    explicit_host_exe: Option<&Path>,
+    home_override: Option<&Path>,
+    dry_run: bool,
+    chrome_opts: &AgentChromeEnvOptions,
 ) -> HostResult<InstallAgentReport> {
     let home = resolve_user_home_dir(home_override)?;
     let host_exe = explicit_host_exe
@@ -718,7 +799,7 @@ pub fn run_install_agent(
             "antigravity" => {
                 let cfg_path = home.join(".gemini").join("config").join("mcp_config.json");
                 let existing = fs::read_to_string(&cfg_path).ok();
-                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe)?;
+                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe, chrome_opts)?;
                 let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
                 results.push(InstallAgentItemResult {
                     agent: "antigravity".to_string(),
@@ -732,7 +813,7 @@ pub fn run_install_agent(
             "cursor" => {
                 let cfg_path = home.join(".cursor").join("mcp.json");
                 let existing = fs::read_to_string(&cfg_path).ok();
-                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe)?;
+                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe, chrome_opts)?;
                 let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
                 results.push(InstallAgentItemResult {
                     agent: "cursor".to_string(),
@@ -746,7 +827,7 @@ pub fn run_install_agent(
             "codex" => {
                 let cfg_path = home.join(".codex").join("config.toml");
                 let existing = fs::read_to_string(&cfg_path).ok();
-                let merged = merge_codex_toml_mcp_server(existing.as_deref(), &host_exe);
+                let merged = merge_codex_toml_mcp_server(existing.as_deref(), &host_exe, chrome_opts);
                 let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
                 results.push(InstallAgentItemResult {
                     agent: "codex".to_string(),
@@ -760,7 +841,7 @@ pub fn run_install_agent(
             "claude" => {
                 let cfg_path = home.join(".claude.json");
                 let existing = fs::read_to_string(&cfg_path).ok();
-                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe)?;
+                let merged = merge_json_mcp_server(existing.as_deref(), &host_exe, chrome_opts)?;
                 let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
                 let cli_cmd = format!(
                     "claude mcp add --transport stdio gcb-dock -- \"{}\" mcp-stdio",
@@ -938,6 +1019,7 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let mut dry_run = false;
     let mut allow_subdirs = false;
     let mut dir_arg: Option<String> = None;
+    let mut chrome_opts = AgentChromeEnvOptions::default();
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 2;
@@ -961,6 +1043,18 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
             }
             "--dir" if i + 1 < args.len() => {
                 dir_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--chrome-user-data-dir" | "--chrome-data-dir" if i + 1 < args.len() => {
+                chrome_opts.chrome_user_data_dir = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--chrome-profile" | "--chrome-profile-directory" if i + 1 < args.len() => {
+                chrome_opts.chrome_profile_directory = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--chrome-bin" if i + 1 < args.len() => {
+                chrome_opts.chrome_bin = Some(args[i + 1].clone());
                 i += 2;
             }
             "--dry-run" => {
@@ -988,12 +1082,13 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     match sub {
         "install-agent" => {
             let target = positional.first().map(String::as_str).unwrap_or("all");
-            match run_install_agent(
+            match run_install_agent_with_chrome_opts(
                 target,
                 &install_dir,
                 host_exe.as_deref(),
                 home_dir.as_deref(),
                 dry_run,
+                &chrome_opts,
             ) {
                 Ok(report) => {
                     println!(

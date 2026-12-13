@@ -1217,10 +1217,33 @@ export default defineBackground({
       await broadcastDashboardState();
     }
 
+    let autoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastAutoReconnectAttemptMs = 0;
+
+    function ensureHostConnectedInBackground(): void {
+      if (hostConnected || transport.isConnected) return;
+      const now = Date.now();
+      if (now - lastAutoReconnectAttemptMs < 1500) return;
+      lastAutoReconnectAttemptMs = now;
+      void loadPreferences()
+        .then((prefs) => {
+          if (prefs.dockEnabled !== false && !hostConnected) {
+            return refreshHostConnection();
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
+    }
+
     hostClient.onDisconnect((reason) => {
       hostConnected = false;
       hostError = reason;
       void broadcastDashboardState();
+      if (autoReconnectTimer) clearTimeout(autoReconnectTimer);
+      autoReconnectTimer = setTimeout(() => {
+        autoReconnectTimer = null;
+        ensureHostConnectedInBackground();
+      }, 2000);
     });
 
     sessionManager.setGlobalUiConnected(false);
@@ -1762,6 +1785,7 @@ export default defineBackground({
         if (!senderPlatform || !isTrustedModelTabSender(sender)) {
           return false;
         }
+        ensureHostConnectedInBackground();
         const msg = raw as ContentToBackgroundMessage;
         const tabId = sender.tab.id;
         const workerTarget = workerAdaptersByTabId.get(tabId);

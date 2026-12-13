@@ -402,3 +402,112 @@ async fn dock_dispatch_with_use_worktree_isolates_main_working_tree() {
     worker.abort();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn unauthorized_workspace_triggers_on_demand_popup_and_persists_authorization() {
+    let data_dir = tempdir().unwrap();
+    let fresh_repo = tempdir().unwrap();
+    fs::write(fresh_repo.path().join("hello.rs"), "pub const OK: bool = true;\n").unwrap();
+
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let ctx = LoopbackClientContext {
+        client_name: Some("cursor".to_string()),
+        ..Default::default()
+    };
+
+    // 1. User clicks "Deny" on native popup -> returns WORKSPACE_NOT_AUTHORIZED cleanly
+    std::env::set_var("GCB_TEST_AUTO_AUTHORIZE_DECISION", "deny");
+    let denied = server
+        .execute_loopback_mcp_tool_with_context(
+            &ctx,
+            "project_info",
+            &json!({ "workspace_dir": fresh_repo.path().to_string_lossy() }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        denied.message.contains("WORKSPACE_NOT_AUTHORIZED"),
+        "expected WORKSPACE_NOT_AUTHORIZED when popup denied, got: {}",
+        denied.message
+    );
+
+    // 2. User clicks "Allow" on native popup -> automatically registers workspace (with allowSubdirectoryDispatch=true) and succeeds!
+    std::env::set_var("GCB_TEST_AUTO_AUTHORIZE_DECISION", "allow");
+    let approved = server
+        .execute_loopback_mcp_tool_with_context(
+            &ctx,
+            "project_info",
+            &json!({ "workspace_dir": fresh_repo.path().to_string_lossy() }),
+        )
+        .await
+        .expect("on-demand popup approval should register workspace and proceed");
+    assert!(approved["topEntries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "hello.rs" || e == "hello.rs"));
+
+    // 3. Subsequent calls (even on a subdirectory) succeed immediately WITHOUT prompting again!
+    std::env::set_var("GCB_TEST_AUTO_AUTHORIZE_DECISION", "deny");
+    let sub_dir = fresh_repo.path().join("sub_crate");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("sub.rs"), "pub fn sub_fn() {}\n").unwrap();
+
+    let sub_res = server
+        .execute_loopback_mcp_tool_with_context(
+            &ctx,
+            "search",
+            &json!({
+                "workspace_dir": sub_dir.to_string_lossy(),
+                "query": "sub_fn"
+            }),
+        )
+        .await
+        .expect("persisted on-demand authorization should cover subdirectories without re-prompting");
+    assert_eq!(sub_res["matches"].as_array().unwrap().len(), 1);
+
+    std::env::remove_var("GCB_TEST_AUTO_AUTHORIZE_DECISION");
+    server.shutdown().await;
+}
+
+#[test]
+fn install_agent_writes_multi_account_chrome_env_into_json_and_codex_toml() {
+    let home = tempdir().unwrap();
+    let install_dir = tempdir().unwrap();
+    let fake_exe = install_dir.path().join("gcb-host");
+    fs::write(&fake_exe, b"fake").unwrap();
+
+    let chrome_opts = gcb_host::setup::AgentChromeEnvOptions {
+        chrome_user_data_dir: Some("D:\\chrome-profiles\\gemini-pro-2".to_string()),
+        chrome_profile_directory: Some("Profile 2".to_string()),
+        chrome_bin: None,
+    };
+
+    let report = gcb_host::setup::run_install_agent_with_chrome_opts(
+        "all",
+        install_dir.path(),
+        Some(&fake_exe),
+        Some(home.path()),
+        false,
+        &chrome_opts,
+    )
+    .unwrap();
+    assert!(report.ok);
+
+    let cursor_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(home.path().join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        cursor_cfg["mcpServers"]["gcb-dock"]["env"]["GCB_CHROME_USER_DATA_DIR"],
+        "D:\\chrome-profiles\\gemini-pro-2"
+    );
+    assert_eq!(
+        cursor_cfg["mcpServers"]["gcb-dock"]["env"]["GCB_CHROME_PROFILE_DIRECTORY"],
+        "Profile 2"
+    );
+
+    let codex_toml = fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
+    assert!(codex_toml.contains("[mcp_servers.gcb-dock.env]"));
+    assert!(codex_toml.contains("GCB_CHROME_USER_DATA_DIR = \"D:\\\\chrome-profiles\\\\gemini-pro-2\""));
+    assert!(codex_toml.contains("GCB_CHROME_PROFILE_DIRECTORY = \"Profile 2\""));
+}

@@ -5,7 +5,11 @@ description: Dispatch independent coding, testing, web-grounded research, or lon
 
 # GCB Dock (`gcb-dock`) — External Subagent Orchestration Skill
 
-Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gcb_cancel`) to offload self-contained engineering or research tasks to a live Chrome background tab running **Gemini Web** or **Google AI Studio** connected to **Gemini Coding Bridge (`gcb-host`)**.
+Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gcb_cancel`) to offload self-contained engineering or research tasks to a Chrome background tab running **Gemini Web** or **Google AI Studio** connected to **Gemini Coding Bridge (`gcb-host`)**.
+
+> **Zero Pre-Launch / Pre-Authorization Burden**:
+> - If Chrome or `gcb-host` is not open yet, `gcb-host mcp-stdio` automatically launches Chrome on `https://gemini.google.com/app` (or AI Studio, honoring `GCB_CHROME_USER_DATA_DIR` / `GCB_CHROME_PROFILE_DIRECTORY` for multi-account setups) and waits for the Loopback daemon to connect.
+> - If `workspace_dir` has not been authorized yet, `gcb-host` automatically pops up a native OS confirmation dialog so the user can approve and add the project folder on the spot.
 
 > **Anti-Recursion Guard**: This skill MUST reside in `~/.agents/skills/gcb-dock/SKILL.md` (never in `~/.gemini/config/skills/`). If you are already running inside a GCB browser worker tab executing a `.gcb-task/<task_id>/brief.md` mailbox task, do **NOT** call `gcb_dispatch` recursively—execute the brief directly with your local GCB tools and finish `result.md` with `DONE`.
 
@@ -15,7 +19,7 @@ Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gc
    - Example (Windows): `"workspace_dir": "D:\\projects\\my-service"`
    - Example (macOS / Linux): `"workspace_dir": "/Users/alice/work/my-service"`
 2. Never pass `$HOME`, `%USERPROFILE%`, `/`, `C:\`, or temporary directories as `workspace_dir` (`gcb-host` rejects degenerate roots with `WORKSPACE_REQUIRED`).
-3. If `gcb_dispatch` returns `WORKSPACE_NOT_AUTHORIZED`, instruct the user to authorize the folder once via:
+3. If `gcb_dispatch` returns `WORKSPACE_NOT_AUTHORIZED` (e.g. user clicked Reject on the authorization popup or is in a headless environment), instruct the user to approve the popup or run:
    ```bash
    gcb-setup authorize-dir "<project_path>" --allow-subdirectories
    ```
