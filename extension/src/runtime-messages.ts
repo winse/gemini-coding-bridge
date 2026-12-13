@@ -16,7 +16,7 @@ import {
 } from './adapter/common/types';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import type { FileLockDecisionAction } from './agent/file-lock';
-import { HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
+import { DockAgentConfigSnapshot, HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
 import { SessionThreadSummary } from './storage/history-sync';
 import { TaskCheckpoint } from './storage/indexeddb';
 import {
@@ -218,6 +218,7 @@ export interface BridgeDashboardState {
   hostInfo: HostHelloInfo | null;
   outputFilter?: OutputFilterSnapshot | null;
   workspaces: WorkspaceSummary[];
+  dockAgentStatus?: DockAgentConfigSnapshot | null;
   /** Multi-folder project definitions reconciled with currently authorized workspaces. */
   projects?: LocalProjectRecord[];
   preferences: BridgePreferences;
@@ -298,7 +299,9 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
   | { channel: 'gcb:ui-action'; action: 'openUsagePage' }
-  | { channel: 'gcb:ui-action'; action: 'pickWorkspace' }
+  | { channel: 'gcb:ui-action'; action: 'pickWorkspace'; allowSubdirectoryDispatch?: boolean }
+  | { channel: 'gcb:ui-action'; action: 'updateWorkspaceOptions'; workspaceId: string; allowSubdirectoryDispatch: boolean }
+  | { channel: 'gcb:ui-action'; action: 'installDockAgent'; target: string; chromeUserDataDir?: string; chromeProfileDirectory?: string; dryRun?: boolean }
   | { channel: 'gcb:ui-action'; action: 'pickFolderOnly' }
   | { channel: 'gcb:ui-action'; action: 'cancelUncommittedFolders'; workspaceIds: string[] }
   | {
@@ -362,6 +365,12 @@ export type SidePanelActionPayload =
         dockDefaultPlatform?: WebModelPlatform;
         dockMaxConcurrentSlots?: number;
         dockAutoApproveSafeEdits?: boolean;
+        compactNativePageHistory?: boolean;
+        largePayloadAsAttachment?: boolean;
+        bootstrapIncludeTree?: boolean;
+        bootstrapIncludeGitStatus?: boolean;
+        bootstrapIncludeProjectInstructions?: boolean;
+        bootstrapIncludeMcpTools?: boolean;
       };
     }
   | {
