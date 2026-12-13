@@ -68,6 +68,32 @@ pub struct BindReport {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LocalWorkspaceDetail {
+    pub workspace_id: String,
+    pub name: String,
+    pub root_path: String,
+    pub allow_subdirectory_dispatch: bool,
+    pub last_used_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DockAgentConfigSnapshot {
+    pub antigravity: bool,
+    pub cursor: bool,
+    pub codex: bool,
+    pub claude: bool,
+    pub skill_installed: bool,
+    pub skill_path: String,
+    pub chrome_user_data_dir: Option<String>,
+    pub chrome_profile_directory: Option<String>,
+    pub daemon_online: bool,
+    pub daemon_port: Option<u16>,
+    pub extension_connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SetupSnapshot {
     pub install_dir: String,
     pub manifest_path: String,
@@ -75,6 +101,8 @@ pub struct SetupSnapshot {
     pub host_exe_path: Option<String>,
     pub doctor: DoctorReport,
     pub workspaces: Vec<WorkspacePublicSummary>,
+    pub workspace_details: Vec<LocalWorkspaceDetail>,
+    pub dock_status: DockAgentConfigSnapshot,
 }
 
 /// Enforces strict 32-character lowercase Chrome Extension ID `[a-p]{32}`; forbids wildcards (SPEC 4.2).
@@ -252,9 +280,25 @@ pub fn inspect_setup_snapshot(install_dir: &Path, data_dir: &Path) -> SetupSnaps
     }
 
     let doctor = run_setup_doctor(install_dir, data_dir);
-    let workspaces = WorkspaceRegistry::load(data_dir)
-        .map(|w| w.list_active())
-        .unwrap_or_default();
+    let (workspaces, workspace_details) = match WorkspaceRegistry::load(data_dir) {
+        Ok(reg) => {
+            let summaries = reg.list_active();
+            let details = reg
+                .list_active_records()
+                .into_iter()
+                .map(|r| LocalWorkspaceDetail {
+                    workspace_id: r.workspace_id,
+                    name: r.name,
+                    root_path: r.root_path.to_string_lossy().into_owned(),
+                    allow_subdirectory_dispatch: r.allow_subdirectory_dispatch,
+                    last_used_at_ms: r.last_used_at_ms,
+                })
+                .collect();
+            (summaries, details)
+        }
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+    let dock_status = inspect_dock_agent_status(None);
 
     SetupSnapshot {
         install_dir: install_dir.to_string_lossy().to_string(),
@@ -263,6 +307,8 @@ pub fn inspect_setup_snapshot(install_dir: &Path, data_dir: &Path) -> SetupSnaps
         host_exe_path,
         doctor,
         workspaces,
+        workspace_details,
+        dock_status,
     }
 }
 
@@ -771,17 +817,32 @@ pub fn run_install_agent_with_chrome_opts(
         })?;
 
     let selector = target_selector.trim().to_ascii_lowercase();
-    let targets: Vec<&str> = match selector.as_str() {
-        "" | "all" => vec!["antigravity", "cursor", "codex", "claude"],
-        "antigravity" => vec!["antigravity"],
-        "cursor" => vec!["cursor"],
-        "codex" => vec!["codex"],
-        "claude" | "claude-code" => vec!["claude"],
-        other => {
-            return Err(HostError::invalid_args(format!(
-                "Unknown agent target '{other}'; expected antigravity | cursor | codex | claude | all"
-            )))
+    let targets: Vec<&str> = if selector.is_empty() || selector == "all" {
+        vec!["antigravity", "cursor", "codex", "claude"]
+    } else {
+        let mut parsed: Vec<&str> = Vec::new();
+        for part in selector.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = match part {
+                "antigravity" => "antigravity",
+                "cursor" => "cursor",
+                "codex" => "codex",
+                "claude" | "claude-code" => "claude",
+                other => {
+                    return Err(HostError::invalid_args(format!(
+                        "Unknown agent target '{other}'; expected antigravity | cursor | codex | claude | all"
+                    )))
+                }
+            };
+            if !parsed.contains(&norm) {
+                parsed.push(norm);
+            }
         }
+        if parsed.is_empty() {
+            return Err(HostError::invalid_args(
+                "At least one external agent target must be selected",
+            ));
+        }
+        parsed
     };
 
     // Anti-recursion rule (V8 §5.3): ALWAYS install SKILL.md into `~/.agents/skills/gcb-dock/SKILL.md`,
@@ -922,6 +983,78 @@ pub fn run_resolve_workspace_cli(data_dir: &Path, dir: &str) -> HostResult<Value
             "errorCode": err.code_str(),
             "message": err.to_string()
         })),
+    }
+}
+
+
+pub fn inspect_dock_agent_status(home_override: Option<&Path>) -> DockAgentConfigSnapshot {
+    let Ok(home) = resolve_user_home_dir(home_override) else {
+        return DockAgentConfigSnapshot::default();
+    };
+    let skill_path = home
+        .join(".agents")
+        .join("skills")
+        .join("gcb-dock")
+        .join("SKILL.md");
+
+    let mut chrome_user_data_dir: Option<String> = None;
+    let mut chrome_profile_directory: Option<String> = None;
+
+    let mut check_json_cfg = |p: PathBuf| -> bool {
+        let Some(val) = fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        else {
+            return false;
+        };
+        let Some(entry) = val.pointer("/mcpServers/gcb-dock") else {
+            return false;
+        };
+        if chrome_user_data_dir.is_none() {
+            chrome_user_data_dir = entry
+                .pointer("/env/GCB_CHROME_USER_DATA_DIR")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty());
+        }
+        if chrome_profile_directory.is_none() {
+            chrome_profile_directory = entry
+                .pointer("/env/GCB_CHROME_PROFILE_DIRECTORY")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty());
+        }
+        true
+    };
+
+    let antigravity = check_json_cfg(home.join(".gemini").join("config").join("mcp_config.json"));
+    let cursor = check_json_cfg(home.join(".cursor").join("mcp.json"));
+    let claude = check_json_cfg(home.join(".claude.json"));
+    let codex = fs::read_to_string(home.join(".codex").join("config.toml"))
+        .map(|s| s.contains("[mcp_servers.gcb-dock]") || s.contains("[mcp_servers.\"gcb-dock\"]"))
+        .unwrap_or(false);
+
+    let (daemon_online, daemon_port, extension_connected) =
+        match crate::mcp_server::daemon_state::read_daemon_record() {
+            Ok(rec) => {
+                let reachable = crate::mcp_server::browser_launcher::is_daemon_port_reachable(&rec);
+                (reachable, Some(rec.port), rec.extension_connected)
+            }
+            Err(_) => (false, None, false),
+        };
+
+    DockAgentConfigSnapshot {
+        antigravity,
+        cursor,
+        codex,
+        claude,
+        skill_installed: skill_path.is_file(),
+        skill_path: skill_path.to_string_lossy().into_owned(),
+        chrome_user_data_dir,
+        chrome_profile_directory,
+        daemon_online,
+        daemon_port,
+        extension_connected,
     }
 }
 
