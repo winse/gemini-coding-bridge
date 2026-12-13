@@ -361,6 +361,43 @@ impl WorkspaceRegistry {
         items
     }
 
+    /// Local-only full active workspace records (including exact `root_path`) for desktop `gcb-setup` UI.
+    pub fn list_active_records(&self) -> Vec<WorkspaceRecord> {
+        let mut items: Vec<WorkspaceRecord> = self
+            .records
+            .values()
+            .filter(|r| !r.revoked && !r.ephemeral && r.allow_send_to_gemini)
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| b.last_used_at_ms.cmp(&a.last_used_at_ms));
+        items
+    }
+
+    pub fn update_workspace_options(
+        &mut self,
+        workspace_id: &str,
+        allow_subdirectory_dispatch: Option<bool>,
+    ) -> HostResult<WorkspacePublicSummary> {
+        let _ = self.reload_from_disk();
+        let rec = self.records.get_mut(workspace_id).ok_or_else(|| {
+            HostError::permission_denied(format!("Unknown workspaceId '{workspace_id}'"))
+        })?;
+        if rec.revoked {
+            return Err(HostError::permission_denied(format!(
+                "Workspace '{workspace_id}' authorization has been revoked"
+            )));
+        }
+        if let Some(flag) = allow_subdirectory_dispatch {
+            rec.allow_subdirectory_dispatch = flag;
+        }
+        rec.last_used_at_ms = now_ms();
+        let summary = WorkspacePublicSummary::from(&*rec);
+        if !rec.ephemeral {
+            self.save()?;
+        }
+        Ok(summary)
+    }
+
     pub fn revoke(&mut self, workspace_id: &str) -> HostResult<bool> {
         let _ = self.reload_from_disk();
         if let Some(rec) = self.records.get_mut(workspace_id) {
