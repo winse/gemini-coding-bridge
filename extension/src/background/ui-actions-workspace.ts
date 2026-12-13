@@ -447,7 +447,9 @@ export async function handleWorkspaceAndSystemUiAction(
                 return true;
               }
               case 'pickWorkspace': {
-                const ws = await hostClient.pickWorkspace(true);
+                const ws = await hostClient.pickWorkspace(true, {
+                  allowSubdirectoryDispatch: msg.allowSubdirectoryDispatch,
+                });
                 pendingDraftWorkspaceIds.delete(ws.workspaceId);
                 env.workspaces = await hostClient.listWorkspaces();
                 await syncProjectsWithWorkspaces();
@@ -755,6 +757,30 @@ export async function handleWorkspaceAndSystemUiAction(
                 const state = await stateFor(target ?? undefined);
                 await broadcastDashboardState();
                 sendResponse({ ok: true, state });
+                return true;
+              }
+              case 'updateWorkspaceOptions': {
+                await hostClient.updateWorkspaceOptions({
+                  workspaceId: msg.workspaceId,
+                  allowSubdirectoryDispatch: msg.allowSubdirectoryDispatch,
+                });
+                env.workspaces = await hostClient.listWorkspaces();
+                const state = await stateFor();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, state });
+                return true;
+              }
+              case 'installDockAgent': {
+                const res = await hostClient.installDockAgent({
+                  target: msg.target,
+                  dryRun: msg.dryRun,
+                  chromeUserDataDir: msg.chromeUserDataDir,
+                  chromeProfileDirectory: msg.chromeProfileDirectory,
+                });
+                env.dockAgentStatus = res.dockStatus;
+                const state = await stateFor();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, report: res.report, dockStatus: res.dockStatus, state });
                 return true;
               }
               case 'revokeWorkspace': {

@@ -3,6 +3,7 @@ import { MultiTaskSessionManager, TabSessionSlot } from '../agent/session-manage
 import { GeminiUsageService } from './gemini-usage-service';
 import { McpCatalogRegistry, McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
 import {
+  DockAgentConfigSnapshot,
   HostHelloInfo,
   NativeHostClient,
   OutputFilterSnapshot,
@@ -38,6 +39,7 @@ export interface BackgroundActionEnv {
   hostInfo: HostHelloInfo | null;
   outputFilter: OutputFilterSnapshot | null;
   workspaces: WorkspaceSummary[];
+  dockAgentStatus: DockAgentConfigSnapshot | null;
   projects: LocalProjectRecord[];
   mcpHub: McpHubSnapshot;
   mcpImportCandidates: McpImportCandidate[];
