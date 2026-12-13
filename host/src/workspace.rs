@@ -23,6 +23,12 @@ pub struct WorkspaceRecord {
     pub ephemeral: bool,
     #[serde(default)]
     pub parent_workspace_id: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub allow_subdirectory_dispatch: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -32,6 +38,7 @@ pub struct WorkspacePublicSummary {
     pub name: String,
     pub display_hint: String,
     pub allow_send_to_gemini: bool,
+    pub allow_subdirectory_dispatch: bool,
     pub last_used_at_ms: u64,
 }
 
@@ -53,6 +60,7 @@ impl From<&WorkspaceRecord> for WorkspacePublicSummary {
             name: rec.name.clone(),
             display_hint,
             allow_send_to_gemini: rec.allow_send_to_gemini,
+            allow_subdirectory_dispatch: rec.allow_subdirectory_dispatch,
             last_used_at_ms: rec.last_used_at_ms,
         }
     }
@@ -153,6 +161,15 @@ impl WorkspaceRegistry {
         selected_dir: &Path,
         allow_send_to_gemini: bool,
     ) -> HostResult<WorkspacePublicSummary> {
+        self.register_directory_with_options(selected_dir, allow_send_to_gemini, true)
+    }
+
+    pub fn register_directory_with_options(
+        &mut self,
+        selected_dir: &Path,
+        allow_send_to_gemini: bool,
+        allow_subdirectory_dispatch: bool,
+    ) -> HostResult<WorkspacePublicSummary> {
         let _ = self.reload_from_disk();
         let canonical = fs::canonicalize(selected_dir).map_err(|e| {
             HostError::invalid_path(format!("Selected directory does not exist or is inaccessible: {e}"))
@@ -176,6 +193,7 @@ impl WorkspaceRegistry {
         {
             existing.revoked = false;
             existing.allow_send_to_gemini = allow_send_to_gemini;
+            existing.allow_subdirectory_dispatch = allow_subdirectory_dispatch;
             existing.last_used_at_ms = now;
             let summary = WorkspacePublicSummary::from(&*existing);
             self.save()?;
@@ -198,11 +216,94 @@ impl WorkspaceRegistry {
             revoked: false,
             ephemeral: false,
             parent_workspace_id: None,
+            allow_subdirectory_dispatch,
         };
         let summary = WorkspacePublicSummary::from(&record);
         self.records.insert(workspace_id, record);
         self.save()?;
         Ok(summary)
+    }
+
+    /// Derives or reuses an in-memory scoped child workspace bounded strictly to `child_dir`
+    /// under an authorized parent workspace (`allow_subdirectory_dispatch == true`).
+    pub fn ensure_scoped_child_workspace(
+        &mut self,
+        parent_workspace_id: &str,
+        child_dir: &Path,
+    ) -> HostResult<WorkspacePublicSummary> {
+        let parent = self.get_authorized(parent_workspace_id)?.clone();
+        if !parent.allow_subdirectory_dispatch {
+            return Err(HostError::permission_denied(format!(
+                "Parent workspace '{}' does not allow subdirectory dispatch",
+                parent_workspace_id
+            )));
+        }
+        let canonical = fs::canonicalize(child_dir).map_err(|e| {
+            HostError::invalid_path(format!("Child workspace directory does not exist: {e}"))
+        })?;
+        let norm_parent = crate::workspace_resolver::normalize_existing_dir(&parent.root_path)
+            .map_err(|e| HostError::invalid_path(e.to_string()))?;
+        let norm_child = crate::workspace_resolver::normalize_existing_dir(&canonical)
+            .map_err(|e| HostError::invalid_path(e.to_string()))?;
+        if !crate::workspace_resolver::is_same_or_subpath(&norm_child, &norm_parent) {
+            return Err(HostError::permission_denied(format!(
+                "Child directory '{}' is outside authorized parent '{}'",
+                norm_child.display(),
+                norm_parent.display()
+            )));
+        }
+        if crate::workspace_resolver::paths_equal(&norm_child, &norm_parent) {
+            return Ok(WorkspacePublicSummary::from(&parent));
+        }
+
+        let now = now_ms();
+        if let Some(existing) = self.records.values_mut().find(|r| {
+            r.ephemeral
+                && !r.revoked
+                && r.parent_workspace_id.as_deref() == Some(parent_workspace_id)
+                && r.workspace_id.starts_with("ws_scoped_")
+                && r.root_path == canonical
+        }) {
+            existing.last_used_at_ms = now;
+            return Ok(WorkspacePublicSummary::from(&*existing));
+        }
+
+        let child_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("subproject")
+            .to_string();
+        let workspace_id = format!("ws_scoped_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let record = WorkspaceRecord {
+            workspace_id: workspace_id.clone(),
+            name: child_name,
+            root_path: canonical,
+            allow_send_to_gemini: parent.allow_send_to_gemini,
+            created_at_ms: now,
+            last_used_at_ms: now,
+            revoked: false,
+            ephemeral: true,
+            parent_workspace_id: Some(parent_workspace_id.to_string()),
+            allow_subdirectory_dispatch: true,
+        };
+        let summary = WorkspacePublicSummary::from(&record);
+        self.records.insert(workspace_id, record);
+        Ok(summary)
+    }
+
+    pub fn list_authorized_root_specs(&self) -> Vec<crate::workspace_resolver::AuthorizedRootSpec> {
+        let mut specs: Vec<crate::workspace_resolver::AuthorizedRootSpec> = self
+            .records
+            .values()
+            .filter(|r| !r.revoked && !r.ephemeral && r.allow_send_to_gemini)
+            .map(|r| crate::workspace_resolver::AuthorizedRootSpec {
+                workspace_id: r.workspace_id.clone(),
+                root_path: r.root_path.clone(),
+                allow_subdirectory_dispatch: r.allow_subdirectory_dispatch,
+            })
+            .collect();
+        specs.sort_by(|a, b| a.workspace_id.cmp(&b.workspace_id));
+        specs
     }
 
     /// Registers an in-memory ephemeral Git worktree workspace derived from an authorized parent workspace.
@@ -229,6 +330,7 @@ impl WorkspaceRegistry {
             revoked: false,
             ephemeral: true,
             parent_workspace_id: Some(parent_workspace_id.to_string()),
+            allow_subdirectory_dispatch: false,
         };
         let summary = WorkspacePublicSummary::from(&record);
         self.records.insert(workspace_id, record);
