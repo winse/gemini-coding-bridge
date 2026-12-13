@@ -163,7 +163,7 @@ jobs:
         if: runner.os != 'Windows'
         working-directory: host
         run: |
-          cargo build --release --bin gcb-host
+          cargo build --release --bin gcb-host --bin gcb-setup
           cargo test
 
       - name: Package Windows portable zip
@@ -190,7 +190,8 @@ jobs:
           NAME="gemini-coding-bridge-host-v${VER}-${{ matrix.target_name }}"
           mkdir -p "staging/${NAME}" release-assets
           cp host/target/release/gcb-host "staging/${NAME}/"
-          chmod +x "staging/${NAME}/gcb-host"
+          cp host/target/release/gcb-setup "staging/${NAME}/"
+          chmod +x "staging/${NAME}/gcb-host" "staging/${NAME}/gcb-setup"
           cp README.md "staging/${NAME}/"
           tar -C staging -czf "release-assets/${NAME}.tar.gz" "${NAME}"
 

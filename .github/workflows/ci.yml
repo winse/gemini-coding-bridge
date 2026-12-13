@@ -55,9 +55,9 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo build --release --bin gcb-host --bin gcb-setup
 
-      - name: Build release binary (Unix)
+      - name: Build release binaries (Unix)
         if: runner.os != 'Windows'
-        run: cargo build --release --bin gcb-host
+        run: cargo build --release --bin gcb-host --bin gcb-setup
 
       - name: Run unit, contract & integration tests
         run: cargo test
@@ -73,12 +73,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Unix binary
+      - name: Upload Unix binaries
         if: runner.os != 'Windows'
         uses: actions/upload-artifact@v6
         with:
           name: gcb-host-${{ matrix.os }}
-          path: host/target/release/gcb-host
+          path: |
+            host/target/release/gcb-host
+            host/target/release/gcb-setup
           if-no-files-found: error
           retention-days: 14
 
