@@ -14,6 +14,7 @@ pub mod setup;
 pub mod snapshots;
 pub mod transport;
 pub mod workspace;
+pub mod workspace_prompt;
 pub mod workspace_resolver;
 pub mod worktree;
 

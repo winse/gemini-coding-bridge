@@ -2,6 +2,7 @@ use super::*;
 use crate::dock::coordinator::{RegisterDockTaskInput, DEFAULT_DOCK_TIMEOUT_SEC};
 use crate::dock::mailbox::TaskMailbox;
 use crate::mcp_server::LoopbackClientContext;
+use crate::workspace_prompt::prompt_authorize_workspace_on_demand;
 use crate::workspace_resolver::{
     resolve_workspace, verify_followup_workspace, WorkspaceAuthScope, WorkspaceCandidateInput,
     WorkspaceError,
@@ -89,14 +90,14 @@ impl HostServer {
                 // Let explicit V7 workspace ID/name selector run below if explicit_path_arg was not set
                 if explicit_path_arg.is_some() {
                     let (ws_id, eff_root, proj_name, _) =
-                        self.resolve_authorized_dock_workspace(explicit_path_arg, client_ctx)?;
+                        self.resolve_authorized_dock_workspace(explicit_path_arg, client_ctx).await?;
                     return self
                         .execute_local_mcp_fs_tool(&ws_id, eff_root, proj_name, tool_name, args)
                         .await;
                 }
             } else {
                 let (ws_id, eff_root, proj_name, _) =
-                    self.resolve_authorized_dock_workspace(explicit_path_arg, client_ctx)?;
+                    self.resolve_authorized_dock_workspace(explicit_path_arg, client_ctx).await?;
                 return self
                     .execute_local_mcp_fs_tool(&ws_id, eff_root, proj_name, tool_name, args)
                     .await;
@@ -218,7 +219,7 @@ impl HostServer {
         }
     }
 
-    fn resolve_authorized_dock_workspace(
+    async fn resolve_authorized_dock_workspace(
         &self,
         explicit_dir: Option<&str>,
         client_ctx: &LoopbackClientContext,
@@ -230,13 +231,56 @@ impl HostServer {
             .read()
             .unwrap()
             .list_authorized_root_specs();
-        let resolved = resolve_workspace(&WorkspaceCandidateInput {
+        let resolved = match resolve_workspace(&WorkspaceCandidateInput {
             explicit_dir,
             mcp_roots: &client_ctx.client_roots,
             client_cwd: client_ctx.client_cwd.as_deref(),
             authorized_specs: Some(&specs),
-        })
-        .map_err(Self::map_workspace_resolver_error)?;
+        }) {
+            Ok(ok) => ok,
+            Err(WorkspaceError::WorkspaceNotAuthorized {
+                requested,
+                authorized_roots,
+                authorize_cmd,
+            }) => {
+                // On-demand authorization popup: ask user once instead of failing upfront with manual CLI burden
+                let approved = prompt_authorize_workspace_on_demand(
+                    &requested,
+                    client_ctx.client_name.as_deref(),
+                )
+                .await?;
+                if approved {
+                    let _ = self
+                        .inner
+                        .workspaces
+                        .write()
+                        .unwrap()
+                        .register_directory_with_options(&requested, true, true)?;
+                    let refreshed_specs = self
+                        .inner
+                        .workspaces
+                        .read()
+                        .unwrap()
+                        .list_authorized_root_specs();
+                    resolve_workspace(&WorkspaceCandidateInput {
+                        explicit_dir,
+                        mcp_roots: &client_ctx.client_roots,
+                        client_cwd: client_ctx.client_cwd.as_deref(),
+                        authorized_specs: Some(&refreshed_specs),
+                    })
+                    .map_err(Self::map_workspace_resolver_error)?
+                } else {
+                    return Err(Self::map_workspace_resolver_error(
+                        WorkspaceError::WorkspaceNotAuthorized {
+                            requested,
+                            authorized_roots,
+                            authorize_cmd,
+                        },
+                    ));
+                }
+            }
+            Err(other) => return Err(Self::map_workspace_resolver_error(other)),
+        };
 
         let parent_ws_id = resolved.matched_workspace_id.ok_or_else(|| {
             HostError::permission_denied("WORKSPACE_NOT_AUTHORIZED: No matching authorized workspace")
@@ -337,7 +381,7 @@ impl HostServer {
             .filter(|s| !s.is_empty());
 
         let (base_ws_id, workspace_root, _proj_name, outside_roots) =
-            self.resolve_authorized_dock_workspace(explicit_dir, client_ctx)?;
+            self.resolve_authorized_dock_workspace(explicit_dir, client_ctx).await?;
 
         let target = args
             .get("target")
