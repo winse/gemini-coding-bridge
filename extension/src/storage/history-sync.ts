@@ -45,6 +45,14 @@ export interface SessionThreadSummary {
   isAutoSending?: boolean;
   /** True when a paused/failed conversation actively needs user intervention. */
   needsAttention?: boolean;
+  /** V8 Dock external caller agent badge (e.g. 'Antigravity', 'Cursor', 'Codex'). */
+  dockCallerAgent?: string;
+  /** V8 Dock bound workspace root path. */
+  dockWorkspaceRoot?: string;
+  /** V8 Dock task ID. */
+  dockTaskId?: string;
+  /** V8 Dock conversation ID. */
+  dockConvId?: string;
 }
 
 export interface ClassifiedDomUserTurn {
@@ -1246,6 +1254,10 @@ export function summarizeRecentSessions(
       ...(pendingOutbound ? { hasPendingOutbound: true } : {}),
       ...(autoSending ? { isAutoSending: true } : {}),
       ...(needsAttention ? { needsAttention: true } : {}),
+      ...(latest.dockCallerAgent ? { dockCallerAgent: latest.dockCallerAgent } : {}),
+      ...(latest.dockWorkspaceRoot ? { dockWorkspaceRoot: latest.dockWorkspaceRoot } : {}),
+      ...(latest.dockTaskId ? { dockTaskId: latest.dockTaskId } : {}),
+      ...(latest.dockConvId ? { dockConvId: latest.dockConvId } : {}),
     });
   }
 
