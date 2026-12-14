@@ -604,10 +604,6 @@ pub struct InstallAgentReport {
     pub host_exe_path: String,
     pub skill_path: String,
     pub skill_written: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lessons_dir: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub antigravity_lessons_plugin_dir: Option<String>,
     pub agents: Vec<InstallAgentItemResult>,
 }
 
@@ -858,11 +854,6 @@ pub fn run_install_agent_with_chrome_opts(
         .join("SKILL.md");
     let _ = backup_and_write_file(&skill_path, GCB_DOCK_SKILL_MARKDOWN, dry_run)?;
 
-    // Initialize canonical global Agent Lessons store (`~/.gcb/lessons/`) for cross-project reuse.
-    let lessons_dir = crate::lessons::resolve_lessons_dir(None, Some(&home))?;
-    let _ = crate::lessons::init_lessons_store(&lessons_dir, true, true, dry_run)?;
-    let mut antigravity_plugin_dir: Option<String> = None;
-
     let mut results = Vec::with_capacity(targets.len());
     for agent in targets {
         match agent {
@@ -871,19 +862,13 @@ pub fn run_install_agent_with_chrome_opts(
                 let existing = fs::read_to_string(&cfg_path).ok();
                 let merged = merge_json_mcp_server(existing.as_deref(), &host_exe, chrome_opts)?;
                 let bak = backup_and_write_file(&cfg_path, &merged, dry_run)?;
-                let mount = crate::lessons::mount_antigravity_lessons_plugin(&lessons_dir, &home, dry_run)?;
-                antigravity_plugin_dir = Some(mount.plugin_dir.clone());
                 results.push(InstallAgentItemResult {
                     agent: "antigravity".to_string(),
                     config_path: cfg_path.to_string_lossy().into_owned(),
                     backup_path: bak,
                     written: !dry_run,
                     dry_run,
-                    note: format!(
-                        "Merged gcb-dock -> `gcb-host mcp-stdio` into Antigravity mcp_config.json and mounted agent-lessons plugin ({}) -> {}",
-                        mount.plugin_dir,
-                        lessons_dir.display()
-                    ),
+                    note: "Merged gcb-dock -> `gcb-host mcp-stdio` into Antigravity mcp_config.json".to_string(),
                 });
             }
             "cursor" => {
@@ -942,8 +927,6 @@ pub fn run_install_agent_with_chrome_opts(
         host_exe_path: host_exe.to_string_lossy().into_owned(),
         skill_path: skill_path.to_string_lossy().into_owned(),
         skill_written: !dry_run,
-        lessons_dir: Some(lessons_dir.to_string_lossy().into_owned()),
-        antigravity_lessons_plugin_dir: antigravity_plugin_dir,
         agents: results,
     })
 }
@@ -1141,12 +1124,6 @@ pub fn run_doctor_agent(
             "installed": skill_path.is_file(),
             "antiRecursionClean": !forbidden_skill_path.exists()
         },
-        "lessons": {
-            "dir": home.join(".gcb").join("lessons").to_string_lossy(),
-            "agentsIndexExists": home.join(".gcb").join("lessons").join("AGENTS.md").is_file(),
-            "gitRepoExists": home.join(".gcb").join("lessons").join(".git").exists(),
-            "antigravityPluginMounted": home.join(".gemini").join("config").join("plugins").join("agent-lessons").join("plugin.json").is_file()
-        },
         "agentConfigs": {
             "antigravity": check_json_cfg(home.join(".gemini").join("config").join("mcp_config.json")),
             "cursor": check_json_cfg(home.join(".cursor").join("mcp.json")),
@@ -1162,7 +1139,7 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let sub = args.get(1)?.as_str();
     if !matches!(
         sub,
-        "install-agent" | "init-lessons" | "resolve-workspace" | "authorize-dir" | "doctor-agent"
+        "install-agent" | "resolve-workspace" | "authorize-dir" | "doctor-agent"
     ) {
         return None;
     }
@@ -1172,7 +1149,6 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let mut data_dir = default_dir;
     let mut host_exe: Option<PathBuf> = None;
     let mut home_dir: Option<PathBuf> = None;
-    let mut lessons_dir_arg: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut allow_subdirs = false;
     let mut dir_arg: Option<String> = None;
@@ -1196,10 +1172,6 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
             }
             "--home-dir" if i + 1 < args.len() => {
                 home_dir = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--lessons-dir" if i + 1 < args.len() => {
-                lessons_dir_arg = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--dir" if i + 1 < args.len() => {
@@ -1307,32 +1279,6 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
                     println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
                     Some(if ok { 0 } else { 2 })
-                }
-                Err(err) => {
-                    eprintln!("{err}");
-                    Some(1)
-                }
-            }
-        }
-        "init-lessons" => {
-            let res = (|| -> HostResult<Value> {
-                let home = resolve_user_home_dir(home_dir.as_deref())?;
-                let lessons_dir = crate::lessons::resolve_lessons_dir(
-                    lessons_dir_arg.as_deref(),
-                    Some(&home),
-                )?;
-                let store = crate::lessons::init_lessons_store(&lessons_dir, true, true, dry_run)?;
-                let plugin = crate::lessons::mount_antigravity_lessons_plugin(&lessons_dir, &home, dry_run)?;
-                Ok(json!({
-                    "ok": true,
-                    "store": store,
-                    "antigravityPlugin": plugin
-                }))
-            })();
-            match res {
-                Ok(val) => {
-                    println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-                    Some(0)
                 }
                 Err(err) => {
                     eprintln!("{err}");
