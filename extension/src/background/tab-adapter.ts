@@ -437,6 +437,46 @@ export async function resolveExistingConversationTabId(
   return bestTabId;
 }
 
+export type ResolveWorkerConversationTabParams = Pick<
+  ResolveExistingConversationTabParams,
+  'targetPlatform' | 'targetConvKey' | 'sessionTabId' | 'isWorkerTab' | 'getTab' | 'queryPlatformTabs'
+>;
+
+/**
+ * Finds a background worker tab (GCB Dock / subagent) that is already displaying
+ * `(targetPlatform, targetConvKey)`. Used so clicking such a session in the Workbench list
+ * switches to the live worker tab instead of opening a duplicate tab for the same URL.
+ * Never matches `conv:new` (blank new chats are not unique addresses).
+ */
+export async function resolveWorkerConversationTabId(
+  params: ResolveWorkerConversationTabParams,
+): Promise<number | null> {
+  const { targetPlatform, targetConvKey } = params;
+  if (!targetConvKey || targetConvKey === 'conv:new') {
+    return null;
+  }
+
+  if (typeof params.sessionTabId === 'number' && params.isWorkerTab(params.sessionTabId)) {
+    const hinted = await params.getTab(params.sessionTabId).catch(() => null);
+    if (
+      hinted &&
+      typeof hinted.id === 'number' &&
+      deriveTabConversationKey(targetPlatform, hinted) === targetConvKey
+    ) {
+      return hinted.id;
+    }
+  }
+
+  const queriedTabs = await params.queryPlatformTabs(targetPlatform).catch(() => []);
+  for (const tab of queriedTabs) {
+    if (typeof tab.id !== 'number' || !params.isWorkerTab(tab.id)) continue;
+    if (deriveTabConversationKey(targetPlatform, tab) === targetConvKey) {
+      return tab.id;
+    }
+  }
+  return null;
+}
+
 export function buildNewConversationTabCreateProperties(
   initialUrl: string,
   active: boolean,

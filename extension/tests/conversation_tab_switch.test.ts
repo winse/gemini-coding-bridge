@@ -8,6 +8,7 @@ import backgroundDef, {
   hasStartedTabConversation,
   isExternalTabConversation,
   resolveExistingConversationTabId,
+  resolveWorkerConversationTabId,
   TAB_GROUP_ID_NONE,
 } from '../entrypoints/background';
 import { WebModelPlatform } from '../src/storage/preferences';
@@ -989,7 +990,7 @@ describe('sidebar conversation switching and tab grouping', () => {
       expect(env.tabs.get(10)?.active).toBe(true);
     });
 
-    it('Case 4: openInNewTab=true always opens a fresh foreground tab even if the conversation is already open or current tab is blank', async () => {
+    it('Case 4: openInNewTab=true never duplicates an already-open conversation address; it switches to that tab instead', async () => {
       const env = createFakeChromeEnv([
         {
           id: 1,
@@ -1026,19 +1027,62 @@ describe('sidebar conversation switching and tab grouping', () => {
       );
 
       expect(resp.ok).toBe(true);
-      expect(resp.tabId).toBe(3);
-      expect(resp.openedNewTab).toBe(true);
+      expect(resp.tabId).toBe(2);
+      expect(resp.openedNewTab).toBe(false);
       expect(resp.switchedTab).toBe(true);
-      expect(env.tabsCreate).toHaveBeenCalledWith({
-        url: 'https://gemini.google.com/u/1/app/alpha123',
-        active: true,
-        windowId: 1,
-        index: 1,
-        openerTabId: 1,
-      });
-      expect(env.tabsGroup).not.toHaveBeenCalled();
+      expect(env.tabsCreate).not.toHaveBeenCalled();
+      expect(env.tabs.get(2)?.active).toBe(true);
       expect(env.tabs.get(1)?.url).toBe('https://gemini.google.com/u/1/app');
-      expect(env.tabs.get(2)?.url).toBe('https://gemini.google.com/u/1/app/alpha123');
+
+      // A conversation that is not open anywhere still opens a fresh foreground tab.
+      const fresh = await env.dispatchUiAction<{
+        ok: boolean;
+        tabId: number;
+        openedNewTab: boolean;
+      }>(
+        {
+          channel: 'gcb:ui-action',
+          action: 'switchConversation',
+          platform: 'gemini',
+          conversationKey: 'conv:beta456',
+          openInNewTab: true,
+        },
+        { tab: { id: 1, url: 'https://gemini.google.com/u/1/app' } as chrome.tabs.Tab },
+      );
+      expect(fresh.ok).toBe(true);
+      expect(fresh.openedNewTab).toBe(true);
+      expect(env.tabsCreate).toHaveBeenCalledTimes(1);
+      expect(env.tabsGroup).not.toHaveBeenCalled();
+    });
+
+    it('Case 5: resolveWorkerConversationTabId finds a background worker tab already showing the conversation', async () => {
+      const tabs = new Map<number, { id: number; url: string; windowId: number }>([
+        [7, { id: 7, url: 'https://gemini.google.com/app/2ad82e0229cf3e96', windowId: 1 }],
+        [8, { id: 8, url: 'https://gemini.google.com/app/2ad82e0229cf3e96', windowId: 1 }],
+        [9, { id: 9, url: 'https://gemini.google.com/app/other', windowId: 1 }],
+      ]);
+      const workerIds = new Set([8, 9]);
+      const deps = {
+        targetPlatform: 'gemini' as WebModelPlatform,
+        isWorkerTab: (id: number) => workerIds.has(id),
+        getTab: async (id: number) => (tabs.get(id) as chrome.tabs.Tab | undefined) ?? null,
+        queryPlatformTabs: async () => Array.from(tabs.values()) as chrome.tabs.Tab[],
+      };
+
+      expect(
+        await resolveWorkerConversationTabId({ ...deps, targetConvKey: 'conv:2ad82e0229cf3e96' }),
+      ).toBe(8);
+      expect(
+        await resolveWorkerConversationTabId({
+          ...deps,
+          targetConvKey: 'conv:2ad82e0229cf3e96',
+          sessionTabId: 8,
+        }),
+      ).toBe(8);
+      expect(
+        await resolveWorkerConversationTabId({ ...deps, targetConvKey: 'conv:missing' }),
+      ).toBeNull();
+      expect(await resolveWorkerConversationTabId({ ...deps, targetConvKey: 'conv:new' })).toBeNull();
     });
   });
 

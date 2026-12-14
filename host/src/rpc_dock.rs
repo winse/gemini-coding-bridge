@@ -1,5 +1,5 @@
 use super::*;
-use crate::dock::coordinator::{RegisterDockTaskInput, DEFAULT_DOCK_TIMEOUT_SEC};
+use crate::dock::coordinator::{normalize_dock_timeout_sec, RegisterDockTaskInput};
 use crate::dock::mailbox::TaskMailbox;
 use crate::mcp_server::LoopbackClientContext;
 use crate::workspace_prompt::prompt_authorize_workspace_on_demand;
@@ -414,12 +414,11 @@ impl HostServer {
             .get("use_worktree")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let timeout_sec = args
-            .get("timeout_sec")
-            .or_else(|| args.get("timeout"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_DOCK_TIMEOUT_SEC)
-            .clamp(5, 3600);
+        let timeout_sec = normalize_dock_timeout_sec(
+            args.get("timeout_sec")
+                .or_else(|| args.get("timeout"))
+                .and_then(|v| v.as_u64()),
+        );
         let auto_approve_safe_edits = args.get("auto_approve_safe_edits").and_then(|v| v.as_bool());
         let caller_agent = client_ctx
             .client_name
@@ -542,12 +541,11 @@ impl HostServer {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let timeout_sec = args
-            .get("timeout_sec")
-            .or_else(|| args.get("timeout"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(DEFAULT_DOCK_TIMEOUT_SEC)
-            .clamp(5, 3600);
+        let timeout_sec = normalize_dock_timeout_sec(
+            args.get("timeout_sec")
+                .or_else(|| args.get("timeout"))
+                .and_then(|v| v.as_u64()),
+        );
 
         let (task_id, _session_id, _ws_id, workspace_root, effective_root, _wt_path, prev_turn) =
             self.inner

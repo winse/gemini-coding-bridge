@@ -25,6 +25,7 @@ import {
   hasStartedTabConversation,
   ModelTabRef,
   resolveExistingConversationTabId,
+  resolveWorkerConversationTabId,
   sendTopFrameContentCmd,
 } from './tab-adapter';
 import { BackgroundActionEnv, UiActionInvocation } from './ui-action-env';
@@ -96,25 +97,50 @@ export async function handleConversationControlUiAction(
 
                 const forceNewTab = Boolean(msg.openInNewTab);
 
-                // 1. If the target conversation is already open in any non-worker browser tab, switch to it
-                // (unless the user explicitly requested opening in a brand-new tab).
-                const existingTabId = forceNewTab
-                  ? null
-                  : await resolveExistingConversationTabId({
-                      targetPlatform,
-                      targetConvKey,
-                      sessionTabId: msg.sessionTabId,
-                      callerWindowId: callerTabInfo?.windowId,
-                      isWorkerTab: (id) => workerAdaptersByTabId.has(id),
-                      getTab: (id) => chrome.tabs.get(id).catch(() => null),
-                      queryPlatformTabs: (platform) =>
-                        chrome.tabs.query({ url: getPlatformUrlPattern(platform) }).catch(() => []),
-                      findSlotTabIdByConversation: (platform, convKey) =>
-                        sessionManager.findSlotByConversation(platform, convKey)?.tabId ?? null,
-                      listTrackedSlotTabIds: () => sessionManager.getAllSlots().map((s) => s.tabId),
-                      isTabRunning: (id) => sessionManager.isTabRunning(id),
-                      getSlotPlatform: (id) => sessionManager.getSlot(id)?.platform ?? null,
+                // 1. One address = one tab: if the target conversation is already open in any browser
+                // tab, switch to it (even for "open in new tab"; only blank New Chat may duplicate).
+                const tabLookupDeps = {
+                  targetPlatform,
+                  targetConvKey,
+                  sessionTabId: msg.sessionTabId,
+                  isWorkerTab: (id: number) => workerAdaptersByTabId.has(id),
+                  getTab: (id: number) => chrome.tabs.get(id).catch(() => null),
+                  queryPlatformTabs: (platform: WebModelPlatform) =>
+                    chrome.tabs.query({ url: getPlatformUrlPattern(platform) }).catch(() => []),
+                };
+                const existingTabId =
+                  forceNewTab && targetConvKey === 'conv:new'
+                    ? null
+                    : await resolveExistingConversationTabId({
+                        ...tabLookupDeps,
+                        callerWindowId: callerTabInfo?.windowId,
+                        findSlotTabIdByConversation: (platform, convKey) =>
+                          sessionManager.findSlotByConversation(platform, convKey)?.tabId ?? null,
+                        listTrackedSlotTabIds: () => sessionManager.getAllSlots().map((s) => s.tabId),
+                        isTabRunning: (id) => sessionManager.isTabRunning(id),
+                        getSlotPlatform: (id) => sessionManager.getSlot(id)?.platform ?? null,
+                      });
+
+                // 1b. The conversation lives in a background worker tab (GCB Dock / subagent): just
+                // bring that tab to the front. Never open a duplicate tab for the same URL, and never
+                // bind a foreground session slot onto the worker's own runtime.
+                if (existingTabId === null) {
+                  const workerTabId = await resolveWorkerConversationTabId(tabLookupDeps);
+                  if (workerTabId !== null) {
+                    if (!senderHostTab || senderHostTab.tabId !== workerTabId) {
+                      await activateTabAndWindow(workerTabId);
+                    }
+                    const workerState = await stateFor(isEmbedded ? senderHostTab : callerTab);
+                    sendResponse({
+                      ok: true,
+                      tabId: workerTabId,
+                      openedNewTab: false,
+                      switchedTab: !callerTab || callerTab.tabId !== workerTabId,
+                      state: workerState,
                     });
+                    return true;
+                  }
+                }
 
                 let targetTabId: number;
                 let createdNewTab = false;
@@ -125,7 +151,7 @@ export async function handleConversationControlUiAction(
                 if (existingTabId !== null) {
                   targetTabId = existingTabId;
                   switchedToDifferentTab = !callerTab || callerTab.tabId !== targetTabId;
-                  if (isEmbedded || isSidePanel) {
+                  if (isEmbedded || isSidePanel || forceNewTab) {
                     if (!senderHostTab || senderHostTab.tabId !== targetTabId) {
                       await activateTabAndWindow(targetTabId);
                     }

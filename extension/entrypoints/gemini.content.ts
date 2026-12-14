@@ -43,6 +43,7 @@ import {
   unregisterHostFocusGuard,
 } from '../src/inpage/focus-guard';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
+import { setBackgroundKeepAliveFlag } from '../src/inpage/background-keepalive';
 import { mountNativeDomCompactor } from '../src/adapter/common/native-dom-compactor';
 import { loadPreferences } from '../src/storage/preferences';
 import {
@@ -351,6 +352,10 @@ export default defineContentScript({
             } else if (msg.cmd === 'suppressLauncher') {
               const suppressed = Boolean(msg.suppressed);
               inPageWorkbench.setLauncherSuppressed(suppressed);
+              // Launcher suppression marks a background worker tab (Dock / subagent): keep it
+              // rendering while hidden so streamed replies reach the DOM adapter. Stays on after a
+              // manual takeover (suppressed=false) because follow-ups reuse the same parked tab.
+              if (suppressed) setBackgroundKeepAliveFlag(document, true);
               if (suppressed) {
                 navGuard.updateState({ active: false });
               }

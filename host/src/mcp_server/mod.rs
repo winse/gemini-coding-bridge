@@ -763,7 +763,7 @@ pub fn exposed_mcp_tools() -> Value {
                     },
                     "timeout_sec": {
                         "type": "integer",
-                        "description": "Task timeout in seconds (default 900)."
+                        "description": "Task timeout in seconds (default 900, minimum 180, maximum 3600). Browser worker tabs need several minutes; do not pass short values like 60."
                     },
                     "auto_approve_safe_edits": {
                         "type": "boolean",
@@ -793,7 +793,7 @@ pub fn exposed_mcp_tools() -> Value {
                     },
                     "timeout_sec": {
                         "type": "integer",
-                        "description": "Follow-up timeout in seconds (default 900)."
+                        "description": "Follow-up timeout in seconds (default 900, minimum 180, maximum 3600)."
                     }
                 },
                 "required": ["conv_id", "text"]

@@ -12,6 +12,18 @@ use tokio::sync::{mpsc, Notify};
 use uuid::Uuid;
 
 pub const DEFAULT_DOCK_TIMEOUT_SEC: u64 = 900;
+/// Floor for caller-supplied `timeout_sec`. A browser worker tab needs time to boot, let the web
+/// model think, and run at least one local tool round; callers (LLM agents) frequently pass tiny
+/// values like 60s, which deterministically cancels the task mid-thought.
+pub const MIN_DOCK_TIMEOUT_SEC: u64 = 180;
+pub const MAX_DOCK_TIMEOUT_SEC: u64 = 3600;
+
+/// Normalizes a caller-supplied Dock timeout into `[MIN_DOCK_TIMEOUT_SEC, MAX_DOCK_TIMEOUT_SEC]`.
+pub fn normalize_dock_timeout_sec(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_DOCK_TIMEOUT_SEC)
+        .clamp(MIN_DOCK_TIMEOUT_SEC, MAX_DOCK_TIMEOUT_SEC)
+}
 const MAX_RECENT_TASKS: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -494,9 +506,22 @@ impl DockCoordinator {
 
             let now_inst = Instant::now();
             if now_inst >= deadline {
+                let mut last_state_hint = String::new();
                 {
                     let mut guard = self.state.lock().unwrap();
                     if let Some(entry) = guard.tasks_by_id.get_mut(task_id) {
+                        last_state_hint = format!(
+                            " (last state: {}, round {}, {} tool calls{})",
+                            entry.snapshot.state.as_str(),
+                            entry.snapshot.round,
+                            entry.snapshot.tool_calls_count,
+                            entry
+                                .snapshot
+                                .thinking_summary
+                                .as_deref()
+                                .map(|s| format!(", thinking: {s}"))
+                                .unwrap_or_default()
+                        );
                         entry.snapshot.state = DockTaskState::Timeout;
                         entry.snapshot.error_reason =
                             Some(format!("Timed out after {timeout_sec}s"));
@@ -510,7 +535,7 @@ impl DockCoordinator {
                     json!({ "taskId": task_id, "reason": "timeout" }),
                 );
                 return Err(HostError::timeout(format!(
-                    "Dock task '{task_id}' timed out after {timeout_sec}s"
+                    "Dock task '{task_id}' timed out after {timeout_sec}s{last_state_hint}"
                 )));
             }
 

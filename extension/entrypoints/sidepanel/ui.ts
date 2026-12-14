@@ -304,7 +304,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       });
       hostActions.appendChild(hostPingBtn);
       if (actions.openSetupPage) {
-        const setupLinkBtn = el('button', 'gcb-btn gcb-btn-ghost', '独立配置页 ↗');
+        const setupLinkBtn = el('button', 'gcb-btn gcb-btn-highlight', '独立配置页 ↗');
         setupLinkBtn.type = 'button';
         setupLinkBtn.dataset.testid = 'btn-open-setup';
         setupLinkBtn.addEventListener('click', () => {
