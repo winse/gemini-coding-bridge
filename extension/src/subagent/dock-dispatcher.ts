@@ -3,6 +3,7 @@ import { McpCatalogRegistry } from '../mcp/catalog';
 import { PermissionMode, ToolClient } from '../native/client';
 import { HostCommandEnvelope } from '../native/transport';
 import { LiveTaskSummary } from '../runtime-messages';
+import { resolveCheckpointStartedAtMs } from '../storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../storage/indexeddb';
 import { ApprovalPolicy, WebModelPlatform } from '../storage/preferences';
 import { WorkerLease, WorkerTabPool } from './tab-pool';
@@ -65,6 +66,7 @@ interface ManagedDockRun {
   parkedSlotId: string | null;
   cancelled: boolean;
   takenOver: boolean;
+  startedAtMs: number;
   latestCheckpoint: TaskCheckpoint | null;
 }
 
@@ -198,6 +200,7 @@ export class DockDispatcher {
         dockWorkspaceRoot: run.effectiveRoot,
         dockTaskId: run.taskId,
         dockConvId: run.convId,
+        startedAtMs: cp ? resolveCheckpointStartedAtMs(cp) : run.startedAtMs,
         updatedAtMs: cp?.updatedAtMs ?? run.slot.lastActiveAtMs,
       });
     }
@@ -388,6 +391,7 @@ export class DockDispatcher {
       parkedSlotId: null,
       cancelled: false,
       takenOver: false,
+      startedAtMs: now,
       latestCheckpoint: null,
     };
 

@@ -1,0 +1,61 @@
+/* Inline timeline model-switch divider ("── 模型已从 X 更改为 Y ⓘ ──") */
+.wb-model-switch-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+  margin: 14px auto;
+  padding: 2px 12px;
+  color: #9ca3af;
+  font-size: 12.5px;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.wb-model-switch-divider-line {
+  flex: 0 1 96px;
+  min-width: 28px;
+  height: 1px;
+  background: var(--border, #e5e7eb);
+}
+
+.wb-model-switch-divider-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: calc(100% - 80px);
+  text-align: center;
+}
+
+.wb-model-switch-divider-text {
+  color: #9ca3af;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  overflow-wrap: anywhere;
+}
+
+.wb-model-switch-divider-info {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #9ca3af;
+  cursor: help;
+  flex-shrink: 0;
+  border-radius: 999px;
+  transition: color 120ms ease;
+}
+
+.wb-model-switch-divider-info:hover,
+.wb-model-switch-divider-info:focus-visible {
+  color: var(--text-dim, #6b7280);
+  outline: none;
+}
+
+.wb-model-switch-divider-icon {
+  width: 14px;
+  height: 14px;
+  display: block;
+  pointer-events: none;
+}
