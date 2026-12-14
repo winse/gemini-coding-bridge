@@ -19,8 +19,8 @@
 将**唯一数据源**放在 GCB 自有的用户级受管目录 `~/.gcb/lessons/`（Windows 下为 `%USERPROFILE%\.gcb\lessons\`，支持 `GCB_LESSONS_DIR` 覆盖）。初始状态不预先生成任何文件，首次调用 `lesson_record` 时按需创建：
 
 ```text
-~/.gcb/lessons/                          ← 全局唯一主目录（首次写入时自动 git init 本地私有仓库）
-├── .git/                                ← 本地版本追踪，支持审计与回滚
+~/.gcb/lessons/                          ← 全局唯一主目录（按需创建）
+├── .git/                                ← 可选：本机装有 git 时自动建库追踪，无 git 则直接忽略
 ├── AGENTS.md                            ← 首轮按需注入的精简索引（严格 ≤ 4 KiB）：排错原则 + 每条经验一行摘要
 └── items/                               ← 经验详情条目，按需匹配或检索
     ├── L001-<slug>.md
@@ -29,7 +29,7 @@
 
 设计要点：
 - **兼容 GCB 工作区沙箱隔离**：GCB 会话严格绑定在当前业务仓库根目录，普通文件工具不能越界读写其他目录。放在 `~/.gcb/lessons/` 下，由 `gcb-host` 作为内部受管存储提供受控读写（严格校验文件名与 ID，禁止 `..` 路径穿越），无需弹跨目录授权窗。
-- **独立本地 Git 管理**：`~/.gcb/lessons/` 在首次写入时自动初始化为独立本地私有 Git 仓库并自动 commit，既不污染业务仓库，也方便本地回溯。
+- **可选本地 Git 追踪**：本机装有 `git` 时自动在 `~/.gcb/lessons/` 初始化独立本地仓库并提交记录，不污染业务仓库；若环境未安装 `git` 则静默忽略，不影响经验库读写。
 - **项目级 `AGENTS.md` 职责单一**：业务仓库内的 `AGENTS.md` 只放该项目特有的架构与开发规范，跨项目通用排错经验沉淀在 `~/.gcb/lessons/`。
 
 每条经验记录（`items/L00x-<slug>.md`）采用“轻量 YAML Frontmatter + 固定正文结构”，兼顾 `gcb-host` 自动指纹匹配与人工阅读：
@@ -44,14 +44,14 @@
 | :-- | :-- | :-- | :-- | :-- |
 | **L1 事前预防** | 会话启动（Round-1） | **精简索引按需注入（Push）** | 若 `~/.gcb/lessons/AGENTS.md` 存在，自动预载（严格 `≤ 4 KiB` + 凭据脱敏）：排错原则 + 高频经验一行索引 | 已知高频问题在首轮上下文中即可规避；无记录时零额外 Token 开销 |
 | **L2 事中熔断** | 命令报错 / 超时 / 连续失败 | **Host 自动指纹匹配并随报错同轮回传（Push）** | `gcb-host` 用失败命令 + `exitCode` + `stderr`/`stdout` 匹配 `items/*.md` 的 `fingerprints` 与 `commands`，自动将 Top 1～2 条 `[经验库命中 L00x]` 附在错误输出末尾；同一命令签名连续失败 ≥ 2 次时注入 `[熔断警告]` | **0 额外工具轮次**，报错当轮立刻看到“根因 + 正确做法 + 禁止尝试”，终端 UI 原始 `uiStderr` 保持干净 |
-| **L3 主动查与写回** | 自动匹配未命中 / 问题解决后 | **受控专用 Tool（Pull & Write）** | `lesson_search`（按关键词/命令/标签/ID 查完整条目）与 `lesson_record`（自动查重、新增条目或计数 `+1`、按频次原子重建 `AGENTS.md` `≤ 4 KiB` 索引并自动 `git commit`） | 安全穿透工作区沙箱（`Edit`/`Agent` 模式免审批写回，`Ask` 模式只读保护），同时经 Loopback `/mcp` 与离线 `gcb-host mcp-stdio` 暴露给外部 Agent 共用 |
+| **L3 主动查与写回** | 自动匹配未命中 / 问题解决后 | **受控专用 Tool（Pull & Write）** | `lesson_search`（按关键词/命令/标签/ID 查完整条目）与 `lesson_record`（自动查重、新增条目或计数 `+1`、按频次原子重建 `AGENTS.md` `≤ 4 KiB` 索引；有 `git` 时顺带提交，无则忽略） | 安全穿透工作区沙箱（`Edit`/`Agent` 模式免审批写回，`Ask` 模式只读保护），同时经 Loopback `/mcp` 与离线 `gcb-host mcp-stdio` 暴露给外部 Agent 共用 |
 
 ## 4. 落地模块清单
 
 1. **核心引擎（`host/src/lessons/mod.rs`）**：
    - `load_global_lessons_bootstrap`：加载 `~/.gcb/lessons/AGENTS.md`（独立 `4 KiB` 预算 + `redact_secrets` 凭据脱敏）。
    - `match_lessons_for_command_failure` & `enrich_command_output_with_lessons`：命令非零退出或超时后自动匹配指纹，维护会话内 `CommandFailureTracker` 连续失败计数并在 `≥ 2` 次时注入 `[熔断警告]`。
-   - `execute_lesson_search` & `execute_lesson_record`：按需创建 `~/.gcb/lessons/items/`、查重累加 `occurrences`、重建 `AGENTS.md` 并执行本地 Git 提交。
+   - `execute_lesson_search` & `execute_lesson_record`：按需创建 `~/.gcb/lessons/items/`、查重累加 `occurrences`、重建 `AGENTS.md`（本机有 `git` 时自动建库提交，无则静默忽略）。
 2. **Host 协议与 MCP 接入（`host/src/policy.rs`、`host/src/rpc.rs`、`host/src/mcp_server/`）**：
    - `ToolCategory::LessonWrite` 权限分类；接入 GCB/1 `tool.preview` / `tool.call`、Loopback `/mcp` 以及离线 `gcb-host mcp-stdio`。
 3. **Extension 提示词与配置台开关（`extension/src/protocol/`、`extension/entrypoints/setup/ui.ts`）**：
