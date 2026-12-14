@@ -8790,10 +8790,10 @@ export function mountWorkbenchApp(
       }
       const nextTabs = el('div', 'wb-right-tabs');
       for (const t of [
-        { id: 'diff', label: `Diff (${cp?.modifiedFiles.length ?? 0})` },
         { id: 'fleet', label: fleetCount > 0 ? `任务 (${fleetCount})` : '任务' },
-        { id: 'mcp', label: activeMcpToolCount > 0 ? `MCP (${activeMcpToolCount})` : 'MCP' },
         { id: 'terminal', label: '终端与调用' },
+        { id: 'diff', label: `Diff (${cp?.modifiedFiles.length ?? 0})` },
+        { id: 'mcp', label: activeMcpToolCount > 0 ? `MCP (${activeMcpToolCount})` : 'MCP' },
         { id: 'progress', label: '配置项' },
       ] as const) {
         const tb = el('button', `wb-rtab ${rightTab === t.id ? 'active' : ''}`.trim(), t.label);

@@ -2606,4 +2606,32 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     );
     root.remove();
   });
+
+  it('renders right inspector tabs in order: 任务, 终端与调用, Diff, MCP, 配置项', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, makeController());
+    ui.updateState(makeState());
+
+    const toggleRightBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]');
+    expect(toggleRightBtn).not.toBeNull();
+    toggleRightBtn!.click();
+
+    const tabButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('.wb-right-tabs .wb-rtab'));
+    expect(tabButtons.map((btn) => btn.dataset.testid)).toEqual([
+      'wb-rtab-fleet',
+      'wb-rtab-terminal',
+      'wb-rtab-diff',
+      'wb-rtab-mcp',
+      'wb-rtab-progress',
+    ]);
+    expect(tabButtons.map((btn) => btn.textContent?.trim())).toEqual([
+      '任务',
+      '终端与调用',
+      'Diff (0)',
+      'MCP',
+      '配置项',
+    ]);
+    root.remove();
+  });
 });
