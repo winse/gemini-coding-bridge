@@ -5,8 +5,12 @@ use crate::filesystem::edit::{
 };
 use crate::filesystem::index::WorkspaceIndexManager;
 use crate::filesystem::read::{
-    collect_workspace_bootstrap, execute_list_files_with_index, execute_project_info,
-    execute_read_files, execute_search_with_index,
+    collect_workspace_bootstrap_with_lessons_dir, execute_list_files_with_index,
+    execute_project_info, execute_read_files, execute_search_with_index,
+};
+use crate::lessons::{
+    enrich_command_output_with_lessons, execute_lesson_record, execute_lesson_search,
+    resolve_lessons_dir, CommandFailureTracker,
 };
 use crate::filesystem::safe_path::resolve_workspace_path;
 use crate::history::AccountHistoryStore;
@@ -58,6 +62,7 @@ pub struct BoundSession {
 
 struct HostInner {
     data_dir: PathBuf,
+    lessons_dir_override: Option<PathBuf>,
     workspaces: RwLock<WorkspaceRegistry>,
     policy: Mutex<PolicyEngine>,
     journal: Mutex<OperationJournal>,
@@ -66,6 +71,7 @@ struct HostInner {
     leases: Mutex<PathLeaseRegistry>,
     worktrees: RwLock<HashMap<String, WorktreeRecord>>,
     jobs: JobManager,
+    failure_tracker: Mutex<CommandFailureTracker>,
     mcp: McpHubManager,
     loopback_mcp: LoopbackMcpManager,
     dock: DockCoordinator,
@@ -82,6 +88,13 @@ pub struct HostServer {
 
 impl HostServer {
     pub fn new(data_dir: PathBuf) -> HostResult<Self> {
+        Self::new_with_lessons_dir(data_dir, None)
+    }
+
+    pub fn new_with_lessons_dir(
+        data_dir: PathBuf,
+        lessons_dir_override: Option<PathBuf>,
+    ) -> HostResult<Self> {
         let workspaces = WorkspaceRegistry::load(&data_dir)?;
         let journal = OperationJournal::load(&data_dir)?;
         let snapshots = SnapshotStore::new(&data_dir)?;
@@ -91,6 +104,7 @@ impl HostServer {
         Ok(Self {
             inner: Arc::new(HostInner {
                 data_dir,
+                lessons_dir_override,
                 workspaces: RwLock::new(workspaces),
                 policy: Mutex::new(PolicyEngine::new()),
                 journal: Mutex::new(journal),
@@ -99,6 +113,7 @@ impl HostServer {
                 leases: Mutex::new(PathLeaseRegistry::new()),
                 worktrees: RwLock::new(HashMap::new()),
                 jobs: JobManager::new(),
+                failure_tracker: Mutex::new(CommandFailureTracker::new()),
                 mcp,
                 loopback_mcp: LoopbackMcpManager::new(),
                 dock: DockCoordinator::new(),
@@ -108,6 +123,10 @@ impl HostServer {
                 started_at_ms: now_ms(),
             }),
         })
+    }
+
+    pub(crate) fn effective_lessons_dir(&self) -> Option<PathBuf> {
+        resolve_lessons_dir(self.inner.lessons_dir_override.as_deref(), None).ok()
     }
 
     pub fn attach_outbound_sender(
@@ -284,7 +303,8 @@ impl HostServer {
                 "jobs.boundedProcessTree",
                 "journal.durableReplayGuard",
                 "history.perAccountStore",
-                "policy.threeTier"
+                "policy.threeTier",
+                "lessons.globalCircuitBreaker"
             ]
         }))
     }
@@ -313,140 +333,6 @@ impl HostServer {
             .output_filter
             .update_settings(enable_builtin, enable_rtk)?;
         Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
-    }
-
-    fn resolve_optional_workspace(&self, params: &Value) -> (Option<String>, Option<PathBuf>) {
-        self.sync_workspaces_from_disk();
-        let ws_id = params
-            .get("workspaceId")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let root = ws_id.as_deref().and_then(|id| {
-            self.inner
-                .workspaces
-                .read()
-                .unwrap()
-                .get_authorized(id)
-                .ok()
-                .map(|w| w.root_path.clone())
-        });
-        (ws_id, root)
-    }
-
-    async fn handle_mcp_list_servers(&self, params: &Value) -> HostResult<Value> {
-        let (ws_id, root) = self.resolve_optional_workspace(params);
-        self.inner
-            .mcp
-            .list_servers_and_tools(ws_id.as_deref(), root.as_deref(), false)
-            .await
-    }
-
-    async fn handle_mcp_refresh_tools(&self, params: &Value) -> HostResult<Value> {
-        let (ws_id, root) = self.resolve_optional_workspace(params);
-        self.inner
-            .mcp
-            .list_servers_and_tools(ws_id.as_deref(), root.as_deref(), true)
-            .await
-    }
-
-    async fn handle_mcp_save_server(&self, params: &Value) -> HostResult<Value> {
-        let server_id = required_str(params, "serverId")?;
-        let raw_cfg = params
-            .get("config")
-            .cloned()
-            .ok_or_else(|| HostError::invalid_args("Missing 'config' object"))?;
-        let cfg: McpServerConfig = serde_json::from_value(raw_cfg)
-            .map_err(|e| HostError::invalid_args(format!("Invalid MCP server config: {e}")))?;
-        let (ws_id, root) = self.resolve_optional_workspace(params);
-        self.inner
-            .mcp
-            .save_server(server_id, cfg, ws_id.as_deref(), root.as_deref())
-            .await
-    }
-
-    async fn handle_mcp_import_json(&self, params: &Value) -> HostResult<Value> {
-        let json_text = required_str(params, "jsonText")?;
-        let (ws_id, root) = self.resolve_optional_workspace(params);
-        self.inner
-            .mcp
-            .import_json_snippet(json_text, ws_id.as_deref(), root.as_deref())
-            .await
-    }
-
-    async fn handle_mcp_remove_server(&self, params: &Value) -> HostResult<Value> {
-        let server_id = required_str(params, "serverId")?;
-        let (ws_id, root) = self.resolve_optional_workspace(params);
-        self.inner
-            .mcp
-            .remove_server(server_id, ws_id.as_deref(), root.as_deref())
-            .await
-    }
-
-    async fn handle_mcp_toggle_server(&self, params: &Value) -> HostResult<Value> {
-        let server_id = required_str(params, "serverId")?;
-        let enabled = params
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| HostError::invalid_args("Missing boolean 'enabled'"))?;
-        let (ws_id, root) = self.resolve_optional_workspace(params);
-        self.inner
-            .mcp
-            .toggle_server(server_id, enabled, ws_id.as_deref(), root.as_deref())
-            .await
-    }
-
-    async fn handle_mcp_update_tool(&self, params: &Value) -> HostResult<Value> {
-        let server_id = required_str(params, "serverId")?;
-        let tool_name = required_str(params, "toolName")?;
-        let enabled = params.get("enabled").and_then(|v| v.as_bool());
-        let read_only = params.get("readOnlyOverride").and_then(|v| v.as_bool());
-        let (ws_id, root) = self.resolve_optional_workspace(params);
-        self.inner
-            .mcp
-            .update_tool_policy(
-                server_id,
-                tool_name,
-                enabled,
-                read_only,
-                ws_id.as_deref(),
-                root.as_deref(),
-            )
-            .await
-    }
-
-    fn handle_mcp_import_candidates(&self, params: &Value) -> HostResult<Value> {
-        let extra: Vec<PathBuf> = params
-            .get("extraPaths")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(PathBuf::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let candidates = self.inner.mcp.list_import_candidates(&extra);
-        Ok(json!({ "candidates": candidates }))
-    }
-
-    async fn handle_mcp_set_project_trust(&self, params: &Value) -> HostResult<Value> {
-        let workspace_id = required_str(params, "workspaceId")?;
-        let trusted = params
-            .get("trusted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let root = self
-            .inner
-            .workspaces
-            .read()
-            .unwrap()
-            .get_authorized(workspace_id)
-            .ok()
-            .map(|w| w.root_path.clone());
-        self.inner
-            .mcp
-            .set_project_trust(workspace_id, root.as_deref(), trusted)
-            .await
     }
 
     fn handle_session_bind(&self, params: &Value) -> HostResult<Value> {
@@ -539,7 +425,11 @@ impl HostServer {
         });
         self.inner.search_index.warm_workspace_async(locked_root.clone());
         if include_bootstrap {
-            out["bootstrap"] = collect_workspace_bootstrap(&locked_root, &project_name);
+            out["bootstrap"] = collect_workspace_bootstrap_with_lessons_dir(
+                &locked_root,
+                &project_name,
+                self.inner.lessons_dir_override.as_deref(),
+            );
         }
         Ok(out)
     }
@@ -562,6 +452,7 @@ impl HostServer {
             let _ = self.inner.jobs.stop_all_for_session(&sid).await;
             self.inner.policy.lock().unwrap().revoke_session(&sid);
             self.inner.leases.lock().unwrap().release_session(&sid);
+            self.inner.failure_tracker.lock().unwrap().clear_session(&sid);
             if self.inner.sessions.write().unwrap().remove(&sid).is_some() {
                 closed_any = true;
             }
@@ -635,141 +526,6 @@ impl HostServer {
         }))
     }
 
-    async fn handle_worktree_create(&self, params: &Value) -> HostResult<Value> {
-        let parent_workspace_id = required_str(params, "parentWorkspaceId")?;
-        let parent_session_id = required_str(params, "parentSessionId")?;
-        let subagent_id = required_str(params, "subagentId")?;
-
-        let parent_root = {
-            let ws = self.inner.workspaces.read().unwrap();
-            ws.get_authorized(parent_workspace_id)?.root_path.clone()
-        };
-
-        let wt_path = create_git_worktree(
-            &self.inner.data_dir,
-            &parent_root,
-            parent_session_id,
-            subagent_id,
-        )
-        .await?;
-
-        let summary = self
-            .inner
-            .workspaces
-            .write()
-            .unwrap()
-            .register_ephemeral_worktree(parent_workspace_id, subagent_id, &wt_path)?;
-
-        let rec = WorktreeRecord {
-            worktree_workspace_id: summary.workspace_id.clone(),
-            parent_workspace_id: parent_workspace_id.to_string(),
-            parent_session_id: parent_session_id.to_string(),
-            subagent_id: subagent_id.to_string(),
-            root_path: wt_path,
-        };
-        self.inner
-            .worktrees
-            .write()
-            .unwrap()
-            .insert(summary.workspace_id.clone(), rec);
-
-        Ok(json!({
-            "worktreeWorkspaceId": summary.workspace_id,
-            "workspace": summary
-        }))
-    }
-
-    async fn handle_worktree_diff(&self, params: &Value) -> HostResult<Value> {
-        let wt_ws_id = required_str(params, "worktreeWorkspaceId")?;
-        let wt_root = {
-            let wts = self.inner.worktrees.read().unwrap();
-            wts.get(wt_ws_id)
-                .map(|r| r.root_path.clone())
-                .ok_or_else(|| HostError::invalid_args(format!("Unknown worktree '{wt_ws_id}'")))?
-        };
-        let report = inspect_worktree_diff(&wt_root).await?;
-        Ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
-    }
-
-    async fn handle_worktree_apply(&self, params: &Value) -> HostResult<Value> {
-        let wt_ws_id = required_str(params, "worktreeWorkspaceId")?;
-        let filter_paths = params.get("paths").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect::<Vec<_>>()
-        });
-
-        let expected_parent_ws = params.get("parentWorkspaceId").and_then(|v| v.as_str());
-        let (wt_rec, parent_root) = {
-            let wts = self.inner.worktrees.read().unwrap();
-            let rec = wts
-                .get(wt_ws_id)
-                .cloned()
-                .ok_or_else(|| HostError::invalid_args(format!("Unknown worktree '{wt_ws_id}'")))?;
-            if let Some(exp) = expected_parent_ws {
-                if exp != rec.parent_workspace_id {
-                    return Err(HostError::session_mismatch(format!(
-                        "Worktree parentWorkspaceId '{}' != expected '{}'",
-                        rec.parent_workspace_id, exp
-                    )));
-                }
-            }
-            let ws = self.inner.workspaces.read().unwrap();
-            let p_root = ws.get_authorized(&rec.parent_workspace_id)?.root_path.clone();
-            (rec, p_root)
-        };
-
-        let applied = apply_worktree_changes(
-            &wt_rec.root_path,
-            &parent_root,
-            &self.inner.snapshots,
-            &wt_rec.parent_session_id,
-            &wt_rec.parent_workspace_id,
-            &wt_rec.subagent_id,
-            filter_paths.as_deref(),
-        )
-        .await?;
-
-        if !applied.is_empty() {
-            self.inner.search_index.invalidate(&parent_root);
-            let mut sessions = self.inner.sessions.write().unwrap();
-            if let Some(parent_sess) = sessions.get_mut(&wt_rec.parent_session_id) {
-                for p in &applied {
-                    if !parent_sess.modified_files.contains(p) {
-                        parent_sess.modified_files.push(p.clone());
-                    }
-                }
-                parent_sess.last_test_status = "pending_retest".to_string();
-            }
-        }
-
-        Ok(json!({ "ok": true, "appliedFiles": applied }))
-    }
-
-    async fn handle_worktree_cleanup(&self, params: &Value) -> HostResult<Value> {
-        let wt_ws_id = required_str(params, "worktreeWorkspaceId")?;
-        let removed = self.inner.worktrees.write().unwrap().remove(wt_ws_id);
-        let Some(wt_rec) = removed else {
-            return Ok(json!({ "cleaned": false }));
-        };
-        self.inner
-            .workspaces
-            .write()
-            .unwrap()
-            .remove_ephemeral(wt_ws_id);
-
-        let parent_root = {
-            let ws = self.inner.workspaces.read().unwrap();
-            ws.get_authorized(&wt_rec.parent_workspace_id)
-                .map(|p| p.root_path.clone())
-                .ok()
-        };
-        if let Some(p_root) = parent_root {
-            cleanup_git_worktree(&p_root, &wt_rec.root_path).await?;
-        }
-        Ok(json!({ "cleaned": true, "worktreeWorkspaceId": wt_ws_id }))
-    }
-
     fn describe_tools() -> Value {
         json!({
             "protocol": "GCB/1",
@@ -784,7 +540,9 @@ impl HostServer {
                 { "name": "run_command", "mutating": true, "signature": "run_command(program, args?, cwd='.', waitMs=25000, timeoutMs?) | (shell, script)" },
                 { "name": "start_job", "mutating": true, "signature": "start_job(program, args?, cwd='.') | (shell, script)" },
                 { "name": "poll_job", "mutating": false, "signature": "poll_job(jobId, stdoutCursor=0, stderrCursor=0, waitMs?)" },
-                { "name": "stop_job", "mutating": false, "signature": "stop_job(jobId)" }
+                { "name": "stop_job", "mutating": false, "signature": "stop_job(jobId)" },
+                { "name": "lesson_search", "mutating": false, "signature": "lesson_search(query?, id?, command?, tags?, limit=5)" },
+                { "name": "lesson_record", "mutating": false, "signature": "lesson_record(title, fingerprints, rootCause, solution, id?, commands?, forbiddenAttempts?, verification?, tags?)" }
             ]
         })
     }
@@ -866,7 +624,10 @@ impl HostServer {
         }
 
         if mode == PermissionMode::Ask
-            && matches!(category, ToolCategory::FileMutate | ToolCategory::ShellCommand)
+            && matches!(
+                category,
+                ToolCategory::FileMutate | ToolCategory::ShellCommand | ToolCategory::LessonWrite
+            )
         {
             return Err(HostError::permission_denied(format!(
                 "Tool '{tool_name}' is not allowed in 'Ask' mode"
@@ -983,6 +744,24 @@ impl HostServer {
                     "privilegeNotice": "以当前用户权限运行（无系统级容器隔离）"
                 }))
             }
+            "lesson_record" => {
+                self.inner.journal.lock().unwrap().record_prepared(
+                    operation_id,
+                    session_id,
+                    workspace_id,
+                    tool_name,
+                    &args_digest,
+                    HashMap::new(),
+                )?;
+                Ok(json!({
+                    "operationId": operation_id,
+                    "tool": tool_name,
+                    "requiresApproval": false,
+                    "summary": "写入经验到全局错题集 (~/.gcb/lessons)",
+                    "expectedHashes": [],
+                    "risks": []
+                }))
+            }
             _ => Ok(json!({
                 "operationId": operation_id,
                 "tool": tool_name,
@@ -1097,10 +876,12 @@ impl HostServer {
                 let project_owned = project_name.clone();
                 let args_owned = args.clone();
                 let index_mgr = self.inner.search_index.clone();
+                let lessons_ovr = self.inner.lessons_dir_override.clone();
                 tokio::task::spawn_blocking(move || match tool_owned.as_str() {
                     "project_info" => execute_project_info(&root_owned, &project_owned),
                     "list_files" => execute_list_files_with_index(&root_owned, &args_owned, Some(&index_mgr)),
                     "search" => execute_search_with_index(&root_owned, &args_owned, Some(&index_mgr)),
+                    "lesson_search" => execute_lesson_search(lessons_ovr.as_deref(), None, &args_owned),
                     "read_files" => {
                         let res = execute_read_files(&root_owned, &args_owned)?;
                         if let Some(files) = res.get("files").and_then(|v| v.as_array()) {
@@ -1183,6 +964,65 @@ impl HostServer {
                     }
                 }
             }
+            ToolCategory::LessonWrite => {
+                self.inner.policy.lock().unwrap().authorize_tool_call(
+                    mode,
+                    workspace_id,
+                    session_id,
+                    operation_id,
+                    tool_name,
+                    &args,
+                    &[],
+                    approval_id,
+                )?;
+                {
+                    let mut j = self.inner.journal.lock().unwrap();
+                    if j.get(operation_id).is_none() {
+                        j.record_prepared(
+                            operation_id,
+                            session_id,
+                            workspace_id,
+                            tool_name,
+                            &args_digest,
+                            HashMap::new(),
+                        )?;
+                    }
+                    j.record_started(operation_id)?;
+                }
+                let lessons_ovr = self.inner.lessons_dir_override.clone();
+                let args_owned = args.clone();
+                let sess_owned = session_id.to_string();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    execute_lesson_record(
+                        lessons_ovr.as_deref(),
+                        None,
+                        &args_owned,
+                        Some(&sess_owned),
+                    )
+                })
+                .await
+                .map_err(|e| HostError::invalid_protocol(format!("Lesson worker panicked: {e}")))?;
+
+                match outcome {
+                    Ok(res_val) => {
+                        self.inner.journal.lock().unwrap().record_succeeded(
+                            operation_id,
+                            HashMap::new(),
+                            res_val.clone(),
+                        )?;
+                        Ok(res_val)
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .inner
+                            .journal
+                            .lock()
+                            .unwrap()
+                            .record_failed(operation_id, err.clone());
+                        Err(err)
+                    }
+                }
+            }
             ToolCategory::JobControl => match tool_name {
                 "poll_job" => {
                     let job_id = required_str(&args, "jobId")?;
@@ -1201,7 +1041,8 @@ impl HostServer {
                         .unwrap_or(SHELL_RETURN_BUDGET_BYTES as u64)
                         as usize;
                     let wait_ms = args.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(1_500);
-                    self.inner
+                    let mut polled = self
+                        .inner
                         .jobs
                         .poll_job(
                             session_id,
@@ -1212,7 +1053,24 @@ impl HostServer {
                             limit_bytes,
                             wait_ms,
                         )
-                        .await
+                        .await?;
+                    if !polled.get("running").and_then(Value::as_bool).unwrap_or(false) {
+                        let cmd_lbl = polled
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("job")
+                            .to_string();
+                        let lessons_dir = self.effective_lessons_dir();
+                        let mut tracker = self.inner.failure_tracker.lock().unwrap();
+                        polled = enrich_command_output_with_lessons(
+                            &mut tracker,
+                            lessons_dir.as_deref(),
+                            session_id,
+                            &cmd_lbl,
+                            polled,
+                        );
+                    }
+                    Ok(polled)
                 }
                 "stop_job" => {
                     let job_id = required_str(&args, "jobId")?;
@@ -1361,7 +1219,23 @@ impl HostServer {
                                     let exit_code =
                                         verify_res.get("exitCode").and_then(|v| v.as_i64());
                                     let passed = exit_code == Some(0);
-                                    let mut verify_obj = verify_res;
+                                    let verify_lbl = verify_res
+                                        .get("command")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("verify")
+                                        .to_string();
+                                    let lessons_dir = self.effective_lessons_dir();
+                                    let mut verify_obj = {
+                                        let mut tracker =
+                                            self.inner.failure_tracker.lock().unwrap();
+                                        enrich_command_output_with_lessons(
+                                            &mut tracker,
+                                            lessons_dir.as_deref(),
+                                            session_id,
+                                            &verify_lbl,
+                                            verify_res,
+                                        )
+                                    };
                                     verify_obj["passed"] = json!(passed);
                                     res_val["verify"] = verify_obj;
                                     if passed {
@@ -1513,13 +1387,22 @@ impl HostServer {
                     )
                     .await
                 {
-                    Ok(res_val) => {
+                    Ok(mut res_val) => {
                         let running = res_val
                             .get("running")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
                         if !running {
                             self.inner.search_index.invalidate(&root);
+                            let lessons_dir = self.effective_lessons_dir();
+                            let mut tracker = self.inner.failure_tracker.lock().unwrap();
+                            res_val = enrich_command_output_with_lessons(
+                                &mut tracker,
+                                lessons_dir.as_deref(),
+                                session_id,
+                                &spec.label,
+                                res_val,
+                            );
                         }
                         if is_test_command_label(&spec.label) {
                             if !running {
@@ -1581,7 +1464,7 @@ impl HostServer {
             .unwrap_or(SHELL_RETURN_BUDGET_BYTES as u64) as usize;
         let wait_ms = params.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(1_500);
 
-        let res = self
+        let mut res = self
             .inner
             .jobs
             .poll_job(
@@ -1597,6 +1480,22 @@ impl HostServer {
 
         let running = res.get("running").and_then(|v| v.as_bool()).unwrap_or(false);
         if !running {
+            let cmd_lbl = res
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("job")
+                .to_string();
+            let lessons_dir = self.effective_lessons_dir();
+            {
+                let mut tracker = self.inner.failure_tracker.lock().unwrap();
+                res = enrich_command_output_with_lessons(
+                    &mut tracker,
+                    lessons_dir.as_deref(),
+                    session_id,
+                    &cmd_lbl,
+                    res,
+                );
+            }
             let sess_root = self
                 .inner
                 .sessions
@@ -1647,160 +1546,6 @@ impl HostServer {
             .await
     }
 
-    fn handle_operation_status(&self, params: &Value) -> HostResult<Value> {
-        let operation_id = required_str(params, "operationId")?;
-        let rec = {
-            let j = self.inner.journal.lock().unwrap();
-            j.get(operation_id).cloned()
-        };
-        let Some(rec) = rec else {
-            return Ok(json!({
-                "operationId": operation_id,
-                "found": false,
-                "state": "NOT_FOUND"
-            }));
-        };
-
-        let mut current_hashes = HashMap::new();
-        if let Ok(ws) = self
-            .inner
-            .workspaces
-            .read()
-            .unwrap()
-            .get_authorized(&rec.workspace_id)
-        {
-            for rel in rec.before_hashes.keys() {
-                if let Ok(resolved) =
-                    resolve_workspace_path(&ws.root_path, rel, false, false, false)
-                {
-                    if let Ok(bytes) = fs::read(&resolved.absolute) {
-                        current_hashes.insert(rel.clone(), Some(compute_sha256_prefixed(&bytes)));
-                    } else {
-                        current_hashes.insert(rel.clone(), None);
-                    }
-                }
-            }
-        }
-
-        let session_summary = self
-            .inner
-            .sessions
-            .read()
-            .unwrap()
-            .get(&rec.session_id)
-            .map(|s| {
-                json!({
-                    "modifiedFiles": s.modified_files,
-                    "lastTestStatus": s.last_test_status
-                })
-            });
-
-        Ok(json!({
-            "operationId": rec.operation_id,
-            "found": true,
-            "toolName": rec.tool_name,
-            "state": rec.state,
-            "beforeHashes": rec.before_hashes,
-            "afterHashes": rec.after_hashes,
-            "currentHashes": current_hashes,
-            "cachedResult": rec.cached_result,
-            "error": rec.error,
-            "sessionSummary": session_summary
-        }))
-    }
-
-    fn handle_logs_export(&self, params: &Value) -> HostResult<Value> {
-        let session_id = params.get("sessionId").and_then(|v| v.as_str());
-        let ops = if let Some(sid) = session_id {
-            self.inner
-                .journal
-                .lock()
-                .unwrap()
-                .list_session_operations(sid)
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let sess_info =
-            session_id.and_then(|sid| self.inner.sessions.read().unwrap().get(sid).cloned());
-        Ok(json!({
-            "dataDirHint": self.inner.data_dir.file_name().and_then(|s| s.to_str()).unwrap_or("GeminiCodingBridge"),
-            "session": sess_info,
-            "operations": ops
-        }))
-    }
-
-    fn handle_list_checkpoints(&self, params: &Value) -> HostResult<Value> {
-        let session_id = required_str(params, "sessionId")?;
-        let checkpoints = self.inner.snapshots.list_session_checkpoints(session_id)?;
-        Ok(json!({ "checkpoints": checkpoints }))
-    }
-
-    fn handle_restore_checkpoint(&self, params: &Value) -> HostResult<Value> {
-        let session_id = required_str(params, "sessionId")?;
-        let workspace_id = required_str(params, "workspaceId")?;
-        let checkpoint_id = required_str(params, "checkpointId")?;
-        let root = {
-            let ws = self.inner.workspaces.read().unwrap();
-            ws.get_authorized(workspace_id)?.root_path.clone()
-        };
-        let restored = self
-            .inner
-            .snapshots
-            .restore_checkpoint(session_id, checkpoint_id, &root)?;
-        if !restored.is_empty() {
-            self.inner.search_index.invalidate(&root);
-        }
-        Ok(json!({ "ok": true, "restoredFiles": restored }))
-    }
-
-    /// Cross-browser shared project definitions (multi-folder projects). The extension stores these
-    /// in `chrome.storage.local`, which is per browser profile; the host mirrors them so that every
-    /// browser connected to the same host sees identical projects.
-    fn projects_file(&self) -> PathBuf {
-        self.inner.data_dir.join("projects.json")
-    }
-
-    fn handle_projects_get(&self) -> HostResult<Value> {
-        let path = self.projects_file();
-        let Ok(text) = fs::read_to_string(&path) else {
-            return Ok(json!({ "exists": false, "projects": [] }));
-        };
-        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!([]));
-        let projects = if parsed.is_array() { parsed } else { json!([]) };
-        Ok(json!({ "exists": true, "projects": projects }))
-    }
-
-    fn handle_projects_set(&self, params: &Value) -> HostResult<Value> {
-        let projects = params
-            .get("projects")
-            .filter(|v| v.is_array())
-            .ok_or_else(|| HostError::invalid_args("projects.set requires a 'projects' array"))?;
-        let serialized = serde_json::to_string_pretty(projects)
-            .map_err(|e| HostError::invalid_args(format!("serialize projects: {e}")))?;
-        let path = self.projects_file();
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serialized).map_err(|e| {
-            HostError::invalid_args(format!("write projects file failed: {e}"))
-        })?;
-        fs::rename(&tmp, &path).map_err(|e| {
-            HostError::invalid_args(format!("commit projects file failed: {e}"))
-        })?;
-        Ok(json!({ "ok": true }))
-    }
-
-
-
-    fn handle_logs_clear(&self) -> HostResult<Value> {
-        let active: Vec<String> = self.inner.sessions.read().unwrap().keys().cloned().collect();
-        let removed = self.inner.journal.lock().unwrap().clear_completed(&active)?;
-        Ok(json!({
-            "clearedOperations": removed,
-            "preservedActiveSessions": active.len()
-        }))
-    }
 }
 
 fn intersect_permission_mode(parent: PermissionMode, requested: PermissionMode) -> PermissionMode {
@@ -1829,3 +1574,6 @@ fn is_test_command_label(label: &str) -> bool {
 
 #[path = "rpc_dock.rs"]
 mod rpc_dock;
+
+#[path = "rpc_hub_worktree.rs"]
+mod rpc_hub_worktree;
