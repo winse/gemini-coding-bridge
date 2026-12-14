@@ -16,7 +16,8 @@ import {
 } from './adapter/common/types';
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import type { FileLockDecisionAction } from './agent/file-lock';
-import { DockAgentConfigSnapshot, HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceSummary } from './native/client';
+import type { GeminiComposerToolsSnapshot } from './adapter/gemini/composer-tools';
+import { DockAgentConfigSnapshot, HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceFileSuggestItem, WorkspaceSummary } from './native/client';
 import { SessionThreadSummary } from './storage/history-sync';
 import { TaskCheckpoint } from './storage/indexeddb';
 import {
@@ -85,6 +86,9 @@ export interface ComposerImageAttachment {
   mimeType: string;
   dataUrl: string;
   sizeBytes?: number;
+  kind?: 'image' | 'document' | 'code';
+  uploadFileName?: string;
+  sourcePath?: string;
 }
 
 export type BackgroundToContentMessage =
@@ -165,6 +169,7 @@ export type BackgroundToContentMessage =
       userTurnIndex: number;
       domMessageKey?: string;
       targetSessionId?: string;
+      hydratedMentionContext?: string;
       desiredModel?: PersistedModelSelection;
       modelChanged?: boolean;
       images?: ComposerImageAttachment[];
@@ -172,6 +177,9 @@ export type BackgroundToContentMessage =
       removedImageNames?: string[];
       imagesModified?: boolean;
     }
+  | { channel: 'gcb:content-cmd'; cmd: 'getComposerTools' }
+  | { channel: 'gcb:content-cmd'; cmd: 'toggleComposerTool'; toolIdOrLabel: string }
+  | { channel: 'gcb:content-cmd'; cmd: 'clearComposerDraft' }
   | { channel: 'gcb:content-cmd'; cmd: 'getSidebarConversations' }
   | {
       channel: 'gcb:content-cmd';
@@ -485,6 +493,20 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'pause' }
   | { channel: 'gcb:ui-action'; action: 'resume'; navigateToBound?: boolean }
   | { channel: 'gcb:ui-action'; action: 'stop' }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'suggestWorkspaceFiles';
+      query: string;
+      workspaceIds?: string[];
+      limit?: number;
+      includeDirs?: boolean;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'readWorkspaceAttachment';
+      workspaceId: string;
+      relativePath: string;
+    }
   | { channel: 'gcb:ui-action'; action: 'exportLogs' }
   | { channel: 'gcb:ui-action'; action: 'clearLogs' };
 
@@ -507,5 +529,56 @@ export type ContentCommandResponse =
   | { ok: true; retryResult: RetryLastTurnResult }
   | { ok: true; conversations: NativeSidebarConversation[]; activeTitle?: string | null }
   | ({ ok: true } & NativeSidebarActionResult)
+  | { ok: true; composerTools: GeminiComposerToolsSnapshot }
   | { ok: true }
+  | { ok: false; error: string };
+
+/**
+ * Restricted, read-only / tab-scoped bridge channel exclusively for trusted top-frame
+ * model-page content scripts (`gemini.content.ts` / `aistudio.content.ts`).
+ * Never exposes mutating shell/file tools or privileged `gcb:ui-action` operations.
+ */
+export type ComposerBridgeMessage =
+  | { channel: 'gcb:composer-bridge'; action: 'getContext' }
+  | { channel: 'gcb:composer-bridge'; action: 'selectWorkspace'; workspaceId: string }
+  | {
+      channel: 'gcb:composer-bridge';
+      action: 'suggestFiles';
+      query: string;
+      workspaceId?: string;
+      limit?: number;
+      includeDirs?: boolean;
+    }
+  | {
+      channel: 'gcb:composer-bridge';
+      action: 'hydrateMentionAttachment';
+      workspaceId?: string;
+      relativePath: string;
+      startLine?: number;
+      endLine?: number;
+    }
+  | {
+      channel: 'gcb:composer-bridge';
+      action: 'handoffToWorkbench';
+      draftText: string;
+      workspaceId?: string;
+    };
+
+export interface ComposerBridgeContextSnapshot {
+  hostConnected: boolean;
+  selectedWorkspaceId: string | null;
+  selectedProjectName: string | null;
+  isMultiFolder: boolean;
+  workspaces: Array<{
+    workspaceId: string;
+    name: string;
+    displayHint: string;
+  }>;
+}
+
+export type ComposerBridgeResponse =
+  | { ok: true; context: ComposerBridgeContextSnapshot }
+  | { ok: true; items: WorkspaceFileSuggestItem[]; isMultiFolder: boolean }
+  | { ok: true; attachment: ComposerImageAttachment }
+  | { ok: true; handedOff: boolean }
   | { ok: false; error: string };

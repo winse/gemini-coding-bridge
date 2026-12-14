@@ -158,6 +158,117 @@ export interface SessionExportInfo {
   operations: Array<Record<string, unknown>>;
 }
 
+export interface WorkspaceFileSuggestItem {
+  workspaceId: string;
+  folderName: string;
+  isPrimaryWorkspace: boolean;
+  relativePath: string;
+  isDir: boolean;
+  size: number;
+  mtimeMs: number;
+  gitActive: boolean;
+  score: number;
+  matchIndices: number[];
+}
+
+export interface WorkspaceSuggestFilesResult {
+  items: WorkspaceFileSuggestItem[];
+  totalIndexed: number;
+  indexWarm: boolean;
+}
+
+export interface WorkspaceMentionTarget {
+  rawToken: string;
+  folderName?: string;
+  relativePath: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export type ResolvedWorkspaceMentionItem =
+  | {
+      rawToken: string;
+      kind: 'inline_text';
+      workspaceId: string;
+      folderName: string;
+      isPrimaryWorkspace: boolean;
+      relativePath: string;
+      totalLines: number;
+      sizeBytes: number;
+      hash: string;
+      text: string;
+    }
+  | {
+      rawToken: string;
+      kind: 'line_slice';
+      workspaceId: string;
+      folderName: string;
+      isPrimaryWorkspace: boolean;
+      relativePath: string;
+      startLine: number;
+      endLine: number;
+      totalLines: number;
+      sizeBytes: number;
+      truncated: boolean;
+      hash: string;
+      text: string;
+    }
+  | {
+      rawToken: string;
+      kind: 'outline';
+      workspaceId: string;
+      folderName: string;
+      isPrimaryWorkspace: boolean;
+      relativePath: string;
+      totalLines: number;
+      sizeBytes: number;
+      symbolCount: number;
+      truncated: boolean;
+      hash: string;
+      text: string;
+    }
+  | {
+      rawToken: string;
+      kind: 'directory';
+      workspaceId: string;
+      folderName: string;
+      isPrimaryWorkspace: boolean;
+      relativePath: string;
+      entries: string[];
+    }
+  | {
+      rawToken: string;
+      kind: 'attachment_ref';
+      attachmentKind: 'image' | 'document';
+      workspaceId: string;
+      folderName: string;
+      isPrimaryWorkspace: boolean;
+      relativePath: string;
+      mimeType: string;
+      sizeBytes: number;
+    }
+  | {
+      rawToken: string;
+      kind: 'unresolved';
+      reason: string;
+    };
+
+export interface WorkspaceResolveMentionsResult {
+  items: ResolvedWorkspaceMentionItem[];
+  usedInlineBytes: number;
+}
+
+export interface WorkspaceFileChunkResult {
+  workspaceId: string;
+  relativePath: string;
+  mimeType: string;
+  totalBytes: number;
+  offsetBytes: number;
+  readBytes: number;
+  eof: boolean;
+  base64Data: string;
+}
+
 export interface ToolClient {
   hello(): Promise<HostHelloInfo>;
   health(): Promise<Record<string, unknown>>;
@@ -263,6 +374,24 @@ export interface ToolClient {
   }): Promise<McpHubSnapshot>;
   listMcpImportCandidates?(): Promise<McpImportCandidate[]>;
   setProjectMcpTrust?(workspaceId: string, trusted: boolean): Promise<McpHubSnapshot>;
+  suggestWorkspaceFiles?(params: {
+    workspaceIds: string[];
+    query: string;
+    limit?: number;
+    includeDirs?: boolean;
+  }): Promise<WorkspaceSuggestFilesResult>;
+  resolveWorkspaceMentions?(params: {
+    workspaceIds: string[];
+    mentions: WorkspaceMentionTarget[];
+    maxFullFileBytes?: number;
+    maxTotalInlineBytes?: number;
+  }): Promise<WorkspaceResolveMentionsResult>;
+  readWorkspaceFileChunk?(params: {
+    workspaceId: string;
+    relativePath: string;
+    offsetBytes: number;
+    maxBytes?: number;
+  }): Promise<WorkspaceFileChunkResult>;
   getOutputFilterConfig?(): Promise<OutputFilterSnapshot>;
   setOutputFilterConfig?(patch: {
     enableBuiltinCompactor?: boolean;
@@ -789,7 +918,114 @@ export class NativeHostClient implements ToolClient {
     return (await this.transport.request('output.set_config', patch, 10_000)) as unknown as OutputFilterSnapshot;
   }
 
+  async suggestWorkspaceFiles(params: {
+    workspaceIds: string[];
+    query: string;
+    limit?: number;
+    includeDirs?: boolean;
+  }): Promise<WorkspaceSuggestFilesResult> {
+    return (await this.transport.request(
+      'workspace.suggest_files',
+      params,
+      8_000,
+    )) as unknown as WorkspaceSuggestFilesResult;
+  }
+
+  async resolveWorkspaceMentions(params: {
+    workspaceIds: string[];
+    mentions: WorkspaceMentionTarget[];
+    maxFullFileBytes?: number;
+    maxTotalInlineBytes?: number;
+  }): Promise<WorkspaceResolveMentionsResult> {
+    return (await this.transport.request(
+      'workspace.resolve_mentions',
+      params,
+      15_000,
+    )) as unknown as WorkspaceResolveMentionsResult;
+  }
+
+  async readWorkspaceFileChunk(params: {
+    workspaceId: string;
+    relativePath: string;
+    offsetBytes: number;
+    maxBytes?: number;
+  }): Promise<WorkspaceFileChunkResult> {
+    return (await this.transport.request(
+      'workspace.read_file_chunk',
+      params,
+      15_000,
+    )) as unknown as WorkspaceFileChunkResult;
+  }
+
   async clearLogs(): Promise<Record<string, unknown>> {
     return this.transport.request('logs.clear', {}, 10_000);
   }
+}
+
+export async function streamWorkspaceFileAsDataUrl(
+  client: Pick<ToolClient, 'readWorkspaceFileChunk'>,
+  params: {
+    workspaceId: string;
+    relativePath: string;
+    maxTotalBytes?: number;
+  },
+): Promise<{ dataUrl: string; mimeType: string; sizeBytes: number }> {
+  if (!client.readWorkspaceFileChunk) {
+    throw new Error('Host does not support workspace.read_file_chunk');
+  }
+  const maxAllowed = params.maxTotalBytes ?? 10 * 1024 * 1024;
+  const byteChunks: Uint8Array[] = [];
+  let offsetBytes = 0;
+  let mimeType = 'application/octet-stream';
+  let totalLength = 0;
+
+  for (let guard = 0; guard < 160; guard += 1) {
+    const chunk = await client.readWorkspaceFileChunk({
+      workspaceId: params.workspaceId,
+      relativePath: params.relativePath,
+      offsetBytes,
+      maxBytes: 96 * 1024,
+    });
+    mimeType = chunk.mimeType || mimeType;
+    if (chunk.totalBytes > maxAllowed) {
+      throw new Error(`文件体积 (${Math.round(chunk.totalBytes / 1024)} KB) 超出挂载上限`);
+    }
+    if (chunk.base64Data) {
+      const bin = atob(chunk.base64Data);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        arr[i] = bin.charCodeAt(i);
+      }
+      byteChunks.push(arr);
+      totalLength += arr.length;
+    }
+    offsetBytes += chunk.readBytes;
+    if (chunk.eof || chunk.readBytes === 0) {
+      break;
+    }
+  }
+
+  const merged = new Uint8Array(totalLength);
+  let pos = 0;
+  for (const part of byteChunks) {
+    merged.set(part, pos);
+    pos += part.length;
+  }
+
+  // Encode merged bytes into a single Base64 Data URL in 32 KiB chunks (avoid call stack overflow)
+  let binaryStr = '';
+  const step = 0x8000;
+  for (let i = 0; i < merged.length; i += step) {
+    const sub = merged.subarray(i, Math.min(i + step, merged.length));
+    let chunkStr = '';
+    for (let j = 0; j < sub.length; j += 1) {
+      chunkStr += String.fromCharCode(sub[j]!);
+    }
+    binaryStr += chunkStr;
+  }
+  return {
+    dataUrl: `data:${mimeType};base64,${btoa(binaryStr)}`,
+    mimeType,
+    sizeBytes: totalLength,
+  };
 }
