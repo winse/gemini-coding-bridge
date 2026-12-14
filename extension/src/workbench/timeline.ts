@@ -126,6 +126,73 @@ function isTriggeringUserMessage(msg: ChatMessage): boolean {
   );
 }
 
+export const MODEL_SWITCH_TIMELINE_TOOLTIP =
+  '在对话中途更改模型会降低性能，且可能导致积分消耗增加。';
+
+export function formatModelSwitchDividerText(fromModel: string, toModel: string): string {
+  return `模型已从 ${fromModel.replace(/\s+/g, ' ').trim()} 更改为 ${toModel.replace(/\s+/g, ' ').trim()}`;
+}
+
+export function isModelSwitchMessage(msg: Pick<ChatMessage, 'role' | 'parts'>): boolean {
+  return msg.role === 'system' && msg.parts.some((p) => p.kind === 'model_switch');
+}
+
+/**
+ * Appends or coalesces a trailing `model_switch` timeline notice on `messages`:
+ * - Consecutive switches before any new user/assistant turn (`A -> B` then `B -> C`) coalesce to `A -> C`.
+ * - Switching back to the pre-switch model (`A -> B` then `B -> A`) before any turn runs removes the redundant notice.
+ * Returns `true` if `messages` was mutated.
+ */
+export function appendOrCoalesceModelSwitchMessage(
+  messages: ChatMessage[],
+  opts: {
+    fromModel: string;
+    toModel: string;
+    round: number;
+    sessionId?: string;
+    timestampMs?: number;
+  },
+): boolean {
+  const fromClean = opts.fromModel.replace(/\s+/g, ' ').trim();
+  const toClean = opts.toModel.replace(/\s+/g, ' ').trim();
+  if (!fromClean || !toClean) return false;
+  const now = opts.timestampMs ?? Date.now();
+  const last = messages.length > 0 ? messages[messages.length - 1]! : null;
+  if (
+    last &&
+    last.role === 'system' &&
+    last.parts.length === 1 &&
+    last.parts[0]?.kind === 'model_switch'
+  ) {
+    const origFrom = last.parts[0].fromModel.replace(/\s+/g, ' ').trim();
+    const prevTo = last.parts[0].toModel.replace(/\s+/g, ' ').trim();
+    if (origFrom.toLowerCase() === toClean.toLowerCase()) {
+      messages.pop();
+      return true;
+    }
+    if (prevTo === toClean) {
+      return false;
+    }
+    last.parts = [{ kind: 'model_switch', fromModel: origFrom, toModel: toClean }];
+    last.timestampMs = now;
+    return true;
+  }
+
+  if (fromClean.toLowerCase() === toClean.toLowerCase()) {
+    return false;
+  }
+
+  messages.push({
+    id: `msg-sys-ms-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    role: 'system',
+    round: opts.round,
+    ...(opts.sessionId ? { originSessionId: opts.sessionId, originRound: opts.round } : {}),
+    timestampMs: now,
+    parts: [{ kind: 'model_switch', fromModel: fromClean, toModel: toClean }],
+  });
+  return true;
+}
+
 function isWalkthroughMessage(msg: Pick<ChatMessage, 'role' | 'parts'>): boolean {
   return msg.role === 'assistant' && msg.parts.some((p) => p.kind === 'walkthrough');
 }
@@ -429,17 +496,24 @@ export function groupChatTimelineSegments(
       // Historical finished turn (a subsequent user message exists) with earlier tool calls
       // followed by a final non-tool assistant reply (e.g. DOM-backfilled turn without `done` envelope).
       const hasSubsequentTurn = idx < buckets.length - 1;
-      const lastMsg = body.length > 0 ? body[body.length - 1]! : null;
-      const earlierHaveTools = body.slice(0, -1).some((m) => m.role === 'assistant' && hasToolParts(m));
+      let lastNonSwitchIdx = body.length - 1;
+      while (lastNonSwitchIdx >= 0 && isModelSwitchMessage(body[lastNonSwitchIdx]!)) {
+        lastNonSwitchIdx -= 1;
+      }
+      const lastMsg = lastNonSwitchIdx >= 0 ? body[lastNonSwitchIdx]! : null;
+      const earlierHaveTools =
+        lastNonSwitchIdx > 0 &&
+        body.slice(0, lastNonSwitchIdx).some((m) => m.role === 'assistant' && hasToolParts(m));
       if (hasSubsequentTurn && lastMsg && isReportWithoutTools(lastMsg) && earlierHaveTools) {
-        const intermediateMessages = body.slice(0, -1);
+        const intermediateMessages = body.slice(0, lastNonSwitchIdx);
+        const trailingMessages = body.slice(lastNonSwitchIdx + 1);
         return {
           key: `proc-${lastMsg.id}`,
           userMessage: bucket.userMessage,
           completed: true,
           intermediateMessages,
           finalMessages: [lastMsg],
-          trailingMessages: [],
+          trailingMessages,
           summary: summarizeIntermediateMessages(
             intermediateMessages,
             lastMsg.timestampMs,
@@ -560,6 +634,13 @@ export type ProcessNarrativeUnit =
       key: string;
       text: string;
       timestampMs: number;
+    }
+  | {
+      kind: 'model_switch';
+      key: string;
+      fromModel: string;
+      toModel: string;
+      timestampMs: number;
     };
 
 function pickPrimaryCategory(items: readonly ToolCallCardItem[]): ToolActivityCategory {
@@ -626,7 +707,16 @@ export function buildProcessNarrativeUnits(
   for (const msg of messages) {
     for (let pIdx = 0; pIdx < msg.parts.length; pIdx += 1) {
       const part = msg.parts[pIdx]!;
-      if (part.kind === 'steering') {
+      if (part.kind === 'model_switch') {
+        flushActivities();
+        units.push({
+          kind: 'model_switch',
+          key: `${msg.id}-ms-${pIdx}`,
+          fromModel: part.fromModel,
+          toModel: part.toModel,
+          timestampMs: msg.timestampMs,
+        });
+      } else if (part.kind === 'steering') {
         const clean = part.text.trim();
         if (!clean) continue;
         flushActivities();
