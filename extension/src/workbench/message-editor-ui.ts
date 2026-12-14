@@ -26,6 +26,8 @@ export interface RerunFromMessageParams {
   modelSelection?: PersistedModelSelection;
   /** True when the user switched models during this inline edit session. */
   modelChanged?: boolean;
+  /** Human-readable model display label active before this inline edit session switched models. */
+  previousModelLabel?: string;
 }
 
 export interface WorkbenchMessageEditorController {
@@ -43,7 +45,7 @@ export interface WorkbenchMessageEditorOptions {
   maxImageBytes?: number;
   modelPicker?: Pick<
     WorkbenchModelPickerHandle,
-    'createInlineTriggerButton' | 'getDesiredSelection' | 'isMenuOpen' | 'closeMenu'
+    'createInlineTriggerButton' | 'getDesiredSelection' | 'getCurrentDisplayLabel' | 'isMenuOpen' | 'closeMenu'
   >;
   images?: WorkbenchMessageEditorImageHelpers;
 }
@@ -164,6 +166,7 @@ export function mountWorkbenchMessageEditor(
   let editingOriginalImages: ComposerImageAttachment[] = [];
   let editingOriginalImageIds = new Set<string>();
   let editingInitialModelKey = '';
+  let editingInitialModelLabel = '';
   let imageSeq = 0;
   let submitting = false;
   let inlineModelTriggerDispose: (() => void) | null = null;
@@ -392,6 +395,7 @@ export function mountWorkbenchMessageEditor(
     editingOriginalImages = [];
     editingOriginalImageIds = new Set<string>();
     editingInitialModelKey = '';
+    editingInitialModelLabel = '';
     submitting = false;
     clearEditorDomOnly();
   }
@@ -420,9 +424,12 @@ export function mountWorkbenchMessageEditor(
       editingOriginalImages = initialImgs.map((img) => ({ ...img }));
       editingImages = initialImgs.map((img) => ({ ...img }));
       editingOriginalImageIds = new Set(initialImgs.map((img) => img.id));
-      editingInitialModelKey = serializeModelSelectionKey(
-        options?.modelPicker?.getDesiredSelection?.() ?? null,
-      );
+      const initModelSel = options?.modelPicker?.getDesiredSelection?.() ?? null;
+      editingInitialModelKey = serializeModelSelectionKey(initModelSel);
+      editingInitialModelLabel =
+        (options?.modelPicker?.getCurrentDisplayLabel?.() ?? initModelSel?.currentLabel ?? '')
+          .replace(/\s+/g, ' ')
+          .trim();
     }
 
     const bubble = msgWrap.querySelector<HTMLElement>('.wb-user-bubble');
@@ -680,6 +687,9 @@ export function mountWorkbenchMessageEditor(
           const nextModelKey = serializeModelSelectionKey(currentModelSel);
           if (nextModelKey && nextModelKey !== editingInitialModelKey) {
             params.modelChanged = true;
+            if (editingInitialModelLabel) {
+              params.previousModelLabel = editingInitialModelLabel;
+            }
           }
         }
 
