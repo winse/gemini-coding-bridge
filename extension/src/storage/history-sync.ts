@@ -32,6 +32,8 @@ export interface SessionThreadSummary {
   round: number;
   state: TaskCheckpoint['state'];
   summary: string;
+  /** Epoch milliseconds when this conversation task originally started. */
+  startedAtMs?: number;
   updatedAtMs: number;
   /** Live bound tabId when this conversation is currently owned by an active/open runtime slot. */
   tabId?: number;
@@ -372,12 +374,65 @@ function summarizeSynthesizedToolCall(name: string, args: Record<string, unknown
   }
 }
 
-function earliestTimestamp(cp: TaskCheckpoint): number {
-  const firstMsgTs = cp.messages?.[0]?.timestampMs;
-  if (typeof firstMsgTs === 'number' && Number.isFinite(firstMsgTs)) {
-    return firstMsgTs;
+const MIN_PLAUSIBLE_EPOCH_MS = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+const MAX_PLAUSIBLE_EPOCH_MS = 4_102_444_800_000; // 2100-01-01T00:00:00Z
+
+export function parseSessionIdStartedAtMs(sessionId: string | null | undefined): number | undefined {
+  if (!sessionId) return undefined;
+  const m = /^s-([0-9a-z]{8,9})-[0-9a-z]{2,10}$/i.exec(sessionId.trim());
+  if (!m?.[1]) return undefined;
+  const parsed = Number.parseInt(m[1], 36);
+  if (
+    Number.isFinite(parsed) &&
+    parsed >= MIN_PLAUSIBLE_EPOCH_MS &&
+    parsed <= MAX_PLAUSIBLE_EPOCH_MS
+  ) {
+    return parsed;
   }
-  return cp.updatedAtMs ?? 0;
+  return undefined;
+}
+
+export function resolveCheckpointStartedAtMs(
+  cp: Pick<TaskCheckpoint, 'startedAtMs' | 'sessionId' | 'messages' | 'logs' | 'updatedAtMs'>,
+): number {
+  const candidates: number[] = [];
+  if (typeof cp.startedAtMs === 'number' && Number.isFinite(cp.startedAtMs) && cp.startedAtMs > 0) {
+    candidates.push(cp.startedAtMs);
+  }
+  for (const msg of cp.messages ?? []) {
+    if (
+      typeof msg.timestampMs === 'number' &&
+      Number.isFinite(msg.timestampMs) &&
+      msg.timestampMs > 0
+    ) {
+      candidates.push(msg.timestampMs);
+      break;
+    }
+  }
+  for (const log of cp.logs ?? []) {
+    if (
+      typeof log.timestampMs === 'number' &&
+      Number.isFinite(log.timestampMs) &&
+      log.timestampMs > 0
+    ) {
+      candidates.push(log.timestampMs);
+      break;
+    }
+  }
+  const fromId = parseSessionIdStartedAtMs(cp.sessionId);
+  if (fromId !== undefined) {
+    candidates.push(fromId);
+  }
+  if (candidates.length > 0) {
+    return Math.min(...candidates);
+  }
+  return typeof cp.updatedAtMs === 'number' && Number.isFinite(cp.updatedAtMs) && cp.updatedAtMs > 0
+    ? cp.updatedAtMs
+    : 0;
+}
+
+function earliestTimestamp(cp: TaskCheckpoint): number {
+  return resolveCheckpointStartedAtMs(cp);
 }
 
 /**
@@ -514,6 +569,21 @@ export function mergeConversationCheckpoints(
     }
   }
   latest.protocolBootstrapped = activeChain.some((c) => c.protocolBootstrapped !== false);
+  const chainStartCandidates = activeChain
+    .map((c) => resolveCheckpointStartedAtMs(c))
+    .filter((ts) => ts > 0);
+  if (chainStartCandidates.length > 0) {
+    latest.startedAtMs = Math.min(...chainStartCandidates);
+  }
+  if (!latest.activeModelLabel) {
+    for (let i = activeChain.length - 1; i >= 0; i -= 1) {
+      const candidateModel = activeChain[i]?.activeModelLabel?.trim();
+      if (candidateModel) {
+        latest.activeModelLabel = candidateModel;
+        break;
+      }
+    }
+  }
 
   return { checkpoint: latest, changed: true };
 }
@@ -1236,6 +1306,11 @@ export function summarizeRecentSessions(
     const pendingOutbound = isPendingManualSendCheckpoint(latest);
     const autoSending = isAutoSendingCheckpoint(latest);
     const needsAttention = isAttentionPausedCheckpoint(latest);
+    const startCandidates = activeChain
+      .map((item) => resolveCheckpointStartedAtMs(item))
+      .filter((ts) => ts > 0);
+    const startedAtMs =
+      startCandidates.length > 0 ? Math.min(...startCandidates) : (latest.updatedAtMs ?? 0);
     summaries.push({
       sessionId: latest.sessionId,
       platform: latest.platform ?? 'gemini',
@@ -1248,6 +1323,7 @@ export function summarizeRecentSessions(
       round: Math.max(latest.round, totalRound),
       state: latest.state,
       summary: latest.currentActivity ?? latest.finalSummary ?? latest.recentSummary ?? '',
+      ...(startedAtMs > 0 ? { startedAtMs } : {}),
       updatedAtMs: latest.updatedAtMs ?? 0,
       ...(pendingApproval ? { hasPendingApproval: true } : {}),
       ...(latest.pendingFileLock ? { hasPendingFileLock: true } : {}),
