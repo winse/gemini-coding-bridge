@@ -15,8 +15,8 @@ export interface RoleProfile {
   allowedTools: ReadonlySet<ToolName>;
 }
 
-const READ_TOOLS: ToolName[] = ['project_info', 'list_files', 'search', 'read_files', 'tool_lookup', 'get_tool_schema'];
-const JOB_TOOLS: ToolName[] = ['run_command', 'start_job', 'poll_job', 'stop_job'];
+const READ_TOOLS: ToolName[] = ['project_info', 'list_files', 'search', 'read_files', 'tool_lookup', 'get_tool_schema', 'lesson_search'];
+const JOB_TOOLS: ToolName[] = ['run_command', 'start_job', 'poll_job', 'stop_job', 'lesson_record'];
 const EDIT_TOOLS: ToolName[] = ['edit_files', 'write_file'];
 
 export const SUBAGENT_ROLE_PROFILES: Record<SubagentRoleName, RoleProfile> = {
