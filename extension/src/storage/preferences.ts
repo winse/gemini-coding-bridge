@@ -155,6 +155,10 @@ export interface BridgePreferences {
    */
   bootstrapIncludeProjectInstructions?: boolean;
   /**
+   * Round-1 Bootstrap Control: preload global cross-project Agent Lessons index (`~/.gcb/lessons/AGENTS.md`, <= 4 KiB) into first turn (default `true`).
+   */
+  bootstrapIncludeGlobalLessons?: boolean;
+  /**
    * Round-1 Bootstrap Control: expose active local MCP Hub tool catalog in first turn (default `true`).
    */
   bootstrapIncludeMcpTools?: boolean;
@@ -183,6 +187,7 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   bootstrapIncludeTree: true,
   bootstrapIncludeGitStatus: true,
   bootstrapIncludeProjectInstructions: true,
+  bootstrapIncludeGlobalLessons: true,
   bootstrapIncludeMcpTools: true,
 };
 
@@ -229,6 +234,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     merged.bootstrapIncludeTree = merged.bootstrapIncludeTree !== false;
     merged.bootstrapIncludeGitStatus = merged.bootstrapIncludeGitStatus !== false;
     merged.bootstrapIncludeProjectInstructions = merged.bootstrapIncludeProjectInstructions !== false;
+    merged.bootstrapIncludeGlobalLessons = merged.bootstrapIncludeGlobalLessons !== false;
     merged.bootstrapIncludeMcpTools = merged.bootstrapIncludeMcpTools !== false;
     merged.aiTimeoutMaxRetries = clampRetryCount(
       merged.aiTimeoutMaxRetries,
@@ -245,6 +251,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
       includeTree: merged.bootstrapIncludeTree,
       includeGitStatus: merged.bootstrapIncludeGitStatus,
       includeProjectInstructions: merged.bootstrapIncludeProjectInstructions,
+      includeGlobalLessons: merged.bootstrapIncludeGlobalLessons,
       includeMcpTools: merged.bootstrapIncludeMcpTools,
     });
     return merged;
@@ -279,6 +286,7 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
     next.bootstrapIncludeTree = next.bootstrapIncludeTree !== false;
     next.bootstrapIncludeGitStatus = next.bootstrapIncludeGitStatus !== false;
     next.bootstrapIncludeProjectInstructions = next.bootstrapIncludeProjectInstructions !== false;
+    next.bootstrapIncludeGlobalLessons = next.bootstrapIncludeGlobalLessons !== false;
     next.bootstrapIncludeMcpTools = next.bootstrapIncludeMcpTools !== false;
   next.aiTimeoutMaxRetries = clampRetryCount(
     next.aiTimeoutMaxRetries,
@@ -300,6 +308,7 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
     includeTree: next.bootstrapIncludeTree,
     includeGitStatus: next.bootstrapIncludeGitStatus,
     includeProjectInstructions: next.bootstrapIncludeProjectInstructions,
+    includeGlobalLessons: next.bootstrapIncludeGlobalLessons,
     includeMcpTools: next.bootstrapIncludeMcpTools,
   });
   return next;

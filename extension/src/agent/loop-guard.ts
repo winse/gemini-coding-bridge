@@ -140,6 +140,8 @@ function extractExplorationKeys(call: ToolCallItem): string[] {
     }
     case 'tool_lookup':
     case 'get_tool_schema':
+    case 'lesson_search':
+    case 'lesson_record':
       return [`meta:${call.name}:${stableStringify(args)}`];
     default:
       if (call.name.startsWith(LOCAL_MCP_PREFIX)) {

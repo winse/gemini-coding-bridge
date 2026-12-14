@@ -305,6 +305,14 @@ fn load_project_instructions(canonical_root: &Path) -> Option<Value> {
 
 /// V6 P0.1: Collect a compact (<10 KiB, <120ms) workspace bootstrap snapshot for first-turn injection.
 pub fn collect_workspace_bootstrap(canonical_root: &Path, project_name: &str) -> Value {
+    collect_workspace_bootstrap_with_lessons_dir(canonical_root, project_name, None)
+}
+
+pub fn collect_workspace_bootstrap_with_lessons_dir(
+    canonical_root: &Path,
+    project_name: &str,
+    lessons_dir_override: Option<&Path>,
+) -> Value {
     let started = Instant::now();
     let project_info = execute_project_info(canonical_root, project_name).unwrap_or_else(|_| {
         json!({
@@ -383,6 +391,8 @@ pub fn collect_workspace_bootstrap(canonical_root: &Path, project_name: &str) ->
     };
 
     let instructions = load_project_instructions(canonical_root);
+    let global_lessons =
+        crate::lessons::load_global_lessons_bootstrap(lessons_dir_override, None);
 
     json!({
         "projectName": project_name,
@@ -394,6 +404,7 @@ pub fn collect_workspace_bootstrap(canonical_root: &Path, project_name: &str) ->
         "treeTruncatedCount": tree_truncated_count,
         "git": git,
         "instructions": instructions,
+        "globalLessons": global_lessons,
         "durationMs": started.elapsed().as_millis() as u64
     })
 }

@@ -54,6 +54,14 @@ export interface WorkspaceBootstrapSnapshot {
     totalBytes?: number;
     headings?: string[];
   } | null;
+  globalLessons?: {
+    path: string;
+    content: string;
+    truncated?: boolean;
+    keptLines?: number;
+    totalBytes?: number;
+    redacted?: boolean;
+  } | null;
   durationMs?: number;
 }
 

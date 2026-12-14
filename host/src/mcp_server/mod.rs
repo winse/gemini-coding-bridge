@@ -832,6 +832,40 @@ pub fn exposed_mcp_tools() -> Value {
                     }
                 }
             }
+        },
+        {
+            "name": "lesson_search",
+            "description": "Search the global cross-project Agent Lessons store (~/.gcb/lessons) by symptom fingerprint, error message, command, lesson ID (e.g. L001), or tags.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Error substring, symptom keyword, or command keyword." },
+                    "id": { "type": "string", "description": "Exact lesson ID (e.g. 'L001')." },
+                    "command": { "type": "string", "description": "Optional command prefix filter (e.g. 'git push')." },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "limit": { "type": "integer", "description": "Max lessons to return (1..20, default 5)." }
+                }
+            }
+        },
+        {
+            "name": "lesson_record",
+            "description": "Record or update (deduplicate & increment occurrences) a verified troubleshooting lesson in ~/.gcb/lessons, atomically refreshing AGENTS.md (<= 4 KiB) and committing to local Git.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Optional existing lesson ID (e.g. 'L001') to update and increment." },
+                    "title": { "type": "string", "description": "Concise title of the problem." },
+                    "slug": { "type": "string", "description": "Optional short ASCII hyphenated slug for the filename." },
+                    "commands": { "type": "array", "items": { "type": "string" }, "description": "Related command prefixes (e.g. ['git push', 'ssh'])." },
+                    "fingerprints": { "type": "array", "items": { "type": "string" }, "description": "Exact stderr/output substrings or 're:<regex>' patterns for auto-matching." },
+                    "rootCause": { "type": "string", "description": "Technical root cause." },
+                    "rootCauseConfirmed": { "type": "boolean", "description": "True if verified, false if hypothesis." },
+                    "solution": { "type": "string", "description": "Copy-pasteable fix command or script path." },
+                    "forbiddenAttempts": { "type": "string", "description": "Ineffective retries that must NOT be repeated." },
+                    "verification": { "type": "string", "description": "How to verify the fix succeeded." },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            }
         }
     ])
 }

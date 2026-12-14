@@ -57,6 +57,30 @@ impl HostServer {
             "gcb_followup" => {
                 return self.handle_mcp_gcb_followup(client_ctx, args).await;
             }
+            "lesson_search" => {
+                let lessons_ovr = self.inner.lessons_dir_override.clone();
+                let args_owned = args.clone();
+                return tokio::task::spawn_blocking(move || {
+                    crate::lessons::execute_lesson_search(lessons_ovr.as_deref(), None, &args_owned)
+                })
+                .await
+                .map_err(|e| HostError::unknown_outcome(format!("lesson_search panicked: {e}")))?;
+            }
+            "lesson_record" => {
+                let lessons_ovr = self.inner.lessons_dir_override.clone();
+                let args_owned = args.clone();
+                let src_client = client_ctx.client_name.clone();
+                return tokio::task::spawn_blocking(move || {
+                    crate::lessons::execute_lesson_record(
+                        lessons_ovr.as_deref(),
+                        None,
+                        &args_owned,
+                        src_client.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| HostError::unknown_outcome(format!("lesson_record panicked: {e}")))?;
+            }
             _ => {}
         }
 

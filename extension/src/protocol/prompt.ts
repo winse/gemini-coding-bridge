@@ -24,6 +24,7 @@ export interface PromptContext {
     includeTree?: boolean;
     includeGitStatus?: boolean;
     includeProjectInstructions?: boolean;
+    includeGlobalLessons?: boolean;
     includeMcpTools?: boolean;
   };
 }
@@ -68,6 +69,10 @@ export const TOOL_SIGNATURES: Record<BuiltinToolName, string> = {
   stop_subagent: '- stop_subagent({id}) -> 终止不再需要的子代理并释放槽位',
   tool_lookup: '- tool_lookup({query?, server?}) -> 按关键词检索本地已挂载 MCP 工具',
   get_tool_schema: '- get_tool_schema({names:[...]}) -> 获取指定 local_mcp__* 工具的输入 JSON Schema',
+  lesson_search:
+    '- lesson_search({query?, id?, command?, tags?, limit?}) -> 检索全局跨项目经验库 (~/.gcb/lessons) 中的症状指纹、根因与已验证解法',
+  lesson_record:
+    '- lesson_record({title, fingerprints, rootCause, solution, id?, slug?, commands?, rootCauseConfirmed?, forbiddenAttempts?, verification?, tags?}) -> 排查解决通用问题后查重写入全局经验库（自动递增计数、同步索引与本地 Git）',
 };
 
 function isWindowsOs(os?: string): boolean {
@@ -115,7 +120,8 @@ function formatWorkspaceBootstrapSection(
   const incTree = opts?.includeTree !== false;
   const incGit = opts?.includeGitStatus !== false;
   const incInstr = opts?.includeProjectInstructions !== false;
-  if (!incTree && !incGit && !incInstr) return [];
+  const incGlobalLessons = opts?.includeGlobalLessons !== false;
+  if (!incTree && !incGit && !incInstr && !incGlobalLessons) return [];
 
   const bodyLines: string[] = [];
   if (incTree) {
@@ -157,6 +163,13 @@ function formatWorkspaceBootstrapSection(
     }
     bodyLines.push(instr.content);
   }
+  if (incGlobalLessons && bootstrap.globalLessons && bootstrap.globalLessons.content) {
+    const gl = bootstrap.globalLessons;
+    bodyLines.push(
+      `[全局经验库 ${gl.path}${gl.truncated ? '（已截断前 4 KiB，可按需调用 lesson_search 检索完整条目）' : ''}]`,
+    );
+    bodyLines.push(gl.content);
+  }
   if (bodyLines.length === 0) return [];
   return [
     '[工作区快照（已预加载，无需重复调用 project_info / 顶层 list_files）]',
@@ -174,6 +187,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
         'list_files',
         'search',
         'read_files',
+        'lesson_search',
         ...(enableSub
           ? ([
               'spawn_subagents',
@@ -194,6 +208,8 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
         'start_job',
         'poll_job',
         'stop_job',
+        'lesson_search',
+        'lesson_record',
         ...(enableSub
           ? ([
               'spawn_subagents',
@@ -286,6 +302,8 @@ export function buildSubagentTaskPrompt(ctx: SubagentPromptContext): string {
     'start_job',
     'poll_job',
     'stop_job',
+    'lesson_search',
+    'lesson_record',
   ];
   const allowedLines = builtinNames
     .filter((t) => ctx.allowedTools.has(t))
@@ -617,6 +635,10 @@ export function buildSampleToolCallJson(toolName: BuiltinToolName): string {
       return '{"id":"c1","name":"run_command","args":{"program":"...","args":[]}}';
     case 'project_info':
       return '{"id":"c1","name":"project_info","args":{}}';
+    case 'lesson_search':
+      return '{"id":"c1","name":"lesson_search","args":{"query":"..."}}';
+    case 'lesson_record':
+      return '{"id":"c1","name":"lesson_record","args":{"title":"...","fingerprints":["..."],"rootCause":"...","solution":"..."}}';
     default:
       return `{"id":"c1","name":"${toolName}","args":{}}`;
   }

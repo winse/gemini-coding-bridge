@@ -64,6 +64,8 @@ const KNOWN_TOOL_LABELS: Record<string, string> = {
   stop_subagent: '停止子代理',
   tool_lookup: '检索 MCP',
   get_tool_schema: '查看 MCP 参数',
+  lesson_search: '查询经验库',
+  lesson_record: '记录经验库',
 };
 
 export function isLikelyGcbResultsJsonPrefix(raw: string): boolean {

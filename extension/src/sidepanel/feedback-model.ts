@@ -110,6 +110,16 @@ function describeToolCallActivityBase(call: ToolCallItem): string {
       return `正在检索本地 MCP 工具目录：${String(call.args.query ?? '*')}`;
     case 'get_tool_schema':
       return '正在拉取本地 MCP 工具参数 Schema';
+    case 'lesson_search': {
+      const q = String(call.args.id ?? call.args.query ?? call.args.command ?? '').trim();
+      return q ? `正在检索全局经验库：${q.slice(0, 40)}` : '正在浏览全局经验库';
+    }
+    case 'lesson_record': {
+      const target = String(call.args.id ?? call.args.title ?? '').trim();
+      return target
+        ? `正在记录全局经验库：${target.slice(0, 40)}`
+        : '正在记录全局经验库';
+    }
     default: {
       if (call.name.startsWith('local_mcp__')) {
         const rest = call.name.slice('local_mcp__'.length);

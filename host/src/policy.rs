@@ -32,6 +32,7 @@ pub enum ToolCategory {
     FileMutate,
     ShellCommand,
     JobControl,
+    LessonWrite,
     ExternalMcp,
 }
 
@@ -40,10 +41,13 @@ pub fn classify_tool(name: &str) -> HostResult<ToolCategory> {
         return Ok(ToolCategory::ExternalMcp);
     }
     match name {
-        "project_info" | "list_files" | "search" | "read_files" => Ok(ToolCategory::ReadSearch),
+        "project_info" | "list_files" | "search" | "read_files" | "lesson_search" => {
+            Ok(ToolCategory::ReadSearch)
+        }
         "edit_files" | "write_file" => Ok(ToolCategory::FileMutate),
         "run_command" | "start_job" => Ok(ToolCategory::ShellCommand),
         "poll_job" | "stop_job" => Ok(ToolCategory::JobControl),
+        "lesson_record" => Ok(ToolCategory::LessonWrite),
         _ => Err(HostError::tool_not_found(format!("Unknown tool '{name}'"))),
     }
 }
@@ -167,6 +171,12 @@ impl PolicyEngine {
         let category = classify_tool(tool_name)?;
         match category {
             ToolCategory::ReadSearch | ToolCategory::JobControl => Ok(()),
+            ToolCategory::LessonWrite => match mode {
+                PermissionMode::Ask => Err(HostError::permission_denied(
+                    "Tool 'lesson_record' is forbidden in 'Ask' mode",
+                )),
+                PermissionMode::Edit | PermissionMode::Agent => Ok(()),
+            },
             ToolCategory::ExternalMcp => self.verify_and_consume_approval(
                 approval_id,
                 workspace_id,

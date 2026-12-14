@@ -17,6 +17,7 @@ export interface SetupPreferencesPatch {
   bootstrapIncludeTree?: boolean;
   bootstrapIncludeGitStatus?: boolean;
   bootstrapIncludeProjectInstructions?: boolean;
+  bootstrapIncludeGlobalLessons?: boolean;
   bootstrapIncludeMcpTools?: boolean;
   dockEnabled?: boolean;
   dockDefaultPlatform?: WebModelPlatform;
@@ -72,6 +73,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     bootstrapIncludeTree: true,
     bootstrapIncludeGitStatus: true,
     bootstrapIncludeProjectInstructions: true,
+    bootstrapIncludeGlobalLessons: true,
     bootstrapIncludeMcpTools: true,
     // Workspace authorization default
     newWsAllowSubdirs: true,
@@ -101,6 +103,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       bootstrapIncludeTree: form.bootstrapIncludeTree,
       bootstrapIncludeGitStatus: form.bootstrapIncludeGitStatus,
       bootstrapIncludeProjectInstructions: form.bootstrapIncludeProjectInstructions,
+      bootstrapIncludeGlobalLessons: form.bootstrapIncludeGlobalLessons,
       bootstrapIncludeMcpTools: form.bootstrapIncludeMcpTools,
       dockEnabled: form.dockEnabled,
       dockDefaultPlatform: form.dockDefaultPlatform,
@@ -476,6 +479,16 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       desc: '若根目录存在规范文件且不含密钥，自动预载前 6 KiB 与章节大纲，让首轮代码风格一步到位。',
       onChange: (v) => {
         form.bootstrapIncludeProjectInstructions = v;
+      },
+    });
+
+    addBootstrapToggle({
+      testId: 'check-bootstrap-global-lessons',
+      checked: form.bootstrapIncludeGlobalLessons,
+      title: '全局经验库与熔断基线（~/.gcb/lessons/AGENTS.md）',
+      desc: '独立预载跨项目通用经验库索引（≤ 4 KiB，自动脱敏），遇到同类问题直接复用已验证解法。',
+      onChange: (v) => {
+        form.bootstrapIncludeGlobalLessons = v;
       },
     });
 
@@ -1070,6 +1083,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     });
     const copyAiStudioDomainBtn = el('button', 'btn btn-xs', '复制 aistudio.google.com');
     copyAiStudioDomainBtn.type = 'button';
+    copyAiStudioDomainBtn.dataset.testid = 'btn-copy-domain-aistudio';
     copyAiStudioDomainBtn.addEventListener('click', () => {
       void navigator.clipboard?.writeText('aistudio.google.com');
       setFeedback('已复制域名：aistudio.google.com');
@@ -1138,6 +1152,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         form.bootstrapIncludeTree = p.bootstrapIncludeTree !== false;
         form.bootstrapIncludeGitStatus = p.bootstrapIncludeGitStatus !== false;
         form.bootstrapIncludeProjectInstructions = p.bootstrapIncludeProjectInstructions !== false;
+        form.bootstrapIncludeGlobalLessons = p.bootstrapIncludeGlobalLessons !== false;
         form.bootstrapIncludeMcpTools = p.bootstrapIncludeMcpTools !== false;
         form.dockEnabled = p.dockEnabled !== false;
         form.dockDefaultPlatform = p.dockDefaultPlatform ?? 'gemini';
