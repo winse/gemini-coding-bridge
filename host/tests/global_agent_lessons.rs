@@ -1,5 +1,6 @@
 use gcb_host::lessons::{
-    execute_lesson_record, match_lessons_for_command_failure, GLOBAL_LESSONS_MAX_BYTES,
+    execute_lesson_record, execute_lesson_record_with_git_bin, execute_lesson_search,
+    match_lessons_for_command_failure, GLOBAL_LESSONS_MAX_BYTES,
 };
 use gcb_host::mcp_server::stdio_proxy::{run_mcp_stdio_proxy_streams, StdioProxyOptions};
 use gcb_host::rpc::HostServer;
@@ -93,6 +94,39 @@ async fn lessons_store_stays_empty_by_default_and_creates_lazily_on_first_record
     assert!(agents_md.len() <= GLOBAL_LESSONS_MAX_BYTES);
     assert!(agents_md.contains("全局经验库"));
     assert!(agents_md.contains("[L001]"));
+
+    // When `git` is NOT installed on the machine, lesson_record silently skips .git / .gitignore and still succeeds
+    let no_git_lessons_dir = temp_home.path().join(".gcb").join("lessons-no-git");
+    let no_git_res = execute_lesson_record_with_git_bin(
+        Some(&no_git_lessons_dir),
+        None,
+        &json!({
+            "title": "无 Git 环境照常记录经验",
+            "slug": "works-without-git",
+            "commands": ["npm test"],
+            "fingerprints": ["ERR_NO_GIT_ENV"],
+            "rootCause": "精简容器或便携环境未安装 git",
+            "solution": "经验库在无 git 环境下自动跳过版本库初始化，直接落盘 Markdown 与索引"
+        }),
+        Some("s-no-git"),
+        "__gcb_nonexistent_git_binary__",
+    )
+    .unwrap();
+    assert_eq!(no_git_res["ok"], true);
+    assert_eq!(no_git_res["action"], "created");
+    assert_eq!(no_git_res["id"], "L001");
+    assert_eq!(no_git_res["gitCommitted"], false);
+    assert!(!no_git_lessons_dir.join(".git").exists());
+    assert!(!no_git_lessons_dir.join(".gitignore").exists());
+    assert!(no_git_lessons_dir.join("AGENTS.md").is_file());
+    assert!(no_git_lessons_dir
+        .join("items")
+        .join("L001-works-without-git.md")
+        .is_file());
+    let search_no_git =
+        execute_lesson_search(Some(&no_git_lessons_dir), None, &json!({ "query": "ERR_NO_GIT_ENV" }))
+            .unwrap();
+    assert_eq!(search_no_git["total"], 1);
 }
 
 #[tokio::test]
