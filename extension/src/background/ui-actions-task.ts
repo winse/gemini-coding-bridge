@@ -1,5 +1,11 @@
 import { isActiveAgentState } from '../agent/loop';
 import { isExternalNonWorkbenchCheckpoint } from '../storage/history-sync';
+import { formatModelDisplayLabel, resolveModelDisplayLabel } from '../adapter/common/model-picker';
+import {
+  applyEditRerunModelSwitchOnCheckpoint,
+  initializeCheckpointStartAndModel,
+  recordModelSwitchOnCheckpoint,
+} from '../agent/checkpoint-model-switch';
 import { isCheckpointMatchingTabConversation } from '../workbench/timeline';
 import { resolveStartTaskPlan } from '../agent/session-manager';
 import { ConversationSnapshot } from '../adapter/common/types';
@@ -30,6 +36,22 @@ import {
   sendTopFrameContentCmd,
 } from './tab-adapter';
 import { BackgroundActionEnv, UiActionInvocation } from './ui-action-env';
+
+function resolveEffectiveActionModelLabel(
+  platform: WebModelPlatform,
+  explicitLabel: string | undefined,
+  savedSel: { currentLabel: string; submenuLabel?: string } | undefined,
+): string | undefined {
+  const cleanExplicit = (explicitLabel ?? '').replace(/\s+/g, ' ').trim();
+  if (cleanExplicit) return cleanExplicit;
+  if (platform === 'aistudio' || !savedSel?.currentLabel) return undefined;
+  const formatted =
+    formatModelDisplayLabel(
+      resolveModelDisplayLabel(savedSel.currentLabel, [], savedSel.submenuLabel),
+    ) || savedSel.currentLabel;
+  const cleanSaved = formatted.replace(/\s+/g, ' ').trim();
+  return cleanSaved || undefined;
+}
 
 export async function handleTaskLifecycleUiAction(
   env: BackgroundActionEnv,
@@ -262,6 +284,19 @@ export async function handleTaskLifecycleUiAction(
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: targetPlatform,
                   });
+                  if (
+                    initializeCheckpointStartAndModel(newSlot.runtime.getCheckpoint(), {
+                      modelLabel: resolveEffectiveActionModelLabel(
+                        targetPlatform,
+                        msg.modelLabel,
+                        prefs.selectedModelByPlatform?.[targetPlatform],
+                      ),
+                    })
+                  ) {
+                    await store
+                      .saveCheckpoint(newSlot.runtime.getCheckpoint()!, { preserveUpdatedAt: true })
+                      .catch(() => undefined);
+                  }
                   env.recentSessionsDirty = true;
                   const responseTarget = isEmbedded ? senderHostTab! : newTarget;
                   const nextState = await buildDashboardState(responseTarget, {
@@ -280,6 +315,13 @@ export async function handleTaskLifecycleUiAction(
                 let continuedExisting = false;
                 if (plan.shouldAutoContinue) {
                   slot.suppressedAutoSyncKey = null;
+                  recordModelSwitchOnCheckpoint(slot.runtime.getCheckpoint(), {
+                    toModel: resolveEffectiveActionModelLabel(
+                      targetPlatform,
+                      msg.modelLabel,
+                      prefs.selectedModelByPlatform?.[targetPlatform],
+                    ),
+                  });
                   await slot.runtime.continueUserConversation({
                     userMessage: msg.userTask,
                     mode: prefs.mode,
@@ -323,6 +365,19 @@ export async function handleTaskLifecycleUiAction(
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: targetPlatform,
                   });
+                  if (
+                    initializeCheckpointStartAndModel(slot.runtime.getCheckpoint(), {
+                      modelLabel: resolveEffectiveActionModelLabel(
+                        targetPlatform,
+                        msg.modelLabel,
+                        prefs.selectedModelByPlatform?.[targetPlatform],
+                      ),
+                    })
+                  ) {
+                    await store
+                      .saveCheckpoint(slot.runtime.getCheckpoint()!, { preserveUpdatedAt: true })
+                      .catch(() => undefined);
+                  }
                 }
                 env.recentSessionsDirty = true;
                 sendResponse({ ok: true, tabId: targetTabId, state: await stateFor(target) });
@@ -369,6 +424,13 @@ export async function handleTaskLifecycleUiAction(
                   projectId: cp.projectId,
                   workspaceId: wsIdForContinue,
                 });
+                recordModelSwitchOnCheckpoint(cp, {
+                  toModel: resolveEffectiveActionModelLabel(
+                    target.platform,
+                    msg.modelLabel,
+                    prefs.selectedModelByPlatform?.[target.platform],
+                  ),
+                });
                 await slot.runtime.continueUserConversation({
                   userMessage: msg.userMessage,
                   mode: prefs.mode,
@@ -382,6 +444,55 @@ export async function handleTaskLifecycleUiAction(
                 });
                 env.recentSessionsDirty = true;
                 sendResponse({ ok: true, state: await stateFor(target) });
+                return true;
+              }
+              case 'recordModelSwitch': {
+                const target = await resolveSenderTargetTab(sender, msg.targetTabId, {
+                  fallbackAnyTab: false,
+                });
+                if (!target) {
+                  sendResponse({ ok: true, changed: false });
+                  return true;
+                }
+                const slot = sessionManager.getSlot(target.tabId);
+                const cp = slot?.runtime.getCheckpoint() ?? null;
+                if (!slot || !cp || isExternalNonWorkbenchCheckpoint(cp)) {
+                  sendResponse({ ok: true, changed: false });
+                  return true;
+                }
+                const snapResp = await sendTopFrameContentCmd<{
+                  ok: boolean;
+                  snapshot?: ConversationSnapshot;
+                }>(target.tabId, { channel: 'gcb:content-cmd', cmd: 'snapshot' }).catch(
+                  () => null,
+                );
+                if (
+                  snapResp?.ok &&
+                  snapResp.snapshot &&
+                  !isCheckpointMatchingTabConversation(cp, {
+                    tabId: target.tabId,
+                    platform: target.platform,
+                    conversationKey: snapResp.snapshot.conversationKey,
+                    documentId: snapResp.snapshot.documentId,
+                  })
+                ) {
+                  sendResponse({ ok: true, changed: false });
+                  return true;
+                }
+                const { messageMutated, labelMutated } = recordModelSwitchOnCheckpoint(cp, {
+                  fromModel: msg.fromModel,
+                  toModel: msg.toModel,
+                });
+                if (messageMutated || labelMutated) {
+                  await store
+                    .saveCheckpoint(cp, { preserveUpdatedAt: true })
+                    .catch(() => undefined);
+                }
+                const nextState = await stateFor(target);
+                if (messageMutated) {
+                  await broadcastDashboardState();
+                }
+                sendResponse({ ok: true, changed: messageMutated, state: nextState });
                 return true;
               }
               case 'editAndRerunMessage': {
@@ -404,6 +515,7 @@ export async function handleTaskLifecycleUiAction(
                     : (msg.modelSelection ?? prefs.selectedModelByPlatform?.[target.platform]);
                 const slot = sessionManager.getOrCreateSlot(target.tabId, target.platform);
                 const cp = slot.runtime.getCheckpoint();
+                const preEditModelLabel = cp?.activeModelLabel;
                 if (!cp) {
                   throw new Error('当前无历史会话可编辑，请直接在底部输入框发送新任务');
                 }
@@ -516,6 +628,19 @@ export async function handleTaskLifecycleUiAction(
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: target.platform,
                   });
+                  if (
+                    initializeCheckpointStartAndModel(slot.runtime.getCheckpoint(), {
+                      modelLabel: resolveEffectiveActionModelLabel(
+                        target.platform,
+                        undefined,
+                        effectiveDesiredModel,
+                      ),
+                    })
+                  ) {
+                    await store
+                      .saveCheckpoint(slot.runtime.getCheckpoint()!, { preserveUpdatedAt: true })
+                      .catch(() => undefined);
+                  }
                   env.recentSessionsDirty = true;
                   const nextState = await stateFor(target);
                   await broadcastDashboardState();
@@ -523,6 +648,17 @@ export async function handleTaskLifecycleUiAction(
                   break;
                 }
 
+                if (
+                  applyEditRerunModelSwitchOnCheckpoint(slot.runtime.getCheckpoint(), {
+                    desiredModel: effectiveDesiredModel,
+                    modelChanged: msg.modelChanged,
+                    previousModelLabel: msg.previousModelLabel || preEditModelLabel,
+                  })
+                ) {
+                  await store
+                    .saveCheckpoint(slot.runtime.getCheckpoint()!, { preserveUpdatedAt: true })
+                    .catch(() => undefined);
+                }
                 env.recentSessionsDirty = true;
                 const nextState = await stateFor(target);
                 await broadcastDashboardState();
