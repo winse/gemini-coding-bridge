@@ -1,6 +1,6 @@
 # V9 Gemini 输入框全能力打通与 `@` 本地文件智能建议（Suggest & Context Hydration）执行计划
 
-* **状态**：已审查定稿 · 待按阶段编码落地（基于 `v0.2.3` / `main` 基线 `938059f` 制定）
+* **状态**：已完成 P0–P3 全阶段编码落地与 Rust + Vitest + Chrome 实景验证（基于 `v0.2.3`）
 * **日期**：2026-12-15
 * **落库路径**：`docs/V9_GEMINI_COMPOSER_AND_AT_FILE_SUGGEST_PLAN.md`
 * **核心聚焦**：
