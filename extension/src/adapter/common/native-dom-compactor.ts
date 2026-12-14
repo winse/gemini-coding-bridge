@@ -572,6 +572,56 @@ function compactUserEnvelopeTurn(
   const rawText = extractUserTurnBlockText(userEl) || extractUserText(userEl);
   if (!rawText) return false;
 
+  // V9: Collapse [GCB_MENTION_CONTEXT_START]...[GCB_MENTION_CONTEXT_END] child paragraph blocks inside
+  // historical user turns while keeping the user's natural language prompt 100% visible!
+  if (rawText.includes('[GCB_MENTION_CONTEXT_START]')) {
+    const blockEls = Array.from(userEl.querySelectorAll<HTMLElement>('p, div, pre')).filter(
+      (n) => !isInsideGcbUi(n) && n.getAttribute(COMPACTOR_PILL_ATTR) !== 'true',
+    );
+    let inMentionSpan = false;
+    const spanNodes: HTMLElement[] = [];
+    for (const blk of blockEls) {
+      const txt = (blk.textContent ?? '').trim();
+      if (txt.includes('[GCB_MENTION_CONTEXT_START]')) {
+        inMentionSpan = true;
+      }
+      if (inMentionSpan) {
+        // Only collapse leaf-ish blocks that don't also wrap `[用户需求]` user prose outside the block
+        const wrapsOutsideUserReq =
+          txt.includes('[用户需求]') &&
+          txt.indexOf('[用户需求]') > txt.lastIndexOf('[GCB_MENTION_CONTEXT_END]');
+        if (!wrapsOutsideUserReq) {
+          spanNodes.push(blk);
+        }
+      }
+      if (inMentionSpan && txt.includes('[GCB_MENTION_CONTEXT_END]')) {
+        inMentionSpan = false;
+      }
+    }
+    const outermostSpanNodes = spanNodes.filter(
+      (el) => !spanNodes.some((other) => other !== el && other.contains(el)),
+    );
+    if (outermostSpanNodes.length > 0 && outermostSpanNodes[0]?.parentElement) {
+      let mentionBytes = 0;
+      for (const n of outermostSpanNodes) {
+        mentionBytes += utf8ByteLength(n.textContent ?? '');
+        n.classList.add(COMPACTOR_COLLAPSED_CLASS);
+      }
+      const anchor = outermostSpanNodes[0]!;
+      const pill = createCompactorPill(
+        doc,
+        `📎 GCB @提及预加载上下文 · ${formatSizeKb(mentionBytes)} · 点击展开`,
+        '📎 GCB @提及预加载上下文 · 点击收起',
+        outermostSpanNodes,
+        userEl,
+        { kind: 'event', align: 'end' },
+      );
+      anchor.parentElement!.insertBefore(pill, anchor);
+      userEl.setAttribute('data-gcb-compacted', 'user-envelope');
+      return true;
+    }
+  }
+
   const classified = classifyDomUserTurn(rawText);
   if (!classified.isInternalGcbEnvelope) {
     return false;
