@@ -358,6 +358,14 @@ pub fn parse_path_or_file_uri(raw: &str) -> Result<PathBuf, WorkspaceError> {
         if decoded.starts_with('/') {
             return Ok(normalize_uri_decoded_path(&decoded));
         }
+        // Support 2-slash Windows drive URIs (e.g. `file://C:/repo` or `file://C:\repo`)
+        let decoded_bytes = decoded.as_bytes();
+        if decoded_bytes.len() >= 2
+            && decoded_bytes[0].is_ascii_alphabetic()
+            && decoded_bytes[1] == b':'
+        {
+            return Ok(normalize_uri_decoded_path(&format!("/{decoded}")));
+        }
         #[cfg(windows)]
         {
             return Ok(PathBuf::from(format!(
@@ -375,7 +383,7 @@ pub fn parse_path_or_file_uri(raw: &str) -> Result<PathBuf, WorkspaceError> {
 
 fn normalize_uri_decoded_path(path_with_leading_slash: &str) -> PathBuf {
     let bytes = path_with_leading_slash.as_bytes();
-    // Windows drive URI: "/C:/repo" or "/d:/repo" -> "C:/repo" / "D:/repo"
+    // Windows drive URI: "/C:/repo", "/d:/repo", or "/C:\repo" -> "C:\repo" (Windows) / "C:/repo" (Unix)
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         let drive = (bytes[1] as char).to_ascii_uppercase();
         let rest = &path_with_leading_slash[2..];
@@ -385,7 +393,7 @@ fn normalize_uri_decoded_path(path_with_leading_slash: &str) -> PathBuf {
         }
         #[cfg(not(windows))]
         {
-            return PathBuf::from(format!("{drive}{rest}"));
+            return PathBuf::from(format!("{drive}{}", rest.replace('\\', "/")));
         }
     }
     PathBuf::from(path_with_leading_slash)
@@ -527,15 +535,26 @@ pub fn is_degenerate_root(path: &Path) -> bool {
     false
 }
 
-/// Strictly compares path components so `/repo-evil` NEVER matches `/repo`.
+fn normalize_for_comparison(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        uppercase_windows_drive(strip_windows_verbatim_prefix(canon))
+    } else {
+        uppercase_windows_drive(strip_windows_verbatim_prefix(path.to_path_buf()))
+    }
+}
+
+/// Strictly compares canonicalized path components so `/repo-evil` NEVER matches `/repo`,
+/// while symlinked roots (e.g. macOS `/var` -> `/private/var`) and Windows 8.3 / `\\?\` paths compare equal.
 pub fn is_same_or_subpath(child: &Path, parent: &Path) -> bool {
+    let norm_child = normalize_for_comparison(child);
+    let norm_parent = normalize_for_comparison(parent);
     #[cfg(windows)]
     {
-        let child_comps: Vec<String> = child
+        let child_comps: Vec<String> = norm_child
             .components()
             .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
             .collect();
-        let parent_comps: Vec<String> = parent
+        let parent_comps: Vec<String> = norm_parent
             .components()
             .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
             .collect();
@@ -544,7 +563,7 @@ pub fn is_same_or_subpath(child: &Path, parent: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        child.starts_with(parent)
+        norm_child.starts_with(&norm_parent)
     }
 }
 
@@ -592,6 +611,12 @@ mod tests {
         let p = parse_path_or_file_uri("file:///d%3A/work/%E9%A1%B9%E7%9B%AE/my%20app").unwrap();
         let s = p.to_string_lossy().replace('\\', "/");
         assert_eq!(s, "D:/work/项目/my app");
+
+        let p_two_slash = parse_path_or_file_uri(r"file://c:\Users\runner\project").unwrap();
+        assert_eq!(
+            p_two_slash.to_string_lossy().replace('\\', "/"),
+            "C:/Users/runner/project"
+        );
 
         let stripped = strip_windows_verbatim_prefix(PathBuf::from(r"\\?\D:\projects\demo"));
         assert_eq!(stripped, PathBuf::from(r"D:\projects\demo"));
@@ -755,5 +780,23 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(mismatch.code_str(), "WORKSPACE_MISMATCH");
+
+        // Symlinked temp root check (simulates macOS `/var/folders/...` -> `/private/var/folders/...`)
+        #[cfg(unix)]
+        {
+            let sym_parent = base.path().join("var_alias_projects");
+            std::os::unix::fs::symlink(&parent_projects, &sym_parent).unwrap();
+            let sym_sub = sym_parent.join("中文子项目").join("core");
+            let sym_resolved = resolve_workspace(&WorkspaceCandidateInput {
+                explicit_dir: Some(sym_sub.to_str().unwrap()),
+                mcp_roots: &[],
+                client_cwd: None,
+                authorized_specs: Some(&specs),
+            })
+            .unwrap();
+            assert_eq!(sym_resolved.scope, WorkspaceAuthScope::ScopedChild);
+            assert!(paths_equal(&sym_resolved.effective_root, &sym_sub));
+            assert!(paths_equal(&sym_resolved.effective_root, &sub_pkg));
+        }
     }
 }
