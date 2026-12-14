@@ -757,7 +757,7 @@ impl HostServer {
                     "operationId": operation_id,
                     "tool": tool_name,
                     "requiresApproval": false,
-                    "summary": "写入经验到全局错题集 (~/.gcb/lessons)",
+                    "summary": "记录全局经验库 (~/.gcb/lessons)",
                     "expectedHashes": [],
                     "risks": []
                 }))
