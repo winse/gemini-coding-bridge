@@ -72,7 +72,7 @@ export const TOOL_SIGNATURES: Record<BuiltinToolName, string> = {
   lesson_search:
     '- lesson_search({query?, id?, command?, tags?, limit?}) -> 检索全局跨项目经验库 (~/.gcb/lessons) 中的症状指纹、根因与已验证解法',
   lesson_record:
-    '- lesson_record({title, fingerprints, rootCause, solution, id?, slug?, commands?, rootCauseConfirmed?, forbiddenAttempts?, verification?, tags?}) -> 排查解决通用问题后查重写入全局经验库（自动递增计数、同步索引与本地 Git）',
+    '- lesson_record({title, fingerprints, rootCause, solution, id?, slug?, commands?, rootCauseConfirmed?, forbiddenAttempts?, verification?, tags?}) -> 排查解决通用问题后查重写入全局经验库（自动递增计数并同步索引；本机有 git 时顺带提交版本，无则忽略）',
 };
 
 function isWindowsOs(os?: string): boolean {

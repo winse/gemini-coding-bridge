@@ -1097,12 +1097,28 @@ fn write_text_atomic(path: &Path, content: &str) -> HostResult<()> {
 
 /// L3 Write Tool: `lesson_record` — lazily creates `~/.gcb/lessons/items/` on demand, deduplicates,
 /// creates or increments a lesson item, atomically rebuilds `~/.gcb/lessons/AGENTS.md` (<= 4 KiB),
-/// and commits to the local `~/.gcb/lessons/.git` repo.
+/// and best-effort commits to local `~/.gcb/lessons/.git` when `git` is available (silently skipped otherwise).
 pub fn execute_lesson_record(
     explicit_lessons_dir: Option<&Path>,
     home_override: Option<&Path>,
     args: &Value,
     default_session_id: Option<&str>,
+) -> HostResult<Value> {
+    execute_lesson_record_with_git_bin(
+        explicit_lessons_dir,
+        home_override,
+        args,
+        default_session_id,
+        "git",
+    )
+}
+
+pub fn execute_lesson_record_with_git_bin(
+    explicit_lessons_dir: Option<&Path>,
+    home_override: Option<&Path>,
+    args: &Value,
+    default_session_id: Option<&str>,
+    git_bin: &str,
 ) -> HostResult<Value> {
     let lessons_dir = resolve_lessons_dir(explicit_lessons_dir, home_override)?;
 
@@ -1222,11 +1238,6 @@ pub fn execute_lesson_record(
             items_dir.display()
         ))
     })?;
-    let gitignore_path = lessons_dir.join(".gitignore");
-    if !gitignore_path.is_file() {
-        let _ = write_text_atomic(&gitignore_path, "*.tmp.*\n*.bak\n");
-    }
-
     let mut entries = load_all_lesson_entries(&lessons_dir);
 
     // Deduplicate by explicit `id`, exact normalized `title`, or matching fingerprint + command overlap
@@ -1308,7 +1319,7 @@ pub fn execute_lesson_record(
         created.raw_markdown = render_lesson_markdown(&created, source_session);
         entries.push(created.clone());
         ("created", created)
-    } ;
+    };
 
     // Strict confinement check: item filename cannot contain any path separators or `..`
     if target_entry.slug_filename.contains('/')
@@ -1330,7 +1341,7 @@ pub fn execute_lesson_record(
         action,
         summarize_one_line(&target_entry.title, 60)
     );
-    let git_committed = ensure_local_git_repo_and_commit(&lessons_dir, &commit_msg);
+    let git_committed = try_git_init_and_commit_with_bin(&lessons_dir, &commit_msg, git_bin);
 
     Ok(json!({
         "ok": true,
@@ -1386,27 +1397,51 @@ fn merge_unique_case_insensitive(dest: &mut Vec<String>, incoming: Vec<String>) 
     }
 }
 
-fn ensure_local_git_repo_and_commit(lessons_dir: &Path, message: &str) -> bool {
-    if !lessons_dir.join(".git").exists() && !run_git_bounded(lessons_dir, &["init"]) {
+/// Best-effort local Git tracking: initializes `.git` and commits if `git` is installed on the host;
+/// silently returns `false` without creating `.git` or `.gitignore` when `git` is unavailable.
+fn try_git_init_and_commit_with_bin(lessons_dir: &Path, message: &str, git_bin: &str) -> bool {
+    if git_bin.trim().is_empty() || !run_git_bounded_with_bin(lessons_dir, &["--version"], git_bin) {
         return false;
     }
-    // Ensure repo-local fallback identity exists so commits succeed on fresh dev/CI environments
-    let _ = run_git_bounded(lessons_dir, &["config", "user.name", "gcb-lessons"]);
-    let _ = run_git_bounded(lessons_dir, &["config", "user.email", "lessons@gcb.local"]);
+    if !lessons_dir.join(".git").exists()
+        && !run_git_bounded_with_bin(lessons_dir, &["init"], git_bin)
+    {
+        return false;
+    }
+    let gitignore_path = lessons_dir.join(".gitignore");
+    if !gitignore_path.is_file() {
+        let _ = write_text_atomic(&gitignore_path, "*.tmp.*\n*.bak\n");
+    }
+    // Set repo-local fallback identity only when the host has no global/local user.name or user.email
+    if !run_git_bounded_with_bin(lessons_dir, &["config", "--get", "user.name"], git_bin) {
+        let _ = run_git_bounded_with_bin(lessons_dir, &["config", "user.name", "gcb-lessons"], git_bin);
+    }
+    if !run_git_bounded_with_bin(lessons_dir, &["config", "--get", "user.email"], git_bin) {
+        let _ = run_git_bounded_with_bin(
+            lessons_dir,
+            &["config", "user.email", "lessons@gcb.local"],
+            git_bin,
+        );
+    }
 
-    if !run_git_bounded(lessons_dir, &["add", "-A"]) {
+    if !run_git_bounded_with_bin(lessons_dir, &["add", "-A"], git_bin) {
         return false;
     }
     // Commit only if staged diff is non-empty
-    let has_staged_changes = !run_git_bounded(lessons_dir, &["diff", "--cached", "--quiet"]);
+    let has_staged_changes =
+        !run_git_bounded_with_bin(lessons_dir, &["diff", "--cached", "--quiet"], git_bin);
     if !has_staged_changes {
         return true;
     }
-    run_git_bounded(lessons_dir, &["commit", "-m", message, "--no-gpg-sign"])
+    run_git_bounded_with_bin(
+        lessons_dir,
+        &["commit", "-m", message, "--no-gpg-sign"],
+        git_bin,
+    )
 }
 
-fn run_git_bounded(cwd: &Path, args: &[&str]) -> bool {
-    let Ok(mut child) = Command::new("git")
+fn run_git_bounded_with_bin(cwd: &Path, args: &[&str], git_bin: &str) -> bool {
+    let Ok(mut child) = Command::new(git_bin)
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")

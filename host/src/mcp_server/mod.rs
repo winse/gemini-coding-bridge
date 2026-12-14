@@ -849,7 +849,7 @@ pub fn exposed_mcp_tools() -> Value {
         },
         {
             "name": "lesson_record",
-            "description": "Record or update (deduplicate & increment occurrences) a verified troubleshooting lesson in ~/.gcb/lessons, atomically refreshing AGENTS.md (<= 4 KiB) and committing to local Git.",
+            "description": "Record or update (deduplicate & increment occurrences) a verified troubleshooting lesson in ~/.gcb/lessons, atomically refreshing AGENTS.md (<= 4 KiB) and optionally committing to local Git when available.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
