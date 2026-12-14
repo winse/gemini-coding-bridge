@@ -7,7 +7,7 @@ import { intersectSubagentAllowedTools } from '../src/subagent/roles';
 import type { WorkspaceBootstrapSnapshot } from '../src/native/client';
 
 describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () => {
-  it('injects [全局错题集] section in Round-1 prompt and respects includeGlobalLessons toggle', () => {
+  it('injects [全局经验库] section in Round-1 prompt and respects includeGlobalLessons toggle', () => {
     const bootstrap: WorkspaceBootstrapSnapshot = {
       projectName: 'foundry-demo',
       os: 'windows',
@@ -20,7 +20,7 @@ describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () =>
       globalLessons: {
         path: '~/.gcb/lessons/AGENTS.md',
         content:
-          '# 全局错题集与执行基线\n- **[L001]** Windows git push hang → 调用 `~/.gcb/lessons/scripts/git-push-safe.ps1`',
+          '# 全局经验库（Agent Lessons）\n- **[L001]** Vitest watch 阻塞 → 执行 `npx vitest run --minWorkers=1 --maxWorkers=2`',
         truncated: false,
       },
     };
@@ -31,13 +31,13 @@ describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () =>
       round: 1,
       projectName: 'foundry-demo',
       os: 'windows',
-      userTask: '推送当前分支并打 v0.2.4 tag',
+      userTask: '运行全量前端测试',
       bootstrap,
     });
 
     expect(fullPrompt).toContain('[项目规范 AGENTS.md]');
-    expect(fullPrompt).toContain('[全局错题集 ~/.gcb/lessons/AGENTS.md]');
-    expect(fullPrompt).toContain('git-push-safe.ps1');
+    expect(fullPrompt).toContain('[全局经验库 ~/.gcb/lessons/AGENTS.md]');
+    expect(fullPrompt).toContain('npx vitest run');
     expect(fullPrompt).toContain('lesson_search(');
     expect(fullPrompt).toContain('lesson_record(');
 
@@ -49,13 +49,13 @@ describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () =>
       projectName: 'foundry-demo',
       os: 'windows',
       mode: 'ask',
-      userTask: '分析为什么之前 push 会卡住',
+      userTask: '分析为什么测试未自动退出',
       bootstrap,
     });
     expect(askPrompt).toContain('lesson_search(');
     expect(askPrompt).not.toContain('lesson_record(');
 
-    // Turning includeGlobalLessons off suppresses [全局错题集] while keeping project instructions
+    // Turning includeGlobalLessons off suppresses [全局经验库] while keeping project instructions
     const withoutGlobalLessons = buildInitialTaskPrompt({
       session: 's-lessons-off',
       request: 'r1',
@@ -73,7 +73,7 @@ describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () =>
       },
     });
     expect(withoutGlobalLessons).toContain('[项目规范 AGENTS.md]');
-    expect(withoutGlobalLessons).not.toContain('[全局错题集');
+    expect(withoutGlobalLessons).not.toContain('[全局经验库');
   });
 
   it('validates lesson_search and lesson_record GCB/1 tool calls and classifies permissions cleanly', () => {
@@ -94,7 +94,7 @@ describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () =>
 
     // Valid calls envelope with lesson_search and lesson_record
     const validMd = [
-      '记录本次排查出的 SSH 经验。',
+      '记录本次排查出的构建排错经验。',
       '```gcb',
       JSON.stringify({
         v: 1,
@@ -103,18 +103,18 @@ describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () =>
         request: 'r2',
         round: 2,
         calls: [
-          { id: 'c1', name: 'lesson_search', args: { query: 'SSH_EXIT=255', limit: 3 } },
+          { id: 'c1', name: 'lesson_search', args: { query: 'ENOMEM', limit: 3 } },
           {
             id: 'c2',
             name: 'lesson_record',
             args: {
-              title: 'Windows SSH push hang',
-              commands: ['git push'],
-              fingerprints: ['SSH_EXIT=255'],
-              rootCause: 'System32 OpenSSH hang',
+              title: 'Vitest worker OOM',
+              commands: ['npx vitest'],
+              fingerprints: ['Worker terminated due to reaching memory limit'],
+              rootCause: 'Default worker count exceeds memory limit',
               rootCauseConfirmed: true,
-              solution: 'Use git-push-safe.ps1',
-              tags: ['windows', 'git'],
+              solution: 'Run npx vitest run --minWorkers=1 --maxWorkers=2',
+              tags: ['vitest', 'test'],
             },
           },
         ],
@@ -126,8 +126,8 @@ describe('Global Agent Lessons (L1 Prompt Injection & L3 Protocol Tools)', () =>
     expect(parsed.kind).toBe('envelope');
     if (parsed.kind === 'envelope' && parsed.envelope.type === 'calls') {
       expect(parsed.envelope.calls).toHaveLength(2);
-      expect(describeToolCallActivity(parsed.envelope.calls[0]!)).toContain('正在检索全局错题集');
-      expect(describeToolCallActivity(parsed.envelope.calls[1]!)).toContain('正在记录经验到全局错题集');
+      expect(describeToolCallActivity(parsed.envelope.calls[0]!)).toContain('正在检索全局经验库');
+      expect(describeToolCallActivity(parsed.envelope.calls[1]!)).toContain('正在记录全局经验库');
     }
 
     // Rejects incomplete lesson_record without id or fingerprints
