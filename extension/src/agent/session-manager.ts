@@ -10,6 +10,7 @@ import {
 } from '../sidepanel/feedback-model';
 import {
   isExternalNonWorkbenchCheckpoint,
+  resolveCheckpointStartedAtMs,
   SessionThreadSummary,
   summarizeRecentSessions,
 } from '../storage/history-sync';
@@ -978,6 +979,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
         hasPendingOutbound: pendingOutbound,
         ...(autoSending ? { isAutoSending: true } : {}),
         ...(needsAttention ? { needsAttention: true } : {}),
+        startedAtMs: resolveCheckpointStartedAtMs(cp),
         updatedAtMs: cp.updatedAtMs ?? slot.lastActivityAtMs,
       });
     }
@@ -1035,6 +1037,11 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
       const pendingOutbound = isPendingManualSendCheckpoint(cp);
       const autoSending = isAutoSendingCheckpoint(cp);
       const needsAttention = isAttentionPausedCheckpoint(cp);
+      const cpStartedAt = resolveCheckpointStartedAtMs(cp);
+      const startedAtMs =
+        existing?.startedAtMs && existing.startedAtMs > 0 && cpStartedAt > 0
+          ? Math.min(existing.startedAtMs, cpStartedAt)
+          : (cpStartedAt || existing?.startedAtMs || 0);
       byKey.set(key, {
         sessionId: cp.sessionId,
         platform,
@@ -1049,6 +1056,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
         round: Math.max(cp.round, existing?.round ?? 0),
         state: cp.state,
         summary: cp.currentActivity ?? cp.finalSummary ?? cp.recentSummary ?? existing?.summary ?? '',
+        ...(startedAtMs > 0 ? { startedAtMs } : {}),
         updatedAtMs: Math.max(cp.updatedAtMs ?? 0, existing?.updatedAtMs ?? 0),
         tabId: slot.tabId,
         hasPendingApproval: pendingApproval,

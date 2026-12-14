@@ -109,6 +109,8 @@ export function hashChatMessage(
       tokens.push(
         `w:${p.testStatus}:${p.rounds}:${p.modifiedFiles.join('\u001f')}:${hashStringFast(p.summary)}`,
       );
+    } else if (p.kind === 'model_switch') {
+      tokens.push(`ms:${hashStringFast(p.fromModel)}:${hashStringFast(p.toModel)}`);
     }
   }
   return hashStringFast(tokens.join('\u001e'));

@@ -5,7 +5,11 @@ import {
   isAutoSendingCheckpoint,
   isPendingManualSendCheckpoint,
 } from '../sidepanel/feedback-model';
-import { SessionThreadSummary } from '../storage/history-sync';
+import {
+  parseSessionIdStartedAtMs,
+  resolveCheckpointStartedAtMs,
+  SessionThreadSummary,
+} from '../storage/history-sync';
 import { ChatMessage, TaskCheckpoint } from '../storage/indexeddb';
 import { WebModelPlatform } from '../storage/preferences';
 import {
@@ -40,6 +44,7 @@ export interface SidebarSessionItem {
   subtitle?: string;
   round?: number;
   state?: TaskCheckpoint['state'];
+  startedAtMs?: number;
   updatedAtMs: number;
   relativeTime: string;
   isActive: boolean;
@@ -186,7 +191,7 @@ export function formatRelativeTimeCompact(timestampMs: number, nowMs = Date.now(
   return `${Math.floor(diffMs / yearMs)}y`;
 }
 
-export function formatSessionUpdatedLabel(timestampMs: number, nowMs = Date.now()): string {
+function formatSessionTimestampValue(timestampMs: number, nowMs = Date.now()): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '';
   const d = new Date(timestampMs);
   if (Number.isNaN(d.getTime())) return '';
@@ -197,10 +202,20 @@ export function formatSessionUpdatedLabel(timestampMs: number, nowMs = Date.now(
     d.getFullYear() === now.getFullYear() &&
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate();
-  if (sameDay) return `Updated ${hhmm}`;
+  if (sameDay) return hhmm;
   const mmdd = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-  if (d.getFullYear() === now.getFullYear()) return `Updated ${mmdd} ${hhmm}`;
-  return `Updated ${d.getFullYear()}-${mmdd} ${hhmm}`;
+  if (d.getFullYear() === now.getFullYear()) return `${mmdd} ${hhmm}`;
+  return `${d.getFullYear()}-${mmdd} ${hhmm}`;
+}
+
+export function formatSessionStartedLabel(timestampMs: number, nowMs = Date.now()): string {
+  const formatted = formatSessionTimestampValue(timestampMs, nowMs);
+  return formatted ? `Started ${formatted}` : '';
+}
+
+export function formatSessionUpdatedLabel(timestampMs: number, nowMs = Date.now()): string {
+  const formatted = formatSessionTimestampValue(timestampMs, nowMs);
+  return formatted ? `Updated ${formatted}` : '';
 }
 
 export function isTransientStatusText(raw: string | null | undefined): boolean {
@@ -611,6 +626,10 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
       subtitle: !isTransientStatusText(s.summary) ? s.summary : undefined,
       round: s.round,
       state: s.state,
+      startedAtMs:
+        (typeof s.startedAtMs === 'number' && s.startedAtMs > 0 ? s.startedAtMs : undefined) ??
+        parseSessionIdStartedAtMs(s.sessionId) ??
+        (s.updatedAtMs ?? 0),
       updatedAtMs: s.updatedAtMs ?? 0,
       relativeTime: formatRelativeTimeCompact(s.updatedAtMs ?? 0, nowMs),
       isActive,
@@ -654,6 +673,11 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
       conversationKey: activeCpConvKey,
     });
     const updatedAtMs = Math.max(cp.updatedAtMs ?? 0, existing?.updatedAtMs ?? 0);
+    const cpStartedAt = resolveCheckpointStartedAtMs(cp);
+    const startedAtMs =
+      existing?.startedAtMs && existing.startedAtMs > 0 && cpStartedAt > 0
+        ? Math.min(existing.startedAtMs, cpStartedAt)
+        : (cpStartedAt || existing?.startedAtMs || updatedAtMs);
     const isArchived = input.archivedSessions.has(activeCpCompositeKey);
     sessionMap.set(activeCpCompositeKey, {
       compositeKey: activeCpCompositeKey,
@@ -674,6 +698,7 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
             : existing?.subtitle,
       round: cp.round,
       state: cp.state,
+      startedAtMs,
       updatedAtMs,
       relativeTime: formatRelativeTimeCompact(updatedAtMs, nowMs),
       isActive: true,
@@ -729,6 +754,14 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
       conversationKey: isNewConv ? 'conv:new' : lt.conversationKey,
     });
     const updatedAtMs = Math.max(lt.updatedAtMs ?? 0, existing?.updatedAtMs ?? 0);
+    const ltStartedAt =
+      (typeof lt.startedAtMs === 'number' && lt.startedAtMs > 0 ? lt.startedAtMs : undefined) ??
+      parseSessionIdStartedAtMs(lt.sessionId) ??
+      (lt.updatedAtMs ?? 0);
+    const startedAtMs =
+      existing?.startedAtMs && existing.startedAtMs > 0 && ltStartedAt > 0
+        ? Math.min(existing.startedAtMs, ltStartedAt)
+        : (ltStartedAt || existing?.startedAtMs || updatedAtMs);
     const isArchived = input.archivedSessions.has(ck);
     sessionMap.set(ck, {
       compositeKey: ck,
@@ -747,6 +780,7 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
           : existing?.subtitle,
       round: Math.max(lt.round, existing?.round ?? 0),
       state: lt.state,
+      startedAtMs,
       updatedAtMs,
       relativeTime: formatRelativeTimeCompact(updatedAtMs, nowMs),
       isActive: false,

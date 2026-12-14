@@ -209,6 +209,8 @@ export interface LiveTaskSummary {
   dockTaskId?: string;
   /** V8 Dock conversation ID. */
   dockConvId?: string;
+  /** Epoch milliseconds when this live task originally started. */
+  startedAtMs?: number;
   updatedAtMs: number;
 }
 
@@ -379,12 +381,20 @@ export type SidePanelActionPayload =
       userTask: string;
       forceNewSession?: boolean;
       images?: ComposerImageAttachment[];
+      modelLabel?: string;
     }
   | {
       channel: 'gcb:ui-action';
       action: 'continueTask';
       userMessage: string;
       sendImmediately?: boolean;
+      modelLabel?: string;
+    }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'recordModelSwitch';
+      fromModel?: string;
+      toModel: string;
     }
   | {
       channel: 'gcb:ui-action';
@@ -400,6 +410,7 @@ export type SidePanelActionPayload =
       imagesModified?: boolean;
       modelSelection?: PersistedModelSelection;
       modelChanged?: boolean;
+      previousModelLabel?: string;
     }
   | {
       channel: 'gcb:ui-action';
