@@ -1,6 +1,5 @@
 use gcb_host::lessons::{
-    init_lessons_store, match_lessons_for_command_failure, mount_antigravity_lessons_plugin,
-    GLOBAL_LESSONS_MAX_BYTES,
+    execute_lesson_record, match_lessons_for_command_failure, GLOBAL_LESSONS_MAX_BYTES,
 };
 use gcb_host::mcp_server::stdio_proxy::{run_mcp_stdio_proxy_streams, StdioProxyOptions};
 use gcb_host::rpc::HostServer;
@@ -9,7 +8,6 @@ use gcb_host::workspace::WorkspaceRegistry;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Cursor;
-use std::process::Command;
 use tempfile::TempDir;
 
 fn make_req(id: &str, method: &str, params: Value) -> RpcRequest {
@@ -21,83 +19,80 @@ fn make_req(id: &str, method: &str, params: Value) -> RpcRequest {
     }
 }
 
-#[test]
-fn init_lessons_store_and_antigravity_plugin_mount_end_to_end() {
+#[tokio::test]
+async fn lessons_store_stays_empty_by_default_and_creates_lazily_on_first_record() {
+    let data_dir = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
     let temp_home = TempDir::new().unwrap();
     let lessons_dir = temp_home.path().join(".gcb").join("lessons");
 
-    let report = init_lessons_store(&lessons_dir, true, true, false).expect("init store");
-    assert!(report.ok);
-    assert_eq!(report.seeded_items, 3);
-    assert!(report.git_initialized);
+    fs::write(project_dir.path().join("README.md"), "# Demo\n").unwrap();
 
-    let agents_md = fs::read_to_string(lessons_dir.join("AGENTS.md")).expect("read AGENTS.md");
-    assert!(agents_md.len() <= GLOBAL_LESSONS_MAX_BYTES);
-    assert!(agents_md.contains("二次失败即熔断"));
-    assert!(agents_md.contains("[L001]"));
-    assert!(agents_md.contains("git-push-safe.ps1"));
+    let mut reg = WorkspaceRegistry::load(data_dir.path()).unwrap();
+    let ws = reg.register_directory(project_dir.path(), true).unwrap();
+    let server =
+        HostServer::new_with_lessons_dir(data_dir.path().to_path_buf(), Some(lessons_dir.clone()))
+            .unwrap();
 
-    let script =
-        fs::read_to_string(lessons_dir.join("scripts").join("git-push-safe.ps1")).unwrap();
-    assert!(script.contains("BatchMode=yes"));
-    assert!(script.contains("GIT_TERMINAL_PROMPT"));
-    assert!(script.contains("ssh.github.com:443"));
+    // Before any lesson is recorded, ~/.gcb/lessons is NOT pre-created and no globalLessons are injected
+    assert!(!lessons_dir.exists());
+    let bind_resp = server
+        .handle_request(make_req(
+            "b-empty",
+            "session.bind",
+            json!({
+                "sessionId": "s-empty",
+                "workspaceId": ws.workspace_id,
+                "mode": "edit",
+                "includeBootstrap": true
+            }),
+        ))
+        .await;
+    assert!(bind_resp.ok);
+    assert!(bind_resp.result.unwrap()["bootstrap"]["globalLessons"].is_null());
+    assert!(!lessons_dir.exists());
+    assert!(!temp_home.path().join(".gemini").exists());
 
-    assert!(lessons_dir
-        .join("skills")
-        .join("record-lesson")
-        .join("SKILL.md")
-        .is_file());
+    // First lesson_record lazily initializes ~/.gcb/lessons/items, AGENTS.md, and local .git
+    let rec = server
+        .handle_request(make_req(
+            "rec-first",
+            "tool.call",
+            json!({
+                "sessionId": "s-empty",
+                "workspaceId": ws.workspace_id,
+                "operationId": "op-first",
+                "name": "lesson_record",
+                "args": {
+                    "title": "Vitest 默认 watch 模式阻塞退出",
+                    "slug": "vitest-watch-hang",
+                    "commands": ["npx vitest"],
+                    "fingerprints": ["Waiting for file changes"],
+                    "rootCause": "未传 run 子命令导致进入交互式 watch 模式",
+                    "solution": "执行 `npx vitest run --minWorkers=1 --maxWorkers=2`",
+                    "tags": ["vitest", "test"]
+                }
+            }),
+        ))
+        .await;
+    assert!(rec.ok);
+    let rec_val = rec.result.unwrap();
+    assert_eq!(rec_val["action"], "created");
+    assert_eq!(rec_val["id"], "L001");
+    assert_eq!(rec_val["gitCommitted"], true);
+
+    assert!(lessons_dir.join(".git").exists());
     assert!(lessons_dir
         .join("items")
-        .join("L001-git-push-hang-windows-ssh.md")
+        .join("L001-vitest-watch-hang.md")
         .is_file());
+    assert!(!lessons_dir.join("scripts").exists());
+    assert!(!lessons_dir.join("skills").exists());
 
-    let mount =
-        mount_antigravity_lessons_plugin(&lessons_dir, temp_home.path(), false).expect("mount");
-    assert!(mount.ok);
-
-    let plugin_root = temp_home
-        .path()
-        .join(".gemini")
-        .join("config")
-        .join("plugins")
-        .join("agent-lessons");
-    assert!(plugin_root.join("plugin.json").is_file());
-    let mounted_rules = fs::read_to_string(plugin_root.join("rules").join("AGENTS.md")).unwrap();
-    assert_eq!(mounted_rules, agents_md);
-    assert!(plugin_root
-        .join("skills")
-        .join("record-lesson")
-        .join("SKILL.md")
-        .is_file());
-
-    // Verify CLI subcommand `gcb-host init-lessons --home-dir <dir>` works cleanly
-    let cli_home = TempDir::new().unwrap();
-    let exe_path = env!("CARGO_BIN_EXE_gcb-host");
-    let out = Command::new(exe_path)
-        .args([
-            "init-lessons",
-            "--home-dir",
-            &cli_home.path().to_string_lossy(),
-        ])
-        .output()
-        .expect("run gcb-host init-lessons");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let cli_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(cli_json["ok"], true);
-    assert!(cli_home
-        .path()
-        .join(".gcb/lessons/AGENTS.md")
-        .is_file());
-    assert!(cli_home
-        .path()
-        .join(".gemini/config/plugins/agent-lessons/plugin.json")
-        .is_file());
+    let agents_md = fs::read_to_string(lessons_dir.join("AGENTS.md")).unwrap();
+    assert!(agents_md.len() <= GLOBAL_LESSONS_MAX_BYTES);
+    assert!(agents_md.contains("全局经验库"));
+    assert!(agents_md.contains("[L001]"));
 }
 
 #[tokio::test]
@@ -109,21 +104,24 @@ async fn l1_round_one_bootstrap_enforces_4kib_cap_and_redacts_secrets_while_pres
 
     fs::write(project_dir.path().join("README.md"), "# Demo\n").unwrap();
 
-    // Build an AGENTS.md > 4 KiB containing a fake GitHub token AND a legitimate Windows local tool path
+    // Build an AGENTS.md > 4 KiB containing a fake GitHub token AND a legitimate local tool path
     let fake_token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
     let mut big_lessons = format!(
-        "# 全局错题集\n- PortableGit SSH: `E:\\local\\PortableGit\\usr\\bin\\ssh.exe`\n- Leak: {fake_token}\n"
+        "# 全局经验库\n- Local SSH: `E:\\local\\PortableGit\\usr\\bin\\ssh.exe`\n- Leak: {fake_token}\n"
     );
-    big_lessons.push_str(&"- **[L999]** Filler lesson entry line for budget verification.\n".repeat(120));
+    big_lessons
+        .push_str(&"- **[L999]** Filler lesson entry line for budget verification.\n".repeat(120));
     assert!(big_lessons.len() > GLOBAL_LESSONS_MAX_BYTES);
     fs::write(lessons_dir.path().join("AGENTS.md"), &big_lessons).unwrap();
 
     let mut reg = WorkspaceRegistry::load(data_dir.path()).unwrap();
     let ws = reg.register_directory(project_dir.path(), true).unwrap();
 
-    let server =
-        HostServer::new_with_lessons_dir(data_dir.path().to_path_buf(), Some(lessons_dir.path().to_path_buf()))
-            .unwrap();
+    let server = HostServer::new_with_lessons_dir(
+        data_dir.path().to_path_buf(),
+        Some(lessons_dir.path().to_path_buf()),
+    )
+    .unwrap();
 
     let bind_resp = server
         .handle_request(make_req(
@@ -156,9 +154,23 @@ async fn l2_command_failure_auto_attaches_lesson_hints_and_triggers_2_strike_cir
     let project_dir = TempDir::new().unwrap();
     let lessons_dir = TempDir::new().unwrap();
 
-    init_lessons_store(lessons_dir.path(), true, false, false).unwrap();
+    // Record a user lesson first
+    execute_lesson_record(
+        Some(lessons_dir.path()),
+        None,
+        &json!({
+            "title": "SSH 非交互连接失败或超时",
+            "slug": "ssh-batchmode-timeout",
+            "commands": ["git push", "python3"],
+            "fingerprints": ["SSH_EXIT=255", "Connection timed out"],
+            "rootCause": "SSH 未启用非交互参数或端口不通",
+            "solution": "显式添加 `-o BatchMode=yes -o ConnectTimeout=10` 或切换代理端口"
+        }),
+        Some("test-seed"),
+    )
+    .unwrap();
 
-    // Verify L001 empty-stderr timeout matching directly
+    // Verify empty-stderr timeout matching on matched command directly
     let timeout_hints = match_lessons_for_command_failure(
         lessons_dir.path(),
         "git push origin main",
@@ -179,7 +191,6 @@ async fn l2_command_failure_auto_attaches_lesson_hints_and_triggers_2_strike_cir
     )
     .unwrap();
 
-    // Pre-approve exact python3 command in Agent mode so we can run twice without manual approval tokens
     let py_args = json!({
         "program": "python3",
         "args": ["-c", "import sys; sys.stderr.write('SSH_EXIT=255\\n'); sys.exit(255)"]
@@ -242,11 +253,11 @@ async fn l2_command_failure_auto_attaches_lesson_hints_and_triggers_2_strike_cir
     let hints1 = r1["lessonHints"].as_array().expect("lessonHints present");
     assert_eq!(hints1[0]["id"], "L001");
     let ai_stderr1 = r1["stderr"].as_str().unwrap();
-    assert!(ai_stderr1.contains("[错题集命中 L001]"));
-    assert!(ai_stderr1.contains("git-push-safe.ps1"));
+    assert!(ai_stderr1.contains("[经验库命中 L001]"));
+    assert!(ai_stderr1.contains("BatchMode=yes"));
     // UI raw stderr remains clean without advisory block duplication
     let ui_stderr1 = r1["uiStderr"].as_str().unwrap();
-    assert!(!ui_stderr1.contains("[错题集命中 L001]"));
+    assert!(!ui_stderr1.contains("[经验库命中 L001]"));
 
     // 2nd identical failure: triggers 2-strike circuit breaker + L001 hint!
     let apr2 = server
@@ -286,7 +297,10 @@ async fn l2_command_failure_auto_attaches_lesson_hints_and_triggers_2_strike_cir
     let r2 = call2.result.unwrap();
     assert_eq!(r2["circuitBreaker"]["triggered"], true);
     assert_eq!(r2["circuitBreaker"]["consecutiveFailures"], 2);
-    assert!(r2["stderr"].as_str().unwrap().contains("[熔断警告] 同一命令已连续失败 2 次"));
+    assert!(r2["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("[熔断警告] 同一命令已连续失败 2 次"));
 }
 
 #[tokio::test]
@@ -295,8 +309,6 @@ async fn l3_lesson_search_and_record_penetrate_sandbox_safely_deduplicate_and_wo
     let data_dir = TempDir::new().unwrap();
     let project_dir = TempDir::new().unwrap();
     let lessons_dir = TempDir::new().unwrap();
-
-    init_lessons_store(lessons_dir.path(), true, true, false).unwrap();
 
     let mut reg = WorkspaceRegistry::load(data_dir.path()).unwrap();
     let ws = reg.register_directory(project_dir.path(), true).unwrap();
@@ -307,57 +319,7 @@ async fn l3_lesson_search_and_record_penetrate_sandbox_safely_deduplicate_and_wo
     )
     .unwrap();
 
-    // 1. Ask mode: lesson_search allowed, lesson_record forbidden
-    let _ = server
-        .handle_request(make_req(
-            "b-ask",
-            "session.bind",
-            json!({
-                "sessionId": "s-ask",
-                "workspaceId": ws.workspace_id,
-                "mode": "ask"
-            }),
-        ))
-        .await;
-
-    let search_ask = server
-        .handle_request(make_req(
-            "s1",
-            "tool.call",
-            json!({
-                "sessionId": "s-ask",
-                "workspaceId": ws.workspace_id,
-                "operationId": "op-s1",
-                "name": "lesson_search",
-                "args": { "query": "SSH_EXIT=255" }
-            }),
-        ))
-        .await;
-    assert!(search_ask.ok);
-    assert_eq!(search_ask.result.unwrap()["matches"][0]["id"], "L001");
-
-    let record_ask = server
-        .handle_request(make_req(
-            "r-ask",
-            "tool.call",
-            json!({
-                "sessionId": "s-ask",
-                "workspaceId": ws.workspace_id,
-                "operationId": "op-r-ask",
-                "name": "lesson_record",
-                "args": {
-                    "title": "Should fail in ask mode",
-                    "fingerprints": ["ERR_ASK_MODE"],
-                    "rootCause": "test",
-                    "solution": "test"
-                }
-            }),
-        ))
-        .await;
-    assert!(!record_ask.ok);
-    assert_eq!(record_ask.error.unwrap().code.as_str(), "PERMISSION_DENIED");
-
-    // 2. Edit mode: lesson_record requiresApproval == false, creates L004, updates AGENTS.md <= 4 KiB & git commits
+    // 1. Edit mode: lesson_record requiresApproval == false, creates L001, updates AGENTS.md <= 4 KiB & git commits
     let _ = server
         .handle_request(make_req(
             "b-edit",
@@ -418,12 +380,62 @@ async fn l3_lesson_search_and_record_penetrate_sandbox_safely_deduplicate_and_wo
     assert!(rec1.ok);
     let rec1_val = rec1.result.unwrap();
     assert_eq!(rec1_val["action"], "created");
-    assert_eq!(rec1_val["id"], "L004");
+    assert_eq!(rec1_val["id"], "L001");
     assert_eq!(rec1_val["occurrences"], 1);
     assert_eq!(rec1_val["gitCommitted"], true);
     assert!(rec1_val["agentsIndexBytes"].as_u64().unwrap() as usize <= GLOBAL_LESSONS_MAX_BYTES);
 
-    // 3. Deduplication: recording same fingerprint + command increments occurrences to 2 instead of creating L005
+    // 2. Ask mode: lesson_search allowed, lesson_record forbidden
+    let _ = server
+        .handle_request(make_req(
+            "b-ask",
+            "session.bind",
+            json!({
+                "sessionId": "s-ask",
+                "workspaceId": ws.workspace_id,
+                "mode": "ask"
+            }),
+        ))
+        .await;
+
+    let search_ask = server
+        .handle_request(make_req(
+            "s1",
+            "tool.call",
+            json!({
+                "sessionId": "s-ask",
+                "workspaceId": ws.workspace_id,
+                "operationId": "op-s1",
+                "name": "lesson_search",
+                "args": { "query": "x86_64-w64-mingw32-gcc" }
+            }),
+        ))
+        .await;
+    assert!(search_ask.ok);
+    assert_eq!(search_ask.result.unwrap()["matches"][0]["id"], "L001");
+
+    let record_ask = server
+        .handle_request(make_req(
+            "r-ask",
+            "tool.call",
+            json!({
+                "sessionId": "s-ask",
+                "workspaceId": ws.workspace_id,
+                "operationId": "op-r-ask",
+                "name": "lesson_record",
+                "args": {
+                    "title": "Should fail in ask mode",
+                    "fingerprints": ["ERR_ASK_MODE"],
+                    "rootCause": "test",
+                    "solution": "test"
+                }
+            }),
+        ))
+        .await;
+    assert!(!record_ask.ok);
+    assert_eq!(record_ask.error.unwrap().code.as_str(), "PERMISSION_DENIED");
+
+    // 3. Deduplication: recording same fingerprint + command increments occurrences to 2 instead of creating L002
     let rec2 = server
         .handle_request(make_req(
             "rec2",
@@ -446,7 +458,7 @@ async fn l3_lesson_search_and_record_penetrate_sandbox_safely_deduplicate_and_wo
     assert!(rec2.ok);
     let rec2_val = rec2.result.unwrap();
     assert_eq!(rec2_val["action"], "updated");
-    assert_eq!(rec2_val["id"], "L004");
+    assert_eq!(rec2_val["id"], "L001");
     assert_eq!(rec2_val["occurrences"], 2);
 
     // Path traversal via invalid id must be rejected
@@ -504,6 +516,6 @@ async fn l3_lesson_search_and_record_penetrate_sandbox_safely_deduplicate_and_wo
     assert_eq!(lines[1]["result"]["isError"], false);
     assert_eq!(
         lines[1]["result"]["structuredContent"]["matches"][0]["id"],
-        "L004"
+        "L001"
     );
 }

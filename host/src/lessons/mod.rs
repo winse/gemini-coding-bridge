@@ -1,6 +1,3 @@
-mod store_init;
-pub use store_init::*;
-
 use crate::error::{HostError, HostResult};
 use crate::policy::redact_secrets;
 use crate::workspace::now_ms;
@@ -16,7 +13,7 @@ use std::time::{Duration, Instant};
 pub const GLOBAL_LESSONS_MAX_BYTES: usize = 4 * 1024;
 pub const MAX_AUTO_LESSON_HINTS: usize = 2;
 pub const CIRCUIT_BREAKER_FAILURE_THRESHOLD: u32 = 2;
-pub(super) const INDEX_SECTION_HEADER: &str = "## 错题索引";
+const INDEX_SECTION_HEADER: &str = "## 经验库索引";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,29 +43,6 @@ pub struct LessonHint {
     pub root_cause: String,
     pub solution: String,
     pub forbidden_attempts: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LessonsInitReport {
-    pub ok: bool,
-    pub dry_run: bool,
-    pub lessons_dir: String,
-    pub agents_md_path: String,
-    pub git_push_script_path: String,
-    pub record_skill_path: String,
-    pub seeded_items: usize,
-    pub git_initialized: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LessonsPluginMountReport {
-    pub ok: bool,
-    pub dry_run: bool,
-    pub plugin_dir: String,
-    pub rules_link_mode: String,
-    pub skills_link_mode: String,
 }
 
 #[derive(Debug, Default)]
@@ -187,7 +161,7 @@ pub fn resolve_lessons_dir(
     Ok(home.join(".gcb").join("lessons"))
 }
 
-pub(super) fn today_ymd() -> String {
+fn today_ymd() -> String {
     let secs = now_ms() / 1000;
     // Civil date from Unix epoch (Howard Hinnant's algorithm)
     let z = (secs / 86_400) as i64 + 719_468;
@@ -203,9 +177,8 @@ pub(super) fn today_ymd() -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-
 /// L1: Loads `~/.gcb/lessons/AGENTS.md` for Round-1 bootstrap injection with independent 4 KiB byte cap
-/// and automatic secret redaction.
+/// and automatic secret redaction. Returns `None` if no lessons have been recorded yet.
 pub fn load_global_lessons_bootstrap(
     explicit_lessons_dir: Option<&Path>,
     home_override: Option<&Path>,
@@ -360,7 +333,7 @@ pub fn parse_lesson_markdown(filename: &str, raw: &str) -> Option<LessonEntry> {
         let l = line.trim();
         if title.is_empty() && l.starts_with("# ") {
             let raw_h1 = l.trim_start_matches("# ").trim();
-            title = if let Some( close_bracket ) = raw_h1.find(']') {
+            title = if let Some(close_bracket) = raw_h1.find(']') {
                 if raw_h1.starts_with('[') {
                     raw_h1[close_bracket + 1..].trim().to_string()
                 } else {
@@ -456,9 +429,10 @@ fn extract_bullet_field(line: &str, field_prefix: &str) -> Option<String> {
         .or_else(|| line.strip_prefix("* "))?;
     let bold_prefix = format!("**{field_prefix}");
     let rest = stripped.strip_prefix(&bold_prefix)?;
-    let colon_pos = rest.find('：').map(|i| (i, '：'.len_utf8())).or_else(|| {
-        rest.find(':').map(|i| (i, 1))
-    })?;
+    let colon_pos = rest
+        .find('：')
+        .map(|i| (i, '：'.len_utf8()))
+        .or_else(|| rest.find(':').map(|i| (i, 1)))?;
     Some(rest[colon_pos.0 + colon_pos.1..].trim().to_string())
 }
 
@@ -542,7 +516,7 @@ pub fn match_lessons_for_command_failure(
             }
         }
 
-        // L001 special pattern: hanging command (e.g. `git push` or `ssh` timed out or exit 255 with empty stderr)
+        // Hanging command pattern (e.g. matched command timed out or exited 255/124 with empty stderr)
         if cmd_hits > 0 && (timed_out || exit_code == Some(255) || exit_code == Some(124)) {
             score += 10;
             if timed_out {
@@ -553,7 +527,9 @@ pub fn match_lessons_for_command_failure(
         }
 
         // Require either an explicit error fingerprint hit OR (command match + timeout/255 hang)
-        if fp_hits == 0 && !(cmd_hits > 0 && (timed_out || exit_code == Some(255) || exit_code == Some(124))) {
+        if fp_hits == 0
+            && !(cmd_hits > 0 && (timed_out || exit_code == Some(255) || exit_code == Some(124)))
+        {
             continue;
         }
 
@@ -654,7 +630,7 @@ pub fn enrich_command_output_with_lessons(
     let cb_json = if circuit_breaker_triggered {
         let sig = normalize_command_signature(command_label);
         advisory_lines.push(format!(
-            "[熔断警告] 同一命令已连续失败 {streak} 次，禁止原样重试！请先依据下方错题提示或调用 `lesson_search` 更换策略；问题解决后请调用 `lesson_record` 写回全局错题集。"
+            "[熔断警告] 同一命令已连续失败 {streak} 次，禁止原样重试！请先依据下方经验库提示或调用 `lesson_search` 更换策略；问题解决后可调用 `lesson_record` 记录到全局经验库。"
         ));
         Some(json!({
             "triggered": true,
@@ -668,7 +644,7 @@ pub fn enrich_command_output_with_lessons(
 
     for h in &hints {
         advisory_lines.push(format!(
-            "[错题集命中 {}] {}\n- 根因: {}\n- 正确做法: {}{}",
+            "[经验库命中 {}] {}\n- 根因: {}\n- 正确做法: {}{}",
             h.id,
             h.title,
             h.root_cause,
@@ -956,9 +932,172 @@ fn redact_field(raw: &str) -> String {
     redact_secrets(raw).0.trim().to_string()
 }
 
-/// L3 Write Tool: `lesson_record` — deduplicates, creates or increments a lesson item inside
-/// `~/.gcb/lessons/items/`, atomically rebuilds `~/.gcb/lessons/AGENTS.md` (<= 4 KiB), syncs any
-/// mirrored Antigravity plugin rules file, and commits to the local `~/.gcb/lessons/.git` repo.
+pub fn render_agents_index_markdown(entries: &[LessonEntry]) -> String {
+    let header = format!(
+        "# 全局经验库（Agent Lessons）\n\n\
+## 排错与沉淀原则\n\
+- **二次失败即熔断**：同一命令或同类错误连续失败 **2 次** → 立即停止原样重试！先阅读报错末尾附带的 `[经验库命中]` 提示或调用 `lesson_search` 检索历史解法并切换策略。\n\
+- **解决后沉淀**：定位并解决具有跨项目复用价值的通用问题后，调用 `lesson_record` 记录「症状指纹 → 根因 → 正确做法」（已有同类条目会自动去重并累加计数）。\n\n\
+{INDEX_SECTION_HEADER}\n"
+    );
+
+    let mut sorted: Vec<&LessonEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.occurrences
+            .cmp(&a.occurrences)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut out = header;
+    if sorted.is_empty() {
+        out.push_str("- （暂无记录，解决问题后可通过 `lesson_record` 自动沉淀）\n");
+        return out;
+    }
+
+    let reserve_tail = 120usize;
+    let mut omitted = 0usize;
+    for entry in sorted {
+        let short_sol = summarize_one_line(&entry.solution, 110);
+        let fp_hint = entry
+            .fingerprints
+            .first()
+            .map(|s| format!("（指纹: `{}`）", summarize_one_line(s, 36)))
+            .unwrap_or_default();
+        let line = format!(
+            "- **[{}]** {}{} → {} `[items/{}]`\n",
+            entry.id,
+            summarize_one_line(&entry.title, 48),
+            fp_hint,
+            short_sol,
+            entry.slug_filename
+        );
+        if out.len() + line.len() + reserve_tail > GLOBAL_LESSONS_MAX_BYTES {
+            omitted += 1;
+            continue;
+        }
+        out.push_str(&line);
+    }
+
+    if omitted > 0 {
+        out.push_str(&format!(
+            "- *（其余 {omitted} 条低频经验已省略以保持 ≤ 4 KiB 预算，报错时会自动匹配或用 `lesson_search` 查询）*\n"
+        ));
+    }
+    out
+}
+
+fn summarize_one_line(s: &str, max_chars: usize) -> String {
+    let single = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if single.chars().count() <= max_chars {
+        single
+    } else {
+        let clipped: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{clipped}…")
+    }
+}
+
+pub fn render_lesson_markdown(entry: &LessonEntry, source_session: Option<&str>) -> String {
+    let confirmed_tag = if entry.root_cause_confirmed {
+        "已确认"
+    } else {
+        "推测"
+    };
+    let cmds_json = serde_json::to_string(&entry.commands).unwrap_or_else(|_| "[]".to_string());
+    let fps_json = serde_json::to_string(&entry.fingerprints).unwrap_or_else(|_| "[]".to_string());
+    let tags_json = serde_json::to_string(&entry.tags).unwrap_or_else(|_| "[]".to_string());
+    let fp_display = if entry.fingerprints.is_empty() {
+        "（无特定报错子串）".to_string()
+    } else {
+        entry
+            .fingerprints
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let session_note = source_session
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("manual");
+
+    format!(
+        "---\n\
+id: {}\n\
+title: {}\n\
+commands: {}\n\
+fingerprints: {}\n\
+tags: {}\n\
+occurrences: {}\n\
+updated_at: \"{}\"\n\
+root_cause_confirmed: {}\n\
+---\n\n\
+# [{}] {}\n\n\
+- **症状指纹**：{}\n\
+- **根因**（{}）：{}\n\
+- **正确做法**：{}\n\
+- **禁止的无效尝试**：{}\n\
+- **验证方法**：{}\n\
+- **记录元数据**：出现次数 `{}` | 最近更新 `{}` | 来源会话 `{}`\n",
+        entry.id,
+        serde_json::to_string(&entry.title).unwrap_or_else(|_| format!("\"{}\"", entry.title)),
+        cmds_json,
+        fps_json,
+        tags_json,
+        entry.occurrences.max(1),
+        entry.updated_at,
+        entry.root_cause_confirmed,
+        entry.id,
+        entry.title,
+        fp_display,
+        confirmed_tag,
+        entry.root_cause,
+        entry.solution,
+        if entry.forbidden_attempts.trim().is_empty() {
+            "禁止未排查根因前原样重复执行失败命令。"
+        } else {
+            entry.forbidden_attempts.as_str()
+        },
+        if entry.verification.trim().is_empty() {
+            "重新执行修正后的命令确认退出码为 0。"
+        } else {
+            entry.verification.as_str()
+        },
+        entry.occurrences.max(1),
+        entry.updated_at,
+        session_note
+    )
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> HostResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            HostError::permission_denied(format!(
+                "Cannot create parent directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp_path, content.as_bytes()).map_err(|e| {
+        HostError::permission_denied(format!("Failed writing '{}': {e}", tmp_path.display()))
+    })?;
+    if let Err(_rename_err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            HostError::permission_denied(format!("Failed replacing '{}': {e}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// L3 Write Tool: `lesson_record` — lazily creates `~/.gcb/lessons/items/` on demand, deduplicates,
+/// creates or increments a lesson item, atomically rebuilds `~/.gcb/lessons/AGENTS.md` (<= 4 KiB),
+/// and commits to the local `~/.gcb/lessons/.git` repo.
 pub fn execute_lesson_record(
     explicit_lessons_dir: Option<&Path>,
     home_override: Option<&Path>,
@@ -966,8 +1105,6 @@ pub fn execute_lesson_record(
     default_session_id: Option<&str>,
 ) -> HostResult<Value> {
     let lessons_dir = resolve_lessons_dir(explicit_lessons_dir, home_override)?;
-    // Ensure store skeleton exists first (without overwriting existing lessons)
-    let _ = init_lessons_store(&lessons_dir, false, true, false)?;
 
     let explicit_id = args
         .get("id")
@@ -1007,7 +1144,7 @@ pub fn execute_lesson_record(
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
-                .map(|s| redact_field(s))
+                .map(redact_field)
                 .filter(|s| !s.is_empty())
                 .take(16)
                 .collect()
@@ -1026,7 +1163,7 @@ pub fn execute_lesson_record(
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
-                .map(|s| redact_field(s))
+                .map(redact_field)
                 .filter(|s| !s.is_empty())
                 .take(12)
                 .collect()
@@ -1078,6 +1215,18 @@ pub fn execute_lesson_record(
     let root_cause = redact_field(raw_root_cause);
     let today = today_ymd();
 
+    let items_dir = lessons_dir.join("items");
+    fs::create_dir_all(&items_dir).map_err(|e| {
+        HostError::permission_denied(format!(
+            "Failed creating lessons directory '{}': {e}",
+            items_dir.display()
+        ))
+    })?;
+    let gitignore_path = lessons_dir.join(".gitignore");
+    if !gitignore_path.is_file() {
+        let _ = write_text_atomic(&gitignore_path, "*.tmp.*\n*.bak\n");
+    }
+
     let mut entries = load_all_lesson_entries(&lessons_dir);
 
     // Deduplicate by explicit `id`, exact normalized `title`, or matching fingerprint + command overlap
@@ -1123,18 +1272,16 @@ pub fn execute_lesson_record(
             .unwrap_or(0)
             + 1;
         let new_id = explicit_id.unwrap_or_else(|| format!("L{next_num:03}"));
-        let slug_source = slug_hint
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                let candidate = sanitize_lesson_slug(&title);
-                if candidate != "lesson" {
-                    candidate
-                } else if !tags.is_empty() {
-                    sanitize_lesson_slug(&tags.join("-"))
-                } else {
-                    "lesson".to_string()
-                }
-            });
+        let slug_source = slug_hint.map(str::to_string).unwrap_or_else(|| {
+            let candidate = sanitize_lesson_slug(&title);
+            if candidate != "lesson" {
+                candidate
+            } else if !tags.is_empty() {
+                sanitize_lesson_slug(&tags.join("-"))
+            } else {
+                "lesson".to_string()
+            }
+        });
         let clean_slug = sanitize_lesson_slug(&slug_source);
         let filename = format!("{new_id}-{clean_slug}.md");
 
@@ -1161,7 +1308,7 @@ pub fn execute_lesson_record(
         created.raw_markdown = render_lesson_markdown(&created, source_session);
         entries.push(created.clone());
         ("created", created)
-    };
+    } ;
 
     // Strict confinement check: item filename cannot contain any path separators or `..`
     if target_entry.slug_filename.contains('/')
@@ -1171,12 +1318,11 @@ pub fn execute_lesson_record(
         return Err(HostError::invalid_path("Invalid lesson item filename"));
     }
 
-    let item_path = lessons_dir.join("items").join(&target_entry.slug_filename);
+    let item_path = items_dir.join(&target_entry.slug_filename);
     write_text_atomic(&item_path, &target_entry.raw_markdown)?;
 
-    let agents_index = render_agents_index_markdown(&lessons_dir, &entries);
+    let agents_index = render_agents_index_markdown(&entries);
     write_text_atomic(&lessons_dir.join("AGENTS.md"), &agents_index)?;
-    sync_mounted_plugin_mirrors(&lessons_dir, home_override);
 
     let commit_msg = format!(
         "lesson({}): {} {}",
@@ -1240,11 +1386,9 @@ fn merge_unique_case_insensitive(dest: &mut Vec<String>, incoming: Vec<String>) 
     }
 }
 
-pub(super) fn ensure_local_git_repo_and_commit(lessons_dir: &Path, message: &str) -> bool {
-    if !lessons_dir.join(".git").exists() {
-        if !run_git_bounded(lessons_dir, &["init"]) {
-            return false;
-        }
+fn ensure_local_git_repo_and_commit(lessons_dir: &Path, message: &str) -> bool {
+    if !lessons_dir.join(".git").exists() && !run_git_bounded(lessons_dir, &["init"]) {
+        return false;
     }
     // Ensure repo-local fallback identity exists so commits succeed on fresh dev/CI environments
     let _ = run_git_bounded(lessons_dir, &["config", "user.name", "gcb-lessons"]);
