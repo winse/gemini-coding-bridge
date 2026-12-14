@@ -301,13 +301,63 @@ fn forward_message<W: Write>(
     let mut forwarded = msg.clone();
     let mut call_target: Option<String> = None;
 
-    // Inject CLI `--workspace` / `--default-target` defaults into `gcb_dispatch` / `gcb_followup` when omitted
+    // Handle global `~/.gcb/lessons` tools locally when browser daemon is asleep so external CLI agents
+    // never force Chrome to launch just to search or record a troubleshooting lesson!
     if forwarded.get("method").and_then(Value::as_str) == Some("tools/call") {
         let tool_name = forwarded
             .pointer("/params/name")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if matches!(tool_name.as_str(), "lesson_search" | "lesson_record") {
+            let daemon_awake = load_daemon(opts)
+                .map(|d| is_daemon_port_reachable(&d))
+                .unwrap_or(false);
+            if !daemon_awake {
+                let args = forwarded
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let res = if tool_name == "lesson_search" {
+                    crate::lessons::execute_lesson_search(None, None, &args)
+                } else {
+                    let src = if state.client_name.is_empty() {
+                        Some("mcp-stdio")
+                    } else {
+                        Some(state.client_name.as_str())
+                    };
+                    crate::lessons::execute_lesson_record(None, None, &args, src)
+                };
+                if let Some(id) = req_id {
+                    let resp = match res {
+                        Ok(data) => {
+                            let text = serde_json::to_string_pretty(&data)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "structuredContent": data,
+                                    "isError": false
+                                }
+                            })
+                        }
+                        Err(err) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("[{}] {}", err.code.as_str(), err.message) }],
+                                "isError": true
+                            }
+                        }),
+                    };
+                    writeln!(writer, "{resp}")?;
+                    writer.flush()?;
+                }
+                return Ok(());
+            }
+        }
         if matches!(tool_name.as_str(), "gcb_dispatch" | "gcb_followup") {
             if let Some(params_obj) = forwarded.get_mut("params").and_then(Value::as_object_mut) {
                 let args_val = params_obj
