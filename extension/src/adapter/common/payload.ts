@@ -1,3 +1,5 @@
+import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
+
 const NORMALIZE_CACHE_MAX = 4;
 const normalizedPayloadCache = new Map<string, string>();
 const NON_EMPTY_PAYLOAD_CHAR_RE = /[^\u200B-\u200D\uFEFF\u00A0\s]/;
@@ -62,63 +64,67 @@ function insertContentEditableText(doc: Document, inputEl: HTMLElement, text: st
 }
 
 export function populateComposer(doc: Document, inputEl: HTMLElement, text: string): void {
-  inputEl.focus();
-  if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
-    const proto =
-      inputEl instanceof HTMLTextAreaElement
-        ? HTMLTextAreaElement.prototype
-        : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) {
-      setter.call(inputEl, text);
-    } else {
-      inputEl.value = text;
+  runWithTemporaryHostFocus(doc, () => {
+    inputEl.focus();
+    if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
+      const proto =
+        inputEl instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) {
+        setter.call(inputEl, text);
+      } else {
+        inputEl.value = text;
+      }
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
     }
-    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
 
-  // Prefer native execCommand('insertText') so Quill / Angular ControlValueAccessor syncs immediately
-  // (especially after multimodal image pastes or multi-line GCB/1 result envelopes).
-  if (insertContentEditableText(doc, inputEl, text)) {
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
+    // Prefer native execCommand('insertText') so Quill / Angular ControlValueAccessor syncs immediately
+    // (especially after multimodal image pastes or multi-line GCB/1 result envelopes).
+    if (insertContentEditableText(doc, inputEl, text)) {
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
 
-  inputEl.textContent = text;
-  inputEl.dispatchEvent(
-    new InputEvent('input', {
-      bubbles: true,
-      inputType: 'insertText',
-      data: text,
-    }),
-  );
-  inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+    inputEl.textContent = text;
+    inputEl.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        inputType: 'insertText',
+        data: text,
+      }),
+    );
+    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 }
 
 export function nudgeComposerInput(doc: Document, inputEl: HTMLElement, text: string): void {
-  inputEl.focus();
-  if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
-    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
+  runWithTemporaryHostFocus(doc, () => {
+    inputEl.focus();
+    if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
 
-  // Always attempt native execCommand('insertText') re-sync when a previous send click was a no-op
-  // or Quill/Angular ControlValueAccessor fell out of sync (even if .ql-blank is already removed).
-  if (insertContentEditableText(doc, inputEl, text)) {
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
+    // Always attempt native execCommand('insertText') re-sync when a previous send click was a no-op
+    // or Quill/Angular ControlValueAccessor fell out of sync (even if .ql-blank is already removed).
+    if (insertContentEditableText(doc, inputEl, text)) {
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
 
-  inputEl.textContent = text;
-  inputEl.dispatchEvent(
-    new InputEvent('input', {
-      bubbles: true,
-      inputType: 'insertText',
-      data: text,
-    }),
-  );
-  inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+    inputEl.textContent = text;
+    inputEl.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        inputType: 'insertText',
+        data: text,
+      }),
+    );
+    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 }

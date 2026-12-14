@@ -1,3 +1,4 @@
+import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { isButtonInteractable, isElementVisible, queryFirstVisible } from '../common/dom';
 import {
   isSamePayloadText,
@@ -334,6 +335,7 @@ export async function sendMessageToGemini(
     const att = opts.attachment;
     const attachRes = await attachTextFileToPageComposer(doc, 'gemini', att, {
       settleTimeoutMs: opts.attachmentSettleTimeoutMs,
+      preserveFocus: true,
     });
     if (!attachRes.ok) {
       const fallbackReceipt = await sendMessageToGemini(doc, att.fallbackFullText, expected, {
@@ -361,7 +363,10 @@ export async function sendMessageToGemini(
   if (!alreadyPopulated) {
     populateComposer(doc, inputEl, text);
   } else {
-    inputEl.focus();
+    const targetInput = inputEl;
+    runWithTemporaryHostFocus(doc, () => {
+      targetInput.focus();
+    });
   }
 
   await Promise.resolve();
@@ -504,18 +509,20 @@ export async function sendMessageToGemini(
       baseline = preFallback;
     }
 
-    fallbackInput.focus();
-    const enterInit: KeyboardEventInit = {
-      key: 'Enter',
-      code: 'Enter',
-      keyCode: 13,
-      which: 13,
-      bubbles: true,
-      cancelable: true,
-    };
-    fallbackInput.dispatchEvent(new KeyboardEvent('keydown', enterInit));
-    fallbackInput.dispatchEvent(new KeyboardEvent('keypress', enterInit));
-    fallbackInput.dispatchEvent(new KeyboardEvent('keyup', enterInit));
+    runWithTemporaryHostFocus(doc, () => {
+      fallbackInput.focus();
+      const enterInit: KeyboardEventInit = {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true,
+      };
+      fallbackInput.dispatchEvent(new KeyboardEvent('keydown', enterInit));
+      fallbackInput.dispatchEvent(new KeyboardEvent('keypress', enterInit));
+      fallbackInput.dispatchEvent(new KeyboardEvent('keyup', enterInit));
+    });
     await Promise.resolve();
 
     const fallbackOutcome = await pollUntilConfirmed(ENTER_FALLBACK_WAIT_MS);

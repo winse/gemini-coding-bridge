@@ -295,9 +295,16 @@ export async function handleWorkspaceAndSystemUiAction(
               case 'enqueueSteering': {
                 const resolved = await resolveControlSlot(sender, msg.targetTabId);
                 if (!resolved) throw new Error('当前无活动会话可发送纠偏指令');
+                const steerImages = msg.images && msg.images.length > 0 ? msg.images : undefined;
                 const outcome = msg.interrupt
-                  ? await resolved.slot.runtime.steerImmediately(msg.instruction)
-                  : (await resolved.slot.runtime.enqueueSteering(msg.instruction),
+                  ? await resolved.slot.runtime.steerImmediately(
+                      msg.instruction,
+                      steerImages ? { images: steerImages } : undefined,
+                    )
+                  : (await resolved.slot.runtime.enqueueSteering(
+                      msg.instruction,
+                      steerImages ? { images: steerImages } : undefined,
+                    ),
                     'injected' as const);
                 const state = await stateFor(senderHostTab ?? resolved.target);
                 await broadcastDashboardState();
@@ -307,7 +314,10 @@ export async function handleWorkspaceAndSystemUiAction(
               case 'enqueueFollowUp': {
                 const resolved = await resolveControlSlot(sender, msg.targetTabId);
                 if (!resolved) throw new Error('当前无活动会话可加入排队消息');
-                const item = await resolved.slot.runtime.enqueueFollowUp(msg.message);
+                const item = await resolved.slot.runtime.enqueueFollowUp(
+                  msg.message,
+                  msg.images && msg.images.length > 0 ? { images: msg.images } : undefined,
+                );
                 const state = await stateFor(senderHostTab ?? resolved.target);
                 await broadcastDashboardState();
                 sendResponse({ ok: true, item, state });

@@ -1,3 +1,4 @@
+import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { ComposerImageAttachment } from '../../runtime-messages';
 import { classifyDomUserTurn } from '../../storage/history-sync';
 import { WebModelPlatform } from '../../storage/preferences';
@@ -478,12 +479,14 @@ async function tryAttachImagesToInlineEditor(
         // ignore
       }
     }
-    try {
-      editor.focus({ preventScroll: true });
-    } catch {
-      editor.focus();
-    }
-    editor.dispatchEvent(evt);
+    runWithTemporaryHostFocus(editor.ownerDocument, () => {
+      try {
+        editor.focus({ preventScroll: true });
+      } catch {
+        editor.focus();
+      }
+      editor.dispatchEvent(evt);
+    });
   };
 
   dispatchPaste();

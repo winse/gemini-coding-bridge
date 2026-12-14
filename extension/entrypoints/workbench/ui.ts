@@ -4061,7 +4061,53 @@ export function mountWorkbenchApp(
     }
   }
 
-  async function handleSimpleContinueClick(): Promise<void> {
+  /**
+   * 「需要决策」状态下，根据 AI 提问内容推断最后一个按钮的文案与实际发送内容。
+   * 普通暂停保持原有「发送「继续」」。
+   */
+  function resolveDecisionContinueAction(question: string): {
+    label: string;
+    message: string;
+    tip: string;
+  } {
+    const q = question.replace(/\s+/g, ' ');
+    const hasChoices =
+      /选项\s*[A-Da-d1-4]|方案\s*[A-Da-d一二三四1-4]|二选一|多选一|\bA\s*[\/、]\s*B\b|\(\s*[A-C]\s*\)/.test(q);
+    if (hasChoices) {
+      return {
+        label: '按推荐方案继续',
+        message: '请按你推荐的方案继续推进，无需再次确认。',
+        tip: '采纳 AI 推荐的方案，直接发送确认让模型继续推进（如需指定其他选项，请在输入框手动回复）',
+      };
+    }
+    const isPlanConfirm =
+      /(方案|计划|修正|修复|设计|思路|步骤|改动)/.test(q) &&
+      /(确认|是否|符合预期|同意|可以吗|行吗|开始|动手|实现|改代码|编码|落地)/.test(q);
+    if (isPlanConfirm) {
+      return {
+        label: '按方案实现',
+        message: '确认，请按上述方案开始实现。',
+        tip: '确认 AI 提出的方案符合预期，发送确认让模型按该方案开始实现（如需调整，请在输入框手动回复）',
+      };
+    }
+    if (/(是否|可以吗|行吗|同意|确认|需要我)/.test(q)) {
+      return {
+        label: '确认并继续',
+        message: '确认，请继续。',
+        tip: '同意 AI 的提议，发送确认让模型继续推进任务',
+      };
+    }
+    return {
+      label: '按建议继续',
+      message: '请按你的建议继续推进。',
+      tip: '采纳 AI 的建议，发送确认让模型继续推进任务',
+    };
+  }
+
+  async function handleSimpleContinueClick(
+    message = '继续',
+    label = '「继续」',
+  ): Promise<void> {
     if (simpleContinueInFlight) return;
     simpleContinueInFlight = true;
     stickyBottom = true;
@@ -4070,13 +4116,13 @@ export function mountWorkbenchApp(
     render();
     try {
       if (controller.continueTask) {
-        await controller.continueTask('继续', true);
+        await controller.continueTask(message, true);
       } else {
-        await controller.startTask('继续');
+        await controller.startTask(message);
       }
-      showToast('已发送「继续」，正在等待模型回复。');
+      showToast(`已发送${label}，正在等待模型回复。`);
     } catch (err) {
-      showToast(`发送「继续」失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`发送${label}失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       simpleContinueInFlight = false;
       render();
@@ -8208,21 +8254,31 @@ export function mountWorkbenchApp(
           btns.appendChild(compactBtn);
 
           if (!isBoundConversationMismatch) {
+            const decisionAction = cp.aiQuestion
+              ? resolveDecisionContinueAction(cp.aiQuestion)
+              : null;
             const simpleContinueBtn = el(
               'button',
               'wb-btn',
-              simpleContinueInFlight ? '正在发送...' : '发送「继续」',
+              simpleContinueInFlight
+                ? '正在发送...'
+                : (decisionAction?.label ?? '发送「继续」'),
             );
             simpleContinueBtn.type = 'button';
             simpleContinueBtn.disabled = simpleContinueInFlight;
             simpleContinueBtn.dataset.testid = 'wb-btn-send-continue';
             const continueTip =
+              decisionAction?.tip ??
               '直接向当前会话发送简单「继续」，让模型沿着当前上下文继续推进任务';
             simpleContinueBtn.dataset.tip = continueTip;
             simpleContinueBtn.setAttribute('aria-description', continueTip);
             simpleContinueBtn.addEventListener('click', () => {
               hideTip();
-              void handleSimpleContinueClick();
+              if (decisionAction) {
+                void handleSimpleContinueClick(decisionAction.message, `「${decisionAction.label}」`);
+              } else {
+                void handleSimpleContinueClick();
+              }
             });
             btns.appendChild(simpleContinueBtn);
           }
@@ -8425,7 +8481,13 @@ export function mountWorkbenchApp(
           const iconWrap = el('span', 'wb-queue-item-icon');
           iconWrap.appendChild(createWorkbenchIcon('list-return', 'wb-svg-icon'));
 
-          const textSpan = el('span', 'wb-queue-item-text', qItem.text);
+          const textSpan = el(
+            'span',
+            'wb-queue-item-text',
+            qItem.images && qItem.images.length > 0
+              ? `[图片×${qItem.images.length}] ${qItem.text}`
+              : qItem.text,
+          );
           textSpan.title = `${qItem.text}（双击编辑）`;
           textSpan.addEventListener('dblclick', () => {
             closeQueueMoreMenu();

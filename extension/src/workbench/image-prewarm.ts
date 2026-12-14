@@ -317,7 +317,7 @@ export function createComposerImagePrewarmer(
         ) {
           if (inspected.previewCount > 0) {
             await bridge
-              .removeAttachedImages(targetTabId, { removeAll: true, preserveFocus: false })
+              .removeAttachedImages(targetTabId, { removeAll: true, preserveFocus: true })
               .catch(() => null);
           }
           for (const img of prewarmedForCurrent) {
@@ -333,7 +333,7 @@ export function createComposerImagePrewarmer(
 
       const resp = await bridge
         .attachImages(targetTabId, missing, {
-          preserveFocus: false,
+          preserveFocus: true,
           uploadSettleTimeoutMs: 6000,
         })
         .catch(() => null);

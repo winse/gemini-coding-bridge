@@ -35,6 +35,7 @@ import {
   resolveExistingConversationTabId,
   sendTopFrameContentCmd,
 } from './tab-adapter';
+import { resolveConversationModel, setConversationModel } from '../storage/conversation-model';
 import { BackgroundActionEnv, UiActionInvocation } from './ui-action-env';
 
 function resolveEffectiveActionModelLabel(
@@ -157,6 +158,12 @@ export async function handleTaskLifecycleUiAction(
                 }
                 const convKey = preSnap?.conversationKey ?? 'conv:new';
                 sessionManager.assertNoConflictingActiveRun(targetPlatform, convKey, targetTabId);
+                // New chat -> GCB-wide (latest) model; existing conversation -> its own model.
+                const startModelSel = await resolveConversationModel({
+                  platform: targetPlatform,
+                  conversationKey: convKey,
+                  globalSelection: prefs.selectedModelByPlatform?.[targetPlatform],
+                });
 
                 const compositeKey = `${targetPlatform}::${convKey}`;
                 const isSuppressedConv = slot.suppressedAutoSyncKey === compositeKey;
@@ -319,7 +326,7 @@ export async function handleTaskLifecycleUiAction(
                     toModel: resolveEffectiveActionModelLabel(
                       targetPlatform,
                       msg.modelLabel,
-                      prefs.selectedModelByPlatform?.[targetPlatform],
+                      startModelSel,
                     ),
                   });
                   await slot.runtime.continueUserConversation({
@@ -370,7 +377,7 @@ export async function handleTaskLifecycleUiAction(
                       modelLabel: resolveEffectiveActionModelLabel(
                         targetPlatform,
                         msg.modelLabel,
-                        prefs.selectedModelByPlatform?.[targetPlatform],
+                        startModelSel,
                       ),
                     })
                   ) {
@@ -428,7 +435,11 @@ export async function handleTaskLifecycleUiAction(
                   toModel: resolveEffectiveActionModelLabel(
                     target.platform,
                     msg.modelLabel,
-                    prefs.selectedModelByPlatform?.[target.platform],
+                    await resolveConversationModel({
+                      platform: target.platform,
+                      conversationKey: cp.binding.conversationKey,
+                      globalSelection: prefs.selectedModelByPlatform?.[target.platform],
+                    }),
                   ),
                 });
                 await slot.runtime.continueUserConversation({
@@ -509,12 +520,27 @@ export async function handleTaskLifecycleUiAction(
                     },
                   });
                 }
+                const effectiveDesiredModelFromMsg =
+                  target.platform === 'aistudio' ? undefined : msg.modelSelection;
+                const slot = sessionManager.getOrCreateSlot(target.tabId, target.platform);
+                const cp = slot.runtime.getCheckpoint();
+                // The edited conversation's own model (not the GCB-wide one) unless the user just changed it.
                 const effectiveDesiredModel =
                   target.platform === 'aistudio'
                     ? undefined
-                    : (msg.modelSelection ?? prefs.selectedModelByPlatform?.[target.platform]);
-                const slot = sessionManager.getOrCreateSlot(target.tabId, target.platform);
-                const cp = slot.runtime.getCheckpoint();
+                    : (effectiveDesiredModelFromMsg ??
+                      (await resolveConversationModel({
+                        platform: target.platform,
+                        conversationKey: cp?.binding.conversationKey,
+                        globalSelection: prefs.selectedModelByPlatform?.[target.platform],
+                      })));
+                if (effectiveDesiredModelFromMsg && cp) {
+                  await setConversationModel(
+                    target.platform,
+                    cp.binding.conversationKey,
+                    effectiveDesiredModelFromMsg,
+                  );
+                }
                 const preEditModelLabel = cp?.activeModelLabel;
                 if (!cp) {
                   throw new Error('当前无历史会话可编辑，请直接在底部输入框发送新任务');

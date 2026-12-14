@@ -466,4 +466,110 @@ describe('SidePanel Settings Management Panel (Migrated Metadata)', () => {
 
     root.remove();
   });
+
+  it('keeps Switch Project as a persistent toggle button and keeps Authorized Local Projects open across switches', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    let currentState = makeDashboardState({
+      workspaces: [
+        {
+          workspaceId: 'ws_demo',
+          name: 'order-service',
+          displayHint: 'D:\\workspace\\order-service',
+          allowSendToGemini: true,
+          allowSubdirectoryDispatch: true,
+          lastUsedAtMs: 1700000000000,
+        },
+        {
+          workspaceId: 'ws_bridge',
+          name: 'gemini-coding-bridge',
+          displayHint: 'D:\\workspace\\gemini-coding-bridge',
+          allowSendToGemini: true,
+          allowSubdirectoryDispatch: true,
+          lastUsedAtMs: 1700000001000,
+        },
+      ],
+    });
+
+    let appRef: ReturnType<typeof mountSidePanelApp> | null = null;
+    const pickWorkspace = vi.fn(async () => {
+      appRef?.updateState(currentState);
+    });
+    const selectWorkspace = vi.fn(async (workspaceId: string) => {
+      currentState = makeDashboardState({
+        ...currentState,
+        preferences: {
+          ...currentState.preferences,
+          selectedWorkspaceId: workspaceId,
+        },
+      });
+      appRef?.updateState(currentState);
+    });
+    const revokeWorkspace = vi.fn(async () => undefined);
+
+    appRef = mountSidePanelApp(root, {
+      extensionId: VALID_EXT_ID,
+      checkConnection: vi.fn(async () => undefined),
+      pickWorkspace,
+      selectWorkspace,
+      revokeWorkspace,
+      updatePreferences: vi.fn(async () => undefined),
+      startTask: vi.fn(async () => undefined),
+      confirmSend: vi.fn(async () => undefined),
+      sendProtocolReminder: vi.fn(async () => undefined),
+      decideApproval: vi.fn(async () => undefined),
+      pause: vi.fn(async () => undefined),
+      resume: vi.fn(async () => undefined),
+      stop: vi.fn(async () => undefined),
+      exportLogs: vi.fn(async () => '[]'),
+      clearLogs: vi.fn(async () => undefined),
+    });
+
+    appRef.updateState(currentState);
+
+    const getSwitchBtn = () =>
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-switch-project"]')!;
+
+    expect(getSwitchBtn().className).toContain('gcb-btn-ghost');
+    expect(getSwitchBtn().getAttribute('aria-pressed')).toBe('false');
+    expect(root.querySelector('[data-testid="panel-workspaces"]')).toBeNull();
+
+    // Toggle ON
+    getSwitchBtn().click();
+    expect(getSwitchBtn().className).toContain('gcb-btn-primary');
+    expect(getSwitchBtn().getAttribute('aria-pressed')).toBe('true');
+    expect(root.querySelector('[data-testid="panel-workspaces"]')).not.toBeNull();
+
+    // Switching project keeps panel open and button active
+    root
+      .querySelector<HTMLButtonElement>('[data-testid="panel-workspaces"] button[data-workspace-id="ws_bridge"]')!
+      .click();
+    await vi.waitFor(() => {
+      expect(selectWorkspace).toHaveBeenCalledWith('ws_bridge');
+    });
+    expect(getSwitchBtn().className).toContain('gcb-btn-primary');
+    expect(getSwitchBtn().getAttribute('aria-pressed')).toBe('true');
+    expect(root.querySelector('[data-testid="panel-workspaces"]')).not.toBeNull();
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="panel-workspaces"] button[data-workspace-id="ws_bridge"]')!
+        .className,
+    ).toContain('gcb-btn-primary');
+
+    // Picking a new directory also keeps panel open
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-pick-workspace"]')!.click();
+    await vi.waitFor(() => {
+      expect(pickWorkspace).toHaveBeenCalledTimes(1);
+    });
+    expect(getSwitchBtn().className).toContain('gcb-btn-primary');
+    expect(root.querySelector('[data-testid="panel-workspaces"]')).not.toBeNull();
+
+    // Toggle OFF explicitly closes panel
+    getSwitchBtn().click();
+    expect(getSwitchBtn().className).toContain('gcb-btn-ghost');
+    expect(getSwitchBtn().getAttribute('aria-pressed')).toBe('false');
+    expect(root.querySelector('[data-testid="panel-workspaces"]')).toBeNull();
+
+    root.remove();
+  });
 });

@@ -35,6 +35,11 @@ import {
   isExtensionContextInvalidatedError,
   isExtensionContextValid,
 } from '../src/inpage/extension-context';
+import {
+  createHostFocusGuard,
+  registerHostFocusGuard,
+  unregisterHostFocusGuard,
+} from '../src/inpage/focus-guard';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import { mountNativeDomCompactor } from '../src/adapter/common/native-dom-compactor';
 import { loadPreferences } from '../src/storage/preferences';
@@ -79,7 +84,21 @@ export default defineContentScript({
         contextGuard.markInvalidated();
       },
     });
-    contextGuard.onInvalidated(() => inPageWorkbench.handleContextInvalidated());
+    const focusGuard = createHostFocusGuard({
+      doc: document,
+      target: {
+        isWorkbenchFocused: () => inPageWorkbench.hasWorkbenchFocus(),
+        isWorkbenchOccludingPage: () => inPageWorkbench.getMode() === 'full',
+        restoreWorkbenchFocus: (reason) => inPageWorkbench.restoreWorkbenchFocus(reason),
+        isInsideWorkbenchHost: (node) => inPageWorkbench.isInsideHost(node),
+      },
+    });
+    registerHostFocusGuard(document, focusGuard);
+    contextGuard.onInvalidated(() => {
+      unregisterHostFocusGuard(document, focusGuard);
+      focusGuard.dispose();
+      inPageWorkbench.handleContextInvalidated();
+    });
     domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
     void loadPreferences()
       .then((prefs) => {
@@ -258,16 +277,15 @@ export default defineContentScript({
             typeof msg.conversationKey === 'string' &&
             typeof msg.action === 'string'
           ) {
-            const result = await performNativeSidebarAction(
-              document,
-              'aistudio',
-              window.location.href,
-              {
-                conversationKey: msg.conversationKey,
-                action: msg.action,
+            const conversationKey = msg.conversationKey;
+            const sidebarAction = msg.action;
+            const result = await focusGuard.run('sidebarAction', () =>
+              performNativeSidebarAction(document, 'aistudio', window.location.href, {
+                conversationKey,
+                action: sidebarAction,
                 titleHint: typeof msg.titleHint === 'string' ? msg.titleHint : undefined,
                 newTitle: typeof msg.newTitle === 'string' ? msg.newTitle : undefined,
-              },
+              }),
             );
             sendResponse({ ok: true, ...result });
           } else if (msg.cmd === 'readTranscript') {
@@ -279,23 +297,29 @@ export default defineContentScript({
             );
             sendResponse({ ok: true, transcript });
           } else if (msg.cmd === 'send' && typeof msg.text === 'string' && msg.expected) {
-            // AI Studio model selection is read-only from the Run settings panel; never attempt to mutate it before sending.
-            reportModelPickerSnapshot(readModelPickerSnapshot(document, 'aistudio'));
-            const sendOpts = {
-              ...(msg.replaceDraft ? { replaceDraft: true } : {}),
-              ...(msg.attachment ? { attachment: msg.attachment } : {}),
-            };
-            const receipt = await adapter.send(
-              msg.text,
-              msg.expected,
-              Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
-            );
+            const sendText = msg.text;
+            const sendExpected = msg.expected;
+            const receipt = await focusGuard.run('send', () => {
+              // AI Studio model selection is read-only from the Run settings panel; never attempt to mutate it before sending.
+              reportModelPickerSnapshot(readModelPickerSnapshot(document, 'aistudio'));
+              const sendOpts = {
+                ...(msg.replaceDraft ? { replaceDraft: true } : {}),
+                ...(msg.attachment ? { attachment: msg.attachment } : {}),
+              };
+              return adapter.send(
+                sendText,
+                sendExpected,
+                Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
+              );
+            });
             sendResponse({ ok: true, receipt });
           } else if (msg.cmd === 'stopGeneration') {
-            await adapter.stopGeneration();
+            await focusGuard.run('stopGeneration', () => adapter.stopGeneration());
             sendResponse({ ok: true });
           } else if (msg.cmd === 'retryLastTurn') {
-            const retryResult = await adapter.retryLastTurn(msg.options);
+            const retryResult = await focusGuard.run('retryLastTurn', () =>
+              adapter.retryLastTurn(msg.options),
+            );
             sendResponse({ ok: true, retryResult });
           } else if (msg.cmd === 'setWorkbenchMode' && msg.mode) {
             if (msg.mode !== 'hidden') {
@@ -411,12 +435,15 @@ export default defineContentScript({
             }
             sendResponse({ ok: true, modelPicker });
           } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
-            const result = await attachImagesToPageComposer(document, 'aistudio', msg.images, {
-              preserveFocus: Boolean(msg.preserveFocus),
-              ...(typeof msg.uploadSettleTimeoutMs === 'number'
-                ? { uploadSettleTimeoutMs: msg.uploadSettleTimeoutMs }
-                : {}),
-            });
+            const imagesToAttach = msg.images;
+            const result = await focusGuard.run('attachImages', () =>
+              attachImagesToPageComposer(document, 'aistudio', imagesToAttach, {
+                preserveFocus: Boolean(msg.preserveFocus),
+                ...(typeof msg.uploadSettleTimeoutMs === 'number'
+                  ? { uploadSettleTimeoutMs: msg.uploadSettleTimeoutMs }
+                  : {}),
+              }),
+            );
             sendResponse({ ok: true, ...result });
           } else if (msg.cmd === 'inspectAttachedImages') {
             const result = await inspectAttachedImagesInPageComposer(
@@ -425,39 +452,45 @@ export default defineContentScript({
             );
             sendResponse({ ok: true, ...result });
           } else if (msg.cmd === 'removeAttachedImages') {
-            const result = await removeImagesFromPageComposer(document, 'aistudio', {
-              removeAll: Boolean(msg.removeAll),
-              names: Array.isArray(msg.names) ? msg.names : undefined,
-              indices: Array.isArray(msg.indices) ? msg.indices : undefined,
-              count: typeof msg.count === 'number' ? msg.count : undefined,
-              preserveFocus: Boolean(msg.preserveFocus),
-            });
+            const result = await focusGuard.run('removeAttachedImages', () =>
+              removeImagesFromPageComposer(document, 'aistudio', {
+                removeAll: Boolean(msg.removeAll),
+                names: Array.isArray(msg.names) ? msg.names : undefined,
+                indices: Array.isArray(msg.indices) ? msg.indices : undefined,
+                count: typeof msg.count === 'number' ? msg.count : undefined,
+                preserveFocus: Boolean(msg.preserveFocus),
+              }),
+            );
             sendResponse({ ok: true, ...result });
           } else if (
             msg.cmd === 'editUserTurn' &&
             typeof msg.originalText === 'string' &&
             typeof msg.newText === 'string'
           ) {
-            const result = await editUserTurnInPage(
-              document,
-              'aistudio',
-              {
-                originalText: msg.originalText,
-                newText: msg.newText,
-                userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
-                domMessageKey:
-                  typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
-                targetSessionId:
-                  typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
-                modelChanged: Boolean(msg.modelChanged),
-                images: Array.isArray(msg.images) ? msg.images : undefined,
-                addedImages: Array.isArray(msg.addedImages) ? msg.addedImages : undefined,
-                removedImageNames: Array.isArray(msg.removedImageNames)
-                  ? msg.removedImageNames
-                  : undefined,
-                imagesModified: Boolean(msg.imagesModified),
-              },
-              window.location.href,
+            const originalText = msg.originalText;
+            const newText = msg.newText;
+            const result = await focusGuard.run('editUserTurn', () =>
+              editUserTurnInPage(
+                document,
+                'aistudio',
+                {
+                  originalText,
+                  newText,
+                  userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
+                  domMessageKey:
+                    typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
+                  targetSessionId:
+                    typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
+                  modelChanged: Boolean(msg.modelChanged),
+                  images: Array.isArray(msg.images) ? msg.images : undefined,
+                  addedImages: Array.isArray(msg.addedImages) ? msg.addedImages : undefined,
+                  removedImageNames: Array.isArray(msg.removedImageNames)
+                    ? msg.removedImageNames
+                    : undefined,
+                  imagesModified: Boolean(msg.imagesModified),
+                },
+                window.location.href,
+              ),
             );
             if (result.method === 'native-edit') {
               const snap = await adapter.snapshot();

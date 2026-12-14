@@ -282,7 +282,7 @@ describe('Composer image prewarming & page sync', () => {
     await prewarmer.prepareImagesForSubmit(pending);
     expect(inspectAttachedImages).toHaveBeenCalledTimes(1);
     expect(attachImages).toHaveBeenCalledTimes(2);
-    expect(attachImages.mock.calls[1]?.[2]).toMatchObject({ preserveFocus: false });
+    expect(attachImages.mock.calls[1]?.[2]).toMatchObject({ preserveFocus: true });
 
     imgHandle.dispose();
     root.remove();

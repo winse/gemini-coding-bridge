@@ -121,6 +121,8 @@ export interface SyncComposerImagesParams {
   addedImages?: ComposerImageAttachment[];
   removedImageNames?: string[];
   imagesModified?: boolean;
+  /** Make the composer hold exactly `images` (clears stale previews first) without stealing keyboard focus. */
+  replaceAll?: boolean;
 }
 
 export interface EditUserTurnParams {

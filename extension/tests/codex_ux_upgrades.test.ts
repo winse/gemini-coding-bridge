@@ -38,6 +38,7 @@ import {
   mountWorkbenchComposerImages,
 } from '../src/workbench/composer-images';
 import {
+  MID_RUN_MODEL_SWITCH_NOTICE_AUTO_HIDE_MS,
   MID_RUN_MODEL_SWITCH_NOTICE_TEXT,
   mountWorkbenchModelPicker,
 } from '../src/workbench/model-picker-ui';
@@ -1460,9 +1461,73 @@ describe('2. Two-tier Hierarchical Gemini Model Picker', () => {
     );
     expect(uxCss).toContain('.wb-model-switch-notice');
     expect(uxCss).toContain('.wb-model-switch-notice-close');
+    expect(MID_RUN_MODEL_SWITCH_NOTICE_AUTO_HIDE_MS).toBeGreaterThanOrEqual(3000);
 
     picker.dispose();
     root.remove();
+  });
+
+  it('auto-dismisses the mid-run model switch notice when not hovered, and pauses dismissal while hovered', () => {
+    vi.useFakeTimers();
+    try {
+      const root = document.createElement('div');
+      document.body.appendChild(root);
+      const wb = mountWorkbenchApp(root, makeUiController());
+      wb.updateState(makeDashboardState());
+
+      const options = [
+        { label: 'Deeper analysis\n4 Neon', selected: true },
+        { label: 'Code and complex work\n4 Carbon', selected: false },
+      ];
+      const picker = mountWorkbenchModelPicker(
+        root,
+        {
+          fetchModelPicker: vi.fn(async () => ({ currentLabel: 'Neon High', options })),
+          selectModel: vi.fn(async () => ({ currentLabel: 'Carbon High', options, applied: true })),
+        },
+        document,
+        {
+          initialSelection: { currentLabel: 'Neon High', updatedAtMs: Date.now() },
+          initialOptions: options,
+          midRunNoticeAutoHideMs: 4000,
+        },
+      );
+
+      picker.setTaskRunning(true, 'gemini:1:conv:hover');
+      // Sync baseline snapshot first so initial restore settles
+      picker.updateSnapshot({ currentLabel: 'Neon High', options, triggerDisabled: false });
+      expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+      picker.updateSnapshot({ currentLabel: 'Carbon High', options, triggerDisabled: false });
+      const notice = root.querySelector<HTMLElement>('[data-testid="wb-model-switch-notice"]');
+      expect(notice).not.toBeNull();
+
+      // Hover pauses auto-dismiss indefinitely while pointer stays on the notice
+      vi.advanceTimersByTime(2000);
+      notice!.dispatchEvent(new MouseEvent('mouseenter'));
+      vi.advanceTimersByTime(10000);
+      expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).not.toBeNull();
+
+      // Leaving resumes countdown (~2000ms remaining) and dismisses cleanly
+      notice!.dispatchEvent(new MouseEvent('mouseleave'));
+      vi.advanceTimersByTime(1900);
+      expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).not.toBeNull();
+      vi.advanceTimersByTime(200);
+      expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+      // Without hover, a fresh mid-run switch auto-dismisses after the configured duration
+      picker.updateSnapshot({ currentLabel: 'Neon High', options, triggerDisabled: false });
+      expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).not.toBeNull();
+      vi.advanceTimersByTime(3900);
+      expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).not.toBeNull();
+      vi.advanceTimersByTime(150);
+      expect(root.querySelector('[data-testid="wb-model-switch-notice"]')).toBeNull();
+
+      picker.dispose();
+      root.remove();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1517,7 +1582,54 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     rt.dispose();
   });
 
+  it('stores images with a queued message and uploads them with the text only after the task finishes', async () => {
+    const fa = makeFakeAdapter();
+    const fh = makeFakeHost();
+    const order: string[] = [];
+    const synced: Array<{ images: unknown[]; replaceAll?: boolean }> = [];
+    const origSend = fa.adapter.send.bind(fa.adapter);
+    fa.adapter.send = async (text, expected, opts) => {
+      order.push(`send:${text.includes('看图排队') ? 'queued' : 'other'}`);
+      return origSend(text, expected, opts);
+    };
+    fa.adapter.syncComposerImages = async (p) => {
+      order.push('images');
+      synced.push(p);
+    };
+    const rt = new AgentRuntime(fa.adapter, fh.host, new MemoryStore(), {
+      aiPollIntervalMs: 5000,
+      stopSettleDelayMs: 0,
+    });
+    await rt.startTask({
+      tabId: 1,
+      workspaceId: 'ws-1',
+      userTask: '第一步任务',
+      mode: 'agent',
+      autoSend: true,
+    });
+    const img = { id: 'i1', name: 'a.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AAAA' };
+    await rt.enqueueFollowUp('看图排队', { images: [img] });
+    // Nothing is uploaded or sent while the first task is still running.
+    expect(synced).toHaveLength(0);
+    expect(rt.getCheckpoint()?.followUpQueue?.[0]?.images).toEqual([img]);
+
+    const sid = rt.getCheckpoint()!.sessionId;
+    order.length = 0;
+    fa.emitCompleted(
+      `\`\`\`gcb\n{"v":1,"type":"done","session":"${sid}","request":"r1","round":1,"summary":"ok"}\n\`\`\``,
+      'a-1',
+    );
+    await vi.waitFor(() => {
+      expect(fa.sentTexts.length).toBe(2);
+    });
+    expect(order).toEqual(['images', 'send:queued']);
+    expect(synced[0]!.images).toEqual([img]);
+    expect(synced[0]!.replaceAll).toBe(true);
+    rt.dispose();
+  });
+
   it('interrupts active WAIT_AI generation when directly steering or promoting a queued message', async () => {
+
     const fa = makeFakeAdapter();
     const fh = makeFakeHost();
     const rt = new AgentRuntime(fa.adapter, fh.host, new MemoryStore(), {
@@ -1844,6 +1956,47 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     wb.updateState(genericPause);
     const genericResumeBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-resume"]')!;
     expect(genericResumeBtn.dataset.tip).toContain('不发送新消息');
+
+    root.remove();
+  });
+
+  it('relabels trailing button by AI question content when decision is needed', async () => {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const continueTask = vi.fn(async () => undefined);
+    const wb = mountWorkbenchApp(root, { ...makeUiController(), continueTask });
+
+    const cases: Array<[string, string]> = [
+      ['请确认这个方案是否符合预期，确认后我再开始改代码。', '按方案实现'],
+      ['方案 A 与方案 B 你倾向哪个？', '按推荐方案继续'],
+      ['是否需要我同时更新文档？', '确认并继续'],
+      ['你希望先处理哪个模块', '按建议继续'],
+    ];
+    for (const [question, label] of cases) {
+      const state = makeDashboardState();
+      state.checkpoint!.state = 'PAUSED';
+      state.checkpoint!.aiQuestion = question;
+      state.checkpoint!.pauseReason = question;
+      state.checkpoint!.pendingOutboundText = null;
+      wb.updateState(state);
+      const btns = Array.from(
+        root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-inline-paused"] button'),
+      );
+      const last = btns[btns.length - 1]!;
+      expect(last.dataset.testid).toBe('wb-btn-send-continue');
+      expect(last.textContent).toBe(label);
+    }
+
+    const state = makeDashboardState();
+    state.checkpoint!.state = 'PAUSED';
+    state.checkpoint!.aiQuestion = '请确认这个方案是否符合预期，确认后我再开始改代码。';
+    state.checkpoint!.pendingOutboundText = null;
+    wb.updateState(state);
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-send-continue"]')!.click();
+    await vi.waitFor(() => {
+      expect(continueTask).toHaveBeenCalledWith('确认，请按上述方案开始实现。', true);
+    });
 
     root.remove();
   });

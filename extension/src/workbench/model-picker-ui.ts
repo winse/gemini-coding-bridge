@@ -17,7 +17,15 @@ export interface WorkbenchModelPickerController {
   fetchModelPicker(openMenu: boolean): Promise<ModelPickerSnapshot | null>;
   selectModel(label: string, submenuParent?: string): Promise<ModelPickerSnapshot | null>;
   applyModelSelection?: (selection: PersistedModelSelection) => Promise<ModelPickerSnapshot | null>;
-  onSelectionChanged?: (selection: PersistedModelSelection, source: 'user' | 'page') => void;
+  /**
+   * `user`: picked in Workbench. `page`: changed on the host page itself. `restore`: re-applying an
+   * already-owned selection onto the page (no new choice). `baseline`: adopting the page's current
+   * model for a conversation that has none recorded yet.
+   */
+  onSelectionChanged?: (
+    selection: PersistedModelSelection,
+    source: 'user' | 'page' | 'restore' | 'baseline',
+  ) => void;
   onModelSwitched?: (info: {
     fromModel: string;
     toModel: string;
@@ -31,6 +39,7 @@ export interface WorkbenchModelPickerOptions {
   initialOptions?: ModelPickerOptionInfo[];
   initialReadOnly?: boolean;
   initialTaskRunning?: boolean;
+  midRunNoticeAutoHideMs?: number;
 }
 
 export interface WorkbenchModelPickerHandle {
@@ -62,6 +71,9 @@ export interface WorkbenchModelPickerHandle {
 
 export const MID_RUN_MODEL_SWITCH_NOTICE_TEXT =
   '当前对话进行中，切换模型将在下一轮对话生效。在对话中途更改模型会降低性能，且可能导致积分消耗增加。';
+
+export const MID_RUN_MODEL_SWITCH_NOTICE_AUTO_HIDE_MS = 5000;
+const MID_RUN_MODEL_SWITCH_NOTICE_LEAVE_MIN_MS = 1500;
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -227,8 +239,16 @@ export function mountWorkbenchModelPicker(
   let taskRunning = Boolean(options.initialTaskRunning);
   let taskContextKey: string | null = null;
   let awaitingContextBaseline = false;
+  const midRunNoticeAutoHideMs =
+    typeof options.midRunNoticeAutoHideMs === 'number' && options.midRunNoticeAutoHideMs > 0
+      ? options.midRunNoticeAutoHideMs
+      : MID_RUN_MODEL_SWITCH_NOTICE_AUTO_HIDE_MS;
   let midRunNoticeVisible = false;
   let noticeEl: HTMLDivElement | null = null;
+  let noticeAutoHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let noticeAutoHideStartedAt = 0;
+  let noticeRemainingMs = midRunNoticeAutoHideMs;
+  let noticeHovered = false;
 
   function formatCleanModelDisplay(
     label: string | null | undefined,
@@ -346,6 +366,21 @@ export function mountWorkbenchModelPicker(
         hideMidRunNotice();
       });
 
+      banner.addEventListener('mouseenter', () => {
+        noticeHovered = true;
+        pauseMidRunNoticeAutoHide();
+      });
+      banner.addEventListener('mouseleave', () => {
+        noticeHovered = false;
+        if (midRunNoticeVisible) {
+          const resumeMs = Math.max(
+            noticeRemainingMs,
+            Math.min(midRunNoticeAutoHideMs, MID_RUN_MODEL_SWITCH_NOTICE_LEAVE_MIN_MS),
+          );
+          scheduleMidRunNoticeAutoHide(resumeMs);
+        }
+      });
+
       banner.append(createNoticeInfoIcon(), textEl, closeBtn);
       noticeEl = banner;
     }
@@ -354,12 +389,62 @@ export function mountWorkbenchModelPicker(
     }
   }
 
+  function clearMidRunNoticeTimer(): void {
+    if (noticeAutoHideTimer !== null) {
+      clearTimeout(noticeAutoHideTimer);
+      noticeAutoHideTimer = null;
+    }
+  }
+
+  function pauseMidRunNoticeAutoHide(): void {
+    if (noticeAutoHideTimer !== null) {
+      const elapsed = Math.max(0, Date.now() - noticeAutoHideStartedAt);
+      noticeRemainingMs = Math.max(0, noticeRemainingMs - elapsed);
+      clearMidRunNoticeTimer();
+    }
+  }
+
+  function isPointerOverNotice(): boolean {
+    if (noticeHovered) return true;
+    if (!noticeEl || !noticeEl.isConnected) return false;
+    try {
+      return noticeEl.matches(':hover');
+    } catch {
+      return false;
+    }
+  }
+
+  function scheduleMidRunNoticeAutoHide(delayMs: number): void {
+    clearMidRunNoticeTimer();
+    if (!midRunNoticeVisible || noticeHovered) return;
+    noticeRemainingMs = Math.max(0, delayMs);
+    noticeAutoHideStartedAt = Date.now();
+    noticeAutoHideTimer = setTimeout(() => {
+      noticeAutoHideTimer = null;
+      if (!midRunNoticeVisible) return;
+      if (isPointerOverNotice()) {
+        if (!noticeHovered) {
+          scheduleMidRunNoticeAutoHide(500);
+        }
+        return;
+      }
+      hideMidRunNotice();
+    }, noticeRemainingMs);
+  }
+
   function showMidRunNotice(): void {
     midRunNoticeVisible = true;
+    noticeRemainingMs = midRunNoticeAutoHideMs;
     syncNoticeDom();
+    if (!noticeHovered) {
+      scheduleMidRunNoticeAutoHide(midRunNoticeAutoHideMs);
+    }
   }
 
   function hideMidRunNotice(): void {
+    clearMidRunNoticeTimer();
+    noticeHovered = false;
+    noticeRemainingMs = midRunNoticeAutoHideMs;
     midRunNoticeVisible = false;
     if (noticeEl) {
       noticeEl.remove();
@@ -544,7 +629,7 @@ export function mountWorkbenchModelPicker(
           const refined = deriveSelectionFromSnapshot(snapshot, target);
           if (refined) {
             desiredSelection = refined;
-            controller.onSelectionChanged?.(refined, 'user');
+            controller.onSelectionChanged?.(refined, 'restore');
           }
         } else if (updated && updated.options.length > 0) {
           mergeSnapshot(updated, { preserveCurrentLabel: true });
@@ -1258,7 +1343,7 @@ export function mountWorkbenchModelPicker(
           const refined = deriveSelectionFromSnapshot(snapshot, desiredSelection);
           if (refined) {
             desiredSelection = refined;
-            controller.onSelectionChanged?.(refined, 'page');
+            controller.onSelectionChanged?.(refined, 'restore');
           }
         } else {
           if (next.options.length > 0) {
@@ -1431,6 +1516,15 @@ export function mountWorkbenchModelPicker(
           awaitingContextBaseline = false;
           if (fresh.currentLabel || fresh.options.length > 0) {
             mergeSnapshot(fresh);
+            // Not restoring a saved model (e.g. focusing a conversation that has no recorded model):
+            // adopt the page's own model as this conversation's baseline.
+            if (!fresh.triggerDisabled) {
+              const baseline = deriveSelectionFromSnapshot(snapshot, desiredSelection);
+              if (baseline) {
+                desiredSelection = baseline;
+                controller.onSelectionChanged?.(baseline, 'baseline');
+              }
+            }
             syncButtonDom();
           }
         })

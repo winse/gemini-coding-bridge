@@ -1365,3 +1365,71 @@ describe('V5 Protocol Drift Self-Healing, Dual-Track Compaction & Google AI Stud
     unsub();
   });
 });
+
+
+describe('steering message with images', () => {
+  class SteerImageAdapter extends MockV5Adapter {
+    readonly events: string[] = [];
+    imageParams: Array<{ images: unknown[]; replaceAll?: boolean }> = [];
+
+    override async send(
+      text: string,
+      expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
+    ): Promise<SendReceipt> {
+      this.events.push('send');
+      return super.send(text, expected);
+    }
+
+    override async stopGeneration(): Promise<void> {
+      this.events.push('stop');
+      this.currentSnapshot.generating = false;
+      await super.stopGeneration();
+    }
+
+    async syncComposerImages(params: {
+      images: unknown[];
+      replaceAll?: boolean;
+    }): Promise<void> {
+      this.events.push('images');
+      this.imageParams.push(params);
+    }
+  }
+
+  it('uploads steering images only after the interrupt settled and right before the send', async () => {
+    const adapter = new SteerImageAdapter();
+    const host = new MockV5Host();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store);
+    await runtime.startTask({
+      tabId: 1,
+      workspaceId: 'ws-v5',
+      userTask: '检查图片发送',
+      mode: 'agent',
+      autoSend: true,
+    });
+    expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+
+    adapter.currentSnapshot.generating = true;
+    adapter.events.length = 0;
+    const img = {
+      id: 'img-1',
+      name: 'shot.png',
+      mimeType: 'image/png',
+      dataUrl: 'data:image/png;base64,AAAA',
+    };
+    const outcome = await runtime.steerImmediately('看这张图', { images: [img] });
+
+    expect(outcome).toBe('interrupted');
+    expect(adapter.events).toEqual(['stop', 'images', 'send']);
+    expect(adapter.imageParams).toHaveLength(1);
+    expect(adapter.imageParams[0]!.replaceAll).toBe(true);
+    expect(adapter.imageParams[0]!.images).toEqual([img]);
+
+    // Images are one-shot: a later send must not re-upload them.
+    adapter.events.length = 0;
+    adapter.currentSnapshot.generating = true;
+    await runtime.steerImmediately('不带图的追加');
+    expect(adapter.events).not.toContain('images');
+  });
+});

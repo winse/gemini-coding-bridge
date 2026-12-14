@@ -1,3 +1,4 @@
+import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { WebModelPlatform } from '../../storage/preferences';
 import { NativeSidebarConversation } from '../../workbench/sidebar-model';
 import { deriveAIStudioConversationKey } from '../aistudio/reader';
@@ -537,12 +538,15 @@ export async function performNativeSidebarAction(
       if (!inputEl) {
         return { syncedNative: false, reason: '未检测到原生重命名输入框' };
       }
-      inputEl.focus();
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-      if (setter) setter.call(inputEl, nextName);
-      else inputEl.value = nextName;
-      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      const dialogInput = inputEl;
+      runWithTemporaryHostFocus(doc, () => {
+        dialogInput.focus();
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        if (setter) setter.call(dialogInput, nextName);
+        else dialogInput.value = nextName;
+        dialogInput.dispatchEvent(new Event('input', { bubbles: true }));
+        dialogInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
       await waitMs(30);
 
       const dlgRoot = inputEl.closest('mat-dialog-container, [role="dialog"]') ?? doc;

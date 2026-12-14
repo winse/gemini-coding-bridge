@@ -1,3 +1,4 @@
+import { getHostFocusGuard, runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { ComposerImageAttachment } from '../../runtime-messages';
 import { WebModelPlatform } from '../../storage/preferences';
 import { findAIStudioComposer } from '../aistudio/reader';
@@ -87,6 +88,13 @@ const UPLOAD_BUSY_SELECTORS = [
   'ms-prompt-box [role="progressbar"]',
   'ms-prompt-box [aria-busy="true"]',
 ];
+
+/**
+ * Per-composer-element sticky hint: remembers whether unfocused paste succeeded or required
+ * transient synchronous focus on this live composer node, avoiding redundant fallback waits
+ * on subsequent image pastes while naturally resetting when SPA replaces the composer DOM.
+ */
+const composerPasteModeHint = new WeakMap<HTMLElement, 'unfocused' | 'focused'>();
 
 export function dataUrlToFile(attachment: ComposerImageAttachment): File {
   const commaIdx = attachment.dataUrl.indexOf(',');
@@ -292,11 +300,14 @@ function dispatchPasteWithFiles(
     }
   }
   if (opts?.focusTarget !== false) {
-    try {
-      target.focus({ preventScroll: true });
-    } catch {
-      target.focus();
-    }
+    return runWithTemporaryHostFocus(target.ownerDocument, () => {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
+      return !target.dispatchEvent(evt);
+    });
   }
   return !target.dispatchEvent(evt);
 }
@@ -471,7 +482,7 @@ export async function removeImagesFromPageComposer(
       }
     }
   } finally {
-    if (preserveFocus) {
+    if (preserveFocus && !getHostFocusGuard(doc)?.isProtecting()) {
       restoreFocusTarget(previousFocus);
     }
   }
@@ -556,29 +567,41 @@ export async function attachImagesToPageComposer(
     };
   };
 
+  const restorePreservedFocusImmediately = (): void => {
+    if (!preserveFocus) return;
+    if (getHostFocusGuard(doc)?.isProtecting()) {
+      // HostFocusGuard already synchronously restored workbench focus on temporary-focus exit
+      return;
+    }
+    restoreFocusTarget(previousFocus);
+  };
+
   try {
     // Strategy 1: Native paste into Gemini / AI Studio composer
     if (composerEl) {
-      // When prewarming in the background, dispatch paste without stealing focus first.
-      const pasteHandled = dispatchPasteWithFiles(composerEl, files, {
-        focusTarget: !preserveFocus,
-      });
-      let previewAppeared = await waitForPreviewIncrease(
-        doc,
-        baselinePreviews,
-        pasteWaitMs,
-        baselineBusy,
-      );
-      if (!previewAppeared && !pasteHandled && preserveFocus) {
-        // Fallback: briefly focus composer if the page ignores unfocused paste events
-        const retryHandled = dispatchPasteWithFiles(composerEl, files, { focusTarget: true });
-        previewAppeared = await waitForPreviewIncrease(
+      const stickyHint = composerPasteModeHint.get(composerEl);
+      const skipUnfocusedProbe = preserveFocus && stickyHint === 'focused';
+
+      if (!skipUnfocusedProbe) {
+        // When preserving focus, dispatch paste without stealing focus first.
+        const pasteHandled = dispatchPasteWithFiles(composerEl, files, {
+          focusTarget: !preserveFocus,
+        });
+        // Use a shorter probe window (180ms) when an unfocused paste was not preventDefault-handled
+        // so fallback does not add 500-700ms latency on pages requiring transient focus.
+        const unfocusedProbeMs =
+          preserveFocus && !pasteHandled ? Math.min(180, pasteWaitMs) : pasteWaitMs;
+        const previewAppeared = await waitForPreviewIncrease(
           doc,
           baselinePreviews,
-          pasteWaitMs,
+          unfocusedProbeMs,
           baselineBusy,
         );
-        if (previewAppeared || retryHandled) {
+        if (previewAppeared || pasteHandled) {
+          if (preserveFocus) {
+            composerPasteModeHint.set(composerEl, 'unfocused');
+            restorePreservedFocusImmediately();
+          }
           await waitForUploadSettle(doc, settleTimeoutMs);
           const finalPreviews = countImagePreviews(doc);
           return {
@@ -588,15 +611,30 @@ export async function attachImagesToPageComposer(
             previewDelta: Math.max(0, finalPreviews - baselinePreviews),
           };
         }
-      } else if (previewAppeared || pasteHandled) {
-        await waitForUploadSettle(doc, settleTimeoutMs);
-        const finalPreviews = countImagePreviews(doc);
-        return {
-          attachedCount: files.length,
-          method: 'paste',
-          previewCount: finalPreviews,
-          previewDelta: Math.max(0, finalPreviews - baselinePreviews),
-        };
+      }
+
+      if (preserveFocus) {
+        // Fallback (or sticky fast-path): briefly focus composer synchronously during dispatch,
+        // then IMMEDIATELY hand focus back before waiting for preview mount / upload settle.
+        const retryHandled = dispatchPasteWithFiles(composerEl, files, { focusTarget: true });
+        restorePreservedFocusImmediately();
+        const previewAppeared = await waitForPreviewIncrease(
+          doc,
+          baselinePreviews,
+          pasteWaitMs,
+          baselineBusy,
+        );
+        if (previewAppeared || retryHandled) {
+          composerPasteModeHint.set(composerEl, 'focused');
+          await waitForUploadSettle(doc, settleTimeoutMs);
+          const finalPreviews = countImagePreviews(doc);
+          return {
+            attachedCount: files.length,
+            method: 'paste',
+            previewCount: finalPreviews,
+            previewDelta: Math.max(0, finalPreviews - baselinePreviews),
+          };
+        }
       }
     }
 
@@ -623,7 +661,7 @@ export async function attachImagesToPageComposer(
     // Strategy 3: Drag & drop onto composer container
     return await runDropFallback();
   } finally {
-    if (preserveFocus) {
+    if (preserveFocus && !getHostFocusGuard(doc)?.isProtecting()) {
       restoreFocusTarget(previousFocus);
       schedulePostAttachFocusGuard(doc, previousFocus, composerEl);
     }

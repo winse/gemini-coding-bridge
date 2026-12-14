@@ -129,8 +129,15 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       topActions.appendChild(wbBtn);
     }
 
-    const switchWsBtn = el('button', 'gcb-btn gcb-btn-ghost', '切换项目');
+    const switchWsBtn = el(
+      'button',
+      showWorkspacePicker ? 'gcb-btn gcb-btn-primary' : 'gcb-btn gcb-btn-ghost',
+      '切换项目',
+    );
+    switchWsBtn.type = 'button';
     switchWsBtn.dataset.testid = 'btn-switch-project';
+    switchWsBtn.setAttribute('aria-pressed', String(showWorkspacePicker));
+    switchWsBtn.title = '展开或收起授权本地项目列表';
     switchWsBtn.addEventListener('click', () => {
       showWorkspacePicker = !showWorkspacePicker;
       render();
@@ -141,7 +148,9 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       showSettings ? 'gcb-btn gcb-btn-primary' : 'gcb-btn gcb-btn-ghost',
       '设置',
     );
+    settingsBtn.type = 'button';
     settingsBtn.dataset.testid = 'btn-settings';
+    settingsBtn.setAttribute('aria-pressed', String(showSettings));
     settingsBtn.title = '查看扩展固定 ID、本地 Host 连接、项目授权与权限设置';
     settingsBtn.addEventListener('click', () => {
       showSettings = !showSettings;
@@ -190,6 +199,53 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         banner.appendChild(hintActions);
       }
       shell.appendChild(banner);
+    }
+
+    if (showWorkspacePicker) {
+      const wsCard = el('section', 'gcb-card');
+      wsCard.dataset.testid = 'panel-workspaces';
+      const head = el('div', 'gcb-row');
+      head.appendChild(el('strong', undefined, '授权本地项目'));
+      const pickBtn = el('button', 'gcb-btn gcb-btn-primary', '选择新目录...');
+      pickBtn.type = 'button';
+      pickBtn.dataset.testid = 'btn-pick-workspace';
+      pickBtn.addEventListener('click', () => {
+        void runAction(async () => {
+          await actions.pickWorkspace();
+          render();
+        });
+      });
+      head.appendChild(pickBtn);
+      wsCard.appendChild(head);
+
+      if (state.workspaces.length === 0) {
+        wsCard.appendChild(el('div', 'gcb-muted', '尚未授权任何本地项目目录。'));
+      } else {
+        for (const ws of state.workspaces) {
+          const row = el('div', 'gcb-row');
+          const selBtn = el(
+            'button',
+            ws.workspaceId === selectedWs?.workspaceId ? 'gcb-btn gcb-btn-primary' : 'gcb-btn',
+            `${ws.name} (${ws.displayHint})`,
+          );
+          selBtn.type = 'button';
+          selBtn.dataset.workspaceId = ws.workspaceId;
+          selBtn.addEventListener('click', () => {
+            void runAction(async () => {
+              await actions.selectWorkspace(ws.workspaceId);
+              render();
+            });
+          });
+          const revBtn = el('button', 'gcb-btn gcb-btn-danger', '撤销');
+          revBtn.type = 'button';
+          revBtn.addEventListener('click', () => {
+            void runAction(() => actions.revokeWorkspace(ws.workspaceId));
+          });
+          row.append(selBtn, revBtn);
+          wsCard.appendChild(row);
+        }
+      }
+      shell.appendChild(wsCard);
     }
 
     if (showSettings) {
@@ -450,51 +506,6 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       );
       settingsCard.appendChild(prefSection);
       shell.appendChild(settingsCard);
-    }
-
-    if (showWorkspacePicker) {
-      const wsCard = el('section', 'gcb-card');
-      wsCard.dataset.testid = 'panel-workspaces';
-      const head = el('div', 'gcb-row');
-      head.appendChild(el('strong', undefined, '授权本地项目'));
-      const pickBtn = el('button', 'gcb-btn gcb-btn-primary', '选择新目录...');
-      pickBtn.dataset.testid = 'btn-pick-workspace';
-      pickBtn.addEventListener('click', () => {
-        void runAction(async () => {
-          showWorkspacePicker = false;
-          await actions.pickWorkspace();
-          render();
-        });
-      });
-      head.appendChild(pickBtn);
-      wsCard.appendChild(head);
-
-      if (state.workspaces.length === 0) {
-        wsCard.appendChild(el('div', 'gcb-muted', '尚未授权任何本地项目目录。'));
-      } else {
-        for (const ws of state.workspaces) {
-          const row = el('div', 'gcb-row');
-          const selBtn = el(
-            'button',
-            ws.workspaceId === selectedWs?.workspaceId ? 'gcb-btn gcb-btn-primary' : 'gcb-btn',
-            `${ws.name} (${ws.displayHint})`,
-          );
-          selBtn.addEventListener('click', () => {
-            void runAction(async () => {
-              showWorkspacePicker = false;
-              await actions.selectWorkspace(ws.workspaceId);
-              render();
-            });
-          });
-          const revBtn = el('button', 'gcb-btn gcb-btn-danger', '撤销');
-          revBtn.addEventListener('click', () => {
-            void runAction(() => actions.revokeWorkspace(ws.workspaceId));
-          });
-          row.append(selBtn, revBtn);
-          wsCard.appendChild(row);
-        }
-      }
-      shell.appendChild(wsCard);
     }
 
     if (state.activeTasks && state.activeTasks.length > 1 && actions.switchTask) {

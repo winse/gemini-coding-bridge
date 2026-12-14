@@ -1,3 +1,4 @@
+import { getHostFocusGuard, runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { WebModelPlatform } from '../../storage/preferences';
 import { findAIStudioComposer } from '../aistudio/reader';
 import { GEMINI_SELECTORS } from '../gemini/selectors';
@@ -339,7 +340,11 @@ export async function attachTextFileToPageComposer(
     };
   }
 
-  const prevFocused = opts.preserveFocus ? (doc.activeElement as HTMLElement | null) : null;
+  const rawActive = opts.preserveFocus ? (doc.activeElement as HTMLElement | null) : null;
+  const prevFocused =
+    rawActive && rawActive !== doc.body && rawActive !== doc.documentElement
+      ? ((rawActive.shadowRoot?.activeElement as HTMLElement | null) ?? rawActive)
+      : null;
   const file = buildTextFile(attachment, doc.defaultView);
 
   const strategies: Array<{
@@ -355,7 +360,20 @@ export async function attachTextFileToPageComposer(
   let sawPreviewIncrease = false;
 
   for (const strat of strategies) {
-    const dispatched = strat.run();
+    const dispatched = runWithTemporaryHostFocus(doc, () => strat.run());
+    if (opts.preserveFocus && !getHostFocusGuard(doc)?.isProtecting()) {
+      if (prevFocused && prevFocused.isConnected && prevFocused !== doc.activeElement) {
+        try {
+          prevFocused.focus({ preventScroll: true });
+        } catch {
+          try {
+            prevFocused.focus();
+          } catch {
+            // Ignore focus restoration failures
+          }
+        }
+      }
+    }
     if (!dispatched) continue;
 
     // Give the host page a short window to mount the preview chip for this strategy
@@ -377,11 +395,21 @@ export async function attachTextFileToPageComposer(
     }
   }
 
-  if (prevFocused && prevFocused.isConnected && prevFocused !== doc.activeElement) {
+  if (
+    opts.preserveFocus &&
+    !getHostFocusGuard(doc)?.isProtecting() &&
+    prevFocused &&
+    prevFocused.isConnected &&
+    prevFocused !== doc.activeElement
+  ) {
     try {
-      prevFocused.focus();
+      prevFocused.focus({ preventScroll: true });
     } catch {
-      // Ignore focus restoration failures
+      try {
+        prevFocused.focus();
+      } catch {
+        // Ignore focus restoration failures
+      }
     }
   }
 

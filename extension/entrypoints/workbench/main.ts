@@ -6,10 +6,16 @@ import {
   ComposerImageAttachment,
   InPageWorkbenchMode,
   ModelPickerChangedMessage,
+  ModelPickerOptionInfo,
   ModelPickerSnapshot,
   SIDEPANEL_PORT_NAME,
   SidePanelActionMessage,
 } from '../../src/runtime-messages';
+import {
+  getConversationModel,
+  isNewConversationKey,
+  setConversationModel,
+} from '../../src/storage/conversation-model';
 import {
   PersistedModelSelection,
   WebModelPlatform,
@@ -32,6 +38,10 @@ import {
   navigateModelTabToNewChat,
 } from '../../src/workbench/session-sync';
 import { isCheckpointMatchingTabConversation } from '../../src/workbench/timeline';
+import {
+  GCB_HOST_FOCUS_CHANNEL,
+  GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+} from '../../src/inpage/focus-guard';
 import { mountWorkbenchApp, WorkbenchController } from './ui';
 
 async function sendAction<T = { ok: boolean; state?: BridgeDashboardState; error?: string }>(
@@ -437,12 +447,15 @@ function bootstrapWorkbench(): void {
       return { syncedNative: Boolean(r.syncedNative), reason: r.reason };
     },
     async enqueueSteering(instruction) {
-      const attached = await uploadPendingImagesToPage(instruction);
+      // Images are uploaded by the background right before the message is actually sent;
+      // uploading now would hit a page that is still generating and get dropped.
+      const attached = composerImages.consumeImagesForSubmit(instruction);
       try {
         const r = await sendScopedAction({
           channel: 'gcb:ui-action',
           action: 'enqueueSteering',
           instruction,
+          ...(attached.length > 0 ? { images: attached } : {}),
         });
         imagePrewarmer.markSubmitted(attached);
         if (r.state) applyState(r.state);
@@ -452,7 +465,7 @@ function bootstrapWorkbench(): void {
       }
     },
     async steerNow(instruction) {
-      const attached = await uploadPendingImagesToPage(instruction);
+      const attached = composerImages.consumeImagesForSubmit(instruction);
       try {
         const r = await sendScopedAction<{
           ok: boolean;
@@ -463,6 +476,7 @@ function bootstrapWorkbench(): void {
           action: 'enqueueSteering',
           instruction,
           interrupt: true,
+          ...(attached.length > 0 ? { images: attached } : {}),
         });
         imagePrewarmer.markSubmitted(attached);
         if (r.state) applyState(r.state);
@@ -473,15 +487,22 @@ function bootstrapWorkbench(): void {
       }
     },
     async enqueueFollowUp(message) {
-      if (composerImages.getImages().length > 0) {
-        throw new Error('排队消息暂不支持附带图片，请改用「插队」或等待当前任务完成后发送');
+      // Images are stored with the queued item; the background uploads them together with the
+      // text once the current task finishes (or when the item is promoted to a steer).
+      const attached = composerImages.consumeImagesForSubmit(message);
+      try {
+        const r = await sendScopedAction({
+          channel: 'gcb:ui-action',
+          action: 'enqueueFollowUp',
+          message,
+          ...(attached.length > 0 ? { images: attached } : {}),
+        });
+        imagePrewarmer.markSubmitted(attached);
+        if (r.state) applyState(r.state);
+      } catch (err) {
+        composerImages.restoreImages(attached);
+        throw err;
       }
-      const r = await sendScopedAction({
-        channel: 'gcb:ui-action',
-        action: 'enqueueFollowUp',
-        message,
-      });
-      if (r.state) applyState(r.state);
     },
     async editQueuedFollowUp(id, message) {
       const r = await sendScopedAction({
@@ -700,22 +721,28 @@ function bootstrapWorkbench(): void {
         });
       } else {
         const localUi = loadWorkbenchUiStateSync();
-        const savedSelection =
-          next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
-          localUi.selectedModelByPlatform?.[nextPlatform] ??
-          null;
         const savedOptions = localUi.cachedModelOptionsByPlatform?.[nextPlatform];
+        // Only prime options / read-only state here; which model to show and restore is decided
+        // per conversation by `syncModelContext` below.
         modelPickerUi.setPersistedContext({
           readOnly: false,
-          selection: savedSelection,
           options: savedOptions,
-          restoreOnNextSync: Boolean(savedSelection) && !isExternalConv,
         });
       }
     }
 
+    const prevModelConvKey = lastModelRefreshConvKey;
     const tabChanged = nextTabId !== null && nextTabId !== lastModelRefreshTabId;
-    const enteredNewChat = nextConvKey === 'conv:new' && lastModelRefreshConvKey !== 'conv:new';
+    const convChanged = nextConvKey !== null && nextConvKey !== prevModelConvKey;
+    // Same tab, `conv:new` -> real conversation id after the first send: it is the SAME conversation,
+    // so hand its current model over to the new key instead of re-resolving anything.
+    const isRouteUpgrade =
+      nextTabId !== null &&
+      nextTabId === lastModelRefreshTabId &&
+      prevModelConvKey !== null &&
+      isNewConversationKey(prevModelConvKey) &&
+      nextConvKey !== null &&
+      !isNewConversationKey(nextConvKey);
     if (nextTabId !== null) {
       lastModelRefreshTabId = nextTabId;
     }
@@ -723,16 +750,27 @@ function bootstrapWorkbench(): void {
       lastModelRefreshConvKey = nextConvKey;
     }
 
-    if (platformChanged || tabChanged || enteredNewChat) {
+    if (isRouteUpgrade && !isReadOnlyPlatform && !isExternalConv) {
+      const owned = modelPickerUi.getDesiredSelection();
+      if (owned) {
+        void setConversationModel(nextPlatform, nextConvKey, owned, { onlyIfAbsent: true });
+      }
+    }
+
+    if ((platformChanged || tabChanged || convChanged) && !isRouteUpgrade) {
       if (isReadOnlyPlatform || isExternalConv) {
         modelPickerUi.refreshNow({ restoreSaved: false });
       } else {
         const localUi = loadWorkbenchUiStateSync();
-        const hasSaved = Boolean(
-          next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
-            localUi.selectedModelByPlatform?.[nextPlatform],
-        );
-        modelPickerUi.refreshNow({ restoreSaved: hasSaved });
+        syncModelContext({
+          platform: nextPlatform,
+          conversationKey: nextConvKey,
+          globalSelection:
+            next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
+            localUi.selectedModelByPlatform?.[nextPlatform] ??
+            null,
+          options: localUi.cachedModelOptionsByPlatform?.[nextPlatform],
+        });
       }
     } else if (
       !isReadOnlyPlatform &&
@@ -822,43 +860,94 @@ function bootstrapWorkbench(): void {
     },
   });
 
-  const captureWorkbenchComposerFocus = (preserveFocus: boolean) => {
-    if (!preserveFocus) return null;
-    const input = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
-    if (!input || document.activeElement !== input) return null;
-    return {
-      selStart: input.selectionStart,
-      selEnd: input.selectionEnd,
-    };
+  let lastFocusedWorkbenchEditable: HTMLElement | null = null;
+  const isFocusableEditable = (el: EventTarget | null): el is HTMLElement => {
+    if (!(el instanceof HTMLElement) || !el.isConnected) return false;
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+      return !el.disabled && !el.readOnly && el.type !== 'hidden' && el.type !== 'file';
+    }
+    return el.isContentEditable;
+  };
+  root.addEventListener(
+    'focusin',
+    (event) => {
+      if (isFocusableEditable(event.target)) {
+        lastFocusedWorkbenchEditable = event.target;
+      }
+    },
+    true,
+  );
+
+  const focusWorkbenchEditableTarget = (preferred?: HTMLElement | null): void => {
+    const active = document.activeElement;
+    if (isFocusableEditable(active)) {
+      if (!document.hasFocus()) {
+        try {
+          window.focus();
+        } catch {
+          // Ignore window focus errors
+        }
+      }
+      return;
+    }
+    const userMovedToInteractiveControl =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      active !== preferred &&
+      active.dataset.testid !== 'wb-composer-submit';
+    if (userMovedToInteractiveControl && document.hasFocus()) return;
+
+    const candidate =
+      (preferred && isFocusableEditable(preferred) ? preferred : null) ??
+      (lastFocusedWorkbenchEditable && isFocusableEditable(lastFocusedWorkbenchEditable)
+        ? lastFocusedWorkbenchEditable
+        : null) ??
+      root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+    if (!candidate || !candidate.isConnected) return;
+    try {
+      window.focus();
+    } catch {
+      // Ignore window focus errors
+    }
+    try {
+      candidate.focus({ preventScroll: true });
+    } catch {
+      try {
+        candidate.focus();
+      } catch {
+        // Ignore focus restore errors
+      }
+    }
   };
 
-  const restoreWorkbenchComposerFocus = (
-    snapshot: { selStart: number | null; selEnd: number | null } | null,
-  ) => {
-    if (!snapshot) return;
-    const restoreOnce = () => {
-      const input = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
-      if (!input || !input.isConnected) return;
-      const active = document.activeElement;
-      const userMovedInsideWorkbench =
-        active && active !== document.body && active !== document.documentElement && active !== input;
-      if (userMovedInsideWorkbench && document.hasFocus()) return;
-      try {
-        window.focus();
-      } catch {
-        // Ignore window focus errors
+  if (embedded) {
+    window.addEventListener('message', (event: MessageEvent) => {
+      if (event.source !== window.parent) return;
+      const data = event.data;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        (data as { channel?: unknown }).channel !== GCB_HOST_FOCUS_CHANNEL ||
+        (data as { type?: unknown }).type !== GCB_RESTORE_FOCUS_MESSAGE_TYPE
+      ) {
+        return;
       }
-      try {
-        input.focus({ preventScroll: true });
-        if (typeof snapshot.selStart === 'number' && typeof snapshot.selEnd === 'number') {
-          input.setSelectionRange(snapshot.selStart, snapshot.selEnd);
-        }
-      } catch {
-        // Ignore focus/selection restore errors
-      }
-    };
-    restoreOnce();
-    setTimeout(restoreOnce, 90);
+      focusWorkbenchEditableTarget();
+    });
+  }
+
+  const captureWorkbenchComposerFocus = (preserveFocus: boolean): HTMLElement | null => {
+    if (!preserveFocus) return null;
+    const active = document.activeElement;
+    if (isFocusableEditable(active)) return active;
+    const input = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+    return input && document.activeElement === input ? input : null;
+  };
+
+  const restoreWorkbenchComposerFocus = (targetEl: HTMLElement | null) => {
+    if (!targetEl) return;
+    focusWorkbenchEditableTarget(targetEl);
   };
 
   const imagePrewarmer = createComposerImagePrewarmer({
@@ -964,9 +1053,22 @@ function bootstrapWorkbench(): void {
   let hasHydratedModelContext = false;
 
   const initialLocalUi = loadWorkbenchUiStateSync();
-  const persistModelSelection = (selection: PersistedModelSelection): void => {
+  const persistModelSelection = (
+    selection: PersistedModelSelection,
+    source: 'user' | 'page' | 'restore' | 'baseline' = 'user',
+  ): void => {
     const platform = resolveActiveModelPlatform();
     if (platform === 'aistudio') return;
+    // 1) The conversation owns its model (independent of every other conversation).
+    if (lastModelRefreshConvKey && !isLatestExternalConversation()) {
+      void setConversationModel(platform, lastModelRefreshConvKey, selection, {
+        onlyIfAbsent: source === 'baseline',
+      });
+    }
+    // 2) The GCB-wide model always tracks the most recent choice made in ANY conversation, and is
+    //    only the starting model of brand-new conversations. Restoring/adopting a conversation's
+    //    own model is not a new choice, so it must not move the GCB-wide model.
+    if (source === 'restore' || source === 'baseline') return;
     patchWorkbenchUiState({
       selectedModelByPlatform: {
         [platform]: selection,
@@ -1032,8 +1134,8 @@ function bootstrapWorkbench(): void {
           .catch(() => null)) as { ok?: boolean; modelPicker?: ModelPickerSnapshot } | null;
         return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
       },
-      onSelectionChanged(selection) {
-        persistModelSelection(selection);
+      onSelectionChanged(selection, source) {
+        persistModelSelection(selection, source);
       },
       onModelSwitched({ fromModel, toModel }) {
         if (isLatestExternalConversation()) return;
@@ -1075,6 +1177,46 @@ function bootstrapWorkbench(): void {
         : initialLocalUi.cachedModelOptionsByPlatform?.[initialPlatform],
     },
   );
+
+  /**
+   * Decide which model a conversation context should show/use:
+   *  - brand-new chat -> GCB-wide (latest) model, restored onto the page;
+   *  - existing conversation with a recorded model -> that model, restored onto the page;
+   *  - existing conversation without one -> keep whatever the page has and adopt it as baseline.
+   */
+  let modelContextSeq = 0;
+  const syncModelContext = (p: {
+    platform: WebModelPlatform;
+    conversationKey: string | null;
+    globalSelection: PersistedModelSelection | null;
+    options?: ModelPickerOptionInfo[];
+  }): void => {
+    const token = ++modelContextSeq;
+    if (p.conversationKey === null || isNewConversationKey(p.conversationKey)) {
+      modelPickerUi.setPersistedContext({
+        readOnly: false,
+        selection: p.globalSelection,
+        options: p.options,
+        restoreOnNextSync: Boolean(p.globalSelection),
+      });
+      modelPickerUi.refreshNow({ restoreSaved: Boolean(p.globalSelection) });
+      return;
+    }
+    void getConversationModel(p.platform, p.conversationKey).then((owned) => {
+      if (token !== modelContextSeq) return;
+      if (owned) {
+        modelPickerUi.setPersistedContext({
+          readOnly: false,
+          selection: owned,
+          options: p.options,
+          restoreOnNextSync: true,
+        });
+        modelPickerUi.refreshNow({ restoreSaved: true });
+      } else {
+        modelPickerUi.refreshNow({ restoreSaved: false });
+      }
+    });
+  };
 
   mountWorkbenchMessageEditor(
     root,
@@ -1147,23 +1289,11 @@ function bootstrapWorkbench(): void {
       }
       return;
     }
-    const latestState = sessionSync.getLatestState();
-    const isExternalConv = Boolean(latestState?.activeTabGemini?.isExternalConversation);
-    const savedSelection =
-      latestState?.preferences?.selectedModelByPlatform?.[platform] ??
-      persistedUi.selectedModelByPlatform?.[platform] ??
-      null;
     const savedOptions = persistedUi.cachedModelOptionsByPlatform?.[platform];
-    if (savedSelection || (savedOptions && savedOptions.length > 0)) {
-      modelPickerUi.setPersistedContext({
-        readOnly: false,
-        selection: savedSelection,
-        options: savedOptions,
-        restoreOnNextSync: Boolean(savedSelection) && !isExternalConv,
-      });
-      if (savedSelection && !isExternalConv && resolveActiveModelTabId() !== null) {
-        modelPickerUi.refreshNow({ restoreSaved: true });
-      }
+    // Only seed cached options. Which model a conversation shows/restores is resolved per
+    // conversation in `syncModelContext` (new chat -> GCB-wide model; existing -> its own).
+    if (savedOptions && savedOptions.length > 0) {
+      modelPickerUi.setPersistedContext({ readOnly: false, options: savedOptions });
     }
   });
 

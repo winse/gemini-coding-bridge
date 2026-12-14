@@ -285,8 +285,16 @@ export type SidePanelActionPayload =
       action: 'enqueueSteering';
       instruction: string;
       interrupt?: boolean;
+      /** Images uploaded by the background right before the steering message is actually sent. */
+      images?: ComposerImageAttachment[];
     }
-  | { channel: 'gcb:ui-action'; action: 'enqueueFollowUp'; message: string }
+  | {
+      channel: 'gcb:ui-action';
+      action: 'enqueueFollowUp';
+      message: string;
+      /** Stored with the queued item and uploaded right before it is sent. */
+      images?: ComposerImageAttachment[];
+    }
   | { channel: 'gcb:ui-action'; action: 'editQueuedFollowUp'; id: string; message: string }
   | { channel: 'gcb:ui-action'; action: 'deleteQueuedFollowUp'; id: string }
   | { channel: 'gcb:ui-action'; action: 'steerQueuedFollowUp'; id: string }

@@ -26,6 +26,7 @@ import { TaskCheckpoint } from '../storage/indexeddb';
 import { isExternalNonWorkbenchCheckpoint } from '../storage/history-sync';
 import { loadPreferences, WebModelPlatform } from '../storage/preferences';
 import { isCheckpointMatchingTabConversation } from '../workbench/timeline';
+import { resolveConversationModel } from '../storage/conversation-model';
 
 export function isTrustedGeminiTabSender(
   sender: chrome.runtime.MessageSender,
@@ -611,7 +612,13 @@ export class TabMessagingAdapter implements PlatformAdapter {
     const desiredModel =
       platform === 'aistudio'
         ? undefined
-        : (options?.desiredModel ?? prefs?.selectedModelByPlatform?.[platform]);
+        : (options?.desiredModel ??
+          // Each conversation owns its model; only a brand-new chat starts from the GCB-wide one.
+          (await resolveConversationModel({
+            platform,
+            conversationKey: expected.conversationKey,
+            globalSelection: prefs?.selectedModelByPlatform?.[platform],
+          })));
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
       cmd: 'send',
@@ -660,11 +667,9 @@ export class TabMessagingAdapter implements PlatformAdapter {
 
   async editUserTurn(params: EditUserTurnParams): Promise<EditUserTurnResult> {
     const { tabId, platform } = await this.resolveActiveOrBoundTab();
-    const prefs = await loadPreferences().catch(() => null);
-    const desiredModel =
-      platform === 'aistudio'
-        ? undefined
-        : (params.desiredModel ?? prefs?.selectedModelByPlatform?.[platform]);
+    // The caller resolves the conversation's own model (see `editAndRerunMessage`); never fall
+    // back to the GCB-wide model here, or an edit would hijack the conversation's model.
+    const desiredModel = platform === 'aistudio' ? undefined : params.desiredModel;
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
       cmd: 'editUserTurn',
@@ -706,6 +711,30 @@ export class TabMessagingAdapter implements PlatformAdapter {
     }).catch(() => null);
     const existingPreviews =
       inspected?.ok && typeof inspected.previewCount === 'number' ? inspected.previewCount : 0;
+
+    if (params.replaceAll) {
+      if (existingPreviews > 0) {
+        await sendTopFrameContentCmd(tabId, {
+          channel: 'gcb:content-cmd',
+          cmd: 'removeAttachedImages',
+          removeAll: true,
+          preserveFocus: true,
+        }).catch(() => null);
+      }
+      if (params.images.length > 0) {
+        const imgResp = await sendTopFrameContentCmd<{ ok: boolean; error?: string }>(tabId, {
+          channel: 'gcb:content-cmd',
+          cmd: 'attachImages',
+          images: params.images,
+          preserveFocus: true,
+          uploadSettleTimeoutMs: 6_000,
+        }).catch(() => null);
+        if (imgResp && imgResp.ok === false) {
+          throw new Error(imgResp.error ?? '图片上传到左侧页面失败');
+        }
+      }
+      return;
+    }
 
     if (params.imagesModified) {
       const removedCount = params.removedImageNames?.length ?? 0;

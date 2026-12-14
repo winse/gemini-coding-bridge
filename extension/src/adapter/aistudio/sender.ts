@@ -1,3 +1,4 @@
+import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { isButtonInteractable } from '../common/dom';
 import { isSamePayloadText, userTurnMatchesPayload } from '../common/payload';
 import { attachTextFileToPageComposer, removeNewlyAttachedTextChip } from '../common/attachment-sender';
@@ -33,30 +34,32 @@ export interface AIStudioSendOutcome {
 }
 
 export function writeAIStudioInput(input: HTMLElement, text: string): void {
-  input.focus();
-  if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
-    const proto =
-      input instanceof HTMLTextAreaElement
-        ? HTMLTextAreaElement.prototype
-        : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-    if (setter) {
-      setter.call(input, text);
-    } else {
-      input.value = text;
+  runWithTemporaryHostFocus(input.ownerDocument, () => {
+    input.focus();
+    if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+      const proto =
+        input instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) {
+        setter.call(input, text);
+      } else {
+        input.value = text;
+      }
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
     }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
-    return;
-  }
-  input.textContent = text;
-  input.dispatchEvent(
-    new InputEvent('input', {
-      bubbles: true,
-      inputType: 'insertText',
-      data: text,
-    }),
-  );
+    input.textContent = text;
+    input.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        inputType: 'insertText',
+        data: text,
+      }),
+    );
+  });
 }
 
 export async function sendMessageToAIStudio(
@@ -153,6 +156,7 @@ export async function sendMessageToAIStudio(
     const att = options.attachment;
     const attachRes = await attachTextFileToPageComposer(doc, 'aistudio', att, {
       settleTimeoutMs: options.attachmentSettleTimeoutMs,
+      preserveFocus: true,
     });
     if (!attachRes.ok) {
       const fallback = await sendMessageToAIStudio(doc, att.fallbackFullText, expected, {
@@ -189,9 +193,11 @@ export async function sendMessageToAIStudio(
   if (!alreadyPopulated) {
     writeAIStudioInput(composer, text);
   } else {
-    composer.focus();
-    composer.dispatchEvent(new Event('input', { bubbles: true }));
-    composer.dispatchEvent(new Event('change', { bubbles: true }));
+    runWithTemporaryHostFocus(doc, () => {
+      composer.focus();
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+      composer.dispatchEvent(new Event('change', { bubbles: true }));
+    });
   }
   await Promise.resolve();
 
@@ -226,8 +232,10 @@ export async function sendMessageToAIStudio(
         baseline = curBefore;
       }
       if (clickAttempts > 0) {
-        activeComposer.focus();
-        activeComposer.dispatchEvent(new Event('input', { bubbles: true }));
+        runWithTemporaryHostFocus(doc, () => {
+          activeComposer.focus();
+          activeComposer.dispatchEvent(new Event('input', { bubbles: true }));
+        });
         await new Promise((r) => setTimeout(r, 40));
       }
       runBtn.click();
@@ -270,17 +278,19 @@ export async function sendMessageToAIStudio(
         { ctrlKey: true, metaKey: false },
         { ctrlKey: false, metaKey: true },
       ]) {
-        activeComposer.focus();
-        activeComposer.dispatchEvent(
-          new KeyboardEvent('keydown', {
-            key: 'Enter',
-            code: 'Enter',
-            ctrlKey: mods.ctrlKey,
-            metaKey: mods.metaKey,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
+        runWithTemporaryHostFocus(doc, () => {
+          activeComposer.focus();
+          activeComposer.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key: 'Enter',
+              code: 'Enter',
+              ctrlKey: mods.ctrlKey,
+              metaKey: mods.metaKey,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        });
         const fallbackEnd = Date.now() + 260;
         while (Date.now() < fallbackEnd) {
           await new Promise((r) => setTimeout(r, 50));

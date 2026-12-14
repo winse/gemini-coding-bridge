@@ -1,6 +1,7 @@
 import { InPageWorkbenchMode } from '../runtime-messages';
 import { WebModelPlatform } from '../storage/preferences';
 import { isExtensionContextValid } from './extension-context';
+import { GCB_HOST_FOCUS_CHANNEL, GCB_RESTORE_FOCUS_MESSAGE_TYPE } from './focus-guard';
 
 export const INPAGE_WORKBENCH_HOST_ID = 'gcb-inpage-workbench-host';
 
@@ -37,6 +38,9 @@ export interface InPageWorkbenchHostHandle {
   setMode(mode: InPageWorkbenchMode | 'toggle' | 'open'): InPageWorkbenchMode;
   isPageSupported(): boolean;
   setPageSupported(supported: boolean): void;
+  hasWorkbenchFocus(): boolean;
+  restoreWorkbenchFocus(reason?: string): boolean;
+  isInsideHost(node: EventTarget | null): boolean;
   scheduleReopenAfterReload(): void;
   setLauncherSuppressed(suppressed: boolean): void;
   setStatusDot(kind: 'idle' | 'busy' | 'warn'): void;
@@ -471,10 +475,87 @@ export function mountInPageWorkbenchHost(
     frame.className = 'gcb-frame';
     frame.dataset.testid = 'gcb-inpage-iframe';
     frame.title = 'Gemini Coding Bridge 页内主工作台';
+    frame.tabIndex = 0;
     frame.setAttribute('allow', 'clipboard-read; clipboard-write');
     frame.src = srcUrl;
     overlay.appendChild(frame);
     iframeEl = frame;
+    return true;
+  }
+
+  function isInsideHost(node: EventTarget | null): boolean {
+    if (!node || typeof (node as Node).nodeType !== 'number') return false;
+    let cur: Node | null = node as Node;
+    while (cur) {
+      if (cur === hostEl || cur === shadow) return true;
+      cur = cur.parentNode ?? (cur as ShadowRoot).host ?? null;
+    }
+    return false;
+  }
+
+  function hasWorkbenchFocus(): boolean {
+    if (disposed || mode === 'hidden' || !iframeEl || !iframeEl.isConnected) {
+      return false;
+    }
+    const active = doc.activeElement;
+    if (active === iframeEl) return true;
+    if (active === hostEl) {
+      const shadowActive = shadow.activeElement;
+      return shadowActive === iframeEl || shadowActive === resizeHandle || shadowActive === null;
+    }
+    return false;
+  }
+
+  function resolveIframeTargetOrigin(frame: HTMLIFrameElement): string {
+    const rawSrc = frame.getAttribute('src') || frame.src || '';
+    if (!rawSrc) return '*';
+    try {
+      const parsed = new URL(rawSrc, win.location?.href || 'https://gemini.google.com');
+      if (parsed.protocol === 'about:' || parsed.protocol === 'data:' || parsed.origin === 'null') {
+        return '*';
+      }
+      return parsed.origin;
+    } catch {
+      return '*';
+    }
+  }
+
+  function restoreWorkbenchFocus(reason = 'host-guard'): boolean {
+    if (
+      disposed ||
+      contextInvalidated ||
+      mode === 'hidden' ||
+      !iframeEl ||
+      !iframeEl.isConnected
+    ) {
+      return false;
+    }
+    try {
+      iframeEl.focus({ preventScroll: true });
+    } catch {
+      try {
+        iframeEl.focus();
+      } catch {
+        // Ignore focus errors
+      }
+    }
+    try {
+      iframeEl.contentWindow?.focus?.();
+    } catch {
+      // Ignore cross-origin window focus errors
+    }
+    try {
+      iframeEl.contentWindow?.postMessage?.(
+        {
+          channel: GCB_HOST_FOCUS_CHANNEL,
+          type: GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+          reason,
+        },
+        resolveIframeTargetOrigin(iframeEl),
+      );
+    } catch {
+      // Ignore postMessage errors before frame initialization
+    }
     return true;
   }
 
@@ -753,6 +834,9 @@ export function mountInPageWorkbenchHost(
       }
       launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
     },
+    hasWorkbenchFocus,
+    restoreWorkbenchFocus,
+    isInsideHost,
     scheduleReopenAfterReload,
     setLauncherSuppressed(suppressed: boolean) {
       launcherSuppressed = suppressed;

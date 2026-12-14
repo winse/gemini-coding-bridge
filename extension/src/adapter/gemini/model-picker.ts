@@ -1,3 +1,4 @@
+import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { ModelPickerOptionInfo, ModelPickerSnapshot } from '../../runtime-messages';
 import { PersistedModelSelection, WebModelPlatform } from '../../storage/preferences';
 import { readAIStudioRunSettingsModelSnapshot } from '../aistudio/model-picker';
@@ -1125,7 +1126,7 @@ async function withStealthOverlay<T>(doc: Document, fn: () => Promise<T>): Promi
     (doc.head || doc.documentElement).appendChild(styleEl);
   }
   try {
-    return await fn();
+    return await runWithTemporaryHostFocus(doc, fn);
   } finally {
     const remaining = Math.max(0, (activeStealthCountByDoc.get(doc) ?? 1) - 1);
     if (remaining === 0) {

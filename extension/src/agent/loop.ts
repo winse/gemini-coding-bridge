@@ -619,6 +619,12 @@ export class AgentRuntime {
   private attachmentThresholdBytes = ATTACHMENT_THRESHOLD_BYTES;
   private attachmentTransportDisabled = false;
   private pendingOutboundAttachment: { stubText: string; attachment: TextAttachmentPayload } | null = null;
+  /**
+   * Images attached to a steering/follow-up message. They are uploaded into the page composer
+   * right before the outbound send (after any generation interrupt has settled), because uploads
+   * made while the page is still generating get dropped by Gemini.
+   */
+  private pendingSteerImages: ComposerImageAttachment[] = [];
   private pollCandidateSig: string | null = null;
   private pollCandidateHits = 0;
   private readonly ignoredPreEditSignatures = new Set<string>();
@@ -1055,6 +1061,7 @@ export class AgentRuntime {
   }
 
   async startTask(input: StartTaskInput): Promise<TaskCheckpoint> {
+    this.pendingSteerImages = [];
     const prevSessionId =
       this.current &&
       this.current.state !== 'COMPLETED' &&
@@ -2321,6 +2328,7 @@ export class AgentRuntime {
       await this.jobReactor.stopAll().catch(() => undefined);
     }
     this.current = null;
+    this.pendingSteerImages = [];
     this.streamRetryTracker.reset();
     this.awaitingInitialRouteUpgrade = false;
     this.pollCandidateSig = null;
@@ -2741,6 +2749,22 @@ export class AgentRuntime {
       this.pausedByUser = false;
       this.stoppedByUser = false;
       this.pausedByUiDisconnect = false;
+      if (this.pendingSteerImages.length > 0) {
+        const steerImages = this.pendingSteerImages;
+        if (this.adapter.syncComposerImages) {
+          try {
+            await this.adapter.syncComposerImages({ images: steerImages, replaceAll: true });
+            this.pendingSteerImages = [];
+          } catch (err) {
+            await this.transitionToPaused(
+              `图片上传到 ${platformLabel} 失败：${err instanceof Error ? err.message : String(err)}`,
+            );
+            return;
+          }
+        } else {
+          this.pendingSteerImages = [];
+        }
+      }
       const wasNewConversation = cp.binding.conversationKey === 'conv:new';
       if (wasNewConversation) {
         this.awaitingInitialRouteUpgrade = true;
@@ -4020,7 +4044,10 @@ export class AgentRuntime {
     await this.persistAndEmit();
   }
 
-  async enqueueFollowUp(message: string): Promise<QueuedFollowUpMessage | null> {
+  async enqueueFollowUp(
+    message: string,
+    options?: { images?: ComposerImageAttachment[] },
+  ): Promise<QueuedFollowUpMessage | null> {
     const trimmed = message.trim();
     if (!this.current || !trimmed) return null;
     if (!this.current.followUpQueue) {
@@ -4031,6 +4058,7 @@ export class AgentRuntime {
       id: `fq-${Date.now().toString(36)}-${this.followUpSeq}`,
       text: trimmed,
       createdAtMs: Date.now(),
+      ...(options?.images && options.images.length > 0 ? { images: [...options.images] } : {}),
     };
     this.current.followUpQueue.push(item);
     this.appendLog('info', `已加入后续排队消息 (#${this.current.followUpQueue.length})：${trimmed.slice(0, 80)}`);
@@ -4073,7 +4101,10 @@ export class AgentRuntime {
     if (!item) return 'noop';
     await this.persistAndEmit();
     try {
-      return await this.steerImmediately(item.text);
+      return await this.steerImmediately(
+        item.text,
+        item.images && item.images.length > 0 ? { images: item.images } : undefined,
+      );
     } catch (err) {
       if (this.current?.followUpQueue) {
         this.current.followUpQueue.splice(Math.min(idx, this.current.followUpQueue.length), 0, item);
@@ -4083,7 +4114,10 @@ export class AgentRuntime {
     }
   }
 
-  async steerImmediately(instruction: string): Promise<SteerDeliveryOutcome> {
+  async steerImmediately(
+    instruction: string,
+    options?: { images?: ComposerImageAttachment[] },
+  ): Promise<SteerDeliveryOutcome> {
     const trimmed = instruction.trim();
     const cp = this.current;
     if (!cp || !trimmed) return 'noop';
@@ -4102,6 +4136,10 @@ export class AgentRuntime {
         await this.persistAndEmit();
         return 'subagent';
       }
+    }
+
+    if (options?.images && options.images.length > 0) {
+      this.pendingSteerImages = [...options.images];
     }
 
     // If session is idle/completed/paused without pending outbound or approval, continue directly.
@@ -4167,6 +4205,7 @@ export class AgentRuntime {
       }
 
       if (this.stopRequested || this.current !== cp) {
+        this.pendingSteerImages = [];
         return 'noop';
       }
 
@@ -4340,16 +4379,21 @@ export class AgentRuntime {
       }
     }
 
-    await this.enqueueSteering(trimmed);
+    await this.enqueueSteering(trimmed, {
+      ...(options?.images && options.images.length > 0 ? { images: options.images } : {}),
+    });
     return 'injected';
   }
 
   async enqueueSteering(
     instruction: string,
-    options?: { interrupt?: boolean },
+    options?: { interrupt?: boolean; images?: ComposerImageAttachment[] },
   ): Promise<void> {
     if (options?.interrupt) {
-      await this.steerImmediately(instruction);
+      await this.steerImmediately(
+        instruction,
+        options.images && options.images.length > 0 ? { images: options.images } : undefined,
+      );
       return;
     }
     const trimmed = instruction.trim();
@@ -4372,6 +4416,9 @@ export class AgentRuntime {
       }
     }
 
+    if (options?.images && options.images.length > 0) {
+      this.pendingSteerImages = [...options.images];
+    }
     if (!this.current.steeringQueue) {
       this.current.steeringQueue = [];
     }
@@ -5291,6 +5338,9 @@ export class AgentRuntime {
         this.appendLog('info', `自动开始执行下一条排队消息：${nextQueued.text.slice(0, 80)}`);
         await this.persistAndEmit();
         try {
+          // Queued images are uploaded together with the text right before this message is sent.
+          this.pendingSteerImages =
+            nextQueued.images && nextQueued.images.length > 0 ? [...nextQueued.images] : [];
           await this.continueUserConversation({
             userMessage: nextQueued.text,
             mode: cp.mode,
@@ -5299,6 +5349,7 @@ export class AgentRuntime {
             agentAllowedCommands: cp.agentAllowedCommands,
           });
         } catch (err) {
+          this.pendingSteerImages = [];
           if (this.current === cp) {
             cp.followUpQueue = [nextQueued, ...(cp.followUpQueue ?? [])];
             this.appendLog(
