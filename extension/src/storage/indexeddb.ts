@@ -149,6 +149,11 @@ export type ChatMessagePart =
       modifiedFiles: string[];
       testStatus: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
       rounds: number;
+    }
+  | {
+      kind: 'model_switch';
+      fromModel: string;
+      toModel: string;
     };
 
 export interface ChatMessage {
@@ -291,6 +296,10 @@ export interface TaskCheckpoint {
   dockTaskId?: string;
   /** V8 Dock conversation identifier (`conv_dock_*`). */
   dockConvId?: string;
+  /** Last known human-readable model display label active on this conversation. */
+  activeModelLabel?: string;
+  /** Epoch milliseconds when this task session was first started. */
+  startedAtMs?: number;
   updatedAtMs: number;
 }
 
