@@ -18,6 +18,11 @@ export interface WorkbenchModelPickerController {
   selectModel(label: string, submenuParent?: string): Promise<ModelPickerSnapshot | null>;
   applyModelSelection?: (selection: PersistedModelSelection) => Promise<ModelPickerSnapshot | null>;
   onSelectionChanged?: (selection: PersistedModelSelection, source: 'user' | 'page') => void;
+  onModelSwitched?: (info: {
+    fromModel: string;
+    toModel: string;
+    source: 'user' | 'page';
+  }) => void;
   onOptionsCached?: (options: ModelPickerOptionInfo[]) => void;
 }
 
@@ -46,6 +51,8 @@ export interface WorkbenchModelPickerHandle {
   };
   /** Returns the current desired model selection when editable, or null in read-only mode. */
   getDesiredSelection(): PersistedModelSelection | null;
+  /** Returns the current resolved human-readable model display label (including read-only mode), or null if unknown. */
+  getCurrentDisplayLabel(): string | null;
   /** Returns true if the model selection popover is currently open. */
   isMenuOpen(): boolean;
   /** Closes the model selection popover if open. */
@@ -219,18 +226,27 @@ export function mountWorkbenchModelPicker(
   const externalTriggers = new Set<HTMLButtonElement>();
   let taskRunning = Boolean(options.initialTaskRunning);
   let taskContextKey: string | null = null;
+  let awaitingContextBaseline = false;
   let midRunNoticeVisible = false;
   let noticeEl: HTMLDivElement | null = null;
 
-  function normalizeDisplayKey(
+  function formatCleanModelDisplay(
     label: string | null | undefined,
     subLabel?: string | null,
   ): string {
     const raw = (label ?? '').replace(/\s+/g, ' ').trim();
     if (!raw) return '';
+    if (isReadOnly()) return raw;
     const formatted =
       formatModelDisplayLabel(resolveModelDisplayLabel(raw, snapshot.options, subLabel)) || raw;
-    return formatted.replace(/\s+/g, ' ').trim().toLowerCase();
+    return formatted.replace(/\s+/g, ' ').trim();
+  }
+
+  function normalizeDisplayKey(
+    label: string | null | undefined,
+    subLabel?: string | null,
+  ): string {
+    return formatCleanModelDisplay(label, subLabel).toLowerCase();
   }
 
   function createNoticeInfoIcon(): SVGSVGElement {
@@ -587,11 +603,13 @@ export function mountWorkbenchModelPicker(
         };
 
     const prevEffectiveLabel = snapshot.currentLabel || desiredSelection?.currentLabel || null;
-    const prevDisplayKey = normalizeDisplayKey(
+    const prevDisplay = formatCleanModelDisplay(
       prevEffectiveLabel,
       existingSub?.label ?? desiredSelection?.submenuLabel,
     );
-    const nextDisplayKey = normalizeDisplayKey(optimisticLabel, nextDesired.submenuLabel);
+    const nextDisplay = formatCleanModelDisplay(optimisticLabel, nextDesired.submenuLabel);
+    const prevDisplayKey = prevDisplay.toLowerCase();
+    const nextDisplayKey = nextDisplay.toLowerCase();
     const modelActuallyChanged =
       Boolean(nextDisplayKey) &&
       (prevDisplayKey !== nextDisplayKey || !selectionsRoughlyEqual(desiredSelection, nextDesired));
@@ -599,6 +617,7 @@ export function mountWorkbenchModelPicker(
     desiredSelection = nextDesired;
     needsInitialRestore = false;
     pendingSelection = null;
+    awaitingContextBaseline = false;
 
     snapshot = {
       currentLabel: optimisticLabel,
@@ -614,6 +633,13 @@ export function mountWorkbenchModelPicker(
     selecting = true;
     if (modelActuallyChanged && taskRunning) {
       showMidRunNotice();
+    }
+    if (prevDisplay && nextDisplay && prevDisplayKey !== nextDisplayKey) {
+      controller.onModelSwitched?.({
+        fromModel: prevDisplay,
+        toModel: nextDisplay,
+        source: 'user',
+      });
     }
     controller.onSelectionChanged?.(nextDesired, 'user');
     syncButtonDom();
@@ -1161,6 +1187,14 @@ export function mountWorkbenchModelPicker(
   return {
     updateSnapshot(next: ModelPickerSnapshot) {
       if (readOnlyMode || next.readOnly) {
+        const wasAwaitingBaseline = awaitingContextBaseline;
+        awaitingContextBaseline = false;
+        const prevReadOnlyDisplay = (snapshot.currentLabel || snapshot.modelId || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const nextReadOnlyDisplay = (next.currentLabel || next.modelId || '')
+          .replace(/\s+/g, ' ')
+          .trim();
         const prevReadOnlyKey = (snapshot.modelId || snapshot.currentLabel || '').trim().toLowerCase();
         const nextReadOnlyKey = (next.modelId || next.currentLabel || '').trim().toLowerCase();
         closePopover();
@@ -1179,8 +1213,26 @@ export function mountWorkbenchModelPicker(
               ? { modelId: snapshot.modelId }
               : {}),
         };
-        if (taskRunning && prevReadOnlyKey && nextReadOnlyKey && prevReadOnlyKey !== nextReadOnlyKey) {
-          showMidRunNotice();
+        if (
+          !wasAwaitingBaseline &&
+          prevReadOnlyKey &&
+          nextReadOnlyKey &&
+          prevReadOnlyKey !== nextReadOnlyKey
+        ) {
+          if (taskRunning) {
+            showMidRunNotice();
+          }
+          if (
+            prevReadOnlyDisplay &&
+            nextReadOnlyDisplay &&
+            prevReadOnlyDisplay.toLowerCase() !== nextReadOnlyDisplay.toLowerCase()
+          ) {
+            controller.onModelSwitched?.({
+              fromModel: prevReadOnlyDisplay,
+              toModel: nextReadOnlyDisplay,
+              source: 'page',
+            });
+          }
         }
         syncButtonDom();
         return;
@@ -1234,8 +1286,11 @@ export function mountWorkbenchModelPicker(
           mergeSnapshot(next, { preserveCurrentLabel: true });
         }
       } else {
+        const wasAwaitingBaseline = awaitingContextBaseline;
+        awaitingContextBaseline = false;
         const prevLabel = snapshot.currentLabel;
-        const prevDisplayKey = normalizeDisplayKey(prevLabel, desiredSelection?.submenuLabel);
+        const prevDisplay = formatCleanModelDisplay(prevLabel, desiredSelection?.submenuLabel);
+        const prevDisplayKey = prevDisplay.toLowerCase();
         mergeSnapshot(next);
         if (
           !selecting &&
@@ -1244,12 +1299,25 @@ export function mountWorkbenchModelPicker(
           next.currentLabel !== prevLabel
         ) {
           const derived = deriveSelectionFromSnapshot(snapshot, desiredSelection);
-          const nextDisplayKey = normalizeDisplayKey(
+          const nextDisplay = formatCleanModelDisplay(
             derived?.currentLabel ?? next.currentLabel,
             derived?.submenuLabel,
           );
-          if (taskRunning && prevDisplayKey && nextDisplayKey && prevDisplayKey !== nextDisplayKey) {
-            showMidRunNotice();
+          const nextDisplayKey = nextDisplay.toLowerCase();
+          if (
+            !wasAwaitingBaseline &&
+            prevDisplayKey &&
+            nextDisplayKey &&
+            prevDisplayKey !== nextDisplayKey
+          ) {
+            if (taskRunning) {
+              showMidRunNotice();
+            }
+            controller.onModelSwitched?.({
+              fromModel: prevDisplay,
+              toModel: nextDisplay,
+              source: 'page',
+            });
           }
           if (derived && !selectionsRoughlyEqual(derived, desiredSelection)) {
             desiredSelection = derived;
@@ -1272,6 +1340,7 @@ export function mountWorkbenchModelPicker(
           .fetchModelPicker(false)
           .then((fresh) => {
             if (!fresh) return;
+            awaitingContextBaseline = false;
             snapshot = {
               currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
               options: [],
@@ -1359,6 +1428,7 @@ export function mountWorkbenchModelPicker(
             return;
           }
 
+          awaitingContextBaseline = false;
           if (fresh.currentLabel || fresh.options.length > 0) {
             mergeSnapshot(fresh);
             syncButtonDom();
@@ -1419,8 +1489,29 @@ export function mountWorkbenchModelPicker(
     setTaskRunning(running: boolean, contextKey?: string | null) {
       const nextRunning = Boolean(running);
       if (contextKey !== undefined && contextKey !== taskContextKey) {
+        const prevKey = taskContextKey;
         taskContextKey = contextKey;
         hideMidRunNotice();
+        if (prevKey !== null && contextKey !== null) {
+          const [prevPlat, prevTab, ...prevRest] = prevKey.split(':');
+          const [nextPlat, nextTab, ...nextRest] = contextKey.split(':');
+          const prevConv = prevRest.join(':');
+          const nextConv = nextRest.join(':');
+          const isSameTabRouteUpgrade =
+            prevPlat === nextPlat &&
+            prevTab === nextTab &&
+            prevConv === 'conv:new' &&
+            Boolean(nextConv && nextConv !== 'conv:new');
+          if (!isSameTabRouteUpgrade) {
+            selectionSeq += 1;
+            selecting = false;
+            applyingPending = false;
+            pendingSelection = null;
+            if (Boolean(snapshot.currentLabel || snapshot.modelId)) {
+              awaitingContextBaseline = true;
+            }
+          }
+        }
       }
       taskRunning = nextRunning;
       if (!taskRunning) {
@@ -1452,6 +1543,23 @@ export function mountWorkbenchModelPicker(
       if (isReadOnly()) return null;
       const base = pendingSelection ?? desiredSelection ?? deriveSelectionFromSnapshot(snapshot, null);
       return base ? { ...base } : null;
+    },
+    getCurrentDisplayLabel() {
+      if (isReadOnly()) {
+        const ro = (snapshot.currentLabel || snapshot.modelId || '').replace(/\s+/g, ' ').trim();
+        return ro || null;
+      }
+      const activeSub =
+        snapshot.options.find((o) => Boolean(o.submenuParent) && o.selected)?.label ??
+        pendingSelection?.submenuLabel ??
+        desiredSelection?.submenuLabel;
+      const raw =
+        pendingSelection?.currentLabel ??
+        snapshot.currentLabel ??
+        desiredSelection?.currentLabel ??
+        null;
+      const clean = formatCleanModelDisplay(raw, activeSub);
+      return clean || null;
     },
     isMenuOpen() {
       return menuOpen;
