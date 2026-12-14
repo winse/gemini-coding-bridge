@@ -76,22 +76,18 @@ C:\Users\P16\.gemini\config\plugins\agent-lessons\   ← Antigravity 全局插�
    - 后台长命令没有超时，挂死后反复手动终止
    - 其他挖出来的条目
 2. **复现确认 L001 的根因**：确认 GCB host 环境下 `git push` 卡住的具体原因（`GIT_SSH` 是否被继承、是否在等 tty/known_hosts 提示），不把推测当结论写进去。
-3. **初始化 `~/.gcb/lessons/` 主目录与本地 Git 仓库**：建立 `items/README.md` 模板（含 Frontmatter 规范），写入 L001 等首批确认条目，并完成首次本地 `git commit`。
-4. **写 `~/.gcb/lessons/scripts/git-push-safe.ps1`**：强制 `GIT_SSH_COMMAND=PortableGit ssh -o BatchMode=yes -o ConnectTimeout=10`、`GIT_TERMINAL_PROMPT=0`，加超时，失败时自动尝试 443 端口，并输出清晰诊断信息。
-5. **写 `~/.gcb/lessons/AGENTS.md`（≤ 4 KiB）**：
-   - **熔断规则**：同一命令或同类错误失败 2 次 → 停止原样重试 → 阅读随报错附带的错题提示或调用 `lesson_search` / 查 `~/.gcb/lessons/items/` → 换策略；解决后必须调用 `lesson_record`（或按 `record-lesson` skill）追加/更新条目
-   - **执行环境规则**：Windows 下明确用 PowerShell 语法；网络或交互类命令一律加非交互参数和超时
-   - **错题索引**：每条一行，格式为「`[L00x]` 症状指纹 / 场景 → 做法 / 脚本绝对路径」
-6. **写 `record-lesson` skill 与 Antigravity 薄插件挂载**：
-   - 编写 `~/.gcb/lessons/skills/record-lesson/SKILL.md`（查重 → 写条目 → 更新索引 → 计数 `+1` → 本地 git commit）。
-   - 在 `~/.gemini/config/plugins/agent-lessons/` 生成 `plugin.json` 并通过 Windows Directory Junction（`mklink /J`）/ 硬链接挂载到 `~/.gcb/lessons/`（后续集成进 `gcb-setup` 一键维护）。
-7. **改造 GCB Host 与 Extension 接入 L1 / L2 / L3**：
-   - **L1（Round-1 注入）**：`read.rs` 增加 `~/.gcb/lessons/AGENTS.md` 加载（路径可配置，独立字节预算 + 敏感信息过滤），Extension 首轮提示词增加 `[全局错题集]` 段。
-   - **L2（报错自动匹配与熔断提示）**：`terminal.exec` 失败或超时后，在 Host 侧按 `commands` + `fingerprints` 匹配 `~/.gcb/lessons/items/*.md` 并附带详情摘要；记录会话内命令失败签名计数，连续失败 ≥ 2 次附加显式熔断警告。
-   - **L3（受控读写工具）**：在 Host（含 GCB/1 协议与 MCP Server）新增 `lesson_search` / `lesson_record` 工具，严格限制在 `~/.gcb/lessons/` 目录内原子更新条目、索引与本地 Git 提交；补齐 Rust 单测与 Vitest 单测。
-8. **双端验证**：
-   - **Antigravity**：在另一个项目（如 `foundry`）新开会话，确认全局索引已自动进入上下文，且可正常读取详情与调用脚本。
-   - **GCB**：新开会话执行“推送并打 tag”，确认第一次就调用 `git-push-safe.ps1`；模拟触发已知报错指纹，确认当轮报错返回中自动附带对应 `L00x` 错题提示；验证 `lesson_record` 在非 `~/.gcb` 业务工作区下无弹窗安全写回。
+3. ✅ **初始化 `~/.gcb/lessons/` 主目录与本地 Git 仓库**：已由 `host/src/lessons/store_init.rs` 与 `gcb-setup init-lessons` 实现，自动建立 `items/README.md` 模板、写入 `L001`～`L003` 首批确认条目并完成本地 `git init` 与首次 commit。
+4. ✅ **写 `~/.gcb/lessons/scripts/git-push-safe.ps1`**：强制 `GIT_SSH_COMMAND=PortableGit ssh -o BatchMode=yes -o ConnectTimeout=10`、`GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`，带进程级超时保护，22 端口失败时自动回退 `ssh.github.com:443`。
+5. ✅ **写 `~/.gcb/lessons/AGENTS.md`（≤ 4 KiB）**：由 `render_agents_index_markdown` 按出现频次排序生成熔断铁律、执行环境基线与一行错题索引，严格执行 `4096` 字节上限裁剪。
+6. ✅ **写 `record-lesson` skill 与 Antigravity 薄插件挂载**：
+   - 自动投放 `~/.gcb/lessons/skills/record-lesson/SKILL.md`。
+   - `gcb-setup init-lessons` 与 `gcb-setup install-agent` 自动生成 `~/.gemini/config/plugins/agent-lessons/plugin.json` 并通过 Windows Directory Junction（`mklink /J`）/ Symlink / 镜像同步挂载。
+7. ✅ **改造 GCB Host 与 Extension 接入 L1 / L2 / L3**：
+   - **L1（Round-1 注入）**：`host/src/filesystem/read.rs` 加载 `globalLessons`（独立 `4 KiB` 预算 + `redact_secrets` 脱敏且保留本机路径/代理端口），Extension `prompt.ts` 注入 `[全局错题集]` 段并在配置台提供开关。
+   - **L2（报错自动匹配与熔断提示）**：`run_command`、`poll_job` 及内联 `verify` 非零退出或超时后自动匹配 `items/*.md` 指纹（含空 `stderr` 超时命令匹配），附带 `lessonHints` 并在会话内连续失败 ≥ 2 次时触发 `[熔断警告]`（`uiStderr` 保持干净不重复污染终端视图）。
+   - **L3（受控读写工具）**：GCB/1 协议、Loopback `/mcp` 及离线 `gcb-host mcp-stdio` 全面接入 `lesson_search` 与 `lesson_record`（`Edit`/`Agent` 模式免审批穿透写入 `~/.gcb/lessons/`，`Ask` 模式只读保护）。
+8. **双端本机验证**：
+   - 运行 `gcb-setup init-lessons`（或 `gcb-setup install-agent antigravity`）一键初始化本机 `~/.gcb/lessons/` 与 Antigravity 插件挂载，再分别在 Antigravity 与 GCB 工作台实测跨项目复用。
 
 ## 5. 架构决策记录
 

@@ -559,7 +559,7 @@ export function buildRefusalSafeRecoveryPrompt(
     ...schemaLines,
     '[输出格式示例]',
     '```gcb',
-    `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}" ,"round":${ctx.round},"calls":[${sampleCall}]}`,
+    `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[${sampleCall}]}`,
     '```',
     `完成示例：{"v":${PROTOCOL_VERSION},"type":"done","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
     `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"..."}`,
