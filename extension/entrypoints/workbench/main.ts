@@ -25,11 +25,13 @@ import {
   patchWorkbenchUiState,
 } from '../../src/workbench/workbench-state';
 import { DockUiController, enhanceWorkbenchWithDockUi } from '../../src/workbench/dock-workbench-ui';
+import { enhanceWorkbenchTimelineAndTooltips } from '../../src/workbench/model-switch-and-tooltip-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import {
   createBidirectionalNewChatSync,
   navigateModelTabToNewChat,
 } from '../../src/workbench/session-sync';
+import { isCheckpointMatchingTabConversation } from '../../src/workbench/timeline';
 import { mountWorkbenchApp, WorkbenchController } from './ui';
 
 async function sendAction<T = { ok: boolean; state?: BridgeDashboardState; error?: string }>(
@@ -319,6 +321,9 @@ function bootstrapWorkbench(): void {
           action: 'startTask',
           userTask,
           ...(deferImagesToBackground && attached.length > 0 ? { images: attached } : {}),
+          ...(modelPickerUi.getCurrentDisplayLabel()
+            ? { modelLabel: modelPickerUi.getCurrentDisplayLabel()! }
+            : {}),
         });
         imagePrewarmer.markSubmitted(attached);
         if (!embedded && typeof r.tabId === 'number') setFocusedModelTab(r.tabId);
@@ -336,6 +341,9 @@ function bootstrapWorkbench(): void {
           action: 'continueTask',
           userMessage,
           sendImmediately,
+          ...(modelPickerUi.getCurrentDisplayLabel()
+            ? { modelLabel: modelPickerUi.getCurrentDisplayLabel()! }
+            : {}),
         });
         imagePrewarmer.markSubmitted(attached);
         if (r.state) applyState(r.state);
@@ -640,10 +648,13 @@ function bootstrapWorkbench(): void {
 
   const app = enhanceUiResponsiveness(
     root,
-    enhanceWorkbenchWithDockUi(
+    enhanceWorkbenchTimelineAndTooltips(
       root,
-      workbenchController,
-      mountWorkbenchApp(root, workbenchController, { embedded }),
+      enhanceWorkbenchWithDockUi(
+        root,
+        workbenchController,
+        mountWorkbenchApp(root, workbenchController, { embedded }),
+      ),
     ),
   );
 
@@ -1024,6 +1035,25 @@ function bootstrapWorkbench(): void {
       onSelectionChanged(selection) {
         persistModelSelection(selection);
       },
+      onModelSwitched({ fromModel, toModel }) {
+        if (isLatestExternalConversation()) return;
+        const latest = sessionSync.getLatestState();
+        const cp = latest?.checkpoint;
+        if (!cp || !cp.messages || cp.messages.length === 0) return;
+        if (latest?.activeTabGemini && !isCheckpointMatchingTabConversation(cp, latest.activeTabGemini)) {
+          return;
+        }
+        void sendScopedAction({
+          channel: 'gcb:ui-action',
+          action: 'recordModelSwitch',
+          fromModel,
+          toModel,
+        })
+          .then((r) => {
+            if (r.state) applyState(r.state);
+          })
+          .catch(() => undefined);
+      },
       onOptionsCached(options) {
         const platform = resolveActiveModelPlatform();
         if (platform === 'aistudio') return;
@@ -1061,6 +1091,7 @@ function bootstrapWorkbench(): void {
         imagesModified,
         modelSelection,
         modelChanged,
+        previousModelLabel,
       }) {
         const r = await sendScopedAction<{
           ok: boolean;
@@ -1081,6 +1112,7 @@ function bootstrapWorkbench(): void {
           ...(imagesModified ? { imagesModified } : {}),
           ...(modelSelection ? { modelSelection } : {}),
           ...(modelChanged ? { modelChanged } : {}),
+          ...(previousModelLabel ? { previousModelLabel } : {}),
         });
         if (imagesModified) {
           composerImages.setSentImagesForPrompt(newText, images ?? [], originalText);
