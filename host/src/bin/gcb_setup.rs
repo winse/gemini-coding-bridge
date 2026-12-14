@@ -51,9 +51,8 @@ mod win_gui {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::ptr;
-    use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
     use windows_sys::Win32::Foundation::{
-        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, S_FALSE, S_OK, WPARAM,
+        COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
@@ -62,26 +61,14 @@ mod win_gui {
         FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
-    use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::UI::Controls::{
         InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
     };
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
-    use windows_sys::Win32::UI::Shell::{
-        FileOpenDialog, ShellExecuteW, FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST,
-        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN,
-        SIGDN_FILESYSPATH,
-    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
@@ -98,7 +85,6 @@ mod win_gui {
     };
 
     const SS_LEFT: u32 = 0;
-    const CF_UNICODETEXT: u32 = 13;
     const BM_GETCHECK: u32 = 0x00F0;
     const BM_SETCHECK: u32 = 0x00F1;
     const BST_CHECKED: usize = 1;
@@ -807,7 +793,10 @@ mod win_gui {
             .and_then(|mut reg| reg.update_workspace_options(&item.workspace_id, Some(next_flag)));
         match res {
             Ok(_) => apply_snapshot(hwnd, state, false),
-            Err(err) => show_msg(hwnd, "更新目录策略失败", &err.to_string(), MB_OK | MB_ICONERROR),
+            Err(err) => {
+                set_text(state.edit_log, &format!("[更新目录策略失败] {err}"));
+                show_msg(hwnd, "更新目录策略失败", &err.to_string(), MB_OK | MB_ICONERROR);
+            }
         }
     }
 
@@ -840,7 +829,10 @@ mod win_gui {
             .and_then(|mut reg| reg.revoke(&item.workspace_id));
         match res {
             Ok(_) => apply_snapshot(hwnd, state, false),
-            Err(err) => show_msg(hwnd, "撤销目录失败", &err.to_string(), MB_OK | MB_ICONERROR),
+            Err(err) => {
+                set_text(state.edit_log, &format!("[撤销目录失败] {err}"));
+                show_msg(hwnd, "撤销目录失败", &err.to_string(), MB_OK | MB_ICONERROR);
+            }
         }
     }
 
