@@ -12,6 +12,9 @@ import {
   sanitizeSectionName,
   saveStoredProjects,
 } from '../storage/projects';
+import { streamWorkspaceFileAsDataUrl } from '../native/client';
+import { classifyAttachmentKind, ComposerAttachment, resolveSafeUploadFileInfo } from '../adapter/common/composer-attachments';
+import { resolveAuthorizedProjectWorkspaceIds } from './composer-bridge';
 import { DEFAULT_WORKER_CONCURRENCY } from '../subagent/roles';
 import {
   activateTabAndWindow,
@@ -1081,6 +1084,79 @@ export async function handleWorkspaceAndSystemUiAction(
                 const state = await stateFor(senderHostTab ?? resolved?.target);
                 await broadcastDashboardState();
                 sendResponse({ ok: true, state });
+                return true;
+              }
+              case 'suggestWorkspaceFiles': {
+                if (!hostClient.suggestWorkspaceFiles) {
+                  sendResponse({ ok: true, items: [], isMultiFolder: false, totalIndexed: 0 });
+                  return true;
+                }
+                const prefs = await loadPreferences();
+                const target = await resolveSenderTargetTab(sender, msg.targetTabId, {
+                  fallbackAnyTab: false,
+                });
+                const slot =
+                  target ? sessionManager.getSlot(target.tabId) : null;
+                const primaryWs = sessionManager.getEffectiveWorkspaceId(
+                  target?.tabId ?? null,
+                  prefs.selectedWorkspaceId ?? env.workspaces[0]?.workspaceId ?? null,
+                );
+                const resolvedProj = resolveAuthorizedProjectWorkspaceIds(
+                  primaryWs,
+                  slot?.runtime.getCheckpoint()?.projectId ??
+                    slot?.selectedProjectId ??
+                    prefs.selectedProjectId,
+                  env.workspaces,
+                  env.projects,
+                );
+                const requestedWs =
+                  Array.isArray(msg.workspaceIds) && msg.workspaceIds.length > 0
+                    ? msg.workspaceIds.filter((id) =>
+                        env.workspaces.some((w) => w.workspaceId === id && w.allowSendToGemini),
+                      )
+                    : resolvedProj.workspaceIds;
+                if (requestedWs.length === 0) {
+                  sendResponse({ ok: true, items: [], isMultiFolder: false, totalIndexed: 0 });
+                  return true;
+                }
+                const res = await hostClient.suggestWorkspaceFiles({
+                  workspaceIds: requestedWs,
+                  query: msg.query ?? '',
+                  limit: msg.limit ?? 24,
+                  includeDirs: msg.includeDirs !== false,
+                });
+                sendResponse({
+                  ok: true,
+                  items: res.items ?? [],
+                  totalIndexed: res.totalIndexed ?? 0,
+                  isMultiFolder: requestedWs.length > 1 || resolvedProj.isMultiFolder,
+                });
+                return true;
+              }
+              case 'readWorkspaceAttachment': {
+                const ws = env.workspaces.find(
+                  (w) => w.workspaceId === msg.workspaceId && w.allowSendToGemini,
+                );
+                if (!ws) {
+                  throw new Error('目标工作区未授权或已撤销');
+                }
+                const streamed = await streamWorkspaceFileAsDataUrl(hostClient, {
+                  workspaceId: ws.workspaceId,
+                  relativePath: msg.relativePath,
+                  maxTotalBytes: 8 * 1024 * 1024,
+                });
+                const baseName = msg.relativePath.split('/').pop() || 'file';
+                const att: ComposerAttachment = {
+                  id: `wb-ws-att-${Date.now()}`,
+                  name: baseName,
+                  mimeType: streamed.mimeType,
+                  dataUrl: streamed.dataUrl,
+                  sizeBytes: streamed.sizeBytes,
+                  kind: classifyAttachmentKind(baseName, streamed.mimeType),
+                  sourcePath: msg.relativePath,
+                };
+                att.uploadFileName = resolveSafeUploadFileInfo(att).uploadName;
+                sendResponse({ ok: true, attachment: att });
                 return true;
               }
     default:
