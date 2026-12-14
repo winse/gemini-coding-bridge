@@ -485,8 +485,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     addBootstrapToggle({
       testId: 'check-bootstrap-global-lessons',
       checked: form.bootstrapIncludeGlobalLessons,
-      title: '全局错题集与熔断基线（~/.gcb/lessons/AGENTS.md）',
-      desc: '独立预载跨项目通用错题索引（≤ 4 KiB，自动脱敏），已知本机高频坑第一次出手即采用已验证解法。',
+      title: '全局经验库与熔断基线（~/.gcb/lessons/AGENTS.md）',
+      desc: '独立预载跨项目通用经验库索引（≤ 4 KiB，自动脱敏），遇到同类问题直接复用已验证解法。',
       onChange: (v) => {
         form.bootstrapIncludeGlobalLessons = v;
       },
@@ -1083,6 +1083,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     });
     const copyAiStudioDomainBtn = el('button', 'btn btn-xs', '复制 aistudio.google.com');
     copyAiStudioDomainBtn.type = 'button';
+    copyAiStudioDomainBtn.dataset.testid = 'btn-copy-domain-ai-studio';
+    copyAiStudioDomainBtn.dataset.testid = 'btn-copy-domain-aistudio';
     copyAiStudioDomainBtn.addEventListener('click', () => {
       void navigator.clipboard?.writeText('aistudio.google.com');
       setFeedback('已复制域名：aistudio.google.com');
