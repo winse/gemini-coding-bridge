@@ -38,7 +38,9 @@
             "run_command",
             "start_job",
             "poll_job",
-            "stop_job"
+            "stop_job",
+            "lesson_search",
+            "lesson_record"
           ]
         },
         "args": { "type": "object" }

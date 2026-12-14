@@ -74,6 +74,8 @@ export const TOOL_NAMES = [
   'stop_subagent',
   'tool_lookup',
   'get_tool_schema',
+  'lesson_search',
+  'lesson_record',
 ] as const;
 
 export type BuiltinToolName = (typeof TOOL_NAMES)[number];
@@ -97,6 +99,7 @@ export const READ_ONLY_TOOLS = new Set<string>([
   'read_files',
   'tool_lookup',
   'get_tool_schema',
+  'lesson_search',
 ]);
 
 export const MUTATING_TOOLS = new Set<string>([
@@ -331,6 +334,45 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
     .refine((v) => Boolean(v.name || (v.names && v.names.length > 0)), {
       message: 'Provide name or names array',
     }),
+  lesson_search: z
+    .object({
+      query: z.string().max(256).optional(),
+      id: z.string().min(2).max(16).optional(),
+      command: z.string().max(256).optional(),
+      tags: z.array(z.string().min(1).max(48)).max(12).optional(),
+      limit: z.number().int().min(1).max(20).optional(),
+    })
+    .strict(),
+  lesson_record: z
+    .object({
+      id: z.string().min(2).max(16).optional(),
+      title: z.string().min(1).max(200).optional(),
+      slug: z.string().min(1).max(64).optional(),
+      commands: z.array(z.string().min(1).max(160)).max(12).optional(),
+      fingerprints: z.array(z.string().min(1).max(240)).max(16).optional(),
+      rootCause: z.string().min(1).max(2000).optional(),
+      rootCauseConfirmed: z.boolean().optional(),
+      solution: z.string().min(1).max(4000).optional(),
+      forbiddenAttempts: z.string().max(2000).optional(),
+      verification: z.string().max(2000).optional(),
+      tags: z.array(z.string().min(1).max(48)).max(12).optional(),
+      sourceSession: z.string().max(128).optional(),
+    })
+    .strict()
+    .refine(
+      (v) =>
+        Boolean(
+          v.id ||
+            (v.title &&
+              v.solution &&
+              Array.isArray(v.fingerprints) &&
+              v.fingerprints.length > 0),
+        ),
+      {
+        message:
+          'lesson_record requires either an existing lesson id OR (title + solution + non-empty fingerprints)',
+      },
+    ),
 };
 
 export const RawToolCallSchema = z
