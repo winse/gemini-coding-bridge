@@ -30,6 +30,8 @@
 | V7 | [V7_NATIVE_DOM_AND_PAYLOAD_TRANSPORT_PLAN.md](./plans/V7_NATIVE_DOM_AND_PAYLOAD_TRANSPORT_PLAN.md) | 浏览器 DOM 轻量化、大载荷附件传输与双模扩展 |
 | V8 | [V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md](./plans/V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md) | 外部 Agent 反向调度（`gcb-dock`）与会话级工作区强隔离 |
 | V9 | [V9_GEMINI_COMPOSER_AND_AT_FILE_SUGGEST_PLAN.md](./plans/V9_GEMINI_COMPOSER_AND_AT_FILE_SUGGEST_PLAN.md) | Gemini 输入框全能力打通与 `@` 本地文件智能建议 |
+| V10 | [V10_CHATGPT_WEB_SUPPORT_PLAN.md](./plans/V10_CHATGPT_WEB_SUPPORT_PLAN.md) | ChatGPT Web 多平台 DOM 适配、ProseMirror 写入与 Radix 选模探索 |
+| V11 | [V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md](./plans/V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md) | 内置双核（`gemini` / `aistudio`）+ 外部轻量动态插件（`chatgpt.dll` / `plugin.json`）架构 |
 | 专项 | [GLOBAL_AGENT_LESSONS_PLAN.md](./plans/GLOBAL_AGENT_LESSONS_PLAN.md) | 跨项目全局经验库（`~/.gcb/lessons/`）与失败熔断机制 |
 
 ## 历史归档与资产
