@@ -35,55 +35,17 @@ import {
   isInsideMonacoEditor,
 } from './selectors';
 
-const NEW_AISTUDIO_ROUTES = new Set<string>([
-  '/',
-  '/app',
-  '/prompts',
-  '/app/prompts',
-  '/prompts/new',
-  '/prompts/new_chat',
-  '/app/prompts/new',
-  '/app/prompts/new_chat',
-  '/apps',
-  '/app/apps',
-]);
+import {
+  deriveAIStudioConversationKey as deriveAIStudioKeyFromRegistry,
+  normalizeGoogleAccountPathname,
+} from '../../platform/registry';
 
-/**
- * Strips Google multi-account `/u/0/`, `/u/1/` path prefixes and trailing slashes.
- */
 export function normalizeAIStudioPathname(pathname: string): string {
-  const withoutAccount = pathname.replace(/^\/u\/\d+(?=\/|$)/, '') || '/';
-  const cleaned = withoutAccount.replace(/\/+$/, '');
-  return cleaned || '/';
+  return normalizeGoogleAccountPathname(pathname);
 }
 
-/**
- * Derives stable conversation keys across AI Studio Standard Prompt Chat (`/prompts/<id>`)
- * and Build/Apps (`/apps/<id>`) routes while isolating shared `NEW_CHAT_ROUTES`.
- */
 export function deriveAIStudioConversationKey(pathname: string, search = ''): string {
-  const norm = normalizeAIStudioPathname(pathname);
-  if (NEW_AISTUDIO_ROUTES.has(norm)) {
-    return 'conv:new';
-  }
-
-  const promptMatch = norm.match(/^(?:\/app)?\/prompts\/([A-Za-z0-9_-]+)/);
-  if (promptMatch?.[1] && promptMatch[1] !== 'new' && promptMatch[1] !== 'new_chat') {
-    return `aistudio:prompt:${promptMatch[1]}`;
-  }
-
-  const appMatch = norm.match(/^(?:\/app)?\/apps\/([A-Za-z0-9_-]+)/);
-  if (appMatch?.[1] && appMatch[1] !== 'new') {
-    return `aistudio:app:${appMatch[1]}`;
-  }
-
-  const params = new URLSearchParams(search);
-  const qPrompt = params.get('prompt') || params.get('id');
-  if (qPrompt) {
-    return `aistudio:prompt:${qPrompt}`;
-  }
-
-  return 'conv:new';
+  return deriveAIStudioKeyFromRegistry(pathname, search);
 }
 
 export function findAIStudioComposer(root: ParentNode): HTMLElement | null {
@@ -158,7 +120,7 @@ export function collectAIStudioTurns(doc: Document): ParsedAIStudioTurns {
 
   if (rawTurns.length > 0) {
     for (const t of rawTurns) {
-      if (isInsideMonacoEditor(t)) continue;
+      if (isInsideMonacoEditor(t) || isInsideGcbUi(t)) continue;
       const role = classifyAIStudioTurnRole(t);
       if (role === 'user') {
         orderedTurns.push({ role: 'user', el: t, roleIdx: userEls.length });

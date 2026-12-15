@@ -1,7 +1,12 @@
+import {
+  DEFAULT_WEB_MODEL_PLATFORM,
+  findPlatformByUrl,
+  getPlatformDescriptor,
+} from '../../platform/registry';
 import { isInsideGcbUi } from './dom';
 
 /**
- * Identity of the Google account currently signed in on a Gemini / AI Studio page.
+ * Identity of the account currently signed in on a supported model web page.
  * One durable history database is kept on the host per `accountKey`.
  */
 export interface AccountIdentity {
@@ -11,7 +16,7 @@ export interface AccountIdentity {
   displayName?: string;
   /** Human readable label, e.g. `Alice <alice@gmail.com>`. */
   label: string;
-  /** `dom`: email read from the page's account button. `url-index`: fallback from `/u/<n>/`. */
+  /** `dom`: email read from the page's account button. `url-index`: fallback from platform descriptor. */
   source: 'dom' | 'url-index';
 }
 
@@ -30,6 +35,7 @@ const ACCOUNT_SELECTORS = [
   'button[aria-label*="Google 帳戶"]',
   'a[aria-label*="Google 賬戶"]',
   'button[aria-label*="Google 賬戶"]',
+  '[data-testid="profile-button"]',
   '[data-email]',
   'img[alt*="@"]',
   '[aria-label*="@"]',
@@ -47,6 +53,8 @@ const CONTENT_AREA_SELECTOR = [
   'model-response',
   'ms-chat-turn',
   'ms-prompt-chunk',
+  'article[data-testid^="conversation-turn-"]',
+  '[data-message-author-role]',
   '[data-test-id="chat-history-container"]',
 ].join(', ');
 
@@ -76,12 +84,19 @@ export function accountIndexFromUrl(href: string): number {
   }
 }
 
+function resolveDescriptorForHref(href: string) {
+  return findPlatformByUrl(href) ?? getPlatformDescriptor(DEFAULT_WEB_MODEL_PLATFORM);
+}
+
 export function fallbackAccountKey(href: string): string {
-  return `google-u${accountIndexFromUrl(href)}`;
+  return resolveDescriptorForHref(href).fallbackAccountKey(accountIndexFromUrl(href));
 }
 
 function extractDisplayName(label: string, email: string): string | undefined {
-  const withoutEmail = label.replace(new RegExp(email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '');
+  const withoutEmail = label.replace(
+    new RegExp(email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'),
+    '',
+  );
   const afterColon = withoutEmail.split(/[:：]/).slice(1).join(':');
   const base = (afterColon || withoutEmail)
     .replace(/[()（）]/g, ' ')
@@ -91,14 +106,18 @@ function extractDisplayName(label: string, email: string): string | undefined {
   return base && base.length <= 80 ? base : undefined;
 }
 
-export function buildAccountLabel(email: string | undefined, displayName: string | undefined, href: string): string {
+export function buildAccountLabel(
+  email: string | undefined,
+  displayName: string | undefined,
+  href: string,
+): string {
   if (email) return displayName ? `${displayName} <${email}>` : email;
-  return `Google 账号 #${accountIndexFromUrl(href)}（未识别邮箱）`;
+  return resolveDescriptorForHref(href).fallbackAccountLabel(accountIndexFromUrl(href));
 }
 
 /**
- * Reads the signed-in Google account from the page chrome (account button `aria-label` such as
- * `Google Account: Alice (alice@gmail.com)`), falling back to the `/u/<n>/` account index.
+ * Reads the signed-in account from the page chrome, falling back to the platform descriptor's
+ * account key / label strategy.
  */
 export function readAccountIdentity(doc: Document, href: string): AccountIdentity {
   for (const selector of ACCOUNT_SELECTORS) {

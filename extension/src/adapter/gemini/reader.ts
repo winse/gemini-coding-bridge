@@ -21,26 +21,13 @@ import {
   queryAllOrdered,
   queryFirstVisible,
 } from '../common/dom';
+import { deriveGeminiConversationKey } from '../../platform/registry';
 import { readComposerInputText } from '../common/payload';
 import { ConversationSnapshot, ConversationTranscript, DomTranscriptTurn } from '../common/types';
 import { GEMINI_SELECTORS } from './selectors';
 
 export function deriveConversationKey(pathname: string, search = ''): string {
-  const cleaned = pathname.replace(/\/+$/, '') || '/app';
-  const appMatch = cleaned.match(/\/app\/([A-Za-z0-9_-]+)/);
-  if (appMatch?.[1]) {
-    return `conv:${appMatch[1]}`;
-  }
-  const gemMatch = cleaned.match(/\/gem\/[^/]+\/([A-Za-z0-9_-]+)/);
-  if (gemMatch?.[1]) {
-    return `conv:${gemMatch[1]}`;
-  }
-  const params = new URLSearchParams(search);
-  const queryConv = params.get('chat') || params.get('c');
-  if (queryConv) {
-    return `conv:${queryConv}`;
-  }
-  return 'conv:new';
+  return deriveGeminiConversationKey(pathname, search);
 }
 
 export function computeStableMessageKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
