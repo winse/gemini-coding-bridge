@@ -9,6 +9,7 @@ import {
 } from '../sidepanel/feedback-model';
 import { resolveCheckpointStartedAtMs } from '../storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../storage/indexeddb';
+import { resolvePlatformFromAlias } from '../platform/registry';
 import { ApprovalPolicy, WebModelPlatform } from '../storage/preferences';
 import { WorkerLease, WorkerTabPool } from './tab-pool';
 
@@ -112,14 +113,7 @@ export function resolveDockTargetPlatform(
   target: string | undefined,
   defaultPlatform: WebModelPlatform = 'gemini',
 ): WebModelPlatform {
-  const norm = (target ?? '').trim().toLowerCase();
-  if (norm === 'aistudio' || norm === 'ai-studio' || norm === 'google-ai-studio') {
-    return 'aistudio';
-  }
-  if (norm === 'gemini' || norm === 'gemini-web') {
-    return 'gemini';
-  }
-  return defaultPlatform;
+  return resolvePlatformFromAlias(target, defaultPlatform);
 }
 
 /**

@@ -1,4 +1,5 @@
 import { BridgeDashboardState } from '../runtime-messages';
+import { listPlatformDescriptors } from '../platform/registry';
 import { WebModelPlatform } from '../storage/preferences';
 import { createWorkbenchIcon } from './icons';
 import { makeSessionCompositeKey } from './sidebar-model';
@@ -243,10 +244,7 @@ export function enhanceWorkbenchWithDockUi<T extends StateUpdatableApp>(
       el('div', 'wb-muted', '外部调用未显式指定 target 时默认分配的后台 Worker 平台。'),
     );
     const dockPlatSeg = el('div', 'wb-mode-seg');
-    for (const opt of [
-      { id: 'gemini', label: 'Gemini' },
-      { id: 'aistudio', label: 'AI Studio' },
-    ] as const) {
+    for (const opt of listPlatformDescriptors().map((d) => ({ id: d.id, label: d.shortLabel }))) {
       const pb = el(
         'button',
         `wb-mode-btn ${dockDefPlatformVal === opt.id ? 'active' : ''}`.trim(),
