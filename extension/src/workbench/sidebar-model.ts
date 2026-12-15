@@ -171,7 +171,7 @@ export function makeSessionCompositeKey(
 export function formatConversationShortId(conversationKey: string): string {
   return conversationKey === 'conv:new'
     ? '新会话'
-    : conversationKey.replace(/^(?:conv:|aistudio:(?:prompt|app):)/, '').slice(0, 8);
+    : conversationKey.replace(/^(?:conv:|aistudio:(?:prompt|app):|chatgpt:c:)/, '').slice(0, 8);
 }
 
 export function formatRelativeTimeCompact(timestampMs: number, nowMs = Date.now()): string {
@@ -292,7 +292,11 @@ export function buildConversationShareUrl(
   route?: string,
 ): string {
   const origin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+    platform === 'aistudio'
+      ? 'https://aistudio.google.com'
+      : platform === 'chatgpt'
+        ? 'https://chatgpt.com'
+        : 'https://gemini.google.com';
   if (route && route.startsWith('/')) {
     try {
       const u = new URL(route, origin);
@@ -302,7 +306,15 @@ export function buildConversationShareUrl(
     }
   }
   if (conversationKey === 'conv:new') {
-    return platform === 'aistudio' ? `${origin}/prompts/new_chat` : `${origin}/app`;
+    if (platform === 'aistudio') return `${origin}/prompts/new_chat`;
+    if (platform === 'chatgpt') return `${origin}/`;
+    return `${origin}/app`;
+  }
+  if (platform === 'chatgpt') {
+    const id = conversationKey.startsWith('chatgpt:c:')
+      ? conversationKey.slice('chatgpt:c:'.length)
+      : conversationKey;
+    return id ? `${origin}/c/${encodeURIComponent(id)}` : `${origin}/`;
   }
   if (platform === 'aistudio') {
     if (conversationKey.startsWith('aistudio:prompt:')) {
@@ -966,6 +978,7 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
   const connectionSpecs: Array<{ platform: WebModelPlatform; key: string; name: string }> = [
     { platform: 'gemini', key: 'conn:gemini', name: 'Gemini Web' },
     { platform: 'aistudio', key: 'conn:aistudio', name: 'Google AI Studio' },
+    { platform: 'chatgpt', key: 'conn:chatgpt', name: 'ChatGPT Web' },
   ];
   const connections: SidebarProjectGroup[] = [];
   for (const spec of connectionSpecs) {
