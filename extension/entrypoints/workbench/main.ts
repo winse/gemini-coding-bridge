@@ -38,6 +38,12 @@ import { GeminiComposerToolsSnapshot } from '../../src/adapter/gemini/composer-t
 import { WORKBENCH_HANDOFF_STORAGE_KEY } from '../../src/background/composer-bridge';
 import { WorkspaceFileSuggestItem } from '../../src/native/client';
 import { mountWorkbenchAtFileSuggest } from '../../src/workbench/at-file-suggest-ui';
+import {
+  getPlatformDescriptor,
+  isRegisteredPlatformId,
+  normalizePlatformId,
+} from '../../src/platform/registry';
+import { mountWorkbenchPlatformSwitcherUi } from '../../src/workbench/platform-switcher-ui';
 import { mountWorkbenchComposerCapabilities } from '../../src/workbench/composer-capabilities-ui';
 import { enhanceWorkbenchTimelineAndTooltips } from '../../src/workbench/model-switch-and-tooltip-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
@@ -716,9 +722,9 @@ function bootstrapWorkbench(): void {
     const urlPlatform = searchParams.get('platform');
     const platform =
       s?.activeTabGemini?.platform ??
-      (urlPlatform === 'aistudio' || urlPlatform === 'gemini' ? urlPlatform : undefined) ??
+      (isRegisteredPlatformId(urlPlatform) ? urlPlatform : undefined) ??
       s?.preferences?.preferredPlatform;
-    return platform === 'aistudio' ? 'aistudio' : 'gemini';
+    return normalizePlatformId(platform);
   };
 
   const applyState = (next: BridgeDashboardState) => {
@@ -729,6 +735,7 @@ function bootstrapWorkbench(): void {
     app.updateState(next);
     atSuggestUi.updateDashboardState(next);
     composerCapabilitiesUi.updateState(next);
+    platformSwitcherUi.syncState(next);
 
     const nextPlatform = resolveActiveModelPlatform(next);
     const nextTabId = next.activeTabGemini?.tabId ?? next.checkpoint?.binding.tabId ?? null;
@@ -738,7 +745,8 @@ function bootstrapWorkbench(): void {
     const isExternalConv = Boolean(next.activeTabGemini?.isExternalConversation);
 
     const platformChanged = nextPlatform !== lastModelPlatform;
-    const isReadOnlyPlatform = nextPlatform === 'aistudio';
+    const isReadOnlyPlatform = !getPlatformDescriptor(nextPlatform).capabilities
+      .supportsInteractiveModelPicker;
     if (!hasHydratedModelContext || platformChanged) {
       hasHydratedModelContext = true;
       lastModelPlatform = nextPlatform;
@@ -1106,9 +1114,9 @@ function bootstrapWorkbench(): void {
   };
 
   const rawPlatformParam = searchParams.get('platform');
-  const initialPlatform: WebModelPlatform =
-    rawPlatformParam === 'aistudio' ? 'aistudio' : 'gemini';
-  const initialReadOnlyModel = initialPlatform === 'aistudio';
+  const initialPlatform: WebModelPlatform = normalizePlatformId(rawPlatformParam);
+  const initialReadOnlyModel = !getPlatformDescriptor(initialPlatform).capabilities
+    .supportsInteractiveModelPicker;
 
   let lastModelRefreshTabId: number | null = null;
   let lastModelRefreshConvKey: string | null = null;
@@ -1139,7 +1147,7 @@ function bootstrapWorkbench(): void {
     source: 'user' | 'page' | 'restore' | 'baseline' = 'user',
   ): void => {
     const platform = resolveActiveModelPlatform();
-    if (platform === 'aistudio') return;
+    if (!getPlatformDescriptor(platform).capabilities.supportsInteractiveModelPicker) return;
     // 1) The conversation owns its model (independent of every other conversation).
     const activeConvKey = resolveActiveConversationKey() ?? lastModelRefreshConvKey;
     if (activeConvKey && !isLatestExternalConversation()) {
@@ -1178,7 +1186,8 @@ function bootstrapWorkbench(): void {
         const tabId = resolveActiveModelTabId();
         if (tabId === null) return null;
         const effectiveOpenMenu =
-          resolveActiveModelPlatform() === 'aistudio' || isLatestExternalConversation()
+          !getPlatformDescriptor(resolveActiveModelPlatform()).capabilities
+            .supportsInteractiveModelPicker || isLatestExternalConversation()
             ? false
             : openMenu;
         const resp = (await chrome.tabs
@@ -1191,7 +1200,11 @@ function bootstrapWorkbench(): void {
         return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
       },
       async selectModel(label, submenuParent) {
-        if (resolveActiveModelPlatform() === 'aistudio' || isLatestExternalConversation()) {
+        if (
+          !getPlatformDescriptor(resolveActiveModelPlatform()).capabilities
+            .supportsInteractiveModelPicker ||
+          isLatestExternalConversation()
+        ) {
           return null;
         }
         const tabId = resolveActiveModelTabId();
@@ -1206,7 +1219,11 @@ function bootstrapWorkbench(): void {
         return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
       },
       async applyModelSelection(selection) {
-        if (resolveActiveModelPlatform() === 'aistudio' || isLatestExternalConversation()) {
+        if (
+          !getPlatformDescriptor(resolveActiveModelPlatform()).capabilities
+            .supportsInteractiveModelPicker ||
+          isLatestExternalConversation()
+        ) {
           return null;
         }
         const tabId = resolveActiveModelTabId();
@@ -1247,7 +1264,7 @@ function bootstrapWorkbench(): void {
       },
       onOptionsCached(options) {
         const platform = resolveActiveModelPlatform();
-        if (platform === 'aistudio') return;
+        if (!getPlatformDescriptor(platform).capabilities.supportsInteractiveModelPicker) return;
         patchWorkbenchUiState({
           cachedModelOptionsByPlatform: {
             [platform]: options,
@@ -1360,6 +1377,21 @@ function bootstrapWorkbench(): void {
           totalIndexed: r.totalIndexed ?? 0,
           isMultiFolder: Boolean(r.isMultiFolder),
         };
+      },
+    },
+    document,
+  );
+
+  const platformSwitcherUi = mountWorkbenchPlatformSwitcherUi(
+    root,
+    {
+      isEmbedded: embedded,
+      async updatePreferences(patch) {
+        await sendScopedAction({
+          channel: 'gcb:ui-action',
+          action: 'updatePreferences',
+          patch,
+        });
       },
     },
     document,
@@ -1495,7 +1527,7 @@ function bootstrapWorkbench(): void {
 
   loadWorkbenchUiStateAsync((persistedUi) => {
     const platform = resolveActiveModelPlatform();
-    if (platform === 'aistudio') {
+    if (!getPlatformDescriptor(platform).capabilities.supportsInteractiveModelPicker) {
       modelPickerUi.setPersistedContext({
         readOnly: true,
         selection: null,
