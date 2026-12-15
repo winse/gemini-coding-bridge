@@ -19,8 +19,8 @@ const MAX_ENTRIES = 400;
 
 type Store = Record<string, PersistedModelSelection>;
 
-const memory: Store = {};
-let hydrated: Promise<void> | null = null;
+const memoryFallback: Store = {};
+let writeQueue: Promise<void> = Promise.resolve();
 
 function storageArea(): chrome.storage.StorageArea | null {
   try {
@@ -39,41 +39,41 @@ function keyOf(platform: WebModelPlatform, conversationKey: string): string {
   return `${platform}|${conversationKey.trim()}`;
 }
 
-function hydrate(): Promise<void> {
-  if (!hydrated) {
-    hydrated = (async () => {
-      const area = storageArea();
-      if (!area) return;
-      try {
-        const raw = (await area.get(STORAGE_KEY))?.[STORAGE_KEY] as Store | undefined;
-        if (!raw || typeof raw !== 'object') return;
-        for (const [k, v] of Object.entries(raw)) {
-          // Entries written during this session win over what was on disk.
-          if (!(k in memory) && v && typeof v.currentLabel === 'string') memory[k] = v;
-        }
-      } catch {
-        // best-effort
-      }
-    })();
-  }
-  return hydrated;
+function isValidSelection(v: unknown): v is PersistedModelSelection {
+  return Boolean(
+    v &&
+      typeof v === 'object' &&
+      typeof (v as PersistedModelSelection).currentLabel === 'string' &&
+      (v as PersistedModelSelection).currentLabel.trim().length > 0,
+  );
 }
 
-async function flush(): Promise<void> {
-  const keys = Object.keys(memory);
-  if (keys.length > MAX_ENTRIES) {
-    keys
-      .sort((a, b) => (memory[a]?.updatedAtMs ?? 0) - (memory[b]?.updatedAtMs ?? 0))
-      .slice(0, keys.length - MAX_ENTRIES)
-      .forEach((k) => delete memory[k]);
+function pruneStore(store: Store): void {
+  const keys = Object.keys(store);
+  if (keys.length <= MAX_ENTRIES) return;
+  keys
+    .sort((a, b) => (store[a]?.updatedAtMs ?? 0) - (store[b]?.updatedAtMs ?? 0))
+    .slice(0, keys.length - MAX_ENTRIES)
+    .forEach((k) => delete store[k]);
+}
+
+async function readStoreFromArea(area: chrome.storage.StorageArea): Promise<Store> {
+  const raw = (await area.get(STORAGE_KEY))?.[STORAGE_KEY] as Record<string, unknown> | undefined;
+  const out: Store = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (isValidSelection(v)) out[k] = v;
   }
-  const area = storageArea();
-  if (!area) return;
-  try {
-    await area.set({ [STORAGE_KEY]: { ...memory } });
-  } catch {
-    // best-effort
-  }
+  return out;
+}
+
+function enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = writeQueue.then(task, task);
+  writeQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
 }
 
 export async function getConversationModel(
@@ -81,8 +81,19 @@ export async function getConversationModel(
   conversationKey: string | null | undefined,
 ): Promise<PersistedModelSelection | undefined> {
   if (platform === 'aistudio' || isNewConversationKey(conversationKey)) return undefined;
-  await hydrate();
-  return memory[keyOf(platform, conversationKey!)];
+  const k = keyOf(platform, conversationKey!);
+  await writeQueue;
+  const area = storageArea();
+  if (!area) return memoryFallback[k];
+  try {
+    // Always read fresh from `chrome.storage.local`: Workbench tabs and the background service
+    // worker run in separate JS contexts, so a long-lived in-memory cache would serve stale models
+    // after the user switches models in Workbench and cause the background sender to revert them.
+    const store = await readStoreFromArea(area);
+    return store[k];
+  } catch {
+    return memoryFallback[k];
+  }
 }
 
 /** Returns true when a value was written. */
@@ -93,12 +104,34 @@ export async function setConversationModel(
   opts?: { onlyIfAbsent?: boolean },
 ): Promise<boolean> {
   if (platform === 'aistudio' || isNewConversationKey(conversationKey)) return false;
-  await hydrate();
   const k = keyOf(platform, conversationKey!);
-  if (opts?.onlyIfAbsent && memory[k]) return false;
-  memory[k] = selection;
-  await flush();
-  return true;
+  const nextSelection: PersistedModelSelection = { ...selection };
+  return enqueueWrite(async () => {
+    const area = storageArea();
+    if (!area) {
+      if (opts?.onlyIfAbsent && memoryFallback[k]) return false;
+      memoryFallback[k] = nextSelection;
+      pruneStore(memoryFallback);
+      return true;
+    }
+    try {
+      // Read-modify-write against live storage so concurrent updates from other tabs/contexts
+      // are never overwritten by a stale local snapshot.
+      const store = await readStoreFromArea(area);
+      if (opts?.onlyIfAbsent && store[k]) return false;
+      store[k] = nextSelection;
+      pruneStore(store);
+      memoryFallback[k] = nextSelection;
+      pruneStore(memoryFallback);
+      await area.set({ [STORAGE_KEY]: store });
+      return true;
+    } catch {
+      if (opts?.onlyIfAbsent && memoryFallback[k]) return false;
+      memoryFallback[k] = nextSelection;
+      pruneStore(memoryFallback);
+      return true;
+    }
+  });
 }
 
 /**
@@ -118,6 +151,6 @@ export async function resolveConversationModel(params: {
 
 /** Test helper. */
 export function __resetConversationModelsForTests(): void {
-  for (const k of Object.keys(memory)) delete memory[k];
-  hydrated = null;
+  for (const k of Object.keys(memoryFallback)) delete memoryFallback[k];
+  writeQueue = Promise.resolve();
 }

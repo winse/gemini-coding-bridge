@@ -24,7 +24,11 @@ import {
   filterStreamingGcbFence,
   stripRenderedGcbBlocks,
 } from '../../src/protocol/streaming-filter';
-import { BridgeDashboardState, InPageWorkbenchMode } from '../../src/runtime-messages';
+import {
+  BridgeDashboardState,
+  ComposerImageAttachment,
+  InPageWorkbenchMode,
+} from '../../src/runtime-messages';
 import {
   deriveTurnFeedback,
   isAutoSendingCheckpoint,
@@ -113,10 +117,12 @@ import {
 import {
   loadWorkbenchUiStateAsync,
   loadWorkbenchUiStateSync,
+  parsePersistedWorkbenchUiState,
   PersistedWorkbenchUiState,
   saveWorkbenchUiState,
   SidebarOrganizeMode,
   SidebarSortMode,
+  WORKBENCH_UI_STATE_STORAGE_KEY,
   WorkbenchRightTab,
 } from '../../src/workbench/workbench-state';
 
@@ -207,7 +213,7 @@ export interface WorkbenchController {
     newTitle: string;
     titleHint?: string;
     syncNative?: boolean;
-  }): Promise<{ syncedNative: boolean } | void>;
+  }): Promise<{ syncedNative: boolean; reason?: string } | void>;
   deleteSession?(params: {
     platform: WebModelPlatform;
     conversationKey: string;
@@ -226,8 +232,8 @@ export interface WorkbenchController {
     instruction: string,
   ): Promise<'subagent' | 'interrupted' | 'injected' | 'continued' | 'noop' | void>;
   enqueueFollowUp?(message: string): Promise<void>;
-  editQueuedFollowUp?(id: string, message: string): Promise<void>;
   deleteQueuedFollowUp?(id: string): Promise<void>;
+  restoreComposerImages?(images: ComposerImageAttachment[]): void;
   steerQueuedFollowUp?(
     id: string,
   ): Promise<'subagent' | 'interrupted' | 'injected' | 'continued' | 'noop' | void>;
@@ -463,6 +469,8 @@ export function mountWorkbenchApp(
   let showMcpAddForm = false;
   let draftText = '';
   let attachedImageCount = 0;
+  let voiceDictating = false;
+  let voiceHasInterim = false;
   let stickyBottom = true;
   let showScrollBtn = false;
   let lastStickySessionKey: string | null = null;
@@ -589,8 +597,6 @@ export function mountWorkbenchApp(
   let approvalPopoverEl: HTMLDivElement | null = null;
   let openQueueMenuId: string | null = null;
   let queueMenuPopoverEl: HTMLDivElement | null = null;
-  let editingQueueId: string | null = null;
-  let editingQueueDraft = '';
   let openSidebarMenu:
     | { kind: 'session'; compositeKey: string; confirmDelete?: boolean }
     | { kind: 'project'; projectKey: string; confirmDelete?: boolean; openSubmenu?: 'section' }
@@ -1363,6 +1369,9 @@ export function mountWorkbenchApp(
     customTitles = { ...customTitles, [item.compositeKey]: nextTitle };
     persistUiState({ saveVisibility: false });
     render();
+    const shouldSyncNative =
+      item.hasNativeEntry ||
+      (Boolean(item.conversationKey) && item.conversationKey !== 'conv:new');
     if (controller.renameSession) {
       void controller
         .renameSession({
@@ -1370,13 +1379,15 @@ export function mountWorkbenchApp(
           conversationKey: item.conversationKey,
           newTitle: nextTitle,
           titleHint: prevTitle,
-          syncNative: item.hasNativeEntry,
+          syncNative: shouldSyncNative,
         })
         .then((res) => {
           showToast(
             res?.syncedNative
               ? `已重命名为「${nextTitle}」（已同步原网页）。`
-              : `已重命名为「${nextTitle}」。`,
+              : res?.reason
+                ? `已重命名为「${nextTitle}」（仅本地生效：${res.reason}）。`
+                : `已重命名为「${nextTitle}」。`,
           );
         })
         .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
@@ -2819,6 +2830,23 @@ export function mountWorkbenchApp(
     pop.style.top = `${Math.round(top)}px`;
   }
 
+  function editQueuedItemInComposer(item: QueuedFollowUpMessage): void {
+    closeQueueMoreMenu();
+    draftText = draftText.trim() ? `${item.text}\n${draftText}` : item.text;
+    void controller
+      .deleteQueuedFollowUp?.(item.id)
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    render();
+    if (item.images && item.images.length > 0) {
+      controller.restoreComposerImages?.(item.images);
+    }
+    const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    }
+  }
+
   function renderQueueMoreMenu(item: QueuedFollowUpMessage, anchorBtn: HTMLButtonElement): void {
     if (queueMenuPopoverEl) {
       queueMenuPopoverEl.remove();
@@ -2852,31 +2880,7 @@ export function mountWorkbenchApp(
 
     menu.appendChild(
       mkItem('pencil', '编辑消息', 'wb-queued-menu-edit', () => {
-        editingQueueId = item.id;
-        editingQueueDraft = item.text;
-        render();
-        const editInput = root.querySelector<HTMLInputElement>(
-          '[data-testid="wb-queued-edit-input"]',
-        );
-        if (editInput) {
-          editInput.focus();
-          editInput.setSelectionRange(editInput.value.length, editInput.value.length);
-        }
-      }),
-    );
-
-    menu.appendChild(
-      mkItem('arrow-down', '移回输入框', 'wb-queued-menu-to-draft', () => {
-        draftText = draftText.trim() ? `${item.text}\n${draftText}` : item.text;
-        void controller
-          .deleteQueuedFollowUp?.(item.id)
-          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-        render();
-        const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
-        if (ta) {
-          ta.focus();
-          ta.setSelectionRange(ta.value.length, ta.value.length);
-        }
+        editQueuedItemInComposer(item);
       }),
     );
 
@@ -2910,7 +2914,7 @@ export function mountWorkbenchApp(
     const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
     const winH = window.innerHeight || document.documentElement?.clientHeight || 800;
     const menuW = menu.offsetWidth || 168;
-    const menuH = menu.offsetHeight || 116;
+    const menuH = menu.offsetHeight || 82;
     const left = Math.max(8, Math.min(r.right - menuW, winW - menuW - 8));
     const preferBelow = r.bottom + 6 + menuH <= winH - 8;
     const top = preferBelow ? r.bottom + 6 : Math.max(8, r.top - menuH - 6);
@@ -5508,10 +5512,21 @@ export function mountWorkbenchApp(
     } catch {
       leftPaneSignature = null;
     }
+    const activeRenameInput =
+      renamingSessionKey !== null
+        ? leftPane.querySelector<HTMLInputElement>('[data-testid="wb-sidebar-rename-input"]')
+        : null;
+    const preserveActiveRenameInput = Boolean(
+      !layoutFreshlyMounted &&
+        leftEffectivelyOpen &&
+        activeRenameInput &&
+        activeRenameInput.dataset.sessionKey === renamingSessionKey,
+    );
     const shouldRebuildLeftPane =
-      layoutFreshlyMounted ||
-      leftPaneSignature === null ||
-      leftPaneSignature !== lastLeftPaneSignature;
+      !preserveActiveRenameInput &&
+      (layoutFreshlyMounted ||
+        leftPaneSignature === null ||
+        leftPaneSignature !== lastLeftPaneSignature);
     let rebuiltSessList: HTMLElement | null = null;
     let prevSessScrollTop = 0;
 
@@ -5608,12 +5623,15 @@ export function mountWorkbenchApp(
         const input = el('input', 'wb-sidebar-rename-input') as HTMLInputElement;
         input.type = 'text';
         input.dataset.testid = 'wb-sidebar-rename-input';
+        input.dataset.sessionKey = item.compositeKey;
         input.value = renamingSessionDraft;
         input.setAttribute('aria-label', '重命名会话');
         let finished = false;
+        let imeComposing = false;
         const finishCommit = () => {
           if (finished) return;
           finished = true;
+          renamingSessionDraft = input.value;
           commitInlineSessionRename(item);
         };
         const finishCancel = () => {
@@ -5623,11 +5641,18 @@ export function mountWorkbenchApp(
           renamingSessionDraft = '';
           render();
         };
+        input.addEventListener('compositionstart', () => {
+          imeComposing = true;
+        });
+        input.addEventListener('compositionend', () => {
+          imeComposing = false;
+          renamingSessionDraft = input.value;
+        });
         input.addEventListener('input', () => {
           renamingSessionDraft = input.value;
         });
         input.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' && !e.isComposing) {
+          if (e.key === 'Enter' && !e.isComposing && !imeComposing && e.keyCode !== 229) {
             e.preventDefault();
             finishCommit();
           } else if (e.key === 'Escape') {
@@ -8372,10 +8397,6 @@ export function mountWorkbenchApp(
     const followUpBehavior: FollowUpBehavior = state?.preferences.followUpBehavior ?? 'queue';
     const currentApprovalPolicy: ApprovalPolicy = state?.preferences.approvalPolicy ?? 'ask';
     const followUpQueue = cp?.followUpQueue ?? [];
-    if (editingQueueId && !followUpQueue.some((q) => q.id === editingQueueId)) {
-      editingQueueId = null;
-      editingQueueDraft = '';
-    }
     const currentMode: PermissionMode = optimisticMode ?? state?.preferences.mode ?? 'edit';
     const selectedWsIdForContinue =
       state?.preferences.selectedWorkspaceId ?? state?.workspaces[0]?.workspaceId ?? null;
@@ -8400,9 +8421,8 @@ export function mountWorkbenchApp(
       hasPendingFileLock: Boolean(cp?.pendingFileLock),
       currentPlatformShort,
       composerIntroPlaceholderUsed,
-      editingQueueId,
       openQueueMenuId,
-      queue: followUpQueue.map((q) => [q.id, q.text]),
+      queue: followUpQueue.map((q) => [q.id, q.text, q.images?.length ?? 0]),
     });
     const shouldRebuildComposer =
       layoutFreshlyMounted ||
@@ -8422,154 +8442,90 @@ export function mountWorkbenchApp(
         row.dataset.testid = 'wb-queued-msg-item';
         row.dataset.queueId = qItem.id;
 
-        if (editingQueueId === qItem.id) {
-          const editIcon = el('span', 'wb-queue-item-icon');
-          editIcon.appendChild(createWorkbenchIcon('pencil', 'wb-svg-icon'));
-          const editInput = el('input', 'wb-queue-edit-input') as HTMLInputElement;
-          editInput.type = 'text';
-          editInput.dataset.testid = 'wb-queued-edit-input';
-          editInput.value = editingQueueDraft;
-          editInput.setAttribute('aria-label', '编辑排队消息');
+        const iconWrap = el('span', 'wb-queue-item-icon');
+        iconWrap.appendChild(createWorkbenchIcon('list-return', 'wb-svg-icon'));
 
-          const commitEdit = () => {
-            const nextText = editingQueueDraft.trim();
-            if (!nextText) {
-              editingQueueId = null;
-              editingQueueDraft = '';
-              render();
-              return;
-            }
-            const targetId = qItem.id;
-            editingQueueId = null;
-            editingQueueDraft = '';
-            void controller
-              .editQueuedFollowUp?.(targetId, nextText)
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-            render();
-          };
-          const cancelEdit = () => {
-            editingQueueId = null;
-            editingQueueDraft = '';
-            render();
-          };
+        const textSpan = el(
+          'span',
+          'wb-queue-item-text',
+          qItem.images && qItem.images.length > 0
+            ? `[图片×${qItem.images.length}] ${qItem.text}`
+            : qItem.text,
+        );
+        textSpan.title = `${qItem.text}（双击编辑）`;
+        textSpan.addEventListener('dblclick', () => {
+          editQueuedItemInComposer(qItem);
+        });
 
-          editInput.addEventListener('input', () => {
-            editingQueueDraft = editInput.value;
-          });
-          editInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && !e.isComposing) {
-              e.preventDefault();
-              commitEdit();
-            } else if (e.key === 'Escape') {
-              e.preventDefault();
-              cancelEdit();
-            }
-          });
+        const actions = el('div', 'wb-queue-item-actions');
 
-          const editActions = el('div', 'wb-queue-item-actions');
-          const saveBtn = el('button', 'wb-queue-edit-btn primary', '保存') as HTMLButtonElement;
-          saveBtn.type = 'button';
-          saveBtn.dataset.testid = 'wb-queued-edit-save';
-          saveBtn.addEventListener('click', commitEdit);
-          const cancelBtn = el('button', 'wb-queue-edit-btn', '取消') as HTMLButtonElement;
-          cancelBtn.type = 'button';
-          cancelBtn.dataset.testid = 'wb-queued-edit-cancel';
-          cancelBtn.addEventListener('click', cancelEdit);
-          editActions.append(saveBtn, cancelBtn);
-          row.append(editIcon, editInput, editActions);
-        } else {
-          const iconWrap = el('span', 'wb-queue-item-icon');
-          iconWrap.appendChild(createWorkbenchIcon('list-return', 'wb-svg-icon'));
+        const steerBtn = el('button', 'wb-queue-steer-btn') as HTMLButtonElement;
+        steerBtn.type = 'button';
+        steerBtn.dataset.testid = 'wb-queued-msg-steer';
+        steerBtn.title = isActiveRun
+          ? '立即插队发送此消息（中断当前等待或优先注入）'
+          : '立即发送此排队消息';
+        steerBtn.append(
+          createWorkbenchIcon('corner-down-right', 'wb-svg-icon'),
+          el('span', undefined, isActiveRun ? '插队' : '发送'),
+        );
+        steerBtn.addEventListener('click', () => {
+          closeQueueMoreMenu();
+          void controller
+            .steerQueuedFollowUp?.(qItem.id)
+            .then((outcome) => {
+              if (outcome === 'interrupted') {
+                showToast('已中断当前生成并插队发送该消息。');
+              } else if (outcome === 'continued') {
+                showToast('已发送该排队消息。');
+              } else if (outcome === 'injected') {
+                showToast('已转为插队指令，将在最近轮次边界优先注入。');
+              }
+            })
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
 
-          const textSpan = el(
-            'span',
-            'wb-queue-item-text',
-            qItem.images && qItem.images.length > 0
-              ? `[图片×${qItem.images.length}] ${qItem.text}`
-              : qItem.text,
-          );
-          textSpan.title = `${qItem.text}（双击编辑）`;
-          textSpan.addEventListener('dblclick', () => {
+        const delBtn = el('button', 'wb-queue-icon-btn') as HTMLButtonElement;
+        delBtn.type = 'button';
+        delBtn.dataset.testid = 'wb-queued-msg-delete';
+        delBtn.title = '删除排队消息';
+        delBtn.setAttribute('aria-label', '删除排队消息');
+        delBtn.appendChild(createWorkbenchIcon('trash', 'wb-svg-icon'));
+        delBtn.addEventListener('click', () => {
+          if (openQueueMenuId === qItem.id) closeQueueMoreMenu();
+          void controller
+            .deleteQueuedFollowUp?.(qItem.id)
+            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        });
+
+        const moreBtn = el(
+          'button',
+          `wb-queue-icon-btn wb-queue-more-btn ${openQueueMenuId === qItem.id ? 'active' : ''}`.trim(),
+        ) as HTMLButtonElement;
+        moreBtn.type = 'button';
+        moreBtn.dataset.testid = 'wb-queued-msg-more';
+        moreBtn.dataset.queueId = qItem.id;
+        moreBtn.title = '更多操作';
+        moreBtn.setAttribute('aria-label', '更多操作');
+        moreBtn.setAttribute('aria-haspopup', 'menu');
+        moreBtn.setAttribute('aria-expanded', String(openQueueMenuId === qItem.id));
+        moreBtn.appendChild(createWorkbenchIcon('more-horizontal', 'wb-svg-icon'));
+        moreBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (openQueueMenuId === qItem.id && queueMenuPopoverEl) {
             closeQueueMoreMenu();
-            editingQueueId = qItem.id;
-            editingQueueDraft = qItem.text;
-            render();
-            const editInput = root.querySelector<HTMLInputElement>(
-              '[data-testid="wb-queued-edit-input"]',
-            );
-            editInput?.focus();
-          });
+          } else {
+            closeModePopover();
+            closeApprovalPopover();
+            closeHandoffPopover();
+            closeSidebarMenu();
+            openQueueMenuId = qItem.id;
+            renderQueueMoreMenu(qItem, moreBtn);
+          }
+        });
 
-          const actions = el('div', 'wb-queue-item-actions');
-
-          const steerBtn = el('button', 'wb-queue-steer-btn') as HTMLButtonElement;
-          steerBtn.type = 'button';
-          steerBtn.dataset.testid = 'wb-queued-msg-steer';
-          steerBtn.title = isActiveRun
-            ? '立即插队发送此消息（中断当前等待或优先注入）'
-            : '立即发送此排队消息';
-          steerBtn.append(
-            createWorkbenchIcon('corner-down-right', 'wb-svg-icon'),
-            el('span', undefined, isActiveRun ? '插队' : '发送'),
-          );
-          steerBtn.addEventListener('click', () => {
-            closeQueueMoreMenu();
-            void controller
-              .steerQueuedFollowUp?.(qItem.id)
-              .then((outcome) => {
-                if (outcome === 'interrupted') {
-                  showToast('已中断当前生成并插队发送该消息。');
-                } else if (outcome === 'continued') {
-                  showToast('已发送该排队消息。');
-                } else if (outcome === 'injected') {
-                  showToast('已转为插队指令，将在最近轮次边界优先注入。');
-                }
-              })
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-          });
-
-          const delBtn = el('button', 'wb-queue-icon-btn') as HTMLButtonElement;
-          delBtn.type = 'button';
-          delBtn.dataset.testid = 'wb-queued-msg-delete';
-          delBtn.title = '删除排队消息';
-          delBtn.setAttribute('aria-label', '删除排队消息');
-          delBtn.appendChild(createWorkbenchIcon('trash', 'wb-svg-icon'));
-          delBtn.addEventListener('click', () => {
-            if (openQueueMenuId === qItem.id) closeQueueMoreMenu();
-            void controller
-              .deleteQueuedFollowUp?.(qItem.id)
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-          });
-
-          const moreBtn = el(
-            'button',
-            `wb-queue-icon-btn wb-queue-more-btn ${openQueueMenuId === qItem.id ? 'active' : ''}`.trim(),
-          ) as HTMLButtonElement;
-          moreBtn.type = 'button';
-          moreBtn.dataset.testid = 'wb-queued-msg-more';
-          moreBtn.dataset.queueId = qItem.id;
-          moreBtn.title = '更多操作';
-          moreBtn.setAttribute('aria-label', '更多操作');
-          moreBtn.setAttribute('aria-haspopup', 'menu');
-          moreBtn.setAttribute('aria-expanded', String(openQueueMenuId === qItem.id));
-          moreBtn.appendChild(createWorkbenchIcon('more-horizontal', 'wb-svg-icon'));
-          moreBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            if (openQueueMenuId === qItem.id && queueMenuPopoverEl) {
-              closeQueueMoreMenu();
-            } else {
-              closeModePopover();
-              closeApprovalPopover();
-              closeHandoffPopover();
-              closeSidebarMenu();
-              openQueueMenuId = qItem.id;
-              renderQueueMoreMenu(qItem, moreBtn);
-            }
-          });
-
-          actions.append(steerBtn, delBtn, moreBtn);
-          row.append(iconWrap, textSpan, actions);
-        }
+        actions.append(steerBtn, delBtn, moreBtn);
+        row.append(iconWrap, textSpan, actions);
         dock.appendChild(row);
       }
       nextCompChildren.push(dock);
@@ -8605,6 +8561,12 @@ export function mountWorkbenchApp(
     comp.addEventListener('gcb:composer-images-change', (e) => {
       const count = (e as CustomEvent<{ count?: number }>).detail?.count;
       attachedImageCount = typeof count === 'number' ? Math.max(0, count) : 0;
+      syncComposerActionBtn();
+    });
+    comp.addEventListener('gcb:composer-voice-change', (e) => {
+      const detail = (e as CustomEvent<{ dictating?: boolean; hasInterim?: boolean }>).detail;
+      voiceDictating = Boolean(detail?.dictating);
+      voiceHasInterim = Boolean(detail?.hasInterim);
       syncComposerActionBtn();
     });
     textarea.addEventListener('keydown', (e) => {
@@ -8704,18 +8666,31 @@ export function mountWorkbenchApp(
     const submitBtn = el('button', 'wb-btn wb-btn-primary wb-composer-action-btn') as HTMLButtonElement;
     submitBtn.type = 'button';
     submitBtn.dataset.testid = 'wb-composer-submit';
+    let currentActionIcon: 'send' | 'stop' | null = null;
+    function setActionIcon(kind: 'send' | 'stop'): void {
+      if (currentActionIcon === kind) return;
+      currentActionIcon = kind;
+      submitBtn.replaceChildren(
+        createWorkbenchIcon(
+          kind === 'stop' ? 'stop-square' : 'arrow-up',
+          'wb-svg-icon wb-composer-action-icon',
+        ),
+      );
+    }
     function syncComposerActionBtn(): void {
-      const hasInput = draftText.trim().length > 0 || attachedImageCount > 0;
+      const hasInput = draftText.trim().length > 0 || attachedImageCount > 0 || voiceHasInterim;
       const pendingCls = submitBtn.classList.contains('gcb-ux-pending') ? ' gcb-ux-pending' : '';
-      if (isActiveRun && !hasInput) {
-        submitBtn.className = `wb-btn wb-btn-danger wb-composer-action-btn${pendingCls}`;
-        submitBtn.textContent = '停止';
+      if (isActiveRun && !hasInput && !voiceDictating) {
+        submitBtn.hidden = false;
+        submitBtn.className = `wb-btn wb-btn-danger wb-composer-action-btn is-stop${pendingCls}`;
+        setActionIcon('stop');
         submitBtn.title = '停止当前任务';
         submitBtn.setAttribute('aria-label', '停止当前任务');
         submitBtn.dataset.composerAction = 'stop';
       } else if (isActiveRun) {
-        submitBtn.className = `wb-btn wb-btn-primary wb-composer-action-btn${pendingCls}`;
-        submitBtn.textContent = '发送 →';
+        submitBtn.hidden = false;
+        submitBtn.className = `wb-btn wb-btn-primary wb-composer-action-btn is-send${pendingCls}`;
+        setActionIcon('send');
         submitBtn.title =
           followUpBehavior === 'queue'
             ? '发送（按首选项加入排队，当前任务完成后自动发送；Ctrl+Enter 直接插队）'
@@ -8729,9 +8704,11 @@ export function mountWorkbenchApp(
         const isExternalIdle = Boolean(
           !isContinuableThread && state?.activeTabGemini?.isExternalConversation,
         );
-        const idleLabel = isContinuableThread ? '继续对话 →' : '发送任务 →';
-        submitBtn.className = `wb-btn wb-btn-primary wb-composer-action-btn${pendingCls}`;
-        submitBtn.textContent = idleLabel;
+        const idleLabel = isContinuableThread ? '继续对话' : '发送任务';
+        const shouldHide = !hasInput && !voiceDictating;
+        submitBtn.hidden = shouldHide;
+        submitBtn.className = `wb-btn wb-btn-primary wb-composer-action-btn is-send${shouldHide ? ' is-hidden' : ''}${pendingCls}`;
+        setActionIcon('send');
         submitBtn.title = isContinuableThread
           ? '继续当前对话（Enter）'
           : isExternalIdle
@@ -9461,6 +9438,74 @@ export function mountWorkbenchApp(
     }
     render();
   });
+
+  if (
+    typeof chrome !== 'undefined' &&
+    typeof chrome.storage?.onChanged?.addListener === 'function'
+  ) {
+    const onUiStorageChanged = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ): void => {
+      if (wasConnected && !root.isConnected) {
+        try {
+          chrome.storage.onChanged.removeListener(onUiStorageChanged);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (areaName !== 'local' || !(WORKBENCH_UI_STATE_STORAGE_KEY in changes)) return;
+      const nextRaw = changes[WORKBENCH_UI_STATE_STORAGE_KEY]?.newValue;
+      if (!nextRaw) return;
+      const parsed = parsePersistedWorkbenchUiState(nextRaw);
+      let changed = false;
+      if (parsed.customTitles) {
+        const prevSig = JSON.stringify(customTitles);
+        const nextSig = JSON.stringify(parsed.customTitles);
+        if (prevSig !== nextSig) {
+          customTitles = { ...parsed.customTitles };
+          persistedUi = { ...persistedUi, customTitles: { ...customTitles } };
+          changed = true;
+        }
+      }
+      if (parsed.pinnedOverrides) {
+        const prevSig = JSON.stringify(pinnedOverrides);
+        const nextSig = JSON.stringify(parsed.pinnedOverrides);
+        if (prevSig !== nextSig) {
+          pinnedOverrides = { ...parsed.pinnedOverrides };
+          persistedUi = { ...persistedUi, pinnedOverrides: { ...pinnedOverrides } };
+          changed = true;
+        }
+      }
+      if (parsed.unreadOverrides) {
+        const prevSig = JSON.stringify(unreadOverrides);
+        const nextSig = JSON.stringify(parsed.unreadOverrides);
+        if (prevSig !== nextSig) {
+          unreadOverrides = { ...parsed.unreadOverrides };
+          persistedUi = { ...persistedUi, unreadOverrides: { ...unreadOverrides } };
+          changed = true;
+        }
+      }
+      if (parsed.archivedSessions) {
+        const prevArr = Array.from(archivedSessions).sort();
+        const nextArr = [...parsed.archivedSessions].sort();
+        if (JSON.stringify(prevArr) !== JSON.stringify(nextArr)) {
+          archivedSessions = new Set(parsed.archivedSessions);
+          persistedUi = { ...persistedUi, archivedSessions: [...parsed.archivedSessions] };
+          changed = true;
+        }
+      }
+      if (changed) {
+        render();
+      }
+    };
+    try {
+      chrome.storage.onChanged.addListener(onUiStorageChanged);
+    } catch {
+      // Ignore invalidated extension context
+    }
+  }
 
   // Restore remembered per-mode side-pane visibility when entering split/full embedded mode;
   // fall back to clean chat-only split ONLY when the user has never saved a split layout preference.

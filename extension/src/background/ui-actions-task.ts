@@ -291,17 +291,27 @@ export async function handleTaskLifecycleUiAction(
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: targetPlatform,
                   });
+                  const isolatedCp = newSlot.runtime.getCheckpoint();
+                  const isolatedStartSel = prefs.selectedModelByPlatform?.[targetPlatform];
+                  if (isolatedStartSel && isolatedCp?.binding.conversationKey) {
+                    await setConversationModel(
+                      targetPlatform,
+                      isolatedCp.binding.conversationKey,
+                      isolatedStartSel,
+                      { onlyIfAbsent: true },
+                    );
+                  }
                   if (
-                    initializeCheckpointStartAndModel(newSlot.runtime.getCheckpoint(), {
+                    initializeCheckpointStartAndModel(isolatedCp, {
                       modelLabel: resolveEffectiveActionModelLabel(
                         targetPlatform,
                         msg.modelLabel,
-                        prefs.selectedModelByPlatform?.[targetPlatform],
+                        isolatedStartSel,
                       ),
                     })
                   ) {
                     await store
-                      .saveCheckpoint(newSlot.runtime.getCheckpoint()!, { preserveUpdatedAt: true })
+                      .saveCheckpoint(isolatedCp!, { preserveUpdatedAt: true })
                       .catch(() => undefined);
                   }
                   env.recentSessionsDirty = true;
@@ -372,8 +382,17 @@ export async function handleTaskLifecycleUiAction(
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: targetPlatform,
                   });
+                  const startedCp = slot.runtime.getCheckpoint();
+                  if (startModelSel && startedCp?.binding.conversationKey) {
+                    await setConversationModel(
+                      targetPlatform,
+                      startedCp.binding.conversationKey,
+                      startModelSel,
+                      { onlyIfAbsent: true },
+                    );
+                  }
                   if (
-                    initializeCheckpointStartAndModel(slot.runtime.getCheckpoint(), {
+                    initializeCheckpointStartAndModel(startedCp, {
                       modelLabel: resolveEffectiveActionModelLabel(
                         targetPlatform,
                         msg.modelLabel,
@@ -382,7 +401,7 @@ export async function handleTaskLifecycleUiAction(
                     })
                   ) {
                     await store
-                      .saveCheckpoint(slot.runtime.getCheckpoint()!, { preserveUpdatedAt: true })
+                      .saveCheckpoint(startedCp!, { preserveUpdatedAt: true })
                       .catch(() => undefined);
                   }
                 }
@@ -512,7 +531,7 @@ export async function handleTaskLifecycleUiAction(
                 if (!target) {
                   throw new Error('当前无历史会话可编辑，请直接在底部输入框发送新任务');
                 }
-                if (msg.modelSelection && target.platform !== 'aistudio') {
+                if (msg.modelChanged && msg.modelSelection && target.platform !== 'aistudio') {
                   prefs = await savePreferences({
                     selectedModelByPlatform: {
                       ...(prefs.selectedModelByPlatform ?? {}),
@@ -640,7 +659,14 @@ export async function handleTaskLifecycleUiAction(
                       throw new Error(imgResp.error ?? '图片上传到新建对话失败');
                     }
                   }
+                  const prevSessionId = slot.runtime.getCheckpoint()?.sessionId;
                   await slot.runtime.resetSession();
+                  if (
+                    prevSessionId &&
+                    sessionManager.getFallbackLatestCheckpoint()?.sessionId === prevSessionId
+                  ) {
+                    sessionManager.clearFallbackLatestCheckpoint();
+                  }
                   const startAccount = await resolveTabAccount(target.tabId).catch(() => null);
                   await slot.runtime.startTask({
                     tabId: target.tabId,
@@ -654,8 +680,17 @@ export async function handleTaskLifecycleUiAction(
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: target.platform,
                   });
+                  const rerunCp = slot.runtime.getCheckpoint();
+                  if (effectiveDesiredModel && rerunCp?.binding.conversationKey) {
+                    await setConversationModel(
+                      target.platform,
+                      rerunCp.binding.conversationKey,
+                      effectiveDesiredModel,
+                      { onlyIfAbsent: true },
+                    );
+                  }
                   if (
-                    initializeCheckpointStartAndModel(slot.runtime.getCheckpoint(), {
+                    initializeCheckpointStartAndModel(rerunCp, {
                       modelLabel: resolveEffectiveActionModelLabel(
                         target.platform,
                         undefined,
@@ -664,7 +699,7 @@ export async function handleTaskLifecycleUiAction(
                     })
                   ) {
                     await store
-                      .saveCheckpoint(slot.runtime.getCheckpoint()!, { preserveUpdatedAt: true })
+                      .saveCheckpoint(rerunCp!, { preserveUpdatedAt: true })
                       .catch(() => undefined);
                   }
                   env.recentSessionsDirty = true;
@@ -864,7 +899,14 @@ export async function handleTaskLifecycleUiAction(
                     slot.selectedWorkspaceId = null;
                     slot.selectedProjectId = null;
                   }
+                  const prevSessionId = slot.runtime.getCheckpoint()?.sessionId;
                   await slot.runtime.resetSession();
+                  if (
+                    prevSessionId &&
+                    sessionManager.getFallbackLatestCheckpoint()?.sessionId === prevSessionId
+                  ) {
+                    sessionManager.clearFallbackLatestCheckpoint();
+                  }
                 } else {
                   sessionManager.clearFallbackLatestCheckpoint();
                   await store.clearLatestPointer().catch(() => undefined);

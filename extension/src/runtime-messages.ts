@@ -86,7 +86,7 @@ export interface ComposerImageAttachment {
   mimeType: string;
   dataUrl: string;
   sizeBytes?: number;
-  kind?: 'image' | 'document' | 'code';
+  kind?: 'image' | 'document' | 'code' | 'audio' | 'video' | 'archive';
   uploadFileName?: string;
   sourcePath?: string;
 }
@@ -177,7 +177,7 @@ export type BackgroundToContentMessage =
       removedImageNames?: string[];
       imagesModified?: boolean;
     }
-  | { channel: 'gcb:content-cmd'; cmd: 'getComposerTools' }
+  | { channel: 'gcb:content-cmd'; cmd: 'getComposerTools'; openMenu?: boolean }
   | { channel: 'gcb:content-cmd'; cmd: 'toggleComposerTool'; toolIdOrLabel: string }
   | { channel: 'gcb:content-cmd'; cmd: 'clearComposerDraft' }
   | { channel: 'gcb:content-cmd'; cmd: 'getSidebarConversations' }

@@ -18,7 +18,9 @@ export type WorkbenchIconName =
   | 'layers'
   | 'copy'
   | 'check'
+  | 'arrow-up'
   | 'arrow-down'
+  | 'stop-square'
   | 'alert-triangle'
   | 'info'
   | 'lightbulb'
@@ -112,7 +114,7 @@ type LinearIconName = Exclude<WorkbenchIconName, BlueprintIconName>;
 
 type SvgPrimitive =
   | { tag: 'path'; d: string; fill?: string; stroke?: string; strokeWidth?: string }
-  | { tag: 'rect'; x: string; y: string; width: string; height: string; rx?: string }
+  | { tag: 'rect'; x: string; y: string; width: string; height: string; rx?: string; fill?: string; stroke?: string }
   | { tag: 'circle'; cx: string; cy: string; r: string; fill?: string }
   | { tag: 'line'; x1: string; y1: string; x2: string; y2: string };
 
@@ -168,9 +170,16 @@ const ICON_SHAPES: Record<LinearIconName, readonly SvgPrimitive[]> = {
     { tag: 'path', d: 'M10.4 5.6V4.2A1.2 1.2 0 0 0 9.2 3H4.2A1.2 1.2 0 0 0 3 4.2v5a1.2 1.2 0 0 0 1.2 1.2h1.4' },
   ],
   check: [{ tag: 'path', d: 'M3.4 8.3l3.1 3.1 6.1-6.5' }],
+  'arrow-up': [
+    { tag: 'path', d: 'M8 12.6V3.5', strokeWidth: '1.8' },
+    { tag: 'path', d: 'M4.3 7L8 3.3 11.7 7', strokeWidth: '1.8' },
+  ],
   'arrow-down': [
     { tag: 'path', d: 'M8 3.2v9.2' },
     { tag: 'path', d: 'M4.4 9.1L8 12.7l3.6-3.6' },
+  ],
+  'stop-square': [
+    { tag: 'rect', x: '4.4', y: '4.4', width: '7.2', height: '7.2', rx: '1.5', fill: 'currentColor', stroke: 'none' },
   ],
   'alert-triangle': [
     { tag: 'path', d: 'M7.15 2.7a1 1 0 0 1 1.7 0l5.1 8.9a1 1 0 0 1-.85 1.5H2.9a1 1 0 0 1-.85-1.5l5.1-8.9z' },
@@ -432,6 +441,8 @@ export function createWorkbenchIcon(name: WorkbenchIconName, className = 'wb-svg
       node.setAttribute('width', shape.width);
       node.setAttribute('height', shape.height);
       if (shape.rx) node.setAttribute('rx', shape.rx);
+      if (shape.fill) node.setAttribute('fill', shape.fill);
+      if (shape.stroke) node.setAttribute('stroke', shape.stroke);
     } else if (shape.tag === 'circle') {
       node.setAttribute('cx', shape.cx);
       node.setAttribute('cy', shape.cy);

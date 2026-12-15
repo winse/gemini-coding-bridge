@@ -36,6 +36,7 @@ import {
   buildProtocolReminderPrompt,
   buildRefusalSafeRecoveryPrompt,
   buildSubagentTaskPrompt,
+  buildTurnProtocolFooter,
   isAnyModelCapabilityRefusal,
   isLikelyModelRefusal,
   isRefusalPauseReason,
@@ -74,6 +75,7 @@ import {
   isExternalNonWorkbenchCheckpoint,
   mergeConversationCheckpoints,
   reconcileCheckpointWithDomTranscript,
+  repairLeakedDomUserMessages,
 } from '../storage/history-sync';
 import {
   ApprovalPolicy,
@@ -426,6 +428,32 @@ export function isUnsentGcbDraftForRound(
   return matchesGcbOutboundIdentity(draft, identity);
 }
 
+function resolveRecoveredOutboundPayload(cp: TaskCheckpoint, snapDraft: string): string {
+  const saved = cp.lastSubmittedOutboundText;
+  if (
+    saved &&
+    isUnsentGcbDraftForRound(saved, {
+      sessionId: cp.sessionId,
+      requestId: cp.requestId,
+      round: cp.round,
+    })
+  ) {
+    return saved;
+  }
+  return snapDraft;
+}
+
+function cleanUserIntentPartText(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+  const classified = classifyDomUserTurn(trimmed);
+  if (classified.isInternalGcbEnvelope) return '';
+  if (classified.hasGcbWrapper && classified.extractedUserPrompt) {
+    return classified.extractedUserPrompt.trim();
+  }
+  return trimmed;
+}
+
 const PURE_CONTINUATION_CUE_RE =
   /^(?:请)?(?:继续|继续吧|继续执行|继续读取|继续检查|继续修改|继续推进|接着来|接着做|往下走|下一步|go\s+on|continue|please\s+continue|keep\s+going|proceed|next)[。.！!~～]*$/i;
 
@@ -515,7 +543,7 @@ function extractSubstantiveUserGoalFromMessages(
     if (!m || m.role !== 'user') continue;
     const text = m.parts
       .filter((p): p is { kind: 'text'; text: string } => p.kind === 'text')
-      .map((p) => p.text.trim())
+      .map((p) => cleanUserIntentPartText(p.text))
       .filter(Boolean)
       .join('\n')
       .trim();
@@ -548,7 +576,7 @@ export function buildCheckpointHandoffPrompt(cp: TaskCheckpoint): string {
     `当前进度摘要（已执行 ${cp.round} 轮）：${cleanSummary}`,
     `已修改文件：${modifiedList}`,
     `当前测试状态：${cp.testStatus}`,
-    '请基于上述进度继续完成剩余开发与验证工作，避免重复已完成步骤。',
+    '请基于上述进度继续完成剩余开发与验证工作，避免重复已完成步骤；每轮可见回复末尾请附带唯一完整闭合的 ```gcb JSON 代码块（calls / ask / done）。',
   ].join('\n');
 }
 
@@ -969,6 +997,10 @@ export class AgentRuntime {
   async recover(): Promise<TaskCheckpoint | null> {
     const saved = await this.store.loadLatestCheckpoint();
     if (!saved || isExternalNonWorkbenchCheckpoint(saved)) return null;
+    const repairedMessages = repairLeakedDomUserMessages(saved.messages ?? []);
+    if (repairedMessages.changed) {
+      saved.messages = repairedMessages.messages;
+    }
     this.current = saved;
     this.normalizeCheckpointRoundLimit(this.current);
     this.current.sendingOutbound = false;
@@ -990,6 +1022,9 @@ export class AgentRuntime {
     }
 
     if (saved.state === 'COMPLETED' || saved.state === 'IDLE') {
+      if (repairedMessages.changed) {
+        await this.store.saveCheckpoint(this.current).catch(() => undefined);
+      }
       this.emit();
       return this.current;
     }
@@ -1319,7 +1354,12 @@ export class AgentRuntime {
       `[主代理追加指令 · 请在当前上下文基础上继续执行]`,
       followUpPrompt.trim(),
       '',
-      `请继续使用 GCB/1 的 \`\`\`gcb 代码块输出本轮操作或 done 结论，回显标识：v=1, session="${cp.sessionId}", request="${nextReq}", round=${nextRound}`,
+      buildTurnProtocolFooter({
+        session: cp.sessionId,
+        request: nextReq,
+        round: nextRound,
+        label: '本轮标识',
+      }),
     ].join('\n');
     const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
     cp.state = 'SEND_RESULT';
@@ -1591,8 +1631,12 @@ export class AgentRuntime {
         '[用户追问 · 请在当前会话上下文基础上继续]',
         trimmed,
         '',
-        `[本轮标识] v=1 | session="${cp.sessionId}" | request="${nextReq}" | round=${nextRound}`,
-        '请继续在同一条回复末尾输出唯一 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识；切勿仅输出纯文本行动预告而不附带代码块。',
+        buildTurnProtocolFooter({
+          session: cp.sessionId,
+          request: nextReq,
+          round: nextRound,
+          label: '本轮标识',
+        }),
       ].join('\n');
     }
     if (lockContextNote && cp.pendingOutboundText) {
@@ -2010,8 +2054,12 @@ export class AgentRuntime {
           '[用户追问 · 请在当前会话上下文基础上继续]',
           trimmedNew,
           '',
-          `[本轮标识] v=1 | session="${cp.sessionId}" | request="${targetReq}" | round=${targetRound}`,
-          '请继续在回复末尾输出一个独立完整的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识。',
+          buildTurnProtocolFooter({
+            session: cp.sessionId,
+            request: targetReq,
+            round: targetRound,
+            label: '本轮标识',
+          }),
         ].join('\n');
       }
 
@@ -3824,7 +3872,8 @@ export class AgentRuntime {
     ) {
       const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
       const willAutoSend = cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
-      cp.pendingOutboundText = snap.draft;
+      const recoveredPayload = resolveRecoveredOutboundPayload(cp, snap.draft);
+      cp.pendingOutboundText = recoveredPayload;
       cp.pendingNextRound = cp.round;
       cp.pendingNextRequestId = cp.requestId;
       cp.state = 'SEND_RESULT';
@@ -3843,7 +3892,9 @@ export class AgentRuntime {
       );
       await this.persistAndEmit();
       if (willAutoSend) {
-        await this.confirmAndSendPending();
+        await this.confirmAndSendPending(
+          !isSamePayloadText(snap.draft, recoveredPayload) ? { replaceDraft: true } : undefined,
+        );
       }
       return;
     }
@@ -3978,6 +4029,10 @@ export class AgentRuntime {
       this.current.lastSubmittedOutboundText = null;
       this.current.sendingOutbound = false;
       this.current.timeoutPaused = false;
+      this.current.aiQuestion = null;
+      this.current.driftPaused = false;
+      this.current.platformBlockedPaused = false;
+      this.current.routeMismatchPaused = false;
       this.current.aiTimeoutNextRetryAtMs = null;
       this.streamRetryTracker.reset();
       this.current.state = 'PAUSED';
@@ -4325,7 +4380,7 @@ export class AgentRuntime {
               ]
                 .filter(Boolean)
                 .join('\n')
-            : '请基于最新指令在同一条回复末尾输出唯一 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识；切勿仅输出纯文本行动预告而不附带代码块。';
+            : '请基于最新指令在同一条可见回复末尾立即输出唯一 1 个完整闭合的 ```gcb JSON 代码块（type="calls" | "ask" | "done"）并严格回显本轮标识（v=1、session、request、整数 round）；思考过程不会被解析，切勿仅输出纯文本行动预告或空回复而不附带代码块。';
 
         this.lastCompletedTurnMissedEnvelope = false;
         cp.refusalPaused = false;
@@ -4488,7 +4543,13 @@ export class AgentRuntime {
     this.clearAiTimer();
     this.needsHostRebind = true;
     if (!this.current) return;
-    if (this.current.state === 'COMPLETED' || this.current.state === 'IDLE') return;
+    if (
+      this.current.state === 'COMPLETED' ||
+      this.current.state === 'FAILED' ||
+      this.current.state === 'IDLE'
+    ) {
+      return;
+    }
 
     let hadInFlight = false;
     for (const op of this.current.operations) {
@@ -4514,7 +4575,12 @@ export class AgentRuntime {
         return;
       }
 
-      if (cp.state === 'COMPLETED' || cp.state === 'IDLE' || cp.state === 'STOPPING') {
+      if (
+        cp.state === 'COMPLETED' ||
+        cp.state === 'FAILED' ||
+        cp.state === 'IDLE' ||
+        cp.state === 'STOPPING'
+      ) {
         return;
       }
 
@@ -5021,7 +5087,13 @@ export class AgentRuntime {
           steerBlock,
           mailBlock ? `[后台异步作业/子代理完成事件通知]\n${mailBlock}` : '[后台等待已唤醒]',
           '',
-          `请基于上述最新完成结果继续输出 GCB/1 的 \`\`\`gcb 代码块，回显标识：v=1, session="${cp.sessionId}", request="${nextReq}", round=${nextRound}`,
+          buildTurnProtocolFooter({
+            session: cp.sessionId,
+            request: nextReq,
+            round: nextRound,
+            label: '本轮标识',
+            hint: '请基于上述最新完成结果，在同一条可见回复末尾立即输出唯一 1 个完整闭合的 ```gcb JSON 代码块（type="calls" | "ask" | "done"）并严格回显上述标识（v=1、session、request、整数 round）；思考过程不会被解析，切勿仅输出纯文本或空回复。',
+          }),
         ]
           .filter(Boolean)
           .join('\n');
@@ -5284,8 +5356,12 @@ export class AgentRuntime {
           '[用户在执行中补充的新指令，请优先遵循并继续处理]',
           pendingSteers.map((s) => `- ${s}`).join('\n'),
           '',
-          `[本轮标识] v=1 | session="${cp.sessionId}" | request="${nextReq}" | round=${nextRound}`,
-          '请继续在回复末尾输出一个独立完整的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识。',
+          buildTurnProtocolFooter({
+            session: cp.sessionId,
+            request: nextReq,
+            round: nextRound,
+            label: '本轮标识',
+          }),
         ].join('\n');
         const willAutoSend = cp.autoSend && this.uiPanelConnected;
         cp.state = 'SEND_RESULT';
@@ -7500,7 +7576,7 @@ export class AgentRuntime {
         this.pollCandidateHits = 0;
         this.unsentDraftPollHits += 1;
         if (this.unsentDraftPollHits >= 2) {
-          cp.pendingOutboundText = snap.draft;
+          cp.pendingOutboundText = resolveRecoveredOutboundPayload(cp, snap.draft);
           cp.pendingNextRound = cp.round;
           cp.pendingNextRequestId = cp.requestId;
           this.appendLog(
@@ -7549,8 +7625,10 @@ export class AgentRuntime {
 
       const sig = this.computeTurnSignature(snap);
       const pollSig = `${sig}|th=${snap.thinkingTextLength ?? 0}|gcb=${snap.gcbCodeBlocks.length}`;
+      const hasEnvelopeSignal =
+        snap.gcbCodeBlocks.length > 0 || this.hasMatchingGcbEnvelope(snap, cp);
       const requiredPollHits =
-        cp.platform === 'aistudio' && snap.gcbCodeBlocks.length === 0
+        !hasEnvelopeSignal && (cp.platform === 'aistudio' || !snap.hasResponseActions)
           ? isSnapshotVisiblyEmpty(snap)
             ? 4
             : 3
@@ -7804,7 +7882,7 @@ export class AgentRuntime {
             round: cp.round,
           })
         ) {
-          cp.pendingOutboundText = snap.draft;
+          cp.pendingOutboundText = resolveRecoveredOutboundPayload(cp, snap.draft);
           cp.pendingNextRound = cp.round;
           cp.pendingNextRequestId = cp.requestId;
         }
@@ -7963,12 +8041,17 @@ export class AgentRuntime {
     const trySendPayload = async (
       payload: string,
       successTag: string,
+      replaceDraft = false,
     ): Promise<string | null> => {
       try {
-        const receipt = await this.adapter.send(payload, {
-          documentId: cp.binding.documentId,
-          conversationKey: cp.binding.conversationKey,
-        });
+        const receipt = await this.adapter.send(
+          payload,
+          {
+            documentId: cp.binding.documentId,
+            conversationKey: cp.binding.conversationKey,
+          },
+          replaceDraft ? { replaceDraft: true } : undefined,
+        );
         if (!isEpochStillActive()) return 'halted';
         if (receipt.ok) {
           cp.waitBaselineCount = receipt.assistantBaselineCount;
@@ -8029,7 +8112,12 @@ export class AgentRuntime {
         })
       ) {
         if (canAutoSubmit) {
-          const sentTag = await trySendPayload(snap.draft, 'resent-draft');
+          const recoveredPayload = resolveRecoveredOutboundPayload(cp, snap.draft);
+          const sentTag = await trySendPayload(
+            recoveredPayload,
+            'resent-draft',
+            !isSamePayloadText(snap.draft, recoveredPayload),
+          );
           if (sentTag) return sentTag;
         }
         return 'relisten';
@@ -8202,7 +8290,8 @@ export class AgentRuntime {
             trailingSteers.unshift(part.text.trim());
           }
         } else if (part.kind === 'text' && part.text.trim()) {
-          const text = part.text.trim();
+          const text = cleanUserIntentPartText(part.text);
+          if (!text) continue;
           if (!fallbackTask) {
             fallbackTask = text;
           }

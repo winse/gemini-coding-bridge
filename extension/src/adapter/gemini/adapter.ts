@@ -42,6 +42,8 @@ export interface DomGeminiAdapterOptions {
   documentId?: string;
   debounceMs?: number;
   stabilityCheckMs?: number;
+  /** Extra stability wait when a Gemini turn has prose without a complete `gcb` block yet. */
+  noEnvelopeGraceMs?: number;
   cloudStabilityCheckMs?: number;
   truncatedFenceGraceMs?: number;
   emptyReplyGraceMs?: number;
@@ -56,6 +58,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
   private readonly documentId: string;
   private readonly debounceMs: number;
   private readonly stabilityCheckMs: number;
+  private readonly noEnvelopeGraceMs: number;
   private readonly cloudStabilityCheckMs: number;
   private readonly truncatedFenceGraceMs: number;
   private readonly emptyReplyGraceMs: number;
@@ -75,6 +78,9 @@ export class DomGeminiAdapter implements PlatformAdapter {
       opts.documentId ?? `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     this.debounceMs = opts.debounceMs ?? 60;
     this.stabilityCheckMs = opts.stabilityCheckMs ?? 180;
+    this.noEnvelopeGraceMs =
+      opts.noEnvelopeGraceMs ??
+      (opts.stabilityCheckMs !== undefined ? Math.max(opts.stabilityCheckMs * 3, 60) : 1800);
     this.cloudStabilityCheckMs =
       opts.cloudStabilityCheckMs ?? Math.max(450, (opts.stabilityCheckMs ?? 180) * 3);
     this.truncatedFenceGraceMs = opts.truncatedFenceGraceMs ?? 2400;
@@ -274,7 +280,9 @@ export class DomGeminiAdapter implements PlatformAdapter {
         return;
       }
 
-      const isUnclosedFence = hasUnclosedGcbFence(snap.text) && snap.gcbCodeBlocks.length === 0;
+      const isStreamingGcb =
+        (hasUnclosedGcbFence(snap.text) || Boolean(snap.streamingGcbBlock)) &&
+        snap.gcbCodeBlocks.length === 0;
       const isEmptyVisibleReply = isSnapshotVisiblyEmpty(snap);
 
       const hasStreamingSignal =
@@ -285,8 +293,8 @@ export class DomGeminiAdapter implements PlatformAdapter {
       if (
         (hasNewReply || Boolean(snap.pendingAssistantTurn && snap.thinkingStatus)) &&
         hasStreamingSignal &&
-        (snap.generating || isUnclosedFence) &&
-        (!isEmptyVisibleReply || snap.generating)
+        (snap.generating || isStreamingGcb) &&
+        (!isEmptyVisibleReply || snap.generating || isStreamingGcb)
       ) {
         listener({ type: 'turn_streaming', snapshot: snap });
       }
@@ -312,6 +320,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
       candidateText = snap.text;
       const candidateDisplayProse = snap.displayProse;
       const candidateGcbCount = snap.gcbCodeBlocks.length;
+      const candidateThinkingLen = snap.thinkingTextLength ?? 0;
       if (stabilityTimer) {
         clearTimeout(stabilityTimer);
       }
@@ -319,24 +328,29 @@ export class DomGeminiAdapter implements PlatformAdapter {
       const hasClosedSingleFenceInText =
         snap.gcbCodeBlocks.length === 0 &&
         /```gcb\s*\n[\s\S]*?\}\s*\n```/.test(snap.text);
+      const hasCompleteGcb = snap.gcbCodeBlocks.length > 0 || hasClosedSingleFenceInText;
       const isFastPathClosedGcb =
-        !isUnclosedFence &&
+        !isStreamingGcb &&
         !isEmptyVisibleReply &&
         !this.sawCloudActivityInCurrentTurn &&
         ((snap.gcbCodeBlocks.length === 1 && snap.gcbCodeBlocks[0]!.trim().endsWith('}')) ||
           hasClosedSingleFenceInText);
 
-      const effectiveWaitMs = isUnclosedFence
+      const effectiveWaitMs = isStreamingGcb
         ? this.truncatedFenceGraceMs
         : isEmptyVisibleReply
-          ? snap.hasResponseActions
+          ? snap.hasResponseActions && candidateThinkingLen === 0
             ? this.emptyReplyGraceMs
             : Math.round(this.emptyReplyGraceMs * 2.5)
           : this.sawCloudActivityInCurrentTurn
             ? this.cloudStabilityCheckMs
             : isFastPathClosedGcb
               ? Math.min(this.stabilityCheckMs, 40)
-              : this.stabilityCheckMs;
+              : !hasCompleteGcb
+                ? snap.hasResponseActions && candidateThinkingLen === 0
+                  ? Math.max(this.stabilityCheckMs, Math.min(this.noEnvelopeGraceMs, 450))
+                  : this.noEnvelopeGraceMs
+                : this.stabilityCheckMs;
 
       stabilityTimer = setTimeout(() => {
         const recheck = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
@@ -361,6 +375,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
           recheck.text === candidateText &&
           recheck.displayProse === candidateDisplayProse &&
           recheck.gcbCodeBlocks.length === candidateGcbCount &&
+          (recheck.thinkingTextLength ?? 0) === candidateThinkingLen &&
           sameOrUpgradedConv
         ) {
           const confirmedSig = `${recheck.conversationKey}|${recheck.assistantTurnCount}|${recheck.assistantMessageKey}|${recheck.text}`;

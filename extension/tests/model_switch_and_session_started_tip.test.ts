@@ -19,7 +19,10 @@ import {
 } from '../src/storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 import { DEFAULT_PREFERENCES } from '../src/storage/preferences';
-import { mountWorkbenchModelPicker } from '../src/workbench/model-picker-ui';
+import {
+  buildPersistedSelectionFromModelLabel,
+  mountWorkbenchModelPicker,
+} from '../src/workbench/model-picker-ui';
 import {
   buildSidebarTreeModel,
   formatSessionStartedLabel,
@@ -655,6 +658,311 @@ describe('1. Inline Timeline Model-Switch Notice ("── 模型已从 X 更改�
     expect(segs[0]?.completed).toBe(true);
     expect(segs[0]?.trailingMessages).toHaveLength(1);
     expect(segs[0]?.trailingMessages[0]?.id).toBe('ms1');
+
+    picker.dispose();
+    root.remove();
+  });
+
+  it('prevents stale restores, in-flight refresh races, and silent host rejections from reverting a switched model', async () => {
+    const root = document.createElement('div');
+    const compRight = document.createElement('div');
+    compRight.className = 'wb-composer-right';
+    root.appendChild(compRight);
+    document.body.appendChild(root);
+
+    const options: ModelPickerOptionInfo[] = [
+      { label: 'Code and complex work', description: '4 Carbon', selected: true },
+      { label: 'Deeper analysis', description: '4 Neon', selected: false },
+      { label: 'High', description: 'Extra thorough', submenuParent: 'Thinking level', selected: true },
+    ];
+
+    let resolveSlowFetch: ((v: { currentLabel: string; options: ModelPickerOptionInfo[] }) => void) | null =
+      null;
+    const fetchModelPicker = vi.fn(
+      () =>
+        new Promise<{ currentLabel: string; options: ModelPickerOptionInfo[] }>((resolve) => {
+          resolveSlowFetch = resolve;
+        }),
+    );
+    const applyModelSelection = vi.fn(async () => ({
+      currentLabel: 'Neon High',
+      options: options.map((o) =>
+        o.submenuParent ? o : { ...o, selected: o.label === 'Deeper analysis' },
+      ),
+      applied: true,
+    }));
+    const onSelectionChanged = vi.fn();
+    const onModelSwitched = vi.fn();
+
+    // 1. Boot with initialRestoreOnSync: false on an existing conversation whose page is already Neon High
+    const picker1 = mountWorkbenchModelPicker(
+      root,
+      {
+        fetchModelPicker: vi.fn(async () => ({
+          currentLabel: 'Neon High',
+          options: options.map((o) =>
+            o.submenuParent ? o : { ...o, selected: o.label === 'Deeper analysis' },
+          ),
+        })),
+        selectModel: vi.fn(async () => null),
+        applyModelSelection,
+        onSelectionChanged,
+        onModelSwitched,
+      },
+      document,
+      {
+        initialSelection: {
+          currentLabel: 'Carbon High',
+          primaryLabel: 'Code and complex work',
+          submenuParent: 'Thinking level',
+          submenuLabel: 'High',
+          updatedAtMs: 1,
+        },
+        initialRestoreOnSync: false,
+        initialOptions: options,
+      },
+    );
+
+    picker1.setPersistedContext({ readOnly: false, selection: null, restoreOnNextSync: false });
+    picker1.refreshNow({ restoreSaved: false });
+    await vi.waitFor(() => {
+      expect(picker1.getCurrentDisplayLabel()).toBe('Neon High');
+    });
+    expect(applyModelSelection).not.toHaveBeenCalled();
+    expect(onSelectionChanged).toHaveBeenCalledWith(
+      expect.objectContaining({ currentLabel: 'Neon High' }),
+      'baseline',
+    );
+    picker1.dispose();
+    compRight.innerHTML = '';
+
+    // 2. Stale in-flight refreshNow must NOT overwrite a user's newer model switch
+    onSelectionChanged.mockClear();
+    onModelSwitched.mockClear();
+    let silentReject = false;
+    const selectModel = vi.fn(async () => ({
+      currentLabel: silentReject ? 'Carbon High' : 'Neon High',
+      options: options.map((o) =>
+        o.submenuParent
+          ? o
+          : { ...o, selected: o.label === (silentReject ? 'Code and complex work' : 'Deeper analysis') },
+      ),
+      applied: true,
+    }));
+    const picker2 = mountWorkbenchModelPicker(
+      root,
+      {
+        fetchModelPicker,
+        selectModel,
+        applyModelSelection,
+        onSelectionChanged,
+        onModelSwitched,
+      },
+      document,
+      {
+        initialSelection: {
+          currentLabel: 'Carbon High',
+          primaryLabel: 'Code and complex work',
+          submenuParent: 'Thinking level',
+          submenuLabel: 'High',
+          updatedAtMs: 1,
+        },
+        initialRestoreOnSync: false,
+        initialOptions: options,
+      },
+    );
+    picker2.setTaskRunning(false, 'gemini:1:conv:race');
+    picker2.refreshNow({ restoreSaved: false });
+    expect(resolveSlowFetch).not.toBeNull();
+
+    // User switches to Neon High before the earlier refreshNow finishes
+    const btn2 = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]')!;
+    btn2.click();
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="wb-composer-model-option"]').length).toBe(2);
+    });
+    Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'))
+      .find((el) => el.textContent?.includes('4 Neon'))!
+      .click();
+    await vi.waitFor(() => {
+      expect(selectModel).toHaveBeenCalledTimes(1);
+    });
+
+    // Now the stale refreshNow resolves with Carbon High -> must be ignored!
+    resolveSlowFetch!({ currentLabel: 'Carbon High', options });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(picker2.getCurrentDisplayLabel()).toBe('Neon High');
+    expect(picker2.getDesiredSelection()?.currentLabel).toBe('Neon High');
+
+    // 3. Switching context clears needsInitialRestore and records incoming snapshot as baseline, not page
+    picker2.setPersistedContext({
+      readOnly: false,
+      selection: {
+        currentLabel: 'Carbon High',
+        primaryLabel: 'Code and complex work',
+        submenuParent: 'Thinking level',
+        submenuLabel: 'High',
+      },
+      restoreOnNextSync: true,
+    });
+    onSelectionChanged.mockClear();
+    onModelSwitched.mockClear();
+    picker2.setTaskRunning(false, 'gemini:2:conv:other');
+    picker2.updateSnapshot({
+      currentLabel: 'Neon High',
+      options: options.map((o) =>
+        o.submenuParent ? o : { ...o, selected: o.label === 'Deeper analysis' },
+      ),
+    });
+    expect(applyModelSelection).not.toHaveBeenCalled();
+    expect(onModelSwitched).not.toHaveBeenCalled();
+    expect(onSelectionChanged).toHaveBeenCalledWith(
+      expect.objectContaining({ currentLabel: 'Neon High' }),
+      'baseline',
+    );
+    picker2.dispose();
+    compRight.innerHTML = '';
+
+    // 4. Silent mid-run host rejection (applied: true but page stayed on previous model) queues pending instead of reverting
+    silentReject = true;
+    applyModelSelection.mockClear();
+    const picker3 = mountWorkbenchModelPicker(
+      root,
+      {
+        fetchModelPicker: vi.fn(async () => ({ currentLabel: 'Carbon High', options })),
+        selectModel,
+        applyModelSelection,
+        onSelectionChanged,
+      },
+      document,
+      {
+        initialSelection: {
+          currentLabel: 'Carbon High',
+          primaryLabel: 'Code and complex work',
+          submenuParent: 'Thinking level',
+          submenuLabel: 'High',
+        },
+        initialRestoreOnSync: false,
+        initialOptions: options,
+      },
+    );
+    picker3.setTaskRunning(true, 'gemini:1:conv:midrun');
+    const btn3 = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]')!;
+    btn3.click();
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="wb-composer-model-option"]').length).toBe(2);
+    });
+    Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'))
+      .find((el) => el.textContent?.includes('4 Neon'))!
+      .click();
+    await vi.waitFor(() => {
+      expect(btn3.classList.contains('has-pending-model')).toBe(true);
+    });
+    expect(picker3.getCurrentDisplayLabel()).toBe('Neon High');
+    expect(picker3.getDesiredSelection()?.currentLabel).toBe('Neon High');
+
+    picker3.flushPendingSelection();
+    await vi.waitFor(() => {
+      expect(applyModelSelection).toHaveBeenCalledWith(
+        expect.objectContaining({ currentLabel: 'Neon High', primaryLabel: 'Deeper analysis' }),
+      );
+      expect(btn3.classList.contains('has-pending-model')).toBe(false);
+    });
+
+    picker3.dispose();
+    root.remove();
+  });
+
+  it('reconstructs persisted selection from checkpoint activeModelLabel and resets conv:new restore when switching to an existing conversation', async () => {
+    const options: ModelPickerOptionInfo[] = [
+      { label: 'Auto', description: 'Adapts to your needs', selected: false },
+      { label: 'Deeper analysis', description: '4 Neon', selected: false },
+      { label: 'Code and complex work', description: '4 Carbon', selected: false },
+      { label: 'Low', description: 'Fast and efficient', submenuParent: 'Thinking level', selected: false },
+      { label: 'High', description: 'Extra thorough', submenuParent: 'Thinking level', selected: false },
+    ];
+
+    expect(buildPersistedSelectionFromModelLabel('Neon High', options)).toEqual(
+      expect.objectContaining({
+        currentLabel: 'Neon High',
+        primaryLabel: 'Deeper analysis',
+        submenuParent: 'Thinking level',
+        submenuLabel: 'High',
+      }),
+    );
+    expect(buildPersistedSelectionFromModelLabel('Auto', options)).toEqual(
+      expect.objectContaining({
+        currentLabel: 'Auto',
+        primaryLabel: 'Auto',
+      }),
+    );
+    expect(buildPersistedSelectionFromModelLabel('Auto', options)?.submenuLabel).toBeUndefined();
+
+    const root = document.createElement('div');
+    const compRight = document.createElement('div');
+    compRight.className = 'wb-composer-right';
+    root.appendChild(compRight);
+    document.body.appendChild(root);
+
+    const applyModelSelection = vi.fn(async (sel: { currentLabel: string }) => ({
+      currentLabel: sel.currentLabel,
+      options,
+      applied: true,
+    }));
+    const onSelectionChanged = vi.fn();
+    const picker = mountWorkbenchModelPicker(
+      root,
+      {
+        fetchModelPicker: vi.fn(async () => ({ currentLabel: 'Neon High', options })),
+        selectModel: vi.fn(async () => null),
+        applyModelSelection,
+        onSelectionChanged,
+      },
+      document,
+      {
+        initialSelection: null,
+        initialRestoreOnSync: false,
+        initialOptions: options,
+      },
+    );
+
+    // 1. Start on blank conv:new with global model = Neon High
+    picker.setTaskRunning(false, 'gemini:1:conv:new');
+    picker.setPersistedContext({
+      readOnly: false,
+      selection: {
+        currentLabel: 'Neon High',
+        primaryLabel: 'Deeper analysis',
+        submenuParent: 'Thinking level',
+        submenuLabel: 'High',
+      },
+      restoreOnNextSync: true,
+    });
+    expect(picker.getCurrentDisplayLabel()).toBe('Neon High');
+
+    // 2. Click existing conversation conv:existing in sidebar on the same tab (isRouteUpgrade: false!)
+    // Must clear conv:new's pending restore and apply conv:existing's own Carbon High model.
+    picker.setTaskRunning(false, 'gemini:1:conv:existing', { isRouteUpgrade: false });
+    const ownedCarbon = buildPersistedSelectionFromModelLabel('Carbon High', options)!;
+    picker.setPersistedContext({
+      readOnly: false,
+      selection: ownedCarbon,
+      restoreOnNextSync: true,
+    });
+    picker.refreshNow({ restoreSaved: true });
+
+    await vi.waitFor(() => {
+      expect(applyModelSelection).toHaveBeenCalledWith(
+        expect.objectContaining({
+          currentLabel: 'Carbon High',
+          primaryLabel: 'Code and complex work',
+          submenuParent: 'Thinking level',
+          submenuLabel: 'High',
+        }),
+      );
+    });
+    expect(picker.getCurrentDisplayLabel()).toBe('Carbon High');
 
     picker.dispose();
     root.remove();

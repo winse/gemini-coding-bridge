@@ -241,8 +241,8 @@ function makeUiController(): WorkbenchController {
     enqueueSteering: vi.fn(async () => undefined),
     steerNow: vi.fn(async () => 'interrupted' as const),
     enqueueFollowUp: vi.fn(async () => undefined),
-    editQueuedFollowUp: vi.fn(async () => undefined),
     deleteQueuedFollowUp: vi.fn(async () => undefined),
+    restoreComposerImages: vi.fn(),
     steerQueuedFollowUp: vi.fn(async () => 'interrupted' as const),
     confirmSend: vi.fn(async () => undefined),
     decideApproval: vi.fn(async () => undefined),
@@ -1666,16 +1666,22 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     rt.dispose();
   });
 
-  it('renders Codex-style docked queue tray with Steer, Delete, more menu (Edit / Move to draft / Turn off queueing) and Ctrl+Enter inversion', () => {
+  it('renders Codex-style docked queue tray with Steer, Delete, more menu (Edit in composer / Turn off queueing) and Ctrl+Enter inversion', () => {
     document.body.innerHTML = '';
     const root = document.createElement('div');
     document.body.appendChild(root);
     const controller = makeUiController();
     const wb = mountWorkbenchApp(root, controller);
 
+    const queuedAttachment = {
+      id: 'att-1',
+      name: 'diagram.png',
+      mimeType: 'image/png',
+      dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    };
     const state = makeDashboardState();
     state.checkpoint!.followUpQueue = [
-      { id: 'fq-1', text: '继续', createdAtMs: Date.now() },
+      { id: 'fq-1', text: '继续', createdAtMs: Date.now(), images: [queuedAttachment] },
     ];
     wb.updateState(state);
 
@@ -1692,18 +1698,31 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     root.querySelector<HTMLButtonElement>('[data-testid="wb-queued-msg-delete"]')!.click();
     expect(controller.deleteQueuedFollowUp).toHaveBeenCalledWith('fq-1');
 
-    // `...` menu -> Edit message -> Save
+    // `...` menu has only Edit message (moves into full composer) and Turn off queueing — no inline edit or separate Move-to-draft
     root.querySelector<HTMLButtonElement>('[data-testid="wb-queued-msg-more"]')!.click();
     const moreMenu = document.querySelector('[data-testid="wb-queued-more-menu"]')!;
     expect(moreMenu).not.toBeNull();
-    moreMenu.querySelector<HTMLButtonElement>('[data-testid="wb-queued-menu-edit"]')!.click();
+    expect(moreMenu.querySelectorAll('[role="menuitem"]')).toHaveLength(2);
+    expect(moreMenu.querySelector('[data-testid="wb-queued-menu-to-draft"]')).toBeNull();
+    const editMenuItem = moreMenu.querySelector<HTMLButtonElement>('[data-testid="wb-queued-menu-edit"]')!;
+    expect(editMenuItem.textContent).toContain('编辑消息');
 
-    const editInput = root.querySelector<HTMLInputElement>('[data-testid="wb-queued-edit-input"]')!;
-    expect(editInput.value).toBe('继续');
-    editInput.value = '继续并运行构建';
-    editInput.dispatchEvent(new Event('input'));
-    root.querySelector<HTMLButtonElement>('[data-testid="wb-queued-edit-save"]')!.click();
-    expect(controller.editQueuedFollowUp).toHaveBeenCalledWith('fq-1', '继续并运行构建');
+    // Clicking Edit message moves text & attachments into the main composer without rendering any inline edit input
+    editMenuItem.click();
+    expect(root.querySelector('[data-testid="wb-queued-edit-input"]')).toBeNull();
+    const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]')!;
+    expect(ta.value).toBe('继续');
+    expect(controller.deleteQueuedFollowUp).toHaveBeenCalledWith('fq-1');
+    expect(controller.restoreComposerImages).toHaveBeenCalledWith([queuedAttachment]);
+
+    // Double-clicking the queued item text also edits via the main composer (no inline edit)
+    ta.value = '';
+    ta.dispatchEvent(new Event('input'));
+    root.querySelector<HTMLElement>('.wb-queue-item-text')!.dispatchEvent(
+      new MouseEvent('dblclick', { bubbles: true }),
+    );
+    expect(root.querySelector('[data-testid="wb-queued-edit-input"]')).toBeNull();
+    expect(ta.value).toBe('继续');
 
     // `...` menu -> Turn off queueing -> switches followUpBehavior to `steer`
     root.querySelector<HTMLButtonElement>('[data-testid="wb-queued-msg-more"]')!.click();
@@ -1711,12 +1730,6 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
       .querySelector<HTMLButtonElement>('[data-testid="wb-queued-menu-toggle-queue"]')!
       .click();
     expect(controller.updatePreferences).toHaveBeenCalledWith({ followUpBehavior: 'steer' });
-
-    // `...` menu -> Move back to composer draft
-    root.querySelector<HTMLButtonElement>('[data-testid="wb-queued-msg-more"]')!.click();
-    document.querySelector<HTMLButtonElement>('[data-testid="wb-queued-menu-to-draft"]')!.click();
-    const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]')!;
-    expect(ta.value).toBe('继续');
 
     // Default followUpBehavior='queue': Enter -> enqueueFollowUp, Ctrl+Enter -> steerNow
     ta.value = '排队消息A';
@@ -1768,7 +1781,9 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     expect(root.querySelector('[data-testid="wb-composer-queue-btn"]')).toBeNull();
 
     const actionBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
-    expect(actionBtn.textContent).toBe('停止');
+    expect(actionBtn.hidden).toBe(false);
+    expect(actionBtn.getAttribute('aria-label')).toBe('停止当前任务');
+    expect(actionBtn.querySelector('svg')).not.toBeNull();
     expect(actionBtn.classList.contains('wb-btn-danger')).toBe(true);
     expect(actionBtn.dataset.composerAction).toBe('stop');
 
@@ -1776,7 +1791,7 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]')!;
     ta.value = '   \n\t  ';
     ta.dispatchEvent(new Event('input'));
-    expect(actionBtn.textContent).toBe('停止');
+    expect(actionBtn.getAttribute('aria-label')).toBe('停止当前任务');
     expect(actionBtn.dataset.composerAction).toBe('stop');
 
     // Clicking Stop invokes controller.stop() only
@@ -1785,18 +1800,19 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     expect(controller.enqueueFollowUp).not.toHaveBeenCalled();
     expect(controller.steerNow).not.toHaveBeenCalled();
 
-    // 2. Typing content switches the SAME button in-place to Send (`发送 →`)
+    // 2. Typing content switches the SAME button in-place to circular Send (`↑`)
     ta.value = '按偏好排队发送';
     ta.dispatchEvent(new Event('input'));
     expect(root.querySelector('[data-testid="wb-composer-submit"]')).toBe(actionBtn);
-    expect(actionBtn.textContent).toBe('发送 →');
+    expect(actionBtn.hidden).toBe(false);
+    expect(actionBtn.getAttribute('aria-label')).toBe('发送（加入排队）');
     expect(actionBtn.classList.contains('wb-btn-primary')).toBe(true);
     expect(actionBtn.dataset.composerAction).toBe('submit');
 
     // Clearing input flips it right back to Stop
     ta.value = '';
     ta.dispatchEvent(new Event('input'));
-    expect(actionBtn.textContent).toBe('停止');
+    expect(actionBtn.getAttribute('aria-label')).toBe('停止当前任务');
     expect(actionBtn.dataset.composerAction).toBe('stop');
 
     // 3. With followUpBehavior='queue', clicking Send enqueues; double-click mid-flight must NOT stop
@@ -1813,15 +1829,15 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     resolveQueue!();
     await vi.waitFor(() => {
       const resetBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
-      expect(resetBtn.textContent).toBe('停止');
+      expect(resetBtn.getAttribute('aria-label')).toBe('停止当前任务');
       expect(resetBtn.dataset.composerAction).toBe('stop');
     });
 
-    // 4. Moving a queued item back into draft switches button to Send
+    // 4. Editing a queued item moves it back into the main composer and switches button to Send
     root.querySelector<HTMLButtonElement>('[data-testid="wb-queued-msg-more"]')!.click();
-    document.querySelector<HTMLButtonElement>('[data-testid="wb-queued-menu-to-draft"]')!.click();
-    expect(root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!.textContent).toBe(
-      '发送 →',
+    document.querySelector<HTMLButtonElement>('[data-testid="wb-queued-menu-edit"]')!.click();
+    expect(root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!.dataset.composerAction).toBe(
+      'submit',
     );
 
     // 5. With followUpBehavior='steer', still a single Send button, clicking triggers steerNow
@@ -1831,24 +1847,24 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     expect(root.querySelector('.wb-composer-right')!.querySelectorAll('button')).toHaveLength(1);
     expect(root.querySelector('[data-testid="wb-composer-queue-btn"]')).toBeNull();
     const steerActionBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
-    expect(steerActionBtn.textContent).toBe('发送 →');
+    expect(steerActionBtn.getAttribute('aria-label')).toBe('发送（直接插队）');
+    expect(steerActionBtn.dataset.composerAction).toBe('submit');
     steerActionBtn.click();
     await vi.waitFor(() => {
       expect(controller.steerNow).toHaveBeenCalledWith('移回草稿测试');
     });
-    expect(root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!.textContent).toBe(
-      '停止',
+    expect(root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!.dataset.composerAction).toBe(
+      'stop',
     );
 
     // 6. Image-only attachment during active run switches button to Send, removal reverts to Stop
     const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' });
     await imgHandle.addFiles([pngFile]);
     const imgActionBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
-    expect(imgActionBtn.textContent).toBe('发送 →');
+    expect(imgActionBtn.hidden).toBe(false);
     expect(imgActionBtn.dataset.composerAction).toBe('submit');
 
     root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-img-remove"]')!.click();
-    expect(imgActionBtn.textContent).toBe('停止');
     expect(imgActionBtn.dataset.composerAction).toBe('stop');
 
     await imgHandle.addFiles([pngFile]);

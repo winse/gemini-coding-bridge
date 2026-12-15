@@ -7,6 +7,7 @@ import {
   extractUserTurnBlockText,
   isStandaloneGcbResultsJson,
   isStandaloneGcbV1Json,
+  isThinkingOnlyPlaceholderText,
   measureAssistantThoughtsLength,
   normalizeCodeBlockText,
 } from '../common/display';
@@ -20,6 +21,7 @@ import {
   queryAllOrdered,
   queryFirstVisible,
 } from '../common/dom';
+import { readComposerInputText } from '../common/payload';
 import { ConversationSnapshot, ConversationTranscript, DomTranscriptTurn } from '../common/types';
 import { GEMINI_SELECTORS } from './selectors';
 
@@ -179,7 +181,12 @@ export function readConversationTranscript(
         GEMINI_SELECTORS.gcbCodeBlocks,
         gcbCodeBlocks,
       );
-      if (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) continue;
+      if (
+        (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) ||
+        (!display.displayProse && gcbCodeBlocks.length === 0 && isThinkingOnlyPlaceholderText(rawText))
+      ) {
+        continue;
+      }
       turns.push({
         role: 'assistant',
         index: item.roleIdx,
@@ -207,10 +214,7 @@ export function readComposerDraft(doc: Document): string {
     (el) => !isInsideHostModalDialog(el),
   );
   if (!input) return '';
-  if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
-    return input.value.trim();
-  }
-  return (input.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  return readComposerInputText(input);
 }
 
 const RESPONSE_ACTIONS_SELECTOR =
@@ -397,11 +401,7 @@ export function readDomSnapshot(
     (el) => !isInsideHostModalDialog(el),
   );
   const composerReady = Boolean(composerEl);
-  const draft = composerEl
-    ? composerEl instanceof HTMLTextAreaElement || composerEl instanceof HTMLInputElement
-      ? composerEl.value.trim()
-      : (composerEl.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
-    : '';
+  const draft = composerEl ? readComposerInputText(composerEl) : '';
   const lastUserText = lastUser ? extractUserText(lastUser) : '';
 
   let error: string | null = null;
@@ -424,6 +424,16 @@ export function readDomSnapshot(
     ? extractAssistantDisplay(lastAssistant, generating, GEMINI_SELECTORS.gcbCodeBlocks, gcbCodeBlocks)
     : { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
   const hasResponseActions = hasVisibleResponseActions(lastAssistant);
+  const thinkingPlaceholderActive = Boolean(
+    !generating &&
+      lastAssistant &&
+      !hasResponseActions &&
+      gcbCodeBlocks.length === 0 &&
+      !display.streamingGcbBlock &&
+      display.displayProse.length === 0 &&
+      isThinkingOnlyPlaceholderText(text),
+  );
+  const effectiveGenerating = generating || thinkingPlaceholderActive;
   const assistantFollowsUser = Boolean(
     lastAssistant &&
       (!lastUser ||
@@ -434,7 +444,7 @@ export function readDomSnapshot(
 
   let thinkingStatus: string | null = null;
   let pendingAssistantTurn = false;
-  if (generating) {
+  if (effectiveGenerating) {
     if (assistantFollowsUser && lastAssistant) {
       thinkingStatus = extractAssistantThinkingStatus(lastAssistant, {
         allowFallbackScan: allowThinkingFallback,
@@ -454,7 +464,7 @@ export function readDomSnapshot(
 
   const measuredThoughtsLength = measureAssistantThoughtsLength(lastAssistant);
   const thinkingTextLength =
-    generating && thinkingStatus
+    effectiveGenerating && thinkingStatus
       ? Math.max(measuredThoughtsLength, thinkingStatus.length)
       : measuredThoughtsLength;
 
@@ -474,7 +484,7 @@ export function readDomSnapshot(
     thinkingTextLength,
     thinkingStatus,
     ...(pendingAssistantTurn ? { pendingAssistantTurn: true } : {}),
-    generating,
+    generating: effectiveGenerating,
     cloudToolBusy,
     nativeConfirmationPending,
     draft,

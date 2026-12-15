@@ -1298,6 +1298,19 @@ export function buildAutoPlainTextReminderPrompt(params: {
     return `[当前任务目标] ${compact.length > 160 ? `${compact.slice(0, 157)}...` : compact}`;
   })();
 
+  const progressLine = (() => {
+    const compact = (params.priorAssistantProse ?? '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!compact || isAnyModelCapabilityRefusal(compact)) return '';
+    return `[最近进展] ${compact.length > 160 ? `${compact.slice(0, 157)}...` : compact}`;
+  })();
+
   if (isCapabilityDisclaimer) {
     return buildRefusalSafeRecoveryPrompt({
       session: next.session,
@@ -1328,6 +1341,7 @@ export function buildAutoPlainTextReminderPrompt(params: {
       preferredTool: primaryTool,
       hintedTools: effectiveHints,
       taskContext: params.taskContext,
+      recentProgress: params.priorAssistantProse,
     });
     return `[协议自愈提醒 · 格式补充 (${code} ${attempt}/${maxAttempts})]\n${fullPrompt}`;
   }
@@ -1335,15 +1349,17 @@ export function buildAutoPlainTextReminderPrompt(params: {
   if (isEmptyReply) {
     const lines = [
       `[协议自愈提醒 · 空回复缺少 \`\`\`gcb 工具代码块 (DRIFT_EMPTY_REPLY ${attempt}/${maxAttempts})]`,
-      '上一条回复为空（未输出正文或 ```gcb 代码块）。',
+      '上一条可见回复为空（或仅停留在思考过程 Thoughts 中，未输出正文或 ```gcb 代码块），当前未执行任何操作。',
       taskLine,
-      '请基于上文在回复末尾按纯文本输出唯一 1 个完整闭合的 ```gcb JSON 代码块（继续调用用 type="calls"，已全部完成用 type="done"，需我确认用 type="ask"），并回显以下最新标识：',
+      progressLine,
+      '注意：思考过程不会被解析。请直接在本条最终可见回复末尾输出唯一 1 个完整闭合的 ```gcb JSON 代码块（围栏标签必须为 ```gcb，round 为整数；继续调用用 type="calls"，已全部完成用 type="done"，需我确认用 type="ask"），并严格回显以下最新标识：',
       '[相关内置工具正确签名]',
       ...effectiveHints.slice(0, 3).map((t) => TOOL_SIGNATURES[t]),
       '```gcb',
       `{"v":1,"type":"calls","session":"${next.session}","request":"${next.request}","round":${next.round},"calls":[${buildSampleToolCallJson(primaryTool)}]}`,
       '```',
       `完成示例：{"v":1,"type":"done","session":"${next.session}","request":"${next.request}","round":${next.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
+      `确认示例：{"v":1,"type":"ask","session":"${next.session}","request":"${next.request}","round":${next.round},"question":"..."}`,
     ];
     return lines.filter(Boolean).join('\n');
   }
@@ -1351,18 +1367,20 @@ export function buildAutoPlainTextReminderPrompt(params: {
   if (isLikelyCompletedProseWithoutDone(cleanProse)) {
     return [
       `[协议自愈提醒 · 缺少结束/工具 \`\`\`gcb 代码块 (DRIFT_MISSING_ENVELOPE ${attempt}/${maxAttempts})]`,
-      '上一条回复仅输出了纯文本正文，未附带 ```gcb 代码块。',
-      '无需重复正文：若任务已全部完成，请仅补发唯一 1 个 type="done" 的 ```gcb 结束回执；若仍需继续读取/修改文件或运行命令，请用 type="calls"；需我确认请用 type="ask"（回显以下最新标识）：',
+      '上一条可见回复仅输出了纯文本正文，未附带 ```gcb 代码块（思考过程不会被解析）。',
+      '无需重复正文：请直接在本条可见回复中补发唯一 1 个完整闭合的 ```gcb JSON 代码块（round 为整数；任务已全部完成用 type="done"；仍需继续读写文件或运行命令用 type="calls"；需我确认用 type="ask"），严格回显以下最新标识：',
       '```gcb',
       `{"v":1,"type":"done","session":"${next.session}","request":"${next.request}","round":${next.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
       '```',
       `如需继续调用工具：{"v":1,"type":"calls","session":"${next.session}","request":"${next.request}","round":${next.round},"calls":[${buildSampleToolCallJson(primaryTool)}]}`,
+      `如需用户确认：{"v":1,"type":"ask","session":"${next.session}","request":"${next.request}","round":${next.round},"question":"..."}`,
     ].join('\n');
   }
 
   return [
     `[协议自愈提醒 · 缺少 \`\`\`gcb 工具代码块 (DRIFT_MISSING_ENVELOPE ${attempt}/${maxAttempts})]`,
     taskLine,
+    cleanProse.length < 40 ? progressLine : '',
     buildMissingEnvelopeGuidance(next, effectiveHints),
   ]
     .filter(Boolean)
@@ -1379,8 +1397,8 @@ export function buildMissingEnvelopeGuidance(
 ): string {
   const primaryTool: BuiltinToolName = hintedTools[0] ?? 'read_files';
   const lines = [
-    '[协议提醒] 上一条回复未包含有效的 ```gcb JSON 代码块。',
-    '请直接在本条回复末尾按纯文本输出唯一 1 个完整闭合的 ```gcb JSON 代码块（继续调用用 type="calls"，已全部完成用 type="done"，需我确认用 type="ask"），我这边会解析并回传结果，请回显以下本轮标识：',
+    '[协议提醒] 上一条可见回复未包含完整闭合的 ```gcb JSON 代码块（未执行任何工具，也未结束任务）。',
+    '请勿重复解释或输出“接下来读取/检查…”等纯文本预告，也勿仅在思考过程（Thoughts）中写出调用；请直接在本条最终可见回复末尾输出唯一 1 个完整闭合的 ```gcb JSON 代码块（围栏标签必须为 ```gcb，round 为整数；继续操作用 type="calls"，已完成用 type="done"，需确认用 type="ask"），严格回显以下本轮标识：',
   ];
   if (hintedTools.length > 0) {
     lines.push('[相关内置工具正确签名]');
@@ -1392,6 +1410,8 @@ export function buildMissingEnvelopeGuidance(
     '```gcb',
     `{"v":1,"type":"calls","session":"${next.session}","request":"${next.request}","round":${next.round},"calls":[${buildSampleToolCallJson(primaryTool)}]}`,
     '```',
+    `完成示例：{"v":1,"type":"done","session":"${next.session}","request":"${next.request}","round":${next.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
+    `确认示例：{"v":1,"type":"ask","session":"${next.session}","request":"${next.request}","round":${next.round},"question":"..."}`,
   );
   return lines.join('\n');
 }

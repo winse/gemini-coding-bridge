@@ -3,6 +3,10 @@ import { McpCatalogRegistry } from '../mcp/catalog';
 import { PermissionMode, ToolClient } from '../native/client';
 import { HostCommandEnvelope } from '../native/transport';
 import { LiveTaskSummary } from '../runtime-messages';
+import {
+  isAutoSendingCheckpoint,
+  isPendingManualSendCheckpoint,
+} from '../sidepanel/feedback-model';
 import { resolveCheckpointStartedAtMs } from '../storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../storage/indexeddb';
 import { ApprovalPolicy, WebModelPlatform } from '../storage/preferences';
@@ -156,22 +160,38 @@ export class DockDispatcher {
 
   listLiveDockTaskSummaries(): LiveTaskSummary[] {
     const out: LiveTaskSummary[] = [];
+    const seenSessionIds = new Set<string>();
     for (const run of this.runsByTaskId.values()) {
+      if (seenSessionIds.has(run.sessionId)) continue;
+      if (run.cancelled || run.slot.state === 'cancelled' || run.slot.state === 'failed') {
+        continue;
+      }
       const cp = run.latestCheckpoint;
-      const isRunning =
+      const isSlotActive =
         run.slot.state === 'queued' ||
         run.slot.state === 'booting_tab' ||
         run.slot.state === 'thinking' ||
         run.slot.state === 'running_tools' ||
-        run.slot.state === 'writing_result' ||
-        (cp ? isActiveAgentState(cp.state) : false);
+        run.slot.state === 'writing_result';
+      const isRunning = isSlotActive || (cp ? isActiveAgentState(cp.state) : false);
 
       if (!isRunning && !cp?.pendingApproval && !cp?.pendingFileLock) {
         continue;
       }
+      seenSessionIds.add(run.sessionId);
 
       const folderName =
         run.effectiveRoot.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'workspace';
+      const effectiveState =
+        cp && (isActiveAgentState(cp.state) || cp.pendingApproval || cp.pendingFileLock)
+          ? cp.state
+          : run.slot.state === 'queued'
+            ? 'BINDING'
+            : 'WAIT_AI';
+      const pendingApproval = Boolean(cp?.pendingApproval) || effectiveState === 'APPROVAL';
+      const pendingFileLock = Boolean(cp?.pendingFileLock);
+      const pendingOutbound = cp ? isPendingManualSendCheckpoint(cp) : false;
+      const autoSending = cp ? isAutoSendingCheckpoint(cp) : true;
       out.push({
         tabId: run.slot.tabId,
         sessionId: run.sessionId,
@@ -184,18 +204,18 @@ export class DockDispatcher {
         workspaceId: run.workspaceId,
         projectName: cp?.projectName || folderName,
         title: cp?.title || `[${run.callerAgent}] ${folderName}`,
-        state: cp?.state ?? (run.slot.state === 'queued' ? 'BINDING' : 'WAIT_AI'),
+        state: effectiveState,
         round: cp?.round ?? 1,
         currentActivity:
           cp?.currentActivity ??
           (run.slot.state === 'queued'
             ? '排队等待后台 Dock 槽位...'
             : '正在执行外部 Agent 派发任务...'),
-        hasPendingApproval: Boolean(cp?.pendingApproval),
-        hasPendingFileLock: Boolean(cp?.pendingFileLock),
-        hasPendingOutbound: Boolean(cp?.pendingOutboundText),
-        isAutoSending: true,
-        needsAttention: Boolean(cp?.pendingApproval || cp?.pendingFileLock),
+        hasPendingApproval: pendingApproval,
+        hasPendingFileLock: pendingFileLock,
+        hasPendingOutbound: pendingOutbound,
+        ...(autoSending ? { isAutoSending: true } : {}),
+        needsAttention: pendingApproval || pendingFileLock || pendingOutbound,
         dockCallerAgent: run.callerAgent,
         dockWorkspaceRoot: run.effectiveRoot,
         dockTaskId: run.taskId,

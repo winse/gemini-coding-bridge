@@ -189,8 +189,17 @@ export interface QueuedFollowUpMessage {
   text: string;
   createdAtMs: number;
   updatedAtMs?: number;
-  /** Images attached to this queued message; uploaded to the page right before it is actually sent. */
-  images?: Array<{ id: string; name: string; mimeType: string; dataUrl: string }>;
+  /** Images/files attached to this queued message; uploaded to the page right before it is actually sent. */
+  images?: Array<{
+    id: string;
+    name: string;
+    mimeType: string;
+    dataUrl: string;
+    sizeBytes?: number;
+    kind?: 'image' | 'document' | 'code' | 'audio' | 'video' | 'archive';
+    uploadFileName?: string;
+    sourcePath?: string;
+  }>;
 }
 
 export interface TaskCheckpoint {

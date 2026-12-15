@@ -919,7 +919,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
     const out: TaskCheckpoint[] = [];
     for (const slot of this.slotsByTabId.values()) {
       const cp = slot.runtime.getCheckpoint();
-      if (cp) out.push(cp);
+      if (cp && !isExternalNonWorkbenchCheckpoint(cp)) out.push(cp);
     }
     return out;
   }

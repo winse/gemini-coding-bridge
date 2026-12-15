@@ -1,10 +1,16 @@
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
-import { isButtonInteractable, isElementVisible, queryFirstVisible } from '../common/dom';
+import {
+  isButtonInteractable,
+  isElementVisible,
+  isInsideHostModalDialog,
+  queryFirstVisible,
+} from '../common/dom';
 import {
   isSamePayloadText,
   normalizeComparablePayload,
   nudgeComposerInput,
   populateComposer,
+  readComposerInputText,
   userTurnMatchesPayload,
 } from '../common/payload';
 import { attachTextFileToPageComposer, removeNewlyAttachedTextChip } from '../common/attachment-sender';
@@ -273,7 +279,11 @@ export async function sendMessageToGemini(
     };
   }
 
-  let inputEl = queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
+  let inputEl = queryFirstVisible<HTMLElement>(
+    doc,
+    GEMINI_SELECTORS.composerInputs,
+    (el) => !isInsideHostModalDialog(el),
+  );
   if (!inputEl && composerWaitTimeoutMs > 0) {
     const composerDeadline = Date.now() + composerWaitTimeoutMs;
     while (!inputEl && Date.now() < composerDeadline) {
@@ -281,7 +291,11 @@ export async function sendMessageToGemini(
       const probe = readDomSnapshot(doc, opts.getHref(), opts.documentId);
       const guard = validatePreconditions(probe, expected);
       if (guard) return guard;
-      inputEl = queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
+      inputEl = queryFirstVisible<HTMLElement>(
+        doc,
+        GEMINI_SELECTORS.composerInputs,
+        (el) => !isInsideHostModalDialog(el),
+      );
     }
     before = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const recheckGuard = validatePreconditions(before, expected);
@@ -431,7 +445,11 @@ export async function sendMessageToGemini(
     const activeInput: HTMLElement | null =
       inputEl.isConnected && isElementVisible(inputEl)
         ? inputEl
-        : queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
+        : queryFirstVisible<HTMLElement>(
+            doc,
+            GEMINI_SELECTORS.composerInputs,
+            (el) => !isInsideHostModalDialog(el),
+          );
     if (activeInput) {
       inputEl = activeInput;
     }
@@ -440,7 +458,7 @@ export async function sendMessageToGemini(
       clickAttempts === 0 &&
       activeInput &&
       cur.composerReady !== false &&
-      cur.draft.length === 0 &&
+      (cur.draft.length === 0 || !isSamePayloadText(cur.draft, text)) &&
       repopulateAttempts < MAX_REPOPULATE_ATTEMPTS
     ) {
       repopulateAttempts += 1;
@@ -469,6 +487,19 @@ export async function sendMessageToGemini(
       }
 
       if (sendBtn) {
+        if (activeInput) {
+          const liveDraft = readComposerInputText(activeInput);
+          if (liveDraft.length > 0 && !isSamePayloadText(liveDraft, text)) {
+            populateComposer(doc, activeInput, text);
+            await Promise.resolve();
+            const repairedDraft = readComposerInputText(activeInput);
+            if (repairedDraft.length > 0 && !isSamePayloadText(repairedDraft, text)) {
+              if (Date.now() >= deadline) break;
+              await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+              continue;
+            }
+          }
+        }
         dispatchSendButtonClick(sendBtn, clickAttempts);
         clickAttempts += 1;
         await Promise.resolve();
@@ -499,7 +530,11 @@ export async function sendMessageToGemini(
   const fallbackInput =
     inputEl.isConnected && isElementVisible(inputEl)
       ? inputEl
-      : queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
+      : queryFirstVisible<HTMLElement>(
+          doc,
+          GEMINI_SELECTORS.composerInputs,
+          (el) => !isInsideHostModalDialog(el),
+        );
   if (fallbackInput) {
     const preFallback = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const preGuard = validatePreconditions(preFallback, expected);
@@ -509,6 +544,12 @@ export async function sendMessageToGemini(
     }
     if (!preFallback.generating && preFallback.assistantTurnCount > baseline.assistantTurnCount) {
       baseline = preFallback;
+    }
+
+    const fallbackDraft = readComposerInputText(fallbackInput);
+    if (fallbackDraft.length > 0 && !isSamePayloadText(fallbackDraft, text)) {
+      populateComposer(doc, fallbackInput, text);
+      await Promise.resolve();
     }
 
     runWithTemporaryHostFocus(doc, () => {

@@ -1,7 +1,6 @@
 /* V9 Workbench Composer Capabilities & @ Local File Suggest Styles */
 
-.wb-at-suggest-popover,
-.wb-composer-tools-popover {
+.wb-at-suggest-popover {
   position: fixed;
   z-index: 2147483050;
   display: flex;
@@ -183,62 +182,333 @@ mark.gcb-at-hl {
   text-overflow: ellipsis;
 }
 
-/* Composer toolbar capability buttons & non-image file attachment chips */
-.wb-composer-cap-btn {
+/* Composer "+" capability menu (attachments / @ reference / Gemini tools) */
+.wb-composer-plus-btn {
+  appearance: none;
+  position: relative;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  font-size: 12px;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, border-color 80ms ease, color 80ms ease, transform 60ms ease;
 }
 
-.wb-composer-cap-btn.is-active-tool {
-  background: #eff6ff;
-  color: #1d4ed8;
-  border-color: #bfdbfe;
+.wb-composer-plus-btn:hover,
+.wb-composer-plus-btn.open {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 
-.wb-composer-cap-btn.is-recording {
-  background: #fef2f2;
-  color: #dc2626;
-  border-color: #fecaca;
+.wb-composer-plus-btn:active {
+  transform: scale(0.96);
 }
 
-.wb-composer-tools-popover {
-  min-width: 240px;
+.wb-composer-plus-btn:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 1px;
+}
+
+.wb-composer-plus-btn > svg {
+  transition: transform 140ms ease;
+}
+
+.wb-composer-plus-btn.open > svg {
+  transform: rotate(45deg);
+}
+
+.wb-composer-plus-dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  border: 1.5px solid var(--bg-surface, #fff);
+  background: #2563eb;
+  display: none;
+}
+
+.wb-composer-plus-btn.has-active-tool .wb-composer-plus-dot {
+  display: block;
+}
+
+.wb-composer-plus-menu {
+  min-width: 236px;
+  max-width: 278px;
   padding: 6px;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
-.wb-composer-tool-option {
-  width: 100%;
+.wb-composer-plus-opt {
+  gap: 10px;
+  padding: 7px 10px;
+}
+
+.wb-composer-plus-icon {
+  width: 18px;
+  height: 18px;
+  color: var(--text-sub);
+}
+
+.wb-composer-plus-opt:hover .wb-composer-plus-icon,
+.wb-composer-plus-opt.active .wb-composer-plus-icon {
+  color: var(--text-main);
+}
+
+.wb-composer-plus-text-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wb-composer-plus-subtitle {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-dim);
+}
+
+.wb-composer-plus-switch {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--border-strong, #d4d7dc);
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  transition: background 140ms ease;
+}
+
+.wb-composer-plus-switch.is-on {
+  background: #4f7cf7;
+  justify-content: flex-end;
+}
+
+.wb-composer-plus-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #1e3a8a;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wb-composer-plus-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--border);
+}
+
+/* Composer right-side action cluster: [Model ▾] [🎙️ / ■] [↑ / ■] */
+.wb-composer-bar .wb-composer-right {
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.wb-composer-voice-btn {
+  appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-sub);
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  transition: background 80ms ease, border-color 80ms ease, color 80ms ease, transform 60ms ease;
+}
+
+.wb-composer-voice-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+.wb-composer-voice-btn:active {
+  transform: scale(0.95);
+}
+
+.wb-composer-voice-btn:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 1px;
+}
+
+.wb-composer-voice-btn.is-recording {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-main);
+}
+
+.wb-composer-voice-btn.is-recording:hover {
+  background: var(--bg-active);
+  border-color: #a1a1aa;
+}
+
+/* Live Gemini-inspired voice recording waveform bar */
+.wb-voice-wave-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 7px 10px;
-  border: none;
+  gap: 10px;
+  min-height: 22px;
+  padding: 2px 4px;
   border-radius: 8px;
-  background: transparent;
-  font-family: inherit;
+  animation: wb-composer-action-in 140ms ease;
+}
+
+.wb-voice-wave-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.wb-voice-wave-bar-item {
+  width: 2px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--text-dim);
+  transform-origin: center;
+  animation: wb-voice-idle-pulse 1.6s ease-in-out infinite;
+  animation-delay: var(--wb-bar-delay, 0ms);
+}
+
+.wb-voice-wave-bar.is-speaking .wb-voice-wave-bar-item {
+  background: var(--text-main);
+  animation-name: wb-voice-speak-pulse;
+  animation-duration: 0.52s;
+}
+
+@keyframes wb-voice-idle-pulse {
+  0%,
+  100% {
+    height: 3.5px;
+    opacity: 0.55;
+  }
+  50% {
+    height: calc(3.5px + 3px * var(--wb-bar-peak, 0.5));
+    opacity: 0.9;
+  }
+}
+
+@keyframes wb-voice-speak-pulse {
+  0%,
+  100% {
+    height: 4px;
+  }
+  50% {
+    height: calc(5px + 11px * var(--wb-bar-peak, 0.7));
+  }
+}
+
+.wb-voice-wave-interim {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 12.5px;
-  color: #18181b;
-  cursor: pointer;
+  color: var(--text-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.wb-composer-tool-option:hover {
-  background: #f4f4f5;
+.wb-voice-error-hint {
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--err-bg);
+  border: 1px solid var(--err-border);
+  color: var(--err);
+  font-size: 12px;
+  line-height: 1.35;
 }
 
-.wb-composer-tool-option.is-active {
+/* Active Gemini tool pills displayed inside the workbench composer */
+.wb-composer-active-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wb-composer-active-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 5px 0 8px;
+  border-radius: 999px;
+  border: 1px solid #bfdbfe;
   background: #eff6ff;
   color: #1d4ed8;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  animation: wb-composer-action-in 120ms ease;
 }
 
-.wb-composer-tool-state {
-  font-size: 11px;
-  color: #71717a;
+.wb-composer-active-tool-chip.is-conflict {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.wb-composer-active-tool-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.wb-composer-active-tool-label {
+  white-space: nowrap;
+}
+
+.wb-composer-active-tool-close {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  transition: background 80ms ease, opacity 80ms ease;
+}
+
+.wb-composer-active-tool-close:hover {
+  opacity: 1;
+  background: rgba(29, 78, 216, 0.12);
+}
+
+.wb-composer-active-tool-chip.is-conflict .wb-composer-active-tool-close:hover {
+  background: rgba(180, 83, 9, 0.14);
 }
 
 .wb-tool-conflict-banner {
@@ -259,15 +529,97 @@ mark.gcb-at-hl {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   height: 44px;
-  max-width: 210px;
-  padding: 0 24px 0 10px;
+  max-width: 230px;
+  padding: 0 24px 0 8px;
   border-radius: 10px;
   border: 1px solid #e2e8f0;
   background: #f8fafc;
   color: #1e293b;
   font-size: 12px;
+}
+
+.wb-composer-file-badge {
+  flex: 0 0 auto;
+  min-width: 30px;
+  height: 26px;
+  padding: 0 5px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.wb-composer-file-badge.is-pdf {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.wb-composer-file-badge.is-doc {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.wb-composer-file-badge.is-sheet {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.wb-composer-file-badge.is-slide {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
+.wb-composer-file-badge.is-audio {
+  background: #f3e8ff;
+  color: #7e22ce;
+}
+
+.wb-composer-file-badge.is-video {
+  background: #fce7f3;
+  color: #be185d;
+}
+
+.wb-composer-file-badge.is-zip {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.wb-composer-file-badge.is-code {
+  background: #e0e7ff;
+  color: #4338ca;
+}
+
+.wb-bubble-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 3px 8px 3px 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.1);
+  color: inherit;
+  font-size: 12px;
+}
+
+.wb-bubble-file-chip .wb-composer-file-badge {
+  height: 20px;
+  min-width: 26px;
+  font-size: 9.5px;
+}
+
+.wb-bubble-file-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .wb-composer-file-chip-info {

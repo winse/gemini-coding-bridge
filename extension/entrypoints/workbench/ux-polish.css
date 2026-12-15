@@ -1578,7 +1578,7 @@ body,
   font-size: 13.5px;
   line-height: 1.35;
   color: var(--text-main);
-  cursor: text;
+  cursor: pointer;
 }
 
 .wb-queue-item-actions {
@@ -1642,53 +1642,6 @@ body,
   color: var(--text-main);
 }
 
-.wb-queue-edit-input {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 2px 9px;
-  border-radius: 7px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
-  color: var(--text-main);
-  font-family: inherit;
-  font-size: 13px;
-  outline: none;
-}
-
-.wb-queue-edit-input:focus {
-  border-color: var(--ink-primary);
-}
-
-.wb-queue-edit-btn {
-  appearance: none;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-sub);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.wb-queue-edit-btn:hover {
-  color: var(--text-main);
-  background: var(--bg-subtle);
-}
-
-.wb-queue-edit-btn.primary {
-  background: var(--ink-primary);
-  border-color: var(--ink-primary);
-  color: #ffffff;
-}
-
-.wb-queue-edit-btn.primary:hover {
-  background: #27272a;
-}
-
 .wb-queue-more-menu {
   position: fixed;
   z-index: 2147483002;
@@ -1734,8 +1687,66 @@ body,
   flex-shrink: 0;
 }
 
+.wb-composer-bar .wb-composer-action-btn,
 .wb-composer-action-btn {
-  min-width: 64px;
+  flex: 0 0 auto;
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease, transform 80ms ease;
+}
+
+.wb-composer-bar .wb-composer-action-btn[hidden],
+.wb-composer-action-btn[hidden],
+.wb-composer-action-btn.is-hidden {
+  display: none;
+}
+
+.wb-composer-action-btn.is-send {
+  animation: wb-composer-action-in 120ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.wb-composer-action-btn.is-send:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+}
+
+.wb-composer-action-btn.is-send:active:not(:disabled),
+.wb-composer-action-btn.is-stop:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.wb-composer-action-btn.is-stop {
+  background: var(--err-bg);
+  border-color: var(--err-border);
+  color: var(--err);
+}
+
+.wb-composer-action-btn.is-stop:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+.wb-composer-action-icon {
+  width: 14px;
+  height: 14px;
+}
+
+@keyframes wb-composer-action-in {
+  from {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 /* Composer & Approval Preferences rows inside right inspector */

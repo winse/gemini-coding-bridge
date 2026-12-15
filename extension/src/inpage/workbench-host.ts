@@ -476,7 +476,7 @@ export function mountInPageWorkbenchHost(
     frame.dataset.testid = 'gcb-inpage-iframe';
     frame.title = 'Gemini Coding Bridge 页内主工作台';
     frame.tabIndex = 0;
-    frame.setAttribute('allow', 'clipboard-read; clipboard-write');
+    frame.setAttribute('allow', 'clipboard-read; clipboard-write; microphone');
     frame.src = srcUrl;
     overlay.appendChild(frame);
     iframeEl = frame;

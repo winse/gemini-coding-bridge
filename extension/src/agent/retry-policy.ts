@@ -372,7 +372,7 @@ export function classifySendFailure(
   }
   if (
     code === 'INVALID_PROTOCOL' &&
-    /(?:send button unavailable|disabled|composer|input not found|receiving end does not exist|message port closed|could not establish connection|timed?\s*out|未就绪|未找到发送按钮|暂不可用)/i.test(
+    /(?:send button unavailable|disabled|composer|input not found|cannot locate.*input|prompt input box|receiving end does not exist|message port closed|could not establish connection|timed?\s*out|未就绪|未找到发送按钮|暂不可用)/i.test(
       message,
     )
   ) {

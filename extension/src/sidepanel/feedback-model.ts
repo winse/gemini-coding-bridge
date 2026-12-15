@@ -181,6 +181,7 @@ export function isAttentionPausedCheckpoint(cp: TaskCheckpoint | null | undefine
       cp.timeoutPaused ||
       cp.driftPaused ||
       cp.platformBlockedPaused ||
+      cp.routeMismatchPaused ||
       cp.state === 'FAILED',
   );
 }
@@ -355,18 +356,24 @@ export function resolveTaskStatusVisual(
   };
 }
 
-export function resolveCheckpointStatusVisual(
+export function checkpointToStatusInput(
   cp: TaskCheckpoint | null | undefined,
-): TaskStatusVisual {
-  if (!cp) return resolveTaskStatusVisual(null);
-  return resolveTaskStatusVisual({
+): TaskStatusInput | null {
+  if (!cp || cp.state === 'IDLE') return null;
+  return {
     state: cp.state,
     hasPendingApproval: Boolean(cp.pendingApproval) || cp.state === 'APPROVAL',
     hasPendingFileLock: Boolean(cp.pendingFileLock),
     hasPendingOutbound: isPendingManualSendCheckpoint(cp),
     isAutoSending: isAutoSendingCheckpoint(cp),
     needsAttention: isAttentionPausedCheckpoint(cp),
-  });
+  };
+}
+
+export function resolveCheckpointStatusVisual(
+  cp: TaskCheckpoint | null | undefined,
+): TaskStatusVisual {
+  return resolveTaskStatusVisual(checkpointToStatusInput(cp));
 }
 
 export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadgeSpec {
@@ -387,9 +394,12 @@ export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadge
         ? { text: '···', color: BADGE_COLOR_RUNNING, textColor: BADGE_TEXT_COLOR }
         : { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
     case 'PAUSED':
-      return isPendingManualSendCheckpoint(cp)
-        ? { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR }
-        : { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR };
+      if (isPendingManualSendCheckpoint(cp)) {
+        return { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
+      }
+      return isAttentionPausedCheckpoint(cp)
+        ? { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR }
+        : { text: '', color: BADGE_COLOR_IDLE, textColor: BADGE_TEXT_COLOR };
     case 'FAILED':
       return { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR };
     case 'WAIT_AI':
@@ -406,75 +416,159 @@ export function deriveBadgeForCheckpoint(cp: TaskCheckpoint | null): ActionBadge
   }
 }
 
-/**
- * Computes a single extension toolbar badge across multiple concurrent task checkpoints.
- * Priority: pending approval > manual outbound confirmation > active running tasks > paused/failed > completed.
- */
-export function deriveAggregateBadge(
-  checkpoints: readonly (TaskCheckpoint | null | undefined)[],
-): ActionBadgeSpec {
-  const valid = checkpoints.filter(
-    (cp): cp is TaskCheckpoint => Boolean(cp && cp.state !== 'IDLE'),
+export type AggregateBadgeItem = TaskCheckpoint | TaskStatusInput;
+
+export interface ToolbarBadgeState {
+  badge: ActionBadgeSpec;
+  title: string;
+}
+
+const DEFAULT_ACTION_TITLE = 'Gemini Coding Bridge';
+
+function isTaskCheckpointItem(item: AggregateBadgeItem): item is TaskCheckpoint {
+  return 'sessionId' in item && 'binding' in item;
+}
+
+function normalizeAggregateBadgeItem(
+  item: AggregateBadgeItem | null | undefined,
+): TaskStatusInput | null {
+  if (!item) return null;
+  if (isTaskCheckpointItem(item)) {
+    return checkpointToStatusInput(item);
+  }
+  if (!item.state || item.state === 'IDLE') return null;
+  return item;
+}
+
+function isRunningStatusInput(item: TaskStatusInput): boolean {
+  if (item.state === 'STOPPING') return true;
+  if (item.state && ACTIVE_RUNNING_STATES.has(item.state)) return true;
+  return (
+    item.state === 'SEND_RESULT' &&
+    (item.isAutoSending === true || item.hasPendingOutbound === false)
   );
+}
+
+function isManualSendStatusInput(item: TaskStatusInput): boolean {
+  if (item.hasPendingOutbound === true) return true;
+  return (
+    item.state === 'SEND_RESULT' &&
+    item.isAutoSending !== true &&
+    item.hasPendingOutbound !== false
+  );
+}
+
+function isAttentionStatusInput(item: TaskStatusInput): boolean {
+  return item.state === 'FAILED' || (item.state === 'PAUSED' && Boolean(item.needsAttention));
+}
+
+/**
+ * Computes both the toolbar icon badge and its descriptive hover title across multiple
+ * concurrent live tasks (interactive tab checkpoints + Dock worker summaries).
+ * Priority: pending approval > file lock > manual outbound send > active running >
+ * attention-requiring paused/failed > completed > idle.
+ * Non-attention `PAUSED` sessions (e.g. manually stopped/paused or idle historical sessions)
+ * never trigger a red `介入` badge or falsely report `✓`.
+ */
+export function deriveToolbarBadgeState(
+  items: readonly (AggregateBadgeItem | null | undefined)[],
+): ToolbarBadgeState {
+  const valid: TaskStatusInput[] = [];
+  for (const raw of items) {
+    const normalized = normalizeAggregateBadgeItem(raw);
+    if (normalized) valid.push(normalized);
+  }
+
   if (valid.length === 0) {
-    return { text: '', color: BADGE_COLOR_IDLE, textColor: BADGE_TEXT_COLOR };
+    return {
+      badge: { text: '', color: BADGE_COLOR_IDLE, textColor: BADGE_TEXT_COLOR },
+      title: DEFAULT_ACTION_TITLE,
+    };
   }
 
   const approvalCount = valid.filter(
-    (cp) => Boolean(cp.pendingApproval) || cp.state === 'APPROVAL',
+    (item) => item.hasPendingApproval === true || item.state === 'APPROVAL',
   ).length;
   if (approvalCount > 0) {
     return {
-      text: approvalCount > 1 ? `审${approvalCount}` : '审批',
-      color: BADGE_COLOR_WARN,
-      textColor: BADGE_TEXT_COLOR,
+      badge: {
+        text: approvalCount > 1 ? `审${approvalCount}` : '审批',
+        color: BADGE_COLOR_WARN,
+        textColor: BADGE_TEXT_COLOR,
+      },
+      title: `${DEFAULT_ACTION_TITLE} · ${approvalCount} 个任务待审批`,
     };
   }
 
-  const fileLockCount = valid.filter((cp) => Boolean(cp.pendingFileLock)).length;
+  const fileLockCount = valid.filter((item) => item.hasPendingFileLock === true).length;
   if (fileLockCount > 0) {
     return {
-      text: fileLockCount > 1 ? `锁${fileLockCount}` : '锁定',
-      color: BADGE_COLOR_WARN,
-      textColor: BADGE_TEXT_COLOR,
+      badge: {
+        text: fileLockCount > 1 ? `锁${fileLockCount}` : '锁定',
+        color: BADGE_COLOR_WARN,
+        textColor: BADGE_TEXT_COLOR,
+      },
+      title: `${DEFAULT_ACTION_TITLE} · ${fileLockCount} 个任务文件锁定`,
     };
   }
 
-  const manualSendCount = valid.filter((cp) => isPendingManualSendCheckpoint(cp)).length;
+  const manualSendCount = valid.filter((item) => isManualSendStatusInput(item)).length;
   if (manualSendCount > 0) {
-    return { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR };
+    return {
+      badge: { text: '待发', color: BADGE_COLOR_WARN, textColor: BADGE_TEXT_COLOR },
+      title: `${DEFAULT_ACTION_TITLE} · ${manualSendCount} 个任务待确认发送`,
+    };
   }
 
-  const runningCount = valid.filter((cp) => {
-    if (cp.state === 'SEND_RESULT') return isAutoSendingCheckpoint(cp);
-    return (
-      cp.state === 'WAIT_AI' ||
-      cp.state === 'BINDING' ||
-      cp.state === 'PARSE' ||
-      cp.state === 'EXECUTE' ||
-      cp.state === 'WAIT_SUBAGENTS' ||
-      cp.state === 'WAIT_JOBS' ||
-      cp.state === 'CHECKPOINT' ||
-      cp.state === 'STOPPING'
-    );
-  }).length;
+  const runningCount = valid.filter((item) => isRunningStatusInput(item)).length;
   if (runningCount > 1) {
     return {
-      text: `${Math.min(runningCount, 99)}··`,
-      color: BADGE_COLOR_RUNNING,
-      textColor: BADGE_TEXT_COLOR,
+      badge: {
+        text: `${Math.min(runningCount, 99)}··`,
+        color: BADGE_COLOR_RUNNING,
+        textColor: BADGE_TEXT_COLOR,
+      },
+      title: `${DEFAULT_ACTION_TITLE} · ${runningCount} 个任务运行中`,
     };
   }
   if (runningCount === 1) {
-    return { text: '···', color: BADGE_COLOR_RUNNING, textColor: BADGE_TEXT_COLOR };
+    return {
+      badge: { text: '···', color: BADGE_COLOR_RUNNING, textColor: BADGE_TEXT_COLOR },
+      title: `${DEFAULT_ACTION_TITLE} · 1 个任务运行中`,
+    };
   }
 
-  const hasPausedOrFailed = valid.some((cp) => cp.state === 'PAUSED' || cp.state === 'FAILED');
-  if (hasPausedOrFailed) {
-    return { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR };
+  const attentionCount = valid.filter((item) => isAttentionStatusInput(item)).length;
+  if (attentionCount > 0) {
+    return {
+      badge: { text: '介入', color: BADGE_COLOR_ERROR, textColor: BADGE_TEXT_COLOR },
+      title: `${DEFAULT_ACTION_TITLE} · ${attentionCount} 个任务需介入`,
+    };
   }
 
-  return { text: '✓', color: BADGE_COLOR_SUCCESS, textColor: BADGE_TEXT_COLOR };
+  const completedCount = valid.filter((item) => item.state === 'COMPLETED').length;
+  if (completedCount > 0) {
+    return {
+      badge: { text: '✓', color: BADGE_COLOR_SUCCESS, textColor: BADGE_TEXT_COLOR },
+      title: `${DEFAULT_ACTION_TITLE} · 任务已完成`,
+    };
+  }
+
+  return {
+    badge: { text: '', color: BADGE_COLOR_IDLE, textColor: BADGE_TEXT_COLOR },
+    title: DEFAULT_ACTION_TITLE,
+  };
+}
+
+/**
+ * Computes a single extension toolbar badge across multiple concurrent task checkpoints.
+ * Priority: pending approval > file lock > manual outbound confirmation > active running tasks >
+ * attention-requiring paused/failed > completed > idle.
+ */
+export function deriveAggregateBadge(
+  checkpoints: readonly (AggregateBadgeItem | null | undefined)[],
+): ActionBadgeSpec {
+  return deriveToolbarBadgeState(checkpoints).badge;
 }
 
 const STATE_HEADLINES: Record<AgentStateName, string> = {

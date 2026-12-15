@@ -686,11 +686,14 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     root.prepend(decoyCard);
 
     const imgHandle = mountWorkbenchComposerImages(root);
-    expect(decoyCard.querySelector('[data-testid="wb-composer-add-image"]')).toBeNull();
-    expect(root.querySelector('.wb-composer [data-testid="wb-composer-add-image"]')).not.toBeNull();
+    // Attachments are opened from the composer "+" menu; no standalone toolbar button is injected
+    expect(root.querySelector('[data-testid="wb-composer-add-image"]')).toBeNull();
+    expect(typeof imgHandle.openFilePicker).toBe('function');
 
     const addedCount = await imgHandle.addFiles([decoded]);
     expect(addedCount).toBe(1);
+    expect(decoyCard.querySelector('[data-testid="wb-composer-image-strip"]')).toBeNull();
+    expect(root.querySelector('.wb-composer [data-testid="wb-composer-image-strip"]')).not.toBeNull();
     expect(root.querySelectorAll('[data-testid="wb-composer-img-chip"]').length).toBe(1);
     const thumb = root.querySelector<HTMLImageElement>('.wb-composer-img-thumb')!;
     expect(thumb.src).toContain('data:image/png;base64,');

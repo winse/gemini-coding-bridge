@@ -1789,10 +1789,10 @@ export function ensureModelSelectionApplied(
     let primaryApplied = false;
     let subNeeded = false;
     let subApplied = false;
-    const primaryTarget = selection.primaryLabel || selection.currentLabel;
     const primaryBaseLabel =
       splitModelDisplayLabel(selection.currentLabel, latestSnap.options, selection.submenuLabel)
         .modelName || selection.currentLabel;
+    const primaryTarget = selection.primaryLabel || primaryBaseLabel || selection.currentLabel;
 
     // 1. Apply primary model if current label doesn't already match the desired primary
     const primaryAlreadyMatched = doesModelLabelMatchSelection(

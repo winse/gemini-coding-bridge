@@ -380,6 +380,7 @@ export async function handleConversationControlUiAction(
                 const nextState = await buildDashboardState(responseTarget, {
                   includeInPageMode: isEmbedded,
                 });
+                refreshToolbarBadge();
                 await broadcastDashboardState();
                 sendResponse({
                   ok: true,
@@ -399,6 +400,7 @@ export async function handleConversationControlUiAction(
                 env.recentSessionsDirty = true;
 
                 let syncedNative = false;
+                let reason: string | undefined;
                 if (msg.syncNative !== false) {
                   const target =
                     senderHostTab && senderHostTab.platform === msg.platform
@@ -408,6 +410,7 @@ export async function handleConversationControlUiAction(
                     const actResp = await sendTopFrameContentCmd<{
                       ok: boolean;
                       syncedNative?: boolean;
+                      reason?: string;
                     }>(target.tabId, {
                       channel: 'gcb:content-cmd',
                       cmd: 'sidebarAction',
@@ -417,11 +420,18 @@ export async function handleConversationControlUiAction(
                       newTitle,
                     }).catch(() => null);
                     syncedNative = Boolean(actResp?.ok && actResp.syncedNative);
+                    reason = actResp?.reason;
+                    env.invalidateSidebarCache?.(target.tabId);
                   }
                 }
                 const nextState = await stateFor();
                 await broadcastDashboardState();
-                sendResponse({ ok: true, syncedNative, state: nextState });
+                sendResponse({
+                  ok: true,
+                  syncedNative,
+                  ...(reason ? { reason } : {}),
+                  state: nextState,
+                });
                 return true;
               }
               case 'deleteSession': {
@@ -447,6 +457,7 @@ export async function handleConversationControlUiAction(
                       titleHint: msg.titleHint,
                     }).catch(() => null);
                     syncedNative = Boolean(actResp?.ok && actResp.syncedNative);
+                    env.invalidateSidebarCache?.(target.tabId);
                   }
                 }
                 const nextState = await stateFor();
@@ -476,6 +487,7 @@ export async function handleConversationControlUiAction(
                   }).catch(() => null);
                   syncedNative = Boolean(actResp?.ok && actResp.syncedNative);
                   reason = actResp?.reason;
+                  env.invalidateSidebarCache?.(target.tabId);
                 }
                 const nextState = await stateFor();
                 await broadcastDashboardState();
@@ -568,6 +580,7 @@ export async function handleConversationControlUiAction(
                   await resolved.slot.runtime.pause();
                 }
                 env.recentSessionsDirty = true;
+                refreshToolbarBadge();
                 sendResponse({ ok: true, state: await stateFor(senderHostTab ?? resolved?.target) });
                 return true;
               }
@@ -716,6 +729,7 @@ export async function handleConversationControlUiAction(
                   tabId: slot.tabId,
                 });
                 env.recentSessionsDirty = true;
+                refreshToolbarBadge();
                 const nextState = await stateFor(senderHostTab ?? resolved.target);
                 await broadcastDashboardState();
                 sendResponse({ ok: true, state: nextState });

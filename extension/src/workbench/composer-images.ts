@@ -27,12 +27,14 @@ export interface WorkbenchComposerImagesHandle {
   isLightboxOpen(): boolean;
   setImagePrewarmState(imageId: string, state: ComposerImagePrewarmState, detail?: string): void;
   addFiles(files: FileList | File[]): Promise<number>;
+  /** Opens the native file chooser for images / PDF / code attachments. */
+  openFilePicker(): void;
   clear(opts?: { silent?: boolean }): void;
   dispose(): void;
 }
 
-const DEFAULT_MAX_IMAGES = 6;
-const DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB per image
+const DEFAULT_MAX_IMAGES = 10;
+const DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB per file
 const SENT_IMAGES_CACHE_KEY = 'gcb:wb-sent-images-v1';
 const MAX_CACHED_PROMPTS = 10;
 const MAX_CACHED_TOTAL_CHARS = 3 * 1024 * 1024;
@@ -40,14 +42,45 @@ export const IMAGE_ONLY_FALLBACK_PROMPT = '请查看附带的图片。';
 export const FILE_ONLY_FALLBACK_PROMPT = '请查看附带的文件。';
 
 const SUPPORTED_NON_IMAGE_EXT_RE =
-  /\.(?:pdf|txt|md|markdown|json|csv|tsv|xml|yaml|yml|toml|ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|kt|kts|gradle|dart|c|cc|cpp|h|hpp|cs|rb|php|swift|scala|sql|sh|bash|zsh|ps1|cmd|bat|html|htm|css|vue|svelte|astro|proto|graphql|lock|ini|cfg|conf|log)$/i;
+  /\.(?:pdf|doc|docx|xls|xlsx|ppt|pptx|rtf|odt|ods|odp|mp3|wav|m4a|ogg|flac|aac|opus|weba|mp4|webm|mov|mkv|mpeg|mpg|avi|zip|txt|md|markdown|json|csv|tsv|xml|yaml|yml|toml|ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|kt|kts|gradle|dart|c|cc|cpp|h|hpp|cs|rb|php|swift|scala|sql|sh|bash|zsh|ps1|cmd|bat|html|htm|css|vue|svelte|astro|proto|graphql|lock|ini|cfg|conf|log)$/i;
 
 function isSupportedComposerFile(file: File): boolean {
-  if (file.type.startsWith('image/')) return true;
-  if (file.type === 'application/pdf' || file.type.startsWith('text/') || file.type === 'application/json') {
+  if (
+    file.type.startsWith('image/') ||
+    file.type.startsWith('audio/') ||
+    file.type.startsWith('video/') ||
+    file.type.startsWith('text/') ||
+    file.type === 'application/pdf' ||
+    file.type === 'application/json' ||
+    file.type === 'application/zip' ||
+    file.type === 'application/x-zip-compressed' ||
+    file.type === 'application/msword' ||
+    file.type === 'application/rtf' ||
+    file.type.startsWith('application/vnd.ms-') ||
+    file.type.startsWith('application/vnd.openxmlformats-') ||
+    file.type.startsWith('application/vnd.oasis.opendocument.')
+  ) {
     return true;
   }
   return SUPPORTED_NON_IMAGE_EXT_RE.test(file.name || '');
+}
+
+function resolveFileBadgeMeta(
+  fileName: string,
+  kind: NonNullable<ComposerImageAttachment['kind']>,
+): { label: string; toneClass: string } {
+  const ext = fileName.includes('.')
+    ? fileName.slice(fileName.lastIndexOf('.') + 1).toLowerCase()
+    : '';
+  if (ext === 'pdf') return { label: 'PDF', toneClass: 'is-pdf' };
+  if (['doc', 'docx', 'rtf', 'odt'].includes(ext)) return { label: 'DOC', toneClass: 'is-doc' };
+  if (['xls', 'xlsx', 'csv', 'tsv', 'ods'].includes(ext)) return { label: 'XLS', toneClass: 'is-sheet' };
+  if (['ppt', 'pptx', 'odp'].includes(ext)) return { label: 'PPT', toneClass: 'is-slide' };
+  if (kind === 'audio') return { label: 'AUD', toneClass: 'is-audio' };
+  if (kind === 'video') return { label: 'VID', toneClass: 'is-video' };
+  if (kind === 'archive' || ext === 'zip') return { label: 'ZIP', toneClass: 'is-zip' };
+  if (kind === 'code') return { label: ext.slice(0, 4).toUpperCase() || 'CODE', toneClass: 'is-code' };
+  return { label: ext.slice(0, 4).toUpperCase() || 'FILE', toneClass: 'is-doc' };
 }
 
 function formatAttachmentBytes(bytes?: number): string {
@@ -126,42 +159,9 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-function createImageIconSvg(doc: Document): SVGSVGElement {
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = doc.createElementNS(ns, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('width', '14');
-  svg.setAttribute('height', '14');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
-  svg.setAttribute('aria-hidden', 'true');
-
-  const rect = doc.createElementNS(ns, 'rect');
-  rect.setAttribute('x', '3');
-  rect.setAttribute('y', '3');
-  rect.setAttribute('width', '18');
-  rect.setAttribute('height', '18');
-  rect.setAttribute('rx', '2');
-  rect.setAttribute('ry', '2');
-
-  const circle = doc.createElementNS(ns, 'circle');
-  circle.setAttribute('cx', '8.5');
-  circle.setAttribute('cy', '8.5');
-  circle.setAttribute('r', '1.5');
-
-  const poly = doc.createElementNS(ns, 'polyline');
-  poly.setAttribute('points', '21 15 16 10 5 21');
-
-  svg.append(rect, circle, poly);
-  return svg;
-}
-
 /**
  * Mounts image attachment support inside the Workbench composer:
- * - Paste (Ctrl+V / Cmd+V), Drag & Drop, and "+ 图片" file picker button
+ * - Paste (Ctrl+V / Cmd+V), Drag & Drop, and `openFilePicker()` (triggered from the composer "+" menu)
  * - Live thumbnail preview strip inside `.wb-composer` with individual remove & lightbox zoom
  * - Image-only submission helper (auto-fills a concise prompt when sending images without text)
  * - Displays thumbnails of sent images inside matching `.wb-user-bubble` turns in the chat stream
@@ -281,7 +281,8 @@ export function mountWorkbenchComposerImages(
     }
     const input = doc.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*,.pdf,.txt,.md,.json,.csv,.tsv,.xml,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.kt,.dart,.c,.cpp,.h,.cs,.rb,.php,.swift,.sql,.sh,.ps1,.html,.css,.vue,.svelte,.log';
+    input.accept =
+      'image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.odt,.ods,.odp,.zip,.txt,.md,.json,.csv,.tsv,.xml,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.kt,.dart,.c,.cpp,.h,.cs,.rb,.php,.swift,.sql,.sh,.ps1,.html,.css,.vue,.svelte,.log';
     input.multiple = true;
     input.hidden = true;
     input.dataset.testid = 'wb-composer-file-input';
@@ -300,7 +301,7 @@ export function mountWorkbenchComposerImages(
     return images.map((i) => i.id).join(',');
   }
 
-  let cachedAddImageBtn: HTMLElement | null = null;
+  let cachedComposerEl: HTMLElement | null = null;
   let cachedImageStripEl: HTMLElement | null = null;
   let sentImagesVersion = 0;
   const checkedBubbleVersion = new WeakMap<HTMLElement, number>();
@@ -309,31 +310,14 @@ export function mountWorkbenchComposerImages(
     const comp = root.querySelector<HTMLElement>('.wb-composer');
     const compLeft = comp?.querySelector<HTMLElement>('.wb-composer-left') ?? null;
     if (!comp || !compLeft) {
-      cachedAddImageBtn = null;
+      cachedComposerEl = null;
       cachedImageStripEl = null;
       return;
     }
+    // The attachment picker entry lives in the composer "+" menu (composer-capabilities-ui).
+    cachedComposerEl = comp;
 
-    // 1. Ensure "+ 图片" button exists in .wb-composer-left
-    let addBtn = compLeft.querySelector<HTMLElement>('[data-testid="wb-composer-add-image"]');
-    if (!addBtn) {
-      const nextBtn = doc.createElement('button');
-      nextBtn.type = 'button';
-      nextBtn.className = 'wb-btn wb-btn-ghost wb-composer-add-img-btn';
-      nextBtn.dataset.testid = 'wb-composer-add-image';
-      nextBtn.title = '添加图片、PDF 或代码/文档附件（支持直接粘贴截图与拖拽文件到输入框）';
-      const label = doc.createElement('span');
-      label.textContent = '附件';
-      nextBtn.append(createImageIconSvg(doc), label);
-      nextBtn.addEventListener('click', () => {
-        ensureHiddenFileInput().click();
-      });
-      compLeft.appendChild(nextBtn);
-      addBtn = nextBtn;
-    }
-    cachedAddImageBtn = addBtn;
-
-    // 2. Ensure thumbnail strip matches current images state
+    // Ensure thumbnail strip matches current images state
     const notifyImageCount = () => {
       const nextCount = String(images.length);
       if (comp.dataset.gcbImgCount !== nextCount) {
@@ -371,23 +355,27 @@ export function mountWorkbenchComposerImages(
     strip.dataset.gcbImgSig = sig;
 
     for (const img of images) {
-      const isImage =
-        (img.kind ?? classifyAttachmentKind(img.name, img.mimeType)) === 'image';
+      const kind = img.kind ?? classifyAttachmentKind(img.name, img.mimeType);
+      const isImage = kind === 'image';
       const chip = doc.createElement('div');
       chip.className = isImage ? 'wb-composer-img-chip' : 'wb-composer-file-chip';
       chip.dataset.testid = isImage ? 'wb-composer-img-chip' : 'wb-composer-file-chip';
       chip.dataset.imageId = img.id;
+      chip.dataset.attachmentKind = kind;
       chip.title = isImage ? `${img.name}（点击查看大图）` : `${img.name}`;
 
-      let mainPreviewEl: HTMLElement;
       if (isImage) {
         const thumb = doc.createElement('img');
         thumb.className = 'wb-composer-img-thumb';
         thumb.src = img.dataUrl;
         thumb.alt = img.name;
         thumb.addEventListener('click', () => openLightbox(img));
-        mainPreviewEl = thumb;
+        chip.appendChild(thumb);
       } else {
+        const badgeMeta = resolveFileBadgeMeta(img.name, kind);
+        const badge = doc.createElement('span');
+        badge.className = `wb-composer-file-badge ${badgeMeta.toneClass}`;
+        badge.textContent = badgeMeta.label;
         const infoWrap = doc.createElement('div');
         infoWrap.className = 'wb-composer-file-chip-info';
         const nm = doc.createElement('span');
@@ -401,7 +389,7 @@ export function mountWorkbenchComposerImages(
         const szLabel = formatAttachmentBytes(img.sizeBytes);
         sz.textContent = szLabel ? `${ext} · ${szLabel}` : ext;
         infoWrap.append(nm, sz);
-        mainPreviewEl = infoWrap;
+        chip.append(badge, infoWrap);
       }
 
       const statusBadge = doc.createElement('span');
@@ -414,7 +402,7 @@ export function mountWorkbenchComposerImages(
       removeBtn.type = 'button';
       removeBtn.className = 'wb-composer-img-remove';
       removeBtn.dataset.testid = 'wb-composer-img-remove';
-      removeBtn.setAttribute('aria-label', `移除图片 ${img.name}`);
+      removeBtn.setAttribute('aria-label', isImage ? `移除图片 ${img.name}` : `移除文件 ${img.name}`);
       removeBtn.textContent = '×';
       removeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -427,7 +415,7 @@ export function mountWorkbenchComposerImages(
         }
       });
 
-      chip.append(mainPreviewEl, statusBadge, removeBtn);
+      chip.append(statusBadge, removeBtn);
       strip.appendChild(chip);
     }
 
@@ -464,13 +452,30 @@ export function mountWorkbenchComposerImages(
       row.className = 'wb-bubble-images';
       row.dataset.testid = 'wb-user-bubble-images';
       for (const img of matched) {
-        const thumb = doc.createElement('img');
-        thumb.className = 'wb-bubble-img-thumb';
-        thumb.src = img.dataUrl;
-        thumb.alt = img.name;
-        thumb.title = `${img.name}（点击查看大图）`;
-        thumb.addEventListener('click', () => openLightbox(img));
-        row.appendChild(thumb);
+        const kind = img.kind ?? classifyAttachmentKind(img.name, img.mimeType);
+        if (kind === 'image') {
+          const thumb = doc.createElement('img');
+          thumb.className = 'wb-bubble-img-thumb';
+          thumb.src = img.dataUrl;
+          thumb.alt = img.name;
+          thumb.title = `${img.name}（点击查看大图）`;
+          thumb.addEventListener('click', () => openLightbox(img));
+          row.appendChild(thumb);
+        } else {
+          const badgeMeta = resolveFileBadgeMeta(img.name, kind);
+          const chip = doc.createElement('span');
+          chip.className = 'wb-bubble-file-chip';
+          chip.dataset.testid = 'wb-user-bubble-file-chip';
+          chip.title = img.name;
+          const badge = doc.createElement('span');
+          badge.className = `wb-composer-file-badge ${badgeMeta.toneClass}`;
+          badge.textContent = badgeMeta.label;
+          const nameEl = doc.createElement('span');
+          nameEl.className = 'wb-bubble-file-chip-name';
+          nameEl.textContent = img.name;
+          chip.append(badge, nameEl);
+          row.appendChild(chip);
+        }
       }
       bubble.prepend(row);
     }
@@ -645,12 +650,12 @@ export function mountWorkbenchComposerImages(
   };
 
   const observer = new MutationObserver((records) => {
-    const btnDetached =
-      !cachedAddImageBtn || !cachedAddImageBtn.isConnected || !root.contains(cachedAddImageBtn);
+    const composerDetached =
+      !cachedComposerEl || !cachedComposerEl.isConnected || !root.contains(cachedComposerEl);
     const stripDetached =
       images.length > 0 &&
       (!cachedImageStripEl || !cachedImageStripEl.isConnected || !root.contains(cachedImageStripEl));
-    if (btnDetached || stripDetached) {
+    if (composerDetached || stripDetached) {
       syncComposerDom();
     }
     if (sentImagesByPrompt.size > 0) {
@@ -825,6 +830,9 @@ export function mountWorkbenchComposerImages(
       updateSingleChipBadge(imageId);
     },
     addFiles,
+    openFilePicker() {
+      ensureHiddenFileInput().click();
+    },
     clear(clearOpts?: { silent?: boolean }) {
       const prev = [...images];
       images = [];

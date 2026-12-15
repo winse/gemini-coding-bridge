@@ -15,10 +15,10 @@ import {
 } from '../src/adapter/common/image-uploader';
 import { populateComposer } from '../src/adapter/common/payload';
 import {
+  inspectGeminiComposerToolsWithMenu,
   readGeminiComposerToolsSnapshot,
   toggleGeminiComposerTool,
 } from '../src/adapter/gemini/composer-tools';
-import { mountGeminiComposerEnhancer } from '../src/inpage/gemini-composer-enhancer';
 import { editUserTurnInPage } from '../src/adapter/common/turn-editor';
 import {
   ensureModelSelectionApplied,
@@ -91,20 +91,11 @@ export default defineContentScript({
       initialPageSupported,
       onModeChange(nextMode) {
         domCompactor.setWorkbenchOccluded(nextMode === 'full');
-        composerEnhancer.setWorkbenchMode(nextMode);
       },
       onContextInvalidated() {
         contextGuard.markInvalidated();
       },
     });
-    const composerEnhancer = mountGeminiComposerEnhancer({
-      doc: document,
-      win: window,
-      initialWorkbenchMode: inPageWorkbench.getMode(),
-      initialPageSupported,
-    });
-    contextGuard.onInvalidated(() => composerEnhancer.dispose());
-
     const focusGuard = createHostFocusGuard({
       doc: document,
       target: {
@@ -199,7 +190,6 @@ export default defineContentScript({
       onChange(supported) {
         if (!contextGuard.isValid()) return;
         inPageWorkbench.setPageSupported(supported);
-        composerEnhancer.setPageSupported(supported);
         if (!supported) {
           navGuard.updateState({ active: false });
         } else {
@@ -468,7 +458,12 @@ export default defineContentScript({
                 sendResponse({ ok: true, method: 'reload' });
               }
             } else if (msg.cmd === 'getComposerTools') {
-              sendResponse({ ok: true, composerTools: readGeminiComposerToolsSnapshot(document) });
+              const composerTools = msg.openMenu
+                ? await focusGuard.run('getComposerTools', () =>
+                    inspectGeminiComposerToolsWithMenu(document),
+                  )
+                : readGeminiComposerToolsSnapshot(document);
+              sendResponse({ ok: true, composerTools });
             } else if (msg.cmd === 'toggleComposerTool' && typeof msg.toolIdOrLabel === 'string') {
               const targetTool = msg.toolIdOrLabel;
               const composerTools = await focusGuard.run('toggleComposerTool', () =>

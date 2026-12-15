@@ -1,5 +1,6 @@
 import { isLikelyCompletedProseWithoutDone } from '../protocol/drift-detector';
 import { isLikelyModelRefusal, isTransientCapabilityDisclaimer } from '../protocol/prompt';
+import { classifyDomUserTurn, repairLeakedDomUserMessages } from '../storage/history-sync';
 import {
   ChatMessage,
   SubagentSummaryRecord,
@@ -101,10 +102,13 @@ const RECEIPT_REFERENCE_RE =
 function isLeakedInternalEnvelopeText(raw: string): boolean {
   const text = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
   if (!text) return false;
-  return (
+  if (
     /以下(?:为|是)本地工具的?执行结果[（(](?:GCB\/1|仅以系统提供)/.test(text) &&
     (/"type"\s*:\s*"results"/.test(text) || /\[下轮回显标识\]\s*v=1\s*\|/.test(text))
-  );
+  ) {
+    return true;
+  }
+  return classifyDomUserTurn(text).isInternalGcbEnvelope;
 }
 
 function isLeakedInternalUserMessage(msg: ChatMessage): boolean {
@@ -465,9 +469,10 @@ export function formatProcessSummaryParts(summary: ChatProcessSummary): {
 export function groupChatTimelineSegments(
   messages: readonly ChatMessage[],
 ): ChatTimelineSegment[] {
+  const sanitizedMessages = repairLeakedDomUserMessages(messages).messages;
   const buckets: Array<{ userMessage: ChatMessage | null; body: ChatMessage[] }> = [];
 
-  for (const msg of messages) {
+  for (const msg of sanitizedMessages) {
     if (isLeakedInternalUserMessage(msg)) {
       continue;
     }

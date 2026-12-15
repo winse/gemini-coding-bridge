@@ -7,6 +7,7 @@ import {
   extractUserTurnBlockText,
   isStandaloneGcbResultsJson,
   isStandaloneGcbV1Json,
+  isThinkingOnlyPlaceholderText,
   measureAssistantThoughtsLength,
   normalizeCodeBlockText,
 } from '../common/display';
@@ -19,6 +20,7 @@ import {
   isScreenReaderHiddenWithinTurn,
   PLATFORM_BLOCK_KEYWORDS,
 } from '../common/dom';
+import { readComposerInputText } from '../common/payload';
 import { ConversationSnapshot, ConversationTranscript, DomTranscriptTurn } from '../common/types';
 import {
   AISTUDIO_BUSY_DOC_SELECTOR,
@@ -457,7 +459,12 @@ export function readAIStudioTranscript(
         AISTUDIO_SELECTORS.gcbCodeBlocks,
         gcbCodeBlocks,
       );
-      if (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) continue;
+      if (
+        (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) ||
+        (!display.displayProse && gcbCodeBlocks.length === 0 && isThinkingOnlyPlaceholderText(rawText))
+      ) {
+        continue;
+      }
       turns.push({
         role: 'assistant',
         index: item.roleIdx,
@@ -510,11 +517,7 @@ export function readAIStudioSnapshot(
 
   const composer = findAIStudioComposer(doc);
   const composerReady = Boolean(composer);
-  const draft = composer
-    ? composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement
-      ? composer.value.trim()
-      : (composer.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
-    : '';
+  const draft = composer ? readComposerInputText(composer) : '';
   const lastUserText = lastUser
     ? (lastUser.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
     : '';
@@ -563,8 +566,20 @@ export function readAIStudioSnapshot(
   }
 
   const hasResponseActions = hasVisibleAIStudioResponseActions(lastAssistant);
+  const thinkingPlaceholderActive = Boolean(
+    !generating &&
+      lastTurnRole === 'model' &&
+      lastAssistant &&
+      !hasResponseActions &&
+      gcbCodeBlocks.length === 0 &&
+      !display.streamingGcbBlock &&
+      !activeGeneratingCode &&
+      display.displayProse.length === 0 &&
+      isThinkingOnlyPlaceholderText(text),
+  );
+  const effectiveGenerating = generating || thinkingPlaceholderActive;
   const thinkingStatus =
-    generating && lastTurnRole === 'model' && lastAssistant
+    effectiveGenerating && lastTurnRole === 'model' && lastAssistant
       ? extractAssistantThinkingStatus(lastAssistant, {
           allowFallbackScan:
             !display.displayProse &&
@@ -575,7 +590,7 @@ export function readAIStudioSnapshot(
       : null;
   const measuredThoughtsLength = measureAssistantThoughtsLength(lastAssistant);
   const thinkingTextLength =
-    generating && thinkingStatus
+    effectiveGenerating && thinkingStatus
       ? Math.max(measuredThoughtsLength, thinkingStatus.length)
       : measuredThoughtsLength;
 
@@ -594,7 +609,7 @@ export function readAIStudioSnapshot(
     streamingGcbRaw: display.streamingGcbRaw,
     thinkingTextLength,
     thinkingStatus,
-    generating,
+    generating: effectiveGenerating,
     draft,
     composerReady,
     lastUserText,

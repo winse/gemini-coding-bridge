@@ -86,6 +86,57 @@ const STEERING_HEADERS = [
 const LEADING_USER_SR_PREFIX_RE =
   /^(?:You\s+said|你说|你說)(?:[:：])?(?:[ \t]*\n+|[ \t]*(?=(?:以下为本地工具|\[(?:用户|主代理|系统节奏|协议自愈|格式提醒|后台|文件锁)|你是当前用户授权|（请结合上方)))/i;
 
+const GCB_ROUND_IDENTITY_RE =
+  /\[(?:本轮标识|下轮回显标识)\]\s*v=1\s*\|\s*session="[^"\n]+"(?:\s*\|\s*request="[^"\n]+")?(?:\s*\|\s*round=\d+)?(?:\s*\|\s*rerun=\d+)?/;
+
+const GCB_TRAILER_AFTER_ID_RE =
+  /^\s*(?:\|\s*(?:末尾输出|请在可见回复末尾输出)|请(?:继续|基于(?:最新指令|上述最新完成结果)[，,]?)?在(?:同一条)?(?:最终)?(?:可见)?回复末尾(?:立即)?输出|请继续使用\s*GCB\/1\s*的|请直接在本条(?:最终)?(?:可见)?回复末尾|请按标准\s*GCB\/1\s*协议输出|请将操作拆分为更小的单步调用|\[当前任务目标\]|\[最近进展\]|\[内置本地工具签名\]|\[输出格式示例\]|\[协议自愈提醒|\[协议提醒\]|\[格式提醒\]|说明：(?:请按纯文本在回复末尾输出|思考过程))/;
+
+const GCB_PROTOCOL_SIGNAL_RE =
+  /(?:\[(?:本轮标识|下轮回显标识)\]\s*v=1\s*\||请(?:继续|基于(?:最新指令|上述最新完成结果)[，,]?)?在(?:同一条)?(?:最终)?(?:可见)?回复末尾(?:立即)?输出|请继续使用\s*GCB\/1\s*的|请直接在本条(?:最终)?(?:可见)?回复末尾|请按标准\s*GCB\/1\s*协议输出|\[内置本地工具签名\]|\[输出格式示例\]|\[文件锁冲突处理确认\]|（请结合上方已有对话历史)/;
+
+const EMBEDDED_INTERNAL_ENVELOPE_RE =
+  /(?:\[协议自愈提醒|\[格式提醒\]|\[系统节奏提醒\]|\[后台异步作业\/子代理完成事件通知\]|\[后台等待已唤醒\]|上一条回复中的\s*GCB\/1\s*协议块缺失或格式无效)/;
+
+function unwrapFollowupBlock(section: string): string {
+  const firstClose = section.indexOf(']');
+  const afterHeader = firstClose !== -1 ? section.slice(firstClose + 1) : section;
+  const idIdx = afterHeader.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
+  const tailIdx =
+    idIdx !== -1
+      ? idIdx
+      : afterHeader.search(/(?:\n|\s*)请(?:继续)?在(?:同一条)?(?:最终)?(?:可见)?回复末尾(?:立即)?输出/);
+  return (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+}
+
+function unwrapSubagentFollowupBlock(section: string): string {
+  const firstClose = section.indexOf(']');
+  const afterHeader = firstClose !== -1 ? section.slice(firstClose + 1) : section;
+  const idIdx = afterHeader.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
+  const tailIdx =
+    idIdx !== -1
+      ? idIdx
+      : afterHeader.search(
+          /(?:\n|\s*)(?:请继续使用\s*GCB\/1\s*的|请(?:继续)?在(?:同一条)?(?:最终)?(?:可见)?回复末尾(?:立即)?输出)/,
+        );
+  return (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+}
+
+function unwrapMidGenSteeringBlock(section: string): string[] {
+  const firstClose = section.indexOf(']');
+  const afterHeader = firstClose !== -1 ? section.slice(firstClose + 1) : section;
+  const idIdx = afterHeader.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
+  const tailIdx =
+    idIdx !== -1
+      ? idIdx
+      : afterHeader.search(/(?:\n|\s*)请基于最新指令/);
+  const content = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+  return content
+    .split('\n')
+    .map((l) => l.replace(/^\s*[-*]\s+/, '').trim())
+    .filter(Boolean);
+}
+
 function stripGcbMentionContextFromRawTurn(text: string): string {
   if (!text.includes('[GCB_MENTION_CONTEXT_START]')) {
     return text;
@@ -149,6 +200,22 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
     }
   }
 
+  // File-lock skip note prepended ahead of a real `[用户追问 · ...]` follow-up (`continueUserConversation`)
+  if (body.startsWith('[文件锁冲突处理确认]')) {
+    const lockFollowupIdx = body.indexOf('[用户追问 ·');
+    if (lockFollowupIdx !== -1) {
+      const extracted = unwrapFollowupBlock(body.slice(lockFollowupIdx));
+      if (extracted) {
+        return {
+          isInternalGcbEnvelope: false,
+          extractedUserPrompt: extracted,
+          extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+          hasGcbWrapper: true,
+        };
+      }
+    }
+  }
+
   // Machine-generated tool results, drift reminders, protocol reminders, mailbox notifications
   if (INTERNAL_ENVELOPE_MARKERS.some((marker) => body.startsWith(marker))) {
     return {
@@ -160,17 +227,17 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
 
   // Follow-up user prompt wrapper (`continueUserConversation`)
   if (body.startsWith('[用户追问 ·')) {
-    const firstClose = body.indexOf(']');
-    const afterHeader = firstClose !== -1 ? body.slice(firstClose + 1) : body;
-    const idIdx = afterHeader.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
-    const tailIdx =
-      idIdx !== -1
-        ? idIdx
-        : afterHeader.search(/(?:\n|\s*)请继续在(?:同一条)?回复末尾输出/);
-    const extracted = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+    const extracted = unwrapFollowupBlock(body);
+    if (!extracted) {
+      return {
+        isInternalGcbEnvelope: true,
+        extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+        hasGcbWrapper: true,
+      };
+    }
     return {
       isInternalGcbEnvelope: false,
-      extractedUserPrompt: extracted || body,
+      extractedUserPrompt: extracted,
       extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
       hasGcbWrapper: true,
     };
@@ -178,18 +245,7 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
 
   // Immediate mid-generation steering wrapper (`steerImmediately`)
   if (body.startsWith('[用户在生成中直接插队纠偏 ·') || body.startsWith('[用户在生成中补充提示 ·')) {
-    const firstClose = body.indexOf(']');
-    const afterHeader = firstClose !== -1 ? body.slice(firstClose + 1) : body;
-    const idIdx = afterHeader.search(/(?:\n|\s*)\[本轮标识\]\s*v=1\s*\|/);
-    const tailIdx =
-      idIdx !== -1
-        ? idIdx
-        : afterHeader.search(/(?:\n|\s*)请基于最新指令/);
-    const section = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
-    const steerItems = section
-      .split('\n')
-      .map((l) => l.replace(/^\s*[-*]\s+/, '').trim())
-      .filter(Boolean);
+    const steerItems = unwrapMidGenSteeringBlock(body);
     const mergedSteers = [...steeringTexts, ...steerItems];
     return {
       isInternalGcbEnvelope: true,
@@ -200,13 +256,17 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
 
   // Subagent follow-up prompt wrapper (`continueWithFollowup`)
   if (body.startsWith('[主代理追加指令 ·')) {
-    const firstClose = body.indexOf(']');
-    const afterHeader = firstClose !== -1 ? body.slice(firstClose + 1) : body;
-    const tailIdx = afterHeader.search(/(?:\n|\s*)请继续使用\s*GCB\/1\s*的/);
-    const extracted = (tailIdx !== -1 ? afterHeader.slice(0, tailIdx) : afterHeader).trim();
+    const extracted = unwrapSubagentFollowupBlock(body);
+    if (!extracted) {
+      return {
+        isInternalGcbEnvelope: true,
+        extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+        hasGcbWrapper: true,
+      };
+    }
     return {
       isInternalGcbEnvelope: false,
-      extractedUserPrompt: extracted || body,
+      extractedUserPrompt: extracted,
       extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
       hasGcbWrapper: true,
     };
@@ -244,7 +304,7 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
 
   // Also guard against internal results envelope with stray leading whitespace/prefix
   if (
-    /以下为本地工具执行结果[（(]GCB\/1/.test(body) &&
+    /以下(?:为|是)本地工具的?执行结果[（(](?:GCB\/1|仅以系统提供)/.test(body) &&
     (/"type"\s*:\s*"results"/.test(body) || /\[下轮回显标识\]\s*v=1\s*\|/.test(body))
   ) {
     return {
@@ -252,6 +312,110 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
       extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
       hasGcbWrapper: true,
     };
+  }
+
+  // Corrupted / duplicated GCB follow-up wrapper where a leading fragment (e.g. from partial Quill replacement)
+  // appears before the intact `[用户追问 · ...]` / `[主代理追加指令 · ...]` / mid-gen steering wrapper.
+  const embeddedFollowupIdx = body.indexOf('[用户追问 ·');
+  if (embeddedFollowupIdx > 0) {
+    const prefix = body.slice(0, embeddedFollowupIdx);
+    const suffix = body.slice(embeddedFollowupIdx);
+    if (GCB_PROTOCOL_SIGNAL_RE.test(prefix) && GCB_PROTOCOL_SIGNAL_RE.test(suffix)) {
+      const extracted = unwrapFollowupBlock(suffix);
+      if (!extracted) {
+        return {
+          isInternalGcbEnvelope: true,
+          extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+          hasGcbWrapper: true,
+        };
+      }
+      return {
+        isInternalGcbEnvelope: false,
+        extractedUserPrompt: extracted,
+        extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+        hasGcbWrapper: true,
+      };
+    }
+  }
+
+  const embeddedSubagentIdx = body.indexOf('[主代理追加指令 ·');
+  if (embeddedSubagentIdx > 0) {
+    const prefix = body.slice(0, embeddedSubagentIdx);
+    const suffix = body.slice(embeddedSubagentIdx);
+    if (GCB_PROTOCOL_SIGNAL_RE.test(prefix) && GCB_PROTOCOL_SIGNAL_RE.test(suffix)) {
+      const extracted = unwrapSubagentFollowupBlock(suffix);
+      if (!extracted) {
+        return {
+          isInternalGcbEnvelope: true,
+          extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+          hasGcbWrapper: true,
+        };
+      }
+      return {
+        isInternalGcbEnvelope: false,
+        extractedUserPrompt: extracted,
+        extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+        hasGcbWrapper: true,
+      };
+    }
+  }
+
+  const embeddedSteerIdx = Math.max(
+    body.indexOf('[用户在生成中直接插队纠偏 ·'),
+    body.indexOf('[用户在生成中补充提示 ·'),
+  );
+  if (embeddedSteerIdx > 0) {
+    const prefix = body.slice(0, embeddedSteerIdx);
+    const suffix = body.slice(embeddedSteerIdx);
+    if (GCB_PROTOCOL_SIGNAL_RE.test(prefix) && GCB_PROTOCOL_SIGNAL_RE.test(suffix)) {
+      const steerItems = unwrapMidGenSteeringBlock(suffix);
+      const mergedSteers = [...steeringTexts, ...steerItems];
+      return {
+        isInternalGcbEnvelope: true,
+        extractedSteeringTexts: mergedSteers.length > 0 ? mergedSteers : undefined,
+        hasGcbWrapper: true,
+      };
+    }
+  }
+
+  // Embedded internal protocol/drift/mailbox envelopes with stray prefix or duplicated fragment
+  const embeddedInternalMatch = EMBEDDED_INTERNAL_ENVELOPE_RE.exec(body);
+  if (
+    embeddedInternalMatch &&
+    (GCB_ROUND_IDENTITY_RE.test(body) ||
+      body.includes('[内置本地工具签名]') ||
+      body.includes('[输出格式示例]'))
+  ) {
+    const prefix = body.slice(0, embeddedInternalMatch.index).trim();
+    if (!prefix || GCB_PROTOCOL_SIGNAL_RE.test(prefix)) {
+      return {
+        isInternalGcbEnvelope: true,
+        extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+        hasGcbWrapper: true,
+      };
+    }
+  }
+
+  // Missing-header follow-up turn: `<userPrompt>[本轮标识] v=1 | session="..." ... <GCB trailer>`
+  const idMatch = GCB_ROUND_IDENTITY_RE.exec(body);
+  if (idMatch) {
+    const afterId = body.slice(idMatch.index + idMatch[0].length);
+    if (GCB_TRAILER_AFTER_ID_RE.test(afterId)) {
+      const beforeId = body.slice(0, idMatch.index).trim();
+      if (!beforeId || INTERNAL_ENVELOPE_MARKERS.some((marker) => beforeId.startsWith(marker))) {
+        return {
+          isInternalGcbEnvelope: true,
+          extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+          hasGcbWrapper: true,
+        };
+      }
+      return {
+        isInternalGcbEnvelope: false,
+        extractedUserPrompt: beforeId,
+        extractedSteeringTexts: steeringTexts.length > 0 ? steeringTexts : undefined,
+        hasGcbWrapper: true,
+      };
+    }
   }
 
   return {
@@ -444,6 +608,155 @@ function earliestTimestamp(cp: TaskCheckpoint): number {
   return resolveCheckpointStartedAtMs(cp);
 }
 
+const QUICK_GCB_USER_WRAPPER_HINT_RE =
+  /\[|以下(?:为|是)本地工具|你是当前用户授权|上一条回复中的\s*GCB\/1|请继续在(?:同一条)?回复末尾输出|请基于最新指令|请继续使用\s*GCB\/1/;
+
+/**
+ * Retroactively repairs persisted user messages that leaked raw GCB protocol wrappers or
+ * internal envelopes from DOM backfill (`msg-dom-u-*`):
+ * - Drops leaked internal GCB envelopes (tool results, drift reminders, protocol notices).
+ * - Deduplicates a wrapped `msg-dom-u-*` copy that matches the preceding unfinished user turn,
+ *   transferring its `domMessageKey` so future DOM reconciliations stay anchored.
+ * - Unwraps any standalone wrapped `msg-dom-u-*` message in place so raw `[本轮标识]` /
+ *   `[用户追问 · ...]` boilerplate never surfaces in the Workbench.
+ */
+export function repairLeakedDomUserMessages(
+  messages: readonly ChatMessage[],
+): { messages: ChatMessage[]; changed: boolean } {
+  if (messages.length === 0) {
+    return { messages: [], changed: false };
+  }
+
+  let mightHaveLeakedUser = false;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]!;
+    if (m.role !== 'user') continue;
+    for (let j = 0; j < m.parts.length; j += 1) {
+      const p = m.parts[j]!;
+      if (p.kind === 'text' && QUICK_GCB_USER_WRAPPER_HINT_RE.test(p.text)) {
+        mightHaveLeakedUser = true;
+        break;
+      }
+    }
+    if (mightHaveLeakedUser) break;
+  }
+  if (!mightHaveLeakedUser) {
+    return { messages: messages as ChatMessage[], changed: false };
+  }
+
+  const out: ChatMessage[] = [];
+  let changed = false;
+  let lastUserMsg: ChatMessage | null = null;
+  let hasCompletedSinceLastUser = false;
+
+  for (const rawMsg of messages) {
+    if (rawMsg.role === 'assistant') {
+      if (rawMsg.parts.some((p) => p.kind === 'walkthrough')) {
+        hasCompletedSinceLastUser = true;
+      }
+      out.push(rawMsg);
+      continue;
+    }
+
+    if (rawMsg.role !== 'user') {
+      out.push(rawMsg);
+      continue;
+    }
+
+    const isDomSynthesizedUser = rawMsg.id.startsWith('msg-dom-u-');
+    const textParts = rawMsg.parts.filter(
+      (p): p is { kind: 'text'; text: string } => p.kind === 'text',
+    );
+    if (textParts.length === 0) {
+      out.push(rawMsg);
+      continue;
+    }
+
+    const nonTextParts = rawMsg.parts.filter((p) => p.kind !== 'text');
+    let allTextInternal = true;
+    let msgModified = false;
+    let msgHadWrapper = false;
+    const cleanedParts: ChatMessagePart[] = [...nonTextParts];
+
+    for (const tp of textParts) {
+      const classified = classifyDomUserTurn(tp.text);
+      if (classified.isInternalGcbEnvelope) {
+        msgHadWrapper = true;
+        msgModified = true;
+        if (classified.extractedSteeringTexts && classified.extractedSteeringTexts.length > 0) {
+          for (const st of classified.extractedSteeringTexts) {
+            cleanedParts.push({ kind: 'steering', text: st });
+          }
+        }
+        continue;
+      }
+      allTextInternal = false;
+      if (
+        classified.hasGcbWrapper &&
+        classified.extractedUserPrompt &&
+        (isDomSynthesizedUser || Boolean(rawMsg.domMessageKey))
+      ) {
+        msgHadWrapper = true;
+        if (classified.extractedUserPrompt !== tp.text) {
+          msgModified = true;
+        }
+        cleanedParts.push({ kind: 'text', text: classified.extractedUserPrompt });
+      } else {
+        cleanedParts.push(tp);
+      }
+    }
+
+    if (allTextInternal) {
+      changed = true;
+      if (cleanedParts.length > 0) {
+        out.push({ ...rawMsg, parts: cleanedParts });
+      }
+      continue;
+    }
+
+    if (msgHadWrapper && isDomSynthesizedUser) {
+      const cleanedText = cleanedParts
+        .filter((p): p is { kind: 'text'; text: string } => p.kind === 'text')
+        .map((p) => p.text.trim())
+        .filter(Boolean)
+        .join('\n\n');
+      const cleanedNorm = normalizeComparable(cleanedText);
+      if (
+        cleanedNorm &&
+        lastUserMsg &&
+        !hasCompletedSinceLastUser &&
+        normalizeComparable(extractMessageText(lastUserMsg)) === cleanedNorm &&
+        (!lastUserMsg.domMessageKey ||
+          !rawMsg.domMessageKey ||
+          lastUserMsg.domMessageKey === rawMsg.domMessageKey)
+      ) {
+        if (!lastUserMsg.domMessageKey && rawMsg.domMessageKey) {
+          const prevIdx = out.lastIndexOf(lastUserMsg);
+          if (prevIdx !== -1) {
+            const patched: ChatMessage = { ...lastUserMsg, domMessageKey: rawMsg.domMessageKey };
+            out[prevIdx] = patched;
+            lastUserMsg = patched;
+          }
+        }
+        changed = true;
+        continue;
+      }
+    }
+
+    const nextMsg = msgModified ? { ...rawMsg, parts: cleanedParts } : rawMsg;
+    if (msgModified) {
+      changed = true;
+    }
+    out.push(nextMsg);
+    if (nextMsg.parts.some((p) => p.kind === 'text')) {
+      lastUserMsg = nextMsg;
+      hasCompletedSinceLastUser = false;
+    }
+  }
+
+  return { messages: changed ? out : [...messages], changed };
+}
+
 /**
  * Merges multiple historical IndexedDB checkpoints belonging to the same `(platform, conversationKey)`
  * into a single ordered timeline. Completely idempotent via `mergedSessionIds` + message ID deduplication.
@@ -460,7 +773,13 @@ export function mergeConversationCheckpoints(
   });
 
   if (sorted.length === 1) {
-    return { checkpoint: structuredClone(sorted[0]!), changed: false };
+    const single = structuredClone(sorted[0]!);
+    const repaired = repairLeakedDomUserMessages(single.messages ?? []);
+    if (repaired.changed) {
+      single.messages = repaired.messages;
+      return { checkpoint: single, changed: true };
+    }
+    return { checkpoint: single, changed: false };
   }
 
   // Skip any older checkpoint whose sessionId is already recorded in a newer checkpoint's mergedSessionIds
@@ -477,8 +796,14 @@ export function mergeConversationCheckpoints(
 
   const activeChain = sorted.filter((cp) => !alreadyMergedIntoNewer.has(cp.sessionId));
   if (activeChain.length <= 1) {
+    const single = structuredClone(activeChain[0] ?? sorted[sorted.length - 1]!);
+    const repaired = repairLeakedDomUserMessages(single.messages ?? []);
+    if (repaired.changed) {
+      single.messages = repaired.messages;
+      return { checkpoint: single, changed: true };
+    }
     return {
-      checkpoint: structuredClone(activeChain[0] ?? sorted[sorted.length - 1]!),
+      checkpoint: single,
       changed: false,
     };
   }
@@ -544,7 +869,8 @@ export function mergeConversationCheckpoints(
     roundOffset += cpRoundSpan;
   }
 
-  latest.messages = mergedMessages;
+  const repairedMerged = repairLeakedDomUserMessages(mergedMessages);
+  latest.messages = repairedMerged.messages;
   latest.logs = mergedLogs.slice(-500);
   latest.subagents = Array.from(subagentMap.values());
   latest.backgroundJobs = Array.from(jobMap.values());
@@ -627,18 +953,34 @@ function buildDomCandidates(turns: readonly DomTranscriptTurn[]): {
   for (let i = 0; i < turns.length; i += 1) {
     const turn = turns[i]!;
     if (turn.role === 'user') {
-      const classified =
-        typeof turn.isInternalGcbEnvelope === 'boolean'
-          ? {
-              isInternalGcbEnvelope: turn.isInternalGcbEnvelope,
-              extractedUserPrompt: turn.extractedUserPrompt,
-              extractedSteeringTexts: turn.extractedSteeringTexts,
-              hasGcbWrapper:
-                turn.isInternalGcbEnvelope ||
-                (turn.extractedUserPrompt !== undefined &&
-                  turn.extractedUserPrompt.trim() !== normalizeRawTurnText(turn.rawText)),
-            }
-          : classifyDomUserTurn(turn.rawText);
+      let classified: ClassifiedDomUserTurn;
+      if (typeof turn.isInternalGcbEnvelope === 'boolean') {
+        classified = {
+          isInternalGcbEnvelope: turn.isInternalGcbEnvelope,
+          extractedUserPrompt: turn.extractedUserPrompt,
+          extractedSteeringTexts: turn.extractedSteeringTexts,
+          hasGcbWrapper:
+            turn.isInternalGcbEnvelope ||
+            (turn.extractedUserPrompt !== undefined &&
+              turn.extractedUserPrompt.trim() !== normalizeRawTurnText(turn.rawText)),
+        };
+        // Re-verify non-internal turns against the latest classifier so stale content scripts
+        // can never leak newly recognized or corrupted GCB wrappers into Workbench history.
+        if (!classified.isInternalGcbEnvelope) {
+          const rechecked = classifyDomUserTurn(classified.extractedUserPrompt ?? turn.rawText);
+          if (rechecked.isInternalGcbEnvelope || rechecked.hasGcbWrapper) {
+            classified = {
+              isInternalGcbEnvelope: rechecked.isInternalGcbEnvelope,
+              extractedUserPrompt: rechecked.extractedUserPrompt,
+              extractedSteeringTexts:
+                rechecked.extractedSteeringTexts ?? classified.extractedSteeringTexts,
+              hasGcbWrapper: true,
+            };
+          }
+        }
+      } else {
+        classified = classifyDomUserTurn(turn.rawText);
+      }
 
       if (classified.hasGcbWrapper) {
         hasAnyGcbProtocol = true;
@@ -992,8 +1334,16 @@ export function reconcileCheckpointWithDomTranscript(
   const nowMs = fallback.nowMs ?? Date.now();
   const turns = transcript?.turns ?? [];
 
+  // Existing Workbench checkpoint -> heal any previously leaked DOM user wrappers first.
+  const cp = structuredClone(baseCp);
+  const repairedInitial = repairLeakedDomUserMessages(cp.messages ?? []);
+  let changed = repairedInitial.changed;
+  if (repairedInitial.changed) {
+    cp.messages = repairedInitial.messages;
+  }
+
   if (turns.length === 0) {
-    return { checkpoint: structuredClone(baseCp), changed: false };
+    return { checkpoint: cp, changed };
   }
 
   const {
@@ -1004,13 +1354,11 @@ export function reconcileCheckpointWithDomTranscript(
   } = buildDomCandidates(turns);
 
   if (candidates.length === 0) {
-    return { checkpoint: structuredClone(baseCp), changed: false };
+    return { checkpoint: cp, changed };
   }
 
   // Existing Workbench checkpoint -> monotone anchor alignment (never delete stored messages!)
-  const cp = structuredClone(baseCp);
   const existing = cp.messages ?? [];
-  let changed = false;
 
   // Compute globally optimal monotone matching `(candIdx -> msgIdx)` via LCS DP
   // so a repeated short message (e.g. "ok" / "继续") never greedily skips real earlier turns.

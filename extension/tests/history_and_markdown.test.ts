@@ -1089,11 +1089,14 @@ describe('Cross-tab continuation, AgentRuntime.syncConversationHistory, and Work
     expect(root.querySelector('.wb-stream-wrap > .wb-scroll-bottom-btn')).not.toBeNull();
 
     // Cross-tab submit continues the thread instead of resetting to R1!
+    // Send button stays hidden when idle & empty, and pops in once the user types
     const submitBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
-    expect(submitBtn.textContent).toBe('继续对话 →');
+    expect(submitBtn.hidden).toBe(true);
+    expect(submitBtn.getAttribute('aria-label')).toBe('继续对话');
     const textarea = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]')!;
     textarea.value = '落地 P0 修复';
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(submitBtn.hidden).toBe(false);
     submitBtn.click();
     await Promise.resolve();
     expect(continueSpy).toHaveBeenCalledWith('落地 P0 修复');

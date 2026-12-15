@@ -996,10 +996,12 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       }),
     );
     const submitBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
-    expect(submitBtn.textContent).toBe('继续对话 →');
+    expect(submitBtn.hidden).toBe(true);
+    expect(submitBtn.getAttribute('aria-label')).toBe('继续对话');
     const textarea = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]')!;
     textarea.value = '继续';
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(submitBtn.hidden).toBe(false);
     submitBtn.click();
     await vi.waitFor(() => {
       expect(controller.continueTask).toHaveBeenCalledWith('继续');
@@ -2120,7 +2122,8 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(extPill.textContent).toContain('外部会话 · Gemini (e58cc337) · 未同步');
     expect(extPill.querySelector('strong.wb-channel-name')?.textContent).toBe('Gemini');
     const submitBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-submit"]')!;
-    expect(submitBtn.textContent).toBe('发送任务 →');
+    expect(submitBtn.hidden).toBe(true);
+    expect(submitBtn.getAttribute('aria-label')).toBe('发送任务');
     expect(submitBtn.title).toContain('新开工作台会话标签页');
 
     // Standalone mode also bolds platform name

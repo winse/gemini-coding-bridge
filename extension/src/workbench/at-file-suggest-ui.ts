@@ -61,7 +61,7 @@ interface LruEntry {
 }
 
 const TARGET_TEXTAREA_SELECTOR =
-  '[data-testid="wb-composer-input"], [data-testid="wb-inline-edit-textarea"], .wb-queue-edit-input';
+  '[data-testid="wb-composer-input"], [data-testid="wb-inline-edit-textarea"]';
 
 const CACHE_MAX_ENTRIES = 32;
 const CACHE_TTL_MS = 5_000;

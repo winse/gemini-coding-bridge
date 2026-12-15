@@ -24,7 +24,10 @@ import { LocalProjectRecord } from '../../src/storage/projects';
 import { mountWorkbenchComposerImages } from '../../src/workbench/composer-images';
 import { createComposerImagePrewarmer } from '../../src/workbench/image-prewarm';
 import { mountWorkbenchMessageEditor } from '../../src/workbench/message-editor-ui';
-import { mountWorkbenchModelPicker } from '../../src/workbench/model-picker-ui';
+import {
+  buildPersistedSelectionFromModelLabel,
+  mountWorkbenchModelPicker,
+} from '../../src/workbench/model-picker-ui';
 import {
   loadWorkbenchUiStateAsync,
   loadWorkbenchUiStateSync,
@@ -321,7 +324,14 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
     },
     async startTask(userTask) {
+      await flushPendingModelPersist();
       const deferImagesToBackground = isLatestExternalConversation();
+      const startingFromNewChat =
+        !deferImagesToBackground && isNewConversationKey(resolveActiveConversationKey());
+      const startTabId = resolveActiveModelTabId();
+      if (startingFromNewChat && startTabId !== null) {
+        pendingNewChatUpgradeTabId = startTabId;
+      }
       const attached = deferImagesToBackground
         ? composerImages.consumeImagesForSubmit(userTask)
         : await uploadPendingImagesToPage(userTask);
@@ -344,11 +354,15 @@ function bootstrapWorkbench(): void {
         if (!embedded && typeof r.tabId === 'number') setFocusedModelTab(r.tabId);
         if (r.state) applyState(r.state);
       } catch (err) {
+        if (startingFromNewChat) {
+          pendingNewChatUpgradeTabId = null;
+        }
         composerImages.restoreImages(attached);
         throw err;
       }
     },
     async continueTask(userMessage, sendImmediately) {
+      await flushPendingModelPersist();
       const attached = await uploadPendingImagesToPage(userMessage);
       try {
         const r = await sendScopedAction({
@@ -368,10 +382,12 @@ function bootstrapWorkbench(): void {
       }
     },
     async resetSession(opts) {
+      pendingNewChatUpgradeTabId = null;
       composerImages.clear({ silent: true });
       return sessionSync.resetBothSides(opts);
     },
     async switchConversation(params) {
+      pendingNewChatUpgradeTabId = null;
       const r = await sendScopedAction<{
         ok: boolean;
         tabId?: number;
@@ -398,6 +414,7 @@ function bootstrapWorkbench(): void {
       const r = await sendScopedAction<{
         ok: boolean;
         syncedNative?: boolean;
+        reason?: string;
         state?: BridgeDashboardState;
       }>({
         channel: 'gcb:ui-action',
@@ -409,7 +426,10 @@ function bootstrapWorkbench(): void {
         syncNative: params.syncNative,
       });
       if (r.state) applyState(r.state);
-      return { syncedNative: Boolean(r.syncedNative) };
+      return {
+        syncedNative: Boolean(r.syncedNative),
+        ...(r.reason ? { reason: r.reason } : {}),
+      };
     },
     async deleteSession(params) {
       const r = await sendScopedAction<{
@@ -452,6 +472,7 @@ function bootstrapWorkbench(): void {
       return { syncedNative: Boolean(r.syncedNative), reason: r.reason };
     },
     async enqueueSteering(instruction) {
+      await flushPendingModelPersist();
       // Images are uploaded by the background right before the message is actually sent;
       // uploading now would hit a page that is still generating and get dropped.
       const attached = composerImages.consumeImagesForSubmit(instruction);
@@ -470,6 +491,7 @@ function bootstrapWorkbench(): void {
       }
     },
     async steerNow(instruction) {
+      await flushPendingModelPersist();
       const attached = composerImages.consumeImagesForSubmit(instruction);
       try {
         const r = await sendScopedAction<{
@@ -492,6 +514,7 @@ function bootstrapWorkbench(): void {
       }
     },
     async enqueueFollowUp(message) {
+      await flushPendingModelPersist();
       // Images are stored with the queued item; the background uploads them together with the
       // text once the current task finishes (or when the item is promoted to a steer).
       const attached = composerImages.consumeImagesForSubmit(message);
@@ -509,15 +532,6 @@ function bootstrapWorkbench(): void {
         throw err;
       }
     },
-    async editQueuedFollowUp(id, message) {
-      const r = await sendScopedAction({
-        channel: 'gcb:ui-action',
-        action: 'editQueuedFollowUp',
-        id,
-        message,
-      });
-      if (r.state) applyState(r.state);
-    },
     async deleteQueuedFollowUp(id) {
       const r = await sendScopedAction({
         channel: 'gcb:ui-action',
@@ -526,7 +540,15 @@ function bootstrapWorkbench(): void {
       });
       if (r.state) applyState(r.state);
     },
+    restoreComposerImages(images) {
+      if (!images || images.length === 0) return;
+      for (const img of images) {
+        composerImages.setImagePrewarmState(img.id, 'idle');
+      }
+      composerImages.restoreImages(images);
+    },
     async steerQueuedFollowUp(id) {
+      await flushPendingModelPersist();
       const r = await sendScopedAction<{
         ok: boolean;
         outcome?: 'subagent' | 'interrupted' | 'injected' | 'continued' | 'noop';
@@ -610,6 +632,7 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
     },
     async confirmSend(opts?: { enableAutoSend?: boolean }) {
+      await flushPendingModelPersist();
       const r = await sendScopedAction({
         channel: 'gcb:ui-action',
         action: 'confirmSend',
@@ -739,36 +762,73 @@ function bootstrapWorkbench(): void {
     }
 
     const prevModelConvKey = lastModelRefreshConvKey;
+    const prevModelSessionId = lastModelSessionId;
+    const nextSessionId = next.checkpoint?.sessionId ?? null;
     const tabChanged = nextTabId !== null && nextTabId !== lastModelRefreshTabId;
     const convChanged = nextConvKey !== null && nextConvKey !== prevModelConvKey;
-    // Same tab, `conv:new` -> real conversation id after the first send: it is the SAME conversation,
-    // so hand its current model over to the new key instead of re-resolving anything.
+    // Same tab, `conv:new` -> real conversation id ONLY after a new chat actually started on this
+    // tab (never when clicking an existing historical conversation in the sidebar from a blank tab!).
+    const startedNewChatOnThisTab =
+      nextTabId !== null && pendingNewChatUpgradeTabId === nextTabId;
+    const sameActiveSession = Boolean(
+      nextSessionId && prevModelSessionId && nextSessionId === prevModelSessionId,
+    );
     const isRouteUpgrade =
       nextTabId !== null &&
       nextTabId === lastModelRefreshTabId &&
       prevModelConvKey !== null &&
       isNewConversationKey(prevModelConvKey) &&
       nextConvKey !== null &&
-      !isNewConversationKey(nextConvKey);
+      !isNewConversationKey(nextConvKey) &&
+      (startedNewChatOnThisTab || sameActiveSession);
     if (nextTabId !== null) {
       lastModelRefreshTabId = nextTabId;
     }
     if (nextConvKey !== null) {
       lastModelRefreshConvKey = nextConvKey;
+    } else if (tabChanged) {
+      lastModelRefreshConvKey = null;
+    }
+    lastModelSessionId = nextSessionId;
+    if (isRouteUpgrade || tabChanged || (nextConvKey !== null && !isNewConversationKey(nextConvKey))) {
+      pendingNewChatUpgradeTabId = null;
     }
 
     if (isRouteUpgrade && !isReadOnlyPlatform && !isExternalConv) {
       const owned = modelPickerUi.getDesiredSelection();
       if (owned) {
-        void setConversationModel(nextPlatform, nextConvKey, owned, { onlyIfAbsent: true });
+        trackModelPersist(
+          setConversationModel(nextPlatform, nextConvKey, owned, { onlyIfAbsent: true }),
+        );
       }
     }
 
+    const nextContextKey =
+      nextTabId !== null || nextConvKey !== null
+        ? `${nextPlatform}:${nextTabId ?? ''}:${nextConvKey ?? ''}`
+        : undefined;
+    modelPickerUi.setTaskRunning(!isExternalConv && isLatestTaskActiveRun(), nextContextKey, {
+      isRouteUpgrade,
+    });
+
     if ((platformChanged || tabChanged || convChanged) && !isRouteUpgrade) {
-      if (isReadOnlyPlatform || isExternalConv) {
+      if (isReadOnlyPlatform) {
+        modelPickerUi.refreshNow({ restoreSaved: false });
+      } else if (isExternalConv) {
+        modelPickerUi.setPersistedContext({
+          readOnly: false,
+          selection: null,
+          restoreOnNextSync: false,
+        });
         modelPickerUi.refreshNow({ restoreSaved: false });
       } else {
         const localUi = loadWorkbenchUiStateSync();
+        const matchedCp =
+          next.checkpoint &&
+          (!next.activeTabGemini ||
+            isCheckpointMatchingTabConversation(next.checkpoint, next.activeTabGemini))
+            ? next.checkpoint
+            : null;
         syncModelContext({
           platform: nextPlatform,
           conversationKey: nextConvKey,
@@ -776,6 +836,7 @@ function bootstrapWorkbench(): void {
             next.preferences?.selectedModelByPlatform?.[nextPlatform] ??
             localUi.selectedModelByPlatform?.[nextPlatform] ??
             null,
+          checkpointModelLabel: matchedCp?.activeModelLabel ?? null,
           options: localUi.cachedModelOptionsByPlatform?.[nextPlatform],
         });
       }
@@ -789,10 +850,6 @@ function bootstrapWorkbench(): void {
       modelPickerUi.flushPendingSelection();
     }
     lastModelRunState = nextRunState;
-    modelPickerUi.setTaskRunning(
-      !isExternalConv && isLatestTaskActiveRun(),
-      `${nextPlatform}:${nextTabId ?? ''}:${nextConvKey ?? ''}`,
-    );
     imagePrewarmer.handleContextChanged({
       tabId: isExternalConv ? null : nextTabId,
       conversationKey: nextConvKey,
@@ -1055,9 +1112,26 @@ function bootstrapWorkbench(): void {
 
   let lastModelRefreshTabId: number | null = null;
   let lastModelRefreshConvKey: string | null = null;
+  let lastModelSessionId: string | null = null;
+  let pendingNewChatUpgradeTabId: number | null = null;
   let lastModelPlatform: WebModelPlatform = initialPlatform;
   let lastModelRunState: string | null = null;
   let hasHydratedModelContext = false;
+  let modelContextSeq = 0;
+
+  const pendingModelPersistTasks = new Set<Promise<unknown>>();
+  const trackModelPersist = (task: Promise<unknown>): void => {
+    const settled = task.catch(() => undefined);
+    pendingModelPersistTasks.add(settled);
+    void settled.finally(() => {
+      pendingModelPersistTasks.delete(settled);
+    });
+  };
+  const flushPendingModelPersist = async (): Promise<void> => {
+    while (pendingModelPersistTasks.size > 0) {
+      await Promise.all(Array.from(pendingModelPersistTasks));
+    }
+  };
 
   const initialLocalUi = loadWorkbenchUiStateSync();
   const persistModelSelection = (
@@ -1067,10 +1141,13 @@ function bootstrapWorkbench(): void {
     const platform = resolveActiveModelPlatform();
     if (platform === 'aistudio') return;
     // 1) The conversation owns its model (independent of every other conversation).
-    if (lastModelRefreshConvKey && !isLatestExternalConversation()) {
-      void setConversationModel(platform, lastModelRefreshConvKey, selection, {
-        onlyIfAbsent: source === 'baseline',
-      });
+    const activeConvKey = resolveActiveConversationKey() ?? lastModelRefreshConvKey;
+    if (activeConvKey && !isLatestExternalConversation()) {
+      trackModelPersist(
+        setConversationModel(platform, activeConvKey, selection, {
+          onlyIfAbsent: source === 'baseline',
+        }),
+      );
     }
     // 2) The GCB-wide model always tracks the most recent choice made in ANY conversation, and is
     //    only the starting model of brand-new conversations. Restoring/adopting a conversation's
@@ -1081,15 +1158,17 @@ function bootstrapWorkbench(): void {
         [platform]: selection,
       },
     });
-    void sendScopedAction({
-      channel: 'gcb:ui-action',
-      action: 'updatePreferences',
-      patch: {
-        selectedModelByPlatform: {
-          [platform]: selection,
+    trackModelPersist(
+      sendScopedAction({
+        channel: 'gcb:ui-action',
+        action: 'updatePreferences',
+        patch: {
+          selectedModelByPlatform: {
+            [platform]: selection,
+          },
         },
-      },
-    }).catch(() => undefined);
+      }),
+    );
   };
 
   const modelPickerUi = mountWorkbenchModelPicker(
@@ -1142,6 +1221,9 @@ function bootstrapWorkbench(): void {
         return resp?.ok && resp.modelPicker ? resp.modelPicker : null;
       },
       onSelectionChanged(selection, source) {
+        if (source === 'user') {
+          modelContextSeq += 1;
+        }
         persistModelSelection(selection, source);
       },
       onModelSwitched({ fromModel, toModel }) {
@@ -1176,9 +1258,10 @@ function bootstrapWorkbench(): void {
     document,
     {
       initialReadOnly: initialReadOnlyModel,
-      initialSelection: initialReadOnlyModel
-        ? null
-        : (initialLocalUi.selectedModelByPlatform?.[initialPlatform] ?? null),
+      // Do not seed from global `selectedModelByPlatform` on boot: only brand-new chats (`conv:new`)
+      // should take from global, while existing conversations must always use their own model.
+      initialSelection: null,
+      initialRestoreOnSync: false,
       initialOptions: initialReadOnlyModel
         ? undefined
         : initialLocalUi.cachedModelOptionsByPlatform?.[initialPlatform],
@@ -1187,19 +1270,29 @@ function bootstrapWorkbench(): void {
 
   /**
    * Decide which model a conversation context should show/use:
-   *  - brand-new chat -> GCB-wide (latest) model, restored onto the page;
-   *  - existing conversation with a recorded model -> that model, restored onto the page;
+   *  - unknown conversationKey (`null`) -> wait without forcing global onto an existing chat;
+   *  - brand-new chat (`conv:new`) -> GCB-wide (latest) model, restored onto the page;
+   *  - existing conversation with a recorded model (or checkpoint activeModelLabel) -> that model;
    *  - existing conversation without one -> keep whatever the page has and adopt it as baseline.
    */
-  let modelContextSeq = 0;
   const syncModelContext = (p: {
     platform: WebModelPlatform;
     conversationKey: string | null;
     globalSelection: PersistedModelSelection | null;
+    checkpointModelLabel?: string | null;
     options?: ModelPickerOptionInfo[];
   }): void => {
     const token = ++modelContextSeq;
-    if (p.conversationKey === null || isNewConversationKey(p.conversationKey)) {
+    if (!p.conversationKey) {
+      modelPickerUi.setPersistedContext({
+        readOnly: false,
+        selection: null,
+        options: p.options,
+        restoreOnNextSync: false,
+      });
+      return;
+    }
+    if (isNewConversationKey(p.conversationKey)) {
       modelPickerUi.setPersistedContext({
         readOnly: false,
         selection: p.globalSelection,
@@ -1209,17 +1302,38 @@ function bootstrapWorkbench(): void {
       modelPickerUi.refreshNow({ restoreSaved: Boolean(p.globalSelection) });
       return;
     }
+    modelPickerUi.setPersistedContext({
+      readOnly: false,
+      selection: null,
+      options: p.options,
+      restoreOnNextSync: false,
+    });
     void getConversationModel(p.platform, p.conversationKey).then((owned) => {
       if (token !== modelContextSeq) return;
-      if (owned) {
+      const effectiveOwned =
+        owned ?? buildPersistedSelectionFromModelLabel(p.checkpointModelLabel, p.options);
+      if (effectiveOwned) {
+        if (!owned) {
+          trackModelPersist(
+            setConversationModel(p.platform, p.conversationKey!, effectiveOwned, {
+              onlyIfAbsent: true,
+            }),
+          );
+        }
         modelPickerUi.setPersistedContext({
           readOnly: false,
-          selection: owned,
+          selection: effectiveOwned,
           options: p.options,
           restoreOnNextSync: true,
         });
         modelPickerUi.refreshNow({ restoreSaved: true });
       } else {
+        modelPickerUi.setPersistedContext({
+          readOnly: false,
+          selection: null,
+          options: p.options,
+          restoreOnNextSync: false,
+        });
         modelPickerUi.refreshNow({ restoreSaved: false });
       }
     });
@@ -1257,12 +1371,19 @@ function bootstrapWorkbench(): void {
       onTriggerAtFileSuggest() {
         atSuggestUi.triggerAtSuggestOnComposer();
       },
-      async fetchGeminiComposerTools() {
+      onOpenAttachmentPicker() {
+        composerImages.openFilePicker();
+      },
+      async fetchGeminiComposerTools(openMenu = false) {
         if (resolveActiveModelPlatform() !== 'gemini') return null;
         const tabId = resolveActiveModelTabId();
         if (tabId === null) return null;
         const resp = (await chrome.tabs
-          .sendMessage(tabId, { channel: 'gcb:content-cmd', cmd: 'getComposerTools' }, { frameId: 0 })
+          .sendMessage(
+            tabId,
+            { channel: 'gcb:content-cmd', cmd: 'getComposerTools', openMenu },
+            { frameId: 0 },
+          )
           .catch(() => null)) as { ok?: boolean; composerTools?: GeminiComposerToolsSnapshot } | null;
         return resp?.ok && resp.composerTools ? resp.composerTools : null;
       },
@@ -1416,8 +1537,8 @@ function bootstrapWorkbench(): void {
         if (isLatestExternalConversation()) return false;
         const activeTabId = resolveActiveModelTabId();
         if (
-          activeTabId === null ||
-          typeof sender?.tab?.id !== 'number' ||
+          activeTabId !== null &&
+          typeof sender?.tab?.id === 'number' &&
           sender.tab.id === activeTabId
         ) {
           modelPickerUi.updateSnapshot(mMsg.modelPicker);

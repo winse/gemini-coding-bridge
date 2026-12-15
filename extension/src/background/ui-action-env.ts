@@ -108,6 +108,7 @@ export interface BackgroundActionEnv {
     opts?: { includeInPageMode?: boolean; allowCachedSidebar?: boolean },
   ): Promise<BridgeDashboardState>;
   broadcastDashboardState(): Promise<void>;
+  invalidateSidebarCache?(tabId?: number): void;
 }
 
 export interface UiActionInvocation {

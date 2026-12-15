@@ -3,9 +3,11 @@ import { BridgeDashboardState } from '../src/runtime-messages';
 import {
   deriveAggregateBadge,
   deriveBadgeForCheckpoint,
+  deriveToolbarBadgeState,
   deriveTurnFeedback,
   describeToolCallActivity,
   formatElapsedDuration,
+  isAttentionPausedCheckpoint,
   isAutoSendingCheckpoint,
   isPendingManualSendCheckpoint,
   resolveCheckpointStatusVisual,
@@ -369,6 +371,107 @@ describe('SidePanel Turn Feedback Model (Auto Running vs Need User Intervention)
       tagLabel: '待发送',
       color: TASK_STATUS_COLORS.warn,
       showListDot: true,
+    });
+  });
+
+  it('never shows red 介入 for non-attention PAUSED sessions and keeps completed/dock states consistent', () => {
+    const stoppedCp = makeCheckpoint({
+      sessionId: 's-stopped',
+      state: 'PAUSED',
+      pauseReason: '任务已停止，子代理、本地子进程与临时授权已回收',
+    });
+    const manualPausedCp = makeCheckpoint({
+      sessionId: 's-manual-pause',
+      state: 'PAUSED',
+      pauseReason: '用户已暂停任务',
+    });
+    const recoveredPausedCp = makeCheckpoint({
+      sessionId: 's-recovered',
+      state: 'PAUSED',
+      pauseReason: '已从检查点恢复任务状态，请确认会话绑定后继续',
+    });
+    const routeMismatchCp = makeCheckpoint({
+      sessionId: 's-route-mismatch',
+      state: 'PAUSED',
+      routeMismatchPaused: true,
+      pauseReason: '当前不在绑定会话',
+    });
+    const aiQuestionCp = makeCheckpoint({
+      sessionId: 's-question',
+      state: 'PAUSED',
+      aiQuestion: '请问是否继续？',
+      pauseReason: 'AI 提问',
+    });
+    const failedCp = makeCheckpoint({
+      sessionId: 's-failed',
+      state: 'FAILED',
+      pauseReason: '命令执行失败',
+    });
+    const doneCp = makeCheckpoint({
+      sessionId: 's-done',
+      state: 'COMPLETED',
+      finalSummary: 'docs 目录整理完成',
+    });
+
+    // Non-attention PAUSED checkpoints clear the single badge to idle (not 介入)
+    expect(isAttentionPausedCheckpoint(stoppedCp)).toBe(false);
+    expect(isAttentionPausedCheckpoint(manualPausedCp)).toBe(false);
+    expect(isAttentionPausedCheckpoint(recoveredPausedCp)).toBe(false);
+    expect(deriveBadgeForCheckpoint(stoppedCp).text).toBe('');
+    expect(deriveBadgeForCheckpoint(manualPausedCp).text).toBe('');
+    expect(deriveBadgeForCheckpoint(recoveredPausedCp).text).toBe('');
+
+    // Alone, non-attention PAUSED sessions aggregate to empty idle badge (never 介入 and never ✓)
+    expect(deriveToolbarBadgeState([stoppedCp, manualPausedCp])).toEqual({
+      badge: { text: '', color: TASK_STATUS_COLORS.idle, textColor: '#ffffff' },
+      title: 'Gemini Coding Bridge',
+    });
+
+    // Alongside a COMPLETED session, non-attention PAUSED never overrides ✓ with red 介入
+    expect(deriveToolbarBadgeState([stoppedCp, recoveredPausedCp, doneCp])).toEqual({
+      badge: { text: '✓', color: TASK_STATUS_COLORS.success, textColor: '#ffffff' },
+      title: 'Gemini Coding Bridge · 任务已完成',
+    });
+
+    // Genuine attention-requiring PAUSED / FAILED sessions DO surface red 介入
+    expect(isAttentionPausedCheckpoint(routeMismatchCp)).toBe(true);
+    expect(deriveBadgeForCheckpoint(routeMismatchCp).text).toBe('介入');
+    expect(deriveToolbarBadgeState([doneCp, routeMismatchCp])).toEqual({
+      badge: { text: '介入', color: TASK_STATUS_COLORS.error, textColor: '#ffffff' },
+      title: 'Gemini Coding Bridge · 1 个任务需介入',
+    });
+    expect(deriveToolbarBadgeState([doneCp, aiQuestionCp, failedCp])).toEqual({
+      badge: { text: '介入', color: TASK_STATUS_COLORS.error, textColor: '#ffffff' },
+      title: 'Gemini Coding Bridge · 2 个任务需介入',
+    });
+
+    // Live Dock task summaries integrate cleanly alongside tab checkpoints
+    expect(
+      deriveToolbarBadgeState([
+        doneCp,
+        { state: 'WAIT_AI', isAutoSending: true, hasPendingOutbound: false },
+      ]),
+    ).toEqual({
+      badge: { text: '···', color: TASK_STATUS_COLORS.running, textColor: '#ffffff' },
+      title: 'Gemini Coding Bridge · 1 个任务运行中',
+    });
+    expect(
+      deriveToolbarBadgeState([
+        makeCheckpoint({ sessionId: 's-run', state: 'WAIT_AI' }),
+        { state: 'SEND_RESULT', isAutoSending: true, hasPendingOutbound: false },
+      ]),
+    ).toEqual({
+      badge: { text: '2··', color: TASK_STATUS_COLORS.running, textColor: '#ffffff' },
+      title: 'Gemini Coding Bridge · 2 个任务运行中',
+    });
+    expect(
+      deriveToolbarBadgeState([
+        doneCp,
+        { state: 'APPROVAL', hasPendingApproval: true, needsAttention: true },
+      ]),
+    ).toEqual({
+      badge: { text: '审批', color: TASK_STATUS_COLORS.warn, textColor: '#ffffff' },
+      title: 'Gemini Coding Bridge · 1 个任务待审批',
     });
   });
 });

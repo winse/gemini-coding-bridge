@@ -68,12 +68,12 @@ const MENU_ITEM_SELECTORS = [
 ].join(', ');
 
 const ACTION_LABEL_PATTERNS: Record<NativeSidebarActionKind, RegExp> = {
-  pin: /^(?:pin|unpin|置顶|取消置顶|固定|取消固定)\b/i,
-  rename: /^(?:rename|重命名)\b/i,
+  pin: /^(?:(?:pin|unpin)\b|置顶|取消置顶|固定|取消固定)/i,
+  rename: /^(?:rename\b|重命名|改名)/i,
   mark_unread: /^(?:mark as unread|mark unread|mark as read|mark read|标为未读|标记为未读|标为已读|标记为已读)/i,
   share: /^(?:share conversation|share chat|share|分享对话|分享会话|分享)/i,
   add_to_notebook: /^(?:add to notebook|添加到\s*notebook|添加到笔记本)/i,
-  delete: /^(?:delete|删除)\b/i,
+  delete: /^(?:delete\b|删除)/i,
 };
 
 const STEALTH_STYLE_ID = 'gcb-stealth-sidebar-overlay-style';
@@ -187,12 +187,43 @@ function resolveItemKeyAndRoute(
   return null;
 }
 
+const CONVERSATION_ITEM_UNIT_SELECTOR =
+  '[data-test-id="conversation"], conversation-list-item, ms-prompt-history-item';
+
+const DIALOG_ROOT_SELECTOR =
+  'mat-dialog-container, [role="dialog"], [role="alertdialog"], dialog[open]';
+
+const DIALOG_INPUT_SELECTOR =
+  'input[type="text"], input:not([type]), input[type="search"], textarea';
+
+const RENAME_CONFIRM_LABEL_RE =
+  /^(?:rename|save|save changes|confirm|ok|done|apply|update|重命名|保存|保存更改|确定|确认|完成)$/i;
+
+const DELETE_CONFIRM_LABEL_RE =
+  /^(?:delete|confirm|confirm delete|remove|ok|删除|确认删除|确定|确认)$/i;
+
+const CANCEL_DIALOG_LABEL_RE = /^(?:cancel|close|dismiss|no|取消|关闭)$/i;
+
+const activeStealthCountByDoc = new WeakMap<Document, number>();
+
 function findRowContainer(item: HTMLElement): HTMLElement {
-  return (
-    item.closest<HTMLElement>(
-      '.conversation-items-container, conversation-list-item, ms-prompt-history-item, li',
-    ) ?? item
-  );
+  const body = item.ownerDocument?.body ?? null;
+  let cur: HTMLElement | null = item;
+  while (cur && cur !== body) {
+    if (
+      cur.matches(
+        '.conversation-items-container, conversation-list-item, ms-prompt-history-item, li',
+      )
+    ) {
+      // Guard against multi-row list wrappers (e.g. a `.conversation-items-container` that holds all rows)
+      if (cur.querySelectorAll(CONVERSATION_ITEM_UNIT_SELECTOR).length <= 1) {
+        return cur;
+      }
+      break;
+    }
+    cur = cur.parentElement;
+  }
+  return item;
 }
 
 function detectPinned(item: HTMLElement, container: HTMLElement): boolean {
@@ -391,19 +422,129 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function withStealthOverlay<T>(doc: Document, enable: boolean, fn: () => Promise<T>): Promise<T> {
+async function withStealthOverlay<T>(
+  doc: Document,
+  enable: boolean,
+  fn: () => Promise<T>,
+): Promise<T> {
   if (!enable) return fn();
+  const nextCount = (activeStealthCountByDoc.get(doc) ?? 0) + 1;
+  activeStealthCountByDoc.set(doc, nextCount);
   let style = doc.getElementById(STEALTH_STYLE_ID) as HTMLStyleElement | null;
   if (!style) {
     style = doc.createElement('style');
     style.id = STEALTH_STYLE_ID;
-    style.textContent =
-      '.cdk-overlay-container .cdk-overlay-pane, .cdk-overlay-container .cdk-overlay-backdrop { opacity: 0 !important; transition: none !important; }';
+    // Use near-zero duration instead of `transition: none` so Angular Material / CDK
+    // `animationend` and `transitionend` listeners still fire and finish dialog/menu enter & exit states.
+    style.textContent = `
+      .cdk-overlay-container,
+      .cdk-overlay-backdrop,
+      .cdk-overlay-pane {
+        opacity: 0 !important;
+      }
+      .cdk-overlay-backdrop {
+        pointer-events: none !important;
+      }
+      .cdk-overlay-container,
+      .cdk-overlay-container * {
+        transition-duration: 0.01ms !important;
+        transition-delay: 0ms !important;
+        animation-duration: 0.01ms !important;
+        animation-delay: 0ms !important;
+      }
+    `;
     (doc.head ?? doc.documentElement)?.appendChild(style);
   }
-  return fn().finally(() => {
-    style?.remove();
-  });
+  try {
+    return await runWithTemporaryHostFocus(doc, fn);
+  } finally {
+    const remaining = Math.max(0, (activeStealthCountByDoc.get(doc) ?? 1) - 1);
+    if (remaining === 0) {
+      activeStealthCountByDoc.delete(doc);
+      await waitMs(25);
+      if ((activeStealthCountByDoc.get(doc) ?? 0) === 0) {
+        doc.getElementById(STEALTH_STYLE_ID)?.remove();
+      }
+    } else {
+      activeStealthCountByDoc.set(doc, remaining);
+    }
+  }
+}
+
+function isElementDisabled(el: HTMLElement): boolean {
+  const btn = el as HTMLButtonElement;
+  if (btn.disabled || el.hasAttribute('disabled')) return true;
+  if (el.getAttribute('aria-disabled') === 'true') return true;
+  if (
+    el.classList.contains('mat-mdc-button-disabled') ||
+    el.classList.contains('mdc-button--disabled') ||
+    el.classList.contains('mat-button-disabled')
+  ) {
+    return true;
+  }
+  const root = el.getRootNode?.();
+  if (
+    root &&
+    typeof ShadowRoot !== 'undefined' &&
+    root instanceof ShadowRoot &&
+    root.host instanceof HTMLElement
+  ) {
+    const host = root.host as HTMLButtonElement;
+    if (
+      host.disabled ||
+      host.hasAttribute('disabled') ||
+      host.getAttribute('aria-disabled') === 'true'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function activateElement(doc: Document, el: HTMLElement): void {
+  let clientX = 0;
+  let clientY = 0;
+  try {
+    const rect = el.getBoundingClientRect?.();
+    if (rect && (rect.width > 0 || rect.height > 0)) {
+      clientX = rect.left + rect.width / 2;
+      clientY = rect.top + rect.height / 2;
+    }
+  } catch {
+    // Ignore layout lookup errors
+  }
+  const downInit: MouseEventInit = {
+    clientX,
+    clientY,
+    button: 0,
+    buttons: 1,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  };
+  const upInit: MouseEventInit = {
+    ...downInit,
+    buttons: 0,
+  };
+  if (typeof PointerEvent === 'function') {
+    el.dispatchEvent(
+      new PointerEvent('pointerdown', { ...downInit, pointerType: 'mouse', isPrimary: true }),
+    );
+  }
+  el.dispatchEvent(new MouseEvent('mousedown', downInit));
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    // Ignore non-focusable elements
+  }
+  if (typeof PointerEvent === 'function') {
+    el.dispatchEvent(
+      new PointerEvent('pointerup', { ...upInit, pointerType: 'mouse', isPrimary: true }),
+    );
+  }
+  el.dispatchEvent(new MouseEvent('mouseup', upInit));
+  el.click();
+  void doc;
 }
 
 function findMenuItemForAction(
@@ -417,7 +558,7 @@ function findMenuItemForAction(
     const items = Array.from(scope.querySelectorAll<HTMLButtonElement>(MENU_ITEM_SELECTORS));
     for (const btn of items) {
       if (isInsideGcbUi(btn)) continue;
-      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      if (isElementDisabled(btn)) continue;
       const text = extractCleanTitle(btn);
       if (text && re.test(text)) {
         return btn;
@@ -426,25 +567,41 @@ function findMenuItemForAction(
       if (rawText && re.test(rawText)) {
         return btn;
       }
+      const aria = (btn.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
+      if (aria && re.test(aria)) {
+        return btn;
+      }
     }
   }
   return null;
 }
 
 function findRowActionButton(row: MatchedSidebarRow): HTMLButtonElement | null {
-  const scopes = [row.containerEl, row.itemEl, row.containerEl.parentElement].filter(
-    (s): s is HTMLElement => Boolean(s),
-  );
+  const scopes: HTMLElement[] = [row.containerEl, row.itemEl];
+  const nextSib = row.itemEl.nextElementSibling as HTMLElement | null;
+  if (nextSib && !nextSib.matches(CONVERSATION_ITEM_UNIT_SELECTOR)) {
+    scopes.push(nextSib);
+  }
+  const prevSib = row.itemEl.previousElementSibling as HTMLElement | null;
+  if (prevSib && !prevSib.matches(CONVERSATION_ITEM_UNIT_SELECTOR)) {
+    scopes.push(prevSib);
+  }
+  if (row.containerEl.parentElement) {
+    scopes.push(row.containerEl.parentElement);
+  }
+  const seen = new Set<HTMLElement>();
   for (const scope of scopes) {
-    // Only descend into parentElement if it directly holds a single conversation sibling menu
+    if (seen.has(scope)) continue;
+    seen.add(scope);
+    // Never search inside an ancestor container that wraps multiple conversation rows
     if (
-      scope === row.containerEl.parentElement &&
-      scope.querySelectorAll('[data-test-id="conversation"]').length > 1
+      scope !== row.itemEl &&
+      scope.querySelectorAll(CONVERSATION_ITEM_UNIT_SELECTOR).length > 1
     ) {
       continue;
     }
     const btn = scope.querySelector<HTMLButtonElement>(ACTION_MENU_BUTTON_SELECTORS);
-    if (btn && !isInsideGcbUi(btn) && !btn.disabled) {
+    if (btn && !isInsideGcbUi(btn) && !isElementDisabled(btn)) {
       return btn;
     }
   }
@@ -452,11 +609,432 @@ function findRowActionButton(row: MatchedSidebarRow): HTMLButtonElement | null {
 }
 
 function dismissOverlayMenu(doc: Document): void {
-  doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  const backdrop = doc.querySelector<HTMLElement>('.cdk-overlay-backdrop');
-  if (backdrop && !isInsideGcbUi(backdrop)) {
-    backdrop.click();
+  const escInit: KeyboardEventInit = {
+    key: 'Escape',
+    code: 'Escape',
+    keyCode: 27,
+    which: 27,
+    bubbles: true,
+    cancelable: true,
+  };
+  doc.dispatchEvent(new KeyboardEvent('keydown', escInit));
+  doc.body?.dispatchEvent(new KeyboardEvent('keydown', escInit));
+  const backdrops = Array.from(doc.querySelectorAll<HTMLElement>('.cdk-overlay-backdrop')).reverse();
+  for (const backdrop of backdrops) {
+    if (!isInsideGcbUi(backdrop)) {
+      backdrop.click();
+    }
   }
+}
+
+interface DialogButtonCandidate {
+  el: HTMLElement;
+  host: HTMLElement;
+  testIds: string[];
+  labels: string[];
+  isSubmit: boolean;
+  isDisabled: boolean;
+}
+
+function collectElementLabels(el: HTMLElement): string[] {
+  const out: string[] = [];
+  const push = (raw: string | null | undefined) => {
+    const t = (raw ?? '').replace(/\s+/g, ' ').trim();
+    if (t && !out.includes(t)) out.push(t);
+  };
+  push(extractCleanTitle(el));
+  push(el.textContent);
+  push(el.getAttribute('aria-label'));
+  return out;
+}
+
+function collectElementTestIds(el: HTMLElement): string[] {
+  const out: string[] = [];
+  for (const attr of ['data-test-id', 'data-testid']) {
+    const val = (el.getAttribute(attr) ?? '').trim().toLowerCase();
+    if (val && !out.includes(val)) out.push(val);
+  }
+  return out;
+}
+
+function collectDialogButtons(root: ParentNode): DialogButtonCandidate[] {
+  const results: DialogButtonCandidate[] = [];
+  const seenEls = new Set<HTMLElement>();
+
+  const addCandidate = (el: HTMLElement, host: HTMLElement) => {
+    if (seenEls.has(el) || isInsideGcbUi(el) || isInsideGcbUi(host)) return;
+    if (el.hasAttribute('hidden') || host.hasAttribute('hidden')) return;
+    seenEls.add(el);
+    const labels = [...collectElementLabels(el)];
+    if (host !== el) {
+      for (const lbl of collectElementLabels(host)) {
+        if (!labels.includes(lbl)) labels.push(lbl);
+      }
+    }
+    const testIds = [...collectElementTestIds(el)];
+    if (host !== el) {
+      for (const tid of collectElementTestIds(host)) {
+        if (!testIds.includes(tid)) testIds.push(tid);
+      }
+    }
+    const isSubmit =
+      (el.getAttribute('type') ?? '').toLowerCase() === 'submit' ||
+      (host.getAttribute('type') ?? '').toLowerCase() === 'submit';
+    results.push({
+      el,
+      host,
+      testIds,
+      labels,
+      isSubmit,
+      isDisabled: isElementDisabled(el) || isElementDisabled(host),
+    });
+  };
+
+  const visitTree = (scope: ParentNode, depth: number) => {
+    if (depth > 4) return;
+    const nodes = Array.from(scope.querySelectorAll<HTMLElement>('*'));
+    for (const node of nodes) {
+      if (isInsideGcbUi(node)) continue;
+      if (node.shadowRoot) {
+        const innerBtn = node.shadowRoot.querySelector<HTMLElement>('button, [role="button"]');
+        if (innerBtn) {
+          addCandidate(innerBtn, node);
+        }
+        visitTree(node.shadowRoot, depth + 1);
+      }
+      if (node.matches('button, [role="button"]')) {
+        addCandidate(node, node);
+      }
+    }
+  };
+
+  visitTree(root, 0);
+  return results;
+}
+
+function isCancelButtonCandidate(cand: DialogButtonCandidate): boolean {
+  if (
+    cand.testIds.some(
+      (id) =>
+        id === 'cancel-button' ||
+        id === 'close-button' ||
+        id.includes('cancel') ||
+        id.includes('close') ||
+        id.includes('dismiss'),
+    )
+  ) {
+    return true;
+  }
+  return cand.labels.some((lbl) => CANCEL_DIALOG_LABEL_RE.test(lbl));
+}
+
+function findDialogConfirmButton(
+  dlgRoot: ParentNode,
+  kind: 'rename' | 'delete',
+  opts: { includeDisabled?: boolean } = {},
+): DialogButtonCandidate | null {
+  const all = collectDialogButtons(dlgRoot);
+  const candidates = all.filter(
+    (c) => !isCancelButtonCandidate(c) && (opts.includeDisabled || !c.isDisabled),
+  );
+  if (candidates.length === 0) return null;
+
+  const confirmTestIdRe =
+    kind === 'rename'
+      ? /^(?:save|confirm|rename|ok|submit|edit-title-confirm)[-_]?button$|(?:save|confirm|rename)[-_]?button$/i
+      : /^(?:delete|confirm|confirm-delete|delete-confirm|remove)[-_]?button$/i;
+  const byTestId = candidates.find((c) => c.testIds.some((id) => confirmTestIdRe.test(id)));
+  if (byTestId) return byTestId;
+
+  const labelRe = kind === 'rename' ? RENAME_CONFIRM_LABEL_RE : DELETE_CONFIRM_LABEL_RE;
+  const byLabel = candidates.find((c) => c.labels.some((lbl) => labelRe.test(lbl)));
+  if (byLabel) return byLabel;
+
+  if (kind === 'rename') {
+    const bySubmit = candidates.find((c) => c.isSubmit);
+    if (bySubmit) return bySubmit;
+
+    // Locale-agnostic structural fallback: if the dialog clearly has a Cancel button and
+    // exactly one other action button inside the dialog actions area, treat it as Confirm.
+    const hasCancel = all.some((c) => isCancelButtonCandidate(c));
+    if (hasCancel) {
+      const actionArea =
+        dlgRoot instanceof Element
+          ? dlgRoot.querySelector(
+              'mat-dialog-actions, .mat-mdc-dialog-actions, .mdc-dialog__actions, footer',
+            )
+          : null;
+      const scoped = actionArea
+        ? collectDialogButtons(actionArea).filter(
+            (c) => !isCancelButtonCandidate(c) && (opts.includeDisabled || !c.isDisabled),
+          )
+        : candidates;
+      if (scoped.length === 1) {
+        return scoped[0] ?? null;
+      }
+    }
+  }
+
+  return null;
+}
+
+function findDialogCancelButton(dlgRoot: ParentNode): DialogButtonCandidate | null {
+  const all = collectDialogButtons(dlgRoot);
+  const enabled = all.filter((c) => !c.isDisabled);
+  return (
+    enabled.find((c) => isCancelButtonCandidate(c)) ??
+    enabled.find(
+      (c) =>
+        (c.el.hasAttribute('mat-dialog-close') &&
+          !(c.el.getAttribute('mat-dialog-close') ?? '').trim()) ||
+        (c.host.hasAttribute('mat-dialog-close') &&
+          !(c.host.getAttribute('mat-dialog-close') ?? '').trim()),
+    ) ??
+    null
+  );
+}
+
+function isEditableDialogInput(el: HTMLElement): el is HTMLInputElement | HTMLTextAreaElement {
+  if (isInsideGcbUi(el)) return false;
+  if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
+  const field = el as HTMLInputElement | HTMLTextAreaElement;
+  if (field.disabled || field.readOnly) return false;
+  if (field.tagName === 'INPUT') {
+    const type = ((field as HTMLInputElement).getAttribute('type') ?? 'text').toLowerCase();
+    if (type !== 'text' && type !== 'search' && type !== '') return false;
+  }
+  return true;
+}
+
+function findDialogInputInScope(scope: ParentNode, depth = 0): HTMLInputElement | HTMLTextAreaElement | null {
+  if (depth > 4) return null;
+  const direct = Array.from(scope.querySelectorAll<HTMLElement>(DIALOG_INPUT_SELECTOR));
+  for (const el of direct) {
+    if (isEditableDialogInput(el)) return el;
+  }
+  const all = Array.from(scope.querySelectorAll<HTMLElement>('*'));
+  for (const node of all) {
+    if (isInsideGcbUi(node) || !node.shadowRoot) continue;
+    const found = findDialogInputInScope(node.shadowRoot, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+function findActiveDialogContainers(doc: Document): HTMLElement[] {
+  const containers = Array.from(
+    doc.querySelectorAll<HTMLElement>(`${DIALOG_ROOT_SELECTOR}, .cdk-overlay-pane`),
+  ).filter((el) => {
+    if (isInsideGcbUi(el)) return false;
+    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.classList.contains('cdk-overlay-pane') && el.childElementCount === 0) return false;
+    return true;
+  });
+  // Prefer the newest/topmost overlay container first
+  return containers.reverse();
+}
+
+function findDialogInput(doc: Document): HTMLInputElement | HTMLTextAreaElement | null {
+  for (const container of findActiveDialogContainers(doc)) {
+    const input = findDialogInputInScope(container);
+    if (input) return input;
+  }
+  return null;
+}
+
+function resolveDialogRoot(doc: Document, anchorEl: HTMLElement): HTMLElement | Document {
+  let cur: HTMLElement | null = anchorEl;
+  while (cur) {
+    const matDlg = cur.closest<HTMLElement>('mat-dialog-container');
+    if (matDlg) return matDlg;
+    const genericDlg = cur.closest<HTMLElement>(`${DIALOG_ROOT_SELECTOR}, .cdk-overlay-pane`);
+    if (genericDlg) return genericDlg;
+    const root = cur.getRootNode?.();
+    if (
+      root &&
+      typeof ShadowRoot !== 'undefined' &&
+      root instanceof ShadowRoot &&
+      root.host instanceof HTMLElement
+    ) {
+      cur = root.host;
+    } else {
+      break;
+    }
+  }
+  return doc;
+}
+
+function isDialogStillOpen(
+  doc: Document,
+  dlgRoot: HTMLElement | Document,
+  anchorEl?: HTMLElement | null,
+): boolean {
+  if (dlgRoot === doc || !(dlgRoot instanceof HTMLElement)) {
+    return Boolean(anchorEl?.isConnected);
+  }
+  if (!dlgRoot.isConnected) return false;
+  if (anchorEl && !anchorEl.isConnected) return false;
+  if (dlgRoot.hasAttribute('hidden') || dlgRoot.getAttribute('aria-hidden') === 'true') {
+    return false;
+  }
+  const view = doc.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    try {
+      const style = view.getComputedStyle(dlgRoot);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.visibility === 'collapse'
+      ) {
+        return false;
+      }
+    } catch {
+      // Ignore detached node lookup errors
+    }
+  }
+  return true;
+}
+
+function applyDialogInputValue(
+  doc: Document,
+  inputEl: HTMLInputElement | HTMLTextAreaElement,
+  value: string,
+  opts: { tryExecCommand?: boolean } = {},
+): void {
+  try {
+    inputEl.focus({ preventScroll: true });
+  } catch {
+    inputEl.focus();
+  }
+  try {
+    inputEl.select?.();
+  } catch {
+    // Ignore selection errors
+  }
+
+  let appliedByExecCommand = false;
+  if (opts.tryExecCommand && typeof doc.execCommand === 'function') {
+    try {
+      const ok = doc.execCommand('insertText', false, value);
+      if (ok && inputEl.value === value) {
+        appliedByExecCommand = true;
+      }
+    } catch {
+      // Fallback to native value setter below
+    }
+  }
+
+  if (!appliedByExecCommand) {
+    const proto =
+      inputEl.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(inputEl, value);
+    else inputEl.value = value;
+
+    if (typeof InputEvent === 'function') {
+      inputEl.dispatchEvent(
+        new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          data: value,
+          inputType: 'insertReplacementText',
+        }),
+      );
+      inputEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          data: value,
+          inputType: 'insertReplacementText',
+        }),
+      );
+    } else {
+      inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+  }
+
+  inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+}
+
+function submitInputByEnter(
+  inputEl: HTMLInputElement | HTMLTextAreaElement,
+  submitter?: HTMLElement | null,
+): void {
+  try {
+    inputEl.focus({ preventScroll: true });
+  } catch {
+    inputEl.focus();
+  }
+  const enterInit: KeyboardEventInit = {
+    key: 'Enter',
+    code: 'Enter',
+    keyCode: 13,
+    which: 13,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  };
+  inputEl.dispatchEvent(new KeyboardEvent('keydown', enterInit));
+  inputEl.dispatchEvent(new KeyboardEvent('keypress', enterInit));
+  inputEl.dispatchEvent(new KeyboardEvent('keyup', enterInit));
+  const form = inputEl.form;
+  if (form) {
+    try {
+      if (typeof form.requestSubmit === 'function') {
+        form.requestSubmit(submitter instanceof HTMLButtonElement ? submitter : undefined);
+      } else {
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      }
+    } catch {
+      // Ignore requestSubmit validation errors (e.g. non-submit button passed)
+      try {
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      } catch {
+        // Ignore
+      }
+    }
+  }
+}
+
+async function dismissDialog(
+  doc: Document,
+  dlgRoot: HTMLElement | Document,
+  inputEl?: HTMLElement | null,
+): Promise<boolean> {
+  if (!isDialogStillOpen(doc, dlgRoot, inputEl)) return true;
+
+  const cancelBtn = findDialogCancelButton(dlgRoot);
+  if (cancelBtn) {
+    activateElement(doc, cancelBtn.el);
+    const cancelDeadline = Date.now() + 300;
+    while (Date.now() < cancelDeadline) {
+      if (!isDialogStillOpen(doc, dlgRoot, inputEl)) return true;
+      await waitMs(30);
+    }
+  }
+
+  const escInit: KeyboardEventInit = {
+    key: 'Escape',
+    code: 'Escape',
+    keyCode: 27,
+    which: 27,
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+  };
+  inputEl?.dispatchEvent(new KeyboardEvent('keydown', escInit));
+  if (dlgRoot instanceof HTMLElement) {
+    dlgRoot.dispatchEvent(new KeyboardEvent('keydown', escInit));
+  }
+  dismissOverlayMenu(doc);
+
+  const escDeadline = Date.now() + 300;
+  while (Date.now() < escDeadline) {
+    if (!isDialogStillOpen(doc, dlgRoot, inputEl)) return true;
+    await waitMs(30);
+  }
+  return !isDialogStillOpen(doc, dlgRoot, inputEl);
 }
 
 /**
@@ -475,6 +1053,10 @@ export async function performNativeSidebarAction(
     newTitle?: string;
   },
 ): Promise<NativeSidebarActionResult> {
+  if (params.action === 'rename' && !params.newTitle?.trim()) {
+    return { syncedNative: false, reason: '新的会话标题不能为空' };
+  }
+
   const rows = collectSidebarRows(doc, platform, currentHref, 80);
   let targetRow = rows.find((r) => r.info.conversationKey === params.conversationKey);
   if (!targetRow && params.titleHint) {
@@ -506,10 +1088,10 @@ export async function performNativeSidebarAction(
   const interactiveDialog = params.action === 'share' || params.action === 'add_to_notebook';
 
   return withStealthOverlay(doc, !interactiveDialog, async () => {
-    menuBtn.click();
+    activateElement(doc, menuBtn);
 
     let actionBtn: HTMLButtonElement | null = null;
-    const deadline = Date.now() + 450;
+    const deadline = Date.now() + 650;
     while (Date.now() < deadline) {
       actionBtn = findMenuItemForAction(doc, params.action);
       if (actionBtn) break;
@@ -521,75 +1103,195 @@ export async function performNativeSidebarAction(
       return { syncedNative: false, reason: '原生菜单中未找到对应操作项' };
     }
 
-    actionBtn.click();
+    activateElement(doc, actionBtn);
 
-    if (params.action === 'rename' && params.newTitle?.trim()) {
-      const nextName = params.newTitle.trim();
-      const dlgDeadline = Date.now() + 500;
-      let inputEl: HTMLInputElement | null = null;
+    if (params.action === 'rename') {
+      const nextName = params.newTitle!.trim();
+      const dlgDeadline = Date.now() + 1200;
+      let inputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
       while (Date.now() < dlgDeadline) {
-        inputEl = doc.querySelector<HTMLInputElement>(
-          'mat-dialog-container input[type="text"], mat-dialog-container input:not([type]), [role="dialog"] input[type="text"], [role="dialog"] input:not([type])',
-        );
-        if (inputEl && !isInsideGcbUi(inputEl)) break;
-        inputEl = null;
+        inputEl = findDialogInput(doc);
+        if (inputEl) break;
         await waitMs(35);
       }
       if (!inputEl) {
+        dismissOverlayMenu(doc);
         return { syncedNative: false, reason: '未检测到原生重命名输入框' };
       }
-      const dialogInput = inputEl;
-      runWithTemporaryHostFocus(doc, () => {
-        dialogInput.focus();
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-        if (setter) setter.call(dialogInput, nextName);
-        else dialogInput.value = nextName;
-        dialogInput.dispatchEvent(new Event('input', { bubbles: true }));
-        dialogInput.dispatchEvent(new Event('change', { bubbles: true }));
-      });
-      await waitMs(30);
 
-      const dlgRoot = inputEl.closest('mat-dialog-container, [role="dialog"]') ?? doc;
-      const confirmBtn = Array.from(dlgRoot.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) =>
-          !isInsideGcbUi(b) &&
-          !b.disabled &&
-          /^(?:rename|save|confirm|ok|重命名|保存|确定)$/i.test(
-            (b.textContent ?? '').replace(/\s+/g, ' ').trim(),
-          ),
-      );
-      if (confirmBtn) {
-        confirmBtn.click();
-      } else {
-        inputEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const dialogInput = inputEl;
+      const dlgRoot = resolveDialogRoot(doc, dialogInput);
+      let initialValue = dialogInput.value.replace(/\s+/g, ' ').trim();
+
+      applyDialogInputValue(doc, dialogInput, nextName);
+
+      // Wait for Angular/Material reactive validation to enable the confirm button
+      // (checking both `disabled` and `aria-disabled="true"` / `.mat-mdc-button-disabled`).
+      const enableStart = Date.now();
+      const enableDeadline = enableStart + 1200;
+      let confirmBtn: DialogButtonCandidate | null = null;
+      let nudgedInput = false;
+
+      while (Date.now() < enableDeadline) {
+        if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) {
+          break;
+        }
+        if (dialogInput.value !== nextName) {
+          const observedVal = dialogInput.value.replace(/\s+/g, ' ').trim();
+          if (!initialValue && observedVal && observedVal !== nextName) {
+            initialValue = observedVal;
+          }
+          applyDialogInputValue(doc, dialogInput, nextName);
+        }
+
+        confirmBtn = findDialogConfirmButton(dlgRoot, 'rename');
+        if (confirmBtn) break;
+
+        const anyConfirmBtn = findDialogConfirmButton(dlgRoot, 'rename', { includeDisabled: true });
+        const elapsed = Date.now() - enableStart;
+
+        // If Gemini already holds this exact title, its Rename button remains disabled forever.
+        if (anyConfirmBtn && initialValue && initialValue === nextName && elapsed >= 140) {
+          await dismissDialog(doc, dlgRoot, dialogInput);
+          return { syncedNative: true };
+        }
+
+        // If there is no confirm button in the dialog DOM at all, fall back to Enter/form submit.
+        if (!anyConfirmBtn && elapsed >= 250) {
+          break;
+        }
+
+        // Nudge form dirty/validation state once if button stays disabled past initial frames.
+        if (anyConfirmBtn && !nudgedInput && elapsed >= 220) {
+          nudgedInput = true;
+          applyDialogInputValue(doc, dialogInput, nextName, { tryExecCommand: true });
+          dialogInput.dispatchEvent(
+            new KeyboardEvent('keyup', { key: 'Unidentified', bubbles: true, composed: true }),
+          );
+        }
+
+        await waitMs(35);
       }
-      await waitMs(40);
+
+      if (isDialogStillOpen(doc, dlgRoot, dialogInput)) {
+        if (confirmBtn) {
+          activateElement(doc, confirmBtn.el);
+        } else {
+          submitInputByEnter(dialogInput);
+        }
+
+        // Verify the dialog actually closes; retry click and Enter/form submit if Angular ignored an early click.
+        const closeStart = Date.now();
+        const closeDeadline = closeStart + 1200;
+        let retry1Done = false;
+        let retry2Done = false;
+        let retry3Done = false;
+
+        while (Date.now() < closeDeadline) {
+          if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) break;
+          await waitMs(40);
+          if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) break;
+
+          const elapsed = Date.now() - closeStart;
+          if (!retry1Done && elapsed >= 280) {
+            retry1Done = true;
+            if (dialogInput.value !== nextName) {
+              applyDialogInputValue(doc, dialogInput, nextName);
+            }
+            const retryBtn = findDialogConfirmButton(dlgRoot, 'rename');
+            if (retryBtn) {
+              activateElement(doc, retryBtn.el);
+            }
+          } else if (!retry2Done && elapsed >= 560) {
+            retry2Done = true;
+            const currentConfirm = findDialogConfirmButton(dlgRoot, 'rename');
+            submitInputByEnter(dialogInput, currentConfirm?.el);
+          } else if (!retry3Done && elapsed >= 840) {
+            retry3Done = true;
+            const retryBtn = findDialogConfirmButton(dlgRoot, 'rename');
+            if (retryBtn) {
+              activateElement(doc, retryBtn.el);
+            }
+          }
+        }
+      }
+
+      if (isDialogStillOpen(doc, dlgRoot, dialogInput)) {
+        // Safety net: never leave an orphaned Rename modal stuck open on the host page.
+        await dismissDialog(doc, dlgRoot, dialogInput);
+        return { syncedNative: false, reason: '原生重命名对话框未能自动提交，已自动关闭' };
+      }
+
+      // Give Gemini's sidebar a short beat to optimistically reflect the new title before background re-reads it.
+      const reflectDeadline = Date.now() + 220;
+      const normalizedTarget = nextName.replace(/\s+/g, ' ').trim().toLowerCase();
+      while (Date.now() < reflectDeadline) {
+        const refreshed = collectSidebarRows(doc, platform, currentHref, 80);
+        const updated = refreshed.find((r) => r.info.conversationKey === params.conversationKey);
+        if (
+          updated &&
+          updated.info.title.replace(/\s+/g, ' ').trim().toLowerCase() === normalizedTarget
+        ) {
+          break;
+        }
+        await waitMs(40);
+      }
+
       return { syncedNative: true };
     }
 
     if (params.action === 'delete') {
-      const dlgDeadline = Date.now() + 500;
-      let confirmBtn: HTMLButtonElement | null = null;
+      const dlgDeadline = Date.now() + 1200;
+      let dlg: HTMLElement | null = null;
+      let confirmBtn: DialogButtonCandidate | null = null;
       while (Date.now() < dlgDeadline) {
-        const dlg = doc.querySelector('mat-dialog-container, [role="dialog"], [role="alertdialog"]');
-        if (dlg && !isInsideGcbUi(dlg)) {
-          confirmBtn =
-            Array.from(dlg.querySelectorAll<HTMLButtonElement>('button')).find(
-              (b) =>
-                !isInsideGcbUi(b) &&
-                !b.disabled &&
-                /^(?:delete|confirm|remove|删除|确认删除|确定)$/i.test(
-                  (b.textContent ?? '').replace(/\s+/g, ' ').trim(),
-                ),
-            ) ?? null;
-          if (confirmBtn) break;
+        for (const container of findActiveDialogContainers(doc)) {
+          const matched = findDialogConfirmButton(container, 'delete');
+          if (matched) {
+            dlg = container;
+            confirmBtn = matched;
+            break;
+          }
+          if (!dlg && container.matches(DIALOG_ROOT_SELECTOR)) {
+            dlg = container;
+          }
         }
+        if (confirmBtn) break;
         await waitMs(35);
       }
-      if (confirmBtn) {
-        confirmBtn.click();
-        await waitMs(40);
+
+      if (!dlg || !confirmBtn) {
+        if (dlg) {
+          await dismissDialog(doc, dlg);
+        } else {
+          dismissOverlayMenu(doc);
+        }
+        return { syncedNative: false, reason: '未检测到原生删除确认按钮，已自动取消' };
       }
+
+      activateElement(doc, confirmBtn.el);
+      const closeStart = Date.now();
+      const closeDeadline = closeStart + 1200;
+      let retried = false;
+      while (Date.now() < closeDeadline) {
+        if (!isDialogStillOpen(doc, dlg)) break;
+        await waitMs(40);
+        if (!isDialogStillOpen(doc, dlg)) break;
+        if (!retried && Date.now() - closeStart >= 300) {
+          retried = true;
+          const retryBtn = findDialogConfirmButton(dlg, 'delete');
+          if (retryBtn) {
+            activateElement(doc, retryBtn.el);
+          }
+        }
+      }
+
+      if (isDialogStillOpen(doc, dlg)) {
+        await dismissDialog(doc, dlg);
+        return { syncedNative: false, reason: '原生删除确认对话框未能自动提交，已自动关闭' };
+      }
+
+      await waitMs(40);
       return { syncedNative: true };
     }
 

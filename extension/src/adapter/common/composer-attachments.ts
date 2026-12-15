@@ -12,7 +12,7 @@ import {
   removeImagesFromPageComposer,
 } from './image-uploader';
 
-export type ComposerAttachmentKind = 'image' | 'document' | 'code';
+export type ComposerAttachmentKind = 'image' | 'document' | 'code' | 'audio' | 'video' | 'archive';
 
 export interface ComposerAttachment extends ComposerImageAttachment {
   kind?: ComposerAttachmentKind;
@@ -97,6 +97,40 @@ const REMOVE_BTN_SELECTORS = [
   'button.remove-button',
 ].join(', ');
 
+const NATIVE_BINARY_MIME_BY_EXT: Record<string, string> = {
+  pdf: 'application/pdf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  rtf: 'application/rtf',
+  odt: 'application/vnd.oasis.opendocument.text',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet',
+  odp: 'application/vnd.oasis.opendocument.presentation',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  aac: 'audio/aac',
+  opus: 'audio/opus',
+  weba: 'audio/webm',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  mpeg: 'video/mpeg',
+  mpg: 'video/mpeg',
+  avi: 'video/x-msvideo',
+  zip: 'application/zip',
+};
+
+const AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus', 'weba']);
+const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'mkv', 'mpeg', 'mpg', 'avi']);
+const ARCHIVE_EXTS = new Set(['zip']);
+
 export function classifyAttachmentKind(
   fileName: string,
   mimeType?: string,
@@ -105,11 +139,26 @@ export function classifyAttachmentKind(
   if (mime.startsWith('image/')) {
     return 'image';
   }
+  if (mime.startsWith('audio/')) {
+    return 'audio';
+  }
+  if (mime.startsWith('video/')) {
+    return 'video';
+  }
   const ext = fileName.includes('.')
     ? fileName.slice(fileName.lastIndexOf('.') + 1).toLowerCase()
     : '';
   if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif'].includes(ext)) {
     return 'image';
+  }
+  if (AUDIO_EXTS.has(ext)) {
+    return 'audio';
+  }
+  if (VIDEO_EXTS.has(ext)) {
+    return 'video';
+  }
+  if (ARCHIVE_EXTS.has(ext) || mime === 'application/zip' || mime === 'application/x-zip-compressed') {
+    return 'archive';
   }
   if (CODE_FILE_EXTS.has(ext)) {
     return 'code';
@@ -132,8 +181,19 @@ export function resolveSafeUploadFileInfo(attachment: ComposerAttachment): {
   const dotIdx = rawName.lastIndexOf('.');
   const ext = dotIdx > 0 ? rawName.slice(dotIdx + 1).toLowerCase() : '';
 
-  if (ext === 'pdf' || attachment.mimeType === 'application/pdf') {
-    return { uploadName: rawName, uploadMimeType: 'application/pdf' };
+  const nativeBinaryMime = NATIVE_BINARY_MIME_BY_EXT[ext];
+  if (nativeBinaryMime) {
+    return {
+      uploadName: rawName,
+      uploadMimeType: attachment.mimeType || nativeBinaryMime,
+    };
+  }
+  if (
+    attachment.mimeType === 'application/pdf' ||
+    attachment.mimeType?.startsWith('audio/') ||
+    attachment.mimeType?.startsWith('video/')
+  ) {
+    return { uploadName: rawName, uploadMimeType: attachment.mimeType };
   }
   if (DIRECTLY_SUPPORTED_DOC_EXTS.has(ext)) {
     return {

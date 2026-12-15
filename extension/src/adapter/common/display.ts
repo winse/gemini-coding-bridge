@@ -2,6 +2,7 @@ import {
   filterStreamingGcbFence,
   isLikelyGcbProtocolJsonPrefix,
   isLikelyGcbResultsJsonPrefix,
+  stripLeadingAccessibilityChrome,
   stripRenderedGcbBlocks,
 } from '../../protocol/streaming-filter';
 import {
@@ -106,20 +107,59 @@ const TURN_METADATA_TIMESTAMP_LINE_RE =
 const TURN_STANDALONE_DURATION_LINE_RE = /^(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i;
 
 const TURN_STANDALONE_ROLE_HEADER_RE =
-  /^(?:model|gemini|thought|thoughts|thinking\.{0,3}|generating\s+code\.{0,3}|show\s+code|hide\s+code|生成代码中\.{0,3}|显示代码|隐藏代码)$/i;
+  /^(?:model|gemini|thought|thoughts|thinking(?:\s+process)?(?:[.…\s]+)?|(?:show|hide)\s+(?:thinking|thoughts?)|generating\s+code(?:[.…\s]+)?|show\s+code|hide\s+code|思考中(?:[.…\s]+)?|正在思考(?:[.…\s]+)?|深度思考(?:[.…\s]+)?|思考过程|(?:显示|隐藏)思考(?:过程)?|生成代码中(?:[.…\s]+)?|正在生成代码(?:[.…\s]+)?|显示代码|隐藏代码)$/i;
+
+const THINKING_ONLY_PLACEHOLDER_LINE_RE =
+  /^(?:thinking(?:\s+process)?(?:[.…\s]+)?|deep\s+think(?:ing)?(?:[.…\s]+)?|just\s+a\s+(?:sec|second|moment)(?:[.…\s]+)?|generating\s+code(?:[.…\s]+)?|思考中(?:[.…\s]+)?|正在思考(?:[.…\s]+)?|深度思考(?:[.…\s]+)?|生成代码中(?:[.…\s]+)?|正在生成代码(?:[.…\s]+)?)$/i;
+
+function normalizeMetadataProbeLine(line: string): string {
+  return line.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
+}
 
 function isTurnChromeMetadataLine(trimmed: string): boolean {
+  const clean = normalizeMetadataProbeLine(trimmed);
+  if (!clean) return false;
   return (
-    TURN_METADATA_TIMESTAMP_LINE_RE.test(trimmed) ||
-    TURN_STANDALONE_DURATION_LINE_RE.test(trimmed) ||
-    TURN_STANDALONE_ROLE_HEADER_RE.test(trimmed)
+    TURN_METADATA_TIMESTAMP_LINE_RE.test(clean) ||
+    TURN_STANDALONE_DURATION_LINE_RE.test(clean) ||
+    TURN_STANDALONE_ROLE_HEADER_RE.test(clean)
   );
 }
 
 /**
+ * Returns true when raw assistant turn text contains ONLY a thinking/loading placeholder
+ * (e.g. Gemini Web's `Thinking…`, `Gemini said\nThinking…`, `Thinking...`, `正在思考…`)
+ * with no substantive visible answer or GCB payload.
+ */
+export function isThinkingOnlyPlaceholderText(raw: string): boolean {
+  if (!raw) return false;
+  const normalized = stripLeadingAccessibilityChrome(
+    raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').replace(/\r\n/g, '\n'),
+  ).trim();
+  if (!normalized) return false;
+  const lines = normalized
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  let sawThinkingLine = false;
+  for (const line of lines) {
+    if (THINKING_ONLY_PLACEHOLDER_LINE_RE.test(line)) {
+      sawThinkingLine = true;
+      continue;
+    }
+    if (isTurnChromeMetadataLine(line)) {
+      continue;
+    }
+    return false;
+  }
+  return sawThinkingLine;
+}
+
+/**
  * Strips standalone leading/trailing turn timestamp, duration, and streaming-card chrome lines
- * (e.g. AI Studio's `8:00 AM25.9s`, `Model · 8:00 AM`, `13.6s`, `Generating code`, `Show code`)
- * without touching fenced code blocks or body prose.
+ * (e.g. AI Studio's `8:00 AM25.9s`, `Model · 8:00 AM`, `13.6s`, `Generating code`, `Show code`,
+ * Gemini's `Thinking…`) without touching fenced code blocks or body prose.
  */
 export function stripTurnMetadataTimestampLines(raw: string): string {
   if (!raw) return '';
@@ -128,7 +168,7 @@ export function stripTurnMetadataTimestampLines(raw: string): string {
   let end = lines.length - 1;
 
   while (start <= end) {
-    const trimmed = lines[start]!.trim();
+    const trimmed = normalizeMetadataProbeLine(lines[start]!);
     if (!trimmed || isTurnChromeMetadataLine(trimmed)) {
       start += 1;
       continue;
@@ -137,7 +177,7 @@ export function stripTurnMetadataTimestampLines(raw: string): string {
   }
 
   while (end >= start) {
-    const trimmed = lines[end]!.trim();
+    const trimmed = normalizeMetadataProbeLine(lines[end]!);
     if (!trimmed || isTurnChromeMetadataLine(trimmed)) {
       end -= 1;
       continue;

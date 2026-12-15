@@ -397,12 +397,14 @@ describe('Workbench Content Area Scroll Performance Optimizations', () => {
 
     const editBtns = root.querySelectorAll('[data-testid="wb-user-msg-edit"]');
     expect(editBtns.length).toBe(2);
-    expect(root.querySelector('[data-testid="wb-composer-add-image"]')).not.toBeNull();
+    expect(await images.addFiles([new File(['note'], 'notes.txt', { type: 'text/plain' })])).toBe(1);
+    expect(root.querySelector('.wb-composer [data-testid="wb-composer-image-strip"]')).not.toBeNull();
 
     // Streaming updates keep existing edit buttons intact without duplicating them
     ui.updateState(makeLongActiveRunState({ roundCount: 3, streamingText: 'stream 2' }));
     await Promise.resolve();
     expect(root.querySelectorAll('[data-testid="wb-user-msg-edit"]').length).toBe(2);
+    expect(root.querySelector('.wb-composer [data-testid="wb-composer-image-strip"]')).not.toBeNull();
 
     images.dispose();
     editor.dispose();

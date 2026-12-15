@@ -9,6 +9,10 @@ import {
 import { mountWorkbenchAtFileSuggest } from '../src/workbench/at-file-suggest-ui';
 import { mountWorkbenchComposerImages } from '../src/workbench/composer-images';
 import { mountWorkbenchComposerCapabilities } from '../src/workbench/composer-capabilities-ui';
+import {
+  inspectGeminiComposerToolsWithMenu,
+  toggleGeminiComposerTool,
+} from '../src/adapter/gemini/composer-tools';
 
 describe('V9 @mention parser, /slash commands, multi-format attachments, and Workbench @suggest UI', () => {
   it('triggers @ after start, whitespace, punctuation, and CJK chars while ignoring emails, SSH, and code fences', () => {
@@ -260,10 +264,13 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
       activeLabels: [],
       hasProtocolConflict: false,
     }));
+    const openPickerSpy = vi.fn();
+    const atSpy = vi.fn();
     const caps = mountWorkbenchComposerCapabilities(
       root,
       {
-        onTriggerAtFileSuggest: vi.fn(),
+        onTriggerAtFileSuggest: atSpy,
+        onOpenAttachmentPicker: openPickerSpy,
         fetchGeminiComposerTools: async () => ({
           available: [{ id: 'deep-research', label: 'Deep Research', active: true, conflictsWithGcbProtocol: true }],
           activeLabels: ['Deep Research'],
@@ -310,7 +317,420 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
     await new Promise((r) => setTimeout(r, 20));
     expect(toggleSpy).toHaveBeenCalledWith('deep-research');
 
+    // All composer capabilities are folded into one "+" menu at the far left of the toolbar
+    left.appendChild(document.createElement('span'));
+    await new Promise((r) => setTimeout(r, 10));
+    const plusBtn = left.querySelector<HTMLButtonElement>('[data-testid="wb-composer-plus-btn"]')!;
+    expect(plusBtn).not.toBeNull();
+    expect(left.firstElementChild).toBe(plusBtn);
+    for (const legacy of ['wb-composer-at-btn', 'wb-composer-tools-btn', 'wb-composer-add-image']) {
+      expect(root.querySelector(`[data-testid="${legacy}"]`)).toBeNull();
+    }
+    plusBtn.click();
+    const menu = document.querySelector<HTMLElement>('[data-testid="wb-composer-plus-menu"]')!;
+    expect(menu).not.toBeNull();
+    expect(menu.querySelector('[data-testid="wb-composer-tool-opt-deep-research"]')).not.toBeNull();
+    menu.querySelector<HTMLButtonElement>('[data-testid="wb-composer-plus-attach"]')!.click();
+    expect(openPickerSpy).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-testid="wb-composer-plus-menu"]')).toBeNull();
+    plusBtn.click();
+    document
+      .querySelector<HTMLButtonElement>('[data-testid="wb-composer-plus-at"]')!
+      .click();
+    expect(atSpy).toHaveBeenCalledTimes(1);
+    // Outside click closes the menu
+    plusBtn.click();
+    expect(document.querySelector('[data-testid="wb-composer-plus-menu"]')).not.toBeNull();
+    ta.click();
+    expect(document.querySelector('[data-testid="wb-composer-plus-menu"]')).toBeNull();
+
     caps.dispose();
     imgs.dispose();
+  });
+
+  it('places Gemini-style voice input on the right, auto-hides empty send button, and handles live waveform stop vs send', async () => {
+    const anyWin = window as unknown as {
+      webkitSpeechRecognition?: new () => unknown;
+    };
+    const prevSpeechCtor = anyWin.webkitSpeechRecognition;
+
+    const instances: Array<{
+      lang: string;
+      continuous: boolean;
+      interimResults: boolean;
+      onresult: ((ev: { results: Array<{ isFinal?: boolean; 0?: { transcript?: string } }> }) => void) | null;
+      onspeechstart?: (() => void) | null;
+      onspeechend?: (() => void) | null;
+      onerror: ((ev?: { error?: string }) => void) | null;
+      onend: (() => void) | null;
+      start: ReturnType<typeof vi.fn>;
+      stop: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    class FakeSpeechRecognition {
+      lang = '';
+      continuous = false;
+      interimResults = false;
+      onresult = null;
+      onspeechstart = null;
+      onspeechend = null;
+      onerror = null;
+      onend = null;
+      start = vi.fn();
+      stop = vi.fn();
+      constructor() {
+        instances.push(this);
+      }
+    }
+    anyWin.webkitSpeechRecognition = FakeSpeechRecognition;
+
+    try {
+      document.body.innerHTML = '';
+      const root = document.createElement('div');
+      document.body.appendChild(root);
+
+      const comp = document.createElement('div');
+      comp.className = 'wb-composer';
+      const ta = document.createElement('textarea');
+      ta.dataset.testid = 'wb-composer-input';
+      const bar = document.createElement('div');
+      bar.className = 'wb-composer-bar';
+      const left = document.createElement('div');
+      left.className = 'wb-composer-left';
+      const right = document.createElement('div');
+      right.className = 'wb-composer-right';
+      const modelBtn = document.createElement('button');
+      modelBtn.type = 'button';
+      modelBtn.dataset.testid = 'wb-composer-model-btn';
+      modelBtn.textContent = 'Carbon High';
+      const submitBtn = document.createElement('button');
+      submitBtn.type = 'button';
+      submitBtn.dataset.testid = 'wb-composer-submit';
+      submitBtn.dataset.composerAction = 'submit';
+      submitBtn.hidden = true;
+
+      let voiceDictating = false;
+      let voiceHasInterim = false;
+      const syncSubmit = () => {
+        const hasInput = ta.value.trim().length > 0 || voiceHasInterim;
+        submitBtn.hidden = !hasInput && !voiceDictating;
+      };
+      ta.addEventListener('input', syncSubmit);
+      comp.addEventListener('gcb:composer-voice-change', (ev) => {
+        const detail = (ev as CustomEvent<{ dictating?: boolean; hasInterim?: boolean }>).detail;
+        voiceDictating = Boolean(detail?.dictating);
+        voiceHasInterim = Boolean(detail?.hasInterim);
+        syncSubmit();
+      });
+      const submitSpy = vi.fn();
+      submitBtn.addEventListener('click', () => {
+        if (ta.value.trim()) submitSpy(ta.value.trim());
+      });
+
+      right.append(modelBtn, submitBtn);
+      bar.append(left, right);
+      comp.append(ta, bar);
+      root.appendChild(comp);
+
+      const caps = mountWorkbenchComposerCapabilities(
+        root,
+        {
+          onTriggerAtFileSuggest: vi.fn(),
+          onOpenAttachmentPicker: vi.fn(),
+          fetchGeminiComposerTools: async () => null,
+          toggleGeminiComposerTool: async () => null,
+        },
+        document,
+      );
+
+      // 1. Voice button sits between model picker and submit button; NOT inside "+" menu
+      const rightChildren = Array.from(right.children);
+      const voiceBtn = right.querySelector<HTMLButtonElement>('[data-testid="wb-composer-voice-btn"]')!;
+      expect(voiceBtn).not.toBeNull();
+      expect(rightChildren).toEqual([modelBtn, voiceBtn, submitBtn]);
+      expect(submitBtn.hidden).toBe(true);
+
+      left.querySelector<HTMLButtonElement>('[data-testid="wb-composer-plus-btn"]')!.click();
+      expect(document.querySelector('[data-testid="wb-composer-plus-voice"]')).toBeNull();
+      ta.click();
+
+      // 2. Typing reveals send button on the right of voice icon; clearing hides it again
+      ta.value = '继续';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(submitBtn.hidden).toBe(false);
+      ta.value = '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(submitBtn.hidden).toBe(true);
+
+      // 3. Starting voice dictation displays waveform bar, flips mic to stop square, and shows send button
+      voiceBtn.click();
+      expect(instances).toHaveLength(1);
+      const rec1 = instances[0]!;
+      expect(rec1.continuous).toBe(true);
+      expect(rec1.interimResults).toBe(true);
+      expect(rec1.start).toHaveBeenCalledTimes(1);
+      expect(voiceBtn.classList.contains('is-recording')).toBe(true);
+      expect(voiceBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(comp.querySelector('[data-testid="wb-composer-voice-wave"]')).not.toBeNull();
+      expect(submitBtn.hidden).toBe(false);
+
+      // Cumulative continuous results append each final phrase once without duplication
+      rec1.onresult?.({
+        results: [{ isFinal: true, 0: { transcript: '检查一下' } }],
+      });
+      expect(ta.value).toBe('检查一下');
+      rec1.onresult?.({
+        results: [
+          { isFinal: true, 0: { transcript: '检查一下' } },
+          { isFinal: false, 0: { transcript: '构建报错' } },
+        ],
+      });
+      expect(ta.value).toBe('检查一下');
+      expect(comp.querySelector('[data-testid="wb-composer-voice-interim"]')?.textContent).toBe('构建报错');
+
+      // Clicking Stop commits pending interim text without submitting, and keeps send visible
+      voiceBtn.click();
+      expect(rec1.stop).toHaveBeenCalledTimes(1);
+      expect(ta.value).toBe('检查一下构建报错');
+      expect(voiceBtn.classList.contains('is-recording')).toBe(false);
+      expect(comp.querySelector('[data-testid="wb-composer-voice-wave"]')).toBeNull();
+      expect(submitBtn.hidden).toBe(false);
+
+      // 4. Starting a new dictation and clicking Send commits interim text, stops recording, and submits
+      ta.value = '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(submitBtn.hidden).toBe(true);
+      voiceBtn.click();
+      const rec2 = instances[1]!;
+      rec2.onresult?.({
+        results: [{ isFinal: false, 0: { transcript: '直接发送这段语音' } }],
+      });
+      submitBtn.click();
+      expect(rec2.stop).toHaveBeenCalledTimes(1);
+      expect(submitSpy).toHaveBeenCalledWith('直接发送这段语音');
+      expect(comp.querySelector('[data-testid="wb-composer-voice-wave"]')).toBeNull();
+
+      // 5. Clicking Send while dictating with NO text stops recording cleanly without firing submit
+      ta.value = '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      voiceBtn.click();
+      const rec3 = instances[2]!;
+      submitSpy.mockClear();
+      submitBtn.click();
+      expect(rec3.stop).toHaveBeenCalledTimes(1);
+      expect(submitSpy).not.toHaveBeenCalled();
+      expect(submitBtn.hidden).toBe(true);
+
+      caps.dispose();
+    } finally {
+      if (prevSpeechCtor === undefined) {
+        delete anyWin.webkitSpeechRecognition;
+      } else {
+        anyWin.webkitSpeechRecognition = prevSpeechCtor;
+      }
+    }
+  });
+
+  it('renders Gemini-matched + menu icons, active tool chips, multi-format file/bubble chips, and omits unsupported cloud menus', async () => {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    const comp = document.createElement('div');
+    comp.className = 'wb-composer';
+    const bar = document.createElement('div');
+    bar.className = 'wb-composer-bar';
+    const left = document.createElement('div');
+    left.className = 'wb-composer-left';
+    bar.appendChild(left);
+    comp.appendChild(bar);
+    root.appendChild(comp);
+    document.body.appendChild(root);
+
+    let personalOn = false;
+    let canvasOn = false;
+    const toggleSpy = vi.fn(async (id: string) => {
+      if (id === 'personal-intelligence') personalOn = !personalOn;
+      if (id === 'canvas') canvasOn = !canvasOn;
+      return {
+        available: [
+          {
+            id: 'canvas',
+            label: 'Canvas',
+            controlType: 'option' as const,
+            active: canvasOn,
+            conflictsWithGcbProtocol: false,
+          },
+          {
+            id: 'personal-intelligence',
+            label: 'Personal Intelligence',
+            subtitle: 'Labs',
+            controlType: 'switch' as const,
+            active: personalOn,
+            conflictsWithGcbProtocol: false,
+          },
+        ],
+        activeLabels: canvasOn ? ['Canvas'] : [],
+        hasProtocolConflict: false,
+      };
+    });
+
+    const caps = mountWorkbenchComposerCapabilities(
+      root,
+      {
+        onTriggerAtFileSuggest: vi.fn(),
+        onOpenAttachmentPicker: vi.fn(),
+        fetchGeminiComposerTools: async () => null,
+        toggleGeminiComposerTool: toggleSpy,
+      },
+      document,
+    );
+
+    const plusBtn = left.querySelector<HTMLButtonElement>('[data-testid="wb-composer-plus-btn"]')!;
+    plusBtn.click();
+
+    const menu = document.querySelector<HTMLElement>('[data-testid="wb-composer-plus-menu"]')!;
+    expect(menu).not.toBeNull();
+    // Unsupported cloud upload pickers are intentionally omitted
+    expect(menu.querySelector('[data-testid="wb-composer-plus-drive"]')).toBeNull();
+    expect(menu.querySelector('[data-testid="wb-composer-plus-more-uploads"]')).toBeNull();
+
+    const expectedToolTestIds = [
+      'wb-composer-tool-opt-search-google',
+      'wb-composer-tool-opt-create-images',
+      'wb-composer-tool-opt-create-video',
+      'wb-composer-tool-opt-create-music',
+      'wb-composer-tool-opt-canvas',
+      'wb-composer-tool-opt-deep-research',
+      'wb-composer-tool-opt-guided-learning',
+      'wb-composer-tool-opt-personal-intelligence',
+    ];
+    const iconSignatures = new Set<string>();
+    for (const id of expectedToolTestIds) {
+      const row = menu.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      expect(row).not.toBeNull();
+      const svgHtml = row!.querySelector('svg')?.innerHTML ?? '';
+      expect(svgHtml.length).toBeGreaterThan(10);
+      iconSignatures.add(svgHtml);
+    }
+    // Every single Gemini tool has its own distinct Gemini-matched SVG icon
+    expect(iconSignatures.size).toBe(expectedToolTestIds.length);
+
+    // Personal Intelligence renders Labs subtitle and pill switch, without creating a composer chip
+    const piRow = menu.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-composer-tool-opt-personal-intelligence"]',
+    )!;
+    expect(piRow.textContent).toContain('Labs');
+    piRow.click();
+    await vi.waitFor(() => {
+      const updatedSwitch = document.querySelector(
+        '[data-testid="wb-composer-tool-opt-personal-intelligence-switch"]',
+      );
+      expect(updatedSwitch?.classList.contains('is-on')).toBe(true);
+    });
+    expect(comp.querySelector('[data-testid="wb-composer-active-tools"]')).toBeNull();
+
+    // Activating Canvas shows a visible removable `[icon Canvas ×]` chip inside the workbench composer
+    document.querySelector<HTMLButtonElement>('[data-testid="wb-composer-tool-opt-canvas"]')!.click();
+    await vi.waitFor(() => {
+      const chip = comp.querySelector<HTMLElement>('[data-testid="wb-composer-active-tool-canvas"]');
+      expect(chip).not.toBeNull();
+      expect(chip!.textContent).toContain('Canvas');
+      expect(chip!.querySelector('svg')).not.toBeNull();
+    });
+    // Clicking the chip's `×` closes Canvas and removes the active tool chip row
+    comp.querySelector<HTMLButtonElement>('[data-testid="wb-composer-active-tool-remove-canvas"]')!.click();
+    await vi.waitFor(() => {
+      expect(comp.querySelector('[data-testid="wb-composer-active-tools"]')).toBeNull();
+    });
+    expect(toggleSpy).toHaveBeenCalledWith('canvas');
+    caps.dispose();
+
+    // Multi-format local attachments (Office, audio, video, zip) preserve binary names & render file chips
+    const imgs = mountWorkbenchComposerImages(root, { doc: document });
+    const docx = new File(['PK\x03\x04'], 'plan.docx', {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    });
+    const mp3 = new File(['ID3'], 'meeting.mp3', { type: 'audio/mpeg' });
+    const mp4 = new File(['ftyp'], 'demo.mp4', { type: 'video/mp4' });
+    const zip = new File(['PK\x03\x04'], 'bundle.zip', { type: 'application/zip' });
+    expect(await imgs.addFiles([docx, mp3, mp4, zip])).toBe(4);
+    expect(imgs.getImages().map((a) => a.uploadFileName)).toEqual([
+      'plan.docx',
+      'meeting.mp3',
+      'demo.mp4',
+      'bundle.zip',
+    ]);
+    const badges = Array.from(root.querySelectorAll('.wb-composer-file-badge')).map((b) => b.textContent);
+    expect(badges).toEqual(['DOC', 'AUD', 'VID', 'ZIP']);
+
+    // Sent user bubble renders clean file chips (NOT broken <img> tags) for non-image attachments
+    imgs.consumeImagesForSubmit('帮我分析这些资料');
+    const bubble = document.createElement('div');
+    bubble.className = 'wb-user-bubble';
+    const content = document.createElement('div');
+    content.className = 'wb-user-bubble-content';
+    content.textContent = '帮我分析这些资料';
+    bubble.appendChild(content);
+    root.appendChild(bubble);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(bubble.querySelectorAll('[data-testid="wb-user-bubble-file-chip"]')).toHaveLength(4);
+    expect(bubble.querySelectorAll('img')).toHaveLength(0);
+    imgs.dispose();
+
+    // Verify Gemini native `+` menu DOM adapter (inspect + toggle switch)
+    document.body.innerHTML = `
+      <input-area-v2>
+        <button type="button" class="upload-card-button" aria-label="Open upload file menu">
+          <mat-icon fonticon="add"></mat-icon>
+        </button>
+      </input-area-v2>
+      <div class="cdk-overlay-container"></div>
+    `;
+    const overlay = document.querySelector<HTMLElement>('.cdk-overlay-container')!;
+    const nativePlus = document.querySelector<HTMLButtonElement>('.upload-card-button')!;
+    const rectStub = () => ({ left: 10, top: 10, right: 80, bottom: 40, width: 70, height: 30 });
+    Object.defineProperty(nativePlus, 'getBoundingClientRect', { value: rectStub });
+
+    let nativePersonalOn = true;
+    nativePlus.addEventListener('click', () => {
+      overlay.innerHTML = `
+        <div class="cdk-overlay-backdrop"></div>
+        <div class="cdk-overlay-pane">
+          <button role="menuitem">Search Google</button>
+          <button role="menuitem">Canvas</button>
+          <button role="menuitem">Guided Learning</button>
+          <div role="menuitem">
+            <span>Personal Intelligence</span><span>Labs</span>
+            <button role="switch" aria-checked="${nativePersonalOn}">toggle</button>
+          </div>
+        </div>
+      `;
+      overlay.querySelectorAll<HTMLElement>('button, [role="menuitem"], [role="switch"]').forEach((el) => {
+        Object.defineProperty(el, 'getBoundingClientRect', { value: rectStub });
+      });
+      overlay.querySelector('.cdk-overlay-backdrop')?.addEventListener('click', () => {
+        overlay.innerHTML = '';
+      });
+      overlay.querySelector('[role="switch"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        nativePersonalOn = !nativePersonalOn;
+        (e.currentTarget as HTMLElement).setAttribute('aria-checked', String(nativePersonalOn));
+      });
+    });
+
+    const inspected = await inspectGeminiComposerToolsWithMenu(document);
+    expect(inspected.inspectedFromMenu).toBe(true);
+    expect(inspected.available.map((t) => t.id)).toEqual([
+      'search-google',
+      'canvas',
+      'guided-learning',
+      'personal-intelligence',
+    ]);
+    expect(inspected.available.find((t) => t.id === 'personal-intelligence')?.active).toBe(true);
+    // Switch-type Labs setting doesn't pollute per-prompt activeLabels
+    expect(inspected.activeLabels).toEqual([]);
+    expect(overlay.innerHTML).toBe('');
+
+    const afterToggle = await toggleGeminiComposerTool(document, 'personal-intelligence');
+    expect(afterToggle.available.find((t) => t.id === 'personal-intelligence')?.active).toBe(false);
   });
 });

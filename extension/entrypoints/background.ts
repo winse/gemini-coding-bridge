@@ -55,7 +55,7 @@ import {
   ComposerBridgeMessage,
   SidePanelActionMessage,
 } from '../src/runtime-messages';
-import { deriveAggregateBadge } from '../src/sidepanel/feedback-model';
+import { deriveToolbarBadgeState } from '../src/sidepanel/feedback-model';
 import { HostMirroredCheckpointStore } from '../src/storage/host-mirror-store';
 import { IndexedDbCheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 import {
@@ -391,18 +391,28 @@ export default defineBackground({
       }).catch(() => undefined);
     }
 
+    let lastToolbarBadgeSig: string | null = null;
+
     function refreshToolbarBadge(): void {
       if (typeof chrome === 'undefined' || !chrome.action?.setBadgeText) return;
       const liveCps = sessionManager.listLiveCheckpoints();
-      const badge = deriveAggregateBadge(
-        liveCps.length > 0 ? liveCps : [sessionManager.getFallbackLatestCheckpoint()],
-      );
+      const seenSessionIds = new Set(liveCps.map((cp) => cp.sessionId));
+      const liveDockTasks = dockDispatcher
+        .listLiveDockTaskSummaries()
+        .filter((task) => !seenSessionIds.has(task.sessionId));
+      const { badge, title } = deriveToolbarBadgeState([...liveCps, ...liveDockTasks]);
+      const sig = `${badge.text}|${badge.color}|${badge.textColor}|${title}`;
+      if (sig === lastToolbarBadgeSig) return;
+      lastToolbarBadgeSig = sig;
       chrome.action.setBadgeText({ text: badge.text }).catch(() => undefined);
       if (badge.text && chrome.action.setBadgeBackgroundColor) {
         chrome.action.setBadgeBackgroundColor({ color: badge.color }).catch(() => undefined);
       }
       if (badge.text && chrome.action.setBadgeTextColor) {
         chrome.action.setBadgeTextColor({ color: badge.textColor }).catch(() => undefined);
+      }
+      if (chrome.action.setTitle) {
+        chrome.action.setTitle({ title }).catch(() => undefined);
       }
     }
 
@@ -1271,6 +1281,34 @@ export default defineBackground({
       })
       .catch(() => undefined);
 
+    async function cleanupDetachedTab(tabId: number): Promise<void> {
+      standaloneTabFocus.delete(tabId);
+      for (const [uiTabId, focusedModelTabId] of Array.from(standaloneTabFocus.entries())) {
+        if (focusedModelTabId === tabId) {
+          standaloneTabFocus.delete(uiTabId);
+        }
+      }
+      if (sidePanelFocusTabId === tabId) {
+        sidePanelFocusTabId = null;
+      }
+      guardedTabPayloads.delete(tabId);
+      const pendingSync = deferredSyncTimers.get(tabId);
+      if (pendingSync) {
+        clearTimeout(pendingSync);
+        deferredSyncTimers.delete(tabId);
+      }
+      cachedSidebarByTab.delete(tabId);
+      cachedSidebarFetchedAtByTab.delete(tabId);
+      tabAccountCache.delete(tabId);
+
+      const hadSlot = await sessionManager.handleTabClosed(tabId);
+      if (hadSlot) {
+        recentSessionsDirty = true;
+        refreshToolbarBadge();
+        void broadcastDashboardState();
+      }
+    }
+
     chrome.tabs.onRemoved?.addListener((closedTabId) => {
       const wasWorker = workerAdaptersByTabId.delete(closedTabId);
       const ownerTabId = workerOwnerByTabId.get(closedTabId);
@@ -1284,32 +1322,7 @@ export default defineBackground({
         return;
       }
 
-      standaloneTabFocus.delete(closedTabId);
-      for (const [uiTabId, focusedModelTabId] of Array.from(standaloneTabFocus.entries())) {
-        if (focusedModelTabId === closedTabId) {
-          standaloneTabFocus.delete(uiTabId);
-        }
-      }
-      if (sidePanelFocusTabId === closedTabId) {
-        sidePanelFocusTabId = null;
-      }
-      guardedTabPayloads.delete(closedTabId);
-      const pendingSync = deferredSyncTimers.get(closedTabId);
-      if (pendingSync) {
-        clearTimeout(pendingSync);
-        deferredSyncTimers.delete(closedTabId);
-      }
-      cachedSidebarByTab.delete(closedTabId);
-      cachedSidebarFetchedAtByTab.delete(closedTabId);
-      tabAccountCache.delete(closedTabId);
-
-      void sessionManager.handleTabClosed(closedTabId).then((hadSlot) => {
-        if (hadSlot) {
-          recentSessionsDirty = true;
-          refreshToolbarBadge();
-          void broadcastDashboardState();
-        }
-      });
+      void cleanupDetachedTab(closedTabId);
     });
 
     chrome.tabs.onUpdated?.addListener((updatedTabId, changeInfo) => {
@@ -1321,18 +1334,37 @@ export default defineBackground({
         if (slot) {
           syncNavigationGuardForTab(updatedTabId, slot.runtime.getCheckpoint(), true);
         }
-        if (uiPorts.size > 0 && isTrackedModelTab(updatedTabId)) {
+        const shouldInspectTab =
+          Boolean(slot) || (uiPorts.size > 0 && isTrackedModelTab(updatedTabId));
+        if (shouldInspectTab) {
           void chrome.tabs
             .get(updatedTabId)
-            .then((tabInfo) => {
-              const p = detectPlatformFromUrl(tabInfo?.url);
+            .then(async (tabInfo) => {
+              const p =
+                detectPlatformFromUrl(tabInfo?.url) ??
+                detectPlatformFromUrl(tabInfo?.pendingUrl);
               if (p) {
-                return syncTabConversationHistory(
+                await syncTabConversationHistory(
                   { tabId: updatedTabId, platform: p },
                   { retryIfEmpty: true },
                 );
+                refreshToolbarBadge();
+                if (uiPorts.size > 0) {
+                  void broadcastDashboardState();
+                }
+                return;
               }
-              return undefined;
+              // Tab finished navigating away from Gemini/AI Studio (under ADR-02 minimal
+              // host_permissions, non-model URLs are redacted to `undefined`). Detach idle slots
+              // immediately so abandoned conversations never leave stale toolbar badges.
+              const liveSlot = sessionManager.getSlot(updatedTabId);
+              if (
+                liveSlot &&
+                !liveSlot.reloadingForBoundResume &&
+                !sessionManager.isTabRunning(updatedTabId)
+              ) {
+                await cleanupDetachedTab(updatedTabId);
+              }
             })
             .catch(() => undefined);
         }
@@ -1381,6 +1413,7 @@ export default defineBackground({
           if (!sessionManager.isTabRunning(activeInfo.tabId)) {
             await syncTabConversationHistory({ tabId: activeInfo.tabId, platform: p });
           }
+          refreshToolbarBadge();
           await broadcastDashboardState();
         })
         .catch(() => undefined);
@@ -1757,6 +1790,7 @@ export default defineBackground({
         if (initialTarget && !sessionManager.isTabRunning(initialTarget.tabId)) {
           await syncTabConversationHistory(initialTarget, { retryIfEmpty: true });
         }
+        refreshToolbarBadge();
         await broadcastDashboardState();
       });
 
@@ -1814,12 +1848,16 @@ export default defineBackground({
         } else {
           // Strictly dispatch ONLY to this exact tab's runtime slot — zero cross-tab leakage!
           sessionManager.dispatchAdapterEvent(tabId, sender.documentId, msg.event, senderPlatform);
-          if (msg.event.type === 'route_changed' && uiPorts.size > 0 && isTrackedModelTab(tabId)) {
+          if (
+            msg.event.type === 'route_changed' &&
+            (sessionManager.hasSlot(tabId) || (uiPorts.size > 0 && isTrackedModelTab(tabId)))
+          ) {
             cachedSidebarFetchedAtByTab.delete(tabId);
             void syncTabConversationHistory(
               { tabId, platform: senderPlatform },
               { retryIfEmpty: true },
             ).finally(() => {
+              refreshToolbarBadge();
               void broadcastDashboardState();
             });
           }
@@ -1979,6 +2017,15 @@ export default defineBackground({
           refreshHostConnection,
           buildDashboardState,
           broadcastDashboardState,
+          invalidateSidebarCache(tabId?: number) {
+            if (typeof tabId === 'number') {
+              cachedSidebarByTab.delete(tabId);
+              cachedSidebarFetchedAtByTab.delete(tabId);
+            } else {
+              cachedSidebarByTab.clear();
+              cachedSidebarFetchedAtByTab.clear();
+            }
+          },
         };
 
         const invocation: UiActionInvocation = {

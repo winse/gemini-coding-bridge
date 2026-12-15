@@ -36,6 +36,8 @@ export interface WorkbenchModelPickerController {
 
 export interface WorkbenchModelPickerOptions {
   initialSelection?: PersistedModelSelection | null;
+  /** Whether `initialSelection` should trigger an automatic page restore before context sync (default `true`). */
+  initialRestoreOnSync?: boolean;
   initialOptions?: ModelPickerOptionInfo[];
   initialReadOnly?: boolean;
   initialTaskRunning?: boolean;
@@ -51,7 +53,11 @@ export interface WorkbenchModelPickerHandle {
     restoreOnNextSync?: boolean;
     readOnly?: boolean;
   }): void;
-  setTaskRunning(running: boolean, contextKey?: string | null): void;
+  setTaskRunning(
+    running: boolean,
+    contextKey?: string | null,
+    opts?: { isRouteUpgrade?: boolean },
+  ): void;
   flushPendingSelection(): void;
   /** Creates a synchronized model selector button (e.g. inside the historical message inline editor). */
   createInlineTriggerButton(opts?: { testid?: string; className?: string }): {
@@ -175,6 +181,24 @@ function deriveSelectionFromSnapshot(
   };
 }
 
+export function buildPersistedSelectionFromModelLabel(
+  label: string | null | undefined,
+  options: readonly ModelPickerOptionInfo[] = [],
+): PersistedModelSelection | null {
+  const clean = (label ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  const normalizedOpts = normalizeModelPickerHierarchy(options, clean, {
+    syncSelectionFromLabel: true,
+  });
+  return deriveSelectionFromSnapshot(
+    {
+      currentLabel: clean,
+      options: normalizedOpts,
+    },
+    null,
+  );
+}
+
 function selectionsRoughlyEqual(
   a: PersistedModelSelection | null | undefined,
   b: PersistedModelSelection | null | undefined,
@@ -222,7 +246,10 @@ export function mountWorkbenchModelPicker(
     ? null
     : (options.initialSelection ?? null);
   let pendingSelection: PersistedModelSelection | null = null;
-  let needsInitialRestore = !readOnlyMode && Boolean(options.initialSelection);
+  let needsInitialRestore =
+    !readOnlyMode &&
+    Boolean(options.initialSelection) &&
+    options.initialRestoreOnSync !== false;
   const isReadOnly = (): boolean => readOnlyMode || Boolean(snapshot.readOnly);
   let menuOpen = false;
   let openSubmenuGroup: string | null = null;
@@ -733,8 +760,24 @@ export function mountWorkbenchModelPicker(
       .selectModel(opt.label, ...(opt.submenuParent ? [opt.submenuParent] : []))
       .then((updated) => {
         if (mySeq !== selectionSeq) return;
-        if (!updated || updated.applied === false || updated.triggerDisabled) {
-          // Page picker is temporarily locked/disabled (e.g. mid-stream); queue for automatic sync.
+        const matchOpts = updated && updated.options.length > 0 ? updated.options : snapshot.options;
+        const stayedOnPreviousModel =
+          Boolean(updated?.currentLabel) &&
+          modelActuallyChanged &&
+          Boolean(prevEffectiveLabel) &&
+          updated!.currentLabel!.replace(/\s+/g, ' ').trim().toLowerCase() ===
+            prevEffectiveLabel!.replace(/\s+/g, ' ').trim().toLowerCase() &&
+          !doesModelLabelMatchSelection(updated!.currentLabel, nextDesired, matchOpts, {
+            trustOptionSelection: Boolean(updated && updated.options.length > 0),
+          });
+        if (
+          !updated ||
+          updated.applied === false ||
+          updated.triggerDisabled ||
+          stayedOnPreviousModel
+        ) {
+          // Page picker is temporarily locked/disabled or ignored the click (e.g. mid-stream);
+          // queue for automatic sync instead of reverting the user's choice.
           pendingSelection = nextDesired;
           if (modelActuallyChanged && (taskRunning || updated?.triggerDisabled)) {
             showMidRunNotice();
@@ -1101,30 +1144,32 @@ export function mountWorkbenchModelPicker(
       }
       loading = !hasCachedPrimary;
       renderPopover(btn);
+      const mySeq = selectionSeq;
       void controller
         .fetchModelPicker(true)
         .then((fresh) => {
-          if (fresh) {
-            if (fresh.readOnly || readOnlyMode) {
-              closePopover();
-              snapshot = {
-                currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
-                options: [],
-                readOnly: true,
-                ...(fresh.currentLabel
-                  ? fresh.modelId
-                    ? { modelId: fresh.modelId }
-                    : {}
-                  : snapshot.modelId
-                    ? { modelId: snapshot.modelId }
-                    : {}),
-              };
-              return;
-            }
-            mergeSnapshot(fresh, {
-              preserveCurrentLabel: Boolean(pendingSelection || needsInitialRestore),
-            });
+          if (!fresh || mySeq !== selectionSeq) return;
+          if (fresh.readOnly || readOnlyMode) {
+            closePopover();
+            snapshot = {
+              currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
+              options: [],
+              readOnly: true,
+              ...(fresh.currentLabel
+                ? fresh.modelId
+                  ? { modelId: fresh.modelId }
+                  : {}
+                : snapshot.modelId
+                  ? { modelId: snapshot.modelId }
+                  : {}),
+            };
+            return;
           }
+          mergeSnapshot(fresh, {
+            preserveCurrentLabel: Boolean(
+              pendingSelection || needsInitialRestore || selecting || applyingPending,
+            ),
+          });
         })
         .catch(() => undefined)
         .finally(() => {
@@ -1406,7 +1451,7 @@ export function mountWorkbenchModelPicker(
           }
           if (derived && !selectionsRoughlyEqual(derived, desiredSelection)) {
             desiredSelection = derived;
-            controller.onSelectionChanged?.(derived, 'page');
+            controller.onSelectionChanged?.(derived, wasAwaitingBaseline ? 'baseline' : 'page');
           }
         }
       }
@@ -1417,6 +1462,7 @@ export function mountWorkbenchModelPicker(
       }
     },
     refreshNow(refreshOpts?: { restoreSaved?: boolean }) {
+      const mySeq = selectionSeq;
       if (isReadOnly()) {
         closePopover();
         pendingSelection = null;
@@ -1424,7 +1470,7 @@ export function mountWorkbenchModelPicker(
         void controller
           .fetchModelPicker(false)
           .then((fresh) => {
-            if (!fresh) return;
+            if (!fresh || mySeq !== selectionSeq) return;
             awaitingContextBaseline = false;
             snapshot = {
               currentLabel: fresh.currentLabel ?? snapshot.currentLabel,
@@ -1443,14 +1489,16 @@ export function mountWorkbenchModelPicker(
           .catch(() => undefined);
         return;
       }
-      if (refreshOpts?.restoreSaved && desiredSelection) {
+      if (refreshOpts?.restoreSaved === false) {
+        needsInitialRestore = false;
+      } else if (refreshOpts?.restoreSaved && desiredSelection) {
         needsInitialRestore = true;
       }
       const shouldInspectMenu = !hasFetchedFullMenu;
       void controller
         .fetchModelPicker(shouldInspectMenu)
         .then((fresh) => {
-          if (!fresh) return;
+          if (!fresh || mySeq !== selectionSeq) return;
           if (fresh.readOnly || readOnlyMode) {
             closePopover();
             pendingSelection = null;
@@ -1468,6 +1516,13 @@ export function mountWorkbenchModelPicker(
                   ? { modelId: snapshot.modelId }
                   : {}),
             };
+            syncButtonDom();
+            return;
+          }
+          if (selecting || applyingPending) {
+            if (fresh.options.length > 0) {
+              mergeSnapshot(fresh, { preserveCurrentLabel: true });
+            }
             syncButtonDom();
             return;
           }
@@ -1565,14 +1620,23 @@ export function mountWorkbenchModelPicker(
           ),
         };
       }
-      if (hasIncomingSelection && ctx.selection && !selecting && !pendingSelection) {
-        desiredSelection = ctx.selection;
-        if (!snapshot.currentLabel || ctx.restoreOnNextSync) {
-          applyOptimisticSelectionToSnapshot(ctx.selection);
+      if (hasIncomingSelection && !selecting && !pendingSelection) {
+        if (ctx.selection) {
+          desiredSelection = ctx.selection;
+          if (!snapshot.currentLabel || ctx.restoreOnNextSync) {
+            applyOptimisticSelectionToSnapshot(ctx.selection);
+          }
+          if (ctx.restoreOnNextSync) {
+            needsInitialRestore = true;
+          } else if (ctx.restoreOnNextSync === false) {
+            needsInitialRestore = false;
+          }
+        } else {
+          desiredSelection = null;
+          needsInitialRestore = false;
         }
-        if (ctx.restoreOnNextSync) {
-          needsInitialRestore = true;
-        }
+      } else if (ctx.restoreOnNextSync === false) {
+        needsInitialRestore = false;
       }
       syncButtonDom();
       if (menuOpen) {
@@ -1580,7 +1644,11 @@ export function mountWorkbenchModelPicker(
         if (btn) renderPopover(btn);
       }
     },
-    setTaskRunning(running: boolean, contextKey?: string | null) {
+    setTaskRunning(
+      running: boolean,
+      contextKey?: string | null,
+      opts?: { isRouteUpgrade?: boolean },
+    ) {
       const nextRunning = Boolean(running);
       if (contextKey !== undefined && contextKey !== taskContextKey) {
         const prevKey = taskContextKey;
@@ -1592,15 +1660,18 @@ export function mountWorkbenchModelPicker(
           const prevConv = prevRest.join(':');
           const nextConv = nextRest.join(':');
           const isSameTabRouteUpgrade =
-            prevPlat === nextPlat &&
-            prevTab === nextTab &&
-            prevConv === 'conv:new' &&
-            Boolean(nextConv && nextConv !== 'conv:new');
+            opts?.isRouteUpgrade !== undefined
+              ? Boolean(opts.isRouteUpgrade)
+              : prevPlat === nextPlat &&
+                prevTab === nextTab &&
+                (prevConv === 'conv:new' || prevConv.endsWith(':conv:new')) &&
+                Boolean(nextConv && nextConv !== 'conv:new' && !nextConv.endsWith(':conv:new'));
           if (!isSameTabRouteUpgrade) {
             selectionSeq += 1;
             selecting = false;
             applyingPending = false;
             pendingSelection = null;
+            needsInitialRestore = false;
             if (Boolean(snapshot.currentLabel || snapshot.modelId)) {
               awaitingContextBaseline = true;
             }

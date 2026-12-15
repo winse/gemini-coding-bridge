@@ -1,7 +1,12 @@
 export const GEMINI_SELECTORS = {
   composerInputs: [
     'rich-textarea [contenteditable="true"][role="textbox"]',
+    'rich-textarea .ql-editor[contenteditable="true"]',
+    'rich-textarea [contenteditable="true"]',
     'div[contenteditable="true"][role="textbox"]',
+    '[contenteditable="true"][aria-label*="Gemini" i]',
+    '[contenteditable="true"][aria-label*="提示"]',
+    '[contenteditable="true"][aria-label*="prompt" i]',
     'textarea[aria-label*="Gemini"]',
     'textarea[aria-label*="提示"]',
     'textarea[aria-label*="prompt" i]',
