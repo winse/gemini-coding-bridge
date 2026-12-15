@@ -1,4 +1,9 @@
+import {
+  enrichPluginRegistryPermissions,
+  syncLoadedPluginsWithBrowser,
+} from '../background/plugin-runtime';
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
+import { PluginRegistrySnapshot, WebPlatformPluginSpec } from '../plugin/schema';
 import { PROTOCOL_VERSION, ToolName } from '../protocol/schemas';
 import type { TaskCheckpoint } from '../storage/indexeddb';
 import { HostCommandEnvelope, NativeTransport } from './transport';
@@ -30,6 +35,8 @@ export interface HostHelloInfo {
   maxFrameBytes: number;
   privilegeNotice: string;
   outputFilter?: OutputFilterSnapshot;
+  plugins?: WebPlatformPluginSpec[];
+  pluginRegistry?: PluginRegistrySnapshot;
   capabilities: string[];
 }
 
@@ -373,6 +380,10 @@ export interface ToolClient {
     workspaceId?: string | null;
   }): Promise<McpHubSnapshot>;
   listMcpImportCandidates?(): Promise<McpImportCandidate[]>;
+  listPlugins?(): Promise<PluginRegistrySnapshot>;
+  reloadPlugins?(): Promise<PluginRegistrySnapshot>;
+  installPlugin?(pluginId: string): Promise<PluginRegistrySnapshot>;
+  uninstallPlugin?(pluginId: string): Promise<PluginRegistrySnapshot>;
   setProjectMcpTrust?(workspaceId: string, trusted: boolean): Promise<McpHubSnapshot>;
   suggestWorkspaceFiles?(params: {
     workspaceIds: string[];
@@ -472,8 +483,42 @@ export class NativeHostClient implements ToolClient {
   }
 
   async hello(): Promise<HostHelloInfo> {
-    const res = await this.transport.request('hello', { protocolVersion: PROTOCOL_VERSION }, 10_000);
-    return res as unknown as HostHelloInfo;
+    const res = (await this.transport.request(
+      'hello',
+      { protocolVersion: PROTOCOL_VERSION },
+      10_000,
+    )) as unknown as HostHelloInfo;
+    if (Array.isArray(res?.plugins)) {
+      await syncLoadedPluginsWithBrowser(res.plugins).catch(() => undefined);
+    }
+    if (res?.pluginRegistry) {
+      res.pluginRegistry = await enrichPluginRegistryPermissions(res.pluginRegistry);
+    }
+    return res;
+  }
+
+  async listPlugins(): Promise<PluginRegistrySnapshot> {
+    return (await this.transport.request('plugins.list', {}, 10_000)) as unknown as PluginRegistrySnapshot;
+  }
+
+  async reloadPlugins(): Promise<PluginRegistrySnapshot> {
+    return (await this.transport.request('plugins.reload', {}, 10_000)) as unknown as PluginRegistrySnapshot;
+  }
+
+  async installPlugin(pluginId: string): Promise<PluginRegistrySnapshot> {
+    return (await this.transport.request(
+      'plugins.install',
+      { pluginId },
+      10_000,
+    )) as unknown as PluginRegistrySnapshot;
+  }
+
+  async uninstallPlugin(pluginId: string): Promise<PluginRegistrySnapshot> {
+    return (await this.transport.request(
+      'plugins.uninstall',
+      { pluginId },
+      10_000,
+    )) as unknown as PluginRegistrySnapshot;
   }
 
   async health(): Promise<Record<string, unknown>> {
