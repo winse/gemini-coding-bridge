@@ -119,6 +119,7 @@ export async function sendMessageToAIStudio(
   }
 
   const alreadyPopulated = preSnap.draft.length > 0 && isSamePayloadText(preSnap.draft, text);
+  // `replaceDraft` is set by the content script only while the full-screen workbench occludes the page.
   if (preSnap.draft.length > 0 && !alreadyPopulated && !options.replaceDraft) {
     return {
       receipt: {

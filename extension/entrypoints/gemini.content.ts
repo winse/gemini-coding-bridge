@@ -258,7 +258,11 @@ export default defineContentScript({
               );
               sendResponse({
                 ok: true,
-                snapshot: conversationTitle ? { ...snapshot, conversationTitle } : snapshot,
+                snapshot: {
+                  ...snapshot,
+                  ...(conversationTitle ? { conversationTitle } : {}),
+                  workbenchFull: inPageWorkbench.getMode() === 'full',
+                },
               });
             } else if (msg.cmd === 'getSidebarConversations') {
               const conversations = readSidebarConversations(
@@ -313,7 +317,10 @@ export default defineContentScript({
                   }
                 }
                 const sendOpts = {
-                  ...(msg.replaceDraft ? { replaceDraft: true } : {}),
+                  // Full-screen workbench only: the native composer is hidden, so stale text is overwritten.
+                  ...(msg.replaceDraft || inPageWorkbench.getMode() === 'full'
+                    ? { replaceDraft: true }
+                    : {}),
                   ...(msg.attachment ? { attachment: msg.attachment } : {}),
                 };
                 return adapter.send(

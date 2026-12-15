@@ -1942,7 +1942,9 @@ export class AgentRuntime {
     // 4A. Unsent turn (e.g. pending initial/follow-up draft still inside the composer or awaiting send):
     // Collapse any duplicate unsent user cards, overwrite our own draft in-place (preserving uploaded images), and send.
     if (isUnsent) {
+      // In full-screen workbench the page composer is hidden, so any stale draft is simply overwritten (replaceDraft: true below).
       if (
+        !snap.workbenchFull &&
         snap.draft.length > 0 &&
         !this.isOwnReplaceableDraft(snap.draft, cp, rawOriginalText, trimmedNew)
       ) {
@@ -1953,7 +1955,6 @@ export class AgentRuntime {
         }
         throw new Error('左侧页面输入框包含其他未发送草稿，请先清空或发送后再重新执行');
       }
-
       const bound = await this.host.bindSession({
         sessionId: cp.sessionId,
         parentSessionId: this.subagentContext?.parentSessionId,
@@ -4896,7 +4897,10 @@ export class AgentRuntime {
           });
         }
         const latestSnap = await this.adapter.snapshot().catch(() => null);
-        const hasComposerDraft = Boolean(latestSnap && latestSnap.draft.trim().length > 0);
+        // In full-screen workbench the page composer is hidden and overwritten on send, so a leftover draft never blocks recovery.
+        const hasComposerDraft = Boolean(
+          latestSnap && !latestSnap.workbenchFull && latestSnap.draft.trim().length > 0,
+        );
         const uiAvailable = this.uiPanelConnected || Boolean(this.subagentContext);
         const nextRound = cp.round + 1;
         const nextReq = `r${nextRound}`;
@@ -5058,7 +5062,9 @@ export class AgentRuntime {
         // poisoned by prior refusal turns: halt immediately and recommend a clean new-session handoff.
         if (capabilityDisclaimerDetected && streak === 1) {
           const latestSnap = await this.adapter.snapshot().catch(() => null);
-          const hasComposerDraft = Boolean(latestSnap && latestSnap.draft.trim().length > 0);
+          const hasComposerDraft = Boolean(
+            latestSnap && !latestSnap.workbenchFull && latestSnap.draft.trim().length > 0,
+          );
           const uiAvailable = this.uiPanelConnected || Boolean(this.subagentContext);
           const priorDriftConsumed = this.driftBudget.getRemaining() === 0;
           if (
@@ -7161,7 +7167,9 @@ export class AgentRuntime {
     }
 
     const latestSnap = await this.adapter.snapshot().catch(() => null);
-    const hasComposerDraft = Boolean(latestSnap && latestSnap.draft.trim().length > 0);
+    const hasComposerDraft = Boolean(
+      latestSnap && !latestSnap.workbenchFull && latestSnap.draft.trim().length > 0,
+    );
     const uiAvailable = this.uiPanelConnected || Boolean(this.subagentContext);
     const priorDriftConsumed = this.driftBudget.getRemaining() === 0;
     const nextRound = cp.round + 1;

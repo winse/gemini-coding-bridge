@@ -259,7 +259,11 @@ export default defineContentScript({
             );
             sendResponse({
               ok: true,
-              snapshot: conversationTitle ? { ...snapshot, conversationTitle } : snapshot,
+              snapshot: {
+                ...snapshot,
+                ...(conversationTitle ? { conversationTitle } : {}),
+                workbenchFull: inPageWorkbench.getMode() === 'full',
+              },
             });
           } else if (msg.cmd === 'getSidebarConversations') {
             const conversations = readSidebarConversations(
@@ -304,7 +308,10 @@ export default defineContentScript({
               // AI Studio model selection is read-only from the Run settings panel; never attempt to mutate it before sending.
               reportModelPickerSnapshot(readModelPickerSnapshot(document, 'aistudio'));
               const sendOpts = {
-                ...(msg.replaceDraft ? { replaceDraft: true } : {}),
+                // Full-screen workbench only: the native composer is hidden, so stale text is overwritten.
+              ...(msg.replaceDraft || inPageWorkbench.getMode() === 'full'
+                ? { replaceDraft: true }
+                : {}),
                 ...(msg.attachment ? { attachment: msg.attachment } : {}),
               };
               return adapter.send(

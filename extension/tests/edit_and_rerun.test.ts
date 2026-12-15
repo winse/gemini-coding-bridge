@@ -945,6 +945,57 @@ describe('edit-and-rerun flow (turn-editor, sender, adapter, runtime, workbench 
     runtime.dispose();
   });
 
+  it('overwrites unrelated composer draft on unsent turn edit when workbench is full-screen', async () => {
+    const adapter = new FakeEditableAdapter({
+      conversationKey: 'conv:new',
+      userTurnCount: 0,
+      workbenchFull: true,
+      draft: '用户自己手写的完全无关的备忘录草稿',
+    });
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-manual',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: { tabId: 1, documentId: 'doc-1', conversationKey: 'conv:new', workspaceId: 'ws-1' },
+      mode: 'agent',
+      autoSend: false,
+      state: 'SEND_RESULT',
+      round: 1,
+      maxRounds: 50,
+      requestId: 'r1',
+      pendingOutboundText: '你是当前用户授权本地项目「demo-app」\n[用户需求]\n旧需求',
+      pendingNextRequestId: 'r1',
+      pendingNextRound: 1,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [{ id: 'm1', role: 'user', round: 1, timestampMs: 1, parts: [{ kind: 'text', text: '旧需求' }] }],
+      updatedAtMs: 1,
+    });
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    const result = await runtime.editAndRerunMessage({
+        originalText: '旧需求',
+        newText: '新需求',
+        userTurnIndex: 0,
+        messageId: 'm1',
+      });
+    expect(result.method).toBe('composer-draft');
+    expect(adapter.sentCalls).toHaveLength(1);
+    expect(adapter.sentCalls[0]!.options).toMatchObject({ replaceDraft: true });
+    runtime.dispose();
+  });
+
   it('tracks regenerated earlier turns in DomGeminiAdapter after markTurnBaseline with pre-edit ignore signatures', async () => {
     document.body.innerHTML = `
       <user-query data-message-id="u-0">A</user-query>

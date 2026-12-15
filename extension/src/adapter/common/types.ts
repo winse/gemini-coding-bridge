@@ -32,6 +32,11 @@ export interface ConversationSnapshot {
   /** Non-null when Gemini Web is showing a native Cloud Connector confirmation card awaiting user click */
   nativeConfirmationPending?: string | null;
   draft: string;
+  /**
+   * True only while the in-page workbench is shown in full-screen mode (it fully occludes the native page,
+   * so any text in the page composer is stale and may be silently overwritten). Set by the content script.
+   */
+  workbenchFull?: boolean;
   /** True when a visible composer input box is currently mounted on the page */
   composerReady?: boolean;
   /** Normalized text content of the latest rendered user message turn */

@@ -316,6 +316,8 @@ export async function sendMessageToGemini(
   }
 
   const alreadyPopulated = before.draft.length > 0 && isSamePayloadText(before.draft, text);
+  // `replaceDraft` is set by the content script only while the full-screen workbench occludes the page;
+  // otherwise a foreign user draft is still protected.
   if (before.draft.length > 0 && !alreadyPopulated && !opts.replaceDraft) {
     return {
       ok: false,
