@@ -10,8 +10,10 @@ import { isInsideGcbUi, isInsideThoughts, queryAllOrdered } from './dom';
 import { GEMINI_SELECTORS } from '../gemini/selectors';
 import { collectAIStudioTurns } from '../aistudio/reader';
 import { AISTUDIO_SELECTORS } from '../aistudio/selectors';
+import { collectChatGptTurns } from '../chatgpt/reader';
+import { CHATGPT_SELECTORS } from '../chatgpt/selectors';
 
-export type CompactorPlatform = 'gemini' | 'aistudio';
+export type CompactorPlatform = 'gemini' | 'aistudio' | 'chatgpt';
 export type CompactorPillKind = 'call' | 'result' | 'done' | 'ask' | 'event' | 'notice';
 export type CompactorPillAlign = 'start' | 'end';
 
@@ -483,6 +485,10 @@ function collectPlatformTurns(
     const parsed = collectAIStudioTurns(doc);
     return { userEls: parsed.userEls, assistantEls: parsed.assistantEls };
   }
+  if (platform === 'chatgpt') {
+    const parsed = collectChatGptTurns(doc);
+    return { userEls: parsed.userEls, assistantEls: parsed.assistantEls };
+  }
   return {
     userEls: queryAllOrdered(doc, GEMINI_SELECTORS.userMessages),
     assistantEls: queryAllOrdered(doc, GEMINI_SELECTORS.assistantMessages),
@@ -492,6 +498,13 @@ function collectPlatformTurns(
 function findOuterTurnContainer(el: HTMLElement, platform: CompactorPlatform): HTMLElement {
   if (platform === 'aistudio') {
     return el.closest<HTMLElement>('ms-chat-turn') ?? el;
+  }
+  if (platform === 'chatgpt') {
+    return (
+      el.closest<HTMLElement>(
+        'article[data-testid^="conversation-turn-"], [data-testid^="conversation-turn-"]',
+      ) ?? el
+    );
   }
   return el.closest<HTMLElement>('div.conversation-container') ?? el;
 }
@@ -504,7 +517,11 @@ function findAssistantGcbBlockContainers(
   const seenContainers = new Set<HTMLElement>();
 
   const explicitSelectors =
-    platform === 'aistudio' ? AISTUDIO_SELECTORS.gcbCodeBlocks : GEMINI_SELECTORS.gcbCodeBlocks;
+    platform === 'aistudio'
+      ? AISTUDIO_SELECTORS.gcbCodeBlocks
+      : platform === 'chatgpt'
+        ? CHATGPT_SELECTORS.gcbCodeBlocks
+        : GEMINI_SELECTORS.gcbCodeBlocks;
 
   const tryRegister = (blockEl: HTMLElement, requireStandaloneV1: boolean) => {
     if (

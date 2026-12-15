@@ -1,4 +1,5 @@
 import { deriveAIStudioConversationKey } from '../adapter/aistudio';
+import { deriveChatGptConversationKey } from '../adapter/chatgpt';
 import { deriveConversationKey } from '../adapter/gemini/reader';
 import { isInsideGcbUi } from '../adapter/common/dom';
 import { ActiveTaskGuardState } from '../runtime-messages';
@@ -69,6 +70,14 @@ const NEW_CHAT_SELECTORS: Record<WebModelPlatform, string> = {
     '[data-test-id*="new-chat"]',
     '[data-test-id*="new-prompt"]',
   ].join(', '),
+  chatgpt: [
+    '[data-testid="create-new-chat-button"]',
+    'a[data-testid="create-new-chat-button"]',
+    'a[href="/"]',
+    'button[aria-label*="New chat" i]',
+    'button[aria-label*="新聊天"]',
+    'button[aria-label*="新对话"]',
+  ].join(', '),
 };
 
 const CONVERSATION_ITEM_SELECTORS: Record<WebModelPlatform, string> = {
@@ -81,6 +90,11 @@ const CONVERSATION_ITEM_SELECTORS: Record<WebModelPlatform, string> = {
     'a.conversation',
   ].join(', '),
   aistudio: ['ms-prompt-history-item', 'ms-library-table tr[role="row"]'].join(', '),
+  chatgpt: [
+    'a[data-sidebar-item="true"][href*="/c/"]',
+    '[data-testid^="history-item-"]',
+    'nav a[href*="/c/"]',
+  ].join(', '),
 };
 
 const GUARD_MODAL_CSS = `
@@ -253,9 +267,9 @@ const GUARD_MODAL_CSS = `
 `;
 
 function deriveKeyForPlatform(platform: WebModelPlatform, pathname: string, search: string): string {
-  return platform === 'aistudio'
-    ? deriveAIStudioConversationKey(pathname, search)
-    : deriveConversationKey(pathname, search);
+  if (platform === 'aistudio') return deriveAIStudioConversationKey(pathname, search);
+  if (platform === 'chatgpt') return deriveChatGptConversationKey(pathname, search);
+  return deriveConversationKey(pathname, search);
 }
 
 function extractCompactLabel(el: HTMLElement): string {
@@ -302,7 +316,11 @@ export function detectConversationSwitchTarget(
   if (!el || isInsideGcbUi(el)) return null;
 
   const fallbackOrigin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+    platform === 'aistudio'
+      ? 'https://aistudio.google.com'
+      : platform === 'chatgpt'
+        ? 'https://chatgpt.com'
+        : 'https://gemini.google.com';
   let currentUrl: URL;
   try {
     currentUrl = new URL(currentHref, fallbackOrigin);
@@ -652,7 +670,11 @@ export function mountConversationNavigationGuard(
   const onBeforeUnload = (e: BeforeUnloadEvent) => {
     if (isBypassed() || !guardState.active) return;
     const fallbackOrigin =
-      options.platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+      options.platform === 'aistudio'
+        ? 'https://aistudio.google.com'
+        : options.platform === 'chatgpt'
+          ? 'https://chatgpt.com'
+          : 'https://gemini.google.com';
     try {
       const currentUrl = new URL(win.location.href, fallbackOrigin);
       const currentKey = deriveKeyForPlatform(
