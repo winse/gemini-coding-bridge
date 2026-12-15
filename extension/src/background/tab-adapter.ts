@@ -342,6 +342,95 @@ export function isExternalTabConversation(params: IsExternalTabConversationParam
   return true;
 }
 
+export interface ExternalWorkbenchOwnershipParams {
+  platform: WebModelPlatform;
+  snapshot: Pick<
+    ConversationSnapshot,
+    'conversationKey' | 'documentId' | 'generating' | 'userTurnCount' | 'assistantTurnCount'
+  >;
+  tabId: number;
+  ownCheckpoint:
+    | Pick<TaskCheckpoint, 'platform' | 'state' | 'binding' | 'protocolBootstrapped'>
+    | null
+    | undefined;
+  knownWorkbenchConversationKeys?: ReadonlySet<string>;
+}
+
+export interface ExternalWorkbenchOwnershipResult {
+  isExternal: boolean;
+  isKnownGcbConversation: boolean;
+  hasBoundTaskMismatch: boolean;
+}
+
+/**
+ * Evaluates whether the current conversation on a model tab belongs to GCB or is an external
+ * conversation for auto-minimizing the in-page workbench:
+ * - Matching GCB checkpoint (live or persisted) -> NOT external (`isKnownGcbConversation: true`).
+ * - Active/paused GCB task on this tab upgrading `conv:new` -> real route -> NOT external.
+ * - Active/paused GCB task on this tab bound to a different conversation -> `hasBoundTaskMismatch: true`,
+ *   `isExternal: false` (keeps the workbench mismatch recovery banner visible).
+ * - Blank New Chat (`conv:new` with 0 turns and not generating) -> NOT external.
+ * - Any other non-new conversation or natively started `conv:new` -> `isExternal: true` (auto-minimize).
+ */
+export function evaluateExternalWorkbenchOwnership(
+  params: ExternalWorkbenchOwnershipParams,
+): ExternalWorkbenchOwnershipResult {
+  const { platform, snapshot, tabId, ownCheckpoint, knownWorkbenchConversationKeys } = params;
+  const validOwnCp =
+    ownCheckpoint && !isExternalNonWorkbenchCheckpoint(ownCheckpoint) ? ownCheckpoint : null;
+
+  if (
+    validOwnCp &&
+    isCheckpointMatchingTabConversation(validOwnCp, {
+      platform,
+      conversationKey: snapshot.conversationKey,
+      tabId,
+      documentId: snapshot.documentId,
+    })
+  ) {
+    return { isExternal: false, isKnownGcbConversation: true, hasBoundTaskMismatch: false };
+  }
+
+  const isLiveOrPausedOwnCp = Boolean(
+    validOwnCp &&
+      (isActiveAgentState(validOwnCp.state) ||
+        validOwnCp.state === 'PAUSED' ||
+        validOwnCp.state === 'STOPPING'),
+  );
+  if (isLiveOrPausedOwnCp && validOwnCp) {
+    const isInitialRouteUpgrade =
+      (validOwnCp.platform ?? 'gemini') === platform &&
+      validOwnCp.binding.conversationKey === 'conv:new' &&
+      validOwnCp.binding.tabId === tabId &&
+      Boolean(snapshot.documentId) &&
+      validOwnCp.binding.documentId === snapshot.documentId &&
+      snapshot.conversationKey !== 'conv:new';
+    if (isInitialRouteUpgrade) {
+      return { isExternal: false, isKnownGcbConversation: true, hasBoundTaskMismatch: false };
+    }
+    if (
+      validOwnCp.binding.conversationKey !== 'conv:new' &&
+      validOwnCp.binding.conversationKey !== snapshot.conversationKey
+    ) {
+      return { isExternal: false, isKnownGcbConversation: false, hasBoundTaskMismatch: true };
+    }
+  }
+
+  if (snapshot.conversationKey === 'conv:new') {
+    const startedExternal = Boolean(
+      snapshot.generating || snapshot.userTurnCount > 0 || snapshot.assistantTurnCount > 0,
+    );
+    return { isExternal: startedExternal, isKnownGcbConversation: false, hasBoundTaskMismatch: false };
+  }
+
+  const compositeKey = `${platform}::${snapshot.conversationKey}`;
+  if (knownWorkbenchConversationKeys?.has(compositeKey)) {
+    return { isExternal: false, isKnownGcbConversation: true, hasBoundTaskMismatch: false };
+  }
+
+  return { isExternal: true, isKnownGcbConversation: false, hasBoundTaskMismatch: false };
+}
+
 export interface ResolveExistingConversationTabParams {
   targetPlatform: WebModelPlatform;
   targetConvKey: string;

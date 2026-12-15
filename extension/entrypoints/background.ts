@@ -28,6 +28,7 @@ import {
   detectPlatformFromUrl,
   detectTrustedModelPlatform,
   deriveTabConversationKey,
+  evaluateExternalWorkbenchOwnership,
   getPlatformDisplayName,
   getPlatformNewChatUrl,
   getPlatformUrlPattern,
@@ -50,6 +51,8 @@ import { isSupportedModelPageUrl } from '../src/adapter/common/supported-pages';
 import {
   BridgeDashboardState,
   ContentToBackgroundMessage,
+  ConversationOwnershipCheckMessage,
+  ConversationOwnershipCheckResponse,
   InPageWorkbenchMode,
   SIDEPANEL_PORT_NAME,
   ComposerBridgeMessage,
@@ -608,6 +611,10 @@ export default defineBackground({
     let uiDisconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const deferredSyncTimers = new Map<number, ReturnType<typeof setTimeout>>();
+    const externalCheckWithoutHostTabs = new Map<
+      number,
+      { platform: WebModelPlatform; conversationKey: string }
+    >();
     let cachedPersistedCheckpoints: TaskCheckpoint[] = [];
     let recentSessionsDirty = true;
     let lastRecentCacheSig = '';
@@ -1205,12 +1212,17 @@ export default defineBackground({
         for (const s of sessionManager.getAllSlots()) tabIdsToHydrate.add(s.tabId);
         if (sidePanelFocusTabId !== null) tabIdsToHydrate.add(sidePanelFocusTabId);
         for (const focusedId of standaloneTabFocus.values()) tabIdsToHydrate.add(focusedId);
+        for (const tid of externalCheckWithoutHostTabs.keys()) tabIdsToHydrate.add(tid);
         if (tabIdsToHydrate.size > 0) {
           let restoredAny = false;
           await Promise.all(
             Array.from(tabIdsToHydrate).map(async (tid) => {
+              const pendingExternal = externalCheckWithoutHostTabs.get(tid);
               const acct = await resolveTabAccount(tid).catch(() => null);
-              if (!acct) return;
+              if (!acct) {
+                if (pendingExternal) externalCheckWithoutHostTabs.delete(tid);
+                return;
+              }
               const res = await store
                 .hydrateAccount(
                   { accountKey: acct.accountKey, label: acct.label, source: acct.source },
@@ -1226,6 +1238,24 @@ export default defineBackground({
                       () => undefined,
                     );
                   }
+                }
+              }
+              if (pendingExternal) {
+                externalCheckWithoutHostTabs.delete(tid);
+                const acctFilter = acct.source === 'dom' ? acct.accountKey : undefined;
+                const knownNow = await hasPersistedWorkbenchConversation(
+                  pendingExternal.platform,
+                  pendingExternal.conversationKey,
+                  acctFilter,
+                );
+                if (knownNow) {
+                  void sendTopFrameContentCmd(tid, {
+                    channel: 'gcb:content-cmd',
+                    cmd: 'syncConversationOwnership',
+                    conversationKey: pendingExternal.conversationKey,
+                    isExternal: false,
+                    allowAutoRestore: true,
+                  }).catch(() => undefined);
                 }
               }
             }),
@@ -1300,6 +1330,7 @@ export default defineBackground({
       cachedSidebarByTab.delete(tabId);
       cachedSidebarFetchedAtByTab.delete(tabId);
       tabAccountCache.delete(tabId);
+      externalCheckWithoutHostTabs.delete(tabId);
 
       const hadSlot = await sessionManager.handleTabClosed(tabId);
       if (hadSlot) {
@@ -1310,6 +1341,7 @@ export default defineBackground({
     }
 
     chrome.tabs.onRemoved?.addListener((closedTabId) => {
+      externalCheckWithoutHostTabs.delete(closedTabId);
       const wasWorker = workerAdaptersByTabId.delete(closedTabId);
       const ownerTabId = workerOwnerByTabId.get(closedTabId);
       workerOwnerByTabId.delete(closedTabId);
@@ -1863,6 +1895,145 @@ export default defineBackground({
           }
         }
         return false;
+      }
+
+      if (channel === 'gcb:check-conversation-ownership') {
+        const senderPlatform = detectTrustedModelPlatform(sender);
+        if (!senderPlatform || !isTrustedModelTabSender(sender)) {
+          sendResponse({ ok: false, error: 'Untrusted conversation ownership sender rejected' });
+          return false;
+        }
+        ensureHostConnectedInBackground();
+        const msg = raw as ConversationOwnershipCheckMessage;
+        const tabId = sender.tab.id;
+        void (async () => {
+          try {
+            await recoveryReady;
+            if (workerAdaptersByTabId.has(tabId)) {
+              const resp: ConversationOwnershipCheckResponse = {
+                ok: true,
+                conversationKey: msg.conversationKey,
+                isExternal: false,
+                isKnownGcbConversation: true,
+              };
+              sendResponse(resp);
+              return;
+            }
+
+            const tabUrl = sender.tab.url ?? '';
+            const urlIndex = tabUrl ? accountIndexFromUrl(tabUrl) : 0;
+            await ensureUrlIndexMapLoaded();
+            let account: AccountIdentity | null = null;
+            if (msg.accountIdentity?.accountKey && msg.accountIdentity.source === 'dom') {
+              account = msg.accountIdentity;
+              tabAccountCache.set(tabId, { urlIndex, identity: account });
+              if (urlIndexAccountCache.get(urlIndex)?.accountKey !== account.accountKey) {
+                urlIndexAccountCache.set(urlIndex, account);
+                persistUrlIndexAccountCache();
+              }
+            } else {
+              const cachedTab = tabAccountCache.get(tabId);
+              if (
+                cachedTab &&
+                cachedTab.urlIndex === urlIndex &&
+                cachedTab.identity.source === 'dom'
+              ) {
+                account = cachedTab.identity;
+              } else {
+                const cachedByIndex = urlIndexAccountCache.get(urlIndex);
+                if (cachedByIndex && cachedByIndex.source === 'dom') {
+                  account = cachedByIndex;
+                  tabAccountCache.set(tabId, { urlIndex, identity: cachedByIndex });
+                } else if (msg.accountIdentity?.accountKey) {
+                  account = msg.accountIdentity;
+                }
+              }
+            }
+
+            const knownKeys = new Set<string>();
+            for (const s of sessionManager.getAllSlots()) {
+              const slotCp = s.runtime.getCheckpoint();
+              if (
+                slotCp &&
+                !isExternalNonWorkbenchCheckpoint(slotCp) &&
+                slotCp.binding.conversationKey !== 'conv:new'
+              ) {
+                knownKeys.add(`${slotCp.platform ?? s.platform}::${slotCp.binding.conversationKey}`);
+              }
+            }
+            for (const t of dockDispatcher.listLiveDockTaskSummaries()) {
+              if (t.conversationKey && t.conversationKey !== 'conv:new') {
+                knownKeys.add(`${t.platform}::${t.conversationKey}`);
+              }
+            }
+
+            const compositeKey = `${senderPlatform}::${msg.conversationKey}`;
+            if (msg.conversationKey !== 'conv:new' && !knownKeys.has(compositeKey)) {
+              const acctFilter = account?.source === 'dom' ? account.accountKey : undefined;
+              let persisted = await hasPersistedWorkbenchConversation(
+                senderPlatform,
+                msg.conversationKey,
+                acctFilter,
+              );
+              if (!persisted && hostConnected && account) {
+                await store
+                  .hydrateAccount({
+                    accountKey: account.accountKey,
+                    label: account.label,
+                    source: account.source,
+                  })
+                  .catch(() => undefined);
+                persisted = await hasPersistedWorkbenchConversation(
+                  senderPlatform,
+                  msg.conversationKey,
+                  acctFilter,
+                );
+              }
+              if (persisted) {
+                knownKeys.add(compositeKey);
+              }
+            }
+
+            const ownCp = sessionManager.getSlot(tabId)?.runtime.getCheckpoint() ?? null;
+            const result = evaluateExternalWorkbenchOwnership({
+              platform: senderPlatform,
+              snapshot: {
+                conversationKey: msg.conversationKey,
+                documentId: msg.documentId,
+                generating: Boolean(msg.generating),
+                userTurnCount: typeof msg.userTurnCount === 'number' ? msg.userTurnCount : 0,
+                assistantTurnCount:
+                  typeof msg.assistantTurnCount === 'number' ? msg.assistantTurnCount : 0,
+              },
+              tabId,
+              ownCheckpoint: ownCp,
+              knownWorkbenchConversationKeys: knownKeys,
+            });
+
+            if (result.isExternal && !hostConnected && msg.conversationKey !== 'conv:new') {
+              externalCheckWithoutHostTabs.set(tabId, {
+                platform: senderPlatform,
+                conversationKey: msg.conversationKey,
+              });
+            } else {
+              externalCheckWithoutHostTabs.delete(tabId);
+            }
+
+            const resp: ConversationOwnershipCheckResponse = {
+              ok: true,
+              conversationKey: msg.conversationKey,
+              isExternal: result.isExternal,
+              isKnownGcbConversation: result.isKnownGcbConversation,
+            };
+            sendResponse(resp);
+          } catch (err) {
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+        return true;
       }
 
       if (channel === 'gcb:composer-bridge') {

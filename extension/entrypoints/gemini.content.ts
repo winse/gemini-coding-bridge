@@ -51,6 +51,10 @@ import {
   registerHostFocusGuard,
   unregisterHostFocusGuard,
 } from '../src/inpage/focus-guard';
+import {
+  createInPageConversationOwnershipController,
+  isSnapshotRequiringOwnershipCheck,
+} from '../src/inpage/conversation-ownership';
 import { mountInPageWorkbenchHost } from '../src/inpage/workbench-host';
 import { setBackgroundKeepAliveFlag } from '../src/inpage/background-keepalive';
 import { mountNativeDomCompactor } from '../src/adapter/common/native-dom-compactor';
@@ -58,6 +62,7 @@ import { loadPreferences } from '../src/storage/preferences';
 import {
   BackgroundToContentMessage,
   ContentToBackgroundMessage,
+  ConversationOwnershipCheckResponse,
   ModelPickerChangedMessage,
   NavGuardConfirmedMessage,
 } from '../src/runtime-messages';
@@ -86,9 +91,13 @@ export default defineContentScript({
     });
     contextGuard.onInvalidated(() => domCompactor.dispose({ preserveDom: true }));
     const initialPageSupported = isLiveModelPageSupported('gemini', window.location.href, document);
+    const initialSnapshot = adapter.snapshotSync();
+    const initialNeedsOwnershipCheck = isSnapshotRequiringOwnershipCheck(initialSnapshot);
     const inPageWorkbench = mountInPageWorkbenchHost({
       platform: 'gemini',
       initialPageSupported,
+      initialConversationAutoOpen: initialNeedsOwnershipCheck ? 'pending' : 'allowed',
+      initialConversationKey: initialSnapshot.conversationKey,
       onModeChange(nextMode) {
         domCompactor.setWorkbenchOccluded(nextMode === 'full');
       },
@@ -96,6 +105,16 @@ export default defineContentScript({
         contextGuard.markInvalidated();
       },
     });
+    const ownershipController = createInPageConversationOwnershipController({
+      workbench: inPageWorkbench,
+      readSnapshot: () => adapter.snapshotSync(),
+      readAccount: () => readAccountIdentity(document, window.location.href),
+      checkOwnership: (req) =>
+        contextGuard.sendMessage<ConversationOwnershipCheckResponse>(req),
+      isContextValid: () => contextGuard.isValid(),
+      initialSnapshot,
+    });
+    contextGuard.onInvalidated(() => ownershipController.dispose());
     const focusGuard = createHostFocusGuard({
       doc: document,
       target: {
@@ -182,13 +201,18 @@ export default defineContentScript({
       }
     };
     const emitModelPickerIfChanged = () => {
-      if (!contextGuard.isValid() || !inPageWorkbench.isPageSupported()) return;
+      if (!contextGuard.isValid()) return;
+      ownershipController.checkRouteIfChanged();
+      if (!inPageWorkbench.isPageSupported()) return;
       reportModelPickerSnapshot(readModelPickerSnapshot(document, 'gemini'));
     };
     const pageSupport = watchSupportedModelPage({
       platform: 'gemini',
       onChange(supported) {
         if (!contextGuard.isValid()) return;
+        if (supported) {
+          ownershipController.handlePageSupported();
+        }
         inPageWorkbench.setPageSupported(supported);
         if (!supported) {
           navGuard.updateState({ active: false });
@@ -234,6 +258,7 @@ export default defineContentScript({
         event,
       };
       void contextGuard.sendMessage(msg);
+      ownershipController.handleAdapterEvent(event);
     });
     contextGuard.onInvalidated(() => stopObserving());
 
@@ -375,6 +400,16 @@ export default defineContentScript({
               if (suppressed) {
                 navGuard.updateState({ active: false });
               }
+              sendResponse({ ok: true });
+            } else if (
+              msg.cmd === 'syncConversationOwnership' &&
+              typeof msg.conversationKey === 'string'
+            ) {
+              ownershipController.applyPushResult({
+                conversationKey: msg.conversationKey,
+                isExternal: Boolean(msg.isExternal),
+                allowAutoRestore: msg.allowAutoRestore,
+              });
               sendResponse({ ok: true });
             } else if (msg.cmd === 'setNavigationGuard' && msg.guard) {
               navGuard.updateState(msg.guard);

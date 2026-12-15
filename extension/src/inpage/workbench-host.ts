@@ -20,6 +20,8 @@ interface PersistedLayout {
   launcherTopPercent?: number;
 }
 
+export type InPageConversationAutoOpenState = 'allowed' | 'pending' | 'external';
+
 export interface InPageWorkbenchHostOptions {
   platform: WebModelPlatform;
   doc?: Document;
@@ -27,6 +29,14 @@ export interface InPageWorkbenchHostOptions {
   resolveIframeUrl?: () => string;
   /** Whether the current host page is a supported chat page with a usable composer (default: true). */
   initialPageSupported?: boolean;
+  /**
+   * Initial auto-open gate for the current conversation (default: `'allowed'`).
+   * Pass `'pending'` on non-new or already-started routes so persisted `full`/`split`
+   * layout waits for the background ownership check instead of flashing over external chats.
+   */
+  initialConversationAutoOpen?: InPageConversationAutoOpenState;
+  /** Optional initial conversation key paired with `initialConversationAutoOpen`. */
+  initialConversationKey?: string | null;
   /** Optional callback invoked whenever the in-page workbench mode changes. */
   onModeChange?: (mode: InPageWorkbenchMode) => void;
   /** Optional callback invoked if the host detects that the extension context was invalidated. */
@@ -38,6 +48,11 @@ export interface InPageWorkbenchHostHandle {
   setMode(mode: InPageWorkbenchMode | 'toggle' | 'open'): InPageWorkbenchMode;
   isPageSupported(): boolean;
   setPageSupported(supported: boolean): void;
+  getConversationAutoOpenState(): InPageConversationAutoOpenState;
+  setConversationAutoOpenState(
+    state: InPageConversationAutoOpenState,
+    opts?: { conversationKey?: string; allowAutoRestore?: boolean },
+  ): void;
   hasWorkbenchFocus(): boolean;
   restoreWorkbenchFocus(reason?: string): boolean;
   isInsideHost(node: EventTarget | null): boolean;
@@ -310,8 +325,13 @@ export function mountInPageWorkbenchHost(
   let launcherTopPercent = 46;
   let launcherSuppressed = false;
   let pageSupported = options.initialPageSupported !== false;
+  let conversationAutoOpen: InPageConversationAutoOpenState =
+    options.initialConversationAutoOpen ?? 'allowed';
+  let currentConversationKey: string | null = options.initialConversationKey ?? null;
+  let manualOverrideConversationKey: string | null = null;
   let savedPersistedMode: InPageWorkbenchMode | null = null;
   let modeBeforeUnsupported: InPageWorkbenchMode | null = null;
+  let modeBeforeExternal: 'full' | 'split' | null = null;
   let hasLocalModeMutation = false;
   let restoredFromSessionReopen = false;
   let contextInvalidated = false;
@@ -320,6 +340,12 @@ export function mountInPageWorkbenchHost(
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   const isHostInteractive = (): boolean => !launcherSuppressed && pageSupported;
+  const canAutoOpenFromPersistedLayout = (): boolean =>
+    isHostInteractive() &&
+    conversationAutoOpen === 'allowed' &&
+    !hasLocalModeMutation &&
+    !restoredFromSessionReopen &&
+    (savedPersistedMode === 'full' || savedPersistedMode === 'split');
   launcherBtn.hidden = !isHostInteractive();
 
   // Save original inline styles on <html> so restoring split layout leaves the host page clean.
@@ -393,13 +419,8 @@ export function mountInPageWorkbenchHost(
             if (saved.mode === 'full' || saved.mode === 'split' || saved.mode === 'hidden') {
               savedPersistedMode = saved.mode;
             }
-            if (
-              isHostInteractive() &&
-              !hasLocalModeMutation &&
-              !restoredFromSessionReopen &&
-              savedPersistedMode !== null
-            ) {
-              if (savedPersistedMode !== mode) {
+            if (canAutoOpenFromPersistedLayout()) {
+              if (savedPersistedMode !== null && savedPersistedMode !== mode) {
                 applyMode(savedPersistedMode, { persist: false });
               }
             } else if (mode === 'split') {
@@ -617,6 +638,14 @@ export function mountInPageWorkbenchHost(
       return mode;
     }
     hasLocalModeMutation = true;
+    modeBeforeExternal = null;
+    if (target !== 'hidden') {
+      if (conversationAutoOpen !== 'allowed') {
+        manualOverrideConversationKey = currentConversationKey ?? '__external__';
+      }
+    } else {
+      manualOverrideConversationKey = null;
+    }
     return applyMode(target);
   }
 
@@ -814,23 +843,88 @@ export function mountInPageWorkbenchHost(
       }
       if (tryConsumePendingReopen()) {
         modeBeforeUnsupported = null;
+        modeBeforeExternal = null;
+        return;
+      }
+      if (conversationAutoOpen === 'pending') {
+        launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
+        return;
+      }
+      if (conversationAutoOpen === 'external') {
+        modeBeforeUnsupported = null;
+        launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
         return;
       }
       if (modeBeforeUnsupported && modeBeforeUnsupported !== 'hidden' && isHostInteractive()) {
         const restoreMode = modeBeforeUnsupported;
         modeBeforeUnsupported = null;
+        modeBeforeExternal = null;
         applyMode(restoreMode, { persist: false });
         return;
       }
       modeBeforeUnsupported = null;
-      if (
-        isHostInteractive() &&
-        !hasLocalModeMutation &&
-        !restoredFromSessionReopen &&
-        (savedPersistedMode === 'full' || savedPersistedMode === 'split')
-      ) {
+      if (canAutoOpenFromPersistedLayout() && savedPersistedMode !== null) {
         applyMode(savedPersistedMode, { persist: false });
         return;
+      }
+      launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
+    },
+    getConversationAutoOpenState: () => conversationAutoOpen,
+    setConversationAutoOpenState(
+      nextState: InPageConversationAutoOpenState,
+      opts?: { conversationKey?: string; allowAutoRestore?: boolean },
+    ) {
+      const nextConvKey =
+        opts?.conversationKey !== undefined ? opts.conversationKey : currentConversationKey;
+      const convKeyChanged = nextConvKey !== null && nextConvKey !== currentConversationKey;
+      if (convKeyChanged) {
+        currentConversationKey = nextConvKey;
+        manualOverrideConversationKey = null;
+      }
+      conversationAutoOpen = nextState;
+
+      if (nextState === 'pending') {
+        launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
+        return;
+      }
+
+      if (nextState === 'external') {
+        modeBeforeUnsupported = null;
+        const effectiveKey = currentConversationKey ?? '__external__';
+        const manuallyKeptOpen =
+          manualOverrideConversationKey !== null &&
+          manualOverrideConversationKey === effectiveKey;
+        if (!manuallyKeptOpen && mode !== 'hidden') {
+          modeBeforeExternal = mode;
+          applyMode('hidden', { persist: false });
+        } else {
+          launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
+        }
+        return;
+      }
+
+      // nextState === 'allowed'
+      const allowAutoRestore = opts?.allowAutoRestore !== false;
+      if (modeBeforeUnsupported && modeBeforeUnsupported !== 'hidden' && isHostInteractive()) {
+        const restoreMode = modeBeforeUnsupported;
+        modeBeforeUnsupported = null;
+        modeBeforeExternal = null;
+        applyMode(restoreMode, { persist: false });
+        return;
+      }
+      modeBeforeUnsupported = null;
+
+      if (allowAutoRestore && isHostInteractive() && mode === 'hidden') {
+        if (modeBeforeExternal !== null) {
+          const restoreMode = modeBeforeExternal;
+          modeBeforeExternal = null;
+          applyMode(restoreMode, { persist: false });
+          return;
+        }
+        if (canAutoOpenFromPersistedLayout() && savedPersistedMode !== null) {
+          applyMode(savedPersistedMode, { persist: false });
+          return;
+        }
       }
       launcherBtn.hidden = !isHostInteractive() || mode !== 'hidden';
     },

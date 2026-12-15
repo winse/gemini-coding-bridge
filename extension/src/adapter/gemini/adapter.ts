@@ -94,8 +94,12 @@ export class DomGeminiAdapter implements PlatformAdapter {
     this.lastKnownConversationKey = initial.conversationKey;
   }
 
-  async snapshot(): Promise<ConversationSnapshot> {
+  snapshotSync(): ConversationSnapshot {
     return readDomSnapshot(this.doc, this.win.location.href, this.documentId);
+  }
+
+  async snapshot(): Promise<ConversationSnapshot> {
+    return this.snapshotSync();
   }
 
   markTurnBaseline(

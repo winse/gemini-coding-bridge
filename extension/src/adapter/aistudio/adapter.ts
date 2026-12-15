@@ -98,13 +98,17 @@ export class DomAIStudioAdapter implements PlatformAdapter {
     return `${convKey}||len=${text.length}||${text}`;
   }
 
-  async snapshot(): Promise<ConversationSnapshot> {
+  snapshotSync(): ConversationSnapshot {
     const { lastTurnRole: _ignored, ...snap } = readAIStudioSnapshot(
       this.doc,
       this.win.location.href,
       this.documentId,
     );
     return snap;
+  }
+
+  async snapshot(): Promise<ConversationSnapshot> {
+    return this.snapshotSync();
   }
 
   markTurnBaseline(snap: ConversationSnapshot): void {

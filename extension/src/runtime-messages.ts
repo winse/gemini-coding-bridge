@@ -80,6 +80,29 @@ export interface ModelPickerChangedMessage {
   modelPicker: ModelPickerSnapshot;
 }
 
+export interface ConversationOwnershipCheckMessage {
+  channel: 'gcb:check-conversation-ownership';
+  conversationKey: string;
+  documentId: string;
+  generating?: boolean;
+  userTurnCount?: number;
+  assistantTurnCount?: number;
+  accountIdentity?: AccountIdentity;
+}
+
+export interface ConversationOwnershipCheckResponse {
+  ok: boolean;
+  conversationKey?: string;
+  /**
+   * True when the current tab conversation is NOT managed by GCB (external conversation)
+   * and the tab does not have an active/paused bound-task mismatch.
+   */
+  isExternal?: boolean;
+  /** True when the conversation is a known live or persisted GCB conversation (non-new). */
+  isKnownGcbConversation?: boolean;
+  error?: string;
+}
+
 export interface ComposerImageAttachment {
   id: string;
   name: string;
@@ -113,6 +136,13 @@ export type BackgroundToContentMessage =
   | { channel: 'gcb:content-cmd'; cmd: 'getWorkbenchMode' }
   | { channel: 'gcb:content-cmd'; cmd: 'getAccountIdentity' }
   | { channel: 'gcb:content-cmd'; cmd: 'suppressLauncher'; suppressed: boolean }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'syncConversationOwnership';
+      conversationKey: string;
+      isExternal: boolean;
+      allowAutoRestore?: boolean;
+    }
   | {
       channel: 'gcb:content-cmd';
       cmd: 'navigateConversation';
