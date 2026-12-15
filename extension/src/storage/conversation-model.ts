@@ -1,3 +1,4 @@
+import { getPlatformDescriptor } from '../platform/registry';
 import type { PersistedModelSelection, WebModelPlatform } from './preferences';
 
 /**
@@ -80,7 +81,7 @@ export async function getConversationModel(
   platform: WebModelPlatform,
   conversationKey: string | null | undefined,
 ): Promise<PersistedModelSelection | undefined> {
-  if (platform === 'aistudio' || isNewConversationKey(conversationKey)) return undefined;
+  if (!getPlatformDescriptor(platform).capabilities.supportsInteractiveModelPicker || isNewConversationKey(conversationKey)) return undefined;
   const k = keyOf(platform, conversationKey!);
   await writeQueue;
   const area = storageArea();
@@ -103,7 +104,7 @@ export async function setConversationModel(
   selection: PersistedModelSelection,
   opts?: { onlyIfAbsent?: boolean },
 ): Promise<boolean> {
-  if (platform === 'aistudio' || isNewConversationKey(conversationKey)) return false;
+  if (!getPlatformDescriptor(platform).capabilities.supportsInteractiveModelPicker || isNewConversationKey(conversationKey)) return false;
   const k = keyOf(platform, conversationKey!);
   const nextSelection: PersistedModelSelection = { ...selection };
   return enqueueWrite(async () => {
@@ -144,7 +145,7 @@ export async function resolveConversationModel(params: {
   conversationKey: string | null | undefined;
   globalSelection?: PersistedModelSelection;
 }): Promise<PersistedModelSelection | undefined> {
-  if (params.platform === 'aistudio') return undefined;
+  if (!getPlatformDescriptor(params.platform).capabilities.supportsInteractiveModelPicker) return undefined;
   if (isNewConversationKey(params.conversationKey)) return params.globalSelection;
   return getConversationModel(params.platform, params.conversationKey);
 }

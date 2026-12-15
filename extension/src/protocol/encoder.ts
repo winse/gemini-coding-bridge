@@ -254,7 +254,7 @@ export function encodeResultsEnvelope(params: {
   results: ToolResultItem[];
   nextRequest: string;
   nextRound: number;
-  platform?: 'gemini' | 'aistudio';
+  platform?: string;
   maxPayloadBytes?: number;
   /** V6 P2.1: 'soft' uses 64 KiB (Gemini) / 128 KiB (AI Studio) for routine turns; 'hard' (default) uses 160/320 KiB. */
   budgetMode?: 'soft' | 'hard';

@@ -1,3 +1,9 @@
+import {
+  DEFAULT_WEB_MODEL_PLATFORM,
+  isValidPlatformKeyFormat,
+  normalizePlatformId,
+  WebModelPlatform,
+} from '../platform/registry';
 import { setActiveRoundOneBootstrapOptions } from '../protocol/bootstrap-config';
 import { PermissionMode } from '../native/client';
 import {
@@ -8,7 +14,7 @@ import {
   MAX_STREAM_MAX_RETRIES,
 } from '../agent/retry-policy';
 
-export type WebModelPlatform = 'gemini' | 'aistudio';
+export type { WebModelPlatform };
 
 export interface PersistedModelSelection {
   /** Display label shown on the model picker trigger (e.g. "Neon High", "Auto"). */
@@ -55,8 +61,9 @@ export function normalizeSelectedModelByPlatform(raw: unknown): SelectedModelByP
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const out: SelectedModelByPlatform = {};
-  for (const platform of ['gemini', 'aistudio'] as const) {
-    const normalized = normalizePersistedModelSelection(obj[platform]);
+  for (const [platform, val] of Object.entries(obj)) {
+    if (!isValidPlatformKeyFormat(platform)) continue;
+    const normalized = normalizePersistedModelSelection(val);
     if (normalized) {
       out[platform] = normalized;
     }
@@ -205,7 +212,7 @@ export function clampConcurrency(val: unknown): number {
 }
 
 function normalizePlatform(val: unknown): WebModelPlatform {
-  return val === 'aistudio' ? 'aistudio' : 'gemini';
+  return normalizePlatformId(val, DEFAULT_WEB_MODEL_PLATFORM);
 }
 
 export function normalizeApprovalPolicy(val: unknown): ApprovalPolicy {
