@@ -246,6 +246,7 @@ export function enhanceWorkbenchWithDockUi<T extends StateUpdatableApp>(
     for (const opt of [
       { id: 'gemini', label: 'Gemini' },
       { id: 'aistudio', label: 'AI Studio' },
+      { id: 'chatgpt', label: 'ChatGPT' },
     ] as const) {
       const pb = el(
         'button',

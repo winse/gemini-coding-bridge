@@ -198,7 +198,7 @@ export function mountWorkbenchAtFileSuggest(
   }
 
   function getMatchingCloudConnectors(queryLower: string) {
-    if (latestState?.activeTabGemini?.platform === 'aistudio') {
+    if (latestState?.activeTabGemini?.platform && latestState.activeTabGemini.platform !== 'gemini') {
       return [];
     }
     if (!queryLower) {
