@@ -136,6 +136,8 @@ export interface EditUserTurnParams {
   userTurnIndex: number;
   domMessageKey?: string;
   targetSessionId?: string;
+  /** V9: Freshly hydrated [GCB_MENTION_CONTEXT_START]...[GCB_MENTION_CONTEXT_END] block for edited @file mentions. */
+  hydratedMentionContext?: string;
   desiredModel?: PersistedModelSelection;
   /** True when the user explicitly selected/switched a model in the inline history editor. */
   modelChanged?: boolean;

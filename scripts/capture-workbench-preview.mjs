@@ -6,7 +6,7 @@
  * Usage:
  *   node scripts/capture-workbench-preview.mjs [--out <path>] [--keep-open]
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import esbuild from '../extension/node_modules/esbuild/lib/main.js';
@@ -28,16 +28,24 @@ const VIEWPORT = { width: 1560, height: 820 };
 function buildBundle() {
   const entry = `
     import { mountWorkbenchApp } from './entrypoints/workbench/ui.ts';
+    import { mountWorkbenchComposerCapabilities } from './src/workbench/composer-capabilities-ui.ts';
     window.__gcbBoot = (state) => {
+      const root = document.getElementById('workbench-app');
       const controller = new Proxy({}, {
         get: () => async () => {},
       });
-      const ui = mountWorkbenchApp(document.getElementById('workbench-app'), {
+      const ui = mountWorkbenchApp(root, {
         ...controller,
         async requestCompaction() { return '# 会话交接摘要\\n- 已完成本轮改造'; },
         async restoreLatestCheckpoint() { return ['extension/src/protocol/prompt.ts']; },
       });
+      const caps = mountWorkbenchComposerCapabilities(root, {
+        onTriggerAtFileSuggest() {},
+        async fetchGeminiComposerTools() { return null; },
+        async toggleGeminiComposerTool() { return null; },
+      });
       ui.updateState(state);
+      caps.updateState(state);
     };
   `;
   const built = esbuild.buildSync({
@@ -60,7 +68,7 @@ function buildState() {
     hostError: null,
     hostInfo: {
       hostName: 'com.geminicoding.bridge',
-      hostVersion: '0.2.2',
+      hostVersion: '0.2.3',
       protocolVersion: 1,
       os: 'windows',
       arch: 'x86_64',
@@ -151,7 +159,7 @@ function buildState() {
       pauseReason: null,
       aiQuestion: null,
       finalSummary:
-        '已被 `ask` 只读模式屏蔽写工具签名，`encoder.ts` 改为多档逐项降级压缩，`npx tsc --noEmit` 与 237 个单元测试全部通过。',
+        '已被 `ask` 只读模式屏蔽写工具签名，`encoder.ts` 改为多档逐项降级压缩，`npx tsc --noEmit` 与 381 个单元测试全部通过。',
       logs: [
         {
           id: 'l1',
@@ -201,7 +209,7 @@ function buildState() {
           exitCode: 0,
           summary: '执行本地命令：npx tsc --noEmit && npm test',
           commandLine: 'npx tsc --noEmit && npm test',
-          stdout: 'Test Files  39 passed (39)\n     Tests  325 passed (325)\n',
+          stdout: 'Test Files  49 passed (49)\n     Tests  381 passed (381)\n',
         },
       ],
       messages: [
@@ -303,7 +311,7 @@ function buildState() {
             {
               kind: 'walkthrough',
               summary:
-                '已完成只读模式工具签名过滤与 48 KiB 预算按项降级改造，`npx tsc --noEmit` 与 237 个单元测试全部通过。',
+                '已完成只读模式工具签名过滤与 48 KiB 预算按项降级改造，`npx tsc --noEmit` 与 381 个单元测试全部通过。',
               modifiedFiles: [
                 'extension/src/protocol/prompt.ts',
                 'extension/src/protocol/encoder.ts',
@@ -323,7 +331,7 @@ function buildState() {
 }
 
 async function main() {
-  const css = ['style.css', 'ux-polish.css']
+  const css = ['style.css', 'ux-polish.css', 'composer-v9.css']
     .map((name) => readFileSync(join(EXT_ROOT, 'entrypoints/workbench', name), 'utf-8'))
     .join('\n');
   const bundle = buildBundle();

@@ -1,3 +1,4 @@
+import { classifyAttachmentKind, resolveSafeUploadFileInfo } from '../adapter/common/composer-attachments';
 import { ComposerImageAttachment } from '../runtime-messages';
 
 export type ComposerImagePrewarmState = 'idle' | 'prewarming' | 'ready' | 'failed';
@@ -36,6 +37,25 @@ const SENT_IMAGES_CACHE_KEY = 'gcb:wb-sent-images-v1';
 const MAX_CACHED_PROMPTS = 10;
 const MAX_CACHED_TOTAL_CHARS = 3 * 1024 * 1024;
 export const IMAGE_ONLY_FALLBACK_PROMPT = '请查看附带的图片。';
+export const FILE_ONLY_FALLBACK_PROMPT = '请查看附带的文件。';
+
+const SUPPORTED_NON_IMAGE_EXT_RE =
+  /\.(?:pdf|txt|md|markdown|json|csv|tsv|xml|yaml|yml|toml|ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|kt|kts|gradle|dart|c|cc|cpp|h|hpp|cs|rb|php|swift|scala|sql|sh|bash|zsh|ps1|cmd|bat|html|htm|css|vue|svelte|astro|proto|graphql|lock|ini|cfg|conf|log)$/i;
+
+function isSupportedComposerFile(file: File): boolean {
+  if (file.type.startsWith('image/')) return true;
+  if (file.type === 'application/pdf' || file.type.startsWith('text/') || file.type === 'application/json') {
+    return true;
+  }
+  return SUPPORTED_NON_IMAGE_EXT_RE.test(file.name || '');
+}
+
+function formatAttachmentBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function normalizePromptKey(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
@@ -206,7 +226,7 @@ export function mountWorkbenchComposerImages(
 
   function updateSingleChipBadge(imageId: string): void {
     const chip = root.querySelector<HTMLElement>(
-      `[data-testid="wb-composer-img-chip"][data-image-id="${imageId}"]`,
+      `[data-image-id="${imageId}"]`,
     );
     if (!chip) return;
     const badge = chip.querySelector<HTMLElement>('[data-testid="wb-composer-img-status"]');
@@ -261,7 +281,7 @@ export function mountWorkbenchComposerImages(
     }
     const input = doc.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*';
+    input.accept = 'image/*,.pdf,.txt,.md,.json,.csv,.tsv,.xml,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.kt,.dart,.c,.cpp,.h,.cs,.rb,.php,.swift,.sql,.sh,.ps1,.html,.css,.vue,.svelte,.log';
     input.multiple = true;
     input.hidden = true;
     input.dataset.testid = 'wb-composer-file-input';
@@ -301,9 +321,9 @@ export function mountWorkbenchComposerImages(
       nextBtn.type = 'button';
       nextBtn.className = 'wb-btn wb-btn-ghost wb-composer-add-img-btn';
       nextBtn.dataset.testid = 'wb-composer-add-image';
-      nextBtn.title = '添加图片（也支持直接粘贴截图或拖拽图片到输入框）';
+      nextBtn.title = '添加图片、PDF 或代码/文档附件（支持直接粘贴截图与拖拽文件到输入框）';
       const label = doc.createElement('span');
-      label.textContent = '图片';
+      label.textContent = '附件';
       nextBtn.append(createImageIconSvg(doc), label);
       nextBtn.addEventListener('click', () => {
         ensureHiddenFileInput().click();
@@ -351,17 +371,38 @@ export function mountWorkbenchComposerImages(
     strip.dataset.gcbImgSig = sig;
 
     for (const img of images) {
+      const isImage =
+        (img.kind ?? classifyAttachmentKind(img.name, img.mimeType)) === 'image';
       const chip = doc.createElement('div');
-      chip.className = 'wb-composer-img-chip';
-      chip.dataset.testid = 'wb-composer-img-chip';
+      chip.className = isImage ? 'wb-composer-img-chip' : 'wb-composer-file-chip';
+      chip.dataset.testid = isImage ? 'wb-composer-img-chip' : 'wb-composer-file-chip';
       chip.dataset.imageId = img.id;
-      chip.title = `${img.name}（点击查看大图）`;
+      chip.title = isImage ? `${img.name}（点击查看大图）` : `${img.name}`;
 
-      const thumb = doc.createElement('img');
-      thumb.className = 'wb-composer-img-thumb';
-      thumb.src = img.dataUrl;
-      thumb.alt = img.name;
-      thumb.addEventListener('click', () => openLightbox(img));
+      let mainPreviewEl: HTMLElement;
+      if (isImage) {
+        const thumb = doc.createElement('img');
+        thumb.className = 'wb-composer-img-thumb';
+        thumb.src = img.dataUrl;
+        thumb.alt = img.name;
+        thumb.addEventListener('click', () => openLightbox(img));
+        mainPreviewEl = thumb;
+      } else {
+        const infoWrap = doc.createElement('div');
+        infoWrap.className = 'wb-composer-file-chip-info';
+        const nm = doc.createElement('span');
+        nm.className = 'wb-composer-file-chip-name';
+        nm.textContent = img.name;
+        const sz = doc.createElement('span');
+        sz.className = 'wb-composer-file-chip-size';
+        const ext = img.name.includes('.')
+          ? img.name.slice(img.name.lastIndexOf('.') + 1).toUpperCase()
+          : 'FILE';
+        const szLabel = formatAttachmentBytes(img.sizeBytes);
+        sz.textContent = szLabel ? `${ext} · ${szLabel}` : ext;
+        infoWrap.append(nm, sz);
+        mainPreviewEl = infoWrap;
+      }
 
       const statusBadge = doc.createElement('span');
       statusBadge.className = 'wb-composer-img-status';
@@ -386,7 +427,7 @@ export function mountWorkbenchComposerImages(
         }
       });
 
-      chip.append(thumb, statusBadge, removeBtn);
+      chip.append(mainPreviewEl, statusBadge, removeBtn);
       strip.appendChild(chip);
     }
 
@@ -452,7 +493,7 @@ export function mountWorkbenchComposerImages(
   }
 
   async function addFiles(fileList: FileList | File[]): Promise<number> {
-    const candidates = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+    const candidates = Array.from(fileList).filter(isSupportedComposerFile);
     if (candidates.length === 0) return 0;
 
     const addedItems: ComposerImageAttachment[] = [];
@@ -462,13 +503,17 @@ export function mountWorkbenchComposerImages(
       try {
         const dataUrl = await readFileAsDataUrl(file);
         seq += 1;
+        const uniqueName = makeUniqueImageName(file.name, seq);
+        const kind = classifyAttachmentKind(uniqueName, file.type);
         const nextItem: ComposerImageAttachment = {
           id: `img-${Date.now()}-${seq}`,
-          name: makeUniqueImageName(file.name, seq),
-          mimeType: file.type || 'image/png',
+          name: uniqueName,
+          mimeType: file.type || (kind === 'image' ? 'image/png' : 'text/plain'),
           dataUrl,
           sizeBytes: file.size,
+          kind,
         };
+        nextItem.uploadFileName = resolveSafeUploadFileInfo(nextItem).uploadName;
         images = [...images, nextItem];
         addedItems.push(nextItem);
       } catch {
@@ -486,7 +531,10 @@ export function mountWorkbenchComposerImages(
     if (images.length === 0) return;
     const textarea = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
     if (!textarea || textarea.value.trim().length > 0) return;
-    textarea.value = IMAGE_ONLY_FALLBACK_PROMPT;
+    const hasAnyImage = images.some(
+      (a) => (a.kind ?? classifyAttachmentKind(a.name, a.mimeType)) === 'image',
+    );
+    textarea.value = hasAnyImage ? IMAGE_ONLY_FALLBACK_PROMPT : FILE_ONLY_FALLBACK_PROMPT;
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
@@ -510,15 +558,15 @@ export function mountWorkbenchComposerImages(
     const imageFiles: File[] = [];
     if (cd.items) {
       for (const item of Array.from(cd.items)) {
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
+        if (item.kind === 'file') {
           const f = item.getAsFile();
-          if (f) imageFiles.push(f);
+          if (f && isSupportedComposerFile(f)) imageFiles.push(f);
         }
       }
     }
     if (imageFiles.length === 0 && cd.files) {
       for (const f of Array.from(cd.files)) {
-        if (f.type.startsWith('image/')) {
+        if (isSupportedComposerFile(f)) {
           imageFiles.push(f);
         }
       }
@@ -564,7 +612,7 @@ export function mountWorkbenchComposerImages(
     comp.classList.remove('gcb-drag-over');
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    const hasImg = Array.from(files).some((f) => f.type.startsWith('image/'));
+    const hasImg = Array.from(files).some(isSupportedComposerFile);
     if (!hasImg) return;
     e.preventDefault();
     void addFiles(files);

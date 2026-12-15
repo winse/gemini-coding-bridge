@@ -2,6 +2,7 @@ pub mod edit;
 pub mod index;
 pub mod read;
 pub mod safe_path;
+pub mod suggest;
 
 use sha2::{Digest, Sha256};
 

@@ -5,10 +5,14 @@ import {
   readAIStudioTranscript,
 } from '../src/adapter/aistudio';
 import {
-  attachImagesToPageComposer,
+  attachMixedFilesToPageComposer,
+  removeMixedFilesFromPageComposer,
+} from '../src/adapter/common/composer-attachments';
+import {
+  findPageComposerInput,
   inspectAttachedImagesInPageComposer,
-  removeImagesFromPageComposer,
 } from '../src/adapter/common/image-uploader';
+import { populateComposer } from '../src/adapter/common/payload';
 import { editUserTurnInPage } from '../src/adapter/common/turn-editor';
 import { isInsideGcbUi } from '../src/adapter/common/dom';
 import {
@@ -418,6 +422,12 @@ export default defineContentScript({
               inPageWorkbench.scheduleReopenAfterReload();
               sendResponse({ ok: true, method: 'reload' });
             }
+          } else if (msg.cmd === 'clearComposerDraft') {
+            const comp = findPageComposerInput(document, 'aistudio');
+            if (comp) {
+              populateComposer(document, comp, '');
+            }
+            sendResponse({ ok: true });
           } else if (msg.cmd === 'getModelPicker') {
             const modelPicker = readModelPickerSnapshot(document, 'aistudio');
             if (modelPicker.currentLabel) {
@@ -449,7 +459,7 @@ export default defineContentScript({
           } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
             const imagesToAttach = msg.images;
             const result = await focusGuard.run('attachImages', () =>
-              attachImagesToPageComposer(document, 'aistudio', imagesToAttach, {
+              attachMixedFilesToPageComposer(document, 'aistudio', imagesToAttach, {
                 preserveFocus: Boolean(msg.preserveFocus),
                 ...(typeof msg.uploadSettleTimeoutMs === 'number'
                   ? { uploadSettleTimeoutMs: msg.uploadSettleTimeoutMs }
@@ -465,7 +475,7 @@ export default defineContentScript({
             sendResponse({ ok: true, ...result });
           } else if (msg.cmd === 'removeAttachedImages') {
             const result = await focusGuard.run('removeAttachedImages', () =>
-              removeImagesFromPageComposer(document, 'aistudio', {
+              removeMixedFilesFromPageComposer(document, 'aistudio', {
                 removeAll: Boolean(msg.removeAll),
                 names: Array.isArray(msg.names) ? msg.names : undefined,
                 indices: Array.isArray(msg.indices) ? msg.indices : undefined,
@@ -493,6 +503,10 @@ export default defineContentScript({
                     typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
                   targetSessionId:
                     typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
+                  hydratedMentionContext:
+                    typeof msg.hydratedMentionContext === 'string'
+                      ? msg.hydratedMentionContext
+                      : undefined,
                   modelChanged: Boolean(msg.modelChanged),
                   images: Array.isArray(msg.images) ? msg.images : undefined,
                   addedImages: Array.isArray(msg.addedImages) ? msg.addedImages : undefined,

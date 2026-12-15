@@ -6,10 +6,19 @@ import {
   readConversationTranscript,
 } from '../src/adapter';
 import {
-  attachImagesToPageComposer,
+  attachMixedFilesToPageComposer,
+  removeMixedFilesFromPageComposer,
+} from '../src/adapter/common/composer-attachments';
+import {
+  findPageComposerInput,
   inspectAttachedImagesInPageComposer,
-  removeImagesFromPageComposer,
 } from '../src/adapter/common/image-uploader';
+import { populateComposer } from '../src/adapter/common/payload';
+import {
+  readGeminiComposerToolsSnapshot,
+  toggleGeminiComposerTool,
+} from '../src/adapter/gemini/composer-tools';
+import { mountGeminiComposerEnhancer } from '../src/inpage/gemini-composer-enhancer';
 import { editUserTurnInPage } from '../src/adapter/common/turn-editor';
 import {
   ensureModelSelectionApplied,
@@ -82,11 +91,20 @@ export default defineContentScript({
       initialPageSupported,
       onModeChange(nextMode) {
         domCompactor.setWorkbenchOccluded(nextMode === 'full');
+        composerEnhancer.setWorkbenchMode(nextMode);
       },
       onContextInvalidated() {
         contextGuard.markInvalidated();
       },
     });
+    const composerEnhancer = mountGeminiComposerEnhancer({
+      doc: document,
+      win: window,
+      initialWorkbenchMode: inPageWorkbench.getMode(),
+      initialPageSupported,
+    });
+    contextGuard.onInvalidated(() => composerEnhancer.dispose());
+
     const focusGuard = createHostFocusGuard({
       doc: document,
       target: {
@@ -181,6 +199,7 @@ export default defineContentScript({
       onChange(supported) {
         if (!contextGuard.isValid()) return;
         inPageWorkbench.setPageSupported(supported);
+        composerEnhancer.setPageSupported(supported);
         if (!supported) {
           navGuard.updateState({ active: false });
         } else {
@@ -448,6 +467,20 @@ export default defineContentScript({
                 inPageWorkbench.scheduleReopenAfterReload();
                 sendResponse({ ok: true, method: 'reload' });
               }
+            } else if (msg.cmd === 'getComposerTools') {
+              sendResponse({ ok: true, composerTools: readGeminiComposerToolsSnapshot(document) });
+            } else if (msg.cmd === 'toggleComposerTool' && typeof msg.toolIdOrLabel === 'string') {
+              const targetTool = msg.toolIdOrLabel;
+              const composerTools = await focusGuard.run('toggleComposerTool', () =>
+                toggleGeminiComposerTool(document, targetTool),
+              );
+              sendResponse({ ok: true, composerTools });
+            } else if (msg.cmd === 'clearComposerDraft') {
+              const comp = findPageComposerInput(document, 'gemini');
+              if (comp) {
+                populateComposer(document, comp, '');
+              }
+              sendResponse({ ok: true });
             } else if (msg.cmd === 'getModelPicker') {
               const modelPicker = msg.openMenu
                 ? await focusGuard.run('getModelPicker', () =>
@@ -482,7 +515,7 @@ export default defineContentScript({
             } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
               const imagesToAttach = msg.images;
               const result = await focusGuard.run('attachImages', () =>
-                attachImagesToPageComposer(document, 'gemini', imagesToAttach, {
+                attachMixedFilesToPageComposer(document, 'gemini', imagesToAttach, {
                   preserveFocus: Boolean(msg.preserveFocus),
                   ...(typeof msg.uploadSettleTimeoutMs === 'number'
                     ? { uploadSettleTimeoutMs: msg.uploadSettleTimeoutMs }
@@ -498,7 +531,7 @@ export default defineContentScript({
               sendResponse({ ok: true, ...result });
             } else if (msg.cmd === 'removeAttachedImages') {
               const result = await focusGuard.run('removeAttachedImages', () =>
-                removeImagesFromPageComposer(document, 'gemini', {
+                removeMixedFilesFromPageComposer(document, 'gemini', {
                   removeAll: Boolean(msg.removeAll),
                   names: Array.isArray(msg.names) ? msg.names : undefined,
                   indices: Array.isArray(msg.indices) ? msg.indices : undefined,
@@ -538,6 +571,10 @@ export default defineContentScript({
                       typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
                     targetSessionId:
                       typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
+                    hydratedMentionContext:
+                      typeof msg.hydratedMentionContext === 'string'
+                        ? msg.hydratedMentionContext
+                        : undefined,
                     desiredModel: msg.desiredModel,
                     modelChanged: Boolean(msg.modelChanged),
                     images: Array.isArray(msg.images) ? msg.images : undefined,

@@ -25,6 +25,7 @@ import { isAutoSendingCheckpoint } from '../sidepanel/feedback-model';
 import { TaskCheckpoint } from '../storage/indexeddb';
 import { isExternalNonWorkbenchCheckpoint } from '../storage/history-sync';
 import { loadPreferences, WebModelPlatform } from '../storage/preferences';
+import type { TabOutboundMentionHydrator } from './composer-bridge';
 import { isCheckpointMatchingTabConversation } from '../workbench/timeline';
 import { resolveConversationModel } from '../storage/conversation-model';
 
@@ -580,7 +581,18 @@ export class TabMessagingAdapter implements PlatformAdapter {
   private preferredPlatform: WebModelPlatform = 'gemini';
   private readonly listeners = new Set<(event: AdapterEvent) => void>();
 
-  constructor(private readonly excludedWorkerTabIds?: ReadonlySet<number>) {}
+  private outboundHydrator: TabOutboundMentionHydrator | null = null;
+
+  constructor(
+    private readonly excludedWorkerTabIds?: ReadonlySet<number>,
+    outboundHydrator?: TabOutboundMentionHydrator | null,
+  ) {
+    this.outboundHydrator = outboundHydrator ?? null;
+  }
+
+  setOutboundHydrator(hydrator: TabOutboundMentionHydrator | null): void {
+    this.outboundHydrator = hydrator;
+  }
 
   setPreferredPlatform(platform: WebModelPlatform): void {
     this.preferredPlatform = platform;
@@ -659,10 +671,17 @@ export class TabMessagingAdapter implements PlatformAdapter {
             conversationKey: expected.conversationKey,
             globalSelection: prefs?.selectedModelByPlatform?.[platform],
           })));
+    let effectiveText = text;
+    if (this.outboundHydrator) {
+      const hydrated = await this.outboundHydrator
+        .hydrateSend({ tabId, text })
+        .catch(() => ({ text }));
+      effectiveText = hydrated.text;
+    }
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
       cmd: 'send',
-      text,
+      text: effectiveText,
       expected,
       ...(options?.replaceDraft ? { replaceDraft: true } : {}),
       ...(options?.attachment ? { attachment: options.attachment } : {}),
@@ -710,6 +729,13 @@ export class TabMessagingAdapter implements PlatformAdapter {
     // The caller resolves the conversation's own model (see `editAndRerunMessage`); never fall
     // back to the GCB-wide model here, or an edit would hijack the conversation's model.
     const desiredModel = platform === 'aistudio' ? undefined : params.desiredModel;
+    let hydratedMentionContext = params.hydratedMentionContext;
+    if (hydratedMentionContext === undefined && this.outboundHydrator) {
+      const hyd = await this.outboundHydrator
+        .hydrateEdit({ tabId, newText: params.newText })
+        .catch(() => ({} as { hydratedMentionContext?: string }));
+      hydratedMentionContext = hyd.hydratedMentionContext;
+    }
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
       cmd: 'editUserTurn',
@@ -718,6 +744,7 @@ export class TabMessagingAdapter implements PlatformAdapter {
       userTurnIndex: params.userTurnIndex,
       ...(params.domMessageKey ? { domMessageKey: params.domMessageKey } : {}),
       ...(params.targetSessionId ? { targetSessionId: params.targetSessionId } : {}),
+      ...(hydratedMentionContext ? { hydratedMentionContext } : {}),
       ...(desiredModel ? { desiredModel } : {}),
       ...(params.modelChanged ? { modelChanged: true } : {}),
       ...(params.images ? { images: params.images } : {}),
@@ -964,4 +991,3 @@ export async function activateTabAndWindow(tabId: number): Promise<void> {
 }
 
 export type ModelTabRef = { tabId: number; platform: WebModelPlatform };
-

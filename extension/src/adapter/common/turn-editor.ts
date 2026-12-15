@@ -554,17 +554,25 @@ async function tryAttachImagesToInlineEditor(
   return { accepted: delta > 0, delta };
 }
 
+function stripExistingMentionContext(text: string): string {
+  if (!text.includes('[GCB_MENTION_CONTEXT_START]')) return text;
+  return text
+    .replace(/\n*\[GCB_MENTION_CONTEXT_START\][\s\S]*?\[GCB_MENTION_CONTEXT_END\]\n*/g, '\n\n')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
 export function buildUpdatedPromptText(
   existingEditorText: string,
   _originalText: string,
   newText: string,
-  options?: { targetSessionId?: string },
+  options?: { targetSessionId?: string; hydratedMentionContext?: string },
 ): string {
-  const existing = existingEditorText.replace(/\r\n/g, '\n');
-  const nextBody = newText.trim();
+  const existing = stripExistingMentionContext(existingEditorText.replace(/\r\n/g, '\n'));
+  const nextBody = stripExistingMentionContext(newText).trim();
+  const mentionBlock = (options?.hydratedMentionContext ?? '').trim();
   const trimmedStart = existing.trimStart();
 
-  let updated = nextBody;
+  let updated = mentionBlock ? `${nextBody}\n\n${mentionBlock}` : nextBody;
 
   const looksLikeInitialGcbPrompt =
     existing.includes('你是当前用户授权本地项目「') ||
@@ -585,7 +593,10 @@ export function buildUpdatedPromptText(
       }
     }
     if (bestMarker && bestIdx !== -1) {
-      const header = existing.slice(0, bestIdx + bestMarker.length).replace(/[ \t]+$/, '');
+      const beforeMarker = existing.slice(0, bestIdx).trimEnd();
+      const header = mentionBlock
+        ? `${beforeMarker}\n\n${mentionBlock}\n\n${bestMarker}`
+        : `${beforeMarker}\n\n${bestMarker}`;
       updated = `${header}\n${nextBody}`;
       return options?.targetSessionId
         ? rewriteGcbPromptSession(updated, options.targetSessionId)
@@ -613,9 +624,11 @@ export function buildUpdatedPromptText(
       }
       if (trailerIdx !== -1) {
         const trailer = afterHeader.slice(trailerIdx).trimStart();
-        updated = `${header}\n${nextBody}\n\n${trailer}`;
+        const mid = mentionBlock ? `${nextBody}\n\n${mentionBlock}` : nextBody;
+        updated = `${header}\n${mid}\n\n${trailer}`;
       } else {
-        updated = `${header}\n${nextBody}`;
+        const mid = mentionBlock ? `${nextBody}\n\n${mentionBlock}` : nextBody;
+        updated = `${header}\n${mid}`;
       }
       return options?.targetSessionId
         ? rewriteGcbPromptSession(updated, options.targetSessionId)
@@ -1192,6 +1205,7 @@ export async function editUserTurnInPage(
       : (editor.textContent ?? '');
   let updatedVal = buildUpdatedPromptText(currentVal, params.originalText, params.newText, {
     targetSessionId: params.targetSessionId,
+    hydratedMentionContext: params.hydratedMentionContext,
   });
 
   populateComposer(doc, editor, updatedVal);

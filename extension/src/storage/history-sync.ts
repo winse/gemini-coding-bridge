@@ -86,12 +86,21 @@ const STEERING_HEADERS = [
 const LEADING_USER_SR_PREFIX_RE =
   /^(?:You\s+said|你说|你說)(?:[:：])?(?:[ \t]*\n+|[ \t]*(?=(?:以下为本地工具|\[(?:用户|主代理|系统节奏|协议自愈|格式提醒|后台|文件锁)|你是当前用户授权|（请结合上方)))/i;
 
+function stripGcbMentionContextFromRawTurn(text: string): string {
+  if (!text.includes('[GCB_MENTION_CONTEXT_START]')) {
+    return text;
+  }
+  return text
+    .replace(/\n*\[GCB_MENTION_CONTEXT_START\][\s\S]*?\[GCB_MENTION_CONTEXT_END\]\n*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
 function normalizeRawTurnText(raw: string): string {
-  return raw
+  const base = raw
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/\u00A0/g, ' ')
-    .replace(/\r\n/g, '\n')
-    .trim();
+    .replace(/\r\n/g, '\n');
+  return stripGcbMentionContextFromRawTurn(base).trim();
 }
 
 /**

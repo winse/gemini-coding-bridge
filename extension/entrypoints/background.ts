@@ -44,6 +44,7 @@ import {
 import { BackgroundActionEnv, UiActionInvocation } from '../src/background/ui-action-env';
 import { handleConversationControlUiAction } from '../src/background/ui-actions-control';
 import { handleTaskLifecycleUiAction } from '../src/background/ui-actions-task';
+import { buildSessionTabWorkspaceAccessor, createTabOutboundMentionHydrator, handleTrustedComposerBridgeMessage } from '../src/background/composer-bridge';
 import { handleWorkspaceAndSystemUiAction } from '../src/background/ui-actions-workspace';
 import { isSupportedModelPageUrl } from '../src/adapter/common/supported-pages';
 import {
@@ -51,6 +52,7 @@ import {
   ContentToBackgroundMessage,
   InPageWorkbenchMode,
   SIDEPANEL_PORT_NAME,
+  ComposerBridgeMessage,
   SidePanelActionMessage,
 } from '../src/runtime-messages';
 import { deriveAggregateBadge } from '../src/sidepanel/feedback-model';
@@ -404,12 +406,20 @@ export default defineBackground({
       }
     }
 
+    const getEffectiveTabWorkspace = buildSessionTabWorkspaceAccessor(() => sessionManager);
+    const tabMentionHydrator = createTabOutboundMentionHydrator({
+      hostClient,
+      getWorkspaces: () => workspaces,
+      getProjects: () => projects,
+      getEffectiveTabWorkspace,
+    });
+
     const sessionManager = new MultiTaskSessionManager<TabMessagingAdapter>({
       host: hostClient,
       store,
       mcpCatalog,
       sharedWorkerPool: workerPool,
-      createAdapter: () => new TabMessagingAdapter(workerTabIdSet),
+      createAdapter: () => new TabMessagingAdapter(workerTabIdSet, tabMentionHydrator),
       createOrchestrator: ({ runtime, scopedPool, host, mcpCatalog: catalog, policies }) =>
         new SubagentOrchestrator(host, scopedPool, {
           onStateChanged: () => {
@@ -1815,6 +1825,38 @@ export default defineBackground({
           }
         }
         return false;
+      }
+
+      if (channel === 'gcb:composer-bridge') {
+        const senderPlatform = detectTrustedModelPlatform(sender);
+        if (!senderPlatform || !isTrustedModelTabSender(sender)) {
+          sendResponse({ ok: false, error: 'Untrusted composer-bridge sender rejected' });
+          return false;
+        }
+        const tabId = sender.tab.id;
+        void recoveryReady
+          .then(() =>
+            handleTrustedComposerBridgeMessage(
+              {
+                hostClient,
+                getHostConnected: () => hostConnected,
+                ensureHostConnected: ensureHostConnectedInBackground,
+                getWorkspaces: () => workspaces,
+                getProjects: () => projects,
+                getEffectiveTabWorkspace,
+                ensureInPageWorkbenchOpen,
+                broadcastDashboardState,
+              },
+              tabId,
+              senderPlatform,
+              raw as ComposerBridgeMessage,
+            ),
+          )
+          .then((res) => sendResponse(res))
+          .catch((err) =>
+            sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+          );
+        return true;
       }
 
       if (channel === 'gcb:ui-action') {

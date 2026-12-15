@@ -31,6 +31,11 @@ import {
   patchWorkbenchUiState,
 } from '../../src/workbench/workbench-state';
 import { DockUiController, enhanceWorkbenchWithDockUi } from '../../src/workbench/dock-workbench-ui';
+import { GeminiComposerToolsSnapshot } from '../../src/adapter/gemini/composer-tools';
+import { WORKBENCH_HANDOFF_STORAGE_KEY } from '../../src/background/composer-bridge';
+import { WorkspaceFileSuggestItem } from '../../src/native/client';
+import { mountWorkbenchAtFileSuggest } from '../../src/workbench/at-file-suggest-ui';
+import { mountWorkbenchComposerCapabilities } from '../../src/workbench/composer-capabilities-ui';
 import { enhanceWorkbenchTimelineAndTooltips } from '../../src/workbench/model-switch-and-tooltip-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
 import {
@@ -699,6 +704,8 @@ function bootstrapWorkbench(): void {
     }
     sessionSync.observeState(next);
     app.updateState(next);
+    atSuggestUi.updateDashboardState(next);
+    composerCapabilitiesUi.updateState(next);
 
     const nextPlatform = resolveActiveModelPlatform(next);
     const nextTabId = next.activeTabGemini?.tabId ?? next.checkpoint?.binding.tabId ?? null;
@@ -1218,6 +1225,96 @@ function bootstrapWorkbench(): void {
     });
   };
 
+  const atSuggestUi = mountWorkbenchAtFileSuggest(
+    root,
+    {
+      async suggestWorkspaceFiles({ query, limit, includeDirs }) {
+        const r = await sendScopedAction<{
+          ok: boolean;
+          items?: WorkspaceFileSuggestItem[];
+          totalIndexed?: number;
+          isMultiFolder?: boolean;
+        }>({
+          channel: 'gcb:ui-action',
+          action: 'suggestWorkspaceFiles',
+          query,
+          limit,
+          includeDirs,
+        });
+        return {
+          items: r.items ?? [],
+          totalIndexed: r.totalIndexed ?? 0,
+          isMultiFolder: Boolean(r.isMultiFolder),
+        };
+      },
+    },
+    document,
+  );
+
+  const composerCapabilitiesUi = mountWorkbenchComposerCapabilities(
+    root,
+    {
+      onTriggerAtFileSuggest() {
+        atSuggestUi.triggerAtSuggestOnComposer();
+      },
+      async fetchGeminiComposerTools() {
+        if (resolveActiveModelPlatform() !== 'gemini') return null;
+        const tabId = resolveActiveModelTabId();
+        if (tabId === null) return null;
+        const resp = (await chrome.tabs
+          .sendMessage(tabId, { channel: 'gcb:content-cmd', cmd: 'getComposerTools' }, { frameId: 0 })
+          .catch(() => null)) as { ok?: boolean; composerTools?: GeminiComposerToolsSnapshot } | null;
+        return resp?.ok && resp.composerTools ? resp.composerTools : null;
+      },
+      async toggleGeminiComposerTool(toolIdOrLabel) {
+        if (resolveActiveModelPlatform() !== 'gemini') return null;
+        const tabId = resolveActiveModelTabId();
+        if (tabId === null) return null;
+        const resp = (await chrome.tabs
+          .sendMessage(
+            tabId,
+            { channel: 'gcb:content-cmd', cmd: 'toggleComposerTool', toolIdOrLabel },
+            { frameId: 0 },
+          )
+          .catch(() => null)) as { ok?: boolean; composerTools?: GeminiComposerToolsSnapshot } | null;
+        return resp?.ok && resp.composerTools ? resp.composerTools : null;
+      },
+    },
+    document,
+  );
+
+  const applyIncomingDraftHandoff = (draftText: string) => {
+    const trimmed = draftText.trim();
+    if (!trimmed) return;
+    const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
+    if (!ta) return;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    const nextVal = ta.value.trim() ? `${ta.value.trimEnd()}\n${trimmed}` : trimmed;
+    if (setter) {
+      setter.call(ta, nextVal);
+    } else {
+      ta.value = nextVal;
+    }
+    ta.focus();
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+    chrome.storage.local.get(WORKBENCH_HANDOFF_STORAGE_KEY, (items) => {
+      const entry = items?.[WORKBENCH_HANDOFF_STORAGE_KEY] as
+        | { tabId?: number; draftText?: string; ts?: number }
+        | undefined;
+      if (
+        entry?.draftText &&
+        typeof entry.ts === 'number' &&
+        Date.now() - entry.ts < 30_000
+      ) {
+        chrome.storage.local.remove(WORKBENCH_HANDOFF_STORAGE_KEY, () => {});
+        setTimeout(() => applyIncomingDraftHandoff(entry.draftText!), 120);
+      }
+    });
+  }
+
   mountWorkbenchMessageEditor(
     root,
     {
@@ -1300,6 +1397,20 @@ function bootstrapWorkbench(): void {
   chrome.runtime.onMessage?.addListener((raw: unknown, sender) => {
     sessionSync.handleContentMessage(raw, sender?.tab?.id);
     if (raw && typeof raw === 'object') {
+      if ((raw as { channel?: string }).channel === 'gcb:workbench-draft-handoff') {
+        const handoff = raw as { tabId?: number; draftText?: string };
+        const activeTabId = resolveActiveModelTabId();
+        if (
+          handoff.draftText &&
+          (activeTabId === null || handoff.tabId === undefined || handoff.tabId === activeTabId)
+        ) {
+          if (typeof chrome !== 'undefined' && chrome.storage?.local?.remove) {
+            chrome.storage.local.remove(WORKBENCH_HANDOFF_STORAGE_KEY, () => {});
+          }
+          applyIncomingDraftHandoff(handoff.draftText);
+        }
+        return false;
+      }
       const mMsg = raw as Partial<ModelPickerChangedMessage>;
       if (mMsg.channel === 'gcb:model-picker-changed' && mMsg.modelPicker) {
         if (isLatestExternalConversation()) return false;

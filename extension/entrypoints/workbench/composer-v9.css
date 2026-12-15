@@ -1,0 +1,295 @@
+/* V9 Workbench Composer Capabilities & @ Local File Suggest Styles */
+
+.wb-at-suggest-popover,
+.wb-composer-tools-popover {
+  position: fixed;
+  z-index: 2147483050;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  border: 1px solid #d4d8e1;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+  font-family: inherit;
+  color: #18181b;
+}
+
+.wb-at-suggest-list {
+  overflow-y: auto;
+  padding: 6px;
+  max-height: 292px;
+}
+
+.wb-at-suggest-group {
+  padding: 5px 8px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #71717a;
+  user-select: none;
+}
+
+.wb-at-suggest-empty {
+  padding: 14px 12px;
+  font-size: 12.5px;
+  color: #71717a;
+  text-align: center;
+}
+
+.wb-at-suggest-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #18181b;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  transition: background 70ms ease;
+}
+
+.wb-at-suggest-item:hover,
+.wb-at-suggest-item.is-selected {
+  background: #eff6ff;
+}
+
+.wb-at-badge {
+  flex: 0 0 auto;
+  min-width: 30px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.wb-at-badge.is-dir {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.wb-at-badge.is-ts,
+.wb-at-badge.is-web {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.wb-at-badge.is-rs,
+.wb-at-badge.is-pdf {
+  background: #ffedd5;
+  color: #c2410c;
+}
+
+.wb-at-badge.is-py,
+.wb-at-badge.is-md {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.wb-at-badge.is-sub,
+.wb-at-badge.is-cmd {
+  background: #ede9fe;
+  color: #6d28d9;
+}
+
+.wb-at-badge.is-cloud {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.wb-at-item-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  overflow: hidden;
+}
+
+.wb-at-item-name {
+  flex: 0 0 auto;
+  max-width: 58%;
+  font-weight: 500;
+  color: #111827;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-at-item-dir {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: #71717a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+mark.gcb-at-hl {
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+  font-weight: 600;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.wb-at-item-meta {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wb-at-git-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: #dcfce7;
+  color: #15803d;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.wb-at-size {
+  font-size: 11px;
+  color: #9ca3af;
+}
+
+.wb-at-suggest-footer {
+  padding: 6px 10px;
+  border-top: 1px solid #f1f5f9;
+  background: #f8fafc;
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Composer toolbar capability buttons & non-image file attachment chips */
+.wb-composer-cap-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+
+.wb-composer-cap-btn.is-active-tool {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+
+.wb-composer-cap-btn.is-recording {
+  background: #fef2f2;
+  color: #dc2626;
+  border-color: #fecaca;
+}
+
+.wb-composer-tools-popover {
+  min-width: 240px;
+  padding: 6px;
+}
+
+.wb-composer-tool-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: #18181b;
+  cursor: pointer;
+}
+
+.wb-composer-tool-option:hover {
+  background: #f4f4f5;
+}
+
+.wb-composer-tool-option.is-active {
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.wb-composer-tool-state {
+  font-size: 11px;
+  color: #71717a;
+}
+
+.wb-tool-conflict-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px 10px 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+}
+
+.wb-composer-file-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  max-width: 210px;
+  padding: 0 24px 0 10px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #1e293b;
+  font-size: 12px;
+}
+
+.wb-composer-file-chip-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.wb-composer-file-chip-name {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-composer-file-chip-size {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.md-file-mention.is-clickable-diff {
+  cursor: pointer;
+  border-bottom: 1px dashed currentColor;
+}

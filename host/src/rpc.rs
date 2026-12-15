@@ -222,6 +222,9 @@ impl HostServer {
             "history.accounts" => self.inner.history.list_accounts(),
             "workspace.list_checkpoints" => self.handle_list_checkpoints(params),
             "workspace.restore_checkpoint" => self.handle_restore_checkpoint(params),
+            "workspace.suggest_files" => self.handle_workspace_suggest_files(params).await,
+            "workspace.resolve_mentions" => self.handle_workspace_resolve_mentions(params).await,
+            "workspace.read_file_chunk" => self.handle_workspace_read_file_chunk(params).await,
             "worktree.create" => self.handle_worktree_create(params).await,
             "worktree.diff" => self.handle_worktree_diff(params).await,
             "worktree.apply" => self.handle_worktree_apply(params).await,
@@ -304,7 +307,9 @@ impl HostServer {
                 "journal.durableReplayGuard",
                 "history.perAccountStore",
                 "policy.threeTier",
-                "lessons.globalCircuitBreaker"
+                "lessons.globalCircuitBreaker",
+                "workspace.suggestFiles",
+                "workspace.mentionHydration"
             ]
         }))
     }
@@ -1577,3 +1582,6 @@ mod rpc_dock;
 
 #[path = "rpc_hub_worktree.rs"]
 mod rpc_hub_worktree;
+
+#[path = "rpc_suggest.rs"]
+mod rpc_suggest;
