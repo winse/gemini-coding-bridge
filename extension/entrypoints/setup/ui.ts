@@ -830,6 +830,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     for (const p of [
       { id: 'gemini', label: 'Gemini Web' },
       { id: 'aistudio', label: 'AI Studio' },
+      { id: 'chatgpt', label: 'ChatGPT' },
     ] as const) {
       const b = el('button', `seg-btn ${form.dockDefaultPlatform === p.id ? 'active' : ''}`.trim(), p.label);
       b.type = 'button';
@@ -1088,7 +1089,14 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       void navigator.clipboard?.writeText('aistudio.google.com');
       setFeedback('已复制域名：aistudio.google.com');
     });
-    domainBtnRow.append(copyGeminiDomainBtn, copyAiStudioDomainBtn);
+    const copyChatGptDomainBtn = el('button', 'btn btn-xs', '复制 chatgpt.com');
+    copyChatGptDomainBtn.type = 'button';
+    copyChatGptDomainBtn.dataset.testid = 'btn-copy-domain-chatgpt';
+    copyChatGptDomainBtn.addEventListener('click', () => {
+      void navigator.clipboard?.writeText('chatgpt.com');
+      setFeedback('已复制域名：chatgpt.com');
+    });
+    domainBtnRow.append(copyGeminiDomainBtn, copyAiStudioDomainBtn, copyChatGptDomainBtn);
     edgeBox.appendChild(domainBtnRow);
 
     // Column 3: Independent Non-Minimized Window Trick (Anti Window-Occlusion)
