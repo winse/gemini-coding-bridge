@@ -8,7 +8,7 @@ import {
   MAX_STREAM_MAX_RETRIES,
 } from '../agent/retry-policy';
 
-export type WebModelPlatform = 'gemini' | 'aistudio';
+export type WebModelPlatform = 'gemini' | 'aistudio' | 'chatgpt';
 
 export interface PersistedModelSelection {
   /** Display label shown on the model picker trigger (e.g. "Neon High", "Auto"). */
@@ -55,7 +55,7 @@ export function normalizeSelectedModelByPlatform(raw: unknown): SelectedModelByP
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const out: SelectedModelByPlatform = {};
-  for (const platform of ['gemini', 'aistudio'] as const) {
+  for (const platform of ['gemini', 'aistudio', 'chatgpt'] as const) {
     const normalized = normalizePersistedModelSelection(obj[platform]);
     if (normalized) {
       out[platform] = normalized;
@@ -200,7 +200,9 @@ export function clampConcurrency(val: unknown): number {
 }
 
 function normalizePlatform(val: unknown): WebModelPlatform {
-  return val === 'aistudio' ? 'aistudio' : 'gemini';
+  if (val === 'aistudio') return 'aistudio';
+  if (val === 'chatgpt') return 'chatgpt';
+  return 'gemini';
 }
 
 export function normalizeApprovalPolicy(val: unknown): ApprovalPolicy {

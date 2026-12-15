@@ -10,11 +10,15 @@ export const SOFT_TURN_PAYLOAD_BYTES = 64 * 1024; // 64 KiB V6 P2.1 Gemini Web r
 export const SOFT_TURN_PAYLOAD_BYTES_AISTUDIO = 128 * 1024; // 128 KiB V6 P2.1 AI Studio routine-turn soft budget
 export const MAX_RPC_FRAME_BYTES = 768 * 1024; // 768 KiB Native Messaging frame cap (< Chrome 1 MiB Host->Chrome limit)
 
-export function getTurnPayloadBudgetBytes(platform?: 'gemini' | 'aistudio'): number {
+export function getTurnPayloadBudgetBytes(
+  platform?: 'gemini' | 'aistudio' | 'chatgpt',
+): number {
   return platform === 'aistudio' ? MAX_TURN_PAYLOAD_BYTES_AISTUDIO : MAX_TURN_PAYLOAD_BYTES;
 }
 
-export function getSoftTurnPayloadBudgetBytes(platform?: 'gemini' | 'aistudio'): number {
+export function getSoftTurnPayloadBudgetBytes(
+  platform?: 'gemini' | 'aistudio' | 'chatgpt',
+): number {
   return platform === 'aistudio' ? SOFT_TURN_PAYLOAD_BYTES_AISTUDIO : SOFT_TURN_PAYLOAD_BYTES;
 }
 

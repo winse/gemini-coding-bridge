@@ -6,7 +6,11 @@ import { installBackgroundKeepAlive } from '../src/inpage/background-keepalive';
  * rendering while hidden. Passive on normal user tabs; see `src/inpage/background-keepalive.ts`.
  */
 export default defineContentScript({
-  matches: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+  matches: [
+    'https://gemini.google.com/*',
+    'https://aistudio.google.com/*',
+    'https://chatgpt.com/*',
+  ],
   runAt: 'document_start',
   world: 'MAIN',
   allFrames: false,
