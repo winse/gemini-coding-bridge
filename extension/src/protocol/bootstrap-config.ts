@@ -3,6 +3,7 @@ export interface RoundOneBootstrapOptions {
   includeGitStatus?: boolean;
   includeProjectInstructions?: boolean;
   includeGlobalLessons?: boolean;
+  includeLessonDisciplineRule?: boolean;
   includeMcpTools?: boolean;
 }
 
@@ -11,6 +12,7 @@ let activeBootstrapOptions: RoundOneBootstrapOptions = {
   includeGitStatus: true,
   includeProjectInstructions: true,
   includeGlobalLessons: true,
+  includeLessonDisciplineRule: true,
   includeMcpTools: true,
 };
 
@@ -20,6 +22,7 @@ export function setActiveRoundOneBootstrapOptions(opts: RoundOneBootstrapOptions
     includeGitStatus: opts.includeGitStatus !== false,
     includeProjectInstructions: opts.includeProjectInstructions !== false,
     includeGlobalLessons: opts.includeGlobalLessons !== false,
+    includeLessonDisciplineRule: opts.includeLessonDisciplineRule !== false,
     includeMcpTools: opts.includeMcpTools !== false,
   };
 }

@@ -2115,4 +2115,163 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
 
     root.remove();
   });
+
+  it('prompts via bottom-right lightbulb to save storable lessons to project AGENTS.md or global lessons, coexists with handoff, and toggles Rule 3.1 in settings', async () => {
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const continueTask = vi.fn(async (_msg: string) => undefined);
+    const enqueueFollowUp = vi.fn(async (_msg: string) => undefined);
+    const updatePreferences = vi.fn(async () => undefined);
+    const controller: WorkbenchController = {
+      ...makeUiController(),
+      continueTask,
+      enqueueFollowUp,
+      updatePreferences,
+    };
+    const wb = mountWorkbenchApp(root, controller);
+
+    // 1. Short completed session with failed commands lights up the lightbulb for lesson saving
+    const failedCompleted = makeDashboardState();
+    failedCompleted.checkpoint!.sessionId = 's-lesson-1';
+    failedCompleted.checkpoint!.projectName = 'gemini-coding-bridge';
+    failedCompleted.checkpoint!.state = 'COMPLETED';
+    failedCompleted.checkpoint!.round = 3;
+    failedCompleted.checkpoint!.testStatus = 'passed';
+    failedCompleted.checkpoint!.logs = [
+      {
+        timestampMs: 100,
+        round: 2,
+        kind: 'tool',
+        toolName: 'run_command',
+        status: 'error',
+        exitCode: 1,
+        commandLine: 'npm run typecheck',
+        summary: '执行命令 npm run typecheck',
+      },
+      {
+        timestampMs: 200,
+        round: 2,
+        kind: 'tool',
+        toolName: 'run_command',
+        status: 'error',
+        exitCode: 1,
+        commandLine: 'npm run test',
+        summary: '执行命令 npm run test',
+      },
+    ];
+    wb.updateState(failedCompleted);
+
+    const lampRail = root.querySelector<HTMLElement>('[data-testid="wb-handoff-lamp-rail"]')!;
+    const lampBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-handoff-lamp-btn"]')!;
+    expect(lampRail.hidden).toBe(false);
+    expect(lampBtn.classList.contains('is-pulsing')).toBe(true);
+    expect(lampBtn.dataset.tip).toContain('这次对话中存在可存储的经验');
+
+    // 2. Clicking opens popover asking whether to save to project AGENTS.md or user global lessons
+    lampBtn.click();
+    const pop = document.querySelector<HTMLElement>('[data-testid="wb-handoff-popover"]')!;
+    expect(pop).not.toBeNull();
+    expect(pop.querySelector('[data-testid="wb-lesson-suggestion-section"]')).not.toBeNull();
+    expect(pop.querySelector('[data-testid="wb-handoff-section"]')).toBeNull();
+    expect(pop.textContent).toContain('这次对话中存在可存储的经验');
+    expect(pop.textContent).toContain('AGENTS.md');
+    expect(pop.textContent).toContain('用户经验库');
+    expect(pop.textContent).toContain('npm run typecheck');
+
+    // 3. Clicking "保存到用户经验库" dispatches lesson_record prompt via continueTask and hides lamp
+    const saveGlobalBtn = pop.querySelector<HTMLButtonElement>('[data-testid="wb-btn-save-global-lesson"]')!;
+    saveGlobalBtn.click();
+    await vi.waitFor(() => {
+      expect(continueTask).toHaveBeenCalledTimes(1);
+    });
+    expect(continueTask.mock.calls[0]?.[0]).toContain('lesson_record');
+    expect(continueTask.mock.calls[0]?.[0]).toContain('npm run typecheck');
+    expect(document.querySelector('[data-testid="wb-handoff-popover"]')).toBeNull();
+    expect(lampRail.hidden).toBe(true);
+
+    // 4. Active running degraded session with failures shows BOTH lesson & handoff sections, and queues save to AGENTS.md
+    const runningBoth = makeDashboardState();
+    runningBoth.checkpoint!.sessionId = 's-lesson-2';
+    runningBoth.checkpoint!.projectName = 'gemini-coding-bridge';
+    runningBoth.checkpoint!.state = 'WAIT_AI';
+    runningBoth.checkpoint!.round = 18;
+    runningBoth.checkpoint!.avgTtftMs = 7600;
+    runningBoth.checkpoint!.logs = [
+      {
+        timestampMs: 300,
+        round: 16,
+        kind: 'tool',
+        toolName: 'run_command',
+        status: 'error',
+        exitCode: 1,
+        commandLine: 'npm run typecheck',
+        summary: '执行命令 npm run typecheck',
+      },
+    ];
+    wb.updateState(runningBoth);
+
+    expect(lampRail.hidden).toBe(false);
+    lampBtn.click();
+    const bothPop = document.querySelector<HTMLElement>('[data-testid="wb-handoff-popover"]')!;
+    expect(bothPop.querySelector('[data-testid="wb-lesson-suggestion-section"]')).not.toBeNull();
+    expect(bothPop.querySelector('[data-testid="wb-handoff-section"]')).not.toBeNull();
+
+    bothPop.querySelector<HTMLButtonElement>('[data-testid="wb-btn-save-project-agents"]')!.click();
+    await vi.waitFor(() => {
+      expect(enqueueFollowUp).toHaveBeenCalledTimes(1);
+    });
+    expect(enqueueFollowUp.mock.calls[0]?.[0]).toContain('AGENTS.md');
+    expect(enqueueFollowUp.mock.calls[0]?.[0]).toContain('gemini-coding-bridge');
+
+    // 5. Ask mode disables save buttons and displays read-only note; dismiss hides the lamp
+    const askFailed = makeDashboardState();
+    askFailed.preferences.mode = 'ask';
+    askFailed.checkpoint!.sessionId = 's-lesson-3';
+    askFailed.checkpoint!.state = 'COMPLETED';
+    askFailed.checkpoint!.round = 2;
+    askFailed.checkpoint!.logs = [
+      {
+        timestampMs: 400,
+        round: 2,
+        kind: 'tool',
+        toolName: 'run_command',
+        status: 'error',
+        exitCode: 1,
+        commandLine: 'npm run test',
+        summary: '执行命令 npm run test',
+      },
+    ];
+    wb.updateState(askFailed);
+    expect(lampRail.hidden).toBe(false);
+    lampBtn.click();
+    const askPop = document.querySelector<HTMLElement>('[data-testid="wb-handoff-popover"]')!;
+    expect(askPop.querySelector('[data-testid="wb-lesson-ask-mode-note"]')).not.toBeNull();
+    expect(
+      askPop.querySelector<HTMLButtonElement>('[data-testid="wb-btn-save-project-agents"]')!.disabled,
+    ).toBe(true);
+    expect(
+      askPop.querySelector<HTMLButtonElement>('[data-testid="wb-btn-save-global-lesson"]')!.disabled,
+    ).toBe(true);
+    askPop.querySelector<HTMLButtonElement>('[data-testid="wb-btn-dismiss-lesson-hint"]')!.click();
+    expect(document.querySelector('[data-testid="wb-handoff-popover"]')).toBeNull();
+    expect(lampRail.hidden).toBe(true);
+
+    // 6. Workbench right-pane "配置项" tab exposes persistent Rule 3.1 toggle and saves preference
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-progress"]')!.click();
+    const ruleToggle = root.querySelector<HTMLInputElement>(
+      '[data-testid="wb-toggle-lesson-discipline"]',
+    )!;
+    expect(ruleToggle).not.toBeNull();
+    expect(ruleToggle.checked).toBe(true);
+    ruleToggle.click();
+    await vi.waitFor(() => {
+      expect(updatePreferences).toHaveBeenCalledWith({
+        bootstrapIncludeLessonDisciplineRule: false,
+      });
+    });
+
+    root.remove();
+  });
 });

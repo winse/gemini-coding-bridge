@@ -277,12 +277,18 @@ describe('Organized 4-Section Setup Control Center UI', () => {
       expect(root.textContent).toContain('子目录自动收窄 ✓');
     });
 
-    // Toggle Round-1 Git status off and save preferences
+    // Toggle Round-1 Git status and persistent Rule 3.1 off and save preferences
     const gitBootstrapChk = root.querySelector<HTMLInputElement>(
       '[data-testid="check-bootstrap-git"]',
     )!;
     expect(gitBootstrapChk.checked).toBe(true);
     gitBootstrapChk.click();
+
+    const lessonRuleChk = root.querySelector<HTMLInputElement>(
+      '[data-testid="check-bootstrap-lesson-discipline"]',
+    )!;
+    expect(lessonRuleChk.checked).toBe(true);
+    lessonRuleChk.click();
 
     root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.click();
     await vi.waitFor(() => {
@@ -292,6 +298,8 @@ describe('Organized 4-Section Setup Control Center UI', () => {
         bootstrapIncludeTree: true,
         bootstrapIncludeGitStatus: false,
         bootstrapIncludeProjectInstructions: true,
+        bootstrapIncludeGlobalLessons: true,
+        bootstrapIncludeLessonDisciplineRule: false,
         bootstrapIncludeMcpTools: true,
       });
       expect(root.textContent).toContain('已保存首轮注入与默认策略');
@@ -363,12 +371,14 @@ describe('Organized 4-Section Setup Control Center UI', () => {
         includeTree: false,
         includeGitStatus: false,
         includeProjectInstructions: false,
+        includeLessonDisciplineRule: false,
         includeMcpTools: false,
       },
     });
     expect(minimalPrompt).not.toContain('技术栈:');
     expect(minimalPrompt).not.toContain('Git: 分支=main');
     expect(minimalPrompt).not.toContain('[项目规范 AGENTS.md]');
+    expect(minimalPrompt).not.toContain('- 经验沉淀：');
   });
 
   it('locks downstream steps progressively when extension ID is invalid or workspace is missing', async () => {

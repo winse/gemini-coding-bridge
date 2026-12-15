@@ -159,6 +159,10 @@ export interface BridgePreferences {
    */
   bootstrapIncludeGlobalLessons?: boolean;
   /**
+   * Round-1 Protocol Discipline Rule: always include concise troubleshooting & `lesson_record` / `AGENTS.md` recording discipline in Round-1 prompt even before `~/.gcb/lessons/AGENTS.md` exists (default `true`).
+   */
+  bootstrapIncludeLessonDisciplineRule?: boolean;
+  /**
    * Round-1 Bootstrap Control: expose active local MCP Hub tool catalog in first turn (default `true`).
    */
   bootstrapIncludeMcpTools?: boolean;
@@ -188,6 +192,7 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   bootstrapIncludeGitStatus: true,
   bootstrapIncludeProjectInstructions: true,
   bootstrapIncludeGlobalLessons: true,
+  bootstrapIncludeLessonDisciplineRule: true,
   bootstrapIncludeMcpTools: true,
 };
 
@@ -235,6 +240,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     merged.bootstrapIncludeGitStatus = merged.bootstrapIncludeGitStatus !== false;
     merged.bootstrapIncludeProjectInstructions = merged.bootstrapIncludeProjectInstructions !== false;
     merged.bootstrapIncludeGlobalLessons = merged.bootstrapIncludeGlobalLessons !== false;
+    merged.bootstrapIncludeLessonDisciplineRule = merged.bootstrapIncludeLessonDisciplineRule !== false;
     merged.bootstrapIncludeMcpTools = merged.bootstrapIncludeMcpTools !== false;
     merged.aiTimeoutMaxRetries = clampRetryCount(
       merged.aiTimeoutMaxRetries,
@@ -252,6 +258,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
       includeGitStatus: merged.bootstrapIncludeGitStatus,
       includeProjectInstructions: merged.bootstrapIncludeProjectInstructions,
       includeGlobalLessons: merged.bootstrapIncludeGlobalLessons,
+      includeLessonDisciplineRule: merged.bootstrapIncludeLessonDisciplineRule,
       includeMcpTools: merged.bootstrapIncludeMcpTools,
     });
     return merged;
@@ -287,6 +294,7 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
     next.bootstrapIncludeGitStatus = next.bootstrapIncludeGitStatus !== false;
     next.bootstrapIncludeProjectInstructions = next.bootstrapIncludeProjectInstructions !== false;
     next.bootstrapIncludeGlobalLessons = next.bootstrapIncludeGlobalLessons !== false;
+    next.bootstrapIncludeLessonDisciplineRule = next.bootstrapIncludeLessonDisciplineRule !== false;
     next.bootstrapIncludeMcpTools = next.bootstrapIncludeMcpTools !== false;
   next.aiTimeoutMaxRetries = clampRetryCount(
     next.aiTimeoutMaxRetries,
@@ -309,6 +317,7 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
     includeGitStatus: next.bootstrapIncludeGitStatus,
     includeProjectInstructions: next.bootstrapIncludeProjectInstructions,
     includeGlobalLessons: next.bootstrapIncludeGlobalLessons,
+    includeLessonDisciplineRule: next.bootstrapIncludeLessonDisciplineRule,
     includeMcpTools: next.bootstrapIncludeMcpTools,
   });
   return next;

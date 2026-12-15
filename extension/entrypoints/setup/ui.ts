@@ -18,6 +18,7 @@ export interface SetupPreferencesPatch {
   bootstrapIncludeGitStatus?: boolean;
   bootstrapIncludeProjectInstructions?: boolean;
   bootstrapIncludeGlobalLessons?: boolean;
+  bootstrapIncludeLessonDisciplineRule?: boolean;
   bootstrapIncludeMcpTools?: boolean;
   dockEnabled?: boolean;
   dockDefaultPlatform?: WebModelPlatform;
@@ -74,6 +75,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     bootstrapIncludeGitStatus: true,
     bootstrapIncludeProjectInstructions: true,
     bootstrapIncludeGlobalLessons: true,
+    bootstrapIncludeLessonDisciplineRule: true,
     bootstrapIncludeMcpTools: true,
     // Workspace authorization default
     newWsAllowSubdirs: true,
@@ -104,6 +106,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       bootstrapIncludeGitStatus: form.bootstrapIncludeGitStatus,
       bootstrapIncludeProjectInstructions: form.bootstrapIncludeProjectInstructions,
       bootstrapIncludeGlobalLessons: form.bootstrapIncludeGlobalLessons,
+      bootstrapIncludeLessonDisciplineRule: form.bootstrapIncludeLessonDisciplineRule,
       bootstrapIncludeMcpTools: form.bootstrapIncludeMcpTools,
       dockEnabled: form.dockEnabled,
       dockDefaultPlatform: form.dockDefaultPlatform,
@@ -489,6 +492,16 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       desc: '独立预载跨项目通用经验库索引（≤ 4 KiB，自动脱敏），遇到同类问题直接复用已验证解法。',
       onChange: (v) => {
         form.bootstrapIncludeGlobalLessons = v;
+      },
+    });
+
+    addBootstrapToggle({
+      testId: 'check-bootstrap-lesson-discipline',
+      checked: form.bootstrapIncludeLessonDisciplineRule,
+      title: '协议提示词常驻经验沉淀规则（lesson_record / AGENTS.md）',
+      desc: '在首轮 [执行纪律] 中常驻排错沉淀指引，即使 ~/.gcb/lessons/ 尚未初始化也会提醒模型在排错恢复后主动沉淀经验。',
+      onChange: (v) => {
+        form.bootstrapIncludeLessonDisciplineRule = v;
       },
     });
 
@@ -1153,6 +1166,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         form.bootstrapIncludeGitStatus = p.bootstrapIncludeGitStatus !== false;
         form.bootstrapIncludeProjectInstructions = p.bootstrapIncludeProjectInstructions !== false;
         form.bootstrapIncludeGlobalLessons = p.bootstrapIncludeGlobalLessons !== false;
+        form.bootstrapIncludeLessonDisciplineRule = p.bootstrapIncludeLessonDisciplineRule !== false;
         form.bootstrapIncludeMcpTools = p.bootstrapIncludeMcpTools !== false;
         form.dockEnabled = p.dockEnabled !== false;
         form.dockDefaultPlatform = p.dockDefaultPlatform ?? 'gemini';

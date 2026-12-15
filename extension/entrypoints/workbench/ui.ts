@@ -60,6 +60,13 @@ import {
   createWorkbenchIcon,
   WorkbenchIconName,
 } from '../../src/workbench/icons';
+import {
+  buildSaveToGlobalLessonsPrompt,
+  buildSaveToProjectAgentsPrompt,
+  ConversationLessonSuggestion,
+  detectConversationLessonSuggestion,
+  LessonSaveTarget,
+} from '../../src/workbench/lesson-suggestion';
 import { renderSafeMarkdown } from '../../src/workbench/markdown';
 import { openProjectModal, ProjectModalHandle } from '../../src/workbench/project-modal';
 import {
@@ -106,6 +113,10 @@ import {
   COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
   COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
 } from '../../src/workbench/textarea-autosize';
+import {
+  isPromptInherentlyExpandable,
+  readPinnedPromptFromStream,
+} from '../../src/workbench/pinned-prompt';
 import {
   hashChatMessage,
   hashStringFast,
@@ -188,6 +199,8 @@ export interface WorkbenchController {
     preferredPlatform?: WebModelPlatform;
     aiTimeoutMs?: number;
     aiTimeoutMaxRetries?: number;
+    bootstrapIncludeGlobalLessons?: boolean;
+    bootstrapIncludeLessonDisciplineRule?: boolean;
   }): Promise<void>;
   startTask(userTask: string): Promise<void>;
   continueTask?(userMessage: string, sendImmediately?: boolean): Promise<void>;
@@ -374,6 +387,16 @@ export function mountWorkbenchApp(
   let persistentStreamEl: HTMLElement | null = null;
   let persistentStreamInnerEl: HTMLElement | null = null;
   let persistentScrollBtnEl: HTMLButtonElement | null = null;
+  let persistentPinnedPromptRailEl: HTMLElement | null = null;
+  let persistentPinnedPromptCardEl: HTMLElement | null = null;
+  let persistentPinnedPromptMainBtnEl: HTMLButtonElement | null = null;
+  let persistentPinnedPromptBadgeTextEl: HTMLElement | null = null;
+  let persistentPinnedPromptTextEl: HTMLElement | null = null;
+  let persistentPinnedPromptExpandedLabelEl: HTMLElement | null = null;
+  let persistentPinnedPromptAttachEl: HTMLElement | null = null;
+  let persistentPinnedPromptExpandBtnEl: HTMLButtonElement | null = null;
+  let persistentPinnedPromptExpandChevronEl: SVGSVGElement | null = null;
+  let persistentPinnedPromptBodyEl: HTMLElement | null = null;
   let persistentHandoffLampRailEl: HTMLElement | null = null;
   let persistentHandoffLampBtnEl: HTMLButtonElement | null = null;
   let persistentComposerWrapEl: HTMLElement | null = null;
@@ -481,9 +504,270 @@ export function mountWorkbenchApp(
   let streamResizeObserver: ResizeObserver | null = null;
   let streamMutationObserver: MutationObserver | null = null;
   let streamPinRafId: number | null = null;
+  let pinnedPromptKey: string | null = null;
+  let pinnedPromptRawText = '';
+  let pinnedPromptLastSig: string | null = null;
+  let pinnedPromptLastPushPx: number | null = null;
+  let pinnedPromptExpanded = false;
+  let pinnedPromptBodyRenderedSig: string | null = null;
+  let pinnedPromptExpandable = false;
+  let pinnedPromptTargetEl: HTMLElement | null = null;
+  let pinnedPromptSyncQueued = false;
+  let pinnedPromptOverflowQueued = false;
+  let pinnedJumpHighlightEl: HTMLElement | null = null;
+  let pinnedJumpHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   let compactionText: string | null = null;
 
+  function clearPinnedJumpHighlight(): void {
+    if (pinnedJumpHighlightTimer !== null) {
+      clearTimeout(pinnedJumpHighlightTimer);
+      pinnedJumpHighlightTimer = null;
+    }
+    if (pinnedJumpHighlightEl) {
+      pinnedJumpHighlightEl.classList.remove('is-jump-highlight');
+      pinnedJumpHighlightEl = null;
+    }
+  }
+
+  function setPinnedPromptExpanded(expanded: boolean): void {
+    const next = expanded && pinnedPromptExpandable;
+    pinnedPromptExpanded = next;
+    const card = persistentPinnedPromptCardEl;
+    const mainBtn = persistentPinnedPromptMainBtnEl;
+    const textEl = persistentPinnedPromptTextEl;
+    const expandedLabelEl = persistentPinnedPromptExpandedLabelEl;
+    const expandBtn = persistentPinnedPromptExpandBtnEl;
+    const chevronEl = persistentPinnedPromptExpandChevronEl;
+    const bodyEl = persistentPinnedPromptBodyEl;
+    if (card) card.classList.toggle('is-expanded', next);
+    if (textEl) textEl.hidden = next;
+    if (expandedLabelEl) expandedLabelEl.hidden = !next;
+    if (bodyEl) {
+      bodyEl.hidden = !next;
+      if (next && pinnedPromptRawText) {
+        const bodySig = `${pinnedPromptKey ?? ''}\u001f${pinnedPromptRawText}`;
+        if (pinnedPromptBodyRenderedSig !== bodySig) {
+          bodyEl.textContent = '';
+          renderSafeMarkdown(bodyEl, pinnedPromptRawText);
+          pinnedPromptBodyRenderedSig = bodySig;
+        }
+      }
+    }
+    if (expandBtn) {
+      expandBtn.setAttribute('aria-expanded', String(next));
+      const label = next ? '收起完整提问' : '展开完整提问';
+      expandBtn.title = label;
+      expandBtn.setAttribute('aria-label', label);
+    }
+    if (chevronEl) {
+      chevronEl.classList.toggle('rotated', next);
+    }
+    if (mainBtn) {
+      if (pinnedPromptExpandable) {
+        mainBtn.setAttribute('aria-expanded', String(next));
+        mainBtn.title = next ? '点击收起完整提问' : '点击展开完整提问';
+      } else {
+        mainBtn.removeAttribute('aria-expanded');
+        mainBtn.title = '点击回到该提问位置';
+      }
+    }
+  }
+
+  function setPinnedPromptExpandable(expandable: boolean): void {
+    pinnedPromptExpandable = expandable;
+    const expandBtn = persistentPinnedPromptExpandBtnEl;
+    const mainBtn = persistentPinnedPromptMainBtnEl;
+    if (expandBtn) {
+      expandBtn.hidden = !expandable;
+    }
+    if (!expandable && pinnedPromptExpanded) {
+      setPinnedPromptExpanded(false);
+    } else if (mainBtn) {
+      if (expandable) {
+        mainBtn.setAttribute('aria-expanded', String(pinnedPromptExpanded));
+        mainBtn.title = pinnedPromptExpanded ? '点击收起完整提问' : '点击展开完整提问';
+      } else {
+        mainBtn.removeAttribute('aria-expanded');
+        mainBtn.title = '点击回到该提问位置';
+      }
+    }
+  }
+
+  function schedulePinnedPromptOverflowCheck(): void {
+    if (pinnedPromptOverflowQueued) return;
+    pinnedPromptOverflowQueued = true;
+    queueMicrotask(() => {
+      pinnedPromptOverflowQueued = false;
+      const rail = persistentPinnedPromptRailEl;
+      const textEl = persistentPinnedPromptTextEl;
+      if (!rail || rail.hidden || !textEl || !textEl.isConnected || pinnedPromptExpanded) {
+        return;
+      }
+      if (textEl.clientWidth <= 0) return;
+      const overflows = textEl.scrollWidth > textEl.clientWidth + 1;
+      setPinnedPromptExpandable(isPromptInherentlyExpandable(pinnedPromptRawText) || overflows);
+    });
+  }
+
+  function hidePinnedPrompt(): void {
+    if (pinnedPromptExpanded) {
+      setPinnedPromptExpanded(false);
+    }
+    pinnedPromptKey = null;
+    pinnedPromptRawText = '';
+    pinnedPromptLastSig = null;
+    pinnedPromptLastPushPx = null;
+    pinnedPromptTargetEl = null;
+    if (persistentPinnedPromptRailEl) {
+      if (!persistentPinnedPromptRailEl.hidden) {
+        persistentPinnedPromptRailEl.hidden = true;
+      }
+      if (persistentPinnedPromptRailEl.style.transform) {
+        persistentPinnedPromptRailEl.style.transform = '';
+      }
+    }
+    persistentStreamWrapEl?.classList.remove('has-pinned-prompt');
+  }
+
+  function syncPinnedPrompt(): void {
+    const stream = persistentStreamEl;
+    const streamInner = persistentStreamInnerEl;
+    const rail = persistentPinnedPromptRailEl;
+    const card = persistentPinnedPromptCardEl;
+    const badgeText = persistentPinnedPromptBadgeTextEl;
+    const textEl = persistentPinnedPromptTextEl;
+    const attachEl = persistentPinnedPromptAttachEl;
+    const bodyEl = persistentPinnedPromptBodyEl;
+    if (
+      !stream ||
+      !streamInner ||
+      !rail ||
+      !card ||
+      !badgeText ||
+      !textEl ||
+      !attachEl ||
+      !bodyEl ||
+      !root.contains(stream)
+    ) {
+      return;
+    }
+
+    const barHeight =
+      !rail.hidden && !pinnedPromptExpanded && card.offsetHeight > 0 ? card.offsetHeight : 40;
+    const result = readPinnedPromptFromStream(stream, streamInner, barHeight);
+    if (!result) {
+      hidePinnedPrompt();
+      return;
+    }
+
+    const { resolution, targetPromptEl } = result;
+    pinnedPromptTargetEl = targetPromptEl;
+
+    if (pinnedPromptKey !== resolution.key) {
+      if (pinnedPromptExpanded) {
+        setPinnedPromptExpanded(false);
+      }
+      pinnedPromptKey = resolution.key;
+    }
+
+    if (pinnedPromptExpanded && resolution.pushOffsetPx < -8) {
+      setPinnedPromptExpanded(false);
+    }
+
+    if (rail.hidden) {
+      rail.hidden = false;
+    }
+    persistentStreamWrapEl?.classList.add('has-pinned-prompt');
+
+    if (pinnedPromptLastPushPx !== resolution.pushOffsetPx) {
+      pinnedPromptLastPushPx = resolution.pushOffsetPx;
+      rail.style.transform =
+        resolution.pushOffsetPx !== 0 ? `translateY(${resolution.pushOffsetPx}px)` : '';
+    }
+
+    const contentSig = `${resolution.key}\u001f${resolution.turnIndex}\u001f${resolution.totalTurns}\u001f${resolution.attachmentCount}\u001f${resolution.rawText}`;
+    if (contentSig !== pinnedPromptLastSig) {
+      pinnedPromptLastSig = contentSig;
+      pinnedPromptRawText = resolution.rawText;
+      badgeText.textContent =
+        resolution.totalTurns > 1 ? `提问 ${resolution.turnIndex}/${resolution.totalTurns}` : '提问';
+      textEl.textContent = resolution.previewText;
+      if (resolution.attachmentCount > 0) {
+        attachEl.textContent = `${resolution.attachmentCount} 附件`;
+        attachEl.hidden = false;
+      } else {
+        attachEl.hidden = true;
+      }
+      card.dataset.turnKey = resolution.key;
+      card.dataset.turnIndex = String(resolution.turnIndex);
+      card.dataset.turnTotal = String(resolution.totalTurns);
+      setPinnedPromptExpandable(resolution.isInherentlyExpandable);
+
+      if (pinnedPromptExpanded) {
+        const bodySig = `${resolution.key}\u001f${resolution.rawText}`;
+        if (pinnedPromptBodyRenderedSig !== bodySig) {
+          bodyEl.textContent = '';
+          renderSafeMarkdown(bodyEl, resolution.rawText);
+          pinnedPromptBodyRenderedSig = bodySig;
+        }
+      } else if (!resolution.isInherentlyExpandable) {
+        schedulePinnedPromptOverflowCheck();
+      }
+    }
+  }
+
+  function scheduleSyncPinnedPrompt(): void {
+    if (pinnedPromptSyncQueued) return;
+    pinnedPromptSyncQueued = true;
+    queueMicrotask(() => {
+      pinnedPromptSyncQueued = false;
+      syncPinnedPrompt();
+    });
+  }
+
+  function jumpToPinnedPrompt(): void {
+    const target = pinnedPromptTargetEl?.isConnected ? pinnedPromptTargetEl : null;
+    const stream = persistentStreamEl;
+    if (!target || !stream || !root.contains(stream)) return;
+
+    if (pinnedPromptExpanded) {
+      setPinnedPromptExpanded(false);
+    }
+
+    const deltaTop = target.getBoundingClientRect().top - stream.getBoundingClientRect().top;
+    const nextTop = Math.max(0, Math.round(stream.scrollTop + deltaTop - 16));
+    const distAfter = stream.scrollHeight - nextTop - stream.clientHeight;
+    stickyBottom = distAfter < 48;
+    syncStickyBottomClass(stream);
+    showScrollBtn = !stickyBottom;
+    if (persistentScrollBtnEl) {
+      persistentScrollBtnEl.hidden = !showScrollBtn;
+    }
+
+    if (typeof stream.scrollTo === 'function') {
+      stream.scrollTo({ top: nextTop, behavior: 'smooth' });
+    } else {
+      stream.scrollTop = nextTop;
+    }
+    lastStreamScrollTop = nextTop;
+
+    clearPinnedJumpHighlight();
+    const highlightTarget = target.querySelector<HTMLElement>('.wb-user-bubble') ?? target;
+    highlightTarget.classList.add('is-jump-highlight');
+    pinnedJumpHighlightEl = highlightTarget;
+    pinnedJumpHighlightTimer = setTimeout(() => {
+      pinnedJumpHighlightTimer = null;
+      highlightTarget.classList.remove('is-jump-highlight');
+      if (pinnedJumpHighlightEl === highlightTarget) {
+        pinnedJumpHighlightEl = null;
+      }
+    }, 950);
+
+    syncPinnedPrompt();
+  }
+
   function teardownStreamPinObservers(): void {
+    clearPinnedJumpHighlight();
     if (streamPinRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(streamPinRafId);
     }
@@ -555,6 +839,7 @@ export function mountWorkbenchApp(
     syncStickyBottomClass(targetStream);
     showScrollBtn = false;
     if (targetBtn) targetBtn.hidden = true;
+    syncPinnedPrompt();
   }
 
   function schedulePinStreamToBottom(targetStream: HTMLElement, targetBtn: HTMLElement): void {
@@ -588,6 +873,11 @@ export function mountWorkbenchApp(
   let lastHandoffSessionId: string | null = null;
   let lastHandoffTaskWasActive = false;
   let lastHandoffPopoverSig: string | null = null;
+  let lessonSaveInFlight: { sessionId: string; target: LessonSaveTarget } | null = null;
+  const dismissedLessonKeys = new Set<string>();
+  const savedLessonKeys = new Set<string>();
+  const seenLessonKeys = new Set<string>();
+  let latestActiveLessonSuggestion: ConversationLessonSuggestion | null = null;
   let fileLockActionInFlight: FileLockDecisionAction | null = null;
   let modeMenuOpen = false;
   let modePopoverEl: HTMLDivElement | null = null;
@@ -2608,6 +2898,122 @@ export function mountWorkbenchApp(
     }
   }
 
+  function resolveLampSuggestions(activeCp: TaskCheckpoint | null): {
+    isTaskInProgressForHandoff: boolean;
+    deg: ReturnType<typeof isSessionDegraded> | null;
+    showHandoff: boolean;
+    lesson: ConversationLessonSuggestion;
+    showLesson: boolean;
+  } {
+    const isTaskInProgressForHandoff = Boolean(
+      activeCp &&
+        activeCp.state !== 'COMPLETED' &&
+        activeCp.state !== 'IDLE' &&
+        activeCp.state !== 'FAILED' &&
+        activeCp.state !== 'STOPPING',
+    );
+    const deg = activeCp ? isSessionDegraded(activeCp) : null;
+    const showHandoff = Boolean(
+      activeCp && deg?.degraded && (isTaskInProgressForHandoff || handoffClickedInCurrentRun),
+    );
+    const lesson = detectConversationLessonSuggestion(activeCp);
+    const showLesson = Boolean(
+      activeCp &&
+        lesson.hasCandidate &&
+        !lesson.alreadySaved &&
+        !dismissedLessonKeys.has(lesson.evidenceKey) &&
+        !savedLessonKeys.has(lesson.evidenceKey),
+    );
+    return {
+      isTaskInProgressForHandoff,
+      deg,
+      showHandoff,
+      lesson,
+      showLesson,
+    };
+  }
+
+  function dispatchLessonSave(
+    target: LessonSaveTarget,
+    suggestion: ConversationLessonSuggestion,
+  ): void {
+    const activeCp = state?.checkpoint ?? null;
+    if (!activeCp) return;
+    if (lessonSaveInFlight && lessonSaveInFlight.sessionId === activeCp.sessionId) return;
+    const activeMode: PermissionMode = optimisticMode ?? state?.preferences.mode ?? 'edit';
+    if (activeMode === 'ask') {
+      showToast('当前为 Ask 只读模式，请先切换为 Edit 或 Agent 模式后再保存经验。');
+      return;
+    }
+
+    const prompt =
+      target === 'project_agents'
+        ? buildSaveToProjectAgentsPrompt(suggestion, activeCp.projectName)
+        : buildSaveToGlobalLessonsPrompt(suggestion);
+    const targetLabel =
+      target === 'project_agents' ? '本项目 AGENTS.md' : '用户经验库';
+
+    const isActiveRun = [
+      'BINDING',
+      'WAIT_AI',
+      'PARSE',
+      'APPROVAL',
+      'EXECUTE',
+      'WAIT_SUBAGENTS',
+      'WAIT_JOBS',
+      'CHECKPOINT',
+      'SEND_RESULT',
+    ].includes(activeCp.state);
+    const selectedWsId =
+      state?.preferences.selectedWorkspaceId ?? state?.workspaces[0]?.workspaceId ?? null;
+    const canContinueExisting = canContinueConversationThread({
+      checkpoint: activeCp,
+      isActiveRun,
+      hasContinueHandler: Boolean(controller.continueTask),
+      selectedWorkspaceId: selectedWsId,
+      activeTab: state?.activeTabGemini,
+    });
+
+    const saveSessionId = activeCp.sessionId;
+    lessonSaveInFlight = { sessionId: saveSessionId, target };
+    savedLessonKeys.add(suggestion.evidenceKey);
+    seenLessonKeys.add(suggestion.evidenceKey);
+    closeHandoffPopover();
+    stickyBottom = true;
+    showScrollBtn = false;
+    pinStreamToBottom();
+    render();
+
+    void (async () => {
+      if (isActiveRun) {
+        if (controller.enqueueFollowUp) {
+          await controller.enqueueFollowUp(prompt);
+          showToast(`已将「保存到${targetLabel}」加入发送队列，当前任务完成后自动执行。`);
+        } else {
+          await controller.enqueueSteering(prompt);
+          showToast(`已将「保存到${targetLabel}」加入运行中纠偏队列。`);
+        }
+      } else if (canContinueExisting && controller.continueTask) {
+        await controller.continueTask(prompt);
+        showToast(`已发送「保存到${targetLabel}」指令。`);
+      } else {
+        await controller.startTask(prompt);
+        showToast(`已发送「保存到${targetLabel}」指令。`);
+      }
+      markComposerIntroPlaceholderUsed(isActiveRun);
+    })()
+      .catch((err) => {
+        savedLessonKeys.delete(suggestion.evidenceKey);
+        showToast(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (lessonSaveInFlight?.sessionId === saveSessionId) {
+          lessonSaveInFlight = null;
+        }
+        render();
+      });
+  }
+
   function renderHandoffPopover(anchorBtn: HTMLButtonElement): void {
     if (handoffPopoverEl) {
       handoffPopoverEl.remove();
@@ -2615,28 +3021,35 @@ export function mountWorkbenchApp(
     }
     const activeCp = state?.checkpoint ?? null;
     if (!handoffPopoverOpen || !anchorBtn.isConnected || !activeCp) return;
-    const deg = isSessionDegraded(activeCp);
-    if (!deg.degraded) {
+    const { deg, showHandoff, lesson, showLesson } = resolveLampSuggestions(activeCp);
+    if (!showHandoff && !showLesson) {
       closeHandoffPopover();
       return;
     }
 
-    const ttftPart = deg.avgTtftMs ? ` · 平均首字延迟 ${(deg.avgTtftMs / 1000).toFixed(1)}s` : '';
+    const activeMode: PermissionMode = optimisticMode ?? state?.preferences.mode ?? 'edit';
+    const popoverTitle =
+      showLesson && showHandoff
+        ? '会话优化与经验沉淀'
+        : showLesson
+          ? '经验沉淀提示'
+          : '会话优化建议';
+
     const pop = el('div', 'wb-handoff-popover') as HTMLDivElement;
     pop.dataset.testid = 'wb-handoff-popover';
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', '新会话接续优化建议');
+    pop.setAttribute('aria-label', popoverTitle);
 
     const head = el('div', 'wb-handoff-popover-head');
     const titleWrap = el('div', 'wb-handoff-popover-title-wrap');
     const titleIcon = el('span', 'wb-handoff-popover-badge');
     titleIcon.appendChild(createWorkbenchIcon('lightbulb', 'wb-svg-icon'));
-    titleWrap.append(titleIcon, el('span', 'wb-handoff-popover-title', '会话优化建议'));
+    titleWrap.append(titleIcon, el('span', 'wb-handoff-popover-title', popoverTitle));
 
     const closeBtn = el('button', 'wb-handoff-popover-close') as HTMLButtonElement;
     closeBtn.type = 'button';
     closeBtn.dataset.testid = 'wb-handoff-popover-close';
-    closeBtn.setAttribute('aria-label', '关闭会话优化提示');
+    closeBtn.setAttribute('aria-label', '关闭提示弹窗');
     closeBtn.appendChild(createWorkbenchIcon('x', 'wb-svg-icon'));
     closeBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2644,55 +3057,165 @@ export function mountWorkbenchApp(
       render();
     });
     head.append(titleWrap, closeBtn);
+    pop.appendChild(head);
 
-    const summary = el(
-      'div',
-      'wb-handoff-popover-summary',
-      `会话较长（${deg.reason}${ttftPart}）· 建议新会话接续以保持响应速度`,
-    );
-    const desc = el(
-      'div',
-      'wb-handoff-popover-desc',
-      '将自动打包原任务目标、当前进度摘要与已修改文件列表，在干净的新会话中无缝续跑。',
-    );
+    if (showLesson) {
+      const lessonSec = el('div', 'wb-lesson-popover-section');
+      lessonSec.dataset.testid = 'wb-lesson-suggestion-section';
+      if (showHandoff) {
+        lessonSec.appendChild(el('div', 'wb-popover-section-kicker', '可存储经验'));
+      }
+      const lessonSummary = el(
+        'div',
+        'wb-handoff-popover-summary',
+        '这次对话中存在可存储的经验，是否保存到本项目 AGENTS.md 或用户经验库？',
+      );
+      const lessonDesc = el(
+        'div',
+        'wb-handoff-popover-desc',
+        `${lesson.detailText}项目专属目录/脚本规范建议保存到本项目 AGENTS.md；跨项目通用排错经验建议存入用户经验库（~/.gcb/lessons）。`,
+      );
+      lessonSec.append(lessonSummary, lessonDesc);
 
-    const actions = el('div', 'wb-handoff-popover-actions');
-    const handoffBtn = el(
-      'button',
-      'wb-btn wb-btn-primary wb-handoff-popover-cta',
-      handoffInFlight ? '正在开启新会话接续...' : '开启新会话接续 (Checkpoint Handoff)',
-    ) as HTMLButtonElement;
-    handoffBtn.type = 'button';
-    handoffBtn.disabled = handoffInFlight;
-    handoffBtn.dataset.testid = 'wb-btn-checkpoint-handoff';
-    handoffBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (handoffInFlight) return;
-      const latestCp = state?.checkpoint;
-      if (!latestCp) return;
-      handoffInFlight = true;
-      const prompt = buildCheckpointHandoffPrompt(latestCp);
-      closeHandoffPopover();
-      handoffClickedInCurrentRun = false;
-      render();
-      void (async () => {
-        if (controller.resetSession) {
-          await controller.resetSession({ forceInPlace: true });
+      if (activeMode === 'ask') {
+        const askNote = el(
+          'div',
+          'wb-lesson-popover-mode-note',
+          '当前为 Ask 只读模式，请先切换为 Edit 或 Agent 模式后再保存。',
+        );
+        askNote.dataset.testid = 'wb-lesson-ask-mode-note';
+        lessonSec.appendChild(askNote);
+      }
+
+      const activeLessonSaveTarget =
+        lessonSaveInFlight?.sessionId === activeCp.sessionId ? lessonSaveInFlight.target : null;
+      const lessonActions = el('div', 'wb-lesson-popover-actions');
+      const saveProjectBtn = el(
+        'button',
+        'wb-btn wb-lesson-popover-btn',
+        activeLessonSaveTarget === 'project_agents' ? '正在发送...' : '保存到本项目 AGENTS.md',
+      ) as HTMLButtonElement;
+      saveProjectBtn.type = 'button';
+      saveProjectBtn.dataset.testid = 'wb-btn-save-project-agents';
+      saveProjectBtn.disabled = activeMode === 'ask' || activeLessonSaveTarget !== null;
+      saveProjectBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dispatchLessonSave('project_agents', lesson);
+      });
+
+      const saveGlobalBtn = el(
+        'button',
+        'wb-btn wb-btn-primary wb-lesson-popover-btn',
+        activeLessonSaveTarget === 'global_lessons' ? '正在发送...' : '保存到用户经验库',
+      ) as HTMLButtonElement;
+      saveGlobalBtn.type = 'button';
+      saveGlobalBtn.dataset.testid = 'wb-btn-save-global-lesson';
+      saveGlobalBtn.disabled = activeMode === 'ask' || activeLessonSaveTarget !== null;
+      saveGlobalBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dispatchLessonSave('global_lessons', lesson);
+      });
+
+      lessonActions.append(saveProjectBtn, saveGlobalBtn);
+      lessonSec.appendChild(lessonActions);
+
+      const lessonFoot = el('div', 'wb-lesson-popover-foot');
+      const dismissBtn = el(
+        'button',
+        'wb-lesson-dismiss-btn',
+        '暂不保存',
+      ) as HTMLButtonElement;
+      dismissBtn.type = 'button';
+      dismissBtn.dataset.testid = 'wb-btn-dismiss-lesson-hint';
+      dismissBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dismissedLessonKeys.add(lesson.evidenceKey);
+        seenLessonKeys.add(lesson.evidenceKey);
+        if (!showHandoff) {
+          closeHandoffPopover();
         }
-        await controller.startTask(prompt);
-      })()
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)))
-        .finally(() => {
-          handoffInFlight = false;
-          render();
-        });
-    });
-    actions.appendChild(handoffBtn);
+        render();
+      });
+      lessonFoot.appendChild(dismissBtn);
+      lessonSec.appendChild(lessonFoot);
+      pop.appendChild(lessonSec);
+    }
 
-    pop.append(head, summary, desc, actions);
+    if (showLesson && showHandoff) {
+      pop.appendChild(el('div', 'wb-handoff-popover-divider'));
+    }
+
+    if (showHandoff && deg) {
+      const handoffSec = el('div', 'wb-handoff-popover-section');
+      handoffSec.dataset.testid = 'wb-handoff-section';
+      if (showLesson) {
+        handoffSec.appendChild(el('div', 'wb-popover-section-kicker', '新会话接续'));
+      }
+      const ttftPart = deg.avgTtftMs ? ` · 平均首字延迟 ${(deg.avgTtftMs / 1000).toFixed(1)}s` : '';
+      const summary = el(
+        'div',
+        'wb-handoff-popover-summary',
+        `会话较长（${deg.reason}${ttftPart}）· 建议新会话接续以保持响应速度`,
+      );
+      const desc = el(
+        'div',
+        'wb-handoff-popover-desc',
+        '将自动打包原任务目标、当前进度摘要与已修改文件列表，在干净的新会话中无缝续跑。',
+      );
+
+      const actions = el('div', 'wb-handoff-popover-actions');
+      const handoffBtn = el(
+        'button',
+        'wb-btn wb-btn-primary wb-handoff-popover-cta',
+        handoffInFlight ? '正在开启新会话接续...' : '开启新会话接续 (Checkpoint Handoff)',
+      ) as HTMLButtonElement;
+      handoffBtn.type = 'button';
+      handoffBtn.disabled = handoffInFlight;
+      handoffBtn.dataset.testid = 'wb-btn-checkpoint-handoff';
+      handoffBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (handoffInFlight) return;
+        const latestCp = state?.checkpoint;
+        if (!latestCp) return;
+        handoffInFlight = true;
+        const prompt = buildCheckpointHandoffPrompt(latestCp);
+        closeHandoffPopover();
+        handoffClickedInCurrentRun = false;
+        render();
+        void (async () => {
+          if (controller.resetSession) {
+            await controller.resetSession({ forceInPlace: true });
+          }
+          await controller.startTask(prompt);
+        })()
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err)))
+          .finally(() => {
+            handoffInFlight = false;
+            render();
+          });
+      });
+      actions.appendChild(handoffBtn);
+      handoffSec.append(summary, desc, actions);
+      pop.appendChild(handoffSec);
+    }
+
     document.body.appendChild(pop);
     handoffPopoverEl = pop;
-    lastHandoffPopoverSig = `${activeCp.sessionId}|${activeCp.round}|${deg.injectedKiB}|${deg.avgTtftMs ?? ''}|${handoffInFlight}`;
+    const popoverLessonSaveTarget =
+      lessonSaveInFlight?.sessionId === activeCp.sessionId ? lessonSaveInFlight.target : '';
+    lastHandoffPopoverSig = [
+      activeCp.sessionId,
+      activeCp.round,
+      showHandoff ? 1 : 0,
+      deg?.injectedKiB ?? 0,
+      deg?.avgTtftMs ?? '',
+      handoffInFlight ? 1 : 0,
+      showLesson ? 1 : 0,
+      lesson.evidenceKey,
+      lesson.recovered ? 1 : 0,
+      popoverLessonSaveTarget,
+      activeMode,
+    ].join('|');
     anchorBtn.setAttribute('aria-expanded', 'true');
     anchorBtn.classList.add('open');
     delete anchorBtn.dataset.tip;
@@ -2990,11 +3513,18 @@ export function mountWorkbenchApp(
         closeSidebarMenu();
       }
     }
+    if (
+      pinnedPromptExpanded &&
+      !(persistentPinnedPromptCardEl && target && persistentPinnedPromptCardEl.contains(target))
+    ) {
+      setPinnedPromptExpanded(false);
+    }
   };
 
   const onDocPopoverKeyDown = (e: KeyboardEvent) => {
     if (wasConnected && !root.isConnected) {
       clearLeftOverlayEntering();
+      clearPinnedJumpHighlight();
       closeModePopover();
       closeApprovalPopover();
       closeHandoffPopover();
@@ -3016,12 +3546,14 @@ export function mountWorkbenchApp(
         approvalMenuOpen ||
         handoffPopoverOpen ||
         openQueueMenuId !== null ||
-        openSidebarMenu !== null;
+        openSidebarMenu !== null ||
+        pinnedPromptExpanded;
       if (modeMenuOpen) closeModePopover();
       if (approvalMenuOpen) closeApprovalPopover();
       if (handoffPopoverOpen) closeHandoffPopover();
       if (openQueueMenuId !== null) closeQueueMoreMenu();
       if (openSidebarMenu !== null) closeSidebarMenu();
+      if (pinnedPromptExpanded) setPinnedPromptExpanded(false);
       if (hadHandoff) {
         render();
       } else if (!hadPopover && leftOverlayOpen) {
@@ -3069,6 +3601,7 @@ export function mountWorkbenchApp(
   const onWindowResize = () => {
     if (wasConnected && !root.isConnected) {
       clearLeftOverlayEntering();
+      clearPinnedJumpHighlight();
       finishPaneResize();
       closeModePopover();
       closeApprovalPopover();
@@ -3122,6 +3655,14 @@ export function mountWorkbenchApp(
         leftOverlayOpen = false;
       }
       render();
+    }
+    scheduleSyncPinnedPrompt();
+    if (
+      persistentPinnedPromptRailEl &&
+      !persistentPinnedPromptRailEl.hidden &&
+      !pinnedPromptExpanded
+    ) {
+      schedulePinnedPromptOverflowCheck();
     }
   };
   window.addEventListener('resize', onWindowResize);
@@ -5130,6 +5671,7 @@ export function mountWorkbenchApp(
     let stream = persistentStreamEl;
     let streamInner = persistentStreamInnerEl;
     let scrollBtn = persistentScrollBtnEl;
+    let pinnedPromptRail = persistentPinnedPromptRailEl;
     let handoffLampRail = persistentHandoffLampRailEl;
     let handoffLampBtn = persistentHandoffLampBtnEl;
     let compWrap = persistentComposerWrapEl;
@@ -5149,6 +5691,7 @@ export function mountWorkbenchApp(
       !stream ||
       !streamInner ||
       !scrollBtn ||
+      !pinnedPromptRail ||
       !handoffLampRail ||
       !handoffLampBtn ||
       !compWrap ||
@@ -5199,7 +5742,10 @@ export function mountWorkbenchApp(
       stream.addEventListener(
         'scroll',
         () => {
-          if (isProgrammaticStreamScroll) return;
+          if (isProgrammaticStreamScroll) {
+            syncPinnedPrompt();
+            return;
+          }
           if (!boundStream.classList.contains('is-scrolling')) {
             boundStream.classList.add('is-scrolling');
           }
@@ -5233,6 +5779,7 @@ export function mountWorkbenchApp(
             showScrollBtn = shouldShow;
             boundScrollBtn.hidden = !showScrollBtn;
           }
+          syncPinnedPrompt();
         },
         { passive: true },
       );
@@ -5241,10 +5788,103 @@ export function mountWorkbenchApp(
         () => {
           if (stickyBottom && activeStreamEl === boundStream) {
             pinStreamToBottom(boundStream, boundScrollBtn);
+          } else {
+            scheduleSyncPinnedPrompt();
           }
         },
         true,
       );
+
+      pinnedPromptRail = el('div', 'wb-pinned-prompt-rail');
+      pinnedPromptRail.dataset.testid = 'wb-pinned-prompt-rail';
+      pinnedPromptRail.hidden = true;
+      const pinnedPromptShell = el('div', 'wb-pinned-prompt-shell');
+      const pinnedPromptCard = el('div', 'wb-pinned-prompt-card');
+      pinnedPromptCard.dataset.testid = 'wb-pinned-prompt';
+      pinnedPromptCard.setAttribute('role', 'region');
+      pinnedPromptCard.setAttribute('aria-label', '当前对话提问');
+
+      const pinnedPromptRow = el('div', 'wb-pinned-prompt-row');
+      const pinnedPromptMainBtn = el('button', 'wb-pinned-prompt-main') as HTMLButtonElement;
+      pinnedPromptMainBtn.type = 'button';
+      pinnedPromptMainBtn.dataset.testid = 'wb-pinned-prompt-main';
+      pinnedPromptMainBtn.title = '点击回到该提问位置';
+
+      const pinnedPromptBadge = el('span', 'wb-pinned-prompt-badge');
+      pinnedPromptBadge.dataset.testid = 'wb-pinned-prompt-badge';
+      const pinnedBadgeIcon = createWorkbenchIcon('pin', 'wb-svg-icon wb-pinned-prompt-pin-icon');
+      const pinnedBadgeText = el('span', 'wb-pinned-prompt-badge-text', '提问');
+      pinnedPromptBadge.append(pinnedBadgeIcon, pinnedBadgeText);
+
+      const pinnedPromptText = el('span', 'wb-pinned-prompt-text');
+      pinnedPromptText.dataset.testid = 'wb-pinned-prompt-text';
+
+      const pinnedPromptExpandedLabel = el('span', 'wb-pinned-prompt-expanded-label', '完整提问');
+      pinnedPromptExpandedLabel.hidden = true;
+
+      const pinnedPromptAttach = el('span', 'wb-pinned-prompt-attach');
+      pinnedPromptAttach.dataset.testid = 'wb-pinned-prompt-attach';
+      pinnedPromptAttach.hidden = true;
+
+      pinnedPromptMainBtn.append(
+        pinnedPromptBadge,
+        pinnedPromptText,
+        pinnedPromptExpandedLabel,
+        pinnedPromptAttach,
+      );
+      pinnedPromptMainBtn.addEventListener('click', () => {
+        if (pinnedPromptExpandable) {
+          setPinnedPromptExpanded(!pinnedPromptExpanded);
+        } else {
+          jumpToPinnedPrompt();
+        }
+      });
+
+      const pinnedPromptActions = el('div', 'wb-pinned-prompt-actions');
+      const pinnedPromptExpandBtn = el(
+        'button',
+        'wb-pinned-prompt-btn wb-pinned-prompt-expand-btn',
+      ) as HTMLButtonElement;
+      pinnedPromptExpandBtn.type = 'button';
+      pinnedPromptExpandBtn.dataset.testid = 'wb-pinned-prompt-expand';
+      pinnedPromptExpandBtn.hidden = true;
+      pinnedPromptExpandBtn.title = '展开完整提问';
+      pinnedPromptExpandBtn.setAttribute('aria-label', '展开完整提问');
+      pinnedPromptExpandBtn.setAttribute('aria-expanded', 'false');
+      const pinnedExpandChevron = createWorkbenchIcon(
+        'chevron-down',
+        'wb-svg-icon wb-pinned-prompt-chevron',
+      );
+      pinnedPromptExpandBtn.appendChild(pinnedExpandChevron);
+      pinnedPromptExpandBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setPinnedPromptExpanded(!pinnedPromptExpanded);
+      });
+
+      const pinnedPromptJumpBtn = el(
+        'button',
+        'wb-pinned-prompt-btn wb-pinned-prompt-jump-btn',
+      ) as HTMLButtonElement;
+      pinnedPromptJumpBtn.type = 'button';
+      pinnedPromptJumpBtn.dataset.testid = 'wb-pinned-prompt-jump';
+      pinnedPromptJumpBtn.title = '回到该提问位置';
+      pinnedPromptJumpBtn.setAttribute('aria-label', '回到该提问位置');
+      pinnedPromptJumpBtn.appendChild(createWorkbenchIcon('arrow-up', 'wb-svg-icon'));
+      pinnedPromptJumpBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        jumpToPinnedPrompt();
+      });
+
+      pinnedPromptActions.append(pinnedPromptExpandBtn, pinnedPromptJumpBtn);
+      pinnedPromptRow.append(pinnedPromptMainBtn, pinnedPromptActions);
+
+      const pinnedPromptBody = el('div', 'wb-pinned-prompt-body md-body');
+      pinnedPromptBody.dataset.testid = 'wb-pinned-prompt-body';
+      pinnedPromptBody.hidden = true;
+
+      pinnedPromptCard.append(pinnedPromptRow, pinnedPromptBody);
+      pinnedPromptShell.appendChild(pinnedPromptCard);
+      pinnedPromptRail.appendChild(pinnedPromptShell);
 
       handoffLampRail = el('div', 'wb-handoff-lamp-rail');
       handoffLampRail.dataset.testid = 'wb-handoff-lamp-rail';
@@ -5263,7 +5903,12 @@ export function mountWorkbenchApp(
       handoffLampBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         hideTip();
-        handoffClickedInCurrentRun = true;
+        if (state?.checkpoint && isSessionDegraded(state.checkpoint).degraded) {
+          handoffClickedInCurrentRun = true;
+        }
+        if (latestActiveLessonSuggestion?.evidenceKey) {
+          seenLessonKeys.add(latestActiveLessonSuggestion.evidenceKey);
+        }
         if (handoffPopoverOpen && handoffPopoverEl) {
           closeHandoffPopover();
         } else {
@@ -5279,7 +5924,7 @@ export function mountWorkbenchApp(
       handoffLampInner.appendChild(handoffLampBtn);
       handoffLampRail.appendChild(handoffLampInner);
 
-      streamWrap.append(stream, scrollBtn, handoffLampRail);
+      streamWrap.append(pinnedPromptRail, stream, scrollBtn, handoffLampRail);
       compWrap = el('div', 'wb-composer-wrap');
       centerPane.append(topbar, streamWrap, compWrap);
 
@@ -5308,6 +5953,24 @@ export function mountWorkbenchApp(
       persistentStreamEl = stream;
       persistentStreamInnerEl = streamInner;
       persistentScrollBtnEl = scrollBtn;
+      persistentPinnedPromptRailEl = pinnedPromptRail;
+      persistentPinnedPromptCardEl = pinnedPromptCard;
+      persistentPinnedPromptMainBtnEl = pinnedPromptMainBtn;
+      persistentPinnedPromptBadgeTextEl = pinnedBadgeText;
+      persistentPinnedPromptTextEl = pinnedPromptText;
+      persistentPinnedPromptExpandedLabelEl = pinnedPromptExpandedLabel;
+      persistentPinnedPromptAttachEl = pinnedPromptAttach;
+      persistentPinnedPromptExpandBtnEl = pinnedPromptExpandBtn;
+      persistentPinnedPromptExpandChevronEl = pinnedExpandChevron;
+      persistentPinnedPromptBodyEl = pinnedPromptBody;
+      pinnedPromptKey = null;
+      pinnedPromptRawText = '';
+      pinnedPromptLastSig = null;
+      pinnedPromptLastPushPx = null;
+      pinnedPromptExpanded = false;
+      pinnedPromptBodyRenderedSig = null;
+      pinnedPromptExpandable = false;
+      pinnedPromptTargetEl = null;
       persistentHandoffLampRailEl = handoffLampRail;
       persistentHandoffLampBtnEl = handoffLampBtn;
       persistentComposerWrapEl = compWrap;
@@ -5338,6 +6001,15 @@ export function mountWorkbenchApp(
         streamResizeObserver = new ResizeObserver(() => {
           if (stickyBottom && activeStreamEl === boundStream) {
             pinStreamToBottom(boundStream, boundScrollBtn);
+          } else {
+            scheduleSyncPinnedPrompt();
+          }
+          if (
+            persistentPinnedPromptRailEl &&
+            !persistentPinnedPromptRailEl.hidden &&
+            !pinnedPromptExpanded
+          ) {
+            schedulePinnedPromptOverflowCheck();
           }
         });
         streamResizeObserver.observe(boundStream);
@@ -5347,6 +6019,8 @@ export function mountWorkbenchApp(
         streamMutationObserver = new MutationObserver(() => {
           if (stickyBottom && activeStreamEl === boundStream) {
             pinStreamToBottom(boundStream, boundScrollBtn);
+          } else {
+            scheduleSyncPinnedPrompt();
           }
         });
         streamMutationObserver.observe(boundStreamInner, { childList: true, subtree: true });
@@ -5358,6 +6032,7 @@ export function mountWorkbenchApp(
       streamNodeCache.clear();
       streamInner.replaceChildren();
       scrollBtn.hidden = true;
+      hidePinnedPrompt();
       syncStickyBottomClass(stream);
       pendingFleetJump = null;
       activeFleetJumpLanding = null;
@@ -6654,6 +7329,7 @@ export function mountWorkbenchApp(
     );
     const messages = cp?.messages ?? [];
     if (messages.length === 0 && !cp?.streamingText && !cp?.streamingThought && !cp?.streamingInFence) {
+      streamInner.dataset.promptTurnTotal = '0';
       streamDescriptors.push({
         key: '__empty_hero__',
         sig: 'empty-hero-v1',
@@ -6734,10 +7410,17 @@ export function mountWorkbenchApp(
         return matched.length > 1 ? matched.sort().join('\u001f') : (matched[0] ?? '');
       };
 
-      const renderUserMessageBlock = (msg: ChatMessage, extraClass?: string): HTMLElement => {
+      const renderUserMessageBlock = (
+        msg: ChatMessage,
+        extraClass?: string,
+        isTurnPrompt = false,
+      ): HTMLElement => {
         const wrap = el('div', `wb-msg wb-msg-user ${extraClass ?? ''}`.trim());
         wrap.dataset.msgId = msg.id;
         wrap.dataset.msgRound = String(msg.round);
+        if (isTurnPrompt) {
+          wrap.dataset.turnPrompt = '1';
+        }
         if (msg.domMessageKey) {
           wrap.dataset.domMessageKey = msg.domMessageKey;
         }
@@ -6937,8 +7620,15 @@ export function mountWorkbenchApp(
       };
 
       const segments = groupChatTimelineSegments(messages);
+      let promptTurnTotal = 0;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (segments[i]!.userMessage) promptTurnTotal += 1;
+      }
+      streamInner.dataset.promptTurnTotal = String(promptTurnTotal);
+      let promptTurnCursor = 0;
       for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
         const seg = segments[sIdx]!;
+        const segPromptTurnIndex = seg.userMessage ? (promptTurnCursor += 1) : 0;
         const isLastSegment = sIdx === segments.length - 1;
         const turnKey = uniqueKey(`turn:${seg.key}`);
 
@@ -6955,6 +7645,7 @@ export function mountWorkbenchApp(
           const completedSigParts: string[] = [
             'done',
             seg.key,
+            String(segPromptTurnIndex),
             msgPlatformShort,
             isLastSegment && isRunInFlight ? '1' : '0',
             seg.userMessage
@@ -6990,9 +7681,13 @@ export function mountWorkbenchApp(
             build: () => {
               const turnEl = el('section', 'wb-turn wb-turn-completed');
               turnEl.dataset.testid = 'wb-turn';
+              turnEl.dataset.turnKey = seg.key;
+              if (segPromptTurnIndex > 0) {
+                turnEl.dataset.promptTurnIndex = String(segPromptTurnIndex);
+              }
 
               if (seg.userMessage) {
-                turnEl.appendChild(renderUserMessageBlock(seg.userMessage));
+                turnEl.appendChild(renderUserMessageBlock(seg.userMessage, undefined, true));
               }
 
               // Codex rule: render borderless `Worked for ... >` disclosure ONLY when intermediate work exists.
@@ -7213,7 +7908,7 @@ export function mountWorkbenchApp(
             activeChildDescriptors.push({
               key: uniqueKey(`user:${uMsg.id}`, seenActiveKeys),
               sig: `${hashChatMessage(uMsg)}:${getUserMsgExpansionBits(uMsg)}`,
-              build: () => renderUserMessageBlock(uMsg),
+              build: () => renderUserMessageBlock(uMsg, undefined, true),
             });
           }
 
@@ -7276,9 +7971,18 @@ export function mountWorkbenchApp(
             build: () => {
               const turnEl = el('section', 'wb-turn wb-turn-active');
               turnEl.dataset.testid = 'wb-turn';
+              turnEl.dataset.turnKey = seg.key;
+              if (segPromptTurnIndex > 0) {
+                turnEl.dataset.promptTurnIndex = String(segPromptTurnIndex);
+              }
               return turnEl;
             },
             patchInPlace: (entry) => {
+              if (segPromptTurnIndex > 0) {
+                entry.el.dataset.promptTurnIndex = String(segPromptTurnIndex);
+              } else {
+                delete entry.el.dataset.promptTurnIndex;
+              }
               if (!entry.childCache) entry.childCache = new Map<string, KeyedNodeEntry>();
               return reconcileKeyedChildren(entry.el, activeChildDescriptors, entry.childCache);
             },
@@ -8325,8 +9029,8 @@ export function mountWorkbenchApp(
       });
     }
 
-    // V6 P2.3: Non-intrusive animated lightbulb hint docked above composer right side.
-    // Clicking opens the Checkpoint Handoff popover; if never clicked, disappears once task finishes.
+    // V6 P2.3 + Global Lessons: Non-intrusive animated lightbulb hint docked above composer right side.
+    // Surfaces storable lesson prompts (project AGENTS.md / user global lessons) and/or long-session Checkpoint Handoff.
     const handoffSessionId = cp?.sessionId ?? null;
     const isTaskInProgressForHandoff = Boolean(
       cp &&
@@ -8345,18 +9049,30 @@ export function mountWorkbenchApp(
     }
     lastHandoffTaskWasActive = isTaskInProgressForHandoff;
 
-    const handoffDeg = cp && !viewingSubagent ? isSessionDegraded(cp) : null;
-    const showHandoffLamp = Boolean(
-      cp &&
-        handoffDeg?.degraded &&
-        (isTaskInProgressForHandoff || handoffClickedInCurrentRun),
-    );
+    const lampState = cp && !viewingSubagent ? resolveLampSuggestions(cp) : null;
+    const showHandoffSection = Boolean(lampState?.showHandoff);
+    const showLessonSection = Boolean(lampState?.showLesson);
+    latestActiveLessonSuggestion = showLessonSection && lampState ? lampState.lesson : null;
+    const showHandoffLamp = Boolean(cp && !viewingSubagent && (showHandoffSection || showLessonSection));
     handoffLampRail.hidden = !showHandoffLamp;
-    if (showHandoffLamp && cp && handoffDeg) {
-      const ttftPart = handoffDeg.avgTtftMs
+    if (showHandoffLamp && cp && lampState) {
+      const handoffDeg = lampState.deg;
+      const ttftPart = handoffDeg?.avgTtftMs
         ? ` · 平均首字延迟 ${(handoffDeg.avgTtftMs / 1000).toFixed(1)}s`
         : '';
-      const lampTip = `会话较长（${handoffDeg.reason}${ttftPart}）· 点击查看新会话接续优化建议`;
+      const lampTip =
+        showLessonSection && showHandoffSection && handoffDeg
+          ? `这次对话中存在可存储的经验 · 且会话较长（${handoffDeg.reason}${ttftPart}），点击查看建议`
+          : showLessonSection
+            ? `这次对话中存在可存储的经验（${lampState.lesson.detailText.replace(/。$/, '')}）· 点击选择保存到本项目 AGENTS.md 或用户经验库`
+            : `会话较长（${handoffDeg?.reason ?? ''}${ttftPart}）· 点击查看新会话接续优化建议`;
+      const lampAriaLabel =
+        showLessonSection && showHandoffSection
+          ? '会话优化与经验沉淀建议'
+          : showLessonSection
+            ? '可存储经验提示'
+            : '会话接续优化建议';
+      handoffLampBtn.setAttribute('aria-label', lampAriaLabel);
       handoffLampBtn.dataset.handoffTip = lampTip;
       if (handoffPopoverOpen) {
         delete handoffLampBtn.dataset.tip;
@@ -8364,13 +9080,29 @@ export function mountWorkbenchApp(
         handoffLampBtn.dataset.tip = lampTip;
       }
       handoffLampBtn.classList.toggle('open', handoffPopoverOpen);
-      handoffLampBtn.classList.toggle(
-        'is-pulsing',
-        !handoffPopoverOpen && isTaskInProgressForHandoff,
-      );
+      const shouldPulseLamp =
+        !handoffPopoverOpen &&
+        ((showHandoffSection && isTaskInProgressForHandoff) ||
+          (showLessonSection && !seenLessonKeys.has(lampState.lesson.evidenceKey)));
+      handoffLampBtn.classList.toggle('is-pulsing', shouldPulseLamp);
       handoffLampBtn.setAttribute('aria-expanded', String(handoffPopoverOpen));
 
-      const nextPopoverSig = `${cp.sessionId}|${cp.round}|${handoffDeg.injectedKiB}|${handoffDeg.avgTtftMs ?? ''}|${handoffInFlight}`;
+      const activeLampMode: PermissionMode = optimisticMode ?? state?.preferences.mode ?? 'edit';
+      const activeLampLessonSave =
+        lessonSaveInFlight?.sessionId === cp.sessionId ? lessonSaveInFlight.target : '';
+      const nextPopoverSig = [
+        cp.sessionId,
+        cp.round,
+        showHandoffSection ? 1 : 0,
+        handoffDeg?.injectedKiB ?? 0,
+        handoffDeg?.avgTtftMs ?? '',
+        handoffInFlight ? 1 : 0,
+        showLessonSection ? 1 : 0,
+        lampState.lesson.evidenceKey,
+        lampState.lesson.recovered ? 1 : 0,
+        activeLampLessonSave,
+        activeLampMode,
+      ].join('|');
       if (
         handoffPopoverOpen &&
         (!handoffPopoverEl || !handoffPopoverEl.isConnected || nextPopoverSig !== lastHandoffPopoverSig)
@@ -8906,6 +9638,10 @@ export function mountWorkbenchApp(
             tab: 'progress',
             followUpBehavior,
             currentApprovalPolicy,
+            bootstrapIncludeLessonDisciplineRule:
+              state?.preferences.bootstrapIncludeLessonDisciplineRule !== false,
+            bootstrapIncludeGlobalLessons:
+              state?.preferences.bootstrapIncludeGlobalLessons !== false,
             outFilter,
             feedback: feedback ? [feedback.activityLine, feedback.nextActionHint] : null,
             compactionText,
@@ -9061,6 +9797,77 @@ export function mountWorkbenchApp(
           policyRow.append(policyInfo, policySeg);
           composerPrefCard.appendChild(policyRow);
           nextBodyTarget.appendChild(composerPrefCard);
+
+          // Agent Lessons & Protocol Discipline Rule Card
+          const lessonPrefCard = el('div', 'wb-fleet-card');
+          lessonPrefCard.dataset.testid = 'wb-lessons-settings-card';
+          lessonPrefCard.appendChild(el('strong', undefined, '经验沉淀与协议提示词规则'));
+
+          const lessonRuleEnabled =
+            state?.preferences.bootstrapIncludeLessonDisciplineRule !== false;
+          const globalLessonsPreloadEnabled =
+            state?.preferences.bootstrapIncludeGlobalLessons !== false;
+
+          const lessonRuleLabel = el('label', 'wb-subagent-row-title-wrap');
+          lessonRuleLabel.style.cursor = 'pointer';
+          const lessonRuleChk = document.createElement('input');
+          lessonRuleChk.type = 'checkbox';
+          lessonRuleChk.dataset.testid = 'wb-toggle-lesson-discipline';
+          lessonRuleChk.checked = lessonRuleEnabled;
+          lessonRuleChk.addEventListener('change', () => {
+            void controller
+              .updatePreferences({ bootstrapIncludeLessonDisciplineRule: lessonRuleChk.checked })
+              .then(() =>
+                showToast(
+                  lessonRuleChk.checked
+                    ? '已开启协议提示词常驻经验沉淀规则（新会话生效）。'
+                    : '已关闭协议提示词常驻经验沉淀规则。',
+                ),
+              )
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          lessonRuleLabel.append(
+            lessonRuleChk,
+            el(
+              'span',
+              undefined,
+              '在协议提示词中常驻经验沉淀规则（同类报错或排错恢复后主动记录 lesson_record / AGENTS.md）',
+            ),
+          );
+          lessonPrefCard.appendChild(lessonRuleLabel);
+
+          const globalLessonsLabel = el('label', 'wb-subagent-row-title-wrap');
+          globalLessonsLabel.style.cursor = 'pointer';
+          const globalLessonsChk = document.createElement('input');
+          globalLessonsChk.type = 'checkbox';
+          globalLessonsChk.dataset.testid = 'wb-toggle-global-lessons';
+          globalLessonsChk.checked = globalLessonsPreloadEnabled;
+          globalLessonsChk.addEventListener('change', () => {
+            void controller
+              .updatePreferences({ bootstrapIncludeGlobalLessons: globalLessonsChk.checked })
+              .then(() =>
+                showToast(
+                  globalLessonsChk.checked
+                    ? '已开启首轮预载全局经验库索引（~/.gcb/lessons/AGENTS.md）。'
+                    : '已关闭首轮预载全局经验库索引。',
+                ),
+              )
+              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          });
+          globalLessonsLabel.append(
+            globalLessonsChk,
+            el('span', undefined, '首轮自动预载用户全局经验库索引（~/.gcb/lessons/AGENTS.md，≤ 4 KiB）'),
+          );
+          lessonPrefCard.appendChild(globalLessonsLabel);
+
+          lessonPrefCard.appendChild(
+            el(
+              'div',
+              'wb-muted',
+              '开启常驻规则后，即使 ~/.gcb/lessons/ 尚未初始化，新会话首轮也会固定提醒模型沉淀排错经验。',
+            ),
+          );
+          nextBodyTarget.appendChild(lessonPrefCard);
 
           // V5 Output Compaction & RTK Governance Card
           const filterCard = el('div', 'wb-fleet-card');
@@ -9368,6 +10175,7 @@ export function mountWorkbenchApp(
         schedulePinStreamToBottom(stream, scrollBtn);
       }
     }
+    syncPinnedPrompt();
 
     // Restore active input focus & cursor ONLY if its pane actually rebuilt and detached it
     if (activeTestId && (!activeEl || !activeEl.isConnected)) {

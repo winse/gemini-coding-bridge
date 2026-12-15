@@ -389,6 +389,7 @@ export type SidePanelActionPayload =
         bootstrapIncludeGitStatus?: boolean;
         bootstrapIncludeProjectInstructions?: boolean;
         bootstrapIncludeGlobalLessons?: boolean;
+        bootstrapIncludeLessonDisciplineRule?: boolean;
         bootstrapIncludeMcpTools?: boolean;
       };
     }

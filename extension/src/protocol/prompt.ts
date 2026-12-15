@@ -25,6 +25,7 @@ export interface PromptContext {
     includeGitStatus?: boolean;
     includeProjectInstructions?: boolean;
     includeGlobalLessons?: boolean;
+    includeLessonDisciplineRule?: boolean;
     includeMcpTools?: boolean;
   };
 }
@@ -179,6 +180,7 @@ function formatWorkspaceBootstrapSection(
 
 export function buildInitialTaskPrompt(ctx: PromptContext): string {
   const effectiveBootstrapOpts = ctx.bootstrapOptions ?? getActiveRoundOneBootstrapOptions();
+  const incLessonDisciplineRule = effectiveBootstrapOpts.includeLessonDisciplineRule !== false;
   const isReadOnlyMode = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
   const enableSub = ctx.enableSubagents !== false;
   const builtinToolNames: BuiltinToolName[] = isReadOnlyMode
@@ -254,6 +256,11 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
           ? '- 命令与并行：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台不限时运行并推送完成通知）；5 个文件以内的常规功能/修 Bug 一律主控直接批量完成，仅跨 3+ 独立子系统并行任务才启用 spawn_subagents。'
           : '- 命令与排错：日常构建/测试统一直接调 run_command（25s 内同步返回，超时自动转后台不限时运行并推送完成通知）；工具失败先分析根因再调整参数，不无限重试相同调用。',
         '- 改动验证：修改后运行定向 typecheck/单测确认通过，再输出 type="done"（只读任务 tests 填 "not_run"）。',
+        ...(incLessonDisciplineRule
+          ? [
+              '- 经验沉淀：同类报错或排错恢复后，若具备跨项目复用价值，验证通过后顺手调用 lesson_record 沉淀到全局经验库（~/.gcb/lessons）；仅属当前仓库的目录与命令规范则写入项目根目录 AGENTS.md。',
+            ]
+          : []),
       ];
 
   return [
