@@ -1,13 +1,10 @@
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { ComposerImageAttachment } from '../../runtime-messages';
 import { classifyDomUserTurn } from '../../storage/history-sync';
-import { WebModelPlatform } from '../../storage/preferences';
-import { computeAIStudioTurnKey, deriveAIStudioConversationKey } from '../aistudio/reader';
-import { AISTUDIO_SELECTORS } from '../aistudio/selectors';
-import { computeStableMessageKey, deriveConversationKey } from '../gemini/reader';
-import { GEMINI_SELECTORS } from '../gemini/selectors';
+import { getPlatformDescriptor, WebModelPlatform } from '../../platform/registry';
+import { getPlatformDomDriver } from '../registry';
 import { extractAssistantText, extractUserTurnBlockText } from './display';
-import { isButtonInteractable, isElementVisible, isInsideGcbUi, queryAllOrdered } from './dom';
+import { isButtonInteractable, isElementVisible, isInsideGcbUi } from './dom';
 import { dataUrlToFile } from './image-uploader';
 import { populateComposer } from './payload';
 import { EditUserTurnParams, EditUserTurnResult } from './types';
@@ -17,6 +14,8 @@ export type { EditUserTurnParams, EditUserTurnResult } from './types';
 const ASSISTANT_TURN_ANCESTOR_SELECTOR = [
   'model-response',
   '[data-message-author-role="model"]',
+  '[data-message-author-role="assistant"]',
+  'article[data-turn="assistant"]',
   '[data-test-id="model-response"]',
   '[data-gcb-role="assistant-message"]',
   '.chat-turn-container.model',
@@ -29,10 +28,14 @@ const MAIN_COMPOSER_ANCESTOR_SELECTOR = [
   'ms-prompt-box',
   'chat-input',
   '.gemini-composer',
+  '[data-testid="composer-background"]',
+  '#composer-background',
 ].join(', ');
 
 const TURN_SCOPE_SELECTOR = [
   'div.conversation-container',
+  'article[data-testid^="conversation-turn-"]',
+  '[data-testid^="conversation-turn-"]',
   '[data-test-id*="conversation-turn"]',
   '.turn-container',
   'ms-chat-turn',
@@ -42,6 +45,7 @@ const EDIT_BUTTON_SELECTORS = [
   'button.edit-button',
   'button.toggle-edit-button',
   'button[data-test-id*="edit" i]',
+  'button[data-testid*="edit" i]',
   'button[aria-label*="Edit" i]',
   'button[aria-label*="编辑"]',
   'button[aria-label*="編輯"]',
@@ -66,6 +70,10 @@ const UPDATE_BUTTON_SELECTORS = [
   'button[data-test-id*="update" i]',
   'button[data-test-id*="save" i]',
   'button[data-test-id*="submit" i]',
+  'button[data-testid*="update" i]',
+  'button[data-testid*="save" i]',
+  'button[data-testid*="submit" i]',
+  'button[data-testid*="send" i]',
   'button[aria-label*="Update" i]',
   'button[aria-label*="更新"]',
   'button[aria-label*="Save" i]',
@@ -650,41 +658,12 @@ interface RealUserTurnEntry {
 }
 
 function collectAssistantElements(doc: Document, platform: WebModelPlatform): HTMLElement[] {
-  if (platform === 'aistudio') {
-    return Array.from(
-      doc.querySelectorAll<HTMLElement>(AISTUDIO_SELECTORS.turnContainers.join(', ')),
-    ).filter((el) => {
-      if (isInsideGcbUi(el)) return false;
-      const role = (
-        el.getAttribute('data-turn-role') ||
-        el.getAttribute('data-gcb-role') ||
-        ''
-      ).toLowerCase();
-      if (role === 'model' || role === 'assistant' || role === 'assistant-message') return true;
-      return Boolean(el.querySelector('.chat-turn-container.model, .model-prompt-container'));
-    });
-  }
-  return queryAllOrdered(doc, GEMINI_SELECTORS.assistantMessages);
+  return getPlatformDomDriver(platform).collectTurns(doc).assistantEls;
 }
 
 function findRealUserTurns(doc: Document, platform: WebModelPlatform): RealUserTurnEntry[] {
-  let rawEls: HTMLElement[] = [];
-  if (platform === 'aistudio') {
-    rawEls = Array.from(
-      doc.querySelectorAll<HTMLElement>(AISTUDIO_SELECTORS.turnContainers.join(', ')),
-    ).filter((el) => {
-      if (isInsideGcbUi(el)) return false;
-      const role = (
-        el.getAttribute('data-turn-role') ||
-        el.getAttribute('data-gcb-role') ||
-        ''
-      ).toLowerCase();
-      if (role === 'user' || role === 'user-message') return true;
-      return Boolean(el.querySelector('.chat-turn-container.user, .user-prompt-container'));
-    });
-  } else {
-    rawEls = queryAllOrdered(doc, GEMINI_SELECTORS.userMessages);
-  }
+  const driver = getPlatformDomDriver(platform);
+  const rawEls = driver.collectTurns(doc).userEls;
 
   const results: RealUserTurnEntry[] = [];
   rawEls.forEach((el, rawUserIndex) => {
@@ -693,10 +672,7 @@ function findRealUserTurns(doc: Document, platform: WebModelPlatform): RealUserT
     if (classified.isInternalGcbEnvelope) return;
     const cleanPrompt = (classified.extractedUserPrompt ?? rawText).trim();
     if (!cleanPrompt) return;
-    const messageKey =
-      platform === 'aistudio'
-        ? computeAIStudioTurnKey(el, 'u', rawUserIndex)
-        : computeStableMessageKey(el, 'u', rawUserIndex);
+    const messageKey = driver.computeTurnKey(el, 'u', rawUserIndex);
     results.push({ el, cleanPrompt, rawText, messageKey, rawUserIndex });
   });
   return results;
@@ -960,22 +936,7 @@ function dispatchHoverReveal(targets: readonly (HTMLElement | null)[]): void {
 }
 
 function isPageCurrentlyGenerating(doc: Document, platform: WebModelPlatform): boolean {
-  if (platform === 'aistudio') {
-    return Boolean(
-      doc.querySelector(
-        'ms-chat-turn[aria-busy="true"], ms-chat-turn .thinking-indicator, ms-thought-chunk[data-streaming="true"], button.stoppable',
-      ),
-    );
-  }
-  for (const sel of GEMINI_SELECTORS.stopButtons) {
-    const btn = doc.querySelector<HTMLButtonElement>(sel);
-    if (btn && !isInsideGcbUi(btn) && isButtonInteractable(btn)) return true;
-  }
-  for (const sel of GEMINI_SELECTORS.streamingIndicators) {
-    const node = doc.querySelector(sel);
-    if (node && !isInsideGcbUi(node) && isElementVisible(node)) return true;
-  }
-  return false;
+  return getPlatformDomDriver(platform).isGenerating(doc);
 }
 
 function computePreEditBaseline(
@@ -990,15 +951,12 @@ function computePreEditBaseline(
   preEditTailSignature: string | null;
   replacedAssistantTexts: string[];
 } {
-  const fallbackOrigin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+  const desc = getPlatformDescriptor(platform);
+  const driver = getPlatformDomDriver(platform);
   let convKey = 'conv:new';
   try {
-    const url = new URL(locationHref, fallbackOrigin);
-    convKey =
-      platform === 'aistudio'
-        ? deriveAIStudioConversationKey(url.pathname, url.search)
-        : deriveConversationKey(url.pathname, url.search);
+    const url = new URL(locationHref, desc.origin);
+    convKey = desc.deriveConversationKey(url.pathname, url.search);
   } catch {
     convKey = 'conv:new';
   }
@@ -1012,13 +970,12 @@ function computePreEditBaseline(
     }
   }
 
-  const getKey = (el: HTMLElement, idx: number): string =>
-    platform === 'aistudio'
-      ? computeAIStudioTurnKey(el, 'a', idx)
-      : computeStableMessageKey(el, 'a', idx);
+  const getKey = (el: HTMLElement, idx: number): string => driver.computeTurnKey(el, 'a', idx);
 
   const getText = (el: HTMLElement): string =>
-    platform === 'aistudio' ? (el.textContent ?? '').trim() : extractAssistantText(el);
+    driver.turnEditor.extractAssistantText
+      ? driver.turnEditor.extractAssistantText(el)
+      : extractAssistantText(el);
 
   const baselineAssistantKey =
     precedingCount > 0 ? getKey(assistantEls[precedingCount - 1]!, precedingCount - 1) : null;
@@ -1078,17 +1035,15 @@ export async function editUserTurnInPage(
     };
   }
 
+  const desc = getPlatformDescriptor(platform);
+  const driver = getPlatformDomDriver(platform);
   const turnEl = matched.el;
   const closestTurnScope = turnEl.closest(TURN_SCOPE_SELECTOR) as HTMLElement | null;
-  const allRawUserEls =
-    platform === 'aistudio'
-      ? Array.from(doc.querySelectorAll<HTMLElement>(AISTUDIO_SELECTORS.turnContainers.join(', '))).filter(
-          (el) => !isInsideGcbUi(el),
-        )
-      : queryAllOrdered(doc, GEMINI_SELECTORS.userMessages);
+  const parsedTurns = driver.collectTurns(doc);
+  const allRawTurnEls = [...parsedTurns.userEls, ...parsedTurns.assistantEls];
   const containsOtherUserTurn = (container: HTMLElement | null): boolean => {
     if (!container) return true;
-    return allRawUserEls.some((el) => el !== turnEl && container.contains(el));
+    return allRawTurnEls.some((el) => el !== turnEl && container.contains(el));
   };
   const searchScope =
     closestTurnScope && !containsOtherUserTurn(closestTurnScope)
@@ -1102,7 +1057,7 @@ export async function editUserTurnInPage(
   const resolvedHref =
     locationHref ??
     doc.defaultView?.location?.href ??
-    (platform === 'aistudio' ? 'https://aistudio.google.com/' : 'https://gemini.google.com/');
+    `${desc.origin}/`;
 
   const baseline = computePreEditBaseline(doc, platform, turnEl, resolvedHref);
 
@@ -1125,10 +1080,7 @@ export async function editUserTurnInPage(
     if (!editBtn) {
       return {
         method: 'not-found',
-        reason:
-          platform === 'gemini'
-            ? '左侧 Gemini 页面该条消息未提供「编辑」按钮（Gemini 通常仅支持编辑当前可编辑的用户消息，不会重复追加历史卡片）'
-            : '左侧 AI Studio 页面该条消息未提供「编辑」按钮',
+        reason: driver.turnEditor.missingEditButtonReason,
       };
     }
 
@@ -1175,10 +1127,7 @@ export async function editUserTurnInPage(
         return {
           method: 'not-found',
           imagesUnsupportedInInlineEditor: true,
-          reason:
-            platform === 'gemini'
-              ? '左侧 Gemini 页面的历史消息原地编辑暂不支持移除已发送图片'
-              : '左侧 AI Studio 页面的历史消息原地编辑未找到移除图片按钮',
+          reason: driver.turnEditor.removeImageUnsupportedReason,
         };
       }
     }
@@ -1190,10 +1139,7 @@ export async function editUserTurnInPage(
         return {
           method: 'not-found',
           imagesUnsupportedInInlineEditor: true,
-          reason:
-            platform === 'gemini'
-              ? '左侧 Gemini 页面的历史消息原地编辑暂不支持新增图片'
-              : '左侧 AI Studio 页面的历史消息原地编辑未检测到新增图片成功',
+          reason: driver.turnEditor.addImageUnsupportedReason,
         };
       }
     }
@@ -1281,8 +1227,8 @@ export async function editUserTurnInPage(
     await sleep(35);
   }
 
-  // AI Studio often separates "Stop editing" (save) from "Rerun this turn".
-  if (platform === 'aistudio' && STOP_EDITING_LABEL_RE.test(clickedLabel)) {
+  // Platforms like AI Studio separate "Stop editing" (save) from "Rerun this turn".
+  if (driver.turnEditor.requiresSeparateRerunClick && STOP_EDITING_LABEL_RE.test(clickedLabel)) {
     await sleep(60);
     const rerunBtn =
       findAIStudioRerunButton(turnEl.isConnected ? turnEl : null) ??
