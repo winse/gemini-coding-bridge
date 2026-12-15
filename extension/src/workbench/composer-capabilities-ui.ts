@@ -107,7 +107,8 @@ function createMicIconSvg(doc: Document): SVGSVGElement {
 
 /**
  * Modular V9 Workbench Composer enhancer (`composer-capabilities-ui.ts`):
- * - Adds `@ 文件` 1-click file reference trigger button inside `.wb-composer-left`
+ * - Upgrades the left-sidebar `.wb-brand-bar` generation badge to `V9`
+ * - Adds `@ 引用` 1-click file reference trigger button inside `.wb-composer-left`
  * - Bridges Gemini native composer Tools (`Canvas`, `Deep Research`, etc.) with protocol-conflict banner in `Edit`/`Agent` modes
  * - Adds optional Web Speech voice dictation button when supported by the browser
  * - Enhances `.md-file-mention` chips in timeline bubbles with click-to-Diff jump when the file has active changes
@@ -123,6 +124,13 @@ export function mountWorkbenchComposerCapabilities(
   let recognition: SpeechRecognitionLike | null = null;
   let dictating = false;
   let lastToolsPollMs = 0;
+
+  function syncWorkbenchBrandPill(): void {
+    const brandPill = root.querySelector<HTMLElement>('.wb-brand-bar > .wb-brand-title + .wb-pill');
+    if (brandPill && brandPill.textContent !== 'V9') {
+      brandPill.textContent = 'V9';
+    }
+  }
 
   function closeToolsPopover(): void {
     if (toolsPopoverEl) {
@@ -282,6 +290,7 @@ export function mountWorkbenchComposerCapabilities(
   }
 
   function syncComposerControls(): void {
+    syncWorkbenchBrandPill();
     const comp = root.querySelector<HTMLElement>('.wb-composer');
     const compLeft = comp?.querySelector<HTMLElement>('.wb-composer-left') ?? null;
     if (!comp || !compLeft) return;
@@ -430,6 +439,7 @@ export function mountWorkbenchComposerCapabilities(
   };
 
   const observer = new MutationObserver(() => {
+    syncWorkbenchBrandPill();
     const compLeft = root.querySelector('.wb-composer .wb-composer-left');
     if (compLeft && !compLeft.querySelector('[data-testid="wb-composer-at-btn"]')) {
       syncComposerControls();
@@ -438,10 +448,12 @@ export function mountWorkbenchComposerCapabilities(
   });
   observer.observe(root, { childList: true, subtree: true });
   doc.addEventListener('click', onRootClick);
+  syncWorkbenchBrandPill();
 
   return {
     updateState(state) {
       latestState = state;
+      syncWorkbenchBrandPill();
       pollToolsIfDue(false);
       syncComposerControls();
       decorateTimelineFileMentions();

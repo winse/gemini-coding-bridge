@@ -221,9 +221,18 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
     handle.dispose();
   });
 
-  it('accepts non-image code/PDF attachments in Workbench composer and renders tools conflict banner', async () => {
+  it('upgrades left-sidebar brand badge to V9, accepts code/PDF attachments, and renders tools conflict banner', async () => {
     document.body.innerHTML = '';
     const root = document.createElement('div');
+    const brandBar = document.createElement('div');
+    brandBar.className = 'wb-brand-bar';
+    const brandTitle = document.createElement('span');
+    brandTitle.className = 'wb-brand-title';
+    brandTitle.textContent = 'Gemini Coding Bridge';
+    const brandPill = document.createElement('span');
+    brandPill.className = 'wb-pill';
+    brandPill.textContent = 'V7';
+    brandBar.append(brandTitle, brandPill);
     const comp = document.createElement('div');
     comp.className = 'wb-composer';
     const ta = document.createElement('textarea');
@@ -234,7 +243,7 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
     left.className = 'wb-composer-left';
     bar.appendChild(left);
     comp.append(ta, bar);
-    root.appendChild(comp);
+    root.append(brandBar, comp);
     document.body.appendChild(root);
 
     const imgs = mountWorkbenchComposerImages(root, { doc: document });
@@ -264,6 +273,13 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
       },
       document,
     );
+    expect(brandPill.textContent).toBe('V9');
+    // Simulate left pane rebuild recreating V7 pill -> MutationObserver keeps it at V9
+    brandPill.textContent = 'V7';
+    const rebuiltMarker = document.createElement('span');
+    brandBar.appendChild(rebuiltMarker);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(brandPill.textContent).toBe('V9');
     caps.updateState({
       hostConnected: true,
       hostError: null,
