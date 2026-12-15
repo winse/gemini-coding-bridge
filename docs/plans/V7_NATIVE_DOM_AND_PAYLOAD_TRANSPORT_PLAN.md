@@ -4,7 +4,7 @@
 
 * **日期**：2026-12-11
 
-* **建议落库路径**：`docs/V7_NATIVE_DOM_AND_PAYLOAD_TRANSPORT_PLAN.md`
+* **落库路径**：`docs/plans/V7_NATIVE_DOM_AND_PAYLOAD_TRANSPORT_PLAN.md`
 
 * **核心聚焦**：
 

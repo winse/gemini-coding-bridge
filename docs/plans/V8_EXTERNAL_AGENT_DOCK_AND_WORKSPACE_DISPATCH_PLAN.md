@@ -2,7 +2,7 @@
 
 * **状态**：已完成全阶段实现、自动化测试验证及零前置体验增强（P0–P3 全部落地 + 离线自动拉起多账号 Chrome + 未授权目录按需原生弹窗授权）
 * **日期**：2026-12-13
-* **落库路径**：`docs/V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md`
+* **落库路径**：`docs/plans/V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md`
 * **核心聚焦**：
   * **V7** 已完成浏览器原生 DOM 轻量化、大载荷 `.txt` 附件传输以及 `gcb-host` 的本地 Loopback `/mcp`（仅暴露本地读写检索工具）；
   * **V8** 借鉴并超越 [`hejingzhouai/geminidock`](https://github.com/hejingzhouai/geminidock) 的外部子代理编排思路，在 `gemini-coding-bridge`（GCB）中打通 **「外部宿主 Agent（Antigravity / Cursor / Codex / Claude Code） $\rightarrow$ MCP / IPC $\rightarrow$ `gcb-host` $\rightarrow$ Chrome MV3 扩展 $\rightarrow$ Gemini Web / AI Studio 后台工作标签页」** 的反向任务派发闭环，并建立 **宿主 Workspace 自动嗅探与会话级强隔离机制**，确保跨平台可用、执行位置 100% 准确、多窗口并发零串台。

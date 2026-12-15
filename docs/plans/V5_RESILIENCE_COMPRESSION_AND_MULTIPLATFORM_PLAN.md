@@ -1,6 +1,6 @@
 # V5 终端输出降噪（RTK）、AI Studio 双平台热备与协议漂移深度自愈设计计划
 
-* **状态**：正式定稿基线（紧随 [`docs/V4_MCP_INTEGRATION_PLAN.md`](./V4_MCP_INTEGRATION_PLAN.md) 完成提交后立即推进实施）
+* **状态**：正式定稿基线（紧随 [`docs/plans/V4_MCP_INTEGRATION_PLAN.md`](./V4_MCP_INTEGRATION_PLAN.md) 完成提交后立即推进实施）
 * **日期**：2026-12-08
 * **关联架构决策**：`ADR-11`（多层终端输出无损/有损降噪管道、多 Web 模型平台抽象与热备切换、有预算约束的协议漂移自愈）
 * **深度对标源码基线**：

@@ -2,7 +2,7 @@
 
 * **状态**：已完成 P0–P3 全阶段编码落地与 Rust + Vitest + Chrome 实景验证（基于 `v0.2.3`）
 * **日期**：2026-12-15
-* **落库路径**：`docs/V9_GEMINI_COMPOSER_AND_AT_FILE_SUGGEST_PLAN.md`
+* **落库路径**：`docs/plans/V9_GEMINI_COMPOSER_AND_AT_FILE_SUGGEST_PLAN.md`
 * **核心聚焦**：
   * **第一层（Gemini 输入框全能力底座）**：将 GCB 对 Gemini 输入框的操控从“整框覆盖并盲点发送（`populateComposer`）”升级为**光标级双向精细交互控制器**，补齐多格式文件（图片 / PDF / 代码 / Markdown / JSON / CSV / TXT）挂载与后台静默预热、Gemini 原生输入栏工具（`Canvas` / `Deep Research` 等）嗅探桥接、语音听写与 `/` 斜杠命令补全，并在 **Gemini 原生网页输入框（`input-area-v2`）** 与 **GCB 工作台输入框（`.wb-composer` 及历史消息内联编辑框）** 双端对齐体验；
   * **第二层（`@` 符号 Suggest 本地文件与零轮次上下文水合）**：在上述输入框底座之上，复用并扩展 `gcb-host` 常驻内存索引 `WorkspaceIndexManager`，在**工作台主输入框**、**历史消息/排队编辑框**与**Gemini 原生网页 `rich-textarea`** 三处统一实现 `< 5ms` 毫秒级 `@` 本地文件/目录模糊建议、目录 `Tab` 级联展开、行号区间切片（`@path:L1-L2`），以及提交时的自动内容预注入 / 原生附件挂载，彻底省去模型首轮盲调 `read_files` 的往返开销。

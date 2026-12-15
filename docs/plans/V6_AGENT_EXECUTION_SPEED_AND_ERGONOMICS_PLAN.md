@@ -2,7 +2,7 @@
 
 * **状态**：待实施执行计划（基于 `v0.2.1` / `e10ade0` 源码基线制定）
 * **日期**：2026-12-11
-* **建议落库路径**：`docs/V6_AGENT_EXECUTION_SPEED_AND_ERGONOMICS_PLAN.md`
+* **落库路径**：`docs/plans/V6_AGENT_EXECUTION_SPEED_AND_ERGONOMICS_PLAN.md`
 * **深度对标主流 CLI Agent 与同赛道 Web-Bridge / Runtime 标杆**：
   * **OpenAI Codex CLI**：单主环 ReAct + 无行号/高容错 `apply_patch` + 启动即注入 `AGENTS.md` 与仓库环境快照
   * **Claude Code**：单上下文窗口高密度并行 Tool Batch + 收敛子代理减少嵌套有损摘要 + 自动 Context Compaction

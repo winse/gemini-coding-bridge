@@ -40,7 +40,7 @@ cargo build --release --bin gcb-host --bin gcb-setup
    - **卡片 4 · 浏览器后台常驻与防休眠节流**：一键复制 `chrome://settings/performance` 或 `edge://settings/system` 与 `gemini.google.com` 白名单域名，关闭节能/效率模式，防止切后台时流式生成被浏览器冻结。
 4. 回到浏览器扩展 **初始化与配置页（`setup.html`）** 或侧边栏 **设置**，还可按需微调 **第一次会话（Round 1）启动注入内容**（技术栈/2层目录树、Git 分支状态、`AGENTS.md`/`GEMINI.md`/`CLAUDE.md` 项目规范、本地 MCP 工具摘要）、默认执行权限档位以及 Dock 后台并发标签页数。
 
-## 4. 命令行自注册与诊断（CLI / Inno Setup）
+## 3. 命令行自注册与诊断（CLI / Inno Setup）
 
 `gcb-host.exe` 原生内置免脚本自注册与健康检查命令：
 
@@ -56,7 +56,7 @@ cargo build --release --bin gcb-host --bin gcb-setup
 
 发行版安装包可通过 Inno Setup 6 编译 `ISCC.exe .\installer\windows\installer.iss` 生成普通用户权限安装程序。
 
-## 5. 卸载与清理本地记录
+## 4. 卸载与清理本地记录
 
 ```powershell
 # 方式 1：使用 gcb-host CLI 卸载（加 --purge 同时清理日志与授权记录）

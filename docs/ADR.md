@@ -44,7 +44,7 @@
 
 ## ADR-08：V2 架构演进——主从界面反转（以 `workbench.html` 主对话工作台为主）与双层自治 Agent Loop
 
-- **状态**：已采纳并实现（2026-12-07，详见 `docs/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md`）
+- **状态**：已采纳并实现（2026-12-07，详见 `docs/plans/V2_WORKBENCH_AND_AGENT_LOOP_PLAN.md`）
 - **背景**：在 v0.1 实机验证中，若以 Gemini 原生网页作为主聊天窗口，底层 `gcb` 协议信封与工具 JSON 会大段暴露在对话记录中造成严重干扰，且 380px 侧边栏难以承载专业的代码审阅、流式折叠工具链与多轮会话管理。
 - **决策**：
   1. **主从反转**：Gemini 网页端退居后台作为「模型推理与登录态通道」，扩展新增独立宽屏三栏 **`workbench.html`** 作为唯一主对话工作台（对标 Claude Code / OpenAI Codex Desktop / OpenCode / Cursor Agent / Google Antigravity），流式搬运正文并实时剥离 `gcb` 围栏块；Side Panel 精简为轻伴随入口。
@@ -53,7 +53,7 @@
 
 ## ADR-09：V3 架构演进——多标签页 Subagent 并行编排、后台异步作业反应器与 Rust Host 多路复用
 
-- **状态**：已采纳并实现（2026-12-07，详见 `docs/V3_SUBAGENT_AND_PARALLEL_EXECUTION_PLAN.md`）
+- **状态**：已采纳并实现（2026-12-07，详见 `docs/plans/V3_SUBAGENT_AND_PARALLEL_EXECUTION_PLAN.md`）
 - **背景**：复杂研发任务往往同时包含多模块代码检索、长耗时编译构建、测试验证与第三方命令行调用。单进程串行循环会导致主会话在等待慢命令期间空转，且大量中间检索输出会迅速稀释主上下文注意力（Context Rot）。同时，审计发现 V2 Rust Host 的 `stdin/stdout` 为单循环串行等待，慢命令会造成 Native Messaging 管道队头阻塞。
 - **决策**：
   1. **Rust Host 异步多路复用与写冲突隔离**：将 `gcb-host` 升级为 `stdin` 解帧即并发 `tokio::spawn` + `mpsc` 独立 `stdout` 写协程的多路复用架构；共享工作区引入文件级写租约（`PathLeaseRegistry`），并为高冲突并行改码提供按需 `git worktree` 物理隔离（`worktree.create / diff / apply / cleanup`）。
@@ -63,7 +63,7 @@
 
 ## ADR-10：V4 架构演进——Rust `gcb-host` 原生本地 MCP Hub、渐进式工具目录与 Gemini 云端 Connectors 双通道协同
 
-- **状态**：已采纳（2026-12-08，详见 `docs/V4_MCP_INTEGRATION_PLAN.md`）
+- **状态**：已采纳（2026-12-08，详见 `docs/plans/V4_MCP_INTEGRATION_PLAN.md`）
 - **背景**：用户需要复用丰富的外部 MCP 工具生态，但浏览器扩展直接接入 MCP 面临需额外运行本地 HTTP/SSE Proxy、申请宽泛网络权限与明文暴露密钥等痛点；同时 Gemini 网页端原生支持 `Customize → Connectors` 云端连接器，若不划清边界会导致 Prompt 自废云端能力、半轮抢跑误暂停与命名撞车。
 - **决策**：
   1. **双通道黄金分工**：「公网 SaaS 连接器归 Gemini 云端 `Customize → Connectors` 原生直调，本机 `stdio` 与内网/私有 `Streamable HTTP / SSE` 归 Rust `gcb-host` 原生 MCP Client Hub」。本地 MCP 统一采用 `local_mcp__<server>__<tool>` 命名空间，浏览器扩展保持零监听端口与零 `<all_urls>` 权限，所有密钥留在本地 Host 并支持 `${ENV}` 展开及项目级 `.mcp.json` 显式信任门禁。
@@ -72,7 +72,7 @@
 
 ## ADR-11：V5 架构演进——双层终端输出降噪（内置语义折叠 + RTK）、AI Studio 双平台热备与协议漂移预算自愈
 
-- **状态**：已采纳（2026-12-08，详见 `docs/V5_RESILIENCE_COMPRESSION_AND_MULTIPLATFORM_PLAN.md`）
+- **状态**：已采纳（2026-12-08，详见 `docs/plans/V5_RESILIENCE_COMPRESSION_AND_MULTIPLATFORM_PLAN.md`）
 - **背景**：大型仓库长会话实战面临三大瓶颈：构建测试输出动辄数万 Token 稀释上下文、单一依赖 Gemini Web 在遭遇限流或 DOM 改版时缺乏备用通道、多轮对话后模型偶发遗忘 `gcb` 围栏或退化为裸 JSON 简写导致流程中断。
 - **决策**：
   1. **双引擎输出降噪管道**：Rust `gcb-host` 内置零依赖 ANSI/进度条清洗与测试构建语义折叠器（100% 保留统计行与报错堆栈，原始全文无损落盘至 `.gcb/logs/`），同时自动探测并安全联动本机 `rtk`（硬编码禁止对写操作/管道/重定向/结构化输出及 Windows 陷阱命令套用 `rtk`）。

@@ -1,6 +1,6 @@
 # V4 外部 MCP 生态接入与双通道协同详细设计计划（External MCP & Cloud Connectors Coexistence Plan）
 
-* **状态**：正式定稿基线（待确认后实施；关于终端输出降噪 RTK、Google AI Studio 备用通道与协议漂移深度自愈已独立归入配套演进文档 [`docs/V5_RESILIENCE_COMPRESSION_AND_MULTIPLATFORM_PLAN.md`](./V5_RESILIENCE_COMPRESSION_AND_MULTIPLATFORM_PLAN.md)）
+* **状态**：正式定稿基线（待确认后实施；关于终端输出降噪 RTK、Google AI Studio 备用通道与协议漂移深度自愈已独立归入配套演进文档 [`docs/plans/V5_RESILIENCE_COMPRESSION_AND_MULTIPLATFORM_PLAN.md`](./V5_RESILIENCE_COMPRESSION_AND_MULTIPLATFORM_PLAN.md)）
 * **日期**：2026-12-08
 * **关联架构决策**：拟新增 `ADR-10`（延续 `ADR-01` ~ `ADR-09` 的零本地监听端口、纯原生 DOM 防 XSS、Rust Host 权威安全边界原则）
 * **调研对标基线**：
