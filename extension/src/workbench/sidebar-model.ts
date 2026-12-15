@@ -11,6 +11,11 @@ import {
   SessionThreadSummary,
 } from '../storage/history-sync';
 import { ChatMessage, TaskCheckpoint } from '../storage/indexeddb';
+import {
+  buildPlatformConversationShareUrl,
+  formatPlatformConversationShortId,
+  listPlatformDescriptors,
+} from '../platform/registry';
 import { WebModelPlatform } from '../storage/preferences';
 import {
   LocalProjectRecord,
@@ -169,9 +174,7 @@ export function makeSessionCompositeKey(
 }
 
 export function formatConversationShortId(conversationKey: string): string {
-  return conversationKey === 'conv:new'
-    ? '新会话'
-    : conversationKey.replace(/^(?:conv:|aistudio:(?:prompt|app):)/, '').slice(0, 8);
+  return formatPlatformConversationShortId(conversationKey, '新会话');
 }
 
 export function formatRelativeTimeCompact(timestampMs: number, nowMs = Date.now()): string {
@@ -291,32 +294,7 @@ export function buildConversationShareUrl(
   conversationKey: string,
   route?: string,
 ): string {
-  const origin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
-  if (route && route.startsWith('/')) {
-    try {
-      const u = new URL(route, origin);
-      if (u.origin === origin) return u.toString();
-    } catch {
-      // fall through
-    }
-  }
-  if (conversationKey === 'conv:new') {
-    return platform === 'aistudio' ? `${origin}/prompts/new_chat` : `${origin}/app`;
-  }
-  if (platform === 'aistudio') {
-    if (conversationKey.startsWith('aistudio:prompt:')) {
-      return `${origin}/prompts/${encodeURIComponent(conversationKey.slice('aistudio:prompt:'.length))}`;
-    }
-    if (conversationKey.startsWith('aistudio:app:')) {
-      return `${origin}/apps/${encodeURIComponent(conversationKey.slice('aistudio:app:'.length))}`;
-    }
-    return origin;
-  }
-  const id = conversationKey.startsWith('conv:')
-    ? conversationKey.slice('conv:'.length)
-    : conversationKey;
-  return `${origin}/app/${encodeURIComponent(id)}`;
+  return buildPlatformConversationShareUrl(platform, conversationKey, route);
 }
 
 export function normalizeProjectKey(name: string): string {
@@ -963,10 +941,12 @@ export function buildSidebarTreeModel(input: BuildSidebarTreeInput): SidebarTree
     .filter((it) => isVisibleArchivedFilter(it) && !pinnedKeys.has(it.compositeKey))
     .sort((a, b) => compareItems(a, b, input.sortMode, sessionOrderMap));
 
-  const connectionSpecs: Array<{ platform: WebModelPlatform; key: string; name: string }> = [
-    { platform: 'gemini', key: 'conn:gemini', name: 'Gemini Web' },
-    { platform: 'aistudio', key: 'conn:aistudio', name: 'Google AI Studio' },
-  ];
+  const connectionSpecs: Array<{ platform: WebModelPlatform; key: string; name: string }> =
+    listPlatformDescriptors().map((desc) => ({
+      platform: desc.id,
+      key: `conn:${desc.id}`,
+      name: desc.displayName,
+    }));
   const connections: SidebarProjectGroup[] = [];
   for (const spec of connectionSpecs) {
     const connAll = allLocalItems.filter((it) => it.platform === spec.platform);
