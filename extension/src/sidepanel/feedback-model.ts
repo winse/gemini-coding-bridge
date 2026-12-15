@@ -800,7 +800,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
 
     case 'SEND_RESULT': {
       const isInitialTask = cp.round === 1 && cp.operations.length === 0;
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : cp.platform === 'chatgpt' ? 'ChatGPT' : 'Gemini';
       if (isAutoSendingCheckpoint(cp)) {
         return {
           actor: 'busy_local',

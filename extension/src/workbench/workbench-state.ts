@@ -130,7 +130,7 @@ function normalizeCachedModelOptionsByPlatform(
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const out: CachedModelOptionsByPlatform = {};
-  for (const platform of ['gemini', 'aistudio'] as const) {
+  for (const platform of ['gemini', 'aistudio', 'chatgpt'] as const) {
     const list = normalizeModelOptionList(obj[platform]);
     if (list) out[platform] = list;
   }
