@@ -430,7 +430,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
   ): void {
     const conflict = this.findConflictingActiveSlot(platform, conversationKey, requesterTabId);
     if (!conflict) return;
-    const shortKey = conversationKey.replace(/^(?:conv:|aistudio:(?:prompt|app):)/, '').slice(0, 8);
+    const shortKey = conversationKey.replace(/^(?:conv:|aistudio:(?:prompt|app):|chatgpt:c:)/, '').slice(0, 8);
     throw new Error(
       `该会话 (${shortKey}) 正在另一标签页运行中，请直接从左侧栏切换到对应会话查看或操作，避免重复发送串话`,
     );
