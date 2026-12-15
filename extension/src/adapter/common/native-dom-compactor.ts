@@ -6,12 +6,11 @@ import {
   isStandaloneGcbV1Json,
   normalizeCodeBlockText,
 } from './display';
-import { isInsideGcbUi, isInsideThoughts, queryAllOrdered } from './dom';
-import { GEMINI_SELECTORS } from '../gemini/selectors';
-import { collectAIStudioTurns } from '../aistudio/reader';
-import { AISTUDIO_SELECTORS } from '../aistudio/selectors';
+import { WebModelPlatform } from '../../platform/registry';
+import { getPlatformDomDriver } from '../registry';
+import { isInsideGcbUi, isInsideThoughts } from './dom';
 
-export type CompactorPlatform = 'gemini' | 'aistudio';
+export type CompactorPlatform = WebModelPlatform;
 export type CompactorPillKind = 'call' | 'result' | 'done' | 'ask' | 'event' | 'notice';
 export type CompactorPillAlign = 'start' | 'end';
 
@@ -479,21 +478,11 @@ function collectPlatformTurns(
   doc: Document,
   platform: CompactorPlatform,
 ): { userEls: HTMLElement[]; assistantEls: HTMLElement[] } {
-  if (platform === 'aistudio') {
-    const parsed = collectAIStudioTurns(doc);
-    return { userEls: parsed.userEls, assistantEls: parsed.assistantEls };
-  }
-  return {
-    userEls: queryAllOrdered(doc, GEMINI_SELECTORS.userMessages),
-    assistantEls: queryAllOrdered(doc, GEMINI_SELECTORS.assistantMessages),
-  };
+  return getPlatformDomDriver(platform).collectTurns(doc);
 }
 
 function findOuterTurnContainer(el: HTMLElement, platform: CompactorPlatform): HTMLElement {
-  if (platform === 'aistudio') {
-    return el.closest<HTMLElement>('ms-chat-turn') ?? el;
-  }
-  return el.closest<HTMLElement>('div.conversation-container') ?? el;
+  return getPlatformDomDriver(platform).findOuterTurnContainer(el);
 }
 
 function findAssistantGcbBlockContainers(
@@ -503,8 +492,7 @@ function findAssistantGcbBlockContainers(
   const results: Array<{ container: HTMLElement; codeText: string }> = [];
   const seenContainers = new Set<HTMLElement>();
 
-  const explicitSelectors =
-    platform === 'aistudio' ? AISTUDIO_SELECTORS.gcbCodeBlocks : GEMINI_SELECTORS.gcbCodeBlocks;
+  const explicitSelectors = getPlatformDomDriver(platform).gcbCodeBlockSelectors;
 
   const tryRegister = (blockEl: HTMLElement, requireStandaloneV1: boolean) => {
     if (

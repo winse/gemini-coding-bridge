@@ -1,5 +1,6 @@
 import { buildFileLockPauseReason } from '../agent/file-lock';
 import { formatRoundLabel } from '../agent/turn-gate';
+import { DEFAULT_WEB_MODEL_PLATFORM, getPlatformDescriptor } from '../platform/registry';
 import { ToolCallItem } from '../protocol/schemas';
 import { BridgeDashboardState } from '../runtime-messages';
 import { AgentStateName, TaskCheckpoint } from '../storage/indexeddb';
@@ -894,7 +895,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
 
     case 'SEND_RESULT': {
       const isInitialTask = cp.round === 1 && cp.operations.length === 0;
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      const platformLabel = getPlatformDescriptor(cp.platform ?? DEFAULT_WEB_MODEL_PLATFORM).statusLabel;
       if (isAutoSendingCheckpoint(cp)) {
         return {
           actor: 'busy_local',

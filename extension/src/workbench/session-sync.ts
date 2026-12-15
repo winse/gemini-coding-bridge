@@ -1,10 +1,9 @@
+import { getPlatformDescriptor } from '../platform/registry';
 import { BridgeDashboardState, NavGuardConfirmedMessage } from '../runtime-messages';
 import { WebModelPlatform } from '../storage/preferences';
 
 export function getNewChatUrl(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/prompts/new_chat'
-    : 'https://gemini.google.com/app';
+  return getPlatformDescriptor(platform).newChatUrl;
 }
 
 export interface TabNavigator {

@@ -15,6 +15,7 @@ import {
   summarizeRecentSessions,
 } from '../storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../storage/indexeddb';
+import { formatPlatformConversationShortId } from '../platform/registry';
 import { ApprovalPolicy, WebModelPlatform } from '../storage/preferences';
 import { LocalProjectRecord, ProjectFolderRef } from '../storage/projects';
 import { ScopedWorkerTabPool, WorkerTabPool } from '../subagent/tab-pool';
@@ -430,7 +431,7 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
   ): void {
     const conflict = this.findConflictingActiveSlot(platform, conversationKey, requesterTabId);
     if (!conflict) return;
-    const shortKey = conversationKey.replace(/^(?:conv:|aistudio:(?:prompt|app):)/, '').slice(0, 8);
+    const shortKey = formatPlatformConversationShortId(conversationKey);
     throw new Error(
       `该会话 (${shortKey}) 正在另一标签页运行中，请直接从左侧栏切换到对应会话查看或操作，避免重复发送串话`,
     );

@@ -25,6 +25,7 @@ use crate::dock::coordinator::DockCoordinator;
 use crate::mcp_server::LoopbackMcpManager;
 use crate::transport::OutboundNativeFrame;
 use crate::output_filter::OutputFilterManager;
+use crate::plugins::PluginManager;
 use crate::policy::{
     assess_command_risks, classify_tool, compute_json_digest, PermissionMode, PolicyEngine,
     ToolCategory,
@@ -76,6 +77,7 @@ struct HostInner {
     loopback_mcp: LoopbackMcpManager,
     dock: DockCoordinator,
     output_filter: OutputFilterManager,
+    plugins: PluginManager,
     search_index: WorkspaceIndexManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
     started_at_ms: u64,
@@ -101,6 +103,7 @@ impl HostServer {
         let history = AccountHistoryStore::new(data_dir.join("accounts"));
         let mcp = McpHubManager::new(data_dir.clone())?;
         let output_filter = OutputFilterManager::new(data_dir.clone());
+        let plugins = PluginManager::new(data_dir.clone());
         Ok(Self {
             inner: Arc::new(HostInner {
                 data_dir,
@@ -118,6 +121,7 @@ impl HostServer {
                 loopback_mcp: LoopbackMcpManager::new(),
                 dock: DockCoordinator::new(),
                 output_filter,
+                plugins,
                 search_index: WorkspaceIndexManager::new(),
                 sessions: RwLock::new(HashMap::new()),
                 started_at_ms: now_ms(),
@@ -203,6 +207,9 @@ impl HostServer {
             "health" => self.handle_health(),
             "output.get_config" => Ok(serde_json::to_value(self.inner.output_filter.snapshot()).unwrap_or_else(|_| json!({}))),
             "output.set_config" => self.handle_output_set_config(params),
+            "plugins.list" | "plugins.reload" | "plugins.install" | "plugins.uninstall" => {
+                self.inner.plugins.handle_rpc(method, params)
+            }
             "workspace.pick" => self.handle_workspace_pick(params).await,
             "workspace.list" => {
                 self.sync_workspaces_from_disk();
@@ -291,7 +298,10 @@ impl HostServer {
             "maxFrameBytes": MAX_FRAME_BYTES,
             "privilegeNotice": "以当前用户权限运行（无系统级容器隔离）",
             "outputFilter": self.inner.output_filter.snapshot(),
+            "plugins": self.inner.plugins.list_loaded_specs(),
+            "pluginRegistry": self.inner.plugins.snapshot(),
             "capabilities": [
+                "plugins.dynamicPlatformLoader",
                 "workspace.nativePicker",
                 "filesystem.safeRead",
                 "filesystem.atomicEdit",

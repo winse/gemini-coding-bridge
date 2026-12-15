@@ -6,9 +6,79 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::daemon_state::DaemonRecord;
+use crate::plugins::{discover_default_loaded_plugins, WebPlatformPluginSpec};
 
 pub const DEFAULT_GEMINI_URL: &str = "https://gemini.google.com/app";
 pub const DEFAULT_AISTUDIO_URL: &str = "https://aistudio.google.com/prompts/new_chat";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebPlatformTargetSpec {
+    pub id: &'static str,
+    pub mcp_target: &'static str,
+    pub aliases: &'static [&'static str],
+    pub default_url: &'static str,
+}
+
+/// Core built-in platforms ONLY (`gemini` and `aistudio`).
+/// External platforms (such as `chatgpt`) are discovered dynamically via `crate::plugins`.
+pub const BUILTIN_WEB_PLATFORMS: &[WebPlatformTargetSpec] = &[
+    WebPlatformTargetSpec {
+        id: "gemini",
+        mcp_target: "gemini-web",
+        aliases: &["gemini", "gemini-web"],
+        default_url: DEFAULT_GEMINI_URL,
+    },
+    WebPlatformTargetSpec {
+        id: "aistudio",
+        mcp_target: "aistudio",
+        aliases: &["aistudio", "ai-studio", "google-ai-studio"],
+        default_url: DEFAULT_AISTUDIO_URL,
+    },
+];
+
+pub fn resolve_builtin_platform_spec(target: &str) -> &'static WebPlatformTargetSpec {
+    let norm = target.trim().to_ascii_lowercase();
+    for spec in BUILTIN_WEB_PLATFORMS {
+        if spec.aliases.iter().any(|alias| *alias == norm) {
+            return spec;
+        }
+    }
+    &BUILTIN_WEB_PLATFORMS[0]
+}
+
+pub fn resolve_target_default_url<'a>(
+    target: &str,
+    loaded_plugins: &'a [WebPlatformPluginSpec],
+) -> &'a str {
+    for plugin in loaded_plugins {
+        if plugin.matches_target_alias(target) {
+            return plugin.new_chat_url.as_str();
+        }
+    }
+    resolve_builtin_platform_spec(target).default_url
+}
+
+pub fn mcp_dispatch_target_enum_values_with_plugins(
+    loaded_plugins: &[WebPlatformPluginSpec],
+) -> Vec<String> {
+    let mut out: Vec<String> = BUILTIN_WEB_PLATFORMS
+        .iter()
+        .map(|s| s.mcp_target.to_string())
+        .collect();
+    for plugin in loaded_plugins {
+        let t = plugin.effective_mcp_target().to_string();
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out.push("auto".to_string());
+    out
+}
+
+pub fn mcp_dispatch_target_enum_values() -> Vec<String> {
+    let loaded = discover_default_loaded_plugins();
+    mcp_dispatch_target_enum_values_with_plugins(&loaded)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct BrowserLaunchConfig {
@@ -29,6 +99,16 @@ pub struct BrowserLaunchConfig {
 
 impl BrowserLaunchConfig {
     pub fn resolve_effective(&self, default_target: Option<&str>, call_target: Option<&str>) -> ResolvedBrowserLaunch {
+        let loaded_plugins = discover_default_loaded_plugins();
+        self.resolve_effective_with_plugins(default_target, call_target, &loaded_plugins)
+    }
+
+    pub fn resolve_effective_with_plugins(
+        &self,
+        default_target: Option<&str>,
+        call_target: Option<&str>,
+        loaded_plugins: &[WebPlatformPluginSpec],
+    ) -> ResolvedBrowserLaunch {
         let disabled_by_env = env::var("GCB_AUTO_LAUNCH_BROWSER")
             .ok()
             .map(|v| {
@@ -59,11 +139,7 @@ impl BrowserLaunchConfig {
             .or(default_target)
             .unwrap_or("gemini-web");
 
-        let default_url = if is_aistudio_target(target_hint) {
-            DEFAULT_AISTUDIO_URL
-        } else {
-            DEFAULT_GEMINI_URL
-        };
+        let default_url = resolve_target_default_url(target_hint, loaded_plugins);
 
         let target_url = self
             .url_override
@@ -119,12 +195,7 @@ fn non_empty_env_path(keys: &[&str]) -> Option<PathBuf> {
     non_empty_env_str(keys).map(PathBuf::from)
 }
 
-fn is_aistudio_target(target: &str) -> bool {
-    matches!(
-        target.trim().to_ascii_lowercase().as_str(),
-        "aistudio" | "ai-studio" | "google-ai-studio"
-    )
-}
+
 
 pub fn is_daemon_port_reachable(daemon: &DaemonRecord) -> bool {
     let Ok(addr) = format!("127.0.0.1:{}", daemon.port).parse::<SocketAddr>() else {
@@ -420,15 +491,39 @@ mod tests {
     }
 
     #[test]
-    fn selects_aistudio_url_when_target_is_aistudio() {
+    fn selects_builtin_urls_by_default_and_activates_plugin_urls_only_when_loaded() {
         let raw = BrowserLaunchConfig::default();
-        let resolved = raw.resolve_effective(Some("aistudio"), None);
+        let no_plugins: Vec<WebPlatformPluginSpec> = Vec::new();
+        let resolved = raw.resolve_effective_with_plugins(Some("aistudio"), None, &no_plugins);
         assert_eq!(resolved.target_url, DEFAULT_AISTUDIO_URL);
 
-        let resolved_call = raw.resolve_effective(None, Some("ai-studio"));
+        let resolved_call = raw.resolve_effective_with_plugins(None, Some("ai-studio"), &no_plugins);
         assert_eq!(resolved_call.target_url, DEFAULT_AISTUDIO_URL);
 
-        let resolved_gemini = raw.resolve_effective(None, None);
-        assert_eq!(resolved_gemini.target_url, DEFAULT_GEMINI_URL);
+        // Without ChatGPT plugin loaded, unknown target falls back cleanly to built-in Gemini
+        let fallback_without_plugin =
+            raw.resolve_effective_with_plugins(Some("gemini-web"), Some("chatgpt"), &no_plugins);
+        assert_eq!(fallback_without_plugin.target_url, DEFAULT_GEMINI_URL);
+        assert_eq!(
+            mcp_dispatch_target_enum_values_with_plugins(&no_plugins),
+            vec!["gemini-web", "aistudio", "auto"]
+        );
+
+        // Once ChatGPT plugin is loaded, target="chatgpt" / "openai" unlocks dynamically
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = crate::plugins::PluginManager::new_with_dirs(
+            tmp.path().join("data"),
+            tmp.path().join("plugins"),
+            vec![tmp.path().join("plugins")],
+        );
+        mgr.install_bundled("chatgpt").unwrap();
+        let loaded = mgr.list_loaded_specs();
+        let resolved_chatgpt =
+            raw.resolve_effective_with_plugins(Some("gemini-web"), Some("openai"), &loaded);
+        assert_eq!(resolved_chatgpt.target_url, "https://chatgpt.com/");
+        assert_eq!(
+            mcp_dispatch_target_enum_values_with_plugins(&loaded),
+            vec!["gemini-web", "aistudio", "chatgpt", "auto"]
+        );
     }
 }

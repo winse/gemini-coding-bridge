@@ -280,7 +280,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     '[输出协议（每轮必带）]',
     '- 每一轮最终可见回复末尾必须且仅输出 1 个完整闭合的 ```gcb JSON 代码块，按当前状态三选一：继续调用工具用 type="calls"，任务全部完成用 type="done"，需要用户决策/补充信息用 type="ask"。',
     `- 必须严格回显本轮标识：v=${PROTOCOL_VERSION}、session="${ctx.session}"、request="${ctx.request}"、round=${ctx.round}（round 为 JSON 整数，不可加引号；每轮回传结果尾部都会给出下一轮最新标识）。`,
-    '- 切勿仅输出纯文本（如“接下来读取/继续检查…”行动预告或无 done 块的总结）；切勿只在思考过程（Thoughts）中写调用而让可见回复为空或缺少 ```gcb 块；切勿使用 ```json、裸 JSON 或输出多个 ```gcb 块。',
+    '- 切勿调用 Canvas / Artifacts / Code Interpreter 承载 gcb 代码块（须直接在可见对话回复末尾内联输出）；切勿仅输出纯文本（如“接下来读取/继续检查…”行动预告或无 done 块的总结）；切勿只在思考过程（Thoughts）中写调用而让可见回复为空或缺少 ```gcb 块；切勿使用 ```json、裸 JSON 或输出多个 ```gcb 块。',
     '[输出格式示例]',
     '```gcb',
     `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[{"id":"c1","name":"project_info","args":{}}]}`,

@@ -1,9 +1,8 @@
 import { getHostFocusGuard, runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { ComposerImageAttachment } from '../../runtime-messages';
-import { WebModelPlatform } from '../../storage/preferences';
-import { findAIStudioComposer } from '../aistudio/reader';
-import { isInsideGcbUi, queryFirstVisible } from './dom';
-import { GEMINI_SELECTORS } from '../gemini/selectors';
+import { WebModelPlatform } from '../../platform/registry';
+import { getPlatformDomDriver } from '../registry';
+import { isInsideGcbUi } from './dom';
 
 export interface AttachImagesResult {
   attachedCount: number;
@@ -59,6 +58,8 @@ const PREVIEW_REMOVE_BUTTON_SELECTORS = [
   'button[data-test-id*="remove" i]',
   'button[data-test-id*="delete" i]',
   'button[data-test-id*="close" i]',
+  'button[data-testid*="remove" i]',
+  'button[data-testid*="delete" i]',
   'button.cancel-button',
   'button.remove-button',
 ];
@@ -76,6 +77,10 @@ const PREVIEW_SELECTORS = [
   'input-area-v2 img[src^="data:"]',
   '.input-area-container img[src^="blob:"]',
   '.input-area-container img[src^="data:"]',
+  'form [data-testid*="attachment" i] img',
+  'form [data-testid*="image-preview" i]',
+  'form img[src^="blob:"]',
+  'form img[src^="data:"]',
 ];
 
 const UPLOAD_BUSY_SELECTORS = [
@@ -87,6 +92,8 @@ const UPLOAD_BUSY_SELECTORS = [
   'ms-prompt-box mat-progress-spinner',
   'ms-prompt-box [role="progressbar"]',
   'ms-prompt-box [aria-busy="true"]',
+  'form [data-testid*="attachment" i] [role="progressbar"]',
+  'form [data-testid*="attachment" i][aria-busy="true"]',
 ];
 
 /**
@@ -196,10 +203,7 @@ export function findPageComposerInput(
   doc: Document,
   platform: WebModelPlatform,
 ): HTMLElement | null {
-  if (platform === 'aistudio') {
-    return findAIStudioComposer(doc);
-  }
-  return queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
+  return getPlatformDomDriver(platform).findComposer(doc);
 }
 
 function findPageFileInput(doc: Document, composerEl: HTMLElement | null): HTMLInputElement | null {

@@ -30,6 +30,7 @@ import {
   resolveExistingConversationTabId,
   sendTopFrameContentCmd,
 } from './tab-adapter';
+import { handlePluginUiAction } from './plugin-runtime';
 import { BackgroundActionEnv, UiActionInvocation } from './ui-action-env';
 
 export async function handleWorkspaceAndSystemUiAction(
@@ -1160,7 +1161,7 @@ export async function handleWorkspaceAndSystemUiAction(
                 return true;
               }
     default:
-      return false;
+      return handlePluginUiAction(env, call);
   }
   return true;
 }

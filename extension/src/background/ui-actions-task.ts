@@ -35,6 +35,7 @@ import {
   resolveExistingConversationTabId,
   sendTopFrameContentCmd,
 } from './tab-adapter';
+import { getPlatformDescriptor } from '../platform/registry';
 import { resolveConversationModel, setConversationModel } from '../storage/conversation-model';
 import { BackgroundActionEnv, UiActionInvocation } from './ui-action-env';
 
@@ -45,7 +46,7 @@ function resolveEffectiveActionModelLabel(
 ): string | undefined {
   const cleanExplicit = (explicitLabel ?? '').replace(/\s+/g, ' ').trim();
   if (cleanExplicit) return cleanExplicit;
-  if (platform === 'aistudio' || !savedSel?.currentLabel) return undefined;
+  if (!getPlatformDescriptor(platform).capabilities.supportsInteractiveModelPicker || !savedSel?.currentLabel) return undefined;
   const formatted =
     formatModelDisplayLabel(
       resolveModelDisplayLabel(savedSel.currentLabel, [], savedSel.submenuLabel),
@@ -531,7 +532,9 @@ export async function handleTaskLifecycleUiAction(
                 if (!target) {
                   throw new Error('当前无历史会话可编辑，请直接在底部输入框发送新任务');
                 }
-                if (msg.modelChanged && msg.modelSelection && target.platform !== 'aistudio') {
+                const supportsPicker = getPlatformDescriptor(target.platform).capabilities
+                  .supportsInteractiveModelPicker;
+                if (msg.modelChanged && msg.modelSelection && supportsPicker) {
                   prefs = await savePreferences({
                     selectedModelByPlatform: {
                       ...(prefs.selectedModelByPlatform ?? {}),
@@ -539,13 +542,13 @@ export async function handleTaskLifecycleUiAction(
                     },
                   });
                 }
-                const effectiveDesiredModelFromMsg =
-                  target.platform === 'aistudio' ? undefined : msg.modelSelection;
+                const effectiveDesiredModelFromMsg = supportsPicker
+                  ? msg.modelSelection
+                  : undefined;
                 const slot = sessionManager.getOrCreateSlot(target.tabId, target.platform);
                 const cp = slot.runtime.getCheckpoint();
                 // The edited conversation's own model (not the GCB-wide one) unless the user just changed it.
-                const effectiveDesiredModel =
-                  target.platform === 'aistudio'
+                const effectiveDesiredModel = !supportsPicker
                     ? undefined
                     : (effectiveDesiredModelFromMsg ??
                       (await resolveConversationModel({
@@ -637,7 +640,7 @@ export async function handleTaskLifecycleUiAction(
                     }
                     await new Promise((r) => setTimeout(r, 120));
                   }
-                  if (effectiveDesiredModel && target.platform !== 'aistudio') {
+                  if (effectiveDesiredModel && supportsPicker) {
                     await sendTopFrameContentCmd(target.tabId, {
                       channel: 'gcb:content-cmd',
                       cmd: 'applyModelSelection',

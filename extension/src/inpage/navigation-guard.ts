@@ -1,8 +1,7 @@
-import { deriveAIStudioConversationKey } from '../adapter/aistudio';
-import { deriveConversationKey } from '../adapter/gemini/reader';
 import { isInsideGcbUi } from '../adapter/common/dom';
+import { getPlatformDomDriver } from '../adapter/registry';
+import { getPlatformDescriptor, WebModelPlatform } from '../platform/registry';
 import { ActiveTaskGuardState } from '../runtime-messages';
-import { WebModelPlatform } from '../storage/preferences';
 
 export const INPAGE_NAV_GUARD_HOST_ID = 'gcb-inpage-nav-guard-host';
 
@@ -46,42 +45,7 @@ const IGNORED_ACTION_SELECTOR = [
   'button[aria-label*="更多操作"]',
 ].join(', ');
 
-const NEW_CHAT_SELECTORS: Record<WebModelPlatform, string> = {
-  gemini: [
-    '[data-test-id="new-chat-button"]',
-    'side-nav-action-button[data-test-id*="new-chat"]',
-    'button[aria-label="New chat" i]',
-    'button[aria-label="Start new chat" i]',
-    'button[aria-label="New temporary chat" i]',
-    'button[aria-label="发起新对话"]',
-    'button[aria-label="发起新聊天"]',
-    'button[aria-label="新对话"]',
-    'button[aria-label="新聊天"]',
-    'button[aria-label="临时对话"]',
-    '[role="button"][aria-label="New chat" i]',
-    '[role="button"][aria-label="发起新对话"]',
-    '[role="button"][aria-label="新对话"]',
-    '[role="button"][aria-label="发起新聊天"]',
-  ].join(', '),
-  aistudio: [
-    'button[aria-label*="new chat" i]',
-    'button[aria-label*="new prompt" i]',
-    '[data-test-id*="new-chat"]',
-    '[data-test-id*="new-prompt"]',
-  ].join(', '),
-};
 
-const CONVERSATION_ITEM_SELECTORS: Record<WebModelPlatform, string> = {
-  gemini: [
-    '[data-test-id="conversation"]',
-    'conversation-list-item',
-    'conversations-list [role="button"]',
-    '.conversation-items-container [role="button"]',
-    'bard-sidenav .conversation[role="button"]',
-    'a.conversation',
-  ].join(', '),
-  aistudio: ['ms-prompt-history-item', 'ms-library-table tr[role="row"]'].join(', '),
-};
 
 const GUARD_MODAL_CSS = `
 :host {
@@ -253,9 +217,7 @@ const GUARD_MODAL_CSS = `
 `;
 
 function deriveKeyForPlatform(platform: WebModelPlatform, pathname: string, search: string): string {
-  return platform === 'aistudio'
-    ? deriveAIStudioConversationKey(pathname, search)
-    : deriveConversationKey(pathname, search);
+  return getPlatformDescriptor(platform).deriveConversationKey(pathname, search);
 }
 
 function extractCompactLabel(el: HTMLElement): string {
@@ -301,8 +263,9 @@ export function detectConversationSwitchTarget(
         : null;
   if (!el || isInsideGcbUi(el)) return null;
 
-  const fallbackOrigin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+  const desc = getPlatformDescriptor(platform);
+  const navSpec = getPlatformDomDriver(platform).navigation;
+  const fallbackOrigin = desc.origin;
   let currentUrl: URL;
   try {
     currentUrl = new URL(currentHref, fallbackOrigin);
@@ -353,7 +316,7 @@ export function detectConversationSwitchTarget(
     }
 
     const targetKey = deriveKeyForPlatform(platform, hrefUrl.pathname, hrefUrl.search);
-    const isNewChatAnchor = anchor.matches(NEW_CHAT_SELECTORS[platform]);
+    const isNewChatAnchor = anchor.matches(navSpec.newChatSelectors);
     if (hrefUrl.pathname === currentUrl.pathname && hrefUrl.search === currentUrl.search) {
       if (isNewChatAnchor && currentKey === 'conv:new') {
         return {
@@ -380,7 +343,7 @@ export function detectConversationSwitchTarget(
   }
 
   // 2. Non-anchor "New chat / New prompt" buttons
-  const newChatBtn = el.closest<HTMLElement>(NEW_CHAT_SELECTORS[platform]);
+  const newChatBtn = el.closest<HTMLElement>(navSpec.newChatSelectors);
   if (newChatBtn && !isInsideGcbUi(newChatBtn)) {
     return {
       element: newChatBtn,
@@ -391,7 +354,7 @@ export function detectConversationSwitchTarget(
   }
 
   // 3. Non-anchor SPA sidebar conversation list items
-  const convItem = el.closest<HTMLElement>(CONVERSATION_ITEM_SELECTORS[platform]);
+  const convItem = el.closest<HTMLElement>(navSpec.conversationItemSelectors);
   if (convItem && !isInsideGcbUi(convItem)) {
     if (isSelectedConversationItem(convItem)) {
       return null;
@@ -427,7 +390,8 @@ export function findNewChatTriggerElement(
   doc: Document,
   platform: WebModelPlatform,
 ): HTMLElement | null {
-  const candidates = Array.from(doc.querySelectorAll<HTMLElement>(NEW_CHAT_SELECTORS[platform]));
+  const navSpec = getPlatformDomDriver(platform).navigation;
+  const candidates = Array.from(doc.querySelectorAll<HTMLElement>(navSpec.newChatSelectors));
   for (const el of candidates) {
     if (isInsideGcbUi(el)) continue;
     if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') continue;
@@ -651,8 +615,7 @@ export function mountConversationNavigationGuard(
 
   const onBeforeUnload = (e: BeforeUnloadEvent) => {
     if (isBypassed() || !guardState.active) return;
-    const fallbackOrigin =
-      options.platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+    const fallbackOrigin = getPlatformDescriptor(options.platform).origin;
     try {
       const currentUrl = new URL(win.location.href, fallbackOrigin);
       const currentKey = deriveKeyForPlatform(

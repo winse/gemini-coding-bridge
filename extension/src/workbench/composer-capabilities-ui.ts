@@ -3,6 +3,7 @@ import {
   GeminiComposerToolsSnapshot,
   KNOWN_GEMINI_TOOL_DEFS,
 } from '../adapter/gemini/composer-tools';
+import { DEFAULT_WEB_MODEL_PLATFORM, getPlatformDescriptor } from '../platform/registry';
 import { BridgeDashboardState } from '../runtime-messages';
 
 export interface WorkbenchComposerCapabilitiesController {
@@ -295,8 +296,10 @@ export function mountWorkbenchComposerCapabilities(
 
   function isGeminiActivePlatform(): boolean {
     const plat =
-      latestState?.activeTabGemini?.platform ?? latestState?.preferences?.preferredPlatform ?? 'gemini';
-    return plat === 'gemini';
+      latestState?.activeTabGemini?.platform ??
+      latestState?.preferences?.preferredPlatform ??
+      DEFAULT_WEB_MODEL_PLATFORM;
+    return getPlatformDescriptor(plat).capabilities.supportsNativeComposerTools;
   }
 
   function hasSpeechSupport(): boolean {

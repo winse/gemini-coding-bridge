@@ -346,6 +346,10 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'requestCompaction' }
   | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
+  | { channel: 'gcb:ui-action'; action: 'reloadPlugins' }
+  | { channel: 'gcb:ui-action'; action: 'installPlugin'; pluginId: string }
+  | { channel: 'gcb:ui-action'; action: 'uninstallPlugin'; pluginId: string }
+  | { channel: 'gcb:ui-action'; action: 'syncPluginPermissions' }
   | { channel: 'gcb:ui-action'; action: 'openUsagePage' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace'; allowSubdirectoryDispatch?: boolean }
   | { channel: 'gcb:ui-action'; action: 'updateWorkspaceOptions'; workspaceId: string; allowSubdirectoryDispatch: boolean }

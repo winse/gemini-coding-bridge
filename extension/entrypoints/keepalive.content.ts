@@ -1,12 +1,13 @@
 import { defineContentScript } from 'wxt/sandbox';
 import { installBackgroundKeepAlive } from '../src/inpage/background-keepalive';
+import { listBuiltinPlatformMatchPatterns } from '../src/platform/registry';
 
 /**
- * MAIN-world `document_start` shim that keeps background GCB worker tabs (Dock / subagents)
- * rendering while hidden. Passive on normal user tabs; see `src/inpage/background-keepalive.ts`.
+ * MAIN-world `document_start` shim for built-in platforms (`gemini` & `aistudio`).
+ * External plugins register `content-scripts/keepalive.js` dynamically on their own origins.
  */
 export default defineContentScript({
-  matches: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+  matches: listBuiltinPlatformMatchPatterns(),
   runAt: 'document_start',
   world: 'MAIN',
   allFrames: false,
