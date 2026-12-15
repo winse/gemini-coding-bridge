@@ -270,7 +270,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     '[内置本地工具签名]',
     ...toolLines,
     ...mcpLines,
-    '[输出协议] 每轮回复末尾必须且仅输出 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识；切勿只输出“接下来读取/继续检查…”等纯文本行动预告而不附带代码块。',
+    '[输出协议] 每轮回复末尾必须且仅输出 1 个完整闭合的 ```gcb 代码块（calls / ask / done）并严格回显本轮标识；切勿调用 Canvas / Artifacts / Code Interpreter 承载 gcb 代码块，必须直接在对话回复末尾内联输出，也切勿只输出“接下来读取/继续检查…”等纯文本行动预告而不附带代码块。',
     '[输出格式示例]',
     '```gcb',
     `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[{"id":"c1","name":"project_info","args":{}}]}`,
