@@ -2,6 +2,7 @@ import { getHostFocusGuard, runWithTemporaryHostFocus } from '../../inpage/focus
 import { ComposerImageAttachment } from '../../runtime-messages';
 import { WebModelPlatform } from '../../storage/preferences';
 import { findAIStudioComposer } from '../aistudio/reader';
+import { findChatGptComposer } from '../chatgpt/reader';
 import { isInsideGcbUi, queryFirstVisible } from './dom';
 import { GEMINI_SELECTORS } from '../gemini/selectors';
 
@@ -59,6 +60,8 @@ const PREVIEW_REMOVE_BUTTON_SELECTORS = [
   'button[data-test-id*="remove" i]',
   'button[data-test-id*="delete" i]',
   'button[data-test-id*="close" i]',
+  'button[data-testid*="remove" i]',
+  'button[data-testid*="delete" i]',
   'button.cancel-button',
   'button.remove-button',
 ];
@@ -76,6 +79,10 @@ const PREVIEW_SELECTORS = [
   'input-area-v2 img[src^="data:"]',
   '.input-area-container img[src^="blob:"]',
   '.input-area-container img[src^="data:"]',
+  'form [data-testid*="attachment" i] img',
+  'form [data-testid*="image-preview" i]',
+  'form img[src^="blob:"]',
+  'form img[src^="data:"]',
 ];
 
 const UPLOAD_BUSY_SELECTORS = [
@@ -87,6 +94,8 @@ const UPLOAD_BUSY_SELECTORS = [
   'ms-prompt-box mat-progress-spinner',
   'ms-prompt-box [role="progressbar"]',
   'ms-prompt-box [aria-busy="true"]',
+  'form [data-testid*="attachment" i] [role="progressbar"]',
+  'form [data-testid*="attachment" i][aria-busy="true"]',
 ];
 
 /**
@@ -198,6 +207,9 @@ export function findPageComposerInput(
 ): HTMLElement | null {
   if (platform === 'aistudio') {
     return findAIStudioComposer(doc);
+  }
+  if (platform === 'chatgpt') {
+    return findChatGptComposer(doc);
   }
   return queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
 }

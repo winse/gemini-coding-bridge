@@ -2,6 +2,7 @@ import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { WebModelPlatform } from '../../storage/preferences';
 import { NativeSidebarConversation } from '../../workbench/sidebar-model';
 import { deriveAIStudioConversationKey } from '../aistudio/reader';
+import { deriveChatGptConversationKey } from '../chatgpt/reader';
 import { deriveConversationKey } from '../gemini/reader';
 import { isInsideGcbUi } from './dom';
 
@@ -40,7 +41,7 @@ const SIDEBAR_ICON_LIGATURE_NOISE = new Set([
 ]);
 
 const GENERIC_DOC_TITLE_RE =
-  /^(?:gemini|google gemini|google ai studio|ai studio|new chat|untitled prompt|新对话|新聊天)$/i;
+  /^(?:gemini|google gemini|google ai studio|ai studio|chatgpt|openai chatgpt|new chat|untitled prompt|新对话|新聊天)$/i;
 
 const ACTION_MENU_BUTTON_SELECTORS = [
   'button[data-test-id="actions-menu-button"]',
@@ -57,6 +58,8 @@ const MENU_PANEL_SELECTORS = [
   '.cdk-overlay-container .mat-mdc-menu-panel',
   '.cdk-overlay-container [role="menu"]',
   '.cdk-overlay-container .cdk-overlay-pane',
+  '[data-radix-popper-content-wrapper] [role="menu"]',
+  '[role="menu"][data-state="open"]',
 ].join(', ');
 
 const MENU_ITEM_SELECTORS = [
@@ -79,13 +82,15 @@ const ACTION_LABEL_PATTERNS: Record<NativeSidebarActionKind, RegExp> = {
 const STEALTH_STYLE_ID = 'gcb-stealth-sidebar-overlay-style';
 
 function deriveKey(platform: WebModelPlatform, pathname: string, search: string): string {
-  return platform === 'aistudio'
-    ? deriveAIStudioConversationKey(pathname, search)
-    : deriveConversationKey(pathname, search);
+  if (platform === 'aistudio') return deriveAIStudioConversationKey(pathname, search);
+  if (platform === 'chatgpt') return deriveChatGptConversationKey(pathname, search);
+  return deriveConversationKey(pathname, search);
 }
 
 function getOrigin(platform: WebModelPlatform): string {
-  return platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+  if (platform === 'aistudio') return 'https://aistudio.google.com';
+  if (platform === 'chatgpt') return 'https://chatgpt.com';
+  return 'https://gemini.google.com';
 }
 
 function extractCleanTitle(el: Element): string {
@@ -248,7 +253,9 @@ function cleanDocumentTitle(rawTitle: string | null | undefined, platform: WebMo
   const stripped =
     platform === 'aistudio'
       ? t.replace(/\s*[-–—|·]\s*(?:Google\s+)?AI\s+Studio$/i, '').trim()
-      : t.replace(/\s*[-–—|·]\s*(?:Google\s+)?Gemini$/i, '').trim();
+      : platform === 'chatgpt'
+        ? t.replace(/\s*[-–—|·]\s*(?:OpenAI\s+)?ChatGPT$/i, '').trim()
+        : t.replace(/\s*[-–—|·]\s*(?:Google\s+)?Gemini$/i, '').trim();
   if (!stripped || GENERIC_DOC_TITLE_RE.test(stripped)) return null;
   return stripped.slice(0, 120);
 }
@@ -279,7 +286,11 @@ function collectSidebarRows(
   const navRoot =
     platform === 'gemini'
       ? doc.querySelector<HTMLElement>('bard-sidenav, conversations-list, nav') ?? doc.body
-      : doc.querySelector<HTMLElement>('ms-sidenav, nav, aside') ?? doc.body;
+      : platform === 'chatgpt'
+        ? doc.querySelector<HTMLElement>(
+            '#stage-slideover-sidebar, nav[aria-label*="Chat history" i], nav, aside',
+          ) ?? doc.body
+        : doc.querySelector<HTMLElement>('ms-sidenav, nav, aside') ?? doc.body;
   if (!navRoot) return [];
 
   const selector =
@@ -291,11 +302,18 @@ function collectSidebarRows(
           'a.conversation[href]',
           'bard-sidenav a[href*="/app/"]',
         ].join(', ')
-      : [
-          'ms-prompt-history-item',
-          'a[href*="/prompts/"]',
-          'a[href*="/apps/"]',
-        ].join(', ');
+      : platform === 'chatgpt'
+        ? [
+            'a[data-sidebar-item="true"][href*="/c/"]',
+            '[data-testid^="history-item-"]',
+            'nav a[href*="/c/"]',
+            'aside a[href*="/c/"]',
+          ].join(', ')
+        : [
+            'ms-prompt-history-item',
+            'a[href*="/prompts/"]',
+            'a[href*="/apps/"]',
+          ].join(', ');
 
   const candidates = Array.from(navRoot.querySelectorAll<HTMLElement>(selector));
   const seenKeys = new Set<string>();
@@ -375,7 +393,9 @@ export function readActiveConversationTitle(
   const headerSel =
     platform === 'gemini'
       ? 'header [data-test-id="conversation-title"], .conversation-title-container .conversation-title, top-bar-actions .conversation-title'
-      : 'ms-prompt-header .title, [data-test-id="prompt-title"]';
+      : platform === 'chatgpt'
+        ? 'header [data-testid="conversation-title"], header h1'
+        : 'ms-prompt-header .title, [data-test-id="prompt-title"]';
   const headerEl = doc.querySelector<HTMLElement>(headerSel);
   if (headerEl && !isInsideGcbUi(headerEl)) {
     const hTitle = extractCleanTitle(headerEl);
@@ -398,7 +418,7 @@ function withStealthOverlay<T>(doc: Document, enable: boolean, fn: () => Promise
     style = doc.createElement('style');
     style.id = STEALTH_STYLE_ID;
     style.textContent =
-      '.cdk-overlay-container .cdk-overlay-pane, .cdk-overlay-container .cdk-overlay-backdrop { opacity: 0 !important; transition: none !important; }';
+      '.cdk-overlay-container .cdk-overlay-pane, .cdk-overlay-container .cdk-overlay-backdrop, [data-radix-popper-content-wrapper] { opacity: 0 !important; transition: none !important; }';
     (doc.head ?? doc.documentElement)?.appendChild(style);
   }
   return fn().finally(() => {
