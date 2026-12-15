@@ -1,9 +1,11 @@
+import {
+  hydratePluginRegistryFromStorage,
+  registerPluginPlatforms,
+} from '../../src/platform/registry';
 import { BridgeDashboardState, SidePanelActionMessage } from '../../src/runtime-messages';
 import { mountSetupPageApp } from './ui';
 
-async function sendAction(
-  msg: SidePanelActionMessage,
-): Promise<BridgeDashboardState> {
+async function sendAction(msg: SidePanelActionMessage): Promise<BridgeDashboardState> {
   const resp = (await chrome.runtime.sendMessage(msg)) as {
     ok: boolean;
     state?: BridgeDashboardState;
@@ -12,12 +14,27 @@ async function sendAction(
   if (!resp?.ok || !resp.state) {
     throw new Error(resp?.error ?? '执行配置操作失败');
   }
+  if (resp.state.hostInfo?.plugins) {
+    registerPluginPlatforms(resp.state.hostInfo.plugins);
+  }
   return resp.state;
+}
+
+async function requestOriginPermissionIfSupported(matchPattern?: string): Promise<void> {
+  if (!matchPattern || typeof chrome === 'undefined' || !chrome.permissions?.request) {
+    return;
+  }
+  const granted = await chrome.permissions.request({ origins: [matchPattern] });
+  if (!granted) {
+    throw new Error(`未授予 ${matchPattern} 域名访问权限，插件脚本暂未激活`);
+  }
 }
 
 function bootstrapSetup(): void {
   const root = document.getElementById('setup-app');
   if (!root) return;
+
+  void hydratePluginRegistryFromStorage();
 
   const detectedExtensionId =
     (typeof chrome !== 'undefined' && chrome.runtime?.id) || 'abcdefghijklmnopabcdefghijklmnop';
@@ -56,6 +73,30 @@ function bootstrapSetup(): void {
         chromeUserDataDir: params.chromeUserDataDir,
         chromeProfileDirectory: params.chromeProfileDirectory,
       });
+    },
+    async installPlugin(pluginId, matchPattern) {
+      // Request optional host permission synchronously inside the user gesture before RPC roundtrip
+      await requestOriginPermissionIfSupported(matchPattern).catch(() => undefined);
+      await sendAction({
+        channel: 'gcb:ui-action',
+        action: 'installPlugin',
+        pluginId,
+      });
+      return sendAction({ channel: 'gcb:ui-action', action: 'syncPluginPermissions' });
+    },
+    async uninstallPlugin(pluginId) {
+      return sendAction({
+        channel: 'gcb:ui-action',
+        action: 'uninstallPlugin',
+        pluginId,
+      });
+    },
+    async reloadPlugins() {
+      return sendAction({ channel: 'gcb:ui-action', action: 'reloadPlugins' });
+    },
+    async authorizePluginOrigin(matchPattern) {
+      await requestOriginPermissionIfSupported(matchPattern);
+      return sendAction({ channel: 'gcb:ui-action', action: 'syncPluginPermissions' });
     },
     async savePreferences(patch) {
       return sendAction({

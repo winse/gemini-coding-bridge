@@ -4,6 +4,8 @@ import {
   isValidChromeExtensionId,
   parseAllowedCommandSignatures,
 } from '../../src/setup/generator';
+import { listPlatformDescriptors, listPlatformHostnames, subscribePlatformRegistry } from '../../src/platform/registry';
+import { renderSetupPluginCard, SetupPluginActions } from '../../src/setup/plugin-card-ui';
 import { ApprovalPolicy, clampConcurrency, WebModelPlatform } from '../../src/storage/preferences';
 
 export interface SetupPreferencesPatch {
@@ -26,7 +28,7 @@ export interface SetupPreferencesPatch {
   dockAutoApproveSafeEdits?: boolean;
 }
 
-export interface SetupPageController {
+export interface SetupPageController extends SetupPluginActions {
   detectedExtensionId: string;
   checkConnection(): Promise<BridgeDashboardState>;
   pickWorkspace(allowSubdirectoryDispatch?: boolean): Promise<BridgeDashboardState>;
@@ -840,10 +842,10 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     const platGroup = el('div', 'input-row');
     platGroup.appendChild(el('span', 'field-label', '默认后台平台:'));
     const platSeg = el('div', 'seg-bar');
-    for (const p of [
-      { id: 'gemini', label: 'Gemini Web' },
-      { id: 'aistudio', label: 'AI Studio' },
-    ] as const) {
+    for (const p of listPlatformDescriptors().map((d) => ({
+      id: d.id,
+      label: d.id === 'gemini' ? d.displayName : d.shortLabel,
+    }))) {
       const b = el('button', `seg-btn ${form.dockDefaultPlatform === p.id ? 'active' : ''}`.trim(), p.label);
       b.type = 'button';
       b.dataset.testid = `dock-platform-${p.id}`;
@@ -988,6 +990,18 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     dockBtnRow.append(installDockBtn, saveDockPrefsBtn);
     dockCard.appendChild(dockBtnRow);
     rightCol.appendChild(dockCard);
+    rightCol.appendChild(
+      renderSetupPluginCard({
+        hostReady,
+        dashboard,
+        controller,
+        onDashboardUpdated(next) {
+          dashboard = next;
+          render();
+        },
+        setFeedback,
+      }),
+    );
 
     grid.append(leftCol, rightCol);
     shell.appendChild(grid);
@@ -1036,7 +1050,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       el(
         'div',
         'keepalive-step',
-        '2. 加入常驻活跃白名单：在「常规 → 始终让这些网站保持活跃状态」点击添加，手动输入 gemini.google.com 与 aistudio.google.com（浏览器不再回收内存）。',
+        `2. 加入常驻活跃白名单：在「常规 → 始终让这些网站保持活跃状态」点击添加，手动输入 ${listPlatformHostnames().join('、')}（浏览器不再回收内存）。`,
       ),
       el(
         'div',
@@ -1072,7 +1086,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       el(
         'div',
         'keepalive-step',
-        '2. 排除睡眠标签页：在「睡眠标签页 → 从不将这些网站置于睡眠状态」点击添加 gemini.google.com 与 aistudio.google.com（后台图标不再变灰）。',
+        `2. 排除睡眠标签页：在「睡眠标签页 → 从不将这些网站置于睡眠状态」点击添加 ${listPlatformHostnames().join('、')}（后台图标不再变灰）。`,
       ),
       el(
         'div',
@@ -1087,21 +1101,16 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     );
 
     const domainBtnRow = el('div', 'btn-row');
-    const copyGeminiDomainBtn = el('button', 'btn btn-xs', '复制 gemini.google.com');
-    copyGeminiDomainBtn.type = 'button';
-    copyGeminiDomainBtn.dataset.testid = 'btn-copy-domain-gemini';
-    copyGeminiDomainBtn.addEventListener('click', () => {
-      void navigator.clipboard?.writeText('gemini.google.com');
-      setFeedback('已复制域名：gemini.google.com');
-    });
-    const copyAiStudioDomainBtn = el('button', 'btn btn-xs', '复制 aistudio.google.com');
-    copyAiStudioDomainBtn.type = 'button';
-    copyAiStudioDomainBtn.dataset.testid = 'btn-copy-domain-aistudio';
-    copyAiStudioDomainBtn.addEventListener('click', () => {
-      void navigator.clipboard?.writeText('aistudio.google.com');
-      setFeedback('已复制域名：aistudio.google.com');
-    });
-    domainBtnRow.append(copyGeminiDomainBtn, copyAiStudioDomainBtn);
+    for (const desc of listPlatformDescriptors()) {
+      const copyDomainBtn = el('button', 'btn btn-xs', `复制 ${desc.hostname}`);
+      copyDomainBtn.type = 'button';
+      copyDomainBtn.dataset.testid = `btn-copy-domain-${desc.id}`;
+      copyDomainBtn.addEventListener('click', () => {
+        void navigator.clipboard?.writeText(desc.hostname);
+        setFeedback(`已复制域名：${desc.hostname}`);
+      });
+      domainBtnRow.appendChild(copyDomainBtn);
+    }
     edgeBox.appendChild(domainBtnRow);
 
     // Column 3: Independent Non-Minimized Window Trick (Anti Window-Occlusion)
