@@ -1,6 +1,7 @@
 import { getHostFocusGuard, runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { WebModelPlatform } from '../../storage/preferences';
 import { findAIStudioComposer } from '../aistudio/reader';
+import { findChatGptComposer } from '../chatgpt/reader';
 import { GEMINI_SELECTORS } from '../gemini/selectors';
 import { isInsideGcbUi, queryFirstVisible } from './dom';
 import { TextAttachmentPayload } from './types';
@@ -44,6 +45,10 @@ const ATTACHMENT_CHIP_SELECTORS = [
   'input-area-v2 img[src^="data:"]',
   '.input-area-container img[src^="blob:"]',
   '.input-area-container img[src^="data:"]',
+  'form [data-testid*="attachment" i]',
+  'form [data-testid*="file-thumbnail" i]',
+  'form img[src^="blob:"]',
+  'form img[src^="data:"]',
 ];
 
 const ATTACHMENT_REMOVE_BUTTON_SELECTORS = [
@@ -62,6 +67,8 @@ const ATTACHMENT_REMOVE_BUTTON_SELECTORS = [
   'button[data-test-id*="remove" i]',
   'button[data-test-id*="delete" i]',
   'button[data-test-id*="close" i]',
+  'button[data-testid*="remove" i]',
+  'button[data-testid*="delete" i]',
   'button.cancel-button',
   'button.remove-button',
 ];
@@ -77,6 +84,8 @@ const ATTACHMENT_BUSY_SELECTORS = [
   'ms-prompt-box [aria-busy="true"]',
   'ms-file-preview [aria-busy="true"]',
   'uploader-file-preview [aria-busy="true"]',
+  'form [data-testid*="attachment" i] [role="progressbar"]',
+  'form [data-testid*="attachment" i][aria-busy="true"]',
 ];
 
 const UNSUPPORTED_FILE_ALERT_RE =
@@ -164,6 +173,9 @@ function hasUnsupportedUploadAlert(doc: Document): string | null {
 function findComposerElement(doc: Document, platform: WebModelPlatform): HTMLElement | null {
   if (platform === 'aistudio') {
     return findAIStudioComposer(doc);
+  }
+  if (platform === 'chatgpt') {
+    return findChatGptComposer(doc);
   }
   return queryFirstVisible<HTMLElement>(doc, GEMINI_SELECTORS.composerInputs);
 }

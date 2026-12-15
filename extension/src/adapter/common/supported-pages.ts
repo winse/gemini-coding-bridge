@@ -1,6 +1,13 @@
 import { WebModelPlatform } from '../../storage/preferences';
 import { findAIStudioComposer, normalizeAIStudioPathname } from '../aistudio/reader';
 import {
+  findChatGptComposer,
+  isSupportedChatGptChatPathname,
+  normalizeChatGptPathname,
+} from '../chatgpt/reader';
+
+export { isSupportedChatGptChatPathname, normalizeChatGptPathname };
+import {
   hasActiveHostModalOverlay,
   isElementVisible,
   isInsideGcbUi,
@@ -74,7 +81,10 @@ export function isSupportedModelPageUrl(
     if (platform === 'gemini') {
       return parsed.hostname === 'gemini.google.com' && isSupportedGeminiChatPathname(parsed.pathname);
     }
-    return parsed.hostname === 'aistudio.google.com' && isSupportedAIStudioChatPathname(parsed.pathname);
+    if (platform === 'aistudio') {
+      return parsed.hostname === 'aistudio.google.com' && isSupportedAIStudioChatPathname(parsed.pathname);
+    }
+    return parsed.hostname === 'chatgpt.com' && isSupportedChatGptChatPathname(parsed.pathname);
   } catch {
     return false;
   }
@@ -97,6 +107,9 @@ export function detectSupportedPlatformFromUrl(
     if (parsed.hostname === 'aistudio.google.com') {
       return isSupportedAIStudioChatPathname(parsed.pathname) ? 'aistudio' : null;
     }
+    if (parsed.hostname === 'chatgpt.com') {
+      return isSupportedChatGptChatPathname(parsed.pathname) ? 'chatgpt' : null;
+    }
     return null;
   } catch {
     return null;
@@ -112,6 +125,9 @@ export function hasVisibleModelComposer(
 ): boolean {
   if (platform === 'aistudio') {
     return Boolean(findAIStudioComposer(doc));
+  }
+  if (platform === 'chatgpt') {
+    return Boolean(findChatGptComposer(doc));
   }
   for (const sel of GEMINI_SELECTORS.composerInputs) {
     const matches = doc.querySelectorAll<HTMLElement>(sel);

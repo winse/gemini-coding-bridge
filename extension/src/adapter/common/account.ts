@@ -30,6 +30,7 @@ const ACCOUNT_SELECTORS = [
   'button[aria-label*="Google 帳戶"]',
   'a[aria-label*="Google 賬戶"]',
   'button[aria-label*="Google 賬戶"]',
+  '[data-testid="profile-button"]',
   '[data-email]',
   'img[alt*="@"]',
   '[aria-label*="@"]',
@@ -47,6 +48,8 @@ const CONTENT_AREA_SELECTOR = [
   'model-response',
   'ms-chat-turn',
   'ms-prompt-chunk',
+  'article[data-testid^="conversation-turn-"]',
+  '[data-message-author-role]',
   '[data-test-id="chat-history-container"]',
 ].join(', ');
 
@@ -76,7 +79,16 @@ export function accountIndexFromUrl(href: string): number {
   }
 }
 
+function isChatGptHref(href: string): boolean {
+  try {
+    return new URL(href).hostname === 'chatgpt.com';
+  } catch {
+    return false;
+  }
+}
+
 export function fallbackAccountKey(href: string): string {
+  if (isChatGptHref(href)) return 'chatgpt-default';
   return `google-u${accountIndexFromUrl(href)}`;
 }
 
@@ -93,6 +105,7 @@ function extractDisplayName(label: string, email: string): string | undefined {
 
 export function buildAccountLabel(email: string | undefined, displayName: string | undefined, href: string): string {
   if (email) return displayName ? `${displayName} <${email}>` : email;
+  if (isChatGptHref(href)) return 'ChatGPT 账号（未识别邮箱）';
   return `Google 账号 #${accountIndexFromUrl(href)}（未识别邮箱）`;
 }
 
