@@ -35,6 +35,7 @@ import { GeminiComposerToolsSnapshot } from '../../src/adapter/gemini/composer-t
 import { WORKBENCH_HANDOFF_STORAGE_KEY } from '../../src/background/composer-bridge';
 import { WorkspaceFileSuggestItem } from '../../src/native/client';
 import { mountWorkbenchAtFileSuggest } from '../../src/workbench/at-file-suggest-ui';
+import { mountWorkbenchChatGptPlatformUi } from '../../src/workbench/chatgpt-platform-ui';
 import { mountWorkbenchComposerCapabilities } from '../../src/workbench/composer-capabilities-ui';
 import { enhanceWorkbenchTimelineAndTooltips } from '../../src/workbench/model-switch-and-tooltip-ui';
 import { enhanceUiResponsiveness } from '../../src/workbench/responsiveness';
@@ -693,9 +694,13 @@ function bootstrapWorkbench(): void {
     const urlPlatform = searchParams.get('platform');
     const platform =
       s?.activeTabGemini?.platform ??
-      (urlPlatform === 'aistudio' || urlPlatform === 'gemini' ? urlPlatform : undefined) ??
+      (urlPlatform === 'aistudio' || urlPlatform === 'chatgpt' || urlPlatform === 'gemini'
+        ? urlPlatform
+        : undefined) ??
       s?.preferences?.preferredPlatform;
-    return platform === 'aistudio' ? 'aistudio' : 'gemini';
+    if (platform === 'aistudio') return 'aistudio';
+    if (platform === 'chatgpt') return 'chatgpt';
+    return 'gemini';
   };
 
   const applyState = (next: BridgeDashboardState) => {
@@ -706,6 +711,7 @@ function bootstrapWorkbench(): void {
     app.updateState(next);
     atSuggestUi.updateDashboardState(next);
     composerCapabilitiesUi.updateState(next);
+    chatGptPlatformUi.syncState(next);
 
     const nextPlatform = resolveActiveModelPlatform(next);
     const nextTabId = next.activeTabGemini?.tabId ?? next.checkpoint?.binding.tabId ?? null;
@@ -1050,7 +1056,11 @@ function bootstrapWorkbench(): void {
 
   const rawPlatformParam = searchParams.get('platform');
   const initialPlatform: WebModelPlatform =
-    rawPlatformParam === 'aistudio' ? 'aistudio' : 'gemini';
+    rawPlatformParam === 'aistudio'
+      ? 'aistudio'
+      : rawPlatformParam === 'chatgpt'
+        ? 'chatgpt'
+        : 'gemini';
   const initialReadOnlyModel = initialPlatform === 'aistudio';
 
   let lastModelRefreshTabId: number | null = null;
@@ -1246,6 +1256,21 @@ function bootstrapWorkbench(): void {
           totalIndexed: r.totalIndexed ?? 0,
           isMultiFolder: Boolean(r.isMultiFolder),
         };
+      },
+    },
+    document,
+  );
+
+  const chatGptPlatformUi = mountWorkbenchChatGptPlatformUi(
+    root,
+    {
+      isEmbedded: embedded,
+      async updatePreferences(patch) {
+        await sendScopedAction({
+          channel: 'gcb:ui-action',
+          action: 'updatePreferences',
+          patch,
+        });
       },
     },
     document,
