@@ -4,6 +4,12 @@ import { classifyDomUserTurn } from '../../storage/history-sync';
 import { WebModelPlatform } from '../../storage/preferences';
 import { computeAIStudioTurnKey, deriveAIStudioConversationKey } from '../aistudio/reader';
 import { AISTUDIO_SELECTORS } from '../aistudio/selectors';
+import {
+  collectChatGptTurns,
+  computeChatGptTurnKey,
+  deriveChatGptConversationKey,
+  isChatGptStopIndicatorPresent,
+} from '../chatgpt/reader';
 import { computeStableMessageKey, deriveConversationKey } from '../gemini/reader';
 import { GEMINI_SELECTORS } from '../gemini/selectors';
 import { extractAssistantText, extractUserTurnBlockText } from './display';
@@ -17,6 +23,8 @@ export type { EditUserTurnParams, EditUserTurnResult } from './types';
 const ASSISTANT_TURN_ANCESTOR_SELECTOR = [
   'model-response',
   '[data-message-author-role="model"]',
+  '[data-message-author-role="assistant"]',
+  'article[data-turn="assistant"]',
   '[data-test-id="model-response"]',
   '[data-gcb-role="assistant-message"]',
   '.chat-turn-container.model',
@@ -29,10 +37,14 @@ const MAIN_COMPOSER_ANCESTOR_SELECTOR = [
   'ms-prompt-box',
   'chat-input',
   '.gemini-composer',
+  '[data-testid="composer-background"]',
+  '#composer-background',
 ].join(', ');
 
 const TURN_SCOPE_SELECTOR = [
   'div.conversation-container',
+  'article[data-testid^="conversation-turn-"]',
+  '[data-testid^="conversation-turn-"]',
   '[data-test-id*="conversation-turn"]',
   '.turn-container',
   'ms-chat-turn',
@@ -42,6 +54,7 @@ const EDIT_BUTTON_SELECTORS = [
   'button.edit-button',
   'button.toggle-edit-button',
   'button[data-test-id*="edit" i]',
+  'button[data-testid*="edit" i]',
   'button[aria-label*="Edit" i]',
   'button[aria-label*="编辑"]',
   'button[aria-label*="編輯"]',
@@ -66,6 +79,10 @@ const UPDATE_BUTTON_SELECTORS = [
   'button[data-test-id*="update" i]',
   'button[data-test-id*="save" i]',
   'button[data-test-id*="submit" i]',
+  'button[data-testid*="update" i]',
+  'button[data-testid*="save" i]',
+  'button[data-testid*="submit" i]',
+  'button[data-testid*="send" i]',
   'button[aria-label*="Update" i]',
   'button[aria-label*="更新"]',
   'button[aria-label*="Save" i]',
@@ -664,6 +681,9 @@ function collectAssistantElements(doc: Document, platform: WebModelPlatform): HT
       return Boolean(el.querySelector('.chat-turn-container.model, .model-prompt-container'));
     });
   }
+  if (platform === 'chatgpt') {
+    return collectChatGptTurns(doc).assistantEls;
+  }
   return queryAllOrdered(doc, GEMINI_SELECTORS.assistantMessages);
 }
 
@@ -682,6 +702,8 @@ function findRealUserTurns(doc: Document, platform: WebModelPlatform): RealUserT
       if (role === 'user' || role === 'user-message') return true;
       return Boolean(el.querySelector('.chat-turn-container.user, .user-prompt-container'));
     });
+  } else if (platform === 'chatgpt') {
+    rawEls = collectChatGptTurns(doc).userEls;
   } else {
     rawEls = queryAllOrdered(doc, GEMINI_SELECTORS.userMessages);
   }
@@ -696,7 +718,9 @@ function findRealUserTurns(doc: Document, platform: WebModelPlatform): RealUserT
     const messageKey =
       platform === 'aistudio'
         ? computeAIStudioTurnKey(el, 'u', rawUserIndex)
-        : computeStableMessageKey(el, 'u', rawUserIndex);
+        : platform === 'chatgpt'
+          ? computeChatGptTurnKey(el, 'u', rawUserIndex)
+          : computeStableMessageKey(el, 'u', rawUserIndex);
     results.push({ el, cleanPrompt, rawText, messageKey, rawUserIndex });
   });
   return results;
@@ -967,6 +991,12 @@ function isPageCurrentlyGenerating(doc: Document, platform: WebModelPlatform): b
       ),
     );
   }
+  if (platform === 'chatgpt') {
+    return (
+      isChatGptStopIndicatorPresent(doc) ||
+      Boolean(doc.querySelector('.result-streaming, .streaming-animation'))
+    );
+  }
   for (const sel of GEMINI_SELECTORS.stopButtons) {
     const btn = doc.querySelector<HTMLButtonElement>(sel);
     if (btn && !isInsideGcbUi(btn) && isButtonInteractable(btn)) return true;
@@ -991,14 +1021,20 @@ function computePreEditBaseline(
   replacedAssistantTexts: string[];
 } {
   const fallbackOrigin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+    platform === 'aistudio'
+      ? 'https://aistudio.google.com'
+      : platform === 'chatgpt'
+        ? 'https://chatgpt.com'
+        : 'https://gemini.google.com';
   let convKey = 'conv:new';
   try {
     const url = new URL(locationHref, fallbackOrigin);
     convKey =
       platform === 'aistudio'
         ? deriveAIStudioConversationKey(url.pathname, url.search)
-        : deriveConversationKey(url.pathname, url.search);
+        : platform === 'chatgpt'
+          ? deriveChatGptConversationKey(url.pathname, url.search)
+          : deriveConversationKey(url.pathname, url.search);
   } catch {
     convKey = 'conv:new';
   }
@@ -1015,7 +1051,9 @@ function computePreEditBaseline(
   const getKey = (el: HTMLElement, idx: number): string =>
     platform === 'aistudio'
       ? computeAIStudioTurnKey(el, 'a', idx)
-      : computeStableMessageKey(el, 'a', idx);
+      : platform === 'chatgpt'
+        ? computeChatGptTurnKey(el, 'a', idx)
+        : computeStableMessageKey(el, 'a', idx);
 
   const getText = (el: HTMLElement): string =>
     platform === 'aistudio' ? (el.textContent ?? '').trim() : extractAssistantText(el);
@@ -1085,7 +1123,9 @@ export async function editUserTurnInPage(
       ? Array.from(doc.querySelectorAll<HTMLElement>(AISTUDIO_SELECTORS.turnContainers.join(', '))).filter(
           (el) => !isInsideGcbUi(el),
         )
-      : queryAllOrdered(doc, GEMINI_SELECTORS.userMessages);
+      : platform === 'chatgpt'
+        ? collectChatGptTurns(doc).userEls
+        : queryAllOrdered(doc, GEMINI_SELECTORS.userMessages);
   const containsOtherUserTurn = (container: HTMLElement | null): boolean => {
     if (!container) return true;
     return allRawUserEls.some((el) => el !== turnEl && container.contains(el));
@@ -1102,7 +1142,11 @@ export async function editUserTurnInPage(
   const resolvedHref =
     locationHref ??
     doc.defaultView?.location?.href ??
-    (platform === 'aistudio' ? 'https://aistudio.google.com/' : 'https://gemini.google.com/');
+    (platform === 'aistudio'
+      ? 'https://aistudio.google.com/'
+      : platform === 'chatgpt'
+        ? 'https://chatgpt.com/'
+        : 'https://gemini.google.com/');
 
   const baseline = computePreEditBaseline(doc, platform, turnEl, resolvedHref);
 
