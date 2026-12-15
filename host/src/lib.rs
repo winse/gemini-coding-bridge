@@ -9,6 +9,7 @@ pub mod lessons;
 pub mod mcp;
 pub mod mcp_server;
 pub mod output_filter;
+pub mod plugins;
 pub mod policy;
 pub mod rpc;
 pub mod setup;

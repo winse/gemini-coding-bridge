@@ -21,3 +21,7 @@ Thumbs.db
 
 # WorkBuddy local workspace data
 .workbuddy/
+
+# Standalone plugin cdylib build artifacts
+plugins/*/target/
+plugins/*/Cargo.lock
