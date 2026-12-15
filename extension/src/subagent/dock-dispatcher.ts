@@ -112,6 +112,9 @@ export function resolveDockTargetPlatform(
   if (norm === 'aistudio' || norm === 'ai-studio' || norm === 'google-ai-studio') {
     return 'aistudio';
   }
+  if (norm === 'chatgpt' || norm === 'chatgpt-web' || norm === 'openai') {
+    return 'chatgpt';
+  }
   if (norm === 'gemini' || norm === 'gemini-web') {
     return 'gemini';
   }

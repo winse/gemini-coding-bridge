@@ -9,6 +9,7 @@ use super::daemon_state::DaemonRecord;
 
 pub const DEFAULT_GEMINI_URL: &str = "https://gemini.google.com/app";
 pub const DEFAULT_AISTUDIO_URL: &str = "https://aistudio.google.com/prompts/new_chat";
+pub const DEFAULT_CHATGPT_URL: &str = "https://chatgpt.com/";
 
 #[derive(Debug, Clone, Default)]
 pub struct BrowserLaunchConfig {
@@ -61,6 +62,8 @@ impl BrowserLaunchConfig {
 
         let default_url = if is_aistudio_target(target_hint) {
             DEFAULT_AISTUDIO_URL
+        } else if is_chatgpt_target(target_hint) {
+            DEFAULT_CHATGPT_URL
         } else {
             DEFAULT_GEMINI_URL
         };
@@ -123,6 +126,13 @@ fn is_aistudio_target(target: &str) -> bool {
     matches!(
         target.trim().to_ascii_lowercase().as_str(),
         "aistudio" | "ai-studio" | "google-ai-studio"
+    )
+}
+
+fn is_chatgpt_target(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "chatgpt" | "chatgpt-web" | "openai"
     )
 }
 
@@ -427,6 +437,9 @@ mod tests {
 
         let resolved_call = raw.resolve_effective(None, Some("ai-studio"));
         assert_eq!(resolved_call.target_url, DEFAULT_AISTUDIO_URL);
+
+        let resolved_chatgpt = raw.resolve_effective(Some("gemini-web"), Some("chatgpt"));
+        assert_eq!(resolved_chatgpt.target_url, DEFAULT_CHATGPT_URL);
 
         let resolved_gemini = raw.resolve_effective(None, None);
         assert_eq!(resolved_gemini.target_url, DEFAULT_GEMINI_URL);
