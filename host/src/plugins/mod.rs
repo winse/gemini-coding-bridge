@@ -221,8 +221,8 @@ fn is_cdylib_extension(path: &Path) -> bool {
 #[cfg(windows)]
 fn load_cdylib_manifest_json(path: &Path) -> Result<String, String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
