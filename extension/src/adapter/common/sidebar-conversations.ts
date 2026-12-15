@@ -1,8 +1,7 @@
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
-import { WebModelPlatform } from '../../storage/preferences';
+import { getPlatformDescriptor, WebModelPlatform } from '../../platform/registry';
 import { NativeSidebarConversation } from '../../workbench/sidebar-model';
-import { deriveAIStudioConversationKey } from '../aistudio/reader';
-import { deriveConversationKey } from '../gemini/reader';
+import { getPlatformDomDriver } from '../registry';
 import { isInsideGcbUi } from './dom';
 
 export type NativeSidebarActionKind =
@@ -40,7 +39,7 @@ const SIDEBAR_ICON_LIGATURE_NOISE = new Set([
 ]);
 
 const GENERIC_DOC_TITLE_RE =
-  /^(?:gemini|google gemini|google ai studio|ai studio|new chat|untitled prompt|新对话|新聊天)$/i;
+  /^(?:gemini|google gemini|google ai studio|ai studio|chatgpt|openai chatgpt|new chat|untitled prompt|新对话|新聊天)$/i;
 
 const ACTION_MENU_BUTTON_SELECTORS = [
   'button[data-test-id="actions-menu-button"]',
@@ -79,13 +78,11 @@ const ACTION_LABEL_PATTERNS: Record<NativeSidebarActionKind, RegExp> = {
 const STEALTH_STYLE_ID = 'gcb-stealth-sidebar-overlay-style';
 
 function deriveKey(platform: WebModelPlatform, pathname: string, search: string): string {
-  return platform === 'aistudio'
-    ? deriveAIStudioConversationKey(pathname, search)
-    : deriveConversationKey(pathname, search);
+  return getPlatformDescriptor(platform).deriveConversationKey(pathname, search);
 }
 
 function getOrigin(platform: WebModelPlatform): string {
-  return platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+  return getPlatformDescriptor(platform).origin;
 }
 
 function extractCleanTitle(el: Element): string {
@@ -163,21 +160,9 @@ function resolveItemKeyAndRoute(
     }
   }
 
-  // Gemini Angular rows sometimes embed `c_<hex>` inside `jslog` or `data-conversation-id`
-  if (platform === 'gemini') {
-    const dataId =
-      item.getAttribute('data-conversation-id') ??
-      item.closest('[data-conversation-id]')?.getAttribute('data-conversation-id') ??
-      '';
-    if (dataId && /^[a-zA-Z0-9_-]{6,64}$/.test(dataId)) {
-      const cleanId = dataId.replace(/^c_/, '');
-      return { conversationKey: `conv:${cleanId}`, route: `/app/${cleanId}` };
-    }
-    const jslog = item.getAttribute('jslog') ?? '';
-    const jsMatch = jslog.match(/["']c_([a-f0-9]{8,32})["']/i);
-    if (jsMatch?.[1]) {
-      return { conversationKey: `conv:${jsMatch[1]}`, route: `/app/${jsMatch[1]}` };
-    }
+  const fallbackResolved = getPlatformDomDriver(platform).sidebar.resolveFallbackRowKey?.(item);
+  if (fallbackResolved) {
+    return fallbackResolved;
   }
 
   if (selected && currentKey && currentKey !== 'conv:new') {
@@ -276,10 +261,7 @@ function detectSelected(item: HTMLElement, container: HTMLElement): boolean {
 function cleanDocumentTitle(rawTitle: string | null | undefined, platform: WebModelPlatform): string | null {
   const t = (rawTitle ?? '').replace(/\s+/g, ' ').trim();
   if (!t) return null;
-  const stripped =
-    platform === 'aistudio'
-      ? t.replace(/\s*[-–—|·]\s*(?:Google\s+)?AI\s+Studio$/i, '').trim()
-      : t.replace(/\s*[-–—|·]\s*(?:Google\s+)?Gemini$/i, '').trim();
+  const stripped = t.replace(getPlatformDescriptor(platform).documentTitleSuffixRe, '').trim();
   if (!stripped || GENERIC_DOC_TITLE_RE.test(stripped)) return null;
   return stripped.slice(0, 120);
 }
@@ -307,26 +289,11 @@ function collectSidebarRows(
     // ignore
   }
 
-  const navRoot =
-    platform === 'gemini'
-      ? doc.querySelector<HTMLElement>('bard-sidenav, conversations-list, nav') ?? doc.body
-      : doc.querySelector<HTMLElement>('ms-sidenav, nav, aside') ?? doc.body;
+  const driver = getPlatformDomDriver(platform);
+  const navRoot = doc.querySelector<HTMLElement>(driver.sidebar.navRootSelector) ?? doc.body;
   if (!navRoot) return [];
 
-  const selector =
-    platform === 'gemini'
-      ? [
-          '[data-test-id="conversation"]',
-          'conversation-list-item',
-          'conversations-list a[href*="/app/"]',
-          'a.conversation[href]',
-          'bard-sidenav a[href*="/app/"]',
-        ].join(', ')
-      : [
-          'ms-prompt-history-item',
-          'a[href*="/prompts/"]',
-          'a[href*="/apps/"]',
-        ].join(', ');
+  const selector = driver.sidebar.rowSelector;
 
   const candidates = Array.from(navRoot.querySelectorAll<HTMLElement>(selector));
   const seenKeys = new Set<string>();
@@ -403,11 +370,8 @@ export function readActiveConversationTitle(
     return selectedRow.info.title;
   }
 
-  const headerSel =
-    platform === 'gemini'
-      ? 'header [data-test-id="conversation-title"], .conversation-title-container .conversation-title, top-bar-actions .conversation-title'
-      : 'ms-prompt-header .title, [data-test-id="prompt-title"]';
-  const headerEl = doc.querySelector<HTMLElement>(headerSel);
+  const headerSel = getPlatformDomDriver(platform).sidebar.headerTitleSelector;
+  const headerEl = headerSel ? doc.querySelector<HTMLElement>(headerSel) : null;
   if (headerEl && !isInsideGcbUi(headerEl)) {
     const hTitle = extractCleanTitle(headerEl);
     if (hTitle && !GENERIC_DOC_TITLE_RE.test(hTitle)) {
