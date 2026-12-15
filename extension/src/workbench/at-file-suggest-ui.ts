@@ -1,4 +1,5 @@
 import { WorkspaceFileSuggestItem } from '../native/client';
+import { getPlatformDescriptor } from '../platform/registry';
 import { BridgeDashboardState } from '../runtime-messages';
 import { SubagentSummaryRecord } from '../storage/indexeddb';
 import {
@@ -198,7 +199,10 @@ export function mountWorkbenchAtFileSuggest(
   }
 
   function getMatchingCloudConnectors(queryLower: string) {
-    if (latestState?.activeTabGemini?.platform === 'aistudio') {
+    if (
+      latestState?.activeTabGemini?.platform &&
+      !getPlatformDescriptor(latestState.activeTabGemini.platform).capabilities.supportsCloudConnectors
+    ) {
       return [];
     }
     if (!queryLower) {

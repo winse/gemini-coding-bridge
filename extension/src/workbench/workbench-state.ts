@@ -1,4 +1,5 @@
 import { ModelPickerOptionInfo } from '../runtime-messages';
+import { isValidPlatformKeyFormat } from '../platform/registry';
 import {
   normalizeSelectedModelByPlatform,
   SelectedModelByPlatform,
@@ -130,8 +131,9 @@ function normalizeCachedModelOptionsByPlatform(
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const out: CachedModelOptionsByPlatform = {};
-  for (const platform of ['gemini', 'aistudio'] as const) {
-    const list = normalizeModelOptionList(obj[platform]);
+  for (const [platform, val] of Object.entries(obj)) {
+    if (!isValidPlatformKeyFormat(platform)) continue;
+    const list = normalizeModelOptionList(val);
     if (list) out[platform] = list;
   }
   return Object.keys(out).length > 0 ? out : undefined;
