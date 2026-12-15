@@ -1,10 +1,13 @@
 import { accountIndexFromUrl } from '../adapter/common/account';
-import { deriveAIStudioConversationKey } from '../adapter/aistudio';
-import { deriveConversationKey } from '../adapter/gemini/reader';
 import {
   detectSupportedPlatformFromUrl,
   isSupportedModelPageUrl,
 } from '../adapter/common/supported-pages';
+import {
+  buildPlatformBoundConversationUrl,
+  getPlatformDescriptor,
+  listPlatformDescriptors,
+} from '../platform/registry';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -99,7 +102,7 @@ export async function sendTopFrameContentCmd<T>(
     const message = err instanceof Error ? err.message : String(err);
     if (/receiving end does not exist|could not establish connection/i.test(message)) {
       throw new Error(
-        '当前 Gemini / AI Studio 页面尚未加载最新扩展脚本（可能刚安装或重载了扩展），请按 F5 刷新当前页面后重试',
+        `当前 ${listPlatformDescriptors().map((d) => d.shortLabel).join(' / ')} 页面尚未加载最新扩展脚本（可能刚安装或重载了扩展），请按 F5 刷新当前页面后重试`,
       );
     }
     throw err;
@@ -107,25 +110,19 @@ export async function sendTopFrameContentCmd<T>(
 }
 
 export function getPlatformNewChatUrl(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/prompts/new_chat'
-    : 'https://gemini.google.com/app';
+  return getPlatformDescriptor(platform).newChatUrl;
 }
 
 export function getPlatformUrlPattern(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/*'
-    : 'https://gemini.google.com/*';
+  return getPlatformDescriptor(platform).matchPattern;
 }
 
 export function getPlatformOriginPrefix(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/'
-    : 'https://gemini.google.com/';
+  return `${getPlatformDescriptor(platform).origin}/`;
 }
 
 export function getPlatformDisplayName(platform: WebModelPlatform): string {
-  return platform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+  return getPlatformDescriptor(platform).displayName;
 }
 
 export function buildBoundConversationUrl(
@@ -133,60 +130,7 @@ export function buildBoundConversationUrl(
   binding: Pick<ConversationBinding, 'conversationKey' | 'route'>,
   currentTabUrl?: string,
 ): string | null {
-  const key = binding.conversationKey;
-  if (!key || key === 'conv:new') {
-    return null;
-  }
-  const origin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
-
-  if (binding.route && binding.route.startsWith('/')) {
-    try {
-      const candidate = new URL(binding.route, origin);
-      if (candidate.origin === origin) {
-        const derived =
-          platform === 'aistudio'
-            ? deriveAIStudioConversationKey(candidate.pathname, candidate.search)
-            : deriveConversationKey(candidate.pathname, candidate.search);
-        if (derived === key) {
-          return candidate.toString();
-        }
-      }
-    } catch {
-      // Fall through to key-based URL synthesis
-    }
-  }
-
-  let accountPrefix = '';
-  if (currentTabUrl) {
-    try {
-      const parsed = new URL(currentTabUrl);
-      const acctMatch = parsed.pathname.match(/^(\/u\/\d+)(?=\/|$)/);
-      if (acctMatch?.[1]) {
-        accountPrefix = acctMatch[1];
-      }
-    } catch {
-      // Ignore malformed currentTabUrl
-    }
-  }
-
-  if (platform === 'aistudio') {
-    if (key.startsWith('aistudio:prompt:')) {
-      const id = key.slice('aistudio:prompt:'.length);
-      return id ? `${origin}${accountPrefix}/prompts/${encodeURIComponent(id)}` : null;
-    }
-    if (key.startsWith('aistudio:app:')) {
-      const id = key.slice('aistudio:app:'.length);
-      return id ? `${origin}${accountPrefix}/apps/${encodeURIComponent(id)}` : null;
-    }
-    return null;
-  }
-
-  if (key.startsWith('conv:')) {
-    const id = key.slice('conv:'.length);
-    return id && id !== 'new' ? `${origin}${accountPrefix}/app/${encodeURIComponent(id)}` : null;
-  }
-  return null;
+  return buildPlatformBoundConversationUrl(platform, binding, currentTabUrl);
 }
 
 export const TAB_GROUP_ID_NONE = -1;
@@ -203,9 +147,7 @@ export function deriveConversationKeyFromUrl(
   }
   try {
     const parsed = new URL(rawUrl);
-    return platform === 'aistudio'
-      ? deriveAIStudioConversationKey(parsed.pathname, parsed.search)
-      : deriveConversationKey(parsed.pathname, parsed.search);
+    return getPlatformDescriptor(platform).deriveConversationKey(parsed.pathname, parsed.search);
   } catch {
     return null;
   }
@@ -750,16 +692,16 @@ export class TabMessagingAdapter implements PlatformAdapter {
   ): Promise<SendReceipt> {
     const { tabId, platform } = await this.resolveActiveOrBoundTab();
     const prefs = await loadPreferences().catch(() => null);
-    const desiredModel =
-      platform === 'aistudio'
-        ? undefined
-        : (options?.desiredModel ??
-          // Each conversation owns its model; only a brand-new chat starts from the GCB-wide one.
-          (await resolveConversationModel({
-            platform,
-            conversationKey: expected.conversationKey,
-            globalSelection: prefs?.selectedModelByPlatform?.[platform],
-          })));
+    const desiredModel = !getPlatformDescriptor(platform).capabilities
+      .supportsInteractiveModelPicker
+      ? undefined
+      : (options?.desiredModel ??
+        // Each conversation owns its model; only a brand-new chat starts from the GCB-wide one.
+        (await resolveConversationModel({
+          platform,
+          conversationKey: expected.conversationKey,
+          globalSelection: prefs?.selectedModelByPlatform?.[platform],
+        })));
     let effectiveText = text;
     if (this.outboundHydrator) {
       const hydrated = await this.outboundHydrator
@@ -817,7 +759,9 @@ export class TabMessagingAdapter implements PlatformAdapter {
     const { tabId, platform } = await this.resolveActiveOrBoundTab();
     // The caller resolves the conversation's own model (see `editAndRerunMessage`); never fall
     // back to the GCB-wide model here, or an edit would hijack the conversation's model.
-    const desiredModel = platform === 'aistudio' ? undefined : params.desiredModel;
+    const desiredModel = getPlatformDescriptor(platform).capabilities.supportsInteractiveModelPicker
+      ? params.desiredModel
+      : undefined;
     let hydratedMentionContext = params.hydratedMentionContext;
     if (hydratedMentionContext === undefined && this.outboundHydrator) {
       const hyd = await this.outboundHydrator
@@ -1039,9 +983,11 @@ export class TabMessagingAdapter implements PlatformAdapter {
       return { tabId: fallback.id, platform: targetPlatform };
     }
 
-    const label = getPlatformDisplayName(targetPlatform);
+    const desc = getPlatformDescriptor(targetPlatform);
+    const label = desc.displayName;
+    const shortChannel = desc.shortLabel;
     throw new Error(
-      `未找到已打开的 ${label} (${originPrefix}) 通道标签页，请点击右上角「${targetPlatform === 'aistudio' ? 'AI Studio' : 'Gemini'} 通道」打开`,
+      `未找到已打开的 ${label} (${originPrefix}) 通道标签页，请点击右上角「${shortChannel} 通道」打开`,
     );
   }
 
