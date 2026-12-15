@@ -1,5 +1,6 @@
 import { accountIndexFromUrl } from '../adapter/common/account';
 import { deriveAIStudioConversationKey } from '../adapter/aistudio';
+import { deriveChatGptConversationKey } from '../adapter/chatgpt';
 import { deriveConversationKey } from '../adapter/gemini/reader';
 import {
   detectSupportedPlatformFromUrl,
@@ -99,7 +100,7 @@ export async function sendTopFrameContentCmd<T>(
     const message = err instanceof Error ? err.message : String(err);
     if (/receiving end does not exist|could not establish connection/i.test(message)) {
       throw new Error(
-        '当前 Gemini / AI Studio 页面尚未加载最新扩展脚本（可能刚安装或重载了扩展），请按 F5 刷新当前页面后重试',
+        '当前 Gemini / AI Studio / ChatGPT 页面尚未加载最新扩展脚本（可能刚安装或重载了扩展），请按 F5 刷新当前页面后重试',
       );
     }
     throw err;
@@ -107,25 +108,27 @@ export async function sendTopFrameContentCmd<T>(
 }
 
 export function getPlatformNewChatUrl(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/prompts/new_chat'
-    : 'https://gemini.google.com/app';
+  if (platform === 'aistudio') return 'https://aistudio.google.com/prompts/new_chat';
+  if (platform === 'chatgpt') return 'https://chatgpt.com/';
+  return 'https://gemini.google.com/app';
 }
 
 export function getPlatformUrlPattern(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/*'
-    : 'https://gemini.google.com/*';
+  if (platform === 'aistudio') return 'https://aistudio.google.com/*';
+  if (platform === 'chatgpt') return 'https://chatgpt.com/*';
+  return 'https://gemini.google.com/*';
 }
 
 export function getPlatformOriginPrefix(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/'
-    : 'https://gemini.google.com/';
+  if (platform === 'aistudio') return 'https://aistudio.google.com/';
+  if (platform === 'chatgpt') return 'https://chatgpt.com/';
+  return 'https://gemini.google.com/';
 }
 
 export function getPlatformDisplayName(platform: WebModelPlatform): string {
-  return platform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+  if (platform === 'aistudio') return 'Google AI Studio';
+  if (platform === 'chatgpt') return 'ChatGPT Web';
+  return 'Gemini Web';
 }
 
 export function buildBoundConversationUrl(
@@ -138,7 +141,11 @@ export function buildBoundConversationUrl(
     return null;
   }
   const origin =
-    platform === 'aistudio' ? 'https://aistudio.google.com' : 'https://gemini.google.com';
+    platform === 'aistudio'
+      ? 'https://aistudio.google.com'
+      : platform === 'chatgpt'
+        ? 'https://chatgpt.com'
+        : 'https://gemini.google.com';
 
   if (binding.route && binding.route.startsWith('/')) {
     try {
@@ -147,7 +154,9 @@ export function buildBoundConversationUrl(
         const derived =
           platform === 'aistudio'
             ? deriveAIStudioConversationKey(candidate.pathname, candidate.search)
-            : deriveConversationKey(candidate.pathname, candidate.search);
+            : platform === 'chatgpt'
+              ? deriveChatGptConversationKey(candidate.pathname, candidate.search)
+              : deriveConversationKey(candidate.pathname, candidate.search);
         if (derived === key) {
           return candidate.toString();
         }
@@ -182,6 +191,14 @@ export function buildBoundConversationUrl(
     return null;
   }
 
+  if (platform === 'chatgpt') {
+    if (key.startsWith('chatgpt:c:')) {
+      const id = key.slice('chatgpt:c:'.length);
+      return id ? `${origin}/c/${encodeURIComponent(id)}` : null;
+    }
+    return null;
+  }
+
   if (key.startsWith('conv:')) {
     const id = key.slice('conv:'.length);
     return id && id !== 'new' ? `${origin}${accountPrefix}/app/${encodeURIComponent(id)}` : null;
@@ -203,9 +220,13 @@ export function deriveConversationKeyFromUrl(
   }
   try {
     const parsed = new URL(rawUrl);
-    return platform === 'aistudio'
-      ? deriveAIStudioConversationKey(parsed.pathname, parsed.search)
-      : deriveConversationKey(parsed.pathname, parsed.search);
+    if (platform === 'aistudio') {
+      return deriveAIStudioConversationKey(parsed.pathname, parsed.search);
+    }
+    if (platform === 'chatgpt') {
+      return deriveChatGptConversationKey(parsed.pathname, parsed.search);
+    }
+    return deriveConversationKey(parsed.pathname, parsed.search);
   } catch {
     return null;
   }
@@ -951,8 +972,14 @@ export class TabMessagingAdapter implements PlatformAdapter {
     }
 
     const label = getPlatformDisplayName(targetPlatform);
+    const shortChannel =
+      targetPlatform === 'aistudio'
+        ? 'AI Studio'
+        : targetPlatform === 'chatgpt'
+          ? 'ChatGPT'
+          : 'Gemini';
     throw new Error(
-      `未找到已打开的 ${label} (${originPrefix}) 通道标签页，请点击右上角「${targetPlatform === 'aistudio' ? 'AI Studio' : 'Gemini'} 通道」打开`,
+      `未找到已打开的 ${label} (${originPrefix}) 通道标签页，请点击右上角「${shortChannel} 通道」打开`,
     );
   }
 

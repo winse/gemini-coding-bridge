@@ -2,9 +2,9 @@ import { BridgeDashboardState, NavGuardConfirmedMessage } from '../runtime-messa
 import { WebModelPlatform } from '../storage/preferences';
 
 export function getNewChatUrl(platform: WebModelPlatform): string {
-  return platform === 'aistudio'
-    ? 'https://aistudio.google.com/prompts/new_chat'
-    : 'https://gemini.google.com/app';
+  if (platform === 'aistudio') return 'https://aistudio.google.com/prompts/new_chat';
+  if (platform === 'chatgpt') return 'https://chatgpt.com/';
+  return 'https://gemini.google.com/app';
 }
 
 export interface TabNavigator {
