@@ -6,11 +6,18 @@ import {
 } from '../../src/setup/generator';
 import { listPlatformDescriptors, listPlatformHostnames, subscribePlatformRegistry } from '../../src/platform/registry';
 import { renderSetupPluginCard, SetupPluginActions } from '../../src/setup/plugin-card-ui';
-import { ApprovalPolicy, clampConcurrency, WebModelPlatform } from '../../src/storage/preferences';
+import {
+  ApprovalPolicy,
+  clampConcurrency,
+  normalizeWorkbenchModeScope,
+  WebModelPlatform,
+  WorkbenchModeScope,
+} from '../../src/storage/preferences';
 
 export interface SetupPreferencesPatch {
   mode: PermissionMode;
   approvalPolicy?: ApprovalPolicy;
+  workbenchModeScope?: WorkbenchModeScope;
   autoSend: boolean;
   agentAllowedCommands: string[];
   selectedWorkspaceId?: string | null;
@@ -69,6 +76,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     // Round-1 First Session Bootstrap & Safety Policies
     mode: 'edit' as PermissionMode,
     approvalPolicy: 'ask' as ApprovalPolicy,
+    workbenchModeScope: 'per_conversation' as WorkbenchModeScope,
     autoSend: false,
     agentAllowedCommandsText: 'git status --short\nmvn.cmd test',
     compactNativePageHistory: true,
@@ -100,6 +108,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     return {
       mode: form.mode,
       approvalPolicy: form.approvalPolicy,
+      workbenchModeScope: form.workbenchModeScope,
       autoSend: form.autoSend,
       agentAllowedCommands: parseAllowedCommandSignatures(form.agentAllowedCommandsText),
       compactNativePageHistory: form.compactNativePageHistory,
@@ -542,6 +551,37 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     }
     modeGroup.appendChild(modeCards);
     prefCard.appendChild(modeGroup);
+
+    const wbScopeGroup = el('div', 'field-group');
+    wbScopeGroup.appendChild(el('span', 'field-label', '页内工作台状态保存方式（全屏 / 拆分 / 最小化）'));
+    const wbScopeCards = el('div', 'mode-cards');
+    for (const s of [
+      {
+        id: 'per_conversation',
+        title: '每个会话单独保存 (推荐)',
+        desc: '每个会话独立记住全屏/拆分/最小化状态；全局状态仅作为新会话默认值',
+      },
+      {
+        id: 'shared',
+        title: '所有会话共用一个',
+        desc: '全部会话共享同一个全局工作台状态，在一处切换后其余会话同步生效',
+      },
+    ] as const) {
+      const card = el(
+        'button',
+        `mode-card ${form.workbenchModeScope === s.id ? 'active' : ''}`.trim(),
+      );
+      card.type = 'button';
+      card.dataset.testid = `workbench-scope-option-${s.id}`;
+      card.append(el('span', 'mode-name', s.title), el('span', 'mode-desc', s.desc));
+      card.addEventListener('click', () => {
+        form.workbenchModeScope = s.id;
+        render();
+      });
+      wbScopeCards.appendChild(card);
+    }
+    wbScopeGroup.appendChild(wbScopeCards);
+    prefCard.appendChild(wbScopeGroup);
 
     if (form.mode === 'agent') {
       const cmdGroup = el('div', 'field-group');
@@ -1165,6 +1205,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         const p = next.preferences;
         form.mode = p.mode;
         form.approvalPolicy = p.approvalPolicy ?? 'ask';
+        form.workbenchModeScope = normalizeWorkbenchModeScope(p.workbenchModeScope);
         form.autoSend = p.autoSend;
         if (p.agentAllowedCommands.length > 0) {
           form.agentAllowedCommandsText = p.agentAllowedCommands.join('\n');

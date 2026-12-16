@@ -152,7 +152,7 @@ export function createInPageConversationOwnershipController(
     lastResolvedConvKey = snap.conversationKey;
     options.workbench.setConversationAutoOpenState('allowed', {
       conversationKey: snap.conversationKey,
-      allowAutoRestore: prevState === 'pending',
+      allowAutoRestore: prevState !== 'external',
     });
   };
 
@@ -177,7 +177,7 @@ export function createInPageConversationOwnershipController(
         lastResolvedConvKey = 'conv:new';
         options.workbench.setConversationAutoOpenState('allowed', {
           conversationKey: 'conv:new',
-          allowAutoRestore: prevState === 'pending',
+          allowAutoRestore: prevState !== 'external',
         });
       }
     }
@@ -215,7 +215,7 @@ export function createInPageConversationOwnershipController(
           lastResolvedConvKey = 'conv:new';
           options.workbench.setConversationAutoOpenState('allowed', {
             conversationKey: 'conv:new',
-            allowAutoRestore: prevState === 'pending',
+            allowAutoRestore: prevState !== 'external',
           });
         }
       }

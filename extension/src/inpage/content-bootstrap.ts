@@ -32,8 +32,9 @@ import {
   InPageWorkbenchMode,
   ModelPickerChangedMessage,
   NavGuardConfirmedMessage,
+  WorkbenchModeChangedMessage,
 } from '../runtime-messages';
-import { loadPreferences } from '../storage/preferences';
+import { loadPreferences, normalizeWorkbenchModeScope } from '../storage/preferences';
 import { setBackgroundKeepAliveFlag } from './background-keepalive';
 import {
   createInPageConversationOwnershipController,
@@ -128,6 +129,7 @@ export function bootstrapPlatformContentScript(
   const initialSnapshot = adapter.snapshotSync();
   const initialNeedsOwnershipCheck = isSnapshotRequiringOwnershipCheck(initialSnapshot);
   let extrasHandle: PlatformContentScriptExtrasHandle | null = null;
+  let lastNotifiedWorkbenchMode: InPageWorkbenchMode = 'hidden';
 
   const inPageWorkbench = mountInPageWorkbenchHost({
     platform,
@@ -136,14 +138,24 @@ export function bootstrapPlatformContentScript(
     initialPageSupported,
     initialConversationAutoOpen: initialNeedsOwnershipCheck ? 'pending' : 'allowed',
     initialConversationKey: initialSnapshot.conversationKey,
+    attachStorageListener: false,
     onModeChange(nextMode) {
       domCompactor.setWorkbenchOccluded(nextMode === 'full');
       extrasHandle?.onWorkbenchModeChange?.(nextMode);
+      if (nextMode !== lastNotifiedWorkbenchMode) {
+        lastNotifiedWorkbenchMode = nextMode;
+        const modeMsg: WorkbenchModeChangedMessage = {
+          channel: 'gcb:workbench-mode-changed',
+          mode: nextMode,
+        };
+        void contextGuard.sendMessage(modeMsg);
+      }
     },
     onContextInvalidated() {
       contextGuard.markInvalidated();
     },
   });
+  lastNotifiedWorkbenchMode = inPageWorkbench.getMode();
 
   const ownershipController = createInPageConversationOwnershipController({
     workbench: inPageWorkbench,
@@ -192,6 +204,7 @@ export function bootstrapPlatformContentScript(
   void loadPreferences()
     .then((prefs) => {
       if (!contextGuard.isValid()) return;
+      inPageWorkbench.setModeScope(normalizeWorkbenchModeScope(prefs.workbenchModeScope));
       domCompactor.setEnabled(prefs.compactNativePageHistory !== false);
       domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
     })
@@ -203,10 +216,15 @@ export function bootstrapPlatformContentScript(
       area: string,
     ) => {
       if (!contextGuard.isValid()) return;
+      inPageWorkbench.handleStorageChanged(changes, area);
       if (area !== 'local' || !changes.gcb_preferences_v1?.newValue) return;
       const nextPrefs = changes.gcb_preferences_v1.newValue as {
         compactNativePageHistory?: boolean;
+        workbenchModeScope?: unknown;
       };
+      if ('workbenchModeScope' in nextPrefs) {
+        inPageWorkbench.setModeScope(normalizeWorkbenchModeScope(nextPrefs.workbenchModeScope));
+      }
       domCompactor.setEnabled(nextPrefs.compactNativePageHistory !== false);
       domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
     };
@@ -452,7 +470,7 @@ export function bootstrapPlatformContentScript(
               return;
             }
           }
-          const mode = inPageWorkbench.setMode(msg.mode);
+          const mode = inPageWorkbench.setMode(msg.mode, { persist: msg.persist });
           sendResponse({ ok: true, mode });
         } else if (msg.cmd === 'getAccountIdentity') {
           sendResponse({ ok: true, identity: readAccountIdentity(doc, win.location.href) });
@@ -544,7 +562,7 @@ export function bootstrapPlatformContentScript(
           if (clickedSpa) {
             sendResponse({ ok: true, method: 'spa' });
           } else {
-            inPageWorkbench.scheduleReopenAfterReload();
+            inPageWorkbench.scheduleReopenAfterReload(msg.conversationKey);
             sendResponse({ ok: true, method: 'reload' });
           }
         } else if (msg.cmd === 'clearComposerDraft') {

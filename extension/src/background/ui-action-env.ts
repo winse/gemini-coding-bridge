@@ -66,6 +66,10 @@ export interface BackgroundActionEnv {
     platform: WebModelPlatform,
     preferredMode?: InPageWorkbenchMode | null,
     waitTimeoutMs?: number,
+    opts?: {
+      conversationKey?: string | null;
+      respectSavedState?: boolean;
+    },
   ): Promise<void>;
   resolveModelTabById(tabId: number): Promise<ModelTabRef | null>;
   resolveActiveModelTabAnyPlatform(): Promise<ModelTabRef | null>;

@@ -2,6 +2,7 @@ import { isActiveAgentState } from '../agent/loop';
 import { resolveStartTaskPlan } from '../agent/session-manager';
 import { ConversationSnapshot } from '../adapter/common/types';
 import { InPageWorkbenchMode } from '../runtime-messages';
+import { INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY } from '../inpage/workbench-host';
 import { loadPreferences, savePreferences, WebModelPlatform } from '../storage/preferences';
 import {
   createCustomProjectId,
@@ -1052,6 +1053,30 @@ export async function handleWorkspaceAndSystemUiAction(
               }
               case 'updatePreferences': {
                 const updated = await savePreferences(msg.patch);
+                if (msg.patch.workbenchModeScope === 'shared' && isEmbedded && senderHostTab) {
+                  const activeMode = await readTabWorkbenchMode(senderHostTab.tabId);
+                  if (
+                    (activeMode === 'full' || activeMode === 'split') &&
+                    typeof chrome !== 'undefined' &&
+                    chrome.storage?.local
+                  ) {
+                    const layoutStore = (await chrome.storage.local
+                      .get(INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY)
+                      .catch(() => ({}))) as Record<string, unknown> | undefined;
+                    const existing = layoutStore?.[INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY] as
+                      | Record<string, unknown>
+                      | undefined;
+                    await chrome.storage.local
+                      .set({
+                        [INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY]: {
+                          ...(existing && typeof existing === 'object' ? existing : {}),
+                          mode: activeMode,
+                          lastOpenMode: activeMode,
+                        },
+                      })
+                      .catch(() => undefined);
+                  }
+                }
                 workerPool.setMaxConcurrency(
                   Math.max(
                     updated.maxConcurrentWorkers ?? DEFAULT_WORKER_CONCURRENCY,

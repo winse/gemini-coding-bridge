@@ -2,6 +2,7 @@ import { isActiveAgentState } from '../agent/loop';
 import { resolveStartTaskPlan } from '../agent/session-manager';
 import { ConversationSnapshot } from '../adapter/common/types';
 import { InPageWorkbenchMode } from '../runtime-messages';
+import { deleteConversationWorkbenchMode } from '../storage/conversation-workbench-mode';
 import { loadPreferences, savePreferences, WebModelPlatform } from '../storage/preferences';
 import {
   createCustomProjectId,
@@ -156,7 +157,10 @@ export async function handleConversationControlUiAction(
                       await activateTabAndWindow(targetTabId);
                     }
                     if (isEmbedded && switchedToDifferentTab) {
-                      void ensureInPageWorkbenchOpen(targetTabId, targetPlatform, callerMode, 5_000);
+                      void ensureInPageWorkbenchOpen(targetTabId, targetPlatform, callerMode, 5_000, {
+                        conversationKey: targetConvKey,
+                        respectSavedState: true,
+                      });
                     }
                   }
                 } else {
@@ -344,6 +348,10 @@ export async function handleConversationControlUiAction(
                           targetPlatform,
                           callerMode,
                           3_000,
+                          {
+                            conversationKey: targetConvKey,
+                            respectSavedState: true,
+                          },
                         );
                       }
                       await syncTabConversationHistory(targetRef, {
@@ -365,12 +373,18 @@ export async function handleConversationControlUiAction(
                   if (isEmbedded) {
                     void waitForTabPlatformCommit(targetTabId, targetPlatform, 10_000)
                       .then(() =>
-                        ensureInPageWorkbenchOpen(targetTabId, targetPlatform, callerMode, 8_000),
+                        ensureInPageWorkbenchOpen(targetTabId, targetPlatform, callerMode, 8_000, {
+                          conversationKey: 'conv:new',
+                          respectSavedState: true,
+                        }),
                       )
                       .catch(() => undefined);
                   }
                 } else if (createdNewTab && isEmbedded) {
-                  void ensureInPageWorkbenchOpen(targetTabId, targetPlatform, callerMode, 10_000);
+                  void ensureInPageWorkbenchOpen(targetTabId, targetPlatform, callerMode, 10_000, {
+                    conversationKey: targetConvKey,
+                    respectSavedState: true,
+                  });
                 }
 
                 // For embedded workbench that jumped to a different tab, keep returning senderHostTab's
@@ -436,6 +450,7 @@ export async function handleConversationControlUiAction(
               }
               case 'deleteSession': {
                 await sessionManager.deleteConversation(msg.platform, msg.conversationKey);
+                void deleteConversationWorkbenchMode(msg.platform, msg.conversationKey);
                 env.recentSessionsDirty = true;
                 refreshToolbarBadge();
 
@@ -698,6 +713,7 @@ export async function handleConversationControlUiAction(
                               channel: 'gcb:content-cmd',
                               cmd: 'setWorkbenchMode',
                               mode: prevMode,
+                              persist: false,
                             }).catch(() => undefined);
                             if (hadUiConnected) {
                               slot.runtime.setUiPanelConnected(true);

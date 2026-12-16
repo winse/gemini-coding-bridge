@@ -17,7 +17,13 @@ import { renderUsageCard } from '../../src/sidepanel/usage-card';
 import { PermissionMode } from '../../src/native/client';
 import { BridgeDashboardState, LiveTaskSummary } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
-import { ApprovalPolicy, FollowUpBehavior, WebModelPlatform } from '../../src/storage/preferences';
+import {
+  ApprovalPolicy,
+  FollowUpBehavior,
+  normalizeWorkbenchModeScope,
+  WebModelPlatform,
+  WorkbenchModeScope,
+} from '../../src/storage/preferences';
 
 export interface SidePanelActions {
   extensionId?: string;
@@ -35,6 +41,7 @@ export interface SidePanelActions {
     mode?: PermissionMode;
     approvalPolicy?: ApprovalPolicy;
     followUpBehavior?: FollowUpBehavior;
+    workbenchModeScope?: WorkbenchModeScope;
     autoSend?: boolean;
     agentAllowedCommands?: string[];
   }): Promise<void>;
@@ -483,6 +490,32 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       });
       policyRow.appendChild(policySelect);
       prefSection.appendChild(policyRow);
+
+      const wbScopeRow = el('div', 'gcb-row');
+      wbScopeRow.appendChild(el('span', 'gcb-muted', '工作台状态保存'));
+      const wbScopeSelect = el('select', 'gcb-select');
+      wbScopeSelect.dataset.testid = 'select-workbench-mode-scope';
+      const activeWbScope: WorkbenchModeScope = normalizeWorkbenchModeScope(
+        state.preferences.workbenchModeScope,
+      );
+      for (const opt of [
+        { value: 'per_conversation', label: '每个会话单独保存（默认）' },
+        { value: 'shared', label: '所有会话共用一个' },
+      ] as const) {
+        const o = el('option', undefined, opt.label);
+        o.value = opt.value;
+        if (activeWbScope === opt.value) o.selected = true;
+        wbScopeSelect.appendChild(o);
+      }
+      wbScopeSelect.addEventListener('change', () => {
+        void runAction(() =>
+          actions.updatePreferences({
+            workbenchModeScope: wbScopeSelect.value as WorkbenchModeScope,
+          }),
+        );
+      });
+      wbScopeRow.appendChild(wbScopeSelect);
+      prefSection.appendChild(wbScopeRow);
 
       const autoRow = el('label', 'gcb-row');
       autoRow.appendChild(el('span', 'gcb-muted', '自动回传工具结果（默认关闭）'));

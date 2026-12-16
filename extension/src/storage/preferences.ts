@@ -86,6 +86,14 @@ export type ApprovalPolicy = 'ask' | 'smart' | 'full_access';
  */
 export type FollowUpBehavior = 'queue' | 'steer';
 
+/**
+ * Persistence scope for the in-page workbench display state (`full` / `split` / `hidden`):
+ * - `'per_conversation'`: Each conversation saves and restores its own workbench state independently;
+ *   the global state tracks the most recent user choice and serves as the starting default for new chats.
+ * - `'shared'`: All conversations share a single global workbench state.
+ */
+export type WorkbenchModeScope = 'per_conversation' | 'shared';
+
 export interface BridgePreferences {
   mode: PermissionMode;
   /**
@@ -96,6 +104,12 @@ export interface BridgePreferences {
    * Default is `'queue'` (press Ctrl+Enter to temporarily invert between Queue and Steer).
    */
   followUpBehavior?: FollowUpBehavior;
+  /**
+   * Persistence scope for in-page workbench display state (`full` / `split` / `hidden`).
+   * Default is `'per_conversation'` so each conversation remembers its own layout state while
+   * the global state acts as the default for new conversations; set `'shared'` to share one state globally.
+   */
+  workbenchModeScope?: WorkbenchModeScope;
   /**
    * Default is strictly `false` (manual confirmation before submitting to web model)
    * per SPEC 1.2 & 14.2.
@@ -182,6 +196,7 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   mode: 'edit',
   approvalPolicy: 'ask',
   followUpBehavior: 'queue',
+  workbenchModeScope: 'per_conversation',
   autoSend: false,
   selectedWorkspaceId: null,
   agentAllowedCommands: [],
@@ -203,7 +218,8 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   bootstrapIncludeMcpTools: true,
 };
 
-const STORAGE_KEY = 'gcb_preferences_v1';
+export const PREFERENCES_STORAGE_KEY = 'gcb_preferences_v1';
+const STORAGE_KEY = PREFERENCES_STORAGE_KEY;
 let memoryFallback: BridgePreferences = { ...DEFAULT_PREFERENCES };
 
 export function clampConcurrency(val: unknown): number {
@@ -224,6 +240,10 @@ export function normalizeFollowUpBehavior(val: unknown): FollowUpBehavior {
   return val === 'steer' ? 'steer' : 'queue';
 }
 
+export function normalizeWorkbenchModeScope(val: unknown): WorkbenchModeScope {
+  return val === 'shared' ? 'shared' : 'per_conversation';
+}
+
 export async function loadPreferences(): Promise<BridgePreferences> {
   if (typeof chrome !== 'undefined' && chrome.storage?.local) {
     const data = await chrome.storage.local.get(STORAGE_KEY);
@@ -234,6 +254,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     };
     merged.approvalPolicy = normalizeApprovalPolicy(merged.approvalPolicy);
     merged.followUpBehavior = normalizeFollowUpBehavior(merged.followUpBehavior);
+    merged.workbenchModeScope = normalizeWorkbenchModeScope(merged.workbenchModeScope);
     merged.maxConcurrentWorkers = clampConcurrency(merged.maxConcurrentWorkers);
     merged.preferredPlatform = normalizePlatform(merged.preferredPlatform);
     merged.aiTimeoutMs = clampPreferenceAiTimeoutMs(merged.aiTimeoutMs);
@@ -288,6 +309,7 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
   };
   next.approvalPolicy = normalizeApprovalPolicy(next.approvalPolicy);
   next.followUpBehavior = normalizeFollowUpBehavior(next.followUpBehavior);
+  next.workbenchModeScope = normalizeWorkbenchModeScope(next.workbenchModeScope);
   next.maxConcurrentWorkers = clampConcurrency(next.maxConcurrentWorkers);
   next.preferredPlatform = normalizePlatform(next.preferredPlatform);
   next.aiTimeoutMs = clampPreferenceAiTimeoutMs(next.aiTimeoutMs);

@@ -52,7 +52,9 @@ import {
   FollowUpBehavior,
   MAX_WORKER_CONCURRENCY,
   MIN_WORKER_CONCURRENCY,
+  normalizeWorkbenchModeScope,
   WebModelPlatform,
+  WorkbenchModeScope,
 } from '../../src/storage/preferences';
 import { LocalProjectRecord } from '../../src/storage/projects';
 import {
@@ -194,6 +196,7 @@ export interface WorkbenchController {
     mode?: PermissionMode;
     approvalPolicy?: ApprovalPolicy;
     followUpBehavior?: FollowUpBehavior;
+    workbenchModeScope?: WorkbenchModeScope;
     autoSend?: boolean;
     maxConcurrentWorkers?: number;
     preferredPlatform?: WebModelPlatform;
@@ -9637,6 +9640,7 @@ export function mountWorkbenchApp(
           JSON.stringify({
             tab: 'progress',
             followUpBehavior,
+            workbenchModeScope: normalizeWorkbenchModeScope(state?.preferences.workbenchModeScope),
             currentApprovalPolicy,
             bootstrapIncludeLessonDisciplineRule:
               state?.preferences.bootstrapIncludeLessonDisciplineRule !== false,
@@ -9796,6 +9800,50 @@ export function mountWorkbenchApp(
           }
           policyRow.append(policyInfo, policySeg);
           composerPrefCard.appendChild(policyRow);
+
+          const workbenchModeScope = normalizeWorkbenchModeScope(
+            state?.preferences.workbenchModeScope,
+          );
+          const wbScopeRow = el('div', 'wb-pref-row');
+          const wbScopeInfo = el('div', 'wb-pref-info');
+          wbScopeInfo.append(
+            el('div', 'wb-pref-title', '工作台状态（全屏 / 拆分 / 最小化）'),
+            el(
+              'div',
+              'wb-muted',
+              workbenchModeScope === 'shared'
+                ? '所有会话共用同一个全局工作台状态，任意会话切换后同步生效。'
+                : '每个会话单独保存各自的工作台状态；全局状态仅作为新会话的初始默认值。',
+            ),
+          );
+          const wbScopeSeg = el('div', 'wb-mode-seg');
+          for (const opt of [
+            { id: 'per_conversation', label: '每个单独保存' },
+            { id: 'shared', label: '共用一个' },
+          ] as const) {
+            const sb = el(
+              'button',
+              `wb-mode-btn ${workbenchModeScope === opt.id ? 'active' : ''}`.trim(),
+              opt.label,
+            ) as HTMLButtonElement;
+            sb.type = 'button';
+            sb.dataset.testid = `wb-pref-workbench-scope-${opt.id}`;
+            sb.addEventListener('click', () => {
+              void controller
+                .updatePreferences({ workbenchModeScope: opt.id })
+                .then(() =>
+                  showToast(
+                    opt.id === 'shared'
+                      ? '工作台状态已切换为：所有会话共用一个全局状态。'
+                      : '工作台状态已切换为：每个会话单独保存（全局状态作新会话默认值）。',
+                  ),
+                )
+                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            });
+            wbScopeSeg.appendChild(sb);
+          }
+          wbScopeRow.append(wbScopeInfo, wbScopeSeg);
+          composerPrefCard.appendChild(wbScopeRow);
           nextBodyTarget.appendChild(composerPrefCard);
 
           // Agent Lessons & Protocol Discipline Rule Card

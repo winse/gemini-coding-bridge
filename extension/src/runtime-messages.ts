@@ -26,6 +26,7 @@ import {
   FollowUpBehavior,
   PersistedModelSelection,
   WebModelPlatform,
+  WorkbenchModeScope,
 } from './storage/preferences';
 import { LocalProjectRecord } from './storage/projects';
 import { NativeSidebarConversation } from './workbench/sidebar-model';
@@ -80,6 +81,11 @@ export interface ModelPickerChangedMessage {
   modelPicker: ModelPickerSnapshot;
 }
 
+export interface WorkbenchModeChangedMessage {
+  channel: 'gcb:workbench-mode-changed';
+  mode: InPageWorkbenchMode;
+}
+
 export interface ConversationOwnershipCheckMessage {
   channel: 'gcb:check-conversation-ownership';
   conversationKey: string;
@@ -132,6 +138,7 @@ export type BackgroundToContentMessage =
       channel: 'gcb:content-cmd';
       cmd: 'setWorkbenchMode';
       mode: InPageWorkbenchMode | 'toggle' | 'open';
+      persist?: boolean;
     }
   | { channel: 'gcb:content-cmd'; cmd: 'getWorkbenchMode' }
   | { channel: 'gcb:content-cmd'; cmd: 'getAccountIdentity' }
@@ -405,6 +412,7 @@ export type SidePanelActionPayload =
         mode?: PermissionMode;
         approvalPolicy?: ApprovalPolicy;
         followUpBehavior?: FollowUpBehavior;
+        workbenchModeScope?: WorkbenchModeScope;
         autoSend?: boolean;
         agentAllowedCommands?: string[];
         selectedWorkspaceId?: string | null;

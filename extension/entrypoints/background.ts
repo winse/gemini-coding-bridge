@@ -65,7 +65,13 @@ import {
   isExternalNonWorkbenchCheckpoint,
   SessionThreadSummary,
 } from '../src/storage/history-sync';
-import { loadPreferences, WebModelPlatform } from '../src/storage/preferences';
+import { INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY } from '../src/inpage/workbench-host';
+import { resolveConversationWorkbenchMode } from '../src/storage/conversation-workbench-mode';
+import {
+  loadPreferences,
+  normalizeWorkbenchModeScope,
+  WebModelPlatform,
+} from '../src/storage/preferences';
 import {
   configureProjectsHostSync,
   findProjectForWorkspaceOrId,
@@ -644,9 +650,74 @@ export default defineBackground({
       platform: WebModelPlatform,
       preferredMode?: InPageWorkbenchMode | null,
       waitTimeoutMs = 8_000,
+      opts?: {
+        conversationKey?: string | null;
+        respectSavedState?: boolean;
+      },
     ): Promise<void> {
       await probeReady(tabId, platform, waitTimeoutMs).catch(() => undefined);
       const currentMode = await readTabWorkbenchMode(tabId);
+      if (opts?.respectSavedState) {
+        const prefs = await loadPreferences();
+        const scope = normalizeWorkbenchModeScope(prefs.workbenchModeScope);
+        const layoutStore = (await chrome.storage?.local
+          ?.get(INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY)
+          .catch(() => ({}))) as Record<string, unknown> | undefined;
+        const rawLayout = layoutStore?.[INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY] as
+          | { mode?: InPageWorkbenchMode; lastOpenMode?: 'full' | 'split' }
+          | undefined;
+        const globalMode =
+          rawLayout?.mode === 'full' || rawLayout?.mode === 'split' || rawLayout?.mode === 'hidden'
+            ? rawLayout.mode
+            : null;
+        const globalLastOpenMode =
+          rawLayout?.lastOpenMode === 'full' || rawLayout?.lastOpenMode === 'split'
+            ? rawLayout.lastOpenMode
+            : null;
+        const resolved = await resolveConversationWorkbenchMode({
+          scope,
+          platform,
+          conversationKey: opts.conversationKey,
+          globalMode,
+          globalLastOpenMode,
+        });
+        if (resolved.mode === 'hidden') {
+          if (currentMode && currentMode !== 'hidden') {
+            await sendTopFrameContentCmd(tabId, {
+              channel: 'gcb:content-cmd',
+              cmd: 'setWorkbenchMode',
+              mode: 'hidden',
+              persist: false,
+            }).catch(() => undefined);
+          }
+          return;
+        }
+        if (resolved.mode === 'full' || resolved.mode === 'split') {
+          if (currentMode === resolved.mode) {
+            return;
+          }
+          await sendTopFrameContentCmd(tabId, {
+            channel: 'gcb:content-cmd',
+            cmd: 'setWorkbenchMode',
+            mode: resolved.mode,
+            persist: false,
+          }).catch(() => undefined);
+          return;
+        }
+        if (currentMode === 'full' || currentMode === 'split') {
+          return;
+        }
+        const fallbackMode: InPageWorkbenchMode | 'open' =
+          preferredMode === 'full' || preferredMode === 'split' ? preferredMode : 'open';
+        await sendTopFrameContentCmd(tabId, {
+          channel: 'gcb:content-cmd',
+          cmd: 'setWorkbenchMode',
+          mode: fallbackMode,
+          persist: false,
+        }).catch(() => undefined);
+        return;
+      }
+
       if (currentMode === 'full' || currentMode === 'split') {
         return;
       }
@@ -1893,6 +1964,17 @@ export default defineBackground({
               void broadcastDashboardState();
             });
           }
+        }
+        return false;
+      }
+
+      if (channel === 'gcb:workbench-mode-changed') {
+        const senderPlatform = detectTrustedModelPlatform(sender);
+        if (!senderPlatform || !isTrustedModelTabSender(sender)) {
+          return false;
+        }
+        if (uiPorts.size > 0) {
+          void broadcastDashboardState();
         }
         return false;
       }
