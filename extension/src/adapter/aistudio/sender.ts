@@ -1,7 +1,13 @@
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { isButtonInteractable } from '../common/dom';
 import { isSamePayloadText, userTurnMatchesPayload } from '../common/payload';
-import { attachTextFileToPageComposer, removeNewlyAttachedTextChip } from '../common/attachment-sender';
+import {
+  attachTextFileToPageComposer,
+  countAttachmentPreviewChips,
+  isAttachmentUploadBusy,
+  removeNewlyAttachedTextChip,
+} from '../common/attachment-sender';
+import { countImagePreviews, isImageUploadBusy } from '../common/image-uploader';
 import { ConversationBinding, ConversationSnapshot, SendMessageOptions, SendReceipt } from '../common/types';
 import {
   buttonLooksLikeAIStudioStop,
@@ -191,6 +197,10 @@ export async function sendMessageToAIStudio(
     };
   }
 
+  const hadInteractableRunBeforeWrite = Boolean(findInteractableAIStudioRunButton(doc));
+  const hadAttachmentsBeforeWrite =
+    countImagePreviews(doc) > 0 || countAttachmentPreviewChips(doc) > 0;
+
   if (!alreadyPopulated) {
     writeAIStudioInput(composer, text);
   } else {
@@ -201,6 +211,21 @@ export async function sendMessageToAIStudio(
     });
   }
   await Promise.resolve();
+
+  // When an image or file attachment already pre-enabled AI Studio's Run button before text was
+  // written, wait briefly for Angular form sync and upload settle before clicking Run.
+  if (!alreadyPopulated && (hadInteractableRunBeforeWrite || hadAttachmentsBeforeWrite)) {
+    const settleStart = Date.now();
+    const minSettleMs = 150;
+    const maxSettleMs = 500;
+    while (Date.now() - settleStart < maxSettleMs) {
+      const uploadBusy = isAttachmentUploadBusy(doc) || isImageUploadBusy(doc);
+      if (Date.now() - settleStart >= minSettleMs && !uploadBusy) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+    }
+  }
 
   const isSubmitted = (snap: ConversationSnapshot, baseline: ConversationSnapshot): boolean => {
     if (snap.documentId !== baseline.documentId) return false;
@@ -263,7 +288,7 @@ export async function sendMessageToAIStudio(
       if (confirmedSnap) break;
     } else {
       const elapsed = Date.now() - startedAt;
-      if (inputNudges < 2 && elapsed >= (inputNudges + 1) * 450) {
+      if (clickAttempts === 0 && inputNudges < 2 && elapsed >= (inputNudges + 1) * 450) {
         inputNudges += 1;
         writeAIStudioInput(activeComposer, text);
       }

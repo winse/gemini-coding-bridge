@@ -9,6 +9,7 @@ import {
   groupFileLocksByOwner,
   ResolveFileLockResult,
 } from '../../src/agent/file-lock';
+import { collapseRepeatedStatusText } from '../../src/adapter/common/display';
 import type { NativeSidebarActionKind } from '../../src/adapter/common/sidebar-conversations';
 import {
   APPROVAL_POLICY_OPTIONS,
@@ -134,6 +135,7 @@ import {
   PIN_TOP_OFFSET_PX,
   readPinnedPromptFromStream,
 } from '../../src/workbench/pinned-prompt';
+import { createWorkbenchShareCaptureController } from '../../src/workbench/share-capture-overlay';
 import {
   hashChatMessage,
   hashStringFast,
@@ -536,6 +538,7 @@ export function mountWorkbenchApp(
   let pinnedJumpHighlightEl: HTMLElement | null = null;
   let pinnedJumpHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   let compactionText: string | null = null;
+  const shareCaptureController = createWorkbenchShareCaptureController();
 
   function clearPinnedJumpHighlight(): void {
     if (pinnedJumpHighlightTimer !== null) {
@@ -775,6 +778,7 @@ export function mountWorkbenchApp(
   }
 
   function teardownStreamPinObservers(): void {
+    shareCaptureController.close();
     clearPinnedJumpHighlight();
     if (streamPinRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(streamPinRafId);
@@ -836,6 +840,7 @@ export function mountWorkbenchApp(
     targetStream: HTMLElement | null = activeStreamEl,
     targetBtn: HTMLElement | null = activeScrollBtnEl,
   ): void {
+    if (shareCaptureController.isActive()) return;
     if (!targetStream || !root.contains(targetStream)) return;
     isProgrammaticStreamScroll = true;
     try {
@@ -4091,6 +4096,50 @@ export function mountWorkbenchApp(
     return btn;
   }
 
+  function createShareActionButton(
+    anchorTurnEl: HTMLElement,
+    platformShort: string,
+    label = '分享',
+  ): HTMLButtonElement {
+    const btn = el('button', 'wb-action-icon-btn');
+    btn.type = 'button';
+    btn.title = '截取长屏并分享';
+    btn.setAttribute('aria-label', label);
+    btn.dataset.testid = 'wb-share-turn-btn';
+    const iconSlot = el('span', 'wb-action-icon-slot');
+    iconSlot.appendChild(createWorkbenchIcon('share', 'wb-svg-icon'));
+    const textSlot = el('span', 'wb-action-label', label);
+    btn.append(iconSlot, textSlot);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (
+        !persistentLayoutEl ||
+        !persistentCenterPaneEl ||
+        !persistentStreamWrapEl ||
+        !persistentStreamEl ||
+        !persistentStreamInnerEl
+      ) {
+        return;
+      }
+      shareCaptureController.open({
+        layoutEl: persistentLayoutEl,
+        centerPaneEl: persistentCenterPaneEl,
+        streamWrapEl: persistentStreamWrapEl,
+        streamEl: persistentStreamEl,
+        streamInnerEl: persistentStreamInnerEl,
+        anchorTurnEl,
+        getTitlePrefix: () => platformShort || 'GCB',
+        onToast: showToast,
+        onActiveChange: (active) => {
+          if (!active) {
+            scheduleSyncPinnedPrompt();
+          }
+        },
+      });
+    });
+    return btn;
+  }
+
   function renderActivityItemRow(
     item: ToolCallCardItem,
     logs: ActivityLogEntry[],
@@ -5715,6 +5764,7 @@ export function mountWorkbenchApp(
     const sessionSwitched =
       lastStickySessionKey !== null && nextStickySessionKey !== lastStickySessionKey;
     if (sessionSwitched) {
+      shareCaptureController.close();
       stickyBottom = true;
       showScrollBtn = false;
     }
@@ -5849,6 +5899,9 @@ export function mountWorkbenchApp(
       stream.addEventListener(
         'scroll',
         () => {
+          if (shareCaptureController.isActive()) {
+            return;
+          }
           if (isProgrammaticStreamScroll) {
             syncPinnedPrompt();
             return;
@@ -7989,6 +8042,7 @@ export function mountWorkbenchApp(
                   copyBtn.dataset.testid = 'wb-copy-reply-btn';
                   actions.appendChild(copyBtn);
                 }
+                actions.appendChild(createShareActionButton(turnEl, msgPlatformShort));
                 const metaBits: string[] = [];
                 if (lastFinalMsg) {
                   const tStr = formatShortTime(lastFinalMsg.timestampMs);
@@ -8191,7 +8245,7 @@ export function mountWorkbenchApp(
       trimmedLiveVisible.length <= 140 &&
       !/^(?:[#>*`\-]|\d+\.|\|)/.test(trimmedLiveVisible) &&
       !/[。！？!?]$/.test(trimmedLiveVisible);
-    const activeThoughtHeadline =
+    const rawActiveThoughtHeadline =
       !liveVisibleText &&
       !liveInFence &&
       Boolean(liveThought) &&
@@ -8201,11 +8255,21 @@ export function mountWorkbenchApp(
         : isCompactThoughtHeadline
           ? trimmedLiveVisible
           : '';
+    const activeThoughtHeadline = rawActiveThoughtHeadline
+      ? collapseRepeatedStatusText(rawActiveThoughtHeadline)
+      : '';
 
     if (cp && (liveVisibleText || liveInFence || activeThoughtHeadline)) {
+      const cleanedLiveThought = liveThought ? collapseRepeatedStatusText(liveThought) : '';
+      const hasDistinctLiveThought =
+        Boolean(cleanedLiveThought) &&
+        !/^(?:正在思考|思考中|thinking)(?:[.…\s]*)$/i.test(cleanedLiveThought) &&
+        !liveVisibleText.includes(cleanedLiveThought);
       const tailLabel =
         cp.state === 'WAIT_AI'
-          ? `${livePlatformShort} 正在生成回复…`
+          ? hasDistinctLiveThought
+            ? cleanedLiveThought
+            : `${livePlatformShort} 正在生成回复…`
           : cp.currentActivity || '正在处理…';
       const tailTaskTarget =
         !liveInFence && isActiveRequestPhase && !activeThoughtHeadline
@@ -8226,6 +8290,7 @@ export function mountWorkbenchApp(
           livePlatformShort,
           hashStringFast(liveVisibleText),
           hashStringFast(activeThoughtHeadline),
+          hashStringFast(tailLabel),
           livePreview
             ? `${livePreview.envelopeType ?? ''}|${livePreview.fileCount ?? 0}|${livePreview.actions.join(',')}|${livePreview.subagentTitles.join(',')}`
             : '',

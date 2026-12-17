@@ -1996,6 +1996,21 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       'Refactoring image preheating and focus preservation logic',
     );
 
+    // 1b. Duplicated short thinking status (e.g. ChatGPT stacked shimmer `正在思考 正在思考`) collapses to a single phrase
+    ui.updateState(
+      makeState({
+        checkpoint: {
+          ...baseCp,
+          streamingText: null,
+          streamingThought: '正在思考 正在思考',
+          streamingInFence: false,
+        } as any,
+      }),
+    );
+    expect(root.querySelector('[data-testid="wb-live-thought-status"] .is-shimmer')?.textContent).toBe(
+      '正在思考',
+    );
+
     // 2. Empty-stream WAIT_AI live status row uses minimal 4-dot loader + shimmer
     ui.updateState(
       makeState({
@@ -2028,6 +2043,24 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     const tailStatus = root.querySelector('[data-testid="wb-live-status-tail"]');
     expect(tailStatus).not.toBeNull();
     expect(tailStatus?.querySelector('[data-testid="wb-gemini-loader"]')).not.toBeNull();
+
+    // 3b. When streaming commentary prose coexists with a distinct live search/thought step, surface it in the tail row
+    ui.updateState(
+      makeState({
+        checkpoint: {
+          ...baseCp,
+          streamingText: '关键是区分「权限修改的入口」与「权限隔离的范围」，我查一下官方文档。',
+          streamingThought: '查询 Foundry 本体分支权限配置',
+          streamingInFence: false,
+        } as any,
+      }),
+    );
+    expect(root.querySelector('[data-testid="wb-live-streaming"] .md-body')?.textContent).toContain(
+      '关键是区分「权限修改的入口」与「权限隔离的范围」',
+    );
+    expect(root.querySelector('[data-testid="wb-live-status-tail"] .is-shimmer')?.textContent).toBe(
+      '查询 Foundry 本体分支权限配置',
+    );
 
     // 4. Streaming GCB fence preview card uses compact 4-dot loader
     ui.updateState(

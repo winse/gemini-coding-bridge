@@ -81,6 +81,9 @@ const PREVIEW_SELECTORS = [
   'form [data-testid*="image-preview" i]',
   'form img[src^="blob:"]',
   'form img[src^="data:"]',
+  'form img[src*="oaiusercontent"]',
+  'form img[src*="/estuary/"]',
+  'form img[src*="/backend-api/"]',
 ];
 
 const UPLOAD_BUSY_SELECTORS = [
@@ -94,6 +97,8 @@ const UPLOAD_BUSY_SELECTORS = [
   'ms-prompt-box [aria-busy="true"]',
   'form [data-testid*="attachment" i] [role="progressbar"]',
   'form [data-testid*="attachment" i][aria-busy="true"]',
+  'form [role="progressbar"]',
+  'form [aria-busy="true"]',
 ];
 
 /**
@@ -137,9 +142,13 @@ function buildDataTransfer(files: File[]): DataTransfer | { files: File[]; items
   };
 }
 
-function countImagePreviews(doc: Document): number {
+function isInsideInactiveAppShellPage(el: Element): boolean {
+  return Boolean(el.closest('[data-app-shell-active-page="false"]'));
+}
+
+export function countImagePreviews(doc: Document): number {
   const explicitChips = Array.from(doc.querySelectorAll(EXPLICIT_PREVIEW_CHIP_SELECTOR)).filter(
-    (el) => !isInsideGcbUi(el),
+    (el) => !isInsideGcbUi(el) && !isInsideInactiveAppShellPage(el),
   );
   if (explicitChips.length > 0) {
     return explicitChips.filter(
@@ -150,7 +159,7 @@ function countImagePreviews(doc: Document): number {
   for (const sel of PREVIEW_SELECTORS) {
     const nodes = doc.querySelectorAll(sel);
     for (const el of Array.from(nodes)) {
-      if (!isInsideGcbUi(el)) {
+      if (!isInsideGcbUi(el) && !isInsideInactiveAppShellPage(el)) {
         seen.add(el);
       }
     }
@@ -161,14 +170,18 @@ function countImagePreviews(doc: Document): number {
   return all.filter((el) => !all.some((other) => other !== el && el.contains(other))).length;
 }
 
-function isUploadBusy(doc: Document): boolean {
+export function isImageUploadBusy(doc: Document): boolean {
   for (const sel of UPLOAD_BUSY_SELECTORS) {
     const nodes = doc.querySelectorAll(sel);
     for (const el of Array.from(nodes)) {
-      if (!isInsideGcbUi(el)) return true;
+      if (!isInsideGcbUi(el) && !isInsideInactiveAppShellPage(el)) return true;
     }
   }
   return false;
+}
+
+function isUploadBusy(doc: Document): boolean {
+  return isImageUploadBusy(doc);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -211,7 +224,7 @@ function findPageFileInput(doc: Document, composerEl: HTMLElement | null): HTMLI
     composerEl?.closest('input-area-v2, .input-area-container, ms-prompt-box, form, footer') ??
     doc;
   const scopedInputs = Array.from(scope.querySelectorAll<HTMLInputElement>('input[type="file"]'))
-    .filter((el) => !isInsideGcbUi(el) && !el.disabled);
+    .filter((el) => !isInsideGcbUi(el) && !isInsideInactiveAppShellPage(el) && !el.disabled);
   if (scopedInputs.length > 0) {
     return (
       scopedInputs.find((i) => !i.accept || i.accept.includes('image') || i.accept === '*/*') ??
@@ -219,7 +232,7 @@ function findPageFileInput(doc: Document, composerEl: HTMLElement | null): HTMLI
     );
   }
   const allInputs = Array.from(doc.querySelectorAll<HTMLInputElement>('input[type="file"]'))
-    .filter((el) => !isInsideGcbUi(el) && !el.disabled);
+    .filter((el) => !isInsideGcbUi(el) && !isInsideInactiveAppShellPage(el) && !el.disabled);
   return (
     allInputs.find((i) => !i.accept || i.accept.includes('image') || i.accept === '*/*') ??
     allInputs[0] ??
@@ -351,12 +364,12 @@ function collectPreviewChipContainers(doc: Document, composerEl: HTMLElement | n
     doc;
   const findInScope = (root: ParentNode): HTMLElement[] => {
     const explicit = Array.from(root.querySelectorAll<HTMLElement>(EXPLICIT_PREVIEW_CHIP_SELECTOR))
-      .filter((el) => !isInsideGcbUi(el));
+      .filter((el) => !isInsideGcbUi(el) && !isInsideInactiveAppShellPage(el));
     if (explicit.length > 0) {
       return explicit.filter((el) => !explicit.some((other) => other !== el && other.contains(el)));
     }
     const raw = Array.from(root.querySelectorAll<HTMLElement>(PREVIEW_CHIP_CONTAINER_SELECTOR))
-      .filter((el) => !isInsideGcbUi(el));
+      .filter((el) => !isInsideGcbUi(el) && !isInsideInactiveAppShellPage(el));
     // Prefer innermost chip containers so a shared outer wrapper does not hide individual chips
     return raw.filter((el) => !raw.some((other) => other !== el && el.contains(other)));
   };

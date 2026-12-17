@@ -1,5 +1,4 @@
 import {
-  extractAssistantText,
   hasUnclosedGcbFence,
   isSnapshotVisiblyEmpty,
   isThinkingOnlyPlaceholderText,
@@ -18,6 +17,7 @@ import {
 } from '../common/types';
 import {
   collectChatGptTurns,
+  extractChatGptAssistantPartsText,
   findChatGptStopButton,
   readChatGptSnapshot,
   readChatGptTranscript,
@@ -90,9 +90,11 @@ export class DomChatGptAdapter implements PlatformAdapter {
     this.baselineAssistantText = snap.text;
     this.baselineAssistantCount = snap.assistantTurnCount;
     this.baselineAssistantKey = snap.assistantMessageKey;
-    const { assistantEls } = collectChatGptTurns(this.doc);
-    for (const el of assistantEls) {
-      const txt = extractAssistantText(el);
+    const { assistantEls, assistantPartGroups } = collectChatGptTurns(this.doc);
+    const keepCount = Math.min(assistantEls.length, Math.max(0, snap.assistantTurnCount));
+    for (let i = 0; i < keepCount; i += 1) {
+      const parts = assistantPartGroups?.[i] ?? [assistantEls[i]!];
+      const txt = extractChatGptAssistantPartsText(parts);
       if (txt) {
         this.deliveredTurnContentSignatures.add(this.contentSignature(snap.conversationKey, txt));
       }
@@ -132,11 +134,12 @@ export class DomChatGptAdapter implements PlatformAdapter {
     ignoredAssistantTexts: readonly string[] = [],
   ): void {
     this.deliveredTurnContentSignatures.clear();
-    const { assistantEls } = collectChatGptTurns(this.doc);
+    const { assistantEls, assistantPartGroups } = collectChatGptTurns(this.doc);
     const keepCount = Math.min(assistantEls.length, Math.max(0, snap.assistantTurnCount));
     for (let i = 0; i < keepCount; i += 1) {
       const el = assistantEls[i];
-      const txt = el ? extractAssistantText(el) : '';
+      const parts = assistantPartGroups?.[i] ?? (el ? [el] : []);
+      const txt = extractChatGptAssistantPartsText(parts);
       if (txt) {
         this.deliveredTurnContentSignatures.add(this.contentSignature(snap.conversationKey, txt));
       }
@@ -519,6 +522,10 @@ export class DomChatGptAdapter implements PlatformAdapter {
           'disabled',
           'data-streaming',
           'data-testid',
+          'data-open',
+          'data-talvt-turn-state',
+          'data-turn-state',
+          'data-state',
           'class',
           'style',
         ],

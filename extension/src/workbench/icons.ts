@@ -56,6 +56,8 @@ export type WorkbenchIconName =
   | 'calendar'
   | 'grip-vertical'
   | 'x'
+  | 'download'
+  | 'rotate-ccw'
   | 'agent-explore'
   | 'agent-coder'
   | 'agent-verifier'
@@ -392,6 +394,15 @@ const ICON_SHAPES: Record<LinearIconName, readonly SvgPrimitive[]> = {
   x: [
     { tag: 'line', x1: '4', y1: '4', x2: '12', y2: '12' },
     { tag: 'line', x1: '12', y1: '4', x2: '4', y2: '12' },
+  ],
+  download: [
+    { tag: 'path', d: 'M8 2.8v7.2' },
+    { tag: 'path', d: 'M5.2 7.5L8 10.3l2.8-2.8' },
+    { tag: 'path', d: 'M3 12.6h10' },
+  ],
+  'rotate-ccw': [
+    { tag: 'path', d: 'M3.3 8.2a4.8 4.8 0 1 0 1.3-3.5L3 6.2' },
+    { tag: 'path', d: 'M3 3.1v3.1h3.1' },
   ],
   'agent-reviewer': [
     { tag: 'circle', cx: '8', cy: '8', r: '4.8' },

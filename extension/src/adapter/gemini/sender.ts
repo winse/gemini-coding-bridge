@@ -13,7 +13,13 @@ import {
   readComposerInputText,
   userTurnMatchesPayload,
 } from '../common/payload';
-import { attachTextFileToPageComposer, removeNewlyAttachedTextChip } from '../common/attachment-sender';
+import {
+  attachTextFileToPageComposer,
+  countAttachmentPreviewChips,
+  isAttachmentUploadBusy,
+  removeNewlyAttachedTextChip,
+} from '../common/attachment-sender';
+import { countImagePreviews, isImageUploadBusy } from '../common/image-uploader';
 import { ConversationBinding, ConversationSnapshot, SendReceipt, TextAttachmentPayload } from '../common/types';
 import { readDomSnapshot } from './reader';
 import { GEMINI_SELECTORS } from './selectors';
@@ -376,6 +382,10 @@ export async function sendMessageToGemini(
     return { ...fallbackReceipt, attachmentFallbackUsed: true };
   }
 
+  const hadEnabledSendBeforeWrite = Boolean(findEnabledSendButton(doc, inputEl));
+  const hadAttachmentsBeforeWrite =
+    countImagePreviews(doc) > 0 || countAttachmentPreviewChips(doc) > 0;
+
   if (!alreadyPopulated) {
     populateComposer(doc, inputEl, text);
   } else {
@@ -386,6 +396,31 @@ export async function sendMessageToGemini(
   }
 
   await Promise.resolve();
+
+  // When an image or file attachment already pre-enabled Gemini's Send button before text was
+  // written, wait for Quill's MutationObserver + Angular ControlValueAccessor + upload state to
+  // settle before clicking so Gemini never submits an attachment-only turn while leaving text behind.
+  if (!alreadyPopulated && (hadEnabledSendBeforeWrite || hadAttachmentsBeforeWrite)) {
+    const settleStart = Date.now();
+    const minSettleMs = 150;
+    const maxSettleMs = Math.min(500, Math.max(minSettleMs, sendWaitTimeoutMs));
+    while (Date.now() - settleStart < maxSettleMs) {
+      const active =
+        inputEl.isConnected && isElementVisible(inputEl)
+          ? inputEl
+          : queryFirstVisible<HTMLElement>(
+              doc,
+              GEMINI_SELECTORS.composerInputs,
+              (el) => !isInsideHostModalDialog(el),
+            );
+      const stillBlank = Boolean(active?.classList.contains('ql-blank'));
+      const uploadBusy = isAttachmentUploadBusy(doc) || isImageUploadBusy(doc);
+      if (Date.now() - settleStart >= minSettleMs && !stillBlank && !uploadBusy) {
+        break;
+      }
+      await delay(30);
+    }
+  }
 
   let baseline = before;
   let clickAttempts = 0;

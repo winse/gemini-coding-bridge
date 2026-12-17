@@ -1,0 +1,316 @@
+/* Workbench Long-Screenshot Share Overlay (WeChat / Snipaste inspired) */
+
+.wb-layout.is-share-capturing .wb-center {
+  position: relative;
+}
+
+.wb-layout.is-share-capturing .wb-topbar,
+.wb-layout.is-share-capturing .wb-composer-wrap {
+  pointer-events: none !important;
+}
+
+.wb-layout.is-share-capturing .wb-pinned-prompt-rail,
+.wb-layout.is-share-capturing .wb-scroll-bottom-btn,
+.wb-layout.is-share-capturing .wb-handoff-lamp-rail,
+.wb-layout.is-share-capturing .wb-model-switch-notice {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+.wb-layout.is-share-capturing .wb-stream {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  cursor: crosshair;
+}
+
+/* Force layout of off-screen historical turns so geometry and heights are 100% accurate */
+.wb-layout.is-share-capturing .wb-turn,
+.wb-layout.is-share-capturing .wb-turn-completed,
+.wb-layout.is-share-capturing .wb-turn-active,
+.wb-layout.is-share-capturing .wb-msg,
+.wb-layout.is-share-capturing .wb-process-steps > * {
+  content-visibility: visible !important;
+  contain: none !important;
+}
+
+.wb-layout.is-share-capturing .wb-msg-actions,
+.wb-layout.is-share-capturing .wb-action-icon-btn,
+.wb-layout.is-share-capturing .md-copy-btn {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.wb-share-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 65;
+  pointer-events: none;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.wb-share-mask {
+  position: absolute;
+  background: rgba(15, 17, 23, 0.44);
+  pointer-events: none;
+}
+
+.wb-share-frame {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid #07c160;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
+  pointer-events: none;
+}
+
+.wb-share-frame.is-extended-top {
+  border-top-style: dashed;
+}
+
+.wb-share-frame.is-extended-bottom {
+  border-bottom-style: dashed;
+}
+
+.wb-share-dim-badge {
+  position: absolute;
+  left: 0;
+  top: -28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgba(15, 17, 23, 0.8);
+  color: #ffffff;
+  font-family: var(--font-code, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  transition: background-color 0.18s ease, transform 0.18s ease;
+}
+
+.wb-share-dim-badge.is-inside-top {
+  top: 8px;
+  left: 8px;
+}
+
+.wb-share-dim-badge.is-pulse {
+  background: rgba(7, 193, 96, 0.92);
+  transform: scale(1.03);
+}
+
+.wb-share-extend-pill {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: rgba(7, 193, 96, 0.92);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+
+.wb-share-extend-pill.top {
+  top: 6px;
+}
+
+.wb-share-extend-pill.bottom {
+  bottom: 6px;
+}
+
+.wb-share-extend-pill[hidden] {
+  display: none !important;
+}
+
+/* 8 Green Resize Handles */
+.wb-share-handle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  background: #07c160;
+  border: 1px solid #ffffff;
+  border-radius: 1.5px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.wb-share-handle::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
+}
+
+.wb-share-handle[hidden] {
+  display: none !important;
+}
+
+.wb-share-handle.h-nw { top: -5px; left: -5px; cursor: nwse-resize; }
+.wb-share-handle.h-n  { top: -5px; left: 50%; transform: translateX(-50%); cursor: ns-resize; }
+.wb-share-handle.h-ne { top: -5px; right: -5px; cursor: nesw-resize; }
+.wb-share-handle.h-w  { top: 50%; left: -5px; transform: translateY(-50%); cursor: ew-resize; }
+.wb-share-handle.h-e  { top: 50%; right: -5px; transform: translateY(-50%); cursor: ew-resize; }
+.wb-share-handle.h-sw { bottom: -5px; left: -5px; cursor: nesw-resize; }
+.wb-share-handle.h-s  { bottom: -5px; left: 50%; transform: translateX(-50%); cursor: ns-resize; }
+.wb-share-handle.h-se { bottom: -5px; right: -5px; cursor: nwse-resize; }
+
+/* Floating Snipaste / WeChat-style Icon Control Bar */
+.wb-share-toolbar {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #1f2329;
+  box-shadow: 0 10px 28px rgba(15, 17, 23, 0.22), 0 0 0 1px rgba(15, 17, 23, 0.08);
+  pointer-events: auto;
+  z-index: 2;
+}
+
+.wb-share-toolbar-hint {
+  padding: 0 8px 0 6px;
+  font-size: 11.5px;
+  color: #6b7280;
+  white-space: nowrap;
+  max-width: 196px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-share-toolbar-hint.is-busy {
+  color: #0a7b83;
+  font-weight: 500;
+}
+
+.wb-share-toolbar-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: #e5e7eb;
+  flex-shrink: 0;
+}
+
+.wb-share-tool-btn {
+  position: relative;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #374151;
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
+}
+
+.wb-share-tool-btn .wb-svg-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.wb-share-tool-btn:hover:not(:disabled) {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+.wb-share-tool-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.wb-share-tool-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.wb-share-tool-btn.is-edit {
+  color: #0a7b83;
+}
+
+.wb-share-tool-btn.is-edit:hover:not(:disabled) {
+  background: rgba(10, 123, 131, 0.11);
+  color: #085f66;
+}
+
+.wb-share-tool-btn.is-cancel {
+  color: #ef4444;
+}
+
+.wb-share-tool-btn.is-cancel:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.1);
+  color: #dc2626;
+}
+
+.wb-share-tool-btn.is-confirm {
+  color: #07c160;
+}
+
+.wb-share-tool-btn.is-confirm:hover:not(:disabled) {
+  background: rgba(7, 193, 96, 0.12);
+  color: #059669;
+}
+
+/* Instant crisp CSS tooltips above icon buttons */
+.wb-share-tool-btn[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%) translateY(2px);
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(15, 17, 23, 0.9);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+  z-index: 10;
+}
+
+.wb-share-tool-btn[data-tooltip]:hover:not(:disabled)::after,
+.wb-share-tool-btn[data-tooltip]:focus-visible:not(:disabled)::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateX(-50%) translateY(0);
+}
+
+/* Right-align tooltips on trailing buttons so they never clip off the right viewport edge */
+.wb-share-tool-btn.is-cancel[data-tooltip]::after,
+.wb-share-tool-btn.is-confirm[data-tooltip]::after {
+  left: auto;
+  right: 0;
+  transform: translateY(2px);
+}
+
+.wb-share-tool-btn.is-cancel[data-tooltip]:hover:not(:disabled)::after,
+.wb-share-tool-btn.is-cancel[data-tooltip]:focus-visible:not(:disabled)::after,
+.wb-share-tool-btn.is-confirm[data-tooltip]:hover:not(:disabled)::after,
+.wb-share-tool-btn.is-confirm[data-tooltip]:focus-visible:not(:disabled)::after {
+  transform: translateY(0);
+}
+
+@media (max-width: 520px) {
+  .wb-share-toolbar-hint {
+    display: none;
+  }
+}

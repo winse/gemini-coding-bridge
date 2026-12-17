@@ -84,6 +84,8 @@ const ATTACHMENT_BUSY_SELECTORS = [
   'uploader-file-preview [aria-busy="true"]',
   'form [data-testid*="attachment" i] [role="progressbar"]',
   'form [data-testid*="attachment" i][aria-busy="true"]',
+  'form [role="progressbar"]',
+  'form [aria-busy="true"]',
 ];
 
 const UNSUPPORTED_FILE_ALERT_RE =
@@ -131,7 +133,7 @@ export function collectAttachmentPreviewChips(doc: Document): HTMLElement[] {
   const seen = new Set<HTMLElement>();
   for (const sel of ATTACHMENT_CHIP_SELECTORS) {
     for (const el of Array.from(doc.querySelectorAll<HTMLElement>(sel))) {
-      if (!isInsideGcbUi(el)) {
+      if (!isInsideGcbUi(el) && !el.closest('[data-app-shell-active-page="false"]')) {
         seen.add(el);
       }
     }
@@ -139,7 +141,7 @@ export function collectAttachmentPreviewChips(doc: Document): HTMLElement[] {
   // Detect generic composer file chips (e.g. ChatGPT `.txt` chips inside `<form>` that have a
   // remove button alongside a `.txt` filename without an explicit `attachment` data-testid).
   for (const form of Array.from(doc.querySelectorAll<HTMLElement>('form'))) {
-    if (isInsideGcbUi(form)) continue;
+    if (isInsideGcbUi(form) || form.closest('[data-app-shell-active-page="false"]')) continue;
     for (const removeBtn of Array.from(
       form.querySelectorAll<HTMLButtonElement>(
         'button[aria-label*="remove" i], button[aria-label*="delete" i], button[aria-label*="移除"], button[aria-label*="删除"]',
@@ -166,7 +168,7 @@ export function countAttachmentPreviewChips(doc: Document): number {
 export function isAttachmentUploadBusy(doc: Document): boolean {
   for (const sel of ATTACHMENT_BUSY_SELECTORS) {
     for (const el of Array.from(doc.querySelectorAll(sel))) {
-      if (!isInsideGcbUi(el)) {
+      if (!isInsideGcbUi(el) && !el.closest('[data-app-shell-active-page="false"]')) {
         return true;
       }
     }

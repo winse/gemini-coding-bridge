@@ -1,5 +1,6 @@
 import { classifyDomUserTurn } from '../common/dom-turn-classifier';
 import {
+  collapseRepeatedStatusText,
   extractAssistantDisplay,
   extractAssistantText,
   extractAssistantThinkingStatus,
@@ -10,6 +11,7 @@ import {
   isThinkingOnlyPlaceholderText,
   measureAssistantThoughtsLength,
   normalizeCodeBlockText,
+  stripTurnMetadataTimestampLines,
 } from '../common/display';
 import {
   isButtonInteractable,
@@ -693,13 +695,11 @@ export function findChatGptComposer(root: ParentNode): HTMLElement | null {
   return searchIn(scope) ?? (scope !== root ? searchIn(root) : null);
 }
 
-const COMPOSER_GHOST_DECORATION_SELECTOR = [
-  '[contenteditable="false"]',
+const COMPOSER_EXPLICIT_GHOST_DECORATION_SELECTOR = [
   '[aria-hidden="true"]',
   '[hidden]',
   '[inert]',
   '[data-cumberbatch]',
-  '[data-empty-paragraph="true"]',
   '.ProseMirror-widget',
   '[data-suggestion]',
   '[data-ghost]',
@@ -718,8 +718,19 @@ const COMPOSER_GHOST_DECORATION_SELECTOR = [
 const COMPOSER_TAB_GHOST_HINT_RE =
   /(?:按\s*Tab\s*键接受|按\s*Tab\s*接受|press\s+tab\s+to\s+accept|tab\s+to\s+accept)\s*$/i;
 
+function isInlineContentLinkChip(el: HTMLElement): boolean {
+  if (el.tagName === 'A' && Boolean(el.getAttribute('href'))) {
+    return true;
+  }
+  return Boolean(el.querySelector('a[href]'));
+}
+
 function isPlaceholderOrGhostStyleNode(el: HTMLElement): boolean {
-  if (el.matches(COMPOSER_GHOST_DECORATION_SELECTOR)) {
+  if (el.matches(COMPOSER_EXPLICIT_GHOST_DECORATION_SELECTOR)) {
+    return true;
+  }
+  const isContentLink = isInlineContentLinkChip(el);
+  if (el.getAttribute('contenteditable') === 'false' && !isContentLink) {
     return true;
   }
   const view = el.ownerDocument?.defaultView;
@@ -729,10 +740,11 @@ function isPlaceholderOrGhostStyleNode(el: HTMLElement): boolean {
       if (
         st.display === 'none' ||
         st.visibility === 'hidden' ||
-        st.pointerEvents === 'none' ||
-        st.userSelect === 'none' ||
         (st.opacity !== '' && Number(st.opacity) === 0)
       ) {
+        return true;
+      }
+      if (!isContentLink && (st.pointerEvents === 'none' || st.userSelect === 'none')) {
         return true;
       }
     } catch {
@@ -777,10 +789,13 @@ export function readChatGptComposerDraft(composer: HTMLElement | null): string {
     return composer.value.trim();
   }
   // ChatGPT 2026 ProseMirror marks an empty editor with a single `<p data-empty-paragraph="true">`
-  // (which may wrap a `[data-cumberbatch]` ghost Tab suggestion widget).
+  // (which may wrap a `[data-cumberbatch]` ghost Tab suggestion widget). If `execCommand('insertText')`
+  // has just written real text into that paragraph before ProseMirror's DOMObserver removes the
+  // attribute, `readEditableComposerTextExcludingGhosts` will still read the real text.
   if (
     composer.children.length === 1 &&
-    composer.firstElementChild?.getAttribute('data-empty-paragraph') === 'true'
+    composer.firstElementChild?.getAttribute('data-empty-paragraph') === 'true' &&
+    readEditableComposerTextExcludingGhosts(composer).length === 0
   ) {
     return '';
   }
@@ -959,6 +974,10 @@ function classifyChatGptTurnRole(turnEl: HTMLElement): 'user' | 'assistant' | nu
 export interface ParsedChatGptTurns {
   userEls: HTMLElement[];
   assistantEls: HTMLElement[];
+  /** Multi-node live parts per assistant turn (e.g. commentary + search activity siblings inside `[data-turn-key]`). */
+  assistantPartGroups?: HTMLElement[][];
+  /** True for each assistant index when only interim live activity/commentary exists (no final answer yet). */
+  assistantIsLiveActivityOnly?: boolean[];
   orderedTurns: Array<{ role: 'user' | 'assistant'; el: HTMLElement; roleIdx: number }>;
   lastTurnRole: 'user' | 'assistant' | null;
 }
@@ -1002,22 +1021,94 @@ function collectTurnsBySpeakerHeadings(doc: Document): Array<{ role: 'user' | 'a
   return results;
 }
 
+function hasNonEmptyNodeText(el: HTMLElement | null): boolean {
+  return Boolean(el && (el.textContent ?? '').replace(/[\u200B-\u200D\uFEFF\s]+/g, '').length > 0);
+}
+
+function isChatGpt2026FooterChromeNode(el: HTMLElement): boolean {
+  if (el.getAttribute('data-markdown-copy') !== 'exclude') {
+    return false;
+  }
+  const clone = el.cloneNode(true) as HTMLElement;
+  for (const node of Array.from(clone.querySelectorAll('button, svg, style, script'))) {
+    node.remove();
+  }
+  return (clone.textContent ?? '').replace(/[\u200B-\u200D\uFEFF\s]+/g, '').length === 0;
+}
+
+function keepOutermostNodes(nodes: HTMLElement[]): HTMLElement[] {
+  const unique = Array.from(new Set(nodes));
+  const outermost = unique.filter((el) => !unique.some((other) => other !== el && other.contains(el)));
+  outermost.sort((a, b) => {
+    if (a === b) return 0;
+    const pos = a.compareDocumentPosition(b);
+    if (pos & 4 /* DOCUMENT_POSITION_FOLLOWING */) return -1;
+    if (pos & 2 /* DOCUMENT_POSITION_PRECEDING */) return 1;
+    return 0;
+  });
+  return outermost;
+}
+
+function collectNonUserAssistantBranches(
+  root: HTMLElement,
+  userEl: HTMLElement | null,
+  out: HTMLElement[],
+  depth = 0,
+): void {
+  if (depth > 8) return;
+  for (const rawChild of Array.from(root.children)) {
+    if (rawChild.nodeType !== 1) continue;
+    const child = rawChild as HTMLElement;
+    if (
+      isInsideGcbUi(child) ||
+      isChatGpt2026FooterChromeNode(child) ||
+      child.matches('style, script, form, nav, aside, header, hr')
+    ) {
+      continue;
+    }
+    if (userEl && (child === userEl || userEl.contains(child))) {
+      continue;
+    }
+    if (userEl && child.contains(userEl)) {
+      collectNonUserAssistantBranches(child, userEl, out, depth + 1);
+      continue;
+    }
+    if (hasNonEmptyNodeText(child)) {
+      out.push(child);
+    }
+  }
+}
+
 /**
  * First-class ChatGPT 2026 (`codex-web`) turn collector inside `[data-app-shell-active-page="true"]`.
  * Each exchange is wrapped in `[data-turn-key]` containing:
  * - User turn: `[data-transcript-key^="user-message-"]` / `[data-content-search-unit-key$=":user"]`
- * - Assistant turn: `[data-chatgpt-assistant-response]` / `[data-turn-response="answer"]` / `[data-turn-activity-window][data-open="true"]`
+ * - Assistant turn:
+ *   - Final answer: `[data-final-response]` / `[data-chatgpt-assistant-response]` / `[data-turn-response="answer"]`
+ *   - Live interim commentary, web search activity & thinking shimmer inside `[data-turn-transcript]` / `[data-turn-activity-window]`
  */
 function collectChatGpt2026TurnKeyExchanges(
   activeRoot: HTMLElement,
-): Array<{ role: 'user' | 'assistant'; el: HTMLElement }> {
+): Array<{
+  role: 'user' | 'assistant';
+  el: HTMLElement;
+  parts?: HTMLElement[];
+  isLiveActivityOnly?: boolean;
+}> {
   const turnKeyNodes = Array.from(activeRoot.querySelectorAll<HTMLElement>('[data-turn-key]')).filter(
     (el) => !isInsideGcbUi(el) && !el.closest('[data-app-shell-active-page="false"]'),
   );
   if (turnKeyNodes.length === 0) return [];
 
-  const items: Array<{ role: 'user' | 'assistant'; el: HTMLElement }> = [];
-  for (const tk of turnKeyNodes) {
+  const items: Array<{
+    role: 'user' | 'assistant';
+    el: HTMLElement;
+    parts?: HTMLElement[];
+    isLiveActivityOnly?: boolean;
+  }> = [];
+
+  for (let i = 0; i < turnKeyNodes.length; i += 1) {
+    const tk = turnKeyNodes[i]!;
     const userEl =
       tk.querySelector<HTMLElement>('[data-transcript-key^="user-message-"]') ??
       tk.querySelector<HTMLElement>('[data-content-search-unit-key$=":user"]') ??
@@ -1026,20 +1117,115 @@ function collectChatGpt2026TurnKeyExchanges(
       items.push({ role: 'user', el: userEl });
     }
 
-    const assistantEl =
+    const state = (
+      tk.querySelector<HTMLElement>('[data-talvt-turn-state]')?.getAttribute('data-talvt-turn-state') ??
+      ''
+    ).toLowerCase();
+    const isInProgress = Boolean(
+      state &&
+        state !== 'complete' &&
+        state !== 'completed' &&
+        state !== 'idle' &&
+        state !== 'error' &&
+        state !== 'cancelled' &&
+        state !== 'stopped',
+    );
+
+    const filterValidAssistantNodes = (selector: string): HTMLElement[] =>
+      keepOutermostNodes(
+        Array.from(tk.querySelectorAll<HTMLElement>(selector)).filter(
+          (el) =>
+            !isInsideGcbUi(el) &&
+            !isChatGpt2026FooterChromeNode(el) &&
+            !(userEl && (el === userEl || userEl.contains(el) || el.contains(userEl))) &&
+            hasNonEmptyNodeText(el),
+        ),
+      );
+
+    // 1. Prefer non-empty explicit `[data-final-response]` once ChatGPT starts streaming/finishes final answer
+    const finalNodes = filterValidAssistantNodes('[data-final-response]');
+    if (finalNodes.length > 0) {
+      items.push({
+        role: 'assistant',
+        el: finalNodes[finalNodes.length - 1]!,
+        parts: finalNodes,
+        isLiveActivityOnly: false,
+      });
+      continue;
+    }
+
+    // 2. Non-empty explicit assistant response nodes (`[data-chatgpt-assistant-response]`, etc.)
+    const explicitAnswerNodes = filterValidAssistantNodes(
+      '[data-chatgpt-assistant-response], [data-turn-response="answer"], [data-content-search-unit-key$=":assistant"]',
+    );
+
+    // 3. During live `in_progress` (or when no explicit final answer exists yet), collect ALL live
+    // non-user transcript branches (interim commentary, web search queries, citations, and open/closed activity windows)
+    const transcriptRoot =
+      tk.querySelector<HTMLElement>('[data-turn-transcript]') ??
+      tk.querySelector<HTMLElement>('[data-talvt-turn-state]') ??
+      tk;
+    const liveBranches: HTMLElement[] = [];
+    collectNonUserAssistantBranches(transcriptRoot, userEl, liveBranches);
+
+    if (explicitAnswerNodes.length > 0) {
+      const combined = isInProgress
+        ? keepOutermostNodes([...explicitAnswerNodes, ...liveBranches])
+        : explicitAnswerNodes;
+      items.push({
+        role: 'assistant',
+        el: combined[combined.length - 1]!,
+        parts: combined,
+        isLiveActivityOnly: false,
+      });
+      continue;
+    }
+
+    if (liveBranches.length > 0) {
+      const normalizedBranches = keepOutermostNodes(liveBranches);
+      items.push({
+        role: 'assistant',
+        el: normalizedBranches[normalizedBranches.length - 1]!,
+        parts: normalizedBranches,
+        isLiveActivityOnly: true,
+      });
+      continue;
+    }
+
+    // 4. Fallback for freshly initialized `in_progress` exchange before first text token lands
+    const pendingShell =
+      tk.querySelector<HTMLElement>('[data-turn-activity-window][data-open="true"]') ??
+      tk.querySelector<HTMLElement>('[data-turn-activity-window]') ??
       tk.querySelector<HTMLElement>('[data-chatgpt-assistant-response]') ??
-      tk.querySelector<HTMLElement>('[data-final-response]') ??
-      tk.querySelector<HTMLElement>('[data-turn-response="answer"]') ??
-      tk.querySelector<HTMLElement>('[data-content-search-unit-key$=":assistant"]') ??
-      tk.querySelector<HTMLElement>('[data-turn-activity-window][data-open="true"]');
-    if (assistantEl && !isInsideGcbUi(assistantEl)) {
-      const txt = (assistantEl.textContent ?? '').trim();
-      const state = (
-        tk.querySelector<HTMLElement>('[data-talvt-turn-state]')?.getAttribute('data-talvt-turn-state') ??
-        ''
-      ).toLowerCase();
-      if (txt.length > 0 || (state && state !== 'complete')) {
-        items.push({ role: 'assistant', el: assistantEl });
+      tk.querySelector<HTMLElement>('[data-final-response]');
+    if (pendingShell && !isInsideGcbUi(pendingShell) && (hasNonEmptyNodeText(pendingShell) || isInProgress)) {
+      items.push({
+        role: 'assistant',
+        el: pendingShell,
+        parts: [pendingShell],
+        isLiveActivityOnly: true,
+      });
+      continue;
+    }
+
+    // 5. Last-turn safety net: if live commentary/activity mounts as an immediate sibling after the last `[data-turn-key]`
+    if (i === turnKeyNodes.length - 1) {
+      const nextSib = tk.nextElementSibling as HTMLElement | null;
+      if (
+        nextSib &&
+        !isInsideGcbUi(nextSib) &&
+        !nextSib.hasAttribute('data-turn-key') &&
+        !nextSib.matches('form, nav, aside, header, style, script') &&
+        !nextSib.querySelector('form') &&
+        hasNonEmptyNodeText(nextSib) &&
+        !isDynamicNonTurnNoiseText(nextSib.textContent ?? '')
+      ) {
+        items.push({
+          role: 'assistant',
+          el: nextSib,
+          parts: [nextSib],
+          isLiveActivityOnly: true,
+        });
       }
     }
   }
@@ -1047,10 +1233,17 @@ function collectChatGpt2026TurnKeyExchanges(
 }
 
 function buildParsedChatGptTurns(
-  items: ReadonlyArray<{ role: 'user' | 'assistant'; el: HTMLElement }>,
+  items: ReadonlyArray<{
+    role: 'user' | 'assistant';
+    el: HTMLElement;
+    parts?: HTMLElement[];
+    isLiveActivityOnly?: boolean;
+  }>,
 ): ParsedChatGptTurns {
   const userEls: HTMLElement[] = [];
   const assistantEls: HTMLElement[] = [];
+  const assistantPartGroups: HTMLElement[][] = [];
+  const assistantIsLiveActivityOnly: boolean[] = [];
   const orderedTurns: Array<{ role: 'user' | 'assistant'; el: HTMLElement; roleIdx: number }> = [];
   let lastTurnRole: 'user' | 'assistant' | null = null;
   for (const item of items) {
@@ -1061,10 +1254,19 @@ function buildParsedChatGptTurns(
     } else {
       orderedTurns.push({ role: 'assistant', el: item.el, roleIdx: assistantEls.length });
       assistantEls.push(item.el);
+      assistantPartGroups.push(item.parts && item.parts.length > 0 ? item.parts : [item.el]);
+      assistantIsLiveActivityOnly.push(Boolean(item.isLiveActivityOnly));
       lastTurnRole = 'assistant';
     }
   }
-  return { userEls, assistantEls, orderedTurns, lastTurnRole };
+  return {
+    userEls,
+    assistantEls,
+    assistantPartGroups,
+    assistantIsLiveActivityOnly,
+    orderedTurns,
+    lastTurnRole,
+  };
 }
 
 /**
@@ -1420,6 +1622,203 @@ function extractChatGptAssistantNodeText(turnEl: HTMLElement): string {
   return extractAssistantText(turnEl);
 }
 
+export function extractChatGptAssistantPartsText(parts: readonly HTMLElement[]): string {
+  if (parts.length === 0) return '';
+  if (parts.length === 1) return extractChatGptAssistantNodeText(parts[0]!);
+  const segments: string[] = [];
+  for (const part of parts) {
+    const txt = extractChatGptAssistantNodeText(part);
+    if (txt && segments[segments.length - 1] !== txt) {
+      segments.push(txt);
+    }
+  }
+  return segments.join('\n\n');
+}
+
+function computeChatGptPartsTurnKey(
+  parts: readonly HTMLElement[],
+  prefix: 'a' | 'u',
+  index: number,
+): string | null {
+  if (parts.length === 0) return null;
+  if (parts.length === 1) {
+    return computeChatGptTurnKey(parts[0]!, prefix, index);
+  }
+  const primary = parts[parts.length - 1]!;
+  const explicitId =
+    primary.closest<HTMLElement>('[data-turn-key]')?.getAttribute('data-turn-key') ||
+    primary.getAttribute('data-turn-id') ||
+    primary.getAttribute('data-message-id') ||
+    primary.getAttribute('data-testid') ||
+    primary.getAttribute('id');
+  const combined = parts
+    .map((p) => (p.textContent ?? '').trim())
+    .filter(Boolean)
+    .join('\n');
+  if (explicitId) {
+    return `${prefix}:${explicitId}:len-${combined.length}`;
+  }
+  const head = combined.slice(0, 32).replace(/\s+/g, ' ');
+  const tail = combined.slice(-32).replace(/\s+/g, ' ');
+  return `${prefix}:len-${combined.length}:${head}|${tail}:idx-${index}`;
+}
+
+function extractChatGptAssistantPartsGcbBlocks(
+  parts: readonly HTMLElement[],
+  rawText: string,
+): string[] {
+  if (parts.length === 0) return [];
+  if (parts.length === 1) {
+    return extractChatGptAssistantGcbBlocks(parts[0]!, rawText);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const partText = extractChatGptAssistantNodeText(part);
+    for (const block of extractChatGptAssistantGcbBlocks(part, partText)) {
+      if (!seen.has(block)) {
+        seen.add(block);
+        out.push(block);
+      }
+    }
+  }
+  if (out.length === 0 && rawText) {
+    for (const block of extractBalancedGcbAiJsonObjects(rawText)) {
+      if (!seen.has(block)) {
+        seen.add(block);
+        out.push(block);
+      }
+    }
+  }
+  return out;
+}
+
+const LIVE_ACTIVITY_CHROME_LINE_RE =
+  /^(?:copy(?:\s+code|\s+message)?|feedback|share|read\s+aloud|good\s+response|bad\s+response|more(?:\s+actions)?|stop(?:\s+generating)?|skip\s+thinking|answer\s+now|show\s+thinking|hide\s+thinking|复制(?:代码|消息)?|反馈|分享|朗读|好回复|差回复|更多(?:操作)?|停止(?:生成|思考)?|跳过思考|立即回答|显示思考|隐藏思考)[.…:：!?！？\s]*$/i;
+
+/**
+ * Extracts visibly rendered live commentary / web-search activity lines from ChatGPT 2026
+ * in-progress transcript nodes when normal `extractAssistantDisplay` returns empty (for example
+ * when an outer activity wrapper happens to carry a `thinking`/`reasoning` class or data-testid).
+ */
+function extractChatGptLiveVisibleActivityText(parts: readonly HTMLElement[]): string {
+  const lines: string[] = [];
+  const pushLine = (raw: string) => {
+    const cleaned = collapseRepeatedStatusText(
+      raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim(),
+    );
+    if (!cleaned) return;
+    if (
+      LIVE_ACTIVITY_CHROME_LINE_RE.test(cleaned) ||
+      isThinkingOnlyPlaceholderText(cleaned) ||
+      isDynamicNonTurnNoiseText(cleaned)
+    ) {
+      return;
+    }
+    if (lines[lines.length - 1] !== cleaned) {
+      lines.push(cleaned);
+    }
+  };
+
+  for (const part of parts) {
+    if (!isElementVisible(part)) continue;
+    const buf: string[] = [];
+    const flushBuf = () => {
+      if (buf.length === 0) return;
+      const joined = buf.join('').trim();
+      buf.length = 0;
+      if (joined) {
+        for (const sub of joined.split('\n')) {
+          pushLine(sub);
+        }
+      }
+    };
+    const walk = (node: Node) => {
+      if (node.nodeType === 3) {
+        const v = node.nodeValue ?? '';
+        if (v) buf.push(v);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const el = node as HTMLElement;
+      const tag = el.tagName;
+      if (
+        tag === 'STYLE' ||
+        tag === 'SCRIPT' ||
+        tag === 'SVG' ||
+        tag === 'NOSCRIPT' ||
+        isInsideGcbUi(el) ||
+        isHiddenWithinTurn(el, part) ||
+        isChatGpt2026FooterChromeNode(el)
+      ) {
+        return;
+      }
+      if (tag === 'BR') {
+        buf.push('\n');
+        return;
+      }
+      const isBlock =
+        tag === 'P' ||
+        tag === 'DIV' ||
+        tag === 'LI' ||
+        tag === 'BUTTON' ||
+        tag === 'SECTION' ||
+        tag === 'ARTICLE' ||
+        /^H[1-6]$/.test(tag);
+      if (isBlock) flushBuf();
+      for (const child of Array.from(el.childNodes)) {
+        walk(child);
+      }
+      if (isBlock) flushBuf();
+    };
+    walk(part);
+    flushBuf();
+  }
+
+  return stripTurnMetadataTimestampLines(lines.join('\n\n')).trim();
+}
+
+function extractChatGptAssistantPartsDisplay(
+  parts: readonly HTMLElement[],
+  generating: boolean,
+  gcbCodeBlocks: readonly string[],
+  isLiveActivityOnly: boolean,
+): { displayProse: string; streamingGcbBlock: boolean; streamingGcbRaw?: string } {
+  if (parts.length === 0) {
+    return { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
+  }
+  const proseSegments: string[] = [];
+  let streamingGcbBlock = false;
+  let streamingGcbRaw: string | undefined;
+
+  for (const part of parts) {
+    const res = extractAssistantDisplay(
+      part,
+      generating,
+      CHATGPT_SELECTORS.gcbCodeBlocks,
+      gcbCodeBlocks,
+    );
+    if (res.displayProse && proseSegments[proseSegments.length - 1] !== res.displayProse) {
+      proseSegments.push(res.displayProse);
+    }
+    if (res.streamingGcbBlock) streamingGcbBlock = true;
+    if (res.streamingGcbRaw) streamingGcbRaw = res.streamingGcbRaw;
+  }
+
+  let displayProse = proseSegments.join('\n\n').trim();
+  if (
+    generating &&
+    isLiveActivityOnly &&
+    !displayProse &&
+    !streamingGcbBlock &&
+    gcbCodeBlocks.length === 0
+  ) {
+    displayProse = extractChatGptLiveVisibleActivityText(parts);
+  }
+
+  return { displayProse, streamingGcbBlock, streamingGcbRaw };
+}
+
 export function readChatGptTranscript(
   doc: Document,
   locationHref: string,
@@ -1430,23 +1829,26 @@ export function readChatGptTranscript(
   const route = `${url.pathname}${url.search}`;
   const conversationKey = deriveChatGptConversationKey(url.pathname, url.search);
 
-  const { assistantEls, orderedTurns } = collectChatGptTurns(doc);
-  const lastAssistant = assistantEls.length > 0 ? assistantEls[assistantEls.length - 1]! : null;
-  const lastAssistantRaw = lastAssistant ? extractChatGptAssistantNodeText(lastAssistant) : '';
-  const lastAssistantGcb = lastAssistant
-    ? extractChatGptAssistantGcbBlocks(lastAssistant, lastAssistantRaw)
-    : [];
+  const { assistantEls, assistantPartGroups, orderedTurns } = collectChatGptTurns(doc);
+  const lastAssistantIdx = assistantEls.length - 1;
+  const lastAssistant = lastAssistantIdx >= 0 ? assistantEls[lastAssistantIdx]! : null;
+  const lastAssistantParts =
+    lastAssistantIdx >= 0
+      ? (assistantPartGroups?.[lastAssistantIdx] ?? (lastAssistant ? [lastAssistant] : []))
+      : [];
+  const lastAssistantRaw = extractChatGptAssistantPartsText(lastAssistantParts);
+  const lastAssistantGcb = extractChatGptAssistantPartsGcbBlocks(lastAssistantParts, lastAssistantRaw);
   const stopActive = isChatGptStopIndicatorPresent(doc);
-  const lastHasActions = hasVisibleChatGptResponseActions(lastAssistant);
+  const lastHasActions = lastAssistantParts.some((p) => hasVisibleChatGptResponseActions(p));
   const definitivelyFinished = !stopActive && lastAssistantGcb.length > 0 && lastHasActions;
   const generating = definitivelyFinished
     ? false
     : Boolean(
         stopActive ||
           isTurnShowingBusyIndicator(doc, lastAssistant) ||
-          (lastAssistant &&
+          (lastAssistantParts.length > 0 &&
             lastAssistantGcb.length === 0 &&
-            hasActiveChatGptCanvasOrToolCard(lastAssistant)),
+            lastAssistantParts.some((p) => hasActiveChatGptCanvasOrToolCard(p))),
       );
 
   const sliced =
@@ -1472,19 +1874,17 @@ export function readChatGptTranscript(
       });
     } else {
       if (generating && item.el === lastAssistant) continue;
-      const rawText = extractChatGptAssistantNodeText(item.el);
-      const gcbCodeBlocks = extractChatGptAssistantGcbBlocks(item.el, rawText);
-      const display = extractAssistantDisplay(
-        item.el,
-        false,
-        CHATGPT_SELECTORS.gcbCodeBlocks,
-        gcbCodeBlocks,
-      );
+      const itemParts = assistantPartGroups?.[item.roleIdx] ?? [item.el];
+      const rawText = extractChatGptAssistantPartsText(itemParts);
+      const gcbCodeBlocks = extractChatGptAssistantPartsGcbBlocks(itemParts, rawText);
+      const display = extractChatGptAssistantPartsDisplay(itemParts, false, gcbCodeBlocks, false);
       if (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) continue;
       turns.push({
         role: 'assistant',
         index: item.roleIdx,
-        messageKey: computeChatGptTurnKey(item.el, 'a', item.roleIdx),
+        messageKey:
+          computeChatGptPartsTurnKey(itemParts, 'a', item.roleIdx) ??
+          computeChatGptTurnKey(item.el, 'a', item.roleIdx),
         rawText,
         displayProse: display.displayProse,
         gcbCodeBlocks,
@@ -1510,40 +1910,53 @@ export function readChatGptSnapshot(
   const route = `${url.pathname}${url.search}`;
   const conversationKey = deriveChatGptConversationKey(url.pathname, url.search);
 
-  const { userEls, assistantEls, lastTurnRole } = collectChatGptTurns(doc);
-  const lastAssistant = assistantEls.length > 0 ? assistantEls[assistantEls.length - 1]! : null;
+  const { userEls, assistantEls, assistantPartGroups, assistantIsLiveActivityOnly, lastTurnRole } =
+    collectChatGptTurns(doc);
+  const lastAssistantIdx = assistantEls.length - 1;
+  const lastAssistant = lastAssistantIdx >= 0 ? assistantEls[lastAssistantIdx]! : null;
+  const lastAssistantParts =
+    lastAssistantIdx >= 0
+      ? (assistantPartGroups?.[lastAssistantIdx] ?? (lastAssistant ? [lastAssistant] : []))
+      : [];
+  const lastAssistantIsLiveActivityOnly =
+    lastAssistantIdx >= 0 ? Boolean(assistantIsLiveActivityOnly?.[lastAssistantIdx]) : false;
   const lastUser = userEls.length > 0 ? userEls[userEls.length - 1]! : null;
 
-  const assistantMessageKey = lastAssistant
-    ? computeChatGptTurnKey(lastAssistant, 'a', assistantEls.length - 1)
-    : null;
+  const assistantMessageKey = computeChatGptPartsTurnKey(lastAssistantParts, 'a', lastAssistantIdx);
   const userMessageKey = lastUser
     ? computeChatGptTurnKey(lastUser, 'u', userEls.length - 1)
     : null;
 
-  const text = lastAssistant ? extractChatGptAssistantNodeText(lastAssistant) : '';
-  const gcbCodeBlocks = lastAssistant ? extractChatGptAssistantGcbBlocks(lastAssistant, text) : [];
-  const hasResponseActions = hasVisibleChatGptResponseActions(lastAssistant);
+  const rawExtractedText = extractChatGptAssistantPartsText(lastAssistantParts);
+  const gcbCodeBlocks = extractChatGptAssistantPartsGcbBlocks(lastAssistantParts, rawExtractedText);
+  const hasResponseActions = lastAssistantParts.some((p) => hasVisibleChatGptResponseActions(p));
 
   const stopIndicatorActive = isChatGptStopIndicatorPresent(doc);
   const activeCanvasOrTool = Boolean(
-    lastAssistant && gcbCodeBlocks.length === 0 && hasActiveChatGptCanvasOrToolCard(lastAssistant),
+    lastAssistantParts.length > 0 &&
+      gcbCodeBlocks.length === 0 &&
+      lastAssistantParts.some((p) => hasActiveChatGptCanvasOrToolCard(p)),
   );
+  const combinedThinkingProbeText = lastAssistantParts
+    .map((p) => extractBlockTextForThinkingProbe(p))
+    .filter(Boolean)
+    .join('\n');
   const isThinkingOnlyTurn = Boolean(
-    lastAssistant &&
+    lastAssistantParts.length > 0 &&
       gcbCodeBlocks.length === 0 &&
       !hasResponseActions &&
-      (isThinkingOnlyPlaceholderText(text) ||
-        isThinkingOnlyPlaceholderText(extractBlockTextForThinkingProbe(lastAssistant))),
+      (isThinkingOnlyPlaceholderText(rawExtractedText) ||
+        isThinkingOnlyPlaceholderText(combinedThinkingProbeText)),
   );
   // If composer Stop is gone AND the latest assistant turn already rendered a complete GCB/1 block
   // alongside visible response action buttons, do not let stale `.result-streaming` / `aria-busy`
   // attributes keep the run stuck in `generating=true`.
   const definitivelyFinished =
     !stopIndicatorActive && gcbCodeBlocks.length > 0 && hasResponseActions;
+  const anyPartBusy = lastAssistantParts.some((p) => isTurnShowingBusyIndicator(doc, p));
   const spinnerBusy = definitivelyFinished
     ? false
-    : isTurnShowingBusyIndicator(doc, lastAssistant) || activeCanvasOrTool || isThinkingOnlyTurn;
+    : anyPartBusy || isTurnShowingBusyIndicator(doc, lastAssistant) || activeCanvasOrTool || isThinkingOnlyTurn;
   const generating = stopIndicatorActive || spinnerBusy;
 
   const composer = findChatGptComposer(doc);
@@ -1577,14 +1990,13 @@ export function readChatGptSnapshot(
     }
   }
 
-  const display = lastAssistant
-    ? extractAssistantDisplay(
-        lastAssistant,
-        generating,
-        CHATGPT_SELECTORS.gcbCodeBlocks,
-        gcbCodeBlocks,
-      )
-    : { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
+  const display = extractChatGptAssistantPartsDisplay(
+    lastAssistantParts,
+    generating,
+    gcbCodeBlocks,
+    lastAssistantIsLiveActivityOnly,
+  );
+  const text = rawExtractedText || (generating ? display.displayProse : '');
 
   if (
     !error &&
@@ -1606,17 +2018,31 @@ export function readChatGptSnapshot(
     }
   }
 
+  const allowThinkingFallbackScan =
+    !display.displayProse &&
+    !display.streamingGcbBlock &&
+    !activeCanvasOrTool &&
+    gcbCodeBlocks.length === 0;
+  let extractedThinkingStatus: string | null = null;
+  if (generating && lastTurnRole === 'assistant' && lastAssistantParts.length > 0) {
+    for (let idx = lastAssistantParts.length - 1; idx >= 0; idx -= 1) {
+      const candidate = extractAssistantThinkingStatus(lastAssistantParts[idx]!, {
+        allowFallbackScan: allowThinkingFallbackScan,
+      });
+      if (candidate) {
+        extractedThinkingStatus = candidate;
+        break;
+      }
+    }
+  }
   const thinkingStatus =
-    generating && lastTurnRole === 'assistant' && lastAssistant
-      ? extractAssistantThinkingStatus(lastAssistant, {
-          allowFallbackScan:
-            !display.displayProse &&
-            !display.streamingGcbBlock &&
-            !activeCanvasOrTool &&
-            gcbCodeBlocks.length === 0,
-        }) ?? (isThinkingOnlyTurn ? '正在思考' : null)
+    generating && lastTurnRole === 'assistant' && lastAssistantParts.length > 0
+      ? extractedThinkingStatus ?? (isThinkingOnlyTurn ? '正在思考' : null)
       : null;
-  const measuredThoughtsLength = measureAssistantThoughtsLength(lastAssistant);
+  let measuredThoughtsLength = 0;
+  for (const part of lastAssistantParts) {
+    measuredThoughtsLength += measureAssistantThoughtsLength(part);
+  }
   const thinkingTextLength =
     generating && thinkingStatus
       ? Math.max(measuredThoughtsLength, thinkingStatus.length)
@@ -1633,7 +2059,7 @@ export function readChatGptSnapshot(
     gcbCodeBlocks,
     displayProse: display.displayProse,
     hasResponseActions,
-    streamingGcbBlock: display.streamingGcbBlock || activeCanvasOrTool,
+    streamingGcbBlock: display.streamingGcbBlock,
     streamingGcbRaw: display.streamingGcbRaw,
     thinkingTextLength,
     thinkingStatus,

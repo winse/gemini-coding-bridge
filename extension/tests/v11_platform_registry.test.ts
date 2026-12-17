@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { readAccountIdentity } from '../src/adapter/common/account';
 import { collectAttachmentPreviewChips } from '../src/adapter/common/attachment-sender';
+import { collapseRepeatedStatusText } from '../src/adapter/common/display';
 import { matchesCurrentSubOptionLabel } from '../src/adapter/common/model-picker-labels';
 import {
   ensureModelSelectionApplied,
@@ -1819,5 +1820,422 @@ describe('Compile-Time 3-Flavor Platform Architecture & Dedicated ChatGPT TS Ada
       'Pro',
     );
     expect(menuWrapper).toBeNull();
+  });
+
+  it('waits for ProseMirror + React commit before clicking an image-pre-enabled ChatGPT Send button and never false-confirms when text remains stuck in the composer', async () => {
+    const dom = makeVisibleDom(
+      `<!doctype html><html><body>
+        <div data-app-shell-active-page="true">
+          <main>
+            <div id="turns"></div>
+            <form>
+              <div class="composer-attachments">
+                <img src="blob:https://chatgpt.com/img-1" alt="screenshot.png" />
+                <button type="button" aria-label="移除文件"></button>
+              </div>
+              <div id="prompt-textarea" contenteditable="true" role="textbox" class="ProseMirror" data-composer-markdown="">
+                <p data-empty-paragraph="true"><br></p>
+              </div>
+              <button type="button" aria-label="发送"></button>
+            </form>
+          </main>
+        </div>
+      </body></html>`,
+      'https://chatgpt.com/',
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const composer = doc.getElementById('prompt-textarea')!;
+    const sendBtn = doc.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
+    const attachmentsBox = doc.querySelector<HTMLElement>('.composer-attachments')!;
+    const turns = doc.getElementById('turns')!;
+
+    // Simulate ChatGPT 2026 ProseMirror + React behavior:
+    // 1. Send button is ALREADY enabled before write because an image is attached!
+    // 2. Writing text into ProseMirror renders inline link pills (`contenteditable="false"`)
+    //    and React commits `committedPromptText` asynchronously (~70ms later).
+    // 3. Clicking Send BEFORE React commits would send ONLY the image and leave text behind.
+    let committedPromptText = '';
+    const submittedPayloads: Array<{ text: string; hasImage: boolean }> = [];
+
+    composer.addEventListener('paste', (ev: Event) => {
+      const text = (ev as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      if (!text) return;
+      ev.preventDefault();
+      // Render rich ProseMirror paragraph with an inline `contenteditable="false"` link chip
+      composer.innerHTML = '';
+      for (const line of text.split('\n')) {
+        const p = doc.createElement('p');
+        const urlMatch = line.match(/(https?:\/\/\S+)/);
+        if (urlMatch) {
+          const idx = line.indexOf(urlMatch[1]!);
+          const before = line.slice(0, idx);
+          const after = line.slice(idx + urlMatch[1]!.length);
+          if (before) p.appendChild(doc.createTextNode(before));
+          const linkChip = doc.createElement('a');
+          linkChip.setAttribute('href', urlMatch[1]!);
+          linkChip.setAttribute('contenteditable', 'false');
+          linkChip.textContent = urlMatch[1]!;
+          p.appendChild(linkChip);
+          if (after) p.appendChild(doc.createTextNode(after));
+        } else if (line.length > 0) {
+          p.textContent = line;
+        } else {
+          p.appendChild(doc.createElement('br'));
+        }
+        composer.appendChild(p);
+      }
+      // React commits the prompt text ~70ms after the ProseMirror transaction
+      setTimeout(() => {
+        committedPromptText = text;
+      }, 70);
+    });
+
+    sendBtn.addEventListener('click', () => {
+      const hasImage = Boolean(attachmentsBox.querySelector('img'));
+      submittedPayloads.push({ text: committedPromptText, hasImage });
+      attachmentsBox.innerHTML = '';
+      if (committedPromptText) {
+        composer.innerHTML = '<p data-empty-paragraph="true"><br></p>';
+        const turn = doc.createElement('div');
+        turn.setAttribute('data-turn-key', 'turn-1');
+        turn.innerHTML = `<div data-transcript-key="user-message-1"><div data-user-message-bubble="true"></div></div>`;
+        turn.querySelector('[data-user-message-bubble="true"]')!.textContent = committedPromptText;
+        turns.appendChild(turn);
+      }
+      dom.reconfigure({ url: 'https://chatgpt.com/c/local-chatgpt%3Atest-123' });
+    });
+
+    const driver = getPlatformDomDriver('chatgpt');
+    const adapter = driver.createAdapter({ doc, win, documentId: 'cgpt-img-race-doc' });
+    const prompt = [
+      '你是当前用户授权本地项目「foundry」的主控编程助手。',
+      '[用户需求]',
+      'https://youtu.be/ZCgIDF3NBol?t=360 ，找找palantir foundry的文档，这句的依据在哪？',
+    ].join('\n');
+
+    const receipt = await adapter.send(prompt, {
+      documentId: 'cgpt-img-race-doc',
+      conversationKey: 'conv:new',
+    });
+
+    expect(receipt.ok).toBe(true);
+    expect(submittedPayloads).toHaveLength(1);
+    expect(submittedPayloads[0]).toEqual({ text: prompt, hasImage: true });
+    expect((await adapter.snapshot()).draft).toBe('');
+  });
+
+  it('refuses to confirm ChatGPT route upgrade when unsent prompt text is still sitting in the composer', async () => {
+    const dom = makeVisibleDom(
+      `<!doctype html><html><body>
+        <div data-app-shell-active-page="true">
+          <main>
+            <div id="turns"></div>
+            <form>
+              <div class="composer-attachments">
+                <img src="blob:https://chatgpt.com/img-2" alt="clip.png" />
+              </div>
+              <div id="prompt-textarea" contenteditable="true" role="textbox" class="ProseMirror">
+                <p data-empty-paragraph="true"><br></p>
+              </div>
+              <button type="button" aria-label="发送"></button>
+            </form>
+          </main>
+        </div>
+      </body></html>`,
+      'https://chatgpt.com/',
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const composer = doc.getElementById('prompt-textarea')!;
+    const sendBtn = doc.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
+    let clicks = 0;
+
+    sendBtn.addEventListener('click', () => {
+      clicks += 1;
+      if (clicks === 1) {
+        // First click transitions route to `/c/local-...` WITHOUT clearing text in composer!
+        dom.reconfigure({ url: 'https://chatgpt.com/c/local-chatgpt%3Astuck-1' });
+        return;
+      }
+      // Second click consumes and clears the composer text
+      composer.innerHTML = '<p data-empty-paragraph="true"><br></p>';
+    });
+
+    const driver = getPlatformDomDriver('chatgpt');
+    const adapter = driver.createAdapter({ doc, win, documentId: 'cgpt-stuck-draft-doc' });
+    const prompt = '请核查 foundry 文档并定位这段截图对应的依据说明';
+
+    const receipt = await adapter.send(prompt, {
+      documentId: 'cgpt-stuck-draft-doc',
+      conversationKey: 'conv:new',
+    });
+
+    expect(receipt.ok).toBe(true);
+    // Must NOT falsely confirm on click 1 while text was still sitting unsent in composer
+    expect(clicks).toBe(2);
+    expect((await adapter.snapshot()).draft).toBe('');
+  });
+
+  it('deduplicates stacked short shimmer thinking labels like `正在思考 正在思考` on ChatGPT 2026', async () => {
+    expect(collapseRepeatedStatusText('正在思考 正在思考')).toBe('正在思考');
+    expect(collapseRepeatedStatusText('正在思考正在思考')).toBe('正在思考');
+    expect(collapseRepeatedStatusText('正在思考 正在思考 正在思考')).toBe('正在思考');
+    expect(collapseRepeatedStatusText('思考中 思考中')).toBe('思考中');
+    expect(collapseRepeatedStatusText('Thinking… Thinking…')).toBe('Thinking…');
+    expect(collapseRepeatedStatusText('正在分析本地项目结构')).toBe('正在分析本地项目结构');
+
+    const dom = makeVisibleDom(
+      `<!doctype html><html><body>
+        <div data-app-shell-active-page="true">
+          <main>
+            <div data-turn-key="turn-dup-shimmer">
+              <div data-talvt-turn-state="in_progress">
+                <div data-turn-transcript="live">
+                  <div data-transcript-key="user-message-1">
+                    <div data-user-message-bubble="true">找找文档依据</div>
+                  </div>
+                  <div data-turn-activity-window="true" data-open="true">
+                    <span data-d-component="shimmer-text">正在思考</span>
+                    <span data-d-component="shimmer-text">正在思考</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <form>
+              <div contenteditable="true" role="textbox" class="ProseMirror"><p data-empty-paragraph="true"><br></p></div>
+              <button type="button" aria-label="停止"></button>
+            </form>
+          </main>
+        </div>
+      </body></html>`,
+      'https://chatgpt.com/c/6b23ae86-1111-2222-3333-444455556666',
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const driver = getPlatformDomDriver('chatgpt');
+    const adapter = driver.createAdapter({ doc, win, documentId: 'cgpt-dup-thinking-doc' });
+    const snap = await adapter.snapshot();
+
+    expect(snap.generating).toBe(true);
+    expect(snap.displayProse).toBe('');
+    expect(snap.thinkingStatus).toBe('正在思考');
+  });
+
+  it('waits for Angular form sync before clicking an image-pre-enabled Gemini Send button', async () => {
+    const dom = makeVisibleDom(
+      `<!doctype html><html><body>
+        <input-area-v2>
+          <uploader-file-preview><img src="blob:https://gemini.google.com/img-1" /></uploader-file-preview>
+          <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+          <button class="send-button" aria-label="Send message"></button>
+        </input-area-v2>
+      </body></html>`,
+      'https://gemini.google.com/app',
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const editor = doc.querySelector<HTMLElement>('.ql-editor')!;
+    const sendBtn = doc.querySelector<HTMLButtonElement>('button.send-button')!;
+
+    let angularPromptText = '';
+    const submitted: string[] = [];
+
+    editor.addEventListener('input', () => {
+      const latest = (editor.textContent ?? '').trim();
+      setTimeout(() => {
+        editor.classList.remove('ql-blank');
+        angularPromptText = latest;
+      }, 65);
+    });
+
+    sendBtn.addEventListener('click', () => {
+      submitted.push(angularPromptText);
+      if (angularPromptText) {
+        editor.textContent = '';
+        editor.classList.add('ql-blank');
+      }
+    });
+
+    const driver = getPlatformDomDriver('gemini');
+    const adapter = driver.createAdapter({ doc, win, documentId: 'gemini-img-race-doc' });
+    const receipt = await adapter.send('分析这张截图中的报错原因', {
+      documentId: 'gemini-img-race-doc',
+      conversationKey: 'conv:new',
+    });
+
+    expect(receipt.ok).toBe(true);
+    expect(submitted).toEqual(['分析这张截图中的报错原因']);
+  });
+
+  it('streams ChatGPT 2026 live commentary, closed/sibling web search activity, and visible thinking-wrapped updates in real time, then commits only the clean final response', async () => {
+    const dom = makeVisibleDom(
+      `<!doctype html><html><body>
+        <div data-app-shell-active-page="true">
+          <main>
+            <div id="exchanges">
+              <div data-turn-key="turn-prev">
+                <div data-talvt-turn-state="complete">
+                  <div data-turn-transcript="live">
+                    <div data-transcript-key="user-message-1"><div data-user-message-bubble="true">上一轮问题</div></div>
+                    <div data-final-response="" data-chatgpt-assistant-response="">
+                      <p>上一轮最终回答。</p>
+                      <div data-code-block="true" data-language="gcb">
+                        <div data-code-block-source="true"><code data-language="gcb">{"v":1,"type":"done","session":"s-live","request":"r3","round":3,"summary":"ok","tests":"not_run"}</code></div>
+                      </div>
+                    </div>
+                  </div>
+                  <div data-markdown-copy="exclude">
+                    <button type="button" aria-label="复制"></button>
+                    <button type="button" aria-label="反馈"></button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <form>
+              <div id="prompt-textarea" contenteditable="true" role="textbox" class="ProseMirror"><p data-empty-paragraph="true"><br></p></div>
+              <button type="button" aria-label="开始语音"></button>
+            </form>
+          </main>
+        </div>
+      </body></html>`,
+      'https://chatgpt.com/c/6b23ae86-9999-8888-7777-666655554444',
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const exchanges = doc.getElementById('exchanges')!;
+    const composer = doc.getElementById('prompt-textarea')!;
+    const actionBtn = doc.querySelector<HTMLButtonElement>('form button')!;
+
+    const driver = getPlatformDomDriver('chatgpt');
+    const adapter = driver.createAdapter({
+      doc,
+      win,
+      documentId: 'cgpt-live-stream-doc',
+    });
+
+    const events: Array<{ type: string; displayProse?: string; thinkingStatus?: string | null; streamingGcbBlock?: boolean }> = [];
+    const unsubscribe = adapter.observe((ev) => {
+      if (ev.type === 'turn_streaming' || ev.type === 'turn_completed') {
+        events.push({
+          type: ev.type,
+          displayProse: ev.snapshot.displayProse,
+          thinkingStatus: ev.snapshot.thinkingStatus,
+          streamingGcbBlock: ev.snapshot.streamingGcbBlock,
+        });
+      }
+    });
+
+    // Simulate user sending Round 4
+    composer.addEventListener('paste', (ev: Event) => {
+      const txt = (ev as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      if (!txt) return;
+      ev.preventDefault();
+      composer.innerHTML = `<p>${txt}</p>`;
+      actionBtn.setAttribute('aria-label', '发送');
+    });
+
+    const turn4 = doc.createElement('div');
+    turn4.setAttribute('data-turn-key', 'turn-4');
+    actionBtn.addEventListener('click', () => {
+      if (actionBtn.getAttribute('aria-label') !== '发送') return;
+      composer.innerHTML = '<p data-empty-paragraph="true"><br></p>';
+      actionBtn.setAttribute('aria-label', '停止');
+      turn4.innerHTML = `
+        <div data-talvt-turn-state="in_progress">
+          <div data-turn-transcript="live">
+            <div data-transcript-key="user-message-4"><div data-user-message-bubble="true">要修改权限必须切换到 main branch</div></div>
+            <div data-turn-activity-window="true" data-open="true">
+              <span data-d-component="shimmer-text">正在思考</span>
+            </div>
+          </div>
+        </div>
+      `;
+      exchanges.appendChild(turn4);
+    });
+
+    const receipt = await adapter.send('要修改权限必须切换到 main branch', {
+      documentId: 'cgpt-live-stream-doc',
+      conversationKey: 'chatgpt:c:6b23ae86-9999-8888-7777-666655554444',
+    });
+    expect(receipt.ok).toBe(true);
+
+    // Phase 1: Initial shimmer -> emits turn_streaming with thinkingStatus='正在思考'
+    await new Promise((r) => setTimeout(r, 120));
+    expect(events.some((e) => e.type === 'turn_streaming' && e.thinkingStatus === '正在思考')).toBe(true);
+
+    // Phase 2: ChatGPT replaces shimmer with sibling commentary + closed activity search window + empty final-response shell!
+    const liveTranscript = turn4.querySelector<HTMLElement>('[data-turn-transcript="live"]')!;
+    liveTranscript.innerHTML = `
+      <div data-transcript-key="user-message-4"><div data-user-message-bubble="true">要修改权限必须切换到 main branch</div></div>
+      <div data-transcript-key="commentary-4">
+        <div data-markdown-text-style="assistant-message">
+          <p>关键是区分「权限修改的入口」与「权限隔离的范围」，我查一下官方是否明确规定只能在 Main 修改权限。</p>
+        </div>
+      </div>
+      <div data-turn-activity-window="" data-open="false">
+        <div>查询 Foundry 本体分支权限配置</div>
+        <a href="https://www.palantir.com/docs/foundry">www.palantis.com</a>
+      </div>
+      <div data-final-response=""></div>
+    `;
+    await new Promise((r) => setTimeout(r, 140));
+
+    const phase2Snap = await adapter.snapshot();
+    expect(phase2Snap.generating).toBe(true);
+    expect(phase2Snap.streamingGcbBlock).toBe(false);
+    expect(phase2Snap.displayProse).toContain('关键是区分「权限修改的入口」与「权限隔离的范围」');
+    expect(phase2Snap.displayProse).toContain('查询 Foundry 本体分支权限配置');
+    expect(phase2Snap.displayProse).toContain('www.palantis.com');
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'turn_streaming' &&
+          (e.displayProse ?? '').includes('关键是区分「权限修改的入口」与「权限隔离的范围」'),
+      ),
+    ).toBe(true);
+
+    // Phase 2b: Even if ChatGPT wraps visible commentary+search inside a `thinking-progress` container, live streaming still syncs!
+    liveTranscript.innerHTML = `
+      <div data-transcript-key="user-message-4"><div data-user-message-bubble="true">要修改权限必须切换到 main branch</div></div>
+      <div data-turn-activity-window="" data-testid="thinking-activity" class="thinking-progress">
+        <p>正在核对 Palantir 官方文档中的分支权限规则。</p>
+        <div>读取 docs.palantir.com</div>
+      </div>
+    `;
+    await new Promise((r) => setTimeout(r, 80));
+    const phase2bSnap = await adapter.snapshot();
+    expect(phase2bSnap.generating).toBe(true);
+    expect(phase2bSnap.displayProse).toContain('正在核对 Palantir 官方文档中的分支权限规则。');
+    expect(phase2bSnap.displayProse).toContain('读取 docs.palantir.com');
+
+    // Phase 3: Final response streams and completes -> commits ONLY clean final response (no search chrome!)
+    const stateBox = turn4.querySelector<HTMLElement>('[data-talvt-turn-state]')!;
+    stateBox.setAttribute('data-talvt-turn-state', 'complete');
+    liveTranscript.innerHTML = `
+      <div data-transcript-key="user-message-4"><div data-user-message-bubble="true">要修改权限必须切换到 main branch</div></div>
+      <div data-turn-activity-window="" data-open="false">
+        <div>查询 Foundry 本体分支权限配置</div>
+      </div>
+      <div data-final-response="" data-chatgpt-assistant-response="">
+        <p>官方结论：Branch 隔离的是模型结构，权限控制位于资源层级。</p>
+        <div data-code-block="true" data-language="gcb">
+          <div data-code-block-source="true"><code data-language="gcb">{"v":1,"type":"done","session":"s-live","request":"r4","round":4,"summary":"done","tests":"not_run"}</code></div>
+        </div>
+      </div>
+    `;
+    const footer = doc.createElement('div');
+    footer.setAttribute('data-markdown-copy', 'exclude');
+    footer.innerHTML = '<button type="button" aria-label="复制"></button><button type="button" aria-label="反馈"></button>';
+    stateBox.appendChild(footer);
+    actionBtn.setAttribute('aria-label', '开始语音');
+
+    await new Promise((r) => setTimeout(r, 220));
+    const completed = events.find((e) => e.type === 'turn_completed');
+    expect(completed).toBeDefined();
+    expect(completed?.displayProse).toBe('官方结论：Branch 隔离的是模型结构，权限控制位于资源层级。');
+    expect(completed?.displayProse).not.toContain('查询 Foundry 本体分支权限配置');
+
+    unsubscribe();
   });
 });

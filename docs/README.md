@@ -33,6 +33,7 @@
 | V10 | [V10_CHATGPT_WEB_SUPPORT_PLAN.md](./plans/V10_CHATGPT_WEB_SUPPORT_PLAN.md) | ChatGPT Web 专用 TS 适配器、ProseMirror 写入与 Radix/Portal 选模设计 |
 | V11 | [V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md](./plans/V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md) | 编译期三模式裁剪（`google` / `chatgpt` / `all`）与平台注册表/驱动分层架构 |
 | 专项 | [GLOBAL_AGENT_LESSONS_PLAN.md](./plans/GLOBAL_AGENT_LESSONS_PLAN.md) | 跨项目全局经验库（`~/.gcb/lessons/`）与失败熔断机制 |
+| 专项 | [WORKBENCH_LONG_SCREENSHOT_SHARE_PLAN.md](./plans/WORKBENCH_LONG_SCREENSHOT_SHARE_PLAN.md) | 工作台对话长屏截图分享（滚动增选 / 剪贴板）与 ImageSplice 跨应用联动 |
 
 ## 历史归档与资产
 

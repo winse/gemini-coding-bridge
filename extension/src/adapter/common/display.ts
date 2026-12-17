@@ -116,13 +116,42 @@ function normalizeMetadataProbeLine(line: string): string {
   return line.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
 }
 
+/**
+ * Collapses adjacent duplicated copies of the same status/shimmer phrase
+ * (e.g. `正在思考 正在思考`, `正在思考正在思考`, `思考中 思考中`, `Thinking… Thinking…`,
+ * `Analyzing files Analyzing files`).
+ */
+export function collapseRepeatedStatusText(raw: string): string {
+  const s = raw.replace(/\s+/g, ' ').trim();
+  if (s.length < 4) return s;
+
+  const spacedMatch = s.match(/^(.{2,}?)(?:\s+\1)+$/);
+  if (spacedMatch?.[1]) {
+    const unit = spacedMatch[1].trim();
+    if (unit.length >= 2) {
+      return unit;
+    }
+  }
+
+  const gluedMatch = s.match(/^(.{3,}?)\1+$/);
+  if (gluedMatch?.[1]) {
+    const unit = gluedMatch[1].trim();
+    if (unit.length >= 3) {
+      return unit;
+    }
+  }
+
+  return s;
+}
+
 function isTurnChromeMetadataLine(trimmed: string): boolean {
   const clean = normalizeMetadataProbeLine(trimmed);
   if (!clean) return false;
+  const collapsed = collapseRepeatedStatusText(clean);
   return (
-    TURN_METADATA_TIMESTAMP_LINE_RE.test(clean) ||
-    TURN_STANDALONE_DURATION_LINE_RE.test(clean) ||
-    TURN_STANDALONE_ROLE_HEADER_RE.test(clean)
+    TURN_METADATA_TIMESTAMP_LINE_RE.test(collapsed) ||
+    TURN_STANDALONE_DURATION_LINE_RE.test(collapsed) ||
+    TURN_STANDALONE_ROLE_HEADER_RE.test(collapsed)
   );
 }
 
@@ -144,11 +173,12 @@ export function isThinkingOnlyPlaceholderText(raw: string): boolean {
   if (lines.length === 0) return false;
   let sawThinkingLine = false;
   for (const line of lines) {
-    if (THINKING_ONLY_PLACEHOLDER_LINE_RE.test(line)) {
+    const collapsed = collapseRepeatedStatusText(line);
+    if (THINKING_ONLY_PLACEHOLDER_LINE_RE.test(collapsed)) {
       sawThinkingLine = true;
       continue;
     }
-    if (isTurnChromeMetadataLine(line)) {
+    if (isTurnChromeMetadataLine(collapsed)) {
       continue;
     }
     return false;
@@ -1398,25 +1428,6 @@ const THOUGHT_LINE_BREAK_TAGS = new Set([
   'MAT-PANEL-DESCRIPTION',
 ]);
 
-function collapseRepeatedText(s: string): string {
-  if (s.length < 12) return s;
-  if (s.length % 2 === 0) {
-    const half = s.length / 2;
-    const left = s.slice(0, half);
-    if (left === s.slice(half)) {
-      return left.trim();
-    }
-  }
-  const mid = Math.floor(s.length / 2);
-  if (s.length % 2 === 1 && s[mid] === ' ') {
-    const left = s.slice(0, mid);
-    if (left === s.slice(mid + 1)) {
-      return left.trim();
-    }
-  }
-  return s;
-}
-
 export function cleanThinkingStatusCandidate(raw: string): string | null {
   if (!raw) return null;
   let cleaned = raw
@@ -1437,7 +1448,7 @@ export function cleanThinkingStatusCandidate(raw: string): string | null {
     .replace(/(?:\s*[·•|-]\s*|\s+)(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i, '')
     .replace(/^[\s•·.…\-–—*⚡✨💭🧠]+/, '')
     .trim();
-  cleaned = collapseRepeatedText(cleaned);
+  cleaned = collapseRepeatedStatusText(cleaned);
   if (!cleaned) return null;
 
   // Must contain at least 2 alphanumeric or CJK characters

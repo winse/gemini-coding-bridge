@@ -1,7 +1,17 @@
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
-import { attachTextFileToPageComposer, removeNewlyAttachedTextChip } from '../common/attachment-sender';
+import {
+  attachTextFileToPageComposer,
+  countAttachmentPreviewChips,
+  isAttachmentUploadBusy,
+  removeNewlyAttachedTextChip,
+} from '../common/attachment-sender';
 import { isButtonInteractable, isInsideGcbUi, isInsideHostModalDialog } from '../common/dom';
-import { isSamePayloadText, userTurnMatchesPayload } from '../common/payload';
+import { countImagePreviews, isImageUploadBusy } from '../common/image-uploader';
+import {
+  isSamePayloadText,
+  normalizeComparablePayload,
+  userTurnMatchesPayload,
+} from '../common/payload';
 import {
   ConversationBinding,
   ConversationSnapshot,
@@ -68,6 +78,8 @@ export interface ChatGptSendOutcome {
   baseline?: ConversationSnapshot;
 }
 
+export type ChatGptWriteMethod = 'textarea' | 'paste' | 'execCommand' | 'fallback-dom';
+
 function selectAllContentEditable(doc: Document, input: HTMLElement): void {
   const sel = doc.getSelection?.();
   if (!sel) return;
@@ -77,6 +89,79 @@ function selectAllContentEditable(doc: Document, input: HTMLElement): void {
   sel.addRange(range);
 }
 
+function prepareContentEditableSelection(doc: Document, input: HTMLElement): void {
+  const sel = doc.getSelection?.();
+  if (!sel) return;
+  const currentDraft = readChatGptComposerDraft(input);
+  if (currentDraft.length > 0) {
+    selectAllContentEditable(doc, input);
+    return;
+  }
+  const firstChild = input.firstElementChild;
+  if (firstChild && (firstChild.tagName === 'P' || firstChild.tagName === 'DIV')) {
+    const range = doc.createRange();
+    range.setStart(firstChild, 0);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return;
+  }
+  selectAllContentEditable(doc, input);
+}
+
+function isWrittenChatGptDraftAcceptable(draft: string, targetText: string): boolean {
+  if (isSamePayloadText(draft, targetText)) return true;
+  const nd = normalizeComparablePayload(draft);
+  const nt = normalizeComparablePayload(targetText);
+  if (!nd || !nt || nt.length < 24) return false;
+  if (nd.length < Math.floor(nt.length * 0.78) || nd.length > Math.ceil(nt.length * 1.25)) {
+    return false;
+  }
+  const anchorLen = Math.min(20, Math.floor(nt.length / 3));
+  const headMatch = anchorLen >= 8 && nd.slice(0, anchorLen) === nt.slice(0, anchorLen);
+  const tailMatch = anchorLen >= 8 && nd.slice(-anchorLen) === nt.slice(-anchorLen);
+  return headMatch || tailMatch;
+}
+
+function findMirroredChatGptTextarea(composer: HTMLElement): HTMLTextAreaElement | null {
+  if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
+    return null;
+  }
+  const form = composer.closest('form');
+  if (!form) return null;
+  const ta = form.querySelector<HTMLTextAreaElement>(
+    'textarea[name="prompt-textarea"], textarea#prompt-textarea',
+  );
+  return ta && ta !== composer ? ta : null;
+}
+
+function hasChatGptComposerAttachments(doc: Document, composer: HTMLElement): boolean {
+  if (countImagePreviews(doc) > 0 || countAttachmentPreviewChips(doc) > 0) {
+    return true;
+  }
+  const form = composer.closest('form');
+  if (!form) return false;
+  for (const img of Array.from(form.querySelectorAll<HTMLElement>('img, [style*="background-image"]'))) {
+    if (!isInsideGcbUi(img) && !composer.contains(img)) {
+      return true;
+    }
+  }
+  for (const btn of Array.from(
+    form.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label*="remove" i], button[aria-label*="delete" i], button[aria-label*="移除"], button[aria-label*="删除"], button[data-testid*="remove" i], button[data-testid*="delete" i]',
+    ),
+  )) {
+    if (!isInsideGcbUi(btn) && !composer.contains(btn)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isChatGptAttachmentBusy(doc: Document): boolean {
+  return isAttachmentUploadBusy(doc) || isImageUploadBusy(doc);
+}
+
 function tryProseMirrorClipboardPaste(doc: Document, input: HTMLElement, text: string): boolean {
   const win = doc.defaultView;
   try {
@@ -84,8 +169,9 @@ function tryProseMirrorClipboardPaste(doc: Document, input: HTMLElement, text: s
       (win as (Window & { DataTransfer?: typeof DataTransfer }) | null)?.DataTransfer ??
       (typeof DataTransfer === 'function' ? DataTransfer : null);
     let dt: DataTransfer | { getData: (type: string) => string; types: string[] };
+    let realDt: DataTransfer | null = null;
     if (DTCtor) {
-      const realDt = new DTCtor();
+      realDt = new DTCtor();
       realDt.setData('text/plain', text);
       dt = realDt;
     } else {
@@ -97,21 +183,43 @@ function tryProseMirrorClipboardPaste(doc: Document, input: HTMLElement, text: s
     const EventCtor =
       (win as (Window & { ClipboardEvent?: typeof ClipboardEvent }) | null)?.ClipboardEvent ??
       (typeof ClipboardEvent === 'function' ? ClipboardEvent : Event);
-    const pasteEvent = new EventCtor('paste', {
-      bubbles: true,
-      cancelable: true,
-    });
-    try {
-      Object.defineProperty(pasteEvent, 'clipboardData', {
-        value: dt,
-        configurable: true,
+    let pasteEvent: Event;
+    if (realDt && EventCtor !== Event) {
+      try {
+        pasteEvent = new EventCtor('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: realDt,
+        } as ClipboardEventInit);
+      } catch {
+        pasteEvent = new EventCtor('paste', {
+          bubbles: true,
+          cancelable: true,
+        });
+      }
+    } else {
+      pasteEvent = new EventCtor('paste', {
+        bubbles: true,
+        cancelable: true,
       });
-    } catch {
-      // Ignore if native ClipboardEvent already bound clipboardData
     }
-    selectAllContentEditable(doc, input);
+    const existingData = (pasteEvent as ClipboardEvent).clipboardData?.getData?.('text/plain');
+    if (existingData !== text) {
+      try {
+        Object.defineProperty(pasteEvent, 'clipboardData', {
+          value: dt,
+          configurable: true,
+        });
+      } catch {
+        // Ignore if native ClipboardEvent already bound clipboardData
+      }
+    }
+    prepareContentEditableSelection(doc, input);
     input.dispatchEvent(pasteEvent);
-    return pasteEvent.defaultPrevented && isSamePayloadText(readChatGptComposerDraft(input), text);
+    return (
+      pasteEvent.defaultPrevented &&
+      isWrittenChatGptDraftAcceptable(readChatGptComposerDraft(input), text)
+    );
   } catch {
     return false;
   }
@@ -120,9 +228,9 @@ function tryProseMirrorClipboardPaste(doc: Document, input: HTMLElement, text: s
 function tryExecCommandInsert(doc: Document, input: HTMLElement, text: string): boolean {
   if (typeof doc.execCommand !== 'function') return false;
   try {
-    selectAllContentEditable(doc, input);
+    prepareContentEditableSelection(doc, input);
     doc.execCommand('insertText', false, text);
-    return isSamePayloadText(readChatGptComposerDraft(input), text);
+    return isWrittenChatGptDraftAcceptable(readChatGptComposerDraft(input), text);
   } catch {
     return false;
   }
@@ -159,9 +267,9 @@ function writeParagraphNodesFallback(doc: Document, input: HTMLElement, text: st
  * 2. `document.execCommand('insertText')`
  * 3. Block `<p>` node construction + `InputEvent('insertFromPaste')` (zero `innerHTML`)
  */
-export function writeChatGptInput(input: HTMLElement, text: string): void {
+export function writeChatGptInput(input: HTMLElement, text: string): ChatGptWriteMethod {
   const doc = input.ownerDocument;
-  runWithTemporaryHostFocus(doc, () => {
+  return runWithTemporaryHostFocus(doc, () => {
     input.focus();
     if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
       const proto =
@@ -176,19 +284,99 @@ export function writeChatGptInput(input: HTMLElement, text: string): void {
       }
       input.dispatchEvent(new Event('input', { bubbles: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
-      return;
+      return 'textarea';
     }
 
     if (tryProseMirrorClipboardPaste(doc, input, text)) {
       input.dispatchEvent(new Event('change', { bubbles: true }));
-      return;
+      return 'paste';
     }
     if (tryExecCommandInsert(doc, input, text)) {
       input.dispatchEvent(new Event('change', { bubbles: true }));
-      return;
+      return 'execCommand';
     }
     writeParagraphNodesFallback(doc, input, text);
+    return 'fallback-dom';
   });
+}
+
+async function waitForChatGptComposerTextCommit(
+  doc: Document,
+  initialComposer: HTMLElement,
+  text: string,
+  opts: {
+    writeMethod: ChatGptWriteMethod | 'already-populated';
+    hadInteractableSendBeforeWrite: boolean;
+    hadAttachmentsBeforeWrite: boolean;
+  },
+): Promise<void> {
+  await Promise.resolve();
+
+  const needsPreClickBarrier =
+    opts.writeMethod !== 'already-populated' &&
+    (opts.hadInteractableSendBeforeWrite || opts.hadAttachmentsBeforeWrite);
+
+  // If attachments are still uploading, wait for them to finish before submitting.
+  if (isChatGptAttachmentBusy(doc)) {
+    const uploadDeadline = Date.now() + 2500;
+    while (Date.now() < uploadDeadline && isChatGptAttachmentBusy(doc)) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+
+  if (!needsPreClickBarrier) {
+    // Text-only sends naturally wait for React to enable the Send button in the click loop,
+    // except if ProseMirror still carries `data-empty-paragraph="true"` after a DOM fallback write.
+    if (opts.writeMethod === 'execCommand' || opts.writeMethod === 'fallback-dom') {
+      const quickEnd = Date.now() + 80;
+      while (Date.now() < quickEnd) {
+        const active = initialComposer.isConnected ? initialComposer : findChatGptComposer(doc);
+        if (!active || active.firstElementChild?.getAttribute('data-empty-paragraph') !== 'true') {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+    return;
+  }
+
+  // When an image or file attachment already pre-enabled ChatGPT's Send button BEFORE we wrote
+  // text, clicking immediately after `await Promise.resolve()` races with ProseMirror's async
+  // DOMObserver (`flushSoon` 20ms) and React's scheduled commit, causing ChatGPT to submit ONLY
+  // the attachment while leaving the entire text sitting unsent in `#prompt-textarea`.
+  let currentMethod: ChatGptWriteMethod | 'already-populated' = opts.writeMethod;
+  let settleStart = Date.now();
+  const maxDeadline = settleStart + 700;
+  let draftRepairs = 0;
+
+  while (Date.now() < maxDeadline) {
+    const active = initialComposer.isConnected ? initialComposer : findChatGptComposer(doc);
+    if (!active) break;
+
+    const liveDraft = readChatGptComposerDraft(active);
+    if (liveDraft.length === 0 && draftRepairs < 1) {
+      draftRepairs += 1;
+      currentMethod = writeChatGptInput(active, text);
+      settleStart = Date.now();
+      await Promise.resolve();
+      continue;
+    }
+
+    const minSettleMs =
+      currentMethod === 'textarea' ? 90 : currentMethod === 'paste' ? 180 : 260;
+    const elapsed = Date.now() - settleStart;
+    const stillMarkedEmpty =
+      active.firstElementChild?.getAttribute('data-empty-paragraph') === 'true';
+    const mirroredTa = findMirroredChatGptTextarea(active);
+    const mirroredStillEmpty =
+      Boolean(mirroredTa && mirroredTa.value.trim().length === 0) && elapsed < 420;
+    const uploadBusy = isChatGptAttachmentBusy(doc);
+
+    if (elapsed >= minSettleMs && !stillMarkedEmpty && !mirroredStillEmpty && !uploadBusy) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
 }
 
 export async function sendMessageToChatGpt(
@@ -319,8 +507,12 @@ export async function sendMessageToChatGpt(
     };
   }
 
+  const hadInteractableSendBeforeWrite = Boolean(findInteractableChatGptSendButton(doc));
+  const hadAttachmentsBeforeWrite = hasChatGptComposerAttachments(doc, composer);
+
+  let writeMethod: ChatGptWriteMethod | 'already-populated' = 'already-populated';
   if (!alreadyPopulated) {
-    writeChatGptInput(composer, text);
+    writeMethod = writeChatGptInput(composer, text);
   } else {
     runWithTemporaryHostFocus(doc, () => {
       composer.focus();
@@ -328,16 +520,32 @@ export async function sendMessageToChatGpt(
       composer.dispatchEvent(new Event('change', { bubbles: true }));
     });
   }
-  await Promise.resolve();
+  await waitForChatGptComposerTextCommit(doc, composer, text, {
+    writeMethod,
+    hadInteractableSendBeforeWrite,
+    hadAttachmentsBeforeWrite,
+  });
 
   const isSubmitted = (snap: ConversationSnapshot, baseline: ConversationSnapshot): boolean => {
     if (snap.documentId !== baseline.documentId) return false;
-    if (baseline.conversationKey === 'conv:new' && snap.conversationKey !== 'conv:new') return true;
-    if (baseline.route === '/' && /\/c\/local(?:-[A-Za-z0-9_]+)?(?:%3A|:)/i.test(snap.route)) {
+    const draftStillHoldingText =
+      snap.draft.length > 0 && isWrittenChatGptDraftAcceptable(snap.draft, text);
+    if (
+      baseline.conversationKey === 'conv:new' &&
+      snap.conversationKey !== 'conv:new' &&
+      !draftStillHoldingText
+    ) {
+      return true;
+    }
+    if (
+      baseline.route === '/' &&
+      /\/c\/local(?:-[A-Za-z0-9_]+)?(?:%3A|:)/i.test(snap.route) &&
+      !draftStillHoldingText
+    ) {
       return true;
     }
     if (snap.composerReady !== false && snap.draft.length === 0) return true;
-    if (snap.generating && !isSamePayloadText(snap.draft, text)) return true;
+    if (snap.generating && !draftStillHoldingText) return true;
     if (
       (snap.userTurnCount > baseline.userTurnCount ||
         (snap.userMessageKey !== null && snap.userMessageKey !== baseline.userMessageKey)) &&
@@ -353,16 +561,39 @@ export async function sendMessageToChatGpt(
   const deadline = startedAt + 4000;
   let clickAttempts = 0;
   let inputNudges = 0;
+  let preClickDraftRepairs = 0;
   let confirmedSnap: ConversationSnapshot | null = null;
 
   while (Date.now() < deadline && clickAttempts < 3) {
     const activeComposer = composer.isConnected ? composer : findChatGptComposer(doc);
     if (!activeComposer) break;
+    if (isChatGptAttachmentBusy(doc)) {
+      await new Promise((r) => setTimeout(r, 50));
+      continue;
+    }
     const sendBtn = findInteractableChatGptSendButton(doc);
     if (sendBtn) {
       const curBefore = readChatGptSnapshot(doc, options.getHref(), options.documentId);
+      if (clickAttempts > 0 && isSubmitted(curBefore, baseline)) {
+        confirmedSnap = curBefore;
+        break;
+      }
       if (!curBefore.generating && curBefore.assistantTurnCount > baseline.assistantTurnCount) {
         baseline = curBefore;
+      }
+      if (clickAttempts === 0) {
+        const liveDraft = readChatGptComposerDraft(activeComposer);
+        if (!isWrittenChatGptDraftAcceptable(liveDraft, text) && preClickDraftRepairs < 1) {
+          preClickDraftRepairs += 1;
+          const repairedMethod = writeChatGptInput(activeComposer, text);
+          await waitForChatGptComposerTextCommit(doc, activeComposer, text, {
+            writeMethod: repairedMethod,
+            hadInteractableSendBeforeWrite: true,
+            hadAttachmentsBeforeWrite:
+              hadAttachmentsBeforeWrite || hasChatGptComposerAttachments(doc, activeComposer),
+          });
+          continue;
+        }
       }
       if (clickAttempts > 0) {
         runWithTemporaryHostFocus(doc, () => {
@@ -397,7 +628,7 @@ export async function sendMessageToChatGpt(
       if (confirmedSnap) break;
     } else {
       const elapsed = Date.now() - startedAt;
-      if (inputNudges < 2 && elapsed >= (inputNudges + 1) * 450) {
+      if (clickAttempts === 0 && inputNudges < 2 && elapsed >= (inputNudges + 1) * 450) {
         inputNudges += 1;
         writeChatGptInput(activeComposer, text);
       }
