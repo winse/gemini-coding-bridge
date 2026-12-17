@@ -1,4 +1,5 @@
 import { AccountIdentity } from '../adapter/common/account';
+import { ConversationSnapshot } from '../adapter/common/types';
 import { MultiTaskSessionManager, TabSessionSlot } from '../agent/session-manager';
 import { GeminiUsageService } from './gemini-usage-service';
 import { McpCatalogRegistry, McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
@@ -21,6 +22,13 @@ import { LocalProjectRecord, ProjectFolderRef } from '../storage/projects';
 import { DockDispatcher } from '../subagent/dock-dispatcher';
 import { ManagedWorkerTabPool } from '../subagent/tab-pool';
 import { ModelTabRef, TabMessagingAdapter } from './tab-adapter';
+
+export interface BuildDashboardStateOptions {
+  includeInPageMode?: boolean;
+  allowCachedSidebar?: boolean;
+  prefetchedSnapshot?: ConversationSnapshot | null;
+  preferFreshCachedSnapshot?: boolean;
+}
 
 export interface BackgroundActionEnv {
   readonly hostClient: NativeHostClient;
@@ -104,14 +112,20 @@ export interface BackgroundActionEnv {
   ): Promise<boolean>;
   syncTabConversationHistory(
     target: ModelTabRef | null | undefined,
-    opts?: { retryIfEmpty?: boolean; ignoreSuppression?: boolean },
+    opts?: {
+      retryIfEmpty?: boolean;
+      ignoreSuppression?: boolean;
+      prefetchedSnapshot?: ConversationSnapshot | null;
+      waitForEmail?: boolean;
+    },
   ): Promise<TaskCheckpoint | null>;
   refreshHostConnection(): Promise<void>;
   buildDashboardState(
     preferredTarget?: ModelTabRef | null,
-    opts?: { includeInPageMode?: boolean; allowCachedSidebar?: boolean },
+    opts?: BuildDashboardStateOptions,
   ): Promise<BridgeDashboardState>;
   broadcastDashboardState(): Promise<void>;
+  upsertCachedCheckpoint?(cp: TaskCheckpoint | null): void;
   invalidateSidebarCache?(tabId?: number): void;
 }
 
@@ -123,5 +137,8 @@ export interface UiActionInvocation {
   isEmbedded: boolean;
   isStandaloneWorkbench: boolean;
   isSidePanel: boolean;
-  stateFor: (explicitTarget?: ModelTabRef | null) => Promise<BridgeDashboardState>;
+  stateFor: (
+    explicitTarget?: ModelTabRef | null,
+    opts?: Omit<BuildDashboardStateOptions, 'includeInPageMode'>,
+  ) => Promise<BridgeDashboardState>;
 }

@@ -14,6 +14,7 @@ import {
   resolveTaskStatusVisual,
 } from '../../src/sidepanel/feedback-model';
 import { renderUsageCard } from '../../src/sidepanel/usage-card';
+import { getPlatformDescriptor } from '../../src/platform/registry';
 import { PermissionMode } from '../../src/native/client';
 import { BridgeDashboardState, LiveTaskSummary } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
@@ -42,6 +43,7 @@ export interface SidePanelActions {
     approvalPolicy?: ApprovalPolicy;
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
+    compactNativePageHistory?: boolean;
     autoSend?: boolean;
     agentAllowedCommands?: string[];
   }): Promise<void>;
@@ -158,7 +160,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     settingsBtn.type = 'button';
     settingsBtn.dataset.testid = 'btn-settings';
     settingsBtn.setAttribute('aria-pressed', String(showSettings));
-    settingsBtn.title = '查看扩展固定 ID、本地 Host 连接、项目授权与权限设置';
+    settingsBtn.title = '查看扩展 ID、本地助手连接、代码文件夹授权与使用习惯';
     settingsBtn.addEventListener('click', () => {
       showSettings = !showSettings;
       render();
@@ -188,7 +190,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       if (!state.hostConnected) {
         const hintActions = el('div', 'gcb-actions');
         hintActions.style.marginTop = '6px';
-        const openSettingsBtn = el('button', 'gcb-btn gcb-btn-primary', '打开设置复制 ID 并绑定');
+        const openSettingsBtn = el('button', 'gcb-btn gcb-btn-primary', '打开设置并绑定本地助手');
         openSettingsBtn.dataset.testid = 'btn-banner-open-settings';
         openSettingsBtn.addEventListener('click', () => {
           showSettings = true;
@@ -196,7 +198,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         });
         hintActions.appendChild(openSettingsBtn);
         if (actions.openSetupPage) {
-          const openWizBtn = el('button', 'gcb-btn', '完整绑定指引 ↗');
+          const openWizBtn = el('button', 'gcb-btn', '打开完整设置页 ↗');
           openWizBtn.dataset.testid = 'btn-banner-open-setup';
           openWizBtn.addEventListener('click', () => {
             void runAction(() => actions.openSetupPage!());
@@ -261,7 +263,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
 
       const idSection = el('div', 'gcb-settings-section');
       const idHead = el('div', 'gcb-row');
-      idHead.appendChild(el('strong', undefined, 'Chrome 扩展固定 ID'));
+      idHead.appendChild(el('strong', undefined, '浏览器扩展 ID'));
       const extId = resolveExtensionId();
       idHead.appendChild(
         el('span', extId ? 'gcb-pill passed' : 'gcb-pill warn', extId ? '已自动识别' : '未获取'),
@@ -279,7 +281,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       copyIdBtn.addEventListener('click', () => {
         if (!extId) return;
         void navigator.clipboard?.writeText(extId);
-        copyFeedback = '已复制扩展 ID，打开 gcb-setup.exe 粘贴并点击「一键绑定」即可';
+        copyFeedback = '已复制扩展 ID，打开 gcb-setup.exe 粘贴并点击「一键绑定并初始化 Host」即可';
         render();
       });
       idRow.append(idCode, copyIdBtn);
@@ -293,7 +295,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
           el(
             'div',
             'gcb-muted',
-            '打开本地 gcb-setup.exe（Rust 桌面初始化工具），粘贴此 ID 点击「一键绑定」即可完成全部配置。',
+            '打开电脑上的 gcb-setup.exe，粘贴这个 ID 并点击「一键绑定并初始化 Host」即可完成连接。',
           ),
         );
       }
@@ -301,7 +303,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
 
       const hostSection = el('div', 'gcb-settings-section');
       const hostHead = el('div', 'gcb-row');
-      hostHead.appendChild(el('strong', undefined, '本地 Host 连接'));
+      hostHead.appendChild(el('strong', undefined, '本地助手连接'));
       const hostActions = el('div', 'gcb-actions');
       const hostPingBtn = el('button', 'gcb-btn', '检测连接');
       hostPingBtn.type = 'button';
@@ -311,7 +313,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       });
       hostActions.appendChild(hostPingBtn);
       if (actions.openSetupPage) {
-        const setupLinkBtn = el('button', 'gcb-btn gcb-btn-highlight', '独立配置页 ↗');
+        const setupLinkBtn = el('button', 'gcb-btn gcb-btn-highlight', '完整设置页 ↗');
         setupLinkBtn.type = 'button';
         setupLinkBtn.dataset.testid = 'btn-open-setup';
         setupLinkBtn.addEventListener('click', () => {
@@ -332,22 +334,22 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
           el(
             'div',
             undefined,
-            `● 已握手 · v${state.hostInfo.hostVersion} (${state.hostInfo.os}/${state.hostInfo.arch})`,
+            `● 已连接 · v${state.hostInfo.hostVersion} (${state.hostInfo.os}/${state.hostInfo.arch})`,
           ),
           el(
             'div',
             'gcb-muted',
-            `协议 GCB/${state.hostInfo.protocolVersion} · 单帧上限 ${Math.round(state.hostInfo.maxFrameBytes / 1024)} KiB · stdio 零监听端口`,
+            '状态正常 · 仅限本机直连，不对外开放端口',
           ),
         );
       } else {
         hostMeta.append(
-          el('div', undefined, '○ 本地 Host 未连接'),
+          el('div', undefined, '○ 本地助手未连接'),
           el(
             'div',
             'gcb-muted',
             state.hostError ??
-              '请运行 gcb-setup.exe 粘贴上方扩展 ID 完成一键绑定，然后点击「检测连接」。',
+              '请运行 gcb-setup.exe，粘贴上方扩展 ID 点击「一键绑定并初始化 Host」，再点「检测连接」。',
           ),
         );
       }
@@ -357,15 +359,15 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       const wsSection = el('div', 'gcb-settings-section');
       const wsHead = el('div', 'gcb-row');
       wsHead.appendChild(
-        el('strong', undefined, `项目授权 (${state.workspaces.length})`),
+        el('strong', undefined, `已授权文件夹 (${state.workspaces.length})`),
       );
-      const addWsBtn = el('button', 'gcb-btn gcb-btn-primary', '+ 授权目录');
+      const addWsBtn = el('button', 'gcb-btn gcb-btn-primary', '+ 添加文件夹');
       addWsBtn.type = 'button';
       addWsBtn.dataset.testid = 'btn-settings-pick-workspace';
       addWsBtn.disabled = !state.hostConnected;
       addWsBtn.title = state.hostConnected
-        ? '弹出系统目录选择框授权新的本地项目'
-        : '请先绑定并连接本地 Host';
+        ? '选择要授权给 AI 访问的本地代码文件夹'
+        : '请先连接本地助手';
       addWsBtn.addEventListener('click', () => {
         void runAction(() => actions.pickWorkspace());
       });
@@ -378,8 +380,8 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
             'div',
             'gcb-muted',
             state.hostConnected
-              ? '尚未授权任何本地项目目录，点击「+ 授权目录」添加。'
-              : '连接本地 Host 后可在此管理已授权的项目目录。',
+              ? '还没有授权任何代码文件夹，点击「+ 添加文件夹」添加。'
+              : '连接本地助手后，可在这里管理已授权的代码文件夹。',
           ),
         );
       } else {
@@ -401,7 +403,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
             });
             wsBtns.appendChild(useBtn);
           }
-          const revBtn = el('button', 'gcb-btn gcb-btn-danger', '撤销');
+          const revBtn = el('button', 'gcb-btn gcb-btn-danger', '移除');
           revBtn.type = 'button';
           revBtn.addEventListener('click', () => {
             void runAction(() => actions.revokeWorkspace(ws.workspaceId));
@@ -415,18 +417,18 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
 
       const prefSection = el('div', 'gcb-settings-section');
       const titleRow = el('div', 'gcb-row');
-      titleRow.appendChild(el('strong', undefined, '权限与交互设置'));
-      titleRow.appendChild(el('span', 'gcb-pill warn', '当前用户权限运行'));
+      titleRow.appendChild(el('strong', undefined, '权限与使用习惯'));
+      titleRow.appendChild(el('span', 'gcb-pill warn', '使用当前电脑用户权限'));
       prefSection.appendChild(titleRow);
 
       const modeRow = el('div', 'gcb-row');
-      modeRow.appendChild(el('span', 'gcb-muted', '权限模式 (Host 强制执行)'));
+      modeRow.appendChild(el('span', 'gcb-muted', '默认操作权限'));
       const modeSelect = el('select', 'gcb-select');
       modeSelect.dataset.testid = 'select-mode';
       for (const opt of [
-        { value: 'ask', label: 'Ask（仅搜索与读取）' },
-        { value: 'edit', label: 'Edit（默认：预览并逐批确认）' },
-        { value: 'agent', label: 'Agent（自动编辑 + 预设命令）' },
+        { value: 'ask', label: '仅查看（Ask：只读不改）' },
+        { value: 'edit', label: '修改前确认（Edit · 推荐）' },
+        { value: 'agent', label: '自动执行（Agent：自动改码与跑常用命令）' },
       ] as const) {
         const o = el('option', undefined, opt.label);
         o.value = opt.value;
@@ -447,7 +449,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         cmdBoxWrap.style.flexDirection = 'column';
         cmdBoxWrap.style.gap = '4px';
         cmdBoxWrap.appendChild(
-          el('span', 'gcb-muted', 'Agent 预批准精确命令签名（每行一条，失焦自动保存）'),
+          el('span', 'gcb-muted', '自动执行时免确认的常用命令（每行一条，输入完自动保存）'),
         );
         const cmdArea = el('textarea', 'gcb-textarea') as HTMLTextAreaElement;
         cmdArea.rows = 2;
@@ -469,14 +471,14 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       }
 
       const policyRow = el('div', 'gcb-row');
-      policyRow.appendChild(el('span', 'gcb-muted', '操作审批方式'));
+      policyRow.appendChild(el('span', 'gcb-muted', '操作前确认方式'));
       const policySelect = el('select', 'gcb-select');
       policySelect.dataset.testid = 'select-approval-policy';
       const activePolicy: ApprovalPolicy = state.preferences.approvalPolicy ?? 'ask';
       for (const opt of [
-        { value: 'ask', label: '每次询问（默认）' },
-        { value: 'smart', label: '智能放行（仅潜在风险弹窗）' },
-        { value: 'full_access', label: 'Full access（自动放行全部工作区操作）' },
+        { value: 'ask', label: '每次都询问我（默认）' },
+        { value: 'smart', label: '智能判断（仅高风险操作弹窗确认）' },
+        { value: 'full_access', label: '全部自动同意（仅限已授权文件夹内）' },
       ] as const) {
         const o = el('option', undefined, opt.label);
         o.value = opt.value;
@@ -492,15 +494,15 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       prefSection.appendChild(policyRow);
 
       const wbScopeRow = el('div', 'gcb-row');
-      wbScopeRow.appendChild(el('span', 'gcb-muted', '工作台状态保存'));
+      wbScopeRow.appendChild(el('span', 'gcb-muted', '工作台布局记忆'));
       const wbScopeSelect = el('select', 'gcb-select');
       wbScopeSelect.dataset.testid = 'select-workbench-mode-scope';
       const activeWbScope: WorkbenchModeScope = normalizeWorkbenchModeScope(
         state.preferences.workbenchModeScope,
       );
       for (const opt of [
-        { value: 'per_conversation', label: '每个会话单独保存（默认）' },
-        { value: 'shared', label: '所有会话共用一个' },
+        { value: 'per_conversation', label: '每个对话单独记住（推荐）' },
+        { value: 'shared', label: '所有对话保持一致' },
       ] as const) {
         const o = el('option', undefined, opt.label);
         o.value = opt.value;
@@ -517,8 +519,24 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       wbScopeRow.appendChild(wbScopeSelect);
       prefSection.appendChild(wbScopeRow);
 
+      const compactNativeRow = el('label', 'gcb-row');
+      compactNativeRow.appendChild(
+        el('span', 'gcb-muted', '精简 Gemini 原生页面（折叠冗长的工具记录）'),
+      );
+      const compactNativeCheck = document.createElement('input');
+      compactNativeCheck.type = 'checkbox';
+      compactNativeCheck.checked = state.preferences.compactNativePageHistory !== false;
+      compactNativeCheck.dataset.testid = 'toggle-compact-native-page';
+      compactNativeCheck.addEventListener('change', () => {
+        void runAction(() =>
+          actions.updatePreferences({ compactNativePageHistory: compactNativeCheck.checked }),
+        );
+      });
+      compactNativeRow.appendChild(compactNativeCheck);
+      prefSection.appendChild(compactNativeRow);
+
       const autoRow = el('label', 'gcb-row');
-      autoRow.appendChild(el('span', 'gcb-muted', '自动回传工具结果（默认关闭）'));
+      autoRow.appendChild(el('span', 'gcb-muted', '自动把执行结果发回给 AI（减少手动点发送）'));
       const autoCheck = document.createElement('input');
       autoCheck.type = 'checkbox';
       autoCheck.checked = state.preferences.autoSend;
@@ -533,8 +551,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         el(
           'div',
           'gcb-muted',
-          state.hostInfo?.privilegeNotice ??
-            '所有发送到 Gemini 的代码片段与日志均属于云端传输；本地进程以当前用户权限运行。',
+          '提示：发给 Gemini 的代码片段和日志会传输到云端；本地操作以当前电脑登录用户的权限运行。',
         ),
       );
       settingsCard.appendChild(prefSection);
@@ -771,7 +788,14 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       cp.pendingOutboundText &&
       (cp.state === 'PAUSED' || (cp.state === 'SEND_RESULT' && !isAutoSendingCheckpoint(cp)))
     ) {
-      const sendNowBtn = el('button', 'gcb-btn gcb-btn-attention', '确认发送到 Gemini →');
+      const targetPlatformLabel = getPlatformDescriptor(
+        cp.platform ?? state.activeTabGemini?.platform ?? 'gemini',
+      ).statusLabel;
+      const sendNowBtn = el(
+        'button',
+        'gcb-btn gcb-btn-attention',
+        `确认发送到 ${targetPlatformLabel} →`,
+      );
       sendNowBtn.dataset.testid = 'btn-confirm-send';
       sendNowBtn.addEventListener('click', () => {
         void runAction(() => actions.confirmSend());

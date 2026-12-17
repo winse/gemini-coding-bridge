@@ -177,6 +177,7 @@ export function mountWorkbenchMessageEditor(
 
   function getRealUserMsgWraps(): HTMLElement[] {
     return Array.from(root.querySelectorAll<HTMLElement>('.wb-msg.wb-msg-user')).filter((el) =>
+      el.dataset.optimisticSend !== '1' &&
       Boolean(el.querySelector('.wb-msg-actions.user') && el.querySelector('.wb-user-bubble')),
     );
   }
@@ -794,6 +795,7 @@ export function mountWorkbenchMessageEditor(
   }
 
   function attachEditButtonToUserMsgWrap(msgWrap: HTMLElement): void {
+    if (msgWrap.dataset.optimisticSend === '1') return;
     const actions = msgWrap.querySelector<HTMLElement>('.wb-msg-actions.user');
     if (!actions || !msgWrap.querySelector('.wb-user-bubble')) return;
     if (actions.querySelector('[data-testid="wb-user-msg-edit"]')) return;

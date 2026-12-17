@@ -25,9 +25,9 @@ const GCB_FENCE_OPEN_RE = /^[ \t]*```[ \t]*gcb\b[^\n]*$/i;
 const GENERIC_JSON_OR_PLAIN_FENCE_OPEN_RE = /^[ \t]*```[ \t]*(?:json)?[ \t]*$/i;
 const ANY_FENCE_OPEN_RE = /^[ \t]*```/;
 const FENCE_CLOSE_RE = /^[ \t]*```[ \t]*$/;
-const LEADING_SR_PREFIX_RE = /^(?:Gemini\s+said|Gemini\s*说|Model\s+said|You\s+said|你说|你說)(?:[:：])?\s*/i;
+const LEADING_SR_PREFIX_RE = /^(?:#{1,6}[ \t]+)?(?:Gemini\s+said|Gemini\s*[说說]|ChatGPT\s+said|ChatGPT\s*[说說]|Assistant\s+said|Model\s+said|You\s+said|你说|你說)(?:[:：])?\s*/i;
 const CODE_CHROME_LINE_RE =
-  /^(?:code\s+snippet|code\s+gcb|json|gcb|代码片段|copy\s+code|download|复制代码|下载|generating\s+code|show\s+code|hide\s+code|view\s+code|生成代码中|正在生成代码|显示代码|隐藏代码)\s*$/i;
+  /^(?:<\/>\s*)?(?:code\s+snippet|code\s+gcb|json|gcb|代码片段|(?:(?:gcb|json|plaintext|text)\s*)?(?:copy(?:\s+code)?|复制(?:代码)?)|download|下载|generating\s+code|show\s+code|hide\s+code|view\s+code|生成代码中|正在生成代码|显示代码|隐藏代码)\s*$/i;
 const INLINE_CODE_CHROME_BEFORE_RE =
   /(?:[ \t]*(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|Show\s+code|Hide\s+code|代码片段|生成代码中|显示代码|隐藏代码)(?:[\s]*(?:Show\s+code|Hide\s+code|Copy\s+code|Download|复制代码|下载|显示代码|隐藏代码))*[ \t]*)$/i;
 const TRAILING_CODE_CHROME_RE =
@@ -562,7 +562,7 @@ export function stripRenderedGcbBlocks(rawText: string, gcbCodeBlocks?: readonly
       .replace(/^[ \t]*```[ \t]*(?:json|gcb)?[ \t]*\r?\n[ \t]*```[ \t]*$/gim, '')
       .split(/\r?\n/)
       .map((line) => line.replace(TRAILING_CODE_CHROME_RE, '').trimEnd())
-      .filter((line) => !CODE_CHROME_LINE_RE.test(line.trim()))
+      .filter((line) => !CODE_CHROME_LINE_RE.test(line.trim()) && line.trim() !== '`')
       .join('\n');
   }
 

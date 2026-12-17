@@ -271,10 +271,20 @@ export function mountWorkbenchComposerCapabilities(
   let voiceErrorTimer: ReturnType<typeof setTimeout> | null = null;
   let lastToolsPollMs = 0;
 
+  function resolveAppVersionBadge(): string {
+    const manifestVer =
+      typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+        ? chrome.runtime.getManifest()?.version
+        : undefined;
+    const raw = latestState?.hostInfo?.hostVersion ?? manifestVer ?? '0.2.5';
+    return raw.startsWith('v') ? raw : `v${raw}`;
+  }
+
   function syncWorkbenchBrandPill(): void {
     const brandPill = root.querySelector<HTMLElement>('.wb-brand-bar > .wb-brand-title + .wb-pill');
-    if (brandPill && brandPill.textContent !== 'V9') {
-      brandPill.textContent = 'V9';
+    const verLabel = resolveAppVersionBadge();
+    if (brandPill && brandPill.textContent !== verLabel) {
+      brandPill.textContent = verLabel;
     }
   }
 

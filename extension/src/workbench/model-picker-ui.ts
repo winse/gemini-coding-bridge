@@ -7,7 +7,7 @@ import {
   normalizeModelPickerHierarchy,
   resolveModelDisplayLabel,
   splitModelDisplayLabel,
-} from '../adapter/common/model-picker';
+} from '../adapter/common/model-picker-labels';
 import { ModelPickerOptionInfo, ModelPickerSnapshot } from '../runtime-messages';
 import { PersistedModelSelection } from '../storage/preferences';
 
@@ -41,6 +41,7 @@ export interface WorkbenchModelPickerOptions {
   initialOptions?: ModelPickerOptionInfo[];
   initialReadOnly?: boolean;
   initialTaskRunning?: boolean;
+  initialPlatformLabel?: string;
   midRunNoticeAutoHideMs?: number;
 }
 
@@ -52,6 +53,7 @@ export interface WorkbenchModelPickerHandle {
     options?: ModelPickerOptionInfo[];
     restoreOnNextSync?: boolean;
     readOnly?: boolean;
+    platformLabel?: string;
   }): void;
   setTaskRunning(
     running: boolean,
@@ -231,6 +233,7 @@ export function mountWorkbenchModelPicker(
   options: WorkbenchModelPickerOptions = {},
 ): WorkbenchModelPickerHandle {
   let readOnlyMode = Boolean(options.initialReadOnly);
+  let activePlatformLabel = options.initialPlatformLabel?.trim() || '当前模型';
   let snapshot: ModelPickerSnapshot = {
     currentLabel: readOnlyMode ? null : (options.initialSelection?.currentLabel ?? null),
     options: !readOnlyMode && options.initialOptions
@@ -588,14 +591,21 @@ export function mountWorkbenchModelPicker(
       const normalizedFresh = normalizeModelPickerHierarchy(fresh.options, nextLabel, {
         syncSelectionFromLabel: preserveLabel,
       });
-      const freshHasSub = normalizedFresh.some((o) => Boolean(o.submenuParent));
-      const existingSubs = freshHasSub
-        ? []
-        : snapshot.options.filter((o) => Boolean(o.submenuParent));
+      const freshPrimaries = normalizedFresh.filter((o) => !o.submenuParent);
+      const freshSubs = normalizedFresh.filter((o) => Boolean(o.submenuParent));
+      const existingPrimaries = snapshot.options.filter((o) => !o.submenuParent);
+      const existingSubs = snapshot.options.filter((o) => Boolean(o.submenuParent));
+      const mergedPrimaries =
+        freshPrimaries.length >= 2 || existingPrimaries.length < 2
+          ? freshPrimaries.length > 0
+            ? freshPrimaries
+            : existingPrimaries
+          : existingPrimaries;
+      const mergedSubs = freshSubs.length > 0 ? freshSubs : existingSubs;
       snapshot = {
         currentLabel: nextLabel,
-        options: normalizeModelPickerHierarchy([...normalizedFresh, ...existingSubs], nextLabel, {
-          syncSelectionFromLabel: preserveLabel,
+        options: normalizeModelPickerHierarchy([...mergedPrimaries, ...mergedSubs], nextLabel, {
+          syncSelectionFromLabel: preserveLabel || freshPrimaries.length === 0,
         }),
       };
       hasFetchedFullMenu = true;
@@ -978,7 +988,7 @@ export function mountWorkbenchModelPicker(
         : '';
       hint.textContent = currentDisplay
         ? `当前模型：${currentDisplay}（未检测到更多选项）`
-        : '未检测到左侧模型选择器，请确认已打开 Gemini / AI Studio 页面';
+        : `未检测到左侧 ${activePlatformLabel} 模型选择器，请确认已打开对应页面并加载完成`;
       pop.appendChild(hint);
     } else {
       for (const opt of primaryOptions) {
@@ -1586,6 +1596,9 @@ export function mountWorkbenchModelPicker(
         .catch(() => undefined);
     },
     setPersistedContext(ctx) {
+      if (typeof ctx.platformLabel === 'string' && ctx.platformLabel.trim()) {
+        activePlatformLabel = ctx.platformLabel.trim();
+      }
       const prevReadOnly = readOnlyMode;
       if (ctx.readOnly !== undefined) {
         readOnlyMode = Boolean(ctx.readOnly);

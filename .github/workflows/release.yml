@@ -98,13 +98,48 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Build & zip extension
+      - name: Build & zip all 3 extension flavors (google / chatgpt / all)
         run: |
-          npm run build
-          npm run zip
+          set -euo pipefail
+          npm run zip:flavors
+          VER="${{ needs.prepare.outputs.version }}"
+          PKG_VER=$(node -p "require('./package.json').version" | tr -d '\r')
           mkdir -p ../release-assets
-          ZIP_FILE=$(ls .output/*.zip | head -n 1)
-          cp "$ZIP_FILE" "../release-assets/gemini-coding-bridge-extension-v${{ needs.prepare.outputs.version }}-chrome.zip"
+          for flavor in google chatgpt all; do
+            SRC=".output/gemini-coding-bridge-${PKG_VER}-${flavor}-chrome.zip"
+            if [ ! -f "$SRC" ]; then
+              echo "::error::Missing expected flavor zip: $SRC"
+              exit 1
+            fi
+            cp "$SRC" "../release-assets/gemini-coding-bridge-extension-v${VER}-${flavor}-chrome.zip"
+          done
+
+      - name: Verify 3-flavor manifests & tree-shaking isolation
+        run: |
+          node -e "
+          const fs = require('fs');
+          const checks = {
+            google: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+            chatgpt: ['https://chatgpt.com/*'],
+            all: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
+          };
+          for (const [flavor, expectedHosts] of Object.entries(checks)) {
+            const m = JSON.parse(fs.readFileSync('.output/' + flavor + '/chrome-mv3/manifest.json', 'utf8'));
+            const actual = [...(m.host_permissions || [])].sort();
+            const want = [...expectedHosts].sort();
+            if (JSON.stringify(actual) !== JSON.stringify(want)) {
+              throw new Error(flavor + ' host_permissions mismatch: ' + JSON.stringify(actual));
+            }
+            if (m.optional_host_permissions) {
+              throw new Error(flavor + ' must not declare optional_host_permissions');
+            }
+          }
+          const googlePage = fs.readFileSync('.output/google/chrome-mv3/content-scripts/page.js', 'utf8');
+          if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
+            throw new Error('google flavor leaked ChatGPT code into page.js');
+          }
+          console.log('All 3 release extension flavors verified cleanly.');
+          "
 
       - name: Upload extension release asset
         uses: actions/upload-artifact@v6
@@ -281,8 +316,11 @@ jobs:
           cat <<'EOF' | sed "s/__VERSION__/${VER}/g" > release-notes.md
           ## 下载与快速安装 (v__VERSION__)
 
-          ### 1. 安装 Chrome MV3 扩展
-          1. 下载 `gemini-coding-bridge-extension-v__VERSION__-chrome.zip` 并解压到本地目录。
+          ### 1. 安装 Chrome MV3 扩展（按需三选一）
+          1. 按需要下载并解压对应的扩展压缩包：
+             - `gemini-coding-bridge-extension-v__VERSION__-google-chrome.zip`（**默认推荐**：Gemini Web + Google AI Studio，最小权限）
+             - `gemini-coding-bridge-extension-v__VERSION__-chatgpt-chrome.zip`（仅 ChatGPT Web，最小权限）
+             - `gemini-coding-bridge-extension-v__VERSION__-all-chrome.zip`（三平台全量：Gemini Web + Google AI Studio + ChatGPT Web）
           2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
           3. 打开扩展侧边栏右上角 **设置** 面板，复制 32 位 **Chrome 扩展固定 ID**。
 

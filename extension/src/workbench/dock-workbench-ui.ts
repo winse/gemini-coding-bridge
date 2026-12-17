@@ -1,5 +1,9 @@
 import { BridgeDashboardState } from '../runtime-messages';
-import { listPlatformDescriptors } from '../platform/registry';
+import {
+  DEFAULT_WEB_MODEL_PLATFORM,
+  listPlatformDescriptors,
+  normalizePlatformId,
+} from '../platform/registry';
 import { WebModelPlatform } from '../storage/preferences';
 import { createWorkbenchIcon } from './icons';
 import { makeSessionCompositeKey } from './sidebar-model';
@@ -199,7 +203,9 @@ export function enhanceWorkbenchWithDockUi<T extends StateUpdatableApp>(
     const prefs = latestState?.preferences;
     const dockEnabledVal = prefs?.dockEnabled !== false;
     const dockAutoApproveVal = prefs?.dockAutoApproveSafeEdits !== false;
-    const dockDefPlatformVal: WebModelPlatform = prefs?.dockDefaultPlatform ?? 'gemini';
+    const dockDefPlatformVal: WebModelPlatform = normalizePlatformId(
+      prefs?.dockDefaultPlatform ?? DEFAULT_WEB_MODEL_PLATFORM,
+    );
     const dockSlotsVal = prefs?.dockMaxConcurrentSlots ?? 3;
 
     const card = el('div', 'wb-fleet-card');

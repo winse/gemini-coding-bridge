@@ -188,7 +188,7 @@ const HOST_SHADOW_CSS = `
   height: 100vh;
   overflow: visible;
   border-left: 1px solid #d4d7dc;
-  box-shadow: -10px 0 32px rgba(0, 0, 0, 0.22);
+  box-shadow: -1px 0 0 rgba(15, 23, 42, 0.06);
 }
 
 .gcb-resize-handle {
@@ -690,7 +690,80 @@ export function mountInPageWorkbenchHost(
     }
   }
 
+  const SPLIT_LAYOUT_STYLE_ID = 'gcb-inpage-split-layout-style';
+  const SPLIT_CLAMP_ATTR = 'data-gcb-split-clamped';
+  let splitClampTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearSplitClampedElements(): void {
+    if (splitClampTimer) {
+      clearTimeout(splitClampTimer);
+      splitClampTimer = null;
+    }
+    for (const el of Array.from(doc.querySelectorAll(`[${SPLIT_CLAMP_ATTR}="1"]`))) {
+      el.removeAttribute(SPLIT_CLAMP_ATTR);
+    }
+  }
+
+  function clampOversizedSplitContainers(targetPageWidthPx: number): void {
+    const body = doc.body;
+    if (!body || targetPageWidthPx <= 0) return;
+    const threshold = targetPageWidthPx + 8;
+    const queue: Array<{ el: HTMLElement; depth: number }> = [];
+    for (const child of Array.from(body.children)) {
+      if (child instanceof HTMLElement) queue.push({ el: child, depth: 1 });
+    }
+    let inspected = 0;
+    while (queue.length > 0 && inspected < 180) {
+      const { el, depth } = queue.shift()!;
+      inspected += 1;
+      if (el.getAttribute('data-gcb-ui') === 'true' || el.id === INPAGE_WORKBENCH_HOST_ID) {
+        continue;
+      }
+      const tag = el.tagName;
+      if (
+        tag === 'SCRIPT' ||
+        tag === 'STYLE' ||
+        tag === 'SVG' ||
+        tag === 'PRE' ||
+        tag === 'CODE' ||
+        tag === 'TABLE'
+      ) {
+        continue;
+      }
+      if (
+        el.hasAttribute('data-radix-popper-content-wrapper') ||
+        el.getAttribute('role') === 'menu' ||
+        el.getAttribute('role') === 'listbox'
+      ) {
+        continue;
+      }
+      let width = 0;
+      try {
+        width = el.getBoundingClientRect().width;
+      } catch {
+        width = 0;
+      }
+      if (width > threshold) {
+        el.setAttribute(SPLIT_CLAMP_ATTR, '1');
+      } else if (el.getAttribute(SPLIT_CLAMP_ATTR) === '1' && width > 0 && width <= targetPageWidthPx) {
+        // Keep attribute while clamped so it doesn't bounce back to 100vw/100dvw
+      }
+      if (depth < 8) {
+        for (const child of Array.from(el.children)) {
+          if (child instanceof HTMLElement) {
+            queue.push({ el: child, depth: depth + 1 });
+          }
+        }
+      }
+    }
+  }
+
   function restoreHostPageSplitShift(): void {
+    clearSplitClampedElements();
+    const splitStyle = doc.getElementById(SPLIT_LAYOUT_STYLE_ID);
+    if (splitStyle) {
+      splitStyle.remove();
+    }
     const html = doc.documentElement;
     if (!html || !savedHtmlStyles) return;
     html.style.width = savedHtmlStyles.width;
@@ -713,6 +786,41 @@ export function mountInPageWorkbenchHost(
     html.style.width = pageWidth;
     html.style.maxWidth = pageWidth;
     html.style.overflowX = 'hidden';
+
+    // Constrain `body` and viewport-wide (`100vw` / `100dvw` / `w-screen` / hashed classes)
+    // layout wrappers to the left split pane. `contain: layout` keeps `position: fixed` bars
+    // inside `body` anchored to the left pane while `#gcb-inpage-workbench-host` sits directly
+    // under `<html>` (outside `<body>`) and stays pinned to the real viewport.
+    let splitStyle = doc.getElementById(SPLIT_LAYOUT_STYLE_ID) as HTMLStyleElement | null;
+    if (!splitStyle) {
+      splitStyle = doc.createElement('style');
+      splitStyle.id = SPLIT_LAYOUT_STYLE_ID;
+      splitStyle.setAttribute('data-gcb-ui', 'true');
+      (doc.head ?? html).appendChild(splitStyle);
+    }
+    splitStyle.textContent = [
+      `:root { --gcb-split-page-width: ${pageWidth}; }`,
+      `html, body { width: ${pageWidth} !important; max-width: ${pageWidth} !important; min-width: 0 !important; overflow-x: hidden !important; box-sizing: border-box !important; }`,
+      `body { min-height: 100vh !important; contain: layout !important; }`,
+      `body > :not([data-gcb-ui="true"]), body > :not([data-gcb-ui="true"]) > div, main, [role="main"], body .w-screen, body [class*="w-screen"], body [class*="w-dvw"], body [class*="w-svw"], body [class*="w-lvw"], body [class*="100vw"], body [class*="100dvw"] { max-width: ${pageWidth} !important; min-width: 0 !important; box-sizing: border-box !important; }`,
+      `body [${SPLIT_CLAMP_ATTR}="1"] { width: 100% !important; max-width: ${pageWidth} !important; min-width: 0 !important; box-sizing: border-box !important; }`,
+    ].join('\n');
+
+    const vw = win.innerWidth || 0;
+    const targetPageWidthPx = vw > widthPx ? vw - widthPx : 0;
+    if (targetPageWidthPx > 0) {
+      clampOversizedSplitContainers(targetPageWidthPx);
+      if (splitClampTimer) clearTimeout(splitClampTimer);
+      splitClampTimer = setTimeout(() => {
+        splitClampTimer = null;
+        if (mode === 'split' && !disposed) {
+          const curVw = win.innerWidth || 0;
+          if (curVw > splitWidthPx) {
+            clampOversizedSplitContainers(curVw - splitWidthPx);
+          }
+        }
+      }, 180);
+    }
   }
 
   function ensureIframe(): boolean {

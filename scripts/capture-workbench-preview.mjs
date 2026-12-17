@@ -68,7 +68,7 @@ function buildState() {
     hostError: null,
     hostInfo: {
       hostName: 'com.geminicoding.bridge',
-      hostVersion: '0.2.4',
+      hostVersion: '0.2.5',
       protocolVersion: 1,
       os: 'windows',
       arch: 'x86_64',

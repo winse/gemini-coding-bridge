@@ -1,13 +1,11 @@
+import { COMPILE_ENABLE_CHATGPT, COMPILE_ENABLE_GOOGLE } from '../platform/build-config';
 import {
-  BuiltinWebModelPlatform,
   DEFAULT_WEB_MODEL_PLATFORM,
   getPlatformDescriptor,
   listPlatformDescriptors,
   PlatformDescriptor,
-  subscribePlatformRegistry,
   WebModelPlatform,
 } from '../platform/registry';
-import { createPluginDomDriver } from '../plugin/generic-dom-adapter';
 import { ModelPickerSnapshot } from '../runtime-messages';
 import { PersistedModelSelection } from '../storage/preferences';
 import { DomAIStudioAdapter, DomAIStudioAdapterOptions } from './aistudio/adapter';
@@ -18,6 +16,23 @@ import {
   readAIStudioTranscript,
 } from './aistudio/reader';
 import { AISTUDIO_SELECTORS } from './aistudio/selectors';
+import { DomChatGptAdapter, DomChatGptAdapterOptions } from './chatgpt/adapter';
+import {
+  ensureChatGptModelSelectionApplied,
+  findChatGptModelPickerTrigger,
+  inspectChatGptModelPickerWithMenu,
+  readChatGptModelPickerSnapshot,
+  selectChatGptModelPickerOption,
+} from './chatgpt/model-picker';
+import {
+  collectChatGptTurns,
+  computeChatGptTurnKey,
+  findChatGptComposer,
+  isChatGptStopIndicatorPresent,
+  readChatGptTranscript,
+} from './chatgpt/reader';
+import { CHATGPT_SELECTORS } from './chatgpt/selectors';
+import { writeChatGptInput } from './chatgpt/sender';
 import { extractAssistantText } from './common/display';
 import {
   isButtonInteractable,
@@ -86,7 +101,11 @@ export interface PlatformDomDriver {
   readonly sidebar: PlatformSidebarDomSpec;
   readonly modelPicker: PlatformModelPickerDomDriver;
   readonly turnEditor: PlatformTurnEditorDomPolicy;
-  createAdapter(opts?: { doc?: Document; win?: Window; documentId?: string }): PlatformAdapter & { snapshotSync(): ConversationSnapshot };
+  createAdapter(opts?: {
+    doc?: Document;
+    win?: Window;
+    documentId?: string;
+  }): PlatformAdapter & { snapshotSync(): ConversationSnapshot };
   readTranscript(
     doc: Document,
     locationHref: string,
@@ -115,8 +134,8 @@ function findGeminiComposer(doc: Document): HTMLElement | null {
   );
 }
 
-const BUILTIN_DOM_DRIVERS: Record<BuiltinWebModelPlatform, PlatformDomDriver> = {
-  gemini: {
+function createGeminiDomDriver(): PlatformDomDriver {
+  return {
     id: 'gemini',
     descriptor: getPlatformDescriptor('gemini'),
     gcbCodeBlockSelectors: GEMINI_SELECTORS.gcbCodeBlocks,
@@ -218,8 +237,8 @@ const BUILTIN_DOM_DRIVERS: Record<BuiltinWebModelPlatform, PlatformDomDriver> = 
     readTranscript: (doc, href, documentId, maxTurns) =>
       readConversationTranscript(doc, href, documentId, maxTurns),
     findComposer: findGeminiComposer,
-    populateComposerDraft(doc, composer, text) {
-      populateComposer(doc, composer, text);
+    populateComposerDraft(_doc, composer, text) {
+      populateComposer(composer.ownerDocument, composer, text);
     },
     clearComposerDraft(doc) {
       const comp = findGeminiComposer(doc);
@@ -259,9 +278,11 @@ const BUILTIN_DOM_DRIVERS: Record<BuiltinWebModelPlatform, PlatformDomDriver> = 
         adapter.markTurnBaseline(baselineSnap);
       }
     },
-  },
+  };
+}
 
-  aistudio: {
+function createAIStudioDomDriver(): PlatformDomDriver {
+  return {
     id: 'aistudio',
     descriptor: getPlatformDescriptor('aistudio'),
     gcbCodeBlockSelectors: AISTUDIO_SELECTORS.gcbCodeBlocks,
@@ -304,8 +325,8 @@ const BUILTIN_DOM_DRIVERS: Record<BuiltinWebModelPlatform, PlatformDomDriver> = 
     readTranscript: (doc, href, documentId, maxTurns) =>
       readAIStudioTranscript(doc, href, documentId, maxTurns),
     findComposer: (doc) => findAIStudioComposer(doc),
-    populateComposerDraft(doc, composer, text) {
-      populateComposer(doc, composer, text);
+    populateComposerDraft(_doc, composer, text) {
+      populateComposer(composer.ownerDocument, composer, text);
     },
     clearComposerDraft(doc) {
       const comp = findAIStudioComposer(doc);
@@ -336,33 +357,114 @@ const BUILTIN_DOM_DRIVERS: Record<BuiltinWebModelPlatform, PlatformDomDriver> = 
         adapter.markTurnBaseline(baselineSnap);
       }
     },
-  },
-};
+  };
+}
 
-const pluginDriverCache = new Map<string, PlatformDomDriver>();
+function createChatGptDomDriver(): PlatformDomDriver {
+  return {
+    id: 'chatgpt',
+    descriptor: getPlatformDescriptor('chatgpt'),
+    gcbCodeBlockSelectors: CHATGPT_SELECTORS.gcbCodeBlocks,
+    navigation: {
+      newChatSelectors: [
+        '[data-testid="create-new-chat-button"]',
+        'a[data-testid="create-new-chat-button"]',
+        'a[href="/"]',
+        'button[aria-label*="New chat" i]',
+        'button[aria-label*="新聊天"]',
+        'button[aria-label*="新对话"]',
+      ].join(', '),
+      conversationItemSelectors: [
+        'a[data-sidebar-item="true"][href*="/c/"]',
+        '[data-testid^="history-item-"]',
+        'nav a[href*="/c/"]',
+        'aside a[href*="/c/"]',
+      ].join(', '),
+    },
+    sidebar: {
+      navRootSelector: '#stage-slideover-sidebar, nav[aria-label*="Chat history" i], nav, aside',
+      rowSelector: [
+        'a[data-sidebar-item="true"][href*="/c/"]',
+        '[data-testid^="history-item-"]',
+        'nav a[href*="/c/"]',
+        'aside a[href*="/c/"]',
+      ].join(', '),
+      headerTitleSelector: 'header [data-testid="conversation-title"], header h1',
+    },
+    modelPicker: {
+      findTrigger: (doc, opts) => findChatGptModelPickerTrigger(doc, opts),
+      readSnapshot: (doc) => readChatGptModelPickerSnapshot(doc),
+      inspectWithMenu: (doc) => inspectChatGptModelPickerWithMenu(doc),
+      selectOption: (doc, targetLabel, submenuParent) =>
+        selectChatGptModelPickerOption(doc, targetLabel, submenuParent),
+      ensureApplied: (doc, selection) => ensureChatGptModelSelectionApplied(doc, selection),
+    },
+    turnEditor: {
+      extractAssistantText,
+      requiresSeparateRerunClick: false,
+      missingEditButtonReason: '左侧 ChatGPT 页面该条消息未提供「编辑」按钮',
+      removeImageUnsupportedReason: '左侧 ChatGPT 页面的历史消息原地编辑暂不支持移除已发送图片',
+      addImageUnsupportedReason: '左侧 ChatGPT 页面的历史消息原地编辑暂不支持新增图片',
+    },
+    createAdapter: (opts) => new DomChatGptAdapter(opts as DomChatGptAdapterOptions),
+    readTranscript: (doc, href, documentId, maxTurns) =>
+      readChatGptTranscript(doc, href, documentId, maxTurns),
+    findComposer: (doc) => findChatGptComposer(doc),
+    populateComposerDraft(_doc, composer, text) {
+      writeChatGptInput(composer, text);
+    },
+    clearComposerDraft(doc) {
+      const comp = findChatGptComposer(doc);
+      if (comp) writeChatGptInput(comp, '');
+    },
+    collectTurns(doc) {
+      const parsed = collectChatGptTurns(doc);
+      return { userEls: parsed.userEls, assistantEls: parsed.assistantEls };
+    },
+    computeTurnKey: computeChatGptTurnKey,
+    findOuterTurnContainer: (el) =>
+      el.closest<HTMLElement>(
+        'article[data-testid^="conversation-turn-"], [data-testid^="conversation-turn-"], article[data-turn], [data-chatgpt-assistant-response], [data-transcript-key^="user-message-"], [data-turn-key]',
+      ) ?? el,
+    isGenerating: (doc) => isChatGptStopIndicatorPresent(doc),
+    applyPostNativeEditBaseline(adapter, snap, result) {
+      const baselineSnap: ConversationSnapshot = {
+        ...snap,
+        assistantTurnCount: result.baselineAssistantCount ?? 0,
+        assistantMessageKey: result.baselineAssistantKey ?? null,
+      };
+      if (adapter instanceof DomChatGptAdapter) {
+        adapter.armSubmissionCycleAfterEdit(baselineSnap, result.replacedAssistantTexts ?? []);
+      } else {
+        adapter.markTurnBaseline(baselineSnap);
+      }
+    },
+  };
+}
 
-subscribePlatformRegistry(() => {
-  pluginDriverCache.clear();
-});
+let compiledDomDriversCache: Map<WebModelPlatform, PlatformDomDriver> | null = null;
+
+function getCompiledDomDrivers(): Map<WebModelPlatform, PlatformDomDriver> {
+  if (!compiledDomDriversCache) {
+    compiledDomDriversCache = new Map<WebModelPlatform, PlatformDomDriver>();
+    if (COMPILE_ENABLE_GOOGLE) {
+      compiledDomDriversCache.set('gemini', createGeminiDomDriver());
+      compiledDomDriversCache.set('aistudio', createAIStudioDomDriver());
+    }
+    if (COMPILE_ENABLE_CHATGPT) {
+      compiledDomDriversCache.set('chatgpt', createChatGptDomDriver());
+    }
+  }
+  return compiledDomDriversCache;
+}
 
 export function getPlatformDomDriver(platform: WebModelPlatform): PlatformDomDriver {
-  if (platform === 'gemini') {
-    return BUILTIN_DOM_DRIVERS.gemini;
-  }
-  if (platform === 'aistudio') {
-    return BUILTIN_DOM_DRIVERS.aistudio;
-  }
-  const cached = pluginDriverCache.get(platform);
-  if (cached) return cached;
-
-  const desc = getPlatformDescriptor(platform);
-  if (desc.isPlugin && desc.pluginSpec && desc.id === platform) {
-    const driver = createPluginDomDriver(desc.pluginSpec);
-    pluginDriverCache.set(platform, driver);
-    return driver;
-  }
-
-  return BUILTIN_DOM_DRIVERS[DEFAULT_WEB_MODEL_PLATFORM];
+  const drivers = getCompiledDomDrivers();
+  return (
+    drivers.get(platform) ??
+    drivers.get(DEFAULT_WEB_MODEL_PLATFORM) ??
+    Array.from(drivers.values())[0]!
+  );
 }
 
 export function listPlatformDomDrivers(): readonly PlatformDomDriver[] {

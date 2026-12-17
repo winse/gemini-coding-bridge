@@ -6,7 +6,7 @@ import { mountWorkbenchApp, WorkbenchController } from '../entrypoints/workbench
 import { BridgeDashboardState } from '../src/runtime-messages';
 import { ChatMessage, TaskCheckpoint } from '../src/storage/indexeddb';
 import {
-  formatPinnedPromptPreview,
+  PIN_TOP_OFFSET_PX,
   PinnedTurnMetrics,
   resolvePinnedTurnPrompt,
 } from '../src/workbench/pinned-prompt';
@@ -131,7 +131,7 @@ function makeMultiTurnState(opts: {
   };
 }
 
-describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integration)', () => {
+describe('Pinned Turn Prompt (Original Bubble Style + Seamless Handoff)', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
     window.localStorage.clear();
@@ -145,23 +145,22 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     vi.useRealTimers();
   });
 
-  it('stays hidden while the user prompt is visible, pins once scrolled past top, and extends last turn through live streaming tail', () => {
+  it('hands off seamlessly at PIN_TOP_OFFSET_PX for normal bubbles, waits on tall expanded bubbles, and covers live streaming tail', () => {
     const turn = (overrides: Partial<PinnedTurnMetrics>): PinnedTurnMetrics => ({
       key: 'u-1',
       turnIndex: 1,
       totalTurns: 1,
-      rawText: '提交并push',
-      previewText: formatPinnedPromptPreview('提交并push'),
+      rawText: '提交代码，并从服务器更新代码',
       attachmentCount: 0,
       isEditing: false,
-      turnTop: 28,
-      turnBottom: 800,
-      promptTop: 28,
-      promptBottom: 68,
+      turnTop: 68,
+      turnBottom: 900,
+      promptTop: 68,
+      promptBottom: 108,
       ...overrides,
     });
 
-    // Prompt fully visible -> not pinned
+    // At rest (28px below viewportTop=40) -> hidden
     expect(
       resolvePinnedTurnPrompt({
         viewportTop: 40,
@@ -171,30 +170,54 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
       }),
     ).toBeNull();
 
-    // Tall/expanded prompt still partially visible in viewport -> not pinned yet
+    // Seamless sticky handoff the instant top hits viewportTop + PIN_TOP_OFFSET_PX (50px)
+    const seamlessHit = resolvePinnedTurnPrompt({
+      viewportTop: 40,
+      streamInnerBottom: 900,
+      barHeight: 40,
+      turns: [
+        turn({
+          turnTop: 40 + PIN_TOP_OFFSET_PX,
+          promptTop: 40 + PIN_TOP_OFFSET_PX,
+          promptBottom: 40 + PIN_TOP_OFFSET_PX + 40,
+          turnBottom: 900,
+        }),
+      ],
+    });
+    expect(seamlessHit).not.toBeNull();
+    expect(seamlessHit?.key).toBe('u-1');
+    expect(seamlessHit?.rawText).toBe('提交代码，并从服务器更新代码');
+    expect(seamlessHit?.isCollapsible).toBe(false);
+    expect(seamlessHit?.pushOffsetPx).toBe(0);
+
+    // Tall/expanded original bubble still being read -> do not pin yet
     expect(
       resolvePinnedTurnPrompt({
         viewportTop: 40,
         streamInnerBottom: 1400,
         barHeight: 40,
-        turns: [turn({ turnTop: -80, promptTop: -80, promptBottom: 160, turnBottom: 1400 })],
+        turns: [
+          turn({
+            isOriginalExpanded: true,
+            turnTop: -80,
+            promptTop: -80,
+            promptBottom: 220,
+            turnBottom: 1400,
+          }),
+        ],
       }),
     ).toBeNull();
 
-    // Prompt scrolled above top edge during Round 1 live streaming (turn itself only holds the
-    // prompt bubble, while streaming reply extends streamInnerBottom to 900) -> pinned!
+    // Round 1 live streaming (turn section itself only wraps the user bubble, streamInnerBottom extends to 900) -> pinned!
     const streamingPinned = resolvePinnedTurnPrompt({
       viewportTop: 40,
       streamInnerBottom: 900,
       barHeight: 40,
       turns: [turn({ turnTop: -120, promptTop: -120, promptBottom: -80, turnBottom: -70 })],
     });
-    expect(streamingPinned).not.toBeNull();
     expect(streamingPinned?.key).toBe('u-1');
-    expect(streamingPinned?.previewText).toBe('提交并push');
-    expect(streamingPinned?.pushOffsetPx).toBe(0);
 
-    // Inline editing suppresses the pinned bar for that turn
+    // Inline editing suppresses the pinned bubble
     expect(
       resolvePinnedTurnPrompt({
         viewportTop: 40,
@@ -213,14 +236,13 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     ).toBeNull();
   });
 
-  it('switches cleanly across multiple turns and smoothly pushes the pinned bar up as the next turn approaches', () => {
+  it('pushes Turn 1 smoothly upward as Turn 2 approaches and hands off seamlessly to Turn 2 at PIN_TOP_OFFSET_PX', () => {
     const baseTurns = (scrollY: number): PinnedTurnMetrics[] => [
       {
         key: 'u-1',
         turnIndex: 1,
         totalTurns: 2,
         rawText: '第一步先排查测试失败原因',
-        previewText: '第一步先排查测试失败原因',
         attachmentCount: 0,
         isEditing: false,
         turnTop: 28 - scrollY,
@@ -232,8 +254,7 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
         key: 'u-2',
         turnIndex: 2,
         totalTurns: 2,
-        rawText: '提交并push',
-        previewText: '提交并push',
+        rawText: '提交代码，并从服务器更新代码',
         attachmentCount: 0,
         isEditing: false,
         turnTop: 930 - scrollY,
@@ -251,44 +272,30 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
       turns: baseTurns(300),
     });
     expect(inTurn1?.key).toBe('u-1');
-    expect(inTurn1?.turnIndex).toBe(1);
-    expect(inTurn1?.totalTurns).toBe(2);
     expect(inTurn1?.pushOffsetPx).toBe(0);
 
-    // Approaching Turn 2 (nextTurnTop = 930 - 898 = 32 < clearance 52) -> smooth negative pushOffsetPx!
+    // Turn 2 rising into clearance zone (clearance = 10 + 40 + 16 = 66; nextTurnTop = 930 - 894 = 36 -> push = -30)
     const pushingOut = resolvePinnedTurnPrompt({
       viewportTop: 0,
-      streamInnerBottom: 1968 - 898,
+      streamInnerBottom: 1968 - 894,
       barHeight: 40,
-      turns: baseTurns(898),
+      turns: baseTurns(894),
     });
     expect(pushingOut?.key).toBe('u-1');
-    expect(pushingOut?.pushOffsetPx).toBe(-20);
+    expect(pushingOut?.pushOffsetPx).toBe(-30);
 
-    // Turn 2's bubble visible right at the top (turnTop = 930 - 930 = 0, promptBottom = 40) -> hidden
-    expect(
-      resolvePinnedTurnPrompt({
-        viewportTop: 0,
-        streamInnerBottom: 1968 - 930,
-        barHeight: 40,
-        turns: baseTurns(930),
-      }),
-    ).toBeNull();
-
-    // Scrolled into Turn 2's long answer -> pins Turn 2!
-    const inTurn2 = resolvePinnedTurnPrompt({
+    // Turn 2 reaches top resting offset (turnTop = 930 - 920 = 10 = PIN_TOP_OFFSET_PX) -> seamless switch to Turn 2!
+    const handoffTurn2 = resolvePinnedTurnPrompt({
       viewportTop: 0,
-      streamInnerBottom: 1968 - 1100,
+      streamInnerBottom: 1968 - 920,
       barHeight: 40,
-      turns: baseTurns(1100),
+      turns: baseTurns(920),
     });
-    expect(inTurn2?.key).toBe('u-2');
-    expect(inTurn2?.turnIndex).toBe(2);
-    expect(inTurn2?.totalTurns).toBe(2);
-    expect(inTurn2?.pushOffsetPx).toBe(0);
+    expect(handoffTurn2?.key).toBe('u-2');
+    expect(handoffTurn2?.pushOffsetPx).toBe(0);
   });
 
-  it('does not flicker a pinned bar for trivial 1-line answers shorter than the minimum threshold', () => {
+  it('does not flicker a pinned bubble for trivial 1-line answers shorter than the minimum threshold', () => {
     expect(
       resolvePinnedTurnPrompt({
         viewportTop: 0,
@@ -300,11 +307,10 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
             turnIndex: 1,
             totalTurns: 2,
             rawText: '你好',
-            previewText: '你好',
             attachmentCount: 0,
             isEditing: false,
             turnTop: -30,
-            turnBottom: 40, // only 30px answer below promptBottom=10
+            turnBottom: 40,
             promptTop: -30,
             promptBottom: 10,
           },
@@ -313,7 +319,6 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
             turnIndex: 2,
             totalTurns: 2,
             rawText: '第二个问题',
-            previewText: '第二个问题',
             attachmentCount: 0,
             isEditing: false,
             turnTop: 70,
@@ -326,9 +331,9 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     ).toBeNull();
   });
 
-  it('pins each turn prompt in the workbench DOM, supports expand/collapse for multi-line prompts, and jumps back to the question', () => {
+  it('renders the original dark bubble style in workbench DOM, supports native 展开更多/收起, aligns for scrollbar width, and jumps back on click', () => {
     const longPrompt =
-      '请帮我完成以下三件事：\n1. 排查长回复滚动体验\n2. 给每一对话把提问 pin 在顶部\n3. 补充单元测试并验证构建';
+      '请帮我完成以下三件事：\n1. 排查长回复滚动体验\n2. 保持原样式把提问 pin 在顶部\n3. 补充单元测试并验证构建';
     const root = document.createElement('div');
     document.body.appendChild(root);
     const ui = mountWorkbenchApp(root, makeController());
@@ -364,7 +369,7 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
             role: 'user',
             round: 2,
             timestampMs: 1_700_000_010_000,
-            parts: [{ kind: 'text', text: '提交并push' }],
+            parts: [{ kind: 'text', text: '提交代码，并从服务器更新代码' }],
           },
           {
             id: 'm-a2',
@@ -382,14 +387,12 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     const stream = root.querySelector<HTMLElement>('.wb-stream')!;
     const streamInner = root.querySelector<HTMLElement>('.wb-stream-inner')!;
     const rail = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-rail"]')!;
-    const badge = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-badge"]')!;
-    const textEl = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-text"]')!;
-    const mainBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-pinned-prompt-main"]')!;
-    const expandBtn = root.querySelector<HTMLButtonElement>(
-      '[data-testid="wb-pinned-prompt-expand"]',
+    const pinnedBubble = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt"]')!;
+    const contentEl = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-content"]')!;
+    const toggleBtn = root.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-pinned-prompt-toggle"]',
     )!;
-    const jumpBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-pinned-prompt-jump"]')!;
-    const bodyEl = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-body"]')!;
+    const attachEl = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-attach"]')!;
     const turns = Array.from(root.querySelectorAll<HTMLElement>('[data-testid="wb-turn"]'));
     expect(turns).toHaveLength(2);
 
@@ -398,13 +401,18 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     const prompt2 = turns[1]!.querySelector<HTMLElement>('[data-turn-prompt="1"]')!;
     const bubble2 = prompt2.querySelector<HTMLElement>('.wb-user-bubble')!;
 
-    // Inject an attachment chip on Turn 1 to verify attachment badge rendering
+    // Verify pinned rail does NOT pollute `.wb-user-bubble` queries used by composer-images / editor
+    expect(root.querySelectorAll('.wb-user-bubble')).toHaveLength(2);
+
+    // Inject an attachment chip on Turn 1
     const attachChip = document.createElement('span');
     attachChip.dataset.testid = 'wb-user-bubble-file-chip';
     bubble1.appendChild(attachChip);
 
     Object.defineProperty(stream, 'clientHeight', { configurable: true, get: () => 500 });
     Object.defineProperty(stream, 'scrollHeight', { configurable: true, get: () => 2400 });
+    Object.defineProperty(stream, 'offsetWidth', { configurable: true, get: () => 1015 });
+    Object.defineProperty(stream, 'clientWidth', { configurable: true, get: () => 1000 });
     const scrollToSpy = vi.fn(({ top }: { top: number }) => {
       stream.scrollTop = top;
     });
@@ -414,61 +422,62 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
       stream.scrollTop = scrollTop;
       mockRect(stream, 40, 540);
       mockRect(streamInner, 68 - scrollTop, 2400 - scrollTop);
-      // Turn 1: y = 68..1100 (bubble: 68..150)
+      // Turn 1: y = 68..1100 (collapsed bubble height = 100px)
       mockRect(turns[0]!, 68 - scrollTop, 1100 - scrollTop);
-      mockRect(prompt1, 68 - scrollTop, 150 - scrollTop);
-      mockRect(bubble1, 68 - scrollTop, 150 - scrollTop);
-      // Turn 2: y = 1130..1600 (bubble: 1130..1170), plus live streaming extends streamInner to 2400
+      mockRect(prompt1, 68 - scrollTop, 168 - scrollTop);
+      mockRect(bubble1, 68 - scrollTop, 168 - scrollTop);
+      // Turn 2: y = 1130..1600 (short bubble height = 40px)
       mockRect(turns[1]!, 1130 - scrollTop, 1600 - scrollTop);
       mockRect(prompt2, 1130 - scrollTop, 1170 - scrollTop);
       mockRect(bubble2, 1130 - scrollTop, 1170 - scrollTop);
     };
 
-    // 1. At top of conversation: pinned bar is hidden
+    // 1. At top of conversation (promptTop = 68 > 40 + 10): hidden
     applyMockScrollLayout(0);
     stream.dispatchEvent(new Event('scroll'));
     expect(rail.hidden).toBe(true);
     expect(streamWrap.classList.contains('has-pinned-prompt')).toBe(false);
 
-    // 2. Scroll into Turn 1's answer -> Turn 1's multi-line prompt pins with 1/2 badge + expand + attachment
+    // 2. Scroll into Turn 1 -> pins original collapsible dark bubble + matches 15px scrollbar offset
     applyMockScrollLayout(420);
     stream.dispatchEvent(new Event('scroll'));
     expect(rail.hidden).toBe(false);
+    expect(rail.style.right).toBe('15px');
     expect(streamWrap.classList.contains('has-pinned-prompt')).toBe(true);
-    expect(badge.textContent).toContain('提问 1/2');
-    expect(textEl.textContent).toBe(formatPinnedPromptPreview(longPrompt));
-    expect(root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-attach"]')?.hidden).toBe(
-      false,
-    );
-    expect(expandBtn.hidden).toBe(false);
-    expect(bodyEl.hidden).toBe(true);
+    expect(pinnedBubble.classList.contains('is-collapsible')).toBe(true);
+    expect(contentEl.classList.contains('is-clamped')).toBe(true);
+    expect(contentEl.textContent).toContain('请帮我完成以下三件事');
+    expect(toggleBtn.hidden).toBe(false);
+    expect(attachEl.hidden).toBe(false);
+    expect(attachEl.textContent).toContain('1');
 
-    // 3. Click expand -> lazily renders full Markdown prompt; Escape collapses it cleanly
-    expandBtn.click();
-    expect(bodyEl.hidden).toBe(false);
-    expect(bodyEl.textContent).toContain('给每一对话把提问 pin 在顶部');
-    expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
+    // 3. Click 展开更多 -> expands in place inside dark bubble; Escape collapses it cleanly
+    toggleBtn.click();
+    expect(contentEl.classList.contains('is-clamped')).toBe(false);
+    expect(contentEl.classList.contains('is-expanded-scroll')).toBe(true);
+    expect(toggleBtn.textContent).toContain('收起');
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    expect(bodyEl.hidden).toBe(true);
-    expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(contentEl.classList.contains('is-clamped')).toBe(true);
+    expect(toggleBtn.textContent).toContain('展开更多');
 
-    // Re-expand via main button click, then verify clicking outside collapses it
-    mainBtn.click();
-    expect(bodyEl.hidden).toBe(false);
+    // Re-expand and verify clicking outside collapses it
+    toggleBtn.click();
+    expect(contentEl.classList.contains('is-clamped')).toBe(false);
     document.body.click();
-    expect(bodyEl.hidden).toBe(true);
+    expect(contentEl.classList.contains('is-clamped')).toBe(true);
 
-    // 4. Scroll all the way down into Turn 2's live streaming tail -> pins Turn 2 ("提交并push")
+    // 4. Scroll down into Turn 2's live streaming tail -> pins Turn 2's clean short black pill (no toggle!)
     applyMockScrollLayout(1850);
     stream.dispatchEvent(new Event('scroll'));
     expect(rail.hidden).toBe(false);
-    expect(badge.textContent).toContain('提问 2/2');
-    expect(textEl.textContent).toBe('提交并push');
-    expect(expandBtn.hidden).toBe(true);
+    expect(pinnedBubble.classList.contains('is-collapsible')).toBe(false);
+    expect(contentEl.textContent?.trim()).toBe('提交代码，并从服务器更新代码');
+    expect(toggleBtn.hidden).toBe(true);
+    expect(attachEl.hidden).toBe(true);
 
-    // 5. Click jump button -> scrolls back to Turn 2's prompt, disables stickyBottom, highlights bubble
-    jumpBtn.click();
+    // 5. Clicking the pinned bubble jumps smoothly back to Turn 2's original bubble
+    pinnedBubble.click();
     expect(scrollToSpy).toHaveBeenCalledTimes(1);
     expect(scrollToSpy).toHaveBeenCalledWith({
       top: expect.any(Number),
@@ -477,7 +486,7 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     expect(stream.classList.contains('is-sticky-bottom')).toBe(false);
     expect(bubble2.classList.contains('is-jump-highlight')).toBe(true);
 
-    // 6. Switching to a new empty session immediately hides the pinned prompt
+    // 6. Switching to a new empty session hides the pinned bubble
     ui.updateState(
       makeMultiTurnState({
         sessionId: 'sess-empty',
@@ -492,7 +501,7 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     root.remove();
   });
 
-  it('defines scroll-safe pinned prompt CSS without backdrop-filter in ux-polish.css', () => {
+  it('matches original dark user-bubble styling without backdrop-filter in ux-polish.css', () => {
     const css = readFileSync(
       resolve(__dirname, '../entrypoints/workbench/ux-polish.css'),
       'utf-8',
@@ -500,8 +509,10 @@ describe('Pinned Turn Prompt Bar (pure geometry resolver + workbench DOM integra
     const startIdx = css.indexOf('.wb-pinned-prompt-rail {');
     expect(startIdx).toBeGreaterThan(-1);
     const pinnedCss = css.slice(startIdx);
-    expect(pinnedCss).toContain('.wb-pinned-prompt-card');
-    expect(pinnedCss).toContain('.wb-stream-wrap.has-pinned-prompt .wb-model-switch-notice');
+    expect(pinnedCss).toContain('.wb-pinned-prompt-bubble');
+    expect(pinnedCss).toContain('background: var(--bg-user-bubble);');
+    expect(pinnedCss).toContain('color: var(--text-user-bubble);');
+    expect(pinnedCss).toContain('align-items: flex-end;');
     expect(pinnedCss).not.toContain('backdrop-filter');
   });
 });

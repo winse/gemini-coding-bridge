@@ -1,11 +1,9 @@
 import { accountIndexFromUrl } from '../adapter/common/account';
 import {
-  detectSupportedPlatformFromUrl,
-  isSupportedModelPageUrl,
-} from '../adapter/common/supported-pages';
-import {
   buildPlatformBoundConversationUrl,
+  detectPlatformFromSupportedUrl as detectSupportedPlatformFromUrl,
   getPlatformDescriptor,
+  isSupportedPlatformUrl as isSupportedModelPageUrl,
   listPlatformDescriptors,
 } from '../platform/registry';
 import {

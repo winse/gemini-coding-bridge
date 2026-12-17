@@ -307,8 +307,16 @@ body {
 
 .mode-cards {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .mode-cards {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr;
+  }
 }
 
 .mode-card {
@@ -317,6 +325,7 @@ body {
   border-radius: var(--radius-md);
   padding: 9px 11px;
   min-height: 60px;
+  min-width: 0;
   cursor: pointer;
   text-align: left;
   color: var(--text-main);
@@ -547,6 +556,12 @@ body {
   color: var(--ok);
 }
 
+.pill-tag.warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
 /* Dock Host Targets Grid */
 .agent-targets-grid {
   display: grid;
@@ -726,13 +741,39 @@ body {
   background: var(--ok-bg);
 }
 
+@keyframes setup-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .toast-banner {
-  padding: 9px 13px;
-  border-radius: var(--radius-md);
-  font-size: 13.2px;
+  position: fixed;
+  top: 18px;
+  right: 20px;
+  z-index: 9999;
+  max-width: min(440px, calc(100vw - 40px));
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
   background: var(--accent-bg);
   border: 1px solid var(--accent-border);
   color: #1e40af;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+  animation: setup-toast-in 140ms ease-out;
+}
+
+.toast-banner.success {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok);
 }
 
 .toast-banner.error {

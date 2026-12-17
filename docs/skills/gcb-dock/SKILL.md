@@ -1,11 +1,11 @@
 ---
 name: gcb-dock
-description: Dispatch independent coding, testing, web-grounded research, or long-context architecture review tasks to Gemini Web or Google AI Studio background worker tabs via Gemini Coding Bridge (GCB Dock) with strict workspace isolation.
+description: Dispatch independent coding, testing, web-grounded research, or long-context architecture review tasks to Gemini Web, Google AI Studio, or ChatGPT Web background worker tabs via Gemini Coding Bridge (GCB Dock) with strict workspace isolation.
 ---
 
 # GCB Dock (`gcb-dock`) — External Subagent Orchestration Skill
 
-Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gcb_cancel`) to offload self-contained engineering or research tasks to a Chrome background tab running **Gemini Web** or **Google AI Studio** connected to **Gemini Coding Bridge (`gcb-host`)**.
+Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gcb_cancel`) to offload self-contained engineering or research tasks to a Chrome background tab running **Gemini Web**, **Google AI Studio**, or (when built with the `chatgpt` / `all` extension flavor) **ChatGPT Web** connected to **Gemini Coding Bridge (`gcb-host`)**.
 
 > **Zero Pre-Launch / Pre-Authorization Burden**:
 > - If Chrome or `gcb-host` is not open yet, `gcb-host mcp-stdio` automatically launches Chrome on `https://gemini.google.com/app` (or AI Studio, honoring `GCB_CHROME_USER_DATA_DIR` / `GCB_CHROME_PROFILE_DIRECTORY` for multi-account setups) and waits for the Loopback daemon to connect.
@@ -29,6 +29,7 @@ Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gc
 
 - **Live Web & Documentation Grounding (`target: "gemini-web"`)**: Researching breaking API changes, latest SDK docs, or ecosystem comparisons using Gemini Web's built-in Google Search while saving your primary coding quota.
 - **Large-Context Architecture & Codebase Review (`target: "aistudio"`, `mode: "read_only"`)**: Auditing multi-module call chains, security boundaries, or migration plans across dozens of files.
+- **ChatGPT Web Execution (`target: "chatgpt"`)**: Available when the Chrome extension is built with `npm run build:chatgpt` or `npm run build:all`; delegates tasks to a background `chatgpt.com` tab using the dedicated TypeScript ChatGPT adapter.
 - **Parallel Module Implementation & Unit Test Backfill (`mode: "edit"`, `use_worktree: true`)**: Implementing an isolated feature or writing/fixing tests in a dedicated Git worktree while you continue working on other files in the main working tree without file-lease conflicts.
 
 ## High-Signal `brief_text` Template

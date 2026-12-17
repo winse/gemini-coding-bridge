@@ -1,13 +1,13 @@
 import { defineContentScript } from 'wxt/sandbox';
 import { installBackgroundKeepAlive } from '../src/inpage/background-keepalive';
-import { listBuiltinPlatformMatchPatterns } from '../src/platform/registry';
+import { listCompiledMatchPatterns } from '../src/platform/build-config';
 
 /**
- * MAIN-world `document_start` shim for built-in platforms (`gemini` & `aistudio`).
- * External plugins register `content-scripts/keepalive.js` dynamically on their own origins.
+ * MAIN-world `document_start` shim for compiled platforms in the active build flavor.
+ * Intentionally imports only `build-config` + `background-keepalive` so `keepalive.js` stays ~4 KB.
  */
 export default defineContentScript({
-  matches: listBuiltinPlatformMatchPatterns(),
+  matches: listCompiledMatchPatterns(),
   runAt: 'document_start',
   world: 'MAIN',
   allFrames: false,

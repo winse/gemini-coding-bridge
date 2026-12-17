@@ -11,9 +11,9 @@
 
 ## ADR-02：Chrome Manifest V3 + WXT + TypeScript (Strict)
 
-- **状态**：已采纳（2026-12-07，V5 起按 ADR-11 最小化扩充 `https://aistudio.google.com/*` 热备通道）
-- **决策**：扩展端使用 WXT 构建 Manifest V3 工程，开启 TypeScript `strict` 模式，运行时使用 Zod 校验所有跨边界消息与工具契约。
-- **权限约束**：仅申请 `nativeMessaging`、`storage`、`sidePanel` 与明确列举的官方模型网页域名（`https://gemini.google.com/*` 及 V5 新增的 `https://aistudio.google.com/*`），严禁申请 `<all_urls>`、`cookies`、`debugger` 或暴露外部网页消息桥接。
+- **状态**：已采纳（2026-12-07；V5 按 ADR-11 扩充 `aistudio.google.com`，V11 按 ADR-12 升级为编译期三模式按需权限裁剪）
+- **决策**：扩展端使用 WXT 构建 Manifest V3 工程，开启 TypeScript `strict` 模式，运行时使用 Zod 校验跨边界消息与工具契约（内容脚本 `page.js` 零 Zod 依赖保持极简体积）。
+- **权限约束**：仅申请 `nativeMessaging`、`storage`、`sidePanel` 与当前编译模式明确列举的官方模型网页域名（`google`：`gemini.google.com/*` + `aistudio.google.com/*`；`chatgpt`：`chatgpt.com/*`；`all`：三者合并），严禁申请 `<all_urls>`、`optional_host_permissions`、`scripting`、`cookies`、`debugger` 或暴露外部网页消息桥接。
 
 ## ADR-03：原生 Side Panel + 原生 HTML/CSS/DOM API
 
@@ -78,3 +78,13 @@
   1. **双引擎输出降噪管道**：Rust `gcb-host` 内置零依赖 ANSI/进度条清洗与测试构建语义折叠器（100% 保留统计行与报错堆栈，原始全文无损落盘至 `.gcb/logs/`），同时自动探测并安全联动本机 `rtk`（硬编码禁止对写操作/管道/重定向/结构化输出及 Windows 陷阱命令套用 `rtk`）。
   2. **Google AI Studio 双平台热备**：在 `manifest.json` 精确增加 `https://aistudio.google.com/*`，实现覆盖 `/prompts/*` 与 `/apps/*`（排除 `.monaco-editor`）及虚拟滚动正向因果防重放门禁的 `DomAIStudioAdapter`，支持顶栏通道切换与限流时一键携带 `/compact` 热切续跑。
   3. **协议漂移四级识别与单失败链 1 次自愈预算**：区分错围栏标签（三元组精确匹配时无损提取）、元数据漂移、裸 `{"tool","args"}` 简写（严禁直接执行）与超长截断；每条失败链限 1 次自动纠偏，仅在实质工具调用成功或用户介入后重置预算，杜绝死循环自聊。
+
+## ADR-12：V11 架构收敛——废弃运行时 JSON/DLL 动态插件，改为编译期三模式裁剪（`google` / `chatgpt` / `all`）与专用 TS Adapter
+
+- **状态**：已采纳并落地（2026-12-16，详见 `docs/plans/V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md`）
+- **背景**：V11 初期曾尝试通过 `gcb-host` 动态加载外部 `plugin.json` / `chatgpt.dll` 清单并由扩展通用解析器（`GenericPluginDomAdapter`）+ `chrome.scripting` 驱动第三方网页模型。实机验证暴露了 Chrome MV3 的根本架构约束：MV3 严禁执行外部下发的 JS 代码，本地原生 DLL 受浏览器进程沙箱隔离也无法直接操作网页 DOM，因而“外部插件”只能传递静态 CSS 选择器与正则；面对 ChatGPT 等高频改版的现代 SPA（本地化路由、Portal 模型菜单、思考态占位、残余流式类导致卡死 `generating=true`），静态 JSON 选择器极易失效且维护成本高于专用适配器。
+- **决策**：
+  1. **彻底移除运行时 JSON/DLL 外部插件机制**：删除 `host/src/plugins/`、`plugins/chatgpt/`、`extension/src/plugin/`、`plugin-runtime.ts`、`plugin-card-ui.ts` 以及 `optional_host_permissions` / `scripting` 权限；同一份精简 `gcb-host` 静态识别三平台启动目标，零动态库加载。
+  2. **编译期三模式按需构建与 Tree-Shaking**：通过 `extension/src/platform/build-config.ts`、`extension/wxt.config.ts` 与 `extension/scripts/build-flavor.mjs` 提供三种打包模式——`google`（Gemini + AI Studio，默认）、`chatgpt`（仅 ChatGPT）与 `all`（三平台全量）。Vite 编译期常量 `__GCB_ENABLE_GOOGLE__` / `__GCB_ENABLE_CHATGPT__` 与懒加载 `PlatformDomDriver` 配合，在编译期彻底裁剪未启用平台的代码与 `host_permissions`。
+  3. **单入口内容脚本与专用 TS Adapter**：所有已编译平台共用单一内容脚本 `content-scripts/page.js` 与零依赖 `keepalive.js`，每个平台均由专属 TypeScript Adapter（`src/adapter/{gemini,aistudio,chatgpt}/`）实现完整状态机与 DOM 容错；后台 Service Worker 通过 `model-picker-labels.ts` 与 `dom-turn-classifier.ts` 彻底解耦 DOM 适配器与 Zod，三套产物解压体积均控制在 `1.50–1.60 MiB`（ZIP `444–469 KiB`）。
+- **影响**：既守住 ADR-02 最小权限与小包体红线，又保证每个受支持网页模型都拥有一等公民级别的稳定度与可维护性。

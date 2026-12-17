@@ -9,13 +9,20 @@ import {
   groupFileLocksByOwner,
   ResolveFileLockResult,
 } from '../../src/agent/file-lock';
-import { NativeSidebarActionKind } from '../../src/adapter/common/sidebar-conversations';
+import type { NativeSidebarActionKind } from '../../src/adapter/common/sidebar-conversations';
 import {
   APPROVAL_POLICY_OPTIONS,
   buildApprovalCardModel,
   extractSignificantRisks,
   getApprovalPolicyMeta,
 } from '../../src/approval/policy-view';
+import {
+  DEFAULT_WEB_MODEL_PLATFORM,
+  formatPlatformConversationShortId,
+  getPlatformDescriptor,
+  listPlatformDescriptors,
+  normalizePlatformId,
+} from '../../src/platform/registry';
 import { PermissionMode, WorkspaceSummary } from '../../src/native/client';
 import { isRefusalPauseReason } from '../../src/protocol/prompt';
 import { SubagentRoleName } from '../../src/protocol/schemas';
@@ -70,6 +77,14 @@ import {
   LessonSaveTarget,
 } from '../../src/workbench/lesson-suggestion';
 import { renderSafeMarkdown } from '../../src/workbench/markdown';
+import {
+  buildOptimisticChatMessage,
+  isOptimisticChatMessageId,
+  OPTIMISTIC_CHAT_MSG_PREFIX,
+  OptimisticPendingSend,
+  OptimisticSendKind,
+  reconcileOptimisticSends,
+} from '../../src/workbench/optimistic-send';
 import { openProjectModal, ProjectModalHandle } from '../../src/workbench/project-modal';
 import {
   buildProcessNarrativeUnits,
@@ -116,7 +131,7 @@ import {
   COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
 } from '../../src/workbench/textarea-autosize';
 import {
-  isPromptInherentlyExpandable,
+  PIN_TOP_OFFSET_PX,
   readPinnedPromptFromStream,
 } from '../../src/workbench/pinned-prompt';
 import {
@@ -197,6 +212,7 @@ export interface WorkbenchController {
     approvalPolicy?: ApprovalPolicy;
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
+    compactNativePageHistory?: boolean;
     autoSend?: boolean;
     maxConcurrentWorkers?: number;
     preferredPlatform?: WebModelPlatform;
@@ -391,15 +407,12 @@ export function mountWorkbenchApp(
   let persistentStreamInnerEl: HTMLElement | null = null;
   let persistentScrollBtnEl: HTMLButtonElement | null = null;
   let persistentPinnedPromptRailEl: HTMLElement | null = null;
-  let persistentPinnedPromptCardEl: HTMLElement | null = null;
-  let persistentPinnedPromptMainBtnEl: HTMLButtonElement | null = null;
-  let persistentPinnedPromptBadgeTextEl: HTMLElement | null = null;
-  let persistentPinnedPromptTextEl: HTMLElement | null = null;
-  let persistentPinnedPromptExpandedLabelEl: HTMLElement | null = null;
+  let persistentPinnedPromptBubbleEl: HTMLElement | null = null;
+  let persistentPinnedPromptContentEl: HTMLElement | null = null;
   let persistentPinnedPromptAttachEl: HTMLElement | null = null;
-  let persistentPinnedPromptExpandBtnEl: HTMLButtonElement | null = null;
-  let persistentPinnedPromptExpandChevronEl: SVGSVGElement | null = null;
-  let persistentPinnedPromptBodyEl: HTMLElement | null = null;
+  let persistentPinnedPromptToggleBtnEl: HTMLButtonElement | null = null;
+  let persistentPinnedPromptToggleLabelEl: HTMLElement | null = null;
+  let persistentPinnedPromptToggleChevronEl: SVGSVGElement | null = null;
   let persistentHandoffLampRailEl: HTMLElement | null = null;
   let persistentHandoffLampBtnEl: HTMLButtonElement | null = null;
   let persistentComposerWrapEl: HTMLElement | null = null;
@@ -497,6 +510,10 @@ export function mountWorkbenchApp(
   let attachedImageCount = 0;
   let voiceDictating = false;
   let voiceHasInterim = false;
+  let optimisticSendSeq = 0;
+  let optimisticSends: OptimisticPendingSend[] = [];
+  let activeRunSubmitInFlight = 0;
+  let primarySendInFlight = false;
   let stickyBottom = true;
   let showScrollBtn = false;
   let lastStickySessionKey: string | null = null;
@@ -512,8 +529,7 @@ export function mountWorkbenchApp(
   let pinnedPromptLastSig: string | null = null;
   let pinnedPromptLastPushPx: number | null = null;
   let pinnedPromptExpanded = false;
-  let pinnedPromptBodyRenderedSig: string | null = null;
-  let pinnedPromptExpandable = false;
+  let pinnedPromptCollapsible = false;
   let pinnedPromptTargetEl: HTMLElement | null = null;
   let pinnedPromptSyncQueued = false;
   let pinnedPromptOverflowQueued = false;
@@ -532,68 +548,45 @@ export function mountWorkbenchApp(
     }
   }
 
-  function setPinnedPromptExpanded(expanded: boolean): void {
-    const next = expanded && pinnedPromptExpandable;
-    pinnedPromptExpanded = next;
-    const card = persistentPinnedPromptCardEl;
-    const mainBtn = persistentPinnedPromptMainBtnEl;
-    const textEl = persistentPinnedPromptTextEl;
-    const expandedLabelEl = persistentPinnedPromptExpandedLabelEl;
-    const expandBtn = persistentPinnedPromptExpandBtnEl;
-    const chevronEl = persistentPinnedPromptExpandChevronEl;
-    const bodyEl = persistentPinnedPromptBodyEl;
-    if (card) card.classList.toggle('is-expanded', next);
-    if (textEl) textEl.hidden = next;
-    if (expandedLabelEl) expandedLabelEl.hidden = !next;
-    if (bodyEl) {
-      bodyEl.hidden = !next;
-      if (next && pinnedPromptRawText) {
-        const bodySig = `${pinnedPromptKey ?? ''}\u001f${pinnedPromptRawText}`;
-        if (pinnedPromptBodyRenderedSig !== bodySig) {
-          bodyEl.textContent = '';
-          renderSafeMarkdown(bodyEl, pinnedPromptRawText);
-          pinnedPromptBodyRenderedSig = bodySig;
-        }
+  function applyPinnedBubbleCollapseClasses(): void {
+    const rail = persistentPinnedPromptRailEl;
+    const bubble = persistentPinnedPromptBubbleEl;
+    const content = persistentPinnedPromptContentEl;
+    const toggleBtn = persistentPinnedPromptToggleBtnEl;
+    const toggleLabel = persistentPinnedPromptToggleLabelEl;
+    const chevron = persistentPinnedPromptToggleChevronEl;
+    const isExpanded = !pinnedPromptCollapsible || pinnedPromptExpanded;
+
+    if (rail) {
+      rail.classList.toggle('is-expanded', pinnedPromptCollapsible && pinnedPromptExpanded);
+    }
+    if (bubble) {
+      bubble.classList.toggle('is-collapsible', pinnedPromptCollapsible);
+      bubble.classList.toggle('is-expanded', isExpanded);
+      bubble.classList.toggle('is-collapsed', !isExpanded);
+    }
+    if (content) {
+      content.classList.toggle('is-clamped', !isExpanded);
+      content.classList.toggle('is-expanded-scroll', pinnedPromptCollapsible && pinnedPromptExpanded);
+      if (!pinnedPromptExpanded) {
+        content.scrollTop = 0;
       }
     }
-    if (expandBtn) {
-      expandBtn.setAttribute('aria-expanded', String(next));
-      const label = next ? '收起完整提问' : '展开完整提问';
-      expandBtn.title = label;
-      expandBtn.setAttribute('aria-label', label);
+    if (toggleBtn) {
+      toggleBtn.hidden = !pinnedPromptCollapsible;
+      toggleBtn.setAttribute('aria-expanded', String(isExpanded));
     }
-    if (chevronEl) {
-      chevronEl.classList.toggle('rotated', next);
+    if (toggleLabel) {
+      toggleLabel.textContent = pinnedPromptExpanded ? '收起' : '展开更多';
     }
-    if (mainBtn) {
-      if (pinnedPromptExpandable) {
-        mainBtn.setAttribute('aria-expanded', String(next));
-        mainBtn.title = next ? '点击收起完整提问' : '点击展开完整提问';
-      } else {
-        mainBtn.removeAttribute('aria-expanded');
-        mainBtn.title = '点击回到该提问位置';
-      }
+    if (chevron) {
+      chevron.classList.toggle('rotated', pinnedPromptExpanded);
     }
   }
 
-  function setPinnedPromptExpandable(expandable: boolean): void {
-    pinnedPromptExpandable = expandable;
-    const expandBtn = persistentPinnedPromptExpandBtnEl;
-    const mainBtn = persistentPinnedPromptMainBtnEl;
-    if (expandBtn) {
-      expandBtn.hidden = !expandable;
-    }
-    if (!expandable && pinnedPromptExpanded) {
-      setPinnedPromptExpanded(false);
-    } else if (mainBtn) {
-      if (expandable) {
-        mainBtn.setAttribute('aria-expanded', String(pinnedPromptExpanded));
-        mainBtn.title = pinnedPromptExpanded ? '点击收起完整提问' : '点击展开完整提问';
-      } else {
-        mainBtn.removeAttribute('aria-expanded');
-        mainBtn.title = '点击回到该提问位置';
-      }
-    }
+  function setPinnedPromptExpanded(expanded: boolean): void {
+    pinnedPromptExpanded = Boolean(expanded && pinnedPromptCollapsible);
+    applyPinnedBubbleCollapseClasses();
   }
 
   function schedulePinnedPromptOverflowCheck(): void {
@@ -602,19 +595,23 @@ export function mountWorkbenchApp(
     queueMicrotask(() => {
       pinnedPromptOverflowQueued = false;
       const rail = persistentPinnedPromptRailEl;
-      const textEl = persistentPinnedPromptTextEl;
-      if (!rail || rail.hidden || !textEl || !textEl.isConnected || pinnedPromptExpanded) {
+      const content = persistentPinnedPromptContentEl;
+      if (!rail || rail.hidden || !content || !content.isConnected || pinnedPromptExpanded) {
         return;
       }
-      if (textEl.clientWidth <= 0) return;
-      const overflows = textEl.scrollWidth > textEl.clientWidth + 1;
-      setPinnedPromptExpandable(isPromptInherentlyExpandable(pinnedPromptRawText) || overflows);
+      if (!pinnedPromptCollapsible || content.clientHeight <= 0) return;
+      const actuallyOverflows = content.scrollHeight > content.clientHeight + 2;
+      if (!actuallyOverflows) {
+        pinnedPromptCollapsible = false;
+        applyPinnedBubbleCollapseClasses();
+      }
     });
   }
 
   function hidePinnedPrompt(): void {
     if (pinnedPromptExpanded) {
-      setPinnedPromptExpanded(false);
+      pinnedPromptExpanded = false;
+      applyPinnedBubbleCollapseClasses();
     }
     pinnedPromptKey = null;
     pinnedPromptRawText = '';
@@ -630,33 +627,30 @@ export function mountWorkbenchApp(
       }
     }
     persistentStreamWrapEl?.classList.remove('has-pinned-prompt');
+    persistentStreamWrapEl?.style.removeProperty('--wb-pinned-notice-top');
   }
 
   function syncPinnedPrompt(): void {
     const stream = persistentStreamEl;
     const streamInner = persistentStreamInnerEl;
     const rail = persistentPinnedPromptRailEl;
-    const card = persistentPinnedPromptCardEl;
-    const badgeText = persistentPinnedPromptBadgeTextEl;
-    const textEl = persistentPinnedPromptTextEl;
+    const bubble = persistentPinnedPromptBubbleEl;
+    const content = persistentPinnedPromptContentEl;
     const attachEl = persistentPinnedPromptAttachEl;
-    const bodyEl = persistentPinnedPromptBodyEl;
     if (
       !stream ||
       !streamInner ||
       !rail ||
-      !card ||
-      !badgeText ||
-      !textEl ||
+      !bubble ||
+      !content ||
       !attachEl ||
-      !bodyEl ||
       !root.contains(stream)
     ) {
       return;
     }
 
     const barHeight =
-      !rail.hidden && !pinnedPromptExpanded && card.offsetHeight > 0 ? card.offsetHeight : 40;
+      !rail.hidden && !pinnedPromptExpanded && bubble.offsetHeight > 0 ? bubble.offsetHeight : 42;
     const result = readPinnedPromptFromStream(stream, streamInner, barHeight);
     if (!result) {
       hidePinnedPrompt();
@@ -668,13 +662,22 @@ export function mountWorkbenchApp(
 
     if (pinnedPromptKey !== resolution.key) {
       if (pinnedPromptExpanded) {
-        setPinnedPromptExpanded(false);
+        pinnedPromptExpanded = false;
       }
       pinnedPromptKey = resolution.key;
     }
 
     if (pinnedPromptExpanded && resolution.pushOffsetPx < -8) {
-      setPinnedPromptExpanded(false);
+      pinnedPromptExpanded = false;
+      applyPinnedBubbleCollapseClasses();
+    }
+
+    // Align rail horizontally with `.wb-stream`'s inner width (excluding vertical scrollbar) so the
+    // pinned bubble sits at the exact same x-coordinate as the original `.wb-user-bubble`.
+    const scrollbarWidth = Math.max(0, stream.offsetWidth - stream.clientWidth);
+    const nextRight = scrollbarWidth > 0 ? `${scrollbarWidth}px` : '0px';
+    if (rail.style.right !== nextRight) {
+      rail.style.right = nextRight;
     }
 
     if (rail.hidden) {
@@ -688,35 +691,36 @@ export function mountWorkbenchApp(
         resolution.pushOffsetPx !== 0 ? `translateY(${resolution.pushOffsetPx}px)` : '';
     }
 
-    const contentSig = `${resolution.key}\u001f${resolution.turnIndex}\u001f${resolution.totalTurns}\u001f${resolution.attachmentCount}\u001f${resolution.rawText}`;
+    const contentSig = `${resolution.key}\u001f${resolution.attachmentCount}\u001f${resolution.rawText}`;
     if (contentSig !== pinnedPromptLastSig) {
       pinnedPromptLastSig = contentSig;
       pinnedPromptRawText = resolution.rawText;
-      badgeText.textContent =
-        resolution.totalTurns > 1 ? `提问 ${resolution.turnIndex}/${resolution.totalTurns}` : '提问';
-      textEl.textContent = resolution.previewText;
+      pinnedPromptCollapsible = resolution.isCollapsible;
+
+      content.textContent = '';
+      renderSafeMarkdown(content, resolution.rawText);
+
       if (resolution.attachmentCount > 0) {
-        attachEl.textContent = `${resolution.attachmentCount} 附件`;
+        attachEl.textContent = `${resolution.attachmentCount} 个附件`;
         attachEl.hidden = false;
       } else {
         attachEl.hidden = true;
       }
-      card.dataset.turnKey = resolution.key;
-      card.dataset.turnIndex = String(resolution.turnIndex);
-      card.dataset.turnTotal = String(resolution.totalTurns);
-      setPinnedPromptExpandable(resolution.isInherentlyExpandable);
+      bubble.dataset.turnKey = resolution.key;
+      bubble.dataset.turnIndex = String(resolution.turnIndex);
+      bubble.dataset.turnTotal = String(resolution.totalTurns);
+      applyPinnedBubbleCollapseClasses();
 
-      if (pinnedPromptExpanded) {
-        const bodySig = `${resolution.key}\u001f${resolution.rawText}`;
-        if (pinnedPromptBodyRenderedSig !== bodySig) {
-          bodyEl.textContent = '';
-          renderSafeMarkdown(bodyEl, resolution.rawText);
-          pinnedPromptBodyRenderedSig = bodySig;
-        }
-      } else if (!resolution.isInherentlyExpandable) {
+      if (pinnedPromptCollapsible && !pinnedPromptExpanded) {
         schedulePinnedPromptOverflowCheck();
       }
     }
+
+    const measuredHeight = bubble.offsetHeight > 0 ? bubble.offsetHeight : barHeight;
+    persistentStreamWrapEl?.style.setProperty(
+      '--wb-pinned-notice-top',
+      `${Math.round(PIN_TOP_OFFSET_PX + measuredHeight + 12)}px`,
+    );
   }
 
   function scheduleSyncPinnedPrompt(): void {
@@ -738,7 +742,8 @@ export function mountWorkbenchApp(
     }
 
     const deltaTop = target.getBoundingClientRect().top - stream.getBoundingClientRect().top;
-    const nextTop = Math.max(0, Math.round(stream.scrollTop + deltaTop - 16));
+    // Land at the original 28px stream top padding so the pinned clone hands back to the real bubble.
+    const nextTop = Math.max(0, Math.round(stream.scrollTop + deltaTop - 28));
     const distAfter = stream.scrollHeight - nextTop - stream.clientHeight;
     stickyBottom = distAfter < 48;
     syncStickyBottomClass(stream);
@@ -3518,7 +3523,7 @@ export function mountWorkbenchApp(
     }
     if (
       pinnedPromptExpanded &&
-      !(persistentPinnedPromptCardEl && target && persistentPinnedPromptCardEl.contains(target))
+      !(persistentPinnedPromptBubbleEl && target && persistentPinnedPromptBubbleEl.contains(target))
     ) {
       setPinnedPromptExpanded(false);
     }
@@ -3556,7 +3561,12 @@ export function mountWorkbenchApp(
       if (handoffPopoverOpen) closeHandoffPopover();
       if (openQueueMenuId !== null) closeQueueMoreMenu();
       if (openSidebarMenu !== null) closeSidebarMenu();
-      if (pinnedPromptExpanded) setPinnedPromptExpanded(false);
+      if (pinnedPromptExpanded) {
+        setPinnedPromptExpanded(false);
+        if (document.activeElement === persistentPinnedPromptToggleBtnEl) {
+          persistentPinnedPromptToggleBtnEl?.blur();
+        }
+      }
       if (hadHandoff) {
         render();
       } else if (!hadPopover && leftOverlayOpen) {
@@ -4652,16 +4662,54 @@ export function mountWorkbenchApp(
     };
   }
 
+  function pushOptimisticSend(
+    kind: OptimisticSendKind,
+    text: string,
+    opts?: { opensNewTab?: boolean },
+  ): OptimisticPendingSend {
+    const cpNow = state?.checkpoint ?? null;
+    const platformNow: WebModelPlatform =
+      (isEmbedded ? state?.activeTabGemini?.platform : undefined) ??
+      cpNow?.platform ??
+      state?.preferences.preferredPlatform ??
+      'gemini';
+    optimisticSendSeq += 1;
+    const entry: OptimisticPendingSend = {
+      id: `${OPTIMISTIC_CHAT_MSG_PREFIX}${optimisticSendSeq}-${Date.now().toString(36)}`,
+      kind,
+      text,
+      timestampMs: Date.now(),
+      originSessionId: cpNow?.sessionId ?? null,
+      originConversationKey:
+        state?.activeTabGemini?.conversationKey ?? cpNow?.binding.conversationKey ?? null,
+      originTabId: state?.activeTabGemini?.tabId ?? cpNow?.binding.tabId ?? null,
+      baselineMessageCount: cpNow?.messages?.length ?? 0,
+      baselineFollowUpCount: cpNow?.followUpQueue?.length ?? 0,
+      platformShort: getPlatformDescriptor(platformNow).shortLabel,
+      ...(opts?.opensNewTab ? { opensNewTab: true } : {}),
+    };
+    optimisticSends = [...optimisticSends, entry];
+    return entry;
+  }
+
+  function removeOptimisticSendById(id: string): boolean {
+    const next = optimisticSends.filter((item) => item.id !== id);
+    if (next.length === optimisticSends.length) return false;
+    optimisticSends = next;
+    return true;
+  }
+
   async function handleSimpleContinueClick(
     message = '继续',
     label = '「继续」',
   ): Promise<void> {
     if (simpleContinueInFlight) return;
     simpleContinueInFlight = true;
+    const optEntry = pushOptimisticSend('message', message);
     stickyBottom = true;
     showScrollBtn = false;
-    pinStreamToBottom();
     render();
+    pinStreamToBottom();
     try {
       if (controller.continueTask) {
         await controller.continueTask(message, true);
@@ -4670,6 +4718,7 @@ export function mountWorkbenchApp(
       }
       showToast(`已发送${label}，正在等待模型回复。`);
     } catch (err) {
+      removeOptimisticSendById(optEntry.id);
       showToast(`发送${label}失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       simpleContinueInFlight = false;
@@ -4679,7 +4728,7 @@ export function mountWorkbenchApp(
 
   async function handleFailoverTo(targetPlatform: WebModelPlatform): Promise<void> {
     if (!controller.failoverPlatform) return;
-    const label = targetPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+    const label = getPlatformDescriptor(targetPlatform).displayName;
     const currentActivePlatform: WebModelPlatform =
       state?.checkpoint?.platform ??
       state?.activeTabGemini?.platform ??
@@ -4707,7 +4756,12 @@ export function mountWorkbenchApp(
     if (!isActiveRun) {
       const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
       if (ta) {
-        ta.placeholder = 'Ask Gemini';
+        const activePlat =
+          (isEmbedded ? state?.activeTabGemini?.platform : undefined) ??
+          state?.checkpoint?.platform ??
+          state?.preferences.preferredPlatform ??
+          'gemini';
+        ta.placeholder = `Ask ${getPlatformDescriptor(activePlat).shortLabel}`;
       }
     }
   }
@@ -4719,6 +4773,7 @@ export function mountWorkbenchApp(
     // Built-in slash commands (Cursor / Claude Code / OpenCode style)
     if (text === '/compact') {
       draftText = '';
+      render();
       try {
         compactionText = await controller.requestCompaction();
         markComposerIntroPlaceholderUsed();
@@ -4726,17 +4781,22 @@ export function mountWorkbenchApp(
         rightTab = 'progress';
         showToast('已生成跨会话交接摘要，可直接复制到新会话续跑。');
       } catch (err) {
+        if (!draftText.trim()) draftText = text;
+        render();
         showToast(`生成交接摘要失败：${err instanceof Error ? err.message : String(err)}`);
       }
       return;
     }
     if (text === '/undo') {
       draftText = '';
+      render();
       try {
         const restored = await controller.restoreLatestCheckpoint();
         markComposerIntroPlaceholderUsed();
         showToast(`已回滚 ${restored.length} 个文件至修改前快照。`);
       } catch (err) {
+        if (!draftText.trim()) draftText = text;
+        render();
         showToast(`回滚失败：${err instanceof Error ? err.message : String(err)}`);
       }
       return;
@@ -4782,11 +4842,14 @@ export function mountWorkbenchApp(
       controller.steerSubagent
     ) {
       draftText = '';
+      render();
       try {
         await controller.steerSubagent(directSubMatch[1]!, directSubMatch[2]!.trim());
         markComposerIntroPlaceholderUsed(Boolean(isActiveRun));
         showToast(`已向子代理 @${directSubMatch[1]} 发送定向指令。`);
       } catch (err) {
+        if (!draftText.trim()) draftText = text;
+        render();
         showToast(err instanceof Error ? err.message : String(err));
       }
       return;
@@ -4804,20 +4867,33 @@ export function mountWorkbenchApp(
       });
     };
 
+    if (!isActiveRun && primarySendInFlight) {
+      return;
+    }
+
     draftText = '';
     stickyBottom = true;
     showScrollBtn = false;
-    pinStreamToBottom();
-    try {
-      if (isActiveRun) {
-        const effectiveBehavior: FollowUpBehavior =
-          overrideBehavior ?? state?.preferences.followUpBehavior ?? 'queue';
-        if (effectiveBehavior === 'queue' && controller.enqueueFollowUp) {
+
+    if (isActiveRun) {
+      const effectiveBehavior: FollowUpBehavior =
+        overrideBehavior ?? state?.preferences.followUpBehavior ?? 'queue';
+      const isQueueAction = effectiveBehavior === 'queue' && Boolean(controller.enqueueFollowUp);
+      const optEntry = pushOptimisticSend(isQueueAction ? 'followup' : 'steering', text);
+      activeRunSubmitInFlight += 1;
+      render();
+      if (!isQueueAction) {
+        pinStreamToBottom();
+      }
+      try {
+        if (isQueueAction && controller.enqueueFollowUp) {
           await controller.enqueueFollowUp(text);
           showToast('已加入发送队列，当前任务完成后自动发送。');
         } else if (controller.steerNow) {
           const outcome = await controller.steerNow(text);
-          if (outcome === 'interrupted') {
+          if (outcome === 'noop') {
+            removeOptimisticSendById(optEntry.id);
+          } else if (outcome === 'interrupted') {
             showToast('已中断当前生成并直接插队发送。');
           } else if (outcome === 'continued') {
             showToast('已直接发送后续指令。');
@@ -4828,15 +4904,45 @@ export function mountWorkbenchApp(
           await controller.enqueueSteering(text);
           showToast('已加入运行中纠偏队列，下一轮回传时自动注入给 AI。');
         }
-      } else if (canContinueExisting()) {
+        markComposerIntroPlaceholderUsed(true);
+      } catch (err) {
+        removeOptimisticSendById(optEntry.id);
+        if (!draftText.trim()) draftText = text;
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        activeRunSubmitInFlight = Math.max(0, activeRunSubmitInFlight - 1);
+        if (isQueueAction) {
+          // Real followUpQueue item is already applied by controller before resolution (or cleared cleanly in stub tests).
+          removeOptimisticSendById(optEntry.id);
+        }
+        render();
+      }
+      return;
+    }
+
+    const willContinue = canContinueExisting();
+    const opensNewTab = Boolean(!willContinue && state?.activeTabGemini?.isExternalConversation);
+    const optEntry = pushOptimisticSend('message', text, { opensNewTab });
+    primarySendInFlight = true;
+    render();
+    pinStreamToBottom();
+    try {
+      if (willContinue) {
         await controller.continueTask!(text);
       } else {
         await controller.startTask(text);
       }
-      markComposerIntroPlaceholderUsed(Boolean(isActiveRun));
+      markComposerIntroPlaceholderUsed(false);
     } catch (err) {
-      draftText = text;
+      removeOptimisticSendById(optEntry.id);
+      if (!draftText.trim()) draftText = text;
+      render();
       showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      primarySendInFlight = false;
+      if (opensNewTab && removeOptimisticSendById(optEntry.id)) {
+        render();
+      }
     }
   }
 
@@ -5631,16 +5737,14 @@ export function mountWorkbenchApp(
         ),
     );
     latestIsActiveRun = isActiveRun;
-    const currentPlatform: WebModelPlatform =
+    const currentPlatform: WebModelPlatform = normalizePlatformId(
       (isEmbedded ? state?.activeTabGemini?.platform : undefined) ??
-      (isActiveRun ? cp?.platform : undefined) ??
-      state?.preferences.preferredPlatform ??
-      'gemini';
-    const currentPlatformShort = currentPlatform === 'aistudio' ? 'AI Studio' : 'Gemini';
-    const formatConvShort = (key: string): string =>
-      key === 'conv:new'
-        ? '新会话'
-        : key.replace(/^(?:conv:|aistudio:(?:prompt|app):)/, '').slice(0, 8);
+        (isActiveRun ? cp?.platform : undefined) ??
+        state?.preferences.preferredPlatform ??
+        DEFAULT_WEB_MODEL_PLATFORM,
+    );
+    const currentPlatformShort = getPlatformDescriptor(currentPlatform).shortLabel;
+    const formatConvShort = (key: string): string => formatPlatformConversationShortId(key, '新会话');
     const boundConvKey = cp?.binding.conversationKey ?? null;
     const activeConvKey = state?.activeTabGemini?.conversationKey ?? null;
     const isBoundConversationMismatch = Boolean(
@@ -5802,91 +5906,75 @@ export function mountWorkbenchApp(
       pinnedPromptRail.dataset.testid = 'wb-pinned-prompt-rail';
       pinnedPromptRail.hidden = true;
       const pinnedPromptShell = el('div', 'wb-pinned-prompt-shell');
-      const pinnedPromptCard = el('div', 'wb-pinned-prompt-card');
-      pinnedPromptCard.dataset.testid = 'wb-pinned-prompt';
-      pinnedPromptCard.setAttribute('role', 'region');
-      pinnedPromptCard.setAttribute('aria-label', '当前对话提问');
+      const pinnedPromptBubble = el('div', 'wb-pinned-prompt-bubble');
+      pinnedPromptBubble.dataset.testid = 'wb-pinned-prompt';
+      pinnedPromptBubble.setAttribute('role', 'region');
+      pinnedPromptBubble.setAttribute('aria-label', '当前对话提问');
+      pinnedPromptBubble.title = '点击回到原提问位置';
 
-      const pinnedPromptRow = el('div', 'wb-pinned-prompt-row');
-      const pinnedPromptMainBtn = el('button', 'wb-pinned-prompt-main') as HTMLButtonElement;
-      pinnedPromptMainBtn.type = 'button';
-      pinnedPromptMainBtn.dataset.testid = 'wb-pinned-prompt-main';
-      pinnedPromptMainBtn.title = '点击回到该提问位置';
-
-      const pinnedPromptBadge = el('span', 'wb-pinned-prompt-badge');
-      pinnedPromptBadge.dataset.testid = 'wb-pinned-prompt-badge';
-      const pinnedBadgeIcon = createWorkbenchIcon('pin', 'wb-svg-icon wb-pinned-prompt-pin-icon');
-      const pinnedBadgeText = el('span', 'wb-pinned-prompt-badge-text', '提问');
-      pinnedPromptBadge.append(pinnedBadgeIcon, pinnedBadgeText);
-
-      const pinnedPromptText = el('span', 'wb-pinned-prompt-text');
-      pinnedPromptText.dataset.testid = 'wb-pinned-prompt-text';
-
-      const pinnedPromptExpandedLabel = el('span', 'wb-pinned-prompt-expanded-label', '完整提问');
-      pinnedPromptExpandedLabel.hidden = true;
+      const pinnedPromptContent = el('div', 'wb-pinned-prompt-content md-body');
+      pinnedPromptContent.dataset.testid = 'wb-pinned-prompt-content';
 
       const pinnedPromptAttach = el('span', 'wb-pinned-prompt-attach');
       pinnedPromptAttach.dataset.testid = 'wb-pinned-prompt-attach';
       pinnedPromptAttach.hidden = true;
 
-      pinnedPromptMainBtn.append(
-        pinnedPromptBadge,
-        pinnedPromptText,
-        pinnedPromptExpandedLabel,
-        pinnedPromptAttach,
-      );
-      pinnedPromptMainBtn.addEventListener('click', () => {
-        if (pinnedPromptExpandable) {
-          setPinnedPromptExpanded(!pinnedPromptExpanded);
-        } else {
-          jumpToPinnedPrompt();
-        }
-      });
-
-      const pinnedPromptActions = el('div', 'wb-pinned-prompt-actions');
-      const pinnedPromptExpandBtn = el(
-        'button',
-        'wb-pinned-prompt-btn wb-pinned-prompt-expand-btn',
-      ) as HTMLButtonElement;
-      pinnedPromptExpandBtn.type = 'button';
-      pinnedPromptExpandBtn.dataset.testid = 'wb-pinned-prompt-expand';
-      pinnedPromptExpandBtn.hidden = true;
-      pinnedPromptExpandBtn.title = '展开完整提问';
-      pinnedPromptExpandBtn.setAttribute('aria-label', '展开完整提问');
-      pinnedPromptExpandBtn.setAttribute('aria-expanded', 'false');
-      const pinnedExpandChevron = createWorkbenchIcon(
+      const pinnedPromptToggleBtn = el('button', 'wb-pinned-prompt-toggle') as HTMLButtonElement;
+      pinnedPromptToggleBtn.type = 'button';
+      pinnedPromptToggleBtn.dataset.testid = 'wb-pinned-prompt-toggle';
+      pinnedPromptToggleBtn.hidden = true;
+      pinnedPromptToggleBtn.setAttribute('aria-expanded', 'false');
+      const pinnedPromptToggleLabel = el('span', undefined, '展开更多');
+      const pinnedPromptToggleChevron = createWorkbenchIcon(
         'chevron-down',
-        'wb-svg-icon wb-pinned-prompt-chevron',
+        'wb-svg-icon wb-user-toggle-chevron',
       );
-      pinnedPromptExpandBtn.appendChild(pinnedExpandChevron);
-      pinnedPromptExpandBtn.addEventListener('click', (e) => {
+      pinnedPromptToggleBtn.append(pinnedPromptToggleLabel, pinnedPromptToggleChevron);
+      pinnedPromptToggleBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         setPinnedPromptExpanded(!pinnedPromptExpanded);
       });
 
-      const pinnedPromptJumpBtn = el(
-        'button',
-        'wb-pinned-prompt-btn wb-pinned-prompt-jump-btn',
-      ) as HTMLButtonElement;
-      pinnedPromptJumpBtn.type = 'button';
-      pinnedPromptJumpBtn.dataset.testid = 'wb-pinned-prompt-jump';
-      pinnedPromptJumpBtn.title = '回到该提问位置';
-      pinnedPromptJumpBtn.setAttribute('aria-label', '回到该提问位置');
-      pinnedPromptJumpBtn.appendChild(createWorkbenchIcon('arrow-up', 'wb-svg-icon'));
-      pinnedPromptJumpBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
+      pinnedPromptBubble.addEventListener('click', (e) => {
+        const targetEl = e.target instanceof Element ? e.target : null;
+        if (targetEl?.closest('button, a')) return;
+        const selected = window.getSelection?.()?.toString().trim();
+        if (selected) return;
         jumpToPinnedPrompt();
       });
 
-      pinnedPromptActions.append(pinnedPromptExpandBtn, pinnedPromptJumpBtn);
-      pinnedPromptRow.append(pinnedPromptMainBtn, pinnedPromptActions);
+      pinnedPromptBubble.addEventListener(
+        'wheel',
+        (e) => {
+          if (!root.contains(boundStream)) return;
+          if (
+            pinnedPromptExpanded &&
+            pinnedPromptContent.scrollHeight > pinnedPromptContent.clientHeight + 1
+          ) {
+            const atTop = pinnedPromptContent.scrollTop <= 0;
+            const atBottom =
+              pinnedPromptContent.scrollTop + pinnedPromptContent.clientHeight >=
+              pinnedPromptContent.scrollHeight - 1;
+            if ((e.deltaY < 0 && !atTop) || (e.deltaY > 0 && !atBottom)) {
+              return;
+            }
+          }
+          const deltaPx =
+            e.deltaMode === 1
+              ? e.deltaY * 16
+              : e.deltaMode === 2
+                ? e.deltaY * boundStream.clientHeight
+                : e.deltaY;
+          if (deltaPx !== 0) {
+            e.preventDefault();
+            boundStream.scrollTop += deltaPx;
+          }
+        },
+        { passive: false },
+      );
 
-      const pinnedPromptBody = el('div', 'wb-pinned-prompt-body md-body');
-      pinnedPromptBody.dataset.testid = 'wb-pinned-prompt-body';
-      pinnedPromptBody.hidden = true;
-
-      pinnedPromptCard.append(pinnedPromptRow, pinnedPromptBody);
-      pinnedPromptShell.appendChild(pinnedPromptCard);
+      pinnedPromptBubble.append(pinnedPromptContent, pinnedPromptAttach, pinnedPromptToggleBtn);
+      pinnedPromptShell.appendChild(pinnedPromptBubble);
       pinnedPromptRail.appendChild(pinnedPromptShell);
 
       handoffLampRail = el('div', 'wb-handoff-lamp-rail');
@@ -5927,7 +6015,7 @@ export function mountWorkbenchApp(
       handoffLampInner.appendChild(handoffLampBtn);
       handoffLampRail.appendChild(handoffLampInner);
 
-      streamWrap.append(pinnedPromptRail, stream, scrollBtn, handoffLampRail);
+      streamWrap.append(stream, pinnedPromptRail, scrollBtn, handoffLampRail);
       compWrap = el('div', 'wb-composer-wrap');
       centerPane.append(topbar, streamWrap, compWrap);
 
@@ -5957,22 +6045,18 @@ export function mountWorkbenchApp(
       persistentStreamInnerEl = streamInner;
       persistentScrollBtnEl = scrollBtn;
       persistentPinnedPromptRailEl = pinnedPromptRail;
-      persistentPinnedPromptCardEl = pinnedPromptCard;
-      persistentPinnedPromptMainBtnEl = pinnedPromptMainBtn;
-      persistentPinnedPromptBadgeTextEl = pinnedBadgeText;
-      persistentPinnedPromptTextEl = pinnedPromptText;
-      persistentPinnedPromptExpandedLabelEl = pinnedPromptExpandedLabel;
+      persistentPinnedPromptBubbleEl = pinnedPromptBubble;
+      persistentPinnedPromptContentEl = pinnedPromptContent;
       persistentPinnedPromptAttachEl = pinnedPromptAttach;
-      persistentPinnedPromptExpandBtnEl = pinnedPromptExpandBtn;
-      persistentPinnedPromptExpandChevronEl = pinnedExpandChevron;
-      persistentPinnedPromptBodyEl = pinnedPromptBody;
+      persistentPinnedPromptToggleBtnEl = pinnedPromptToggleBtn;
+      persistentPinnedPromptToggleLabelEl = pinnedPromptToggleLabel;
+      persistentPinnedPromptToggleChevronEl = pinnedPromptToggleChevron;
       pinnedPromptKey = null;
       pinnedPromptRawText = '';
       pinnedPromptLastSig = null;
       pinnedPromptLastPushPx = null;
       pinnedPromptExpanded = false;
-      pinnedPromptBodyRenderedSig = null;
-      pinnedPromptExpandable = false;
+      pinnedPromptCollapsible = false;
       pinnedPromptTargetEl = null;
       persistentHandoffLampRailEl = handoffLampRail;
       persistentHandoffLampBtnEl = handoffLampBtn;
@@ -6211,10 +6295,15 @@ export function mountWorkbenchApp(
     if (shouldRebuildLeftPane) {
     const prevSessList = leftPane.querySelector<HTMLElement>('.wb-session-list');
     prevSessScrollTop = prevSessList ? prevSessList.scrollTop : 0;
+    const manifestVersion =
+      typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+        ? chrome.runtime.getManifest()?.version
+        : undefined;
+    const appVersionLabel = `v${state?.hostInfo?.hostVersion ?? manifestVersion ?? '0.2.5'}`;
     const brandBar = el('div', 'wb-brand-bar');
     brandBar.append(
       el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
-      el('span', 'wb-pill', 'V7'),
+      el('span', 'wb-pill', appVersionLabel),
     );
     if (leftEffectivelyOpen) {
       brandBar.appendChild(createToggleLeftBtn());
@@ -6363,7 +6452,9 @@ export function mountWorkbenchApp(
       if (statusVisual.showListDot) tipParts.push(statusVisual.tagLabel);
       if (item.projectName) tipParts.push(item.projectName);
       if (typeof item.round === 'number' && item.round > 0) tipParts.push(`R${item.round}`);
-      if (item.platform === 'aistudio') tipParts.push('AI Studio');
+      if (item.platform && item.platform !== 'gemini') {
+        tipParts.push(getPlatformDescriptor(item.platform).shortLabel);
+      }
       if (item.isArchived) tipParts.push('已归档');
       mainBtn.setAttribute('aria-label', tipParts.join(' · '));
 
@@ -6869,7 +6960,7 @@ export function mountWorkbenchApp(
     } else {
       hostStatus.title = isHostConnected
         ? '本地 Rust Host 连接正常'
-        : '本地 Rust Host 未连接，请在右侧「配置项」控制面板打开「初始化配置」';
+        : '本地助手未连接，请在右侧「配置项」中打开「完整设置」完成绑定';
     }
     const hostDot = el('span', 'wb-host-status-dot');
     hostDot.setAttribute('aria-hidden', 'true');
@@ -7175,20 +7266,19 @@ export function mountWorkbenchApp(
 
     const topRight = el('div', 'wb-topbar-right');
 
-    // V5 Phase 3: Segmented Dual-Channel Switcher `[Gemini Web | AI Studio]`
+    // Segmented Channel Switcher built dynamically from compiled platforms in active build flavor
+    const compiledPlatforms = listPlatformDescriptors();
     const platformSeg = el('div', 'wb-mode-seg');
     platformSeg.dataset.testid = 'wb-platform-switcher';
-    for (const p of [
-      { id: 'gemini', label: 'Gemini Web', icon: '✦' },
-      { id: 'aistudio', label: 'AI Studio', icon: '◈' },
-    ] as const) {
+    for (const p of compiledPlatforms) {
       const pb = toolItem('button', `wb-mode-btn ${currentPlatform === p.id ? 'active' : ''}`.trim(), {
-        icon: p.icon,
-        label: p.label,
-        tip: `切换默认模型入口至 ${p.id === 'aistudio' ? 'Google AI Studio' : 'Gemini Web'}`,
+        icon: p.switcherIcon,
+        label: p.shortLabel,
+        tip: `切换默认模型入口至 ${p.displayName}`,
         testid: `wb-platform-btn-${p.id}`,
         tier: 1,
       });
+      pb.dataset.platformId = p.id;
       pb.addEventListener('click', () => {
         if (currentPlatform === p.id) return;
         if (isActiveRun) {
@@ -7197,11 +7287,7 @@ export function mountWorkbenchApp(
         }
         void controller
           .updatePreferences({ preferredPlatform: p.id })
-          .then(() =>
-            showToast(
-              `已切换默认模型入口至 ${p.id === 'aistudio' ? 'Google AI Studio' : 'Gemini Web'}。`,
-            ),
-          )
+          .then(() => showToast(`已切换默认模型入口至 ${p.displayName}。`))
           .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
       });
       platformSeg.appendChild(pb);
@@ -7331,20 +7417,38 @@ export function mountWorkbenchApp(
       subagents.map((s) => [s.subagentId, s]),
     );
     const messages = cp?.messages ?? [];
-    if (messages.length === 0 && !cp?.streamingText && !cp?.streamingThought && !cp?.streamingInFence) {
+    const nextOptimisticRound = Math.max(1, (cp?.round ?? 0) + 1);
+    const optimisticStreamMessages: ChatMessage[] = optimisticSends
+      .filter((item) => item.kind !== 'followup' && !item.opensNewTab)
+      .map((item) => buildOptimisticChatMessage(item, nextOptimisticRound));
+    const effectiveMessages =
+      optimisticStreamMessages.length > 0
+        ? [...messages, ...optimisticStreamMessages]
+        : messages;
+    const optimisticPrimaryEntry =
+      optimisticSends.find((item) => item.kind === 'message') ?? null;
+    if (
+      effectiveMessages.length === 0 &&
+      !optimisticPrimaryEntry &&
+      !cp?.streamingText &&
+      !cp?.streamingThought &&
+      !cp?.streamingInFence
+    ) {
       streamInner.dataset.promptTurnTotal = '0';
       streamDescriptors.push({
         key: '__empty_hero__',
         sig: 'empty-hero-v1',
         build: () => {
           const hero = el('div', 'wb-empty-hero');
+          const heroDesc = getPlatformDescriptor(currentPlatform);
+          const allPlatforms = listPlatformDescriptors();
+          const heroSubtitle =
+            allPlatforms.length > 1
+              ? `支持 ${allPlatforms.map((d) => d.displayName).join(' ⇄ ')} ${allPlatforms.length === 2 ? '双' : '多'}平台热备接力、终端长日志语义降噪与 RTK 压缩、以及协议漂移自动自愈；在这里专注干净对话、统一审批与 Worktree 变更合入。`
+              : `当前已接入 ${heroDesc.displayName}，支持本地代码检索编辑、终端长日志语义降噪与 RTK 压缩、以及协议漂移自动自愈；在这里专注干净对话、统一审批与 Worktree 变更合入。`;
           hero.append(
             el('h2', undefined, '以工作台为主界面的多代理并行编程闭环'),
-            el(
-              'p',
-              undefined,
-              '支持 Gemini Web ⇄ Google AI Studio 双平台热备接力、终端长日志语义降噪与 RTK 压缩、以及协议漂移自动自愈；在这里专注干净对话、统一审批与 Worktree 变更合入。',
-            ),
+            el('p', undefined, heroSubtitle),
           );
           const quickGrid = el('div', 'wb-quick-prompts');
           for (const sample of [
@@ -7366,7 +7470,7 @@ export function mountWorkbenchApp(
         },
       });
     } else {
-      const msgPlatformShort = cp?.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
+      const msgPlatformShort = getPlatformDescriptor(cp?.platform ?? currentPlatform).shortLabel;
 
       const getUserMsgExpansionBits = (msg: ChatMessage): string => {
         if (expandedUserMsgs.size === 0) return '';
@@ -7418,9 +7522,16 @@ export function mountWorkbenchApp(
         extraClass?: string,
         isTurnPrompt = false,
       ): HTMLElement => {
-        const wrap = el('div', `wb-msg wb-msg-user ${extraClass ?? ''}`.trim());
+        const isOptimisticMsg = isOptimisticChatMessageId(msg.id);
+        const wrap = el(
+          'div',
+          `wb-msg wb-msg-user ${isOptimisticMsg ? 'is-optimistic' : ''} ${extraClass ?? ''}`.trim(),
+        );
         wrap.dataset.msgId = msg.id;
         wrap.dataset.msgRound = String(msg.round);
+        if (isOptimisticMsg) {
+          wrap.dataset.optimisticSend = '1';
+        }
         if (isTurnPrompt) {
           wrap.dataset.turnPrompt = '1';
         }
@@ -7481,13 +7592,19 @@ export function mountWorkbenchApp(
         const fullUserText = plainParts.join('\n\n').trim();
         if (fullUserText) {
           wrap.dataset.rawUserText = fullUserText;
-          const actions = el('div', 'wb-msg-actions user');
-          const timeText = formatShortTime(msg.timestampMs);
-          if (timeText) {
-            actions.appendChild(el('span', 'wb-msg-meta-time', timeText));
+          if (isOptimisticMsg) {
+            const pendingMeta = el('div', 'wb-msg-optimistic-status', '发送中…');
+            pendingMeta.dataset.testid = 'wb-optimistic-send-meta';
+            wrap.appendChild(pendingMeta);
+          } else {
+            const actions = el('div', 'wb-msg-actions user');
+            const timeText = formatShortTime(msg.timestampMs);
+            if (timeText) {
+              actions.appendChild(el('span', 'wb-msg-meta-time', timeText));
+            }
+            actions.appendChild(createCopyActionButton(() => fullUserText, '复制'));
+            wrap.appendChild(actions);
           }
-          actions.appendChild(createCopyActionButton(() => fullUserText, '复制'));
-          wrap.appendChild(actions);
         }
         return wrap;
       };
@@ -7622,7 +7739,7 @@ export function mountWorkbenchApp(
         return wrap;
       };
 
-      const segments = groupChatTimelineSegments(messages);
+      const segments = groupChatTimelineSegments(effectiveMessages);
       let promptTurnTotal = 0;
       for (let i = 0; i < segments.length; i += 1) {
         if (segments[i]!.userMessage) promptTurnTotal += 1;
@@ -7996,7 +8113,7 @@ export function mountWorkbenchApp(
 
     // Live Streaming Assistant Bubble (raw GCB fence & inline DOM JSON stripped + structured action preview!)
     const isAutoSending = isAutoSendingCheckpoint(cp);
-    const livePlatformShort = cp?.platform === 'aistudio' ? 'AI Studio' : 'Gemini';
+    const livePlatformShort = getPlatformDescriptor(cp?.platform ?? currentPlatform).shortLabel;
     const liveStreamFiltered = cp?.streamingText ? filterStreamingGcbFence(cp.streamingText) : null;
     const rawLiveVisibleText = liveStreamFiltered?.visibleProse ?? '';
     let liveVisibleText = rawLiveVisibleText;
@@ -8218,6 +8335,21 @@ export function mountWorkbenchApp(
             className: 'wb-live-status-row wb-gemini-status-row',
             label,
             target: liveTaskTarget,
+          }),
+      });
+    } else if (optimisticPrimaryEntry) {
+      const optLabel = optimisticPrimaryEntry.opensNewTab
+        ? `正在新标签页创建 ${optimisticPrimaryEntry.platformShort} 工作台会话…`
+        : `正在发送至 ${optimisticPrimaryEntry.platformShort}…`;
+      streamDescriptors.push({
+        key: '__live_tail__',
+        sig: `optimistic-status:${optLabel}`,
+        build: () =>
+          createLiveStatusRow({
+            testid: 'wb-live-status',
+            className: 'wb-live-status-row wb-gemini-status-row',
+            label: optLabel,
+            target: null,
           }),
       });
     }
@@ -8629,7 +8761,7 @@ export function mountWorkbenchApp(
         build: () => {
           const card = el('div', 'wb-decision-card');
           card.dataset.testid = 'wb-inline-confirm-send';
-          const targetName = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+          const targetName = getPlatformDescriptor(cp.platform ?? currentPlatform).shortLabel;
           if (isBoundConversationMismatch && boundConvKey) {
             const boundShort = formatConvShort(boundConvKey);
             card.append(
@@ -8813,12 +8945,11 @@ export function mountWorkbenchApp(
           btns.style.flexWrap = 'wrap';
 
           const activePlatform: WebModelPlatform = cp.platform ?? currentPlatform;
-          const activePlatformLabel =
-            activePlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
-          const altPlatform: WebModelPlatform =
-            activePlatform === 'aistudio' ? 'gemini' : 'aistudio';
-          const altPlatformLabel =
-            altPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
+          const activePlatformLabel = getPlatformDescriptor(activePlatform).displayName;
+          const altPlatformDesc =
+            listPlatformDescriptors().find((d) => d.id !== activePlatform) ?? null;
+          const altPlatform = altPlatformDesc?.id ?? null;
+          const altPlatformLabel = altPlatformDesc?.displayName ?? '';
 
           if (isBoundConversationMismatch && boundConvKey) {
             const boundShort = formatConvShort(boundConvKey);
@@ -8923,7 +9054,7 @@ export function mountWorkbenchApp(
             btns.appendChild(remindBtn);
           }
 
-          if (controller.failoverPlatform) {
+          if (controller.failoverPlatform && altPlatform) {
             const failoverBtn = el(
               'button',
               cp.platformBlockedPaused && !isBoundConversationMismatch ? 'wb-btn wb-btn-attention' : 'wb-btn',
@@ -9132,6 +9263,8 @@ export function mountWorkbenchApp(
     const followUpBehavior: FollowUpBehavior = state?.preferences.followUpBehavior ?? 'queue';
     const currentApprovalPolicy: ApprovalPolicy = state?.preferences.approvalPolicy ?? 'ask';
     const followUpQueue = cp?.followUpQueue ?? [];
+    const optimisticFollowUps = optimisticSends.filter((item) => item.kind === 'followup');
+    const totalVisibleQueueCount = followUpQueue.length + optimisticFollowUps.length;
     const currentMode: PermissionMode = optimisticMode ?? state?.preferences.mode ?? 'edit';
     const selectedWsIdForContinue =
       state?.preferences.selectedWorkspaceId ?? state?.workspaces[0]?.workspaceId ?? null;
@@ -9158,6 +9291,7 @@ export function mountWorkbenchApp(
       composerIntroPlaceholderUsed,
       openQueueMenuId,
       queue: followUpQueue.map((q) => [q.id, q.text, q.images?.length ?? 0]),
+      optQueue: optimisticFollowUps.map((q) => [q.id, q.text]),
     });
     const shouldRebuildComposer =
       layoutFreshlyMounted ||
@@ -9167,10 +9301,10 @@ export function mountWorkbenchApp(
 
     if (shouldRebuildComposer) {
     const nextCompChildren: HTMLElement[] = [];
-    if (followUpQueue.length > 0) {
+    if (totalVisibleQueueCount > 0) {
       const dock = el('div', 'wb-queue-dock');
       dock.dataset.testid = 'wb-followup-queue';
-      dock.setAttribute('aria-label', `待发送排队消息 (${followUpQueue.length})`);
+      dock.setAttribute('aria-label', `待发送排队消息 (${totalVisibleQueueCount})`);
 
       for (const qItem of followUpQueue) {
         const row = el('div', 'wb-queue-row');
@@ -9263,10 +9397,23 @@ export function mountWorkbenchApp(
         row.append(iconWrap, textSpan, actions);
         dock.appendChild(row);
       }
+      for (const optQ of optimisticFollowUps) {
+        const row = el('div', 'wb-queue-row is-optimistic');
+        row.dataset.testid = 'wb-queued-msg-item-optimistic';
+        row.dataset.queueId = optQ.id;
+
+        const iconWrap = el('span', 'wb-queue-item-icon');
+        iconWrap.appendChild(createWorkbenchIcon('list-return', 'wb-svg-icon'));
+
+        const textSpan = el('span', 'wb-queue-item-text', optQ.text);
+        const pendingTag = el('span', 'wb-queue-row-pending-tag', '排队中…');
+        row.append(iconWrap, textSpan, pendingTag);
+        dock.appendChild(row);
+      }
       nextCompChildren.push(dock);
     }
 
-    const comp = el('div', `wb-composer ${followUpQueue.length > 0 ? 'has-queue-dock' : ''}`.trim());
+    const comp = el('div', `wb-composer ${totalVisibleQueueCount > 0 ? 'has-queue-dock' : ''}`.trim());
     const textarea = el('textarea', 'wb-textarea') as HTMLTextAreaElement;
     textarea.dataset.testid = 'wb-composer-input';
     textarea.rows = 1;
@@ -9278,7 +9425,7 @@ export function mountWorkbenchApp(
       : cp?.pendingFileLock
         ? '文件被并行会话锁定，请在上方提示面板确认操作，或直接输入新指令调整计划...'
         : composerIntroPlaceholderUsed
-          ? 'Ask Gemini'
+          ? `Ask ${currentPlatformShort}`
           : `描述编程任务（当前通道：${currentPlatformShort}，支持并行子代理拆解、@文件路径 提及，Enter 发送 / Shift+Enter 换行）...`;
     const resizeComposerTextarea = () => {
       autoResizeTextarea(textarea, {
@@ -9415,7 +9562,7 @@ export function mountWorkbenchApp(
     function syncComposerActionBtn(): void {
       const hasInput = draftText.trim().length > 0 || attachedImageCount > 0 || voiceHasInterim;
       const pendingCls = submitBtn.classList.contains('gcb-ux-pending') ? ' gcb-ux-pending' : '';
-      if (isActiveRun && !hasInput && !voiceDictating) {
+      if (isActiveRun && !hasInput && !voiceDictating && activeRunSubmitInFlight === 0) {
         submitBtn.hidden = false;
         submitBtn.className = `wb-btn wb-btn-danger wb-composer-action-btn is-stop${pendingCls}`;
         setActionIcon('stop');
@@ -9474,9 +9621,11 @@ export function mountWorkbenchApp(
     persistentComposerResize = resizeComposerTextarea;
     lastComposerSignature = composerSignature;
     resizeComposerTextarea();
-    } else if (persistentTextareaEl && persistentTextareaEl.value !== draftText) {
-      persistentTextareaEl.value = draftText;
-      persistentComposerResize?.();
+    } else {
+      if (persistentTextareaEl && persistentTextareaEl.value !== draftText) {
+        persistentTextareaEl.value = draftText;
+        persistentComposerResize?.();
+      }
       persistentComposerActionSync?.();
     }
 
@@ -9641,6 +9790,7 @@ export function mountWorkbenchApp(
             tab: 'progress',
             followUpBehavior,
             workbenchModeScope: normalizeWorkbenchModeScope(state?.preferences.workbenchModeScope),
+            compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
             currentApprovalPolicy,
             bootstrapIncludeLessonDisciplineRule:
               state?.preferences.bootstrapIncludeLessonDisciplineRule !== false,
@@ -9748,16 +9898,16 @@ export function mountWorkbenchApp(
           // Codex-style Composer & Approval Behavior Preferences Card
           const composerPrefCard = el('div', 'wb-fleet-card');
           composerPrefCard.dataset.testid = 'wb-composer-settings-card';
-          composerPrefCard.appendChild(el('strong', undefined, '输入框与审批偏好'));
+          composerPrefCard.appendChild(el('strong', undefined, '对话与显示习惯'));
 
           const followRow = el('div', 'wb-pref-row');
           const followInfo = el('div', 'wb-pref-info');
           followInfo.append(
-            el('div', 'wb-pref-title', '运行中追问行为 (Follow-up)'),
+            el('div', 'wb-pref-title', 'AI 正在干活时发新消息'),
             el(
               'div',
               'wb-muted',
-              '任务运行时默认排队等待或直接插队纠偏。按 Ctrl+↵ 可对单条消息执行相反操作。',
+              '默认先排队等它做完，还是直接插队补充要求。按 Ctrl+↵ 可临时使用另一种方式。',
             ),
           );
           const followSeg = el('div', 'wb-mode-seg');
@@ -9783,7 +9933,7 @@ export function mountWorkbenchApp(
           const policyRow = el('div', 'wb-pref-row');
           const policyInfo = el('div', 'wb-pref-info');
           policyInfo.append(
-            el('div', 'wb-pref-title', '操作审批方式'),
+            el('div', 'wb-pref-title', '操作前确认方式'),
             el('div', 'wb-muted', getApprovalPolicyMeta(currentApprovalPolicy).description),
           );
           const policySeg = el('div', 'wb-mode-seg');
@@ -9807,19 +9957,19 @@ export function mountWorkbenchApp(
           const wbScopeRow = el('div', 'wb-pref-row');
           const wbScopeInfo = el('div', 'wb-pref-info');
           wbScopeInfo.append(
-            el('div', 'wb-pref-title', '工作台状态（全屏 / 拆分 / 最小化）'),
+            el('div', 'wb-pref-title', '工作台布局记忆（全屏 / 分屏 / 收起）'),
             el(
               'div',
               'wb-muted',
               workbenchModeScope === 'shared'
-                ? '所有会话共用同一个全局工作台状态，任意会话切换后同步生效。'
-                : '每个会话单独保存各自的工作台状态；全局状态仅作为新会话的初始默认值。',
+                ? '所有对话共用同一套布局，改一次其余对话同步生效。'
+                : '每个对话各自记住展开、分屏或收起状态，互不影响。',
             ),
           );
           const wbScopeSeg = el('div', 'wb-mode-seg');
           for (const opt of [
-            { id: 'per_conversation', label: '每个单独保存' },
-            { id: 'shared', label: '共用一个' },
+            { id: 'per_conversation', label: '每个单独记住' },
+            { id: 'shared', label: '全部保持一致' },
           ] as const) {
             const sb = el(
               'button',
@@ -9834,8 +9984,8 @@ export function mountWorkbenchApp(
                 .then(() =>
                   showToast(
                     opt.id === 'shared'
-                      ? '工作台状态已切换为：所有会话共用一个全局状态。'
-                      : '工作台状态已切换为：每个会话单独保存（全局状态作新会话默认值）。',
+                      ? '工作台布局已切换为：所有对话保持一致。'
+                      : '工作台布局已切换为：每个对话单独记住。',
                   ),
                 )
                 .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
@@ -9844,12 +9994,54 @@ export function mountWorkbenchApp(
           }
           wbScopeRow.append(wbScopeInfo, wbScopeSeg);
           composerPrefCard.appendChild(wbScopeRow);
+
+          const compactNativePageHistory = state?.preferences.compactNativePageHistory !== false;
+          const nativeDisplayRow = el('div', 'wb-pref-row');
+          const nativeDisplayInfo = el('div', 'wb-pref-info');
+          nativeDisplayInfo.append(
+            el('div', 'wb-pref-title', `${currentPlatformShort} 原生页面显示`),
+            el(
+              'div',
+              'wb-muted',
+              compactNativePageHistory
+                ? '已开启精简折叠：自动把历史工具记录折叠成小标签，页面更清爽。'
+                : `已关闭折叠：保持 ${currentPlatformShort} 原始页面显示效果，不做折叠处理。`,
+            ),
+          );
+          const nativeDisplaySeg = el('div', 'wb-mode-seg');
+          for (const opt of [
+            { enabled: true, id: 'on', label: '精简折叠' },
+            { enabled: false, id: 'off', label: '保持原样' },
+          ] as const) {
+            const nb = el(
+              'button',
+              `wb-mode-btn ${compactNativePageHistory === opt.enabled ? 'active' : ''}`.trim(),
+              opt.label,
+            ) as HTMLButtonElement;
+            nb.type = 'button';
+            nb.dataset.testid = `wb-pref-native-compact-${opt.id}`;
+            nb.addEventListener('click', () => {
+              void controller
+                .updatePreferences({ compactNativePageHistory: opt.enabled })
+                .then(() =>
+                  showToast(
+                    opt.enabled
+                      ? `已开启 ${currentPlatformShort} 原生页面精简折叠。`
+                      : `已关闭折叠，恢复 ${currentPlatformShort} 原始页面显示效果。`,
+                  ),
+                )
+                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+            });
+            nativeDisplaySeg.appendChild(nb);
+          }
+          nativeDisplayRow.append(nativeDisplayInfo, nativeDisplaySeg);
+          composerPrefCard.appendChild(nativeDisplayRow);
           nextBodyTarget.appendChild(composerPrefCard);
 
           // Agent Lessons & Protocol Discipline Rule Card
           const lessonPrefCard = el('div', 'wb-fleet-card');
           lessonPrefCard.dataset.testid = 'wb-lessons-settings-card';
-          lessonPrefCard.appendChild(el('strong', undefined, '经验沉淀与协议提示词规则'));
+          lessonPrefCard.appendChild(el('strong', undefined, '自动记录排错经验'));
 
           const lessonRuleEnabled =
             state?.preferences.bootstrapIncludeLessonDisciplineRule !== false;
@@ -9868,8 +10060,8 @@ export function mountWorkbenchApp(
               .then(() =>
                 showToast(
                   lessonRuleChk.checked
-                    ? '已开启协议提示词常驻经验沉淀规则（新会话生效）。'
-                    : '已关闭协议提示词常驻经验沉淀规则。',
+                    ? '已开启：排错后提醒 AI 记录经验（新对话生效）。'
+                    : '已关闭排错经验提醒。',
                 ),
               )
               .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
@@ -9879,7 +10071,7 @@ export function mountWorkbenchApp(
             el(
               'span',
               undefined,
-              '在协议提示词中常驻经验沉淀规则（同类报错或排错恢复后主动记录 lesson_record / AGENTS.md）',
+              '解决报错后提醒 AI 记录经验（下次遇到同类问题自动避坑）',
             ),
           );
           lessonPrefCard.appendChild(lessonRuleLabel);
@@ -9896,15 +10088,15 @@ export function mountWorkbenchApp(
               .then(() =>
                 showToast(
                   globalLessonsChk.checked
-                    ? '已开启首轮预载全局经验库索引（~/.gcb/lessons/AGENTS.md）。'
-                    : '已关闭首轮预载全局经验库索引。',
+                    ? '已开启：新对话自动带上个人经验库。'
+                    : '已关闭自动带上个人经验库。',
                 ),
               )
               .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
           });
           globalLessonsLabel.append(
             globalLessonsChk,
-            el('span', undefined, '首轮自动预载用户全局经验库索引（~/.gcb/lessons/AGENTS.md，≤ 4 KiB）'),
+            el('span', undefined, '新对话自动带上个人经验库（~/.gcb/lessons/AGENTS.md）'),
           );
           lessonPrefCard.appendChild(globalLessonsLabel);
 
@@ -9912,7 +10104,7 @@ export function mountWorkbenchApp(
             el(
               'div',
               'wb-muted',
-              '开启常驻规则后，即使 ~/.gcb/lessons/ 尚未初始化，新会话首轮也会固定提醒模型沉淀排错经验。',
+              '开启后，即使你还没建过经验笔记，AI 也会在帮你修好棘手问题后主动建议记下来。',
             ),
           );
           nextBodyTarget.appendChild(lessonPrefCard);
@@ -9920,7 +10112,7 @@ export function mountWorkbenchApp(
           // V5 Output Compaction & RTK Governance Card
           const filterCard = el('div', 'wb-fleet-card');
           filterCard.dataset.testid = 'wb-output-filter-card';
-          filterCard.appendChild(el('strong', undefined, '终端高噪声输出压缩与 RTK 加速'));
+          filterCard.appendChild(el('strong', undefined, '自动精简冗长日志（省流量、防卡顿）'));
 
           const builtinEnabled = outFilter?.enableBuiltinCompactor ?? true;
           const rtkEnabled = outFilter?.enableRtk ?? true;
@@ -9938,14 +10130,14 @@ export function mountWorkbenchApp(
               .updateOutputFilter?.({ enableBuiltinCompactor: builtinChk.checked })
               .then(() =>
                 showToast(
-                  builtinChk.checked ? '已开启内置语义输出折叠引擎。' : '已关闭内置语义输出折叠。',
+                  builtinChk.checked ? '已开启日志自动精简。' : '已关闭日志自动精简。',
                 ),
               )
               .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
           });
           builtinLabel.append(
             builtinChk,
-            el('span', undefined, '内置语义输出折叠（ANSI 清洗 / PASS 折叠 / .gcb/logs 无损落盘）'),
+            el('span', undefined, '自动折叠刷屏日志（清理乱码和重复成功提示，完整日志仍保留在本地 .gcb/logs）'),
           );
           filterCard.appendChild(builtinLabel);
 
@@ -9960,11 +10152,11 @@ export function mountWorkbenchApp(
             void controller
               .updateOutputFilter?.({ enableRtk: rtkChk.checked })
               .then(() =>
-                showToast(rtkChk.checked ? '已开启本机 RTK 降噪加速。' : '已停用本机 RTK 降噪重写。'),
+                showToast(rtkChk.checked ? '已开启本机 RTK 输出压缩。' : '已关闭本机 RTK 输出压缩。'),
               )
               .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
           });
-          rtkLabel.append(rtkChk, el('span', undefined, '本机 RTK 命令行降噪重写（白名单只读与测试命令）'));
+          rtkLabel.append(rtkChk, el('span', undefined, '使用本机 RTK 工具进一步压缩命令输出（仅限安全的查看和测试命令）'));
           filterCard.appendChild(rtkLabel);
 
           filterCard.appendChild(
@@ -9973,14 +10165,14 @@ export function mountWorkbenchApp(
               'wb-muted',
               rtkAvailable
                 ? `● 已检测到本机 RTK (${outFilter?.rtk.version || outFilter?.rtk.binaryPath || 'rtk'})`
-                : '○ 未检测到本机 rtk 二进制（当前由内置语义折叠引擎自动兜底保护上下文）',
+                : '○ 未安装本机 RTK（不用担心，内置日志精简已自动生效）',
             ),
           );
           nextBodyTarget.appendChild(filterCard);
 
           // Session Progress & Dual-Platform Hot-Standby Handoff Card
           const handoffCard = el('div', 'wb-fleet-card');
-          handoffCard.appendChild(el('strong', undefined, '当前轮次状态与双平台热备交接'));
+          handoffCard.appendChild(el('strong', undefined, '当前进度与切换平台'));
           if (feedback) {
             handoffCard.appendChild(el('div', 'wb-muted', feedback.activityLine));
             handoffCard.appendChild(el('div', 'wb-muted', feedback.nextActionHint));
@@ -9988,7 +10180,7 @@ export function mountWorkbenchApp(
 
           const handoffActions = el('div', 'wb-composer-left');
           handoffActions.style.flexWrap = 'wrap';
-          const compactBtn = el('button', 'wb-btn wb-btn-primary', '生成 /compact 跨会话交接单');
+          const compactBtn = el('button', 'wb-btn wb-btn-primary', '整理当前进度，方便新开对话继续');
           compactBtn.type = 'button';
           compactBtn.addEventListener('click', () => {
             draftText = '/compact';
@@ -9997,16 +10189,17 @@ export function mountWorkbenchApp(
           handoffActions.appendChild(compactBtn);
 
           if (controller.failoverPlatform) {
-            const altPlatform: WebModelPlatform =
-              (cp?.platform ?? currentPlatform) === 'aistudio' ? 'gemini' : 'aistudio';
-            const altName = altPlatform === 'aistudio' ? 'Google AI Studio' : 'Gemini Web';
-            const migrateBtn = el('button', 'wb-btn', `热备接力至 ${altName} →`);
-            migrateBtn.type = 'button';
-            migrateBtn.dataset.testid = 'wb-progress-failover-btn';
-            migrateBtn.addEventListener('click', () => {
-              void handleFailoverTo(altPlatform);
-            });
-            handoffActions.appendChild(migrateBtn);
+            const curPlat = cp?.platform ?? currentPlatform ?? DEFAULT_WEB_MODEL_PLATFORM;
+            const altDesc = listPlatformDescriptors().find((d) => d.id !== curPlat) ?? null;
+            if (altDesc) {
+              const migrateBtn = el('button', 'wb-btn', `带着进度切换到 ${altDesc.displayName} →`);
+              migrateBtn.type = 'button';
+              migrateBtn.dataset.testid = 'wb-progress-failover-btn';
+              migrateBtn.addEventListener('click', () => {
+                void handleFailoverTo(altDesc.id);
+              });
+              handoffActions.appendChild(migrateBtn);
+            }
           }
 
           handoffCard.appendChild(handoffActions);
@@ -10018,20 +10211,20 @@ export function mountWorkbenchApp(
           // System Setup & Activity Audit Console Card (moved out of left sidebar footer for a cleaner workbench)
           const toolsCard = el('div', 'wb-fleet-card');
           toolsCard.dataset.testid = 'wb-system-tools-card';
-          toolsCard.appendChild(el('strong', undefined, '系统配置与活动审计'));
+          toolsCard.appendChild(el('strong', undefined, '更多设置与操作记录'));
           toolsCard.appendChild(
             el(
               'div',
               'wb-muted',
-              '管理本地 Rust Host 绑定配置、默认权限偏好，或打开全屏调用审计台查看历史日志与 Diff。',
+              '打开完整设置页管理本地助手和代码文件夹，或查看历史操作与代码修改记录。',
             ),
           );
           const toolsActions = el('div', 'wb-row');
-          const setupNavBtn = el('button', 'wb-btn', '初始化配置');
+          const setupNavBtn = el('button', 'wb-btn', '完整设置');
           setupNavBtn.type = 'button';
           setupNavBtn.dataset.testid = 'wb-btn-open-setup';
           setupNavBtn.addEventListener('click', () => void controller.openSetupPage());
-          const actNavBtn = el('button', 'wb-btn', '活动审计 ↗');
+          const actNavBtn = el('button', 'wb-btn', '操作记录 ↗');
           actNavBtn.type = 'button';
           actNavBtn.dataset.testid = 'wb-btn-open-activity';
           actNavBtn.addEventListener('click', () => void controller.openActivityPage());
@@ -10401,6 +10594,7 @@ export function mountWorkbenchApp(
         prevInPageMode = next.inPageWorkbenchMode;
       }
       state = next;
+      optimisticSends = reconcileOptimisticSends(optimisticSends, next);
       // Automatically switch right pane to Fleet Overview the first time subagents spin up!
       if (hadNoSubagents && nowHasSubagents && rightTab === 'diff' && (next.checkpoint?.modifiedFiles.length ?? 0) === 0) {
         rightTab = 'fleet';

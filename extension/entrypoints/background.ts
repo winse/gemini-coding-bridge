@@ -42,12 +42,21 @@ import {
   TabMessagingAdapter,
   waitForModelTabReady,
 } from '../src/background/tab-adapter';
-import { BackgroundActionEnv, UiActionInvocation } from '../src/background/ui-action-env';
+import {
+  BackgroundActionEnv,
+  BuildDashboardStateOptions,
+  UiActionInvocation,
+} from '../src/background/ui-action-env';
 import { handleConversationControlUiAction } from '../src/background/ui-actions-control';
 import { handleTaskLifecycleUiAction } from '../src/background/ui-actions-task';
 import { buildSessionTabWorkspaceAccessor, createTabOutboundMentionHydrator, handleTrustedComposerBridgeMessage } from '../src/background/composer-bridge';
 import { handleWorkspaceAndSystemUiAction } from '../src/background/ui-actions-workspace';
-import { isSupportedModelPageUrl } from '../src/adapter/common/supported-pages';
+import {
+  DEFAULT_WEB_MODEL_PLATFORM,
+  isSupportedPlatformUrl as isSupportedModelPageUrl,
+  listPlatformDescriptors,
+  normalizePlatformId,
+} from '../src/platform/registry';
 import {
   BridgeDashboardState,
   ContentToBackgroundMessage,
@@ -116,7 +125,11 @@ export default defineBackground({
     // IndexedDB (`gcb_agent_db_v1`) is the fast local working cache; every checkpoint is mirrored
     // to a durable per-Google-account database on the local Rust Host (`accounts/<accountKey>/`).
     const ACCOUNT_INDEX_MAP_STORAGE_KEY = 'gcb_account_index_map_v1';
-    const tabAccountCache = new Map<number, { urlIndex: number; identity: AccountIdentity }>();
+    const TAB_ACCOUNT_CACHE_TTL_MS = 60_000;
+    const tabAccountCache = new Map<
+      number,
+      { urlIndex: number; identity: AccountIdentity; cachedAtMs: number }
+    >();
     const urlIndexAccountCache = new Map<number, AccountIdentity>();
     let urlIndexMapLoaded = false;
     let urlIndexMapLoadPromise: Promise<void> | null = null;
@@ -184,6 +197,16 @@ export default defineBackground({
       const tabUrl = tabInfo?.url ?? '';
       const urlIndex = tabUrl ? accountIndexFromUrl(tabUrl) : 0;
 
+      const freshCached = tabAccountCache.get(tabId);
+      if (
+        freshCached &&
+        freshCached.urlIndex === urlIndex &&
+        freshCached.identity.source === 'dom' &&
+        Date.now() - freshCached.cachedAtMs < TAB_ACCOUNT_CACHE_TTL_MS
+      ) {
+        return freshCached.identity;
+      }
+
       const probe = async (): Promise<AccountIdentity | null> => {
         const resp = await sendTopFrameContentCmd<{
           ok: boolean;
@@ -204,8 +227,9 @@ export default defineBackground({
         }
       }
 
+      const now = Date.now();
       if (identity && identity.source === 'dom') {
-        tabAccountCache.set(tabId, { urlIndex, identity });
+        tabAccountCache.set(tabId, { urlIndex, identity, cachedAtMs: now });
         if (urlIndexAccountCache.get(urlIndex)?.accountKey !== identity.accountKey) {
           urlIndexAccountCache.set(urlIndex, identity);
           persistUrlIndexAccountCache();
@@ -220,12 +244,12 @@ export default defineBackground({
 
       const cachedByIndex = urlIndexAccountCache.get(urlIndex);
       if (cachedByIndex && cachedByIndex.source === 'dom') {
-        tabAccountCache.set(tabId, { urlIndex, identity: cachedByIndex });
+        tabAccountCache.set(tabId, { urlIndex, identity: cachedByIndex, cachedAtMs: now });
         return cachedByIndex;
       }
 
       if (identity) {
-        tabAccountCache.set(tabId, { urlIndex, identity });
+        tabAccountCache.set(tabId, { urlIndex, identity, cachedAtMs: now });
         return identity;
       }
 
@@ -235,7 +259,7 @@ export default defineBackground({
           label: buildAccountLabel(undefined, undefined, tabUrl),
           source: 'url-index',
         };
-        tabAccountCache.set(tabId, { urlIndex, identity: synth });
+        tabAccountCache.set(tabId, { urlIndex, identity: synth, cachedAtMs: now });
         return synth;
       }
 
@@ -303,8 +327,9 @@ export default defineBackground({
         }
 
         const prefs = await loadPreferences();
-        const workerPlatform: WebModelPlatform =
-          context?.platform ?? prefs.preferredPlatform ?? 'gemini';
+        const workerPlatform: WebModelPlatform = normalizePlatformId(
+          context?.platform ?? prefs.preferredPlatform ?? DEFAULT_WEB_MODEL_PLATFORM,
+        );
         const createdTab = await chrome.tabs.create({
           url: context?.resumeUrl || getPlatformNewChatUrl(workerPlatform),
           active: false,
@@ -453,6 +478,7 @@ export default defineBackground({
           mcpCatalog: catalog,
         }),
       onSlotStateChanged: (slot, cp) => {
+        upsertCachedPersistedCheckpoint(cp);
         refreshToolbarBadge();
         syncNavigationGuardForTab(slot.tabId, cp);
       },
@@ -622,11 +648,63 @@ export default defineBackground({
       { platform: WebModelPlatform; conversationKey: string }
     >();
     let cachedPersistedCheckpoints: TaskCheckpoint[] = [];
+    let cachedPersistedLoaded = false;
     let recentSessionsDirty = true;
     let lastRecentCacheSig = '';
     const cachedSidebarByTab = new Map<number, NativeSidebarConversation[]>();
     const cachedSidebarFetchedAtByTab = new Map<number, number>();
     const SIDEBAR_BROADCAST_CACHE_TTL_MS = 2500;
+    const recentTabSnapshotCache = new Map<
+      number,
+      { snapshot: ConversationSnapshot; capturedAtMs: number }
+    >();
+    const FRESH_SNAPSHOT_CACHE_TTL_MS = 1500;
+
+    function upsertCachedPersistedCheckpoint(cp: TaskCheckpoint | null | undefined): void {
+      if (!cachedPersistedLoaded || !cp || isExternalNonWorkbenchCheckpoint(cp)) {
+        return;
+      }
+      const merged = cp.mergedSessionIds?.length ? new Set(cp.mergedSessionIds) : null;
+      const next: TaskCheckpoint[] = [];
+      let replaced = false;
+      for (let i = 0; i < cachedPersistedCheckpoints.length; i += 1) {
+        const item = cachedPersistedCheckpoints[i]!;
+        if (merged?.has(item.sessionId)) continue;
+        if (item.sessionId === cp.sessionId) {
+          next.push(cp);
+          replaced = true;
+        } else {
+          next.push(item);
+        }
+      }
+      if (!replaced) {
+        next.push(cp);
+      }
+      cachedPersistedCheckpoints = next;
+    }
+
+    function buildStructuralSessionsSignature(): string {
+      const slots = sessionManager.getAllSlots();
+      if (slots.length === 0) {
+        const fb = sessionManager.getFallbackLatestCheckpoint();
+        return fb
+          ? `fb:${fb.sessionId}|${fb.binding.conversationKey}|${fb.mergedSessionIds?.length ?? 0}`
+          : 'none';
+      }
+      const parts: string[] = [];
+      for (const slot of slots) {
+        const cp = slot.runtime.getCheckpoint();
+        if (!cp) {
+          parts.push(`${slot.tabId}:empty`);
+          continue;
+        }
+        parts.push(
+          `${slot.tabId}:${cp.sessionId}|${cp.binding.conversationKey}|${cp.mergedSessionIds?.length ?? 0}`,
+        );
+      }
+      parts.sort();
+      return parts.join(';');
+    }
     const backfilledTitleCache = new Map<string, string>();
     const usageService = new GeminiUsageService({ activateTabAndWindow });
 
@@ -879,13 +957,18 @@ export default defineBackground({
       }
 
       const prefs = await loadPreferences();
-      const targetPlatform = opts?.platformOverride ?? prefs.preferredPlatform ?? 'gemini';
+      const targetPlatform = normalizePlatformId(
+        opts?.platformOverride ?? prefs.preferredPlatform ?? DEFAULT_WEB_MODEL_PLATFORM,
+      );
       const byPref = await findExistingPlatformTab(targetPlatform);
       if (byPref) return byPref;
 
       if (!opts?.platformOverride) {
-        const altPlatform: WebModelPlatform = targetPlatform === 'aistudio' ? 'gemini' : 'aistudio';
-        return findExistingPlatformTab(altPlatform);
+        for (const desc of listPlatformDescriptors()) {
+          if (desc.id === targetPlatform) continue;
+          const fallbackTab = await findExistingPlatformTab(desc.id);
+          if (fallbackTab) return fallbackTab;
+        }
       }
       return null;
     }
@@ -1037,10 +1120,11 @@ export default defineBackground({
     async function getRecentSessionsCached(
       accountKey?: string | null,
     ): Promise<SessionThreadSummary[]> {
-      const sig = sessionManager.buildLiveStateSignature();
-      if (recentSessionsDirty || sig !== lastRecentCacheSig) {
+      const sig = buildStructuralSessionsSignature();
+      if (recentSessionsDirty || !cachedPersistedLoaded || sig !== lastRecentCacheSig) {
         try {
           cachedPersistedCheckpoints = await store.listCheckpoints();
+          cachedPersistedLoaded = true;
           recentSessionsDirty = false;
           lastRecentCacheSig = sig;
         } catch {
@@ -1073,7 +1157,12 @@ export default defineBackground({
 
     async function syncTabConversationHistory(
       target: ModelTabRef | null | undefined,
-      opts: { retryIfEmpty?: boolean; ignoreSuppression?: boolean } = {},
+      opts: {
+        retryIfEmpty?: boolean;
+        ignoreSuppression?: boolean;
+        prefetchedSnapshot?: ConversationSnapshot | null;
+        waitForEmail?: boolean;
+      } = {},
     ): Promise<TaskCheckpoint | null> {
       await recoveryReady;
       const resolved = target ?? (await resolveActiveModelTabAnyPlatform());
@@ -1092,14 +1181,18 @@ export default defineBackground({
         if (latestCur && isActiveAgentState(latestCur.state)) {
           return latestCur;
         }
-        const snapResp = await sendTopFrameContentCmd<{
-          ok: boolean;
-          snapshot?: ConversationSnapshot;
-        }>(resolved.tabId, { channel: 'gcb:content-cmd', cmd: 'snapshot' }).catch(() => null);
-        if (!snapResp?.ok || !snapResp.snapshot) {
-          return slot.runtime.getCheckpoint();
+        let snap: ConversationSnapshot | null = opts.prefetchedSnapshot ?? null;
+        if (!snap) {
+          const snapResp = await sendTopFrameContentCmd<{
+            ok: boolean;
+            snapshot?: ConversationSnapshot;
+          }>(resolved.tabId, { channel: 'gcb:content-cmd', cmd: 'snapshot' }).catch(() => null);
+          if (!snapResp?.ok || !snapResp.snapshot) {
+            return slot.runtime.getCheckpoint();
+          }
+          snap = snapResp.snapshot;
         }
-        const snap = snapResp.snapshot;
+        recentTabSnapshotCache.set(resolved.tabId, { snapshot: snap, capturedAtMs: Date.now() });
         const compositeKey = `${resolved.platform}::${snap.conversationKey}`;
         if (!opts.ignoreSuppression && slot.suppressedAutoSyncKey) {
           if (slot.suppressedAutoSyncKey === compositeKey) {
@@ -1123,7 +1216,9 @@ export default defineBackground({
 
         // Hydrate this Google account's durable Host DB BEFORE checking known Workbench sessions
         // so a wiped IndexedDB is restored with full messages, modifiedFiles, and activity logs.
-        const tabAccount = await ensureAccountHydrated(resolved.tabId, { waitForEmail: true });
+        const tabAccount = await ensureAccountHydrated(resolved.tabId, {
+          waitForEmail: opts.waitForEmail ?? true,
+        });
 
         const curMatchesThisWorkbenchConv = Boolean(
           latestCur &&
@@ -1400,6 +1495,7 @@ export default defineBackground({
       }
       cachedSidebarByTab.delete(tabId);
       cachedSidebarFetchedAtByTab.delete(tabId);
+      recentTabSnapshotCache.delete(tabId);
       tabAccountCache.delete(tabId);
       externalCheckWithoutHostTabs.delete(tabId);
 
@@ -1431,6 +1527,15 @@ export default defineBackground({
     chrome.tabs.onUpdated?.addListener((updatedTabId, changeInfo) => {
       if (workerAdaptersByTabId.has(updatedTabId)) {
         return;
+      }
+      if (changeInfo.url || changeInfo.status === 'loading') {
+        recentTabSnapshotCache.delete(updatedTabId);
+        if (changeInfo.url) {
+          const prevAcct = tabAccountCache.get(updatedTabId);
+          if (prevAcct && prevAcct.urlIndex !== accountIndexFromUrl(changeInfo.url)) {
+            tabAccountCache.delete(updatedTabId);
+          }
+        }
       }
       if (changeInfo.status === 'complete') {
         const slot = sessionManager.getSlot(updatedTabId);
@@ -1535,13 +1640,15 @@ export default defineBackground({
 
     async function buildDashboardState(
       preferredTarget?: ModelTabRef | null,
-      opts?: { includeInPageMode?: boolean; allowCachedSidebar?: boolean },
+      opts?: BuildDashboardStateOptions,
     ): Promise<BridgeDashboardState> {
-      const basePreferences = await loadPreferences();
-      const target =
+      const [basePreferences, target, browserActiveTabId] = await Promise.all([
+        loadPreferences(),
         preferredTarget !== undefined
-          ? preferredTarget
-          : await resolveSenderTargetTab(undefined);
+          ? Promise.resolve(preferredTarget)
+          : resolveSenderTargetTab(undefined),
+        resolveFocusedBrowserTabId(),
+      ]);
 
       const slot = target ? sessionManager.getSlot(target.tabId) : undefined;
       let cp: TaskCheckpoint | null =
@@ -1559,7 +1666,51 @@ export default defineBackground({
       let account: AccountIdentity | null = null;
 
       if (target) {
-        account = await resolveTabAccount(target.tabId).catch(() => null);
+        const cachedSidebar = cachedSidebarByTab.get(target.tabId);
+        const cachedSidebarAt = cachedSidebarFetchedAtByTab.get(target.tabId) ?? 0;
+        const canReuseSidebar = Boolean(
+          opts?.allowCachedSidebar &&
+            cachedSidebar &&
+            Date.now() - cachedSidebarAt < SIDEBAR_BROADCAST_CACHE_TTL_MS,
+        );
+
+        const freshCachedSnap =
+          opts?.prefetchedSnapshot ??
+          (opts?.preferFreshCachedSnapshot
+            ? (() => {
+                const entry = recentTabSnapshotCache.get(target.tabId);
+                return entry && Date.now() - entry.capturedAtMs < FRESH_SNAPSHOT_CACHE_TTL_MS
+                  ? entry.snapshot
+                  : null;
+              })()
+            : null);
+
+        const [resolvedAccount, snapResult, sideResult, modeResult] = await Promise.all([
+          resolveTabAccount(target.tabId).catch(() => null),
+          freshCachedSnap
+            ? Promise.resolve<{ ok: boolean; snapshot?: ConversationSnapshot } | null>({
+                ok: true,
+                snapshot: freshCachedSnap,
+              })
+            : sendTopFrameContentCmd<{
+                ok: boolean;
+                snapshot?: ConversationSnapshot;
+              }>(target.tabId, { channel: 'gcb:content-cmd', cmd: 'snapshot' }).catch(() => null),
+          canReuseSidebar
+            ? Promise.resolve<null>(null)
+            : sendTopFrameContentCmd<{
+                ok: boolean;
+                conversations?: NativeSidebarConversation[];
+                activeTitle?: string | null;
+              }>(target.tabId, { channel: 'gcb:content-cmd', cmd: 'getSidebarConversations' }).catch(
+                () => null,
+              ),
+          opts?.includeInPageMode
+            ? readTabWorkbenchMode(target.tabId).catch(() => null)
+            : Promise.resolve<InPageWorkbenchMode | null>(null),
+        ]);
+
+        account = resolvedAccount;
         if (account && hostConnected) {
           void store.hydrateAccount({
             accountKey: account.accountKey,
@@ -1567,110 +1718,94 @@ export default defineBackground({
             source: account.source,
           });
         }
-        try {
-          const resp = await sendTopFrameContentCmd<{
-            ok: boolean;
-            snapshot?: ConversationSnapshot;
-          }>(target.tabId, { channel: 'gcb:content-cmd', cmd: 'snapshot' });
-          if (resp?.ok && resp.snapshot) {
-            liveSnapshot = resp.snapshot;
-            // If this idle tab manually opened the exact same URL actively owned by a sibling tab,
-            // mirror the live checkpoint read-through so the user sees live truth rather than blank state.
-            if (!cp && resp.snapshot.conversationKey !== 'conv:new') {
-              const activeOwner = sessionManager.findConflictingActiveSlot(
-                target.platform,
-                resp.snapshot.conversationKey,
-                target.tabId,
-              );
-              if (activeOwner) {
-                const ownerCp = activeOwner.runtime.getCheckpoint();
-                if (ownerCp && !isExternalNonWorkbenchCheckpoint(ownerCp)) {
-                  cp = ownerCp;
-                  mirroredFromSibling = true;
-                }
-              }
-            }
-            if (
-              !mirroredFromSibling &&
-              slot &&
-              cp &&
-              cp.state === 'PAUSED' &&
-              (liveSnapshot.generating ||
-                liveSnapshot.cloudToolBusy ||
-                Boolean(liveSnapshot.nativeConfirmationPending))
-            ) {
-              const syncedRunning = await slot.runtime
-                .reconcileWithLivePageSnapshot(liveSnapshot, {
-                  platform: target.platform,
-                  tabId: target.tabId,
-                  source: 'dashboard_sync',
-                })
-                .catch(() => false);
-              if (syncedRunning) {
-                recentSessionsDirty = true;
-                cp = slot.runtime.getCheckpoint();
-              }
-            }
-            activeTabGemini = {
-              tabId: target.tabId,
-              platform: target.platform,
-              conversationKey: resp.snapshot.conversationKey,
-              ...(resp.snapshot.conversationTitle
-                ? { conversationTitle: resp.snapshot.conversationTitle }
-                : {}),
-              documentId: resp.snapshot.documentId,
-              generating: resp.snapshot.generating,
-              hasDraft: resp.snapshot.draft.length > 0,
-              hasUnsentCurrentRoundDraft: Boolean(
-                cp &&
-                  !mirroredFromSibling &&
-                  !cp.pendingOutboundText &&
-                  !resp.snapshot.generating &&
-                  resp.snapshot.conversationKey === cp.binding.conversationKey &&
-                  isUnsentGcbDraftForRound(resp.snapshot.draft, {
-                    sessionId: cp.sessionId,
-                    requestId: cp.requestId,
-                    round: cp.round,
-                  }),
-              ),
-              nativeConfirmationPending: resp.snapshot.nativeConfirmationPending ?? null,
-              boundToCurrentTab: !mirroredFromSibling,
-            };
+
+        if (snapResult?.ok && snapResult.snapshot) {
+          liveSnapshot = snapResult.snapshot;
+          if (!opts?.preferFreshCachedSnapshot || !freshCachedSnap) {
+            recentTabSnapshotCache.set(target.tabId, {
+              snapshot: liveSnapshot,
+              capturedAtMs: Date.now(),
+            });
           }
-          const cachedSidebar = cachedSidebarByTab.get(target.tabId);
-          const cachedSidebarAt = cachedSidebarFetchedAtByTab.get(target.tabId) ?? 0;
-          const canReuseSidebar = Boolean(
-            opts?.allowCachedSidebar &&
-              cachedSidebar &&
-              Date.now() - cachedSidebarAt < SIDEBAR_BROADCAST_CACHE_TTL_MS,
-          );
-          if (canReuseSidebar) {
-            sidebarConversations = cachedSidebar;
-          } else {
-            const sideResp = await sendTopFrameContentCmd<{
-              ok: boolean;
-              conversations?: NativeSidebarConversation[];
-              activeTitle?: string | null;
-            }>(target.tabId, { channel: 'gcb:content-cmd', cmd: 'getSidebarConversations' }).catch(
-              () => null,
+          // If this idle tab manually opened the exact same URL actively owned by a sibling tab,
+          // mirror the live checkpoint read-through so the user sees live truth rather than blank state.
+          if (!cp && liveSnapshot.conversationKey !== 'conv:new') {
+            const activeOwner = sessionManager.findConflictingActiveSlot(
+              target.platform,
+              liveSnapshot.conversationKey,
+              target.tabId,
             );
-            if (sideResp?.ok && Array.isArray(sideResp.conversations)) {
-              sidebarConversations = sideResp.conversations;
-              cachedSidebarByTab.set(target.tabId, sideResp.conversations);
-              cachedSidebarFetchedAtByTab.set(target.tabId, Date.now());
-              if (activeTabGemini && !activeTabGemini.conversationTitle && sideResp.activeTitle) {
-                activeTabGemini.conversationTitle = sideResp.activeTitle;
+            if (activeOwner) {
+              const ownerCp = activeOwner.runtime.getCheckpoint();
+              if (ownerCp && !isExternalNonWorkbenchCheckpoint(ownerCp)) {
+                cp = ownerCp;
+                mirroredFromSibling = true;
               }
-            } else {
-              sidebarConversations = cachedSidebar;
             }
           }
-          if (opts?.includeInPageMode) {
-            const modeVal = await readTabWorkbenchMode(target.tabId);
-            if (modeVal) inPageWorkbenchMode = modeVal;
+          if (
+            !mirroredFromSibling &&
+            slot &&
+            cp &&
+            cp.state === 'PAUSED' &&
+            (liveSnapshot.generating ||
+              liveSnapshot.cloudToolBusy ||
+              Boolean(liveSnapshot.nativeConfirmationPending))
+          ) {
+            const syncedRunning = await slot.runtime
+              .reconcileWithLivePageSnapshot(liveSnapshot, {
+                platform: target.platform,
+                tabId: target.tabId,
+                source: 'dashboard_sync',
+              })
+              .catch(() => false);
+            if (syncedRunning) {
+              recentSessionsDirty = true;
+              cp = slot.runtime.getCheckpoint();
+            }
           }
-        } catch {
-          activeTabGemini = null;
+          activeTabGemini = {
+            tabId: target.tabId,
+            platform: target.platform,
+            conversationKey: liveSnapshot.conversationKey,
+            ...(liveSnapshot.conversationTitle
+              ? { conversationTitle: liveSnapshot.conversationTitle }
+              : {}),
+            documentId: liveSnapshot.documentId,
+            generating: liveSnapshot.generating,
+            hasDraft: liveSnapshot.draft.length > 0,
+            hasUnsentCurrentRoundDraft: Boolean(
+              cp &&
+                !mirroredFromSibling &&
+                !cp.pendingOutboundText &&
+                !liveSnapshot.generating &&
+                liveSnapshot.conversationKey === cp.binding.conversationKey &&
+                isUnsentGcbDraftForRound(liveSnapshot.draft, {
+                  sessionId: cp.sessionId,
+                  requestId: cp.requestId,
+                  round: cp.round,
+                }),
+            ),
+            nativeConfirmationPending: liveSnapshot.nativeConfirmationPending ?? null,
+            boundToCurrentTab: !mirroredFromSibling,
+          };
+        }
+
+        if (canReuseSidebar) {
+          sidebarConversations = cachedSidebar;
+        } else if (sideResult?.ok && Array.isArray(sideResult.conversations)) {
+          sidebarConversations = sideResult.conversations;
+          cachedSidebarByTab.set(target.tabId, sideResult.conversations);
+          cachedSidebarFetchedAtByTab.set(target.tabId, Date.now());
+          if (activeTabGemini && !activeTabGemini.conversationTitle && sideResult.activeTitle) {
+            activeTabGemini.conversationTitle = sideResult.activeTitle;
+          }
+        } else {
+          sidebarConversations = cachedSidebar;
+        }
+
+        if (opts?.includeInPageMode && modeResult) {
+          inPageWorkbenchMode = modeResult;
         }
       }
 
@@ -1719,7 +1854,6 @@ export default defineBackground({
           : {}),
       };
 
-      const browserActiveTabId = await resolveFocusedBrowserTabId();
       const recentSessions = await getRecentSessionsCached(account?.accountKey);
       const seenLiveSessionIds = new Set<string>();
       const activeTasks = [
@@ -1822,9 +1956,14 @@ export default defineBackground({
           const cacheKey = `${target ? target.tabId : 'none'}:${includeInPageMode ? '1' : '0'}`;
           let stateToSend = stateCache.get(cacheKey);
           if (!stateToSend) {
+            const targetCp = target ? sessionManager.getSlot(target.tabId)?.runtime.getCheckpoint() : null;
+            const isSendingNow = Boolean(
+              targetCp && targetCp.state === 'SEND_RESULT' && targetCp.sendingOutbound,
+            );
             stateToSend = await buildDashboardState(target, {
               includeInPageMode,
               allowCachedSidebar: true,
+              preferFreshCachedSnapshot: isSendingNow,
             });
             stateCache.set(cacheKey, stateToSend);
           }
@@ -2008,7 +2147,7 @@ export default defineBackground({
             let account: AccountIdentity | null = null;
             if (msg.accountIdentity?.accountKey && msg.accountIdentity.source === 'dom') {
               account = msg.accountIdentity;
-              tabAccountCache.set(tabId, { urlIndex, identity: account });
+              tabAccountCache.set(tabId, { urlIndex, identity: account, cachedAtMs: Date.now() });
               if (urlIndexAccountCache.get(urlIndex)?.accountKey !== account.accountKey) {
                 urlIndexAccountCache.set(urlIndex, account);
                 persistUrlIndexAccountCache();
@@ -2025,7 +2164,11 @@ export default defineBackground({
                 const cachedByIndex = urlIndexAccountCache.get(urlIndex);
                 if (cachedByIndex && cachedByIndex.source === 'dom') {
                   account = cachedByIndex;
-                  tabAccountCache.set(tabId, { urlIndex, identity: cachedByIndex });
+                  tabAccountCache.set(tabId, {
+                    urlIndex,
+                    identity: cachedByIndex,
+                    cachedAtMs: Date.now(),
+                  });
                 } else if (msg.accountIdentity?.accountKey) {
                   account = msg.accountIdentity;
                 }
@@ -2164,12 +2307,13 @@ export default defineBackground({
 
         const stateFor = async (
           explicitTarget?: ModelTabRef | null,
+          opts?: Omit<BuildDashboardStateOptions, 'includeInPageMode'>,
         ): Promise<BridgeDashboardState> => {
           const target =
             explicitTarget !== undefined
               ? explicitTarget
               : await resolveSenderTargetTab(sender, msg.targetTabId);
-          return buildDashboardState(target, { includeInPageMode: isEmbedded });
+          return buildDashboardState(target, { includeInPageMode: isEmbedded, ...opts });
         };
 
         const actionEnv: BackgroundActionEnv = {
@@ -2270,6 +2414,7 @@ export default defineBackground({
           refreshHostConnection,
           buildDashboardState,
           broadcastDashboardState,
+          upsertCachedCheckpoint: upsertCachedPersistedCheckpoint,
           invalidateSidebarCache(tabId?: number) {
             if (typeof tabId === 'number') {
               cachedSidebarByTab.delete(tabId);

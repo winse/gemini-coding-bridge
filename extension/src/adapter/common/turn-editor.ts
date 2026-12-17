@@ -1,6 +1,6 @@
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { ComposerImageAttachment } from '../../runtime-messages';
-import { classifyDomUserTurn } from '../../storage/history-sync';
+import { classifyDomUserTurn } from './dom-turn-classifier';
 import { getPlatformDescriptor, WebModelPlatform } from '../../platform/registry';
 import { getPlatformDomDriver } from '../registry';
 import { extractAssistantText, extractUserTurnBlockText } from './display';

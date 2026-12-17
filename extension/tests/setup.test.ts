@@ -240,17 +240,17 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     expect(keepAliveCard).not.toBeNull();
     expect(keepAliveCard!.textContent).toContain('chrome://settings/performance');
     expect(keepAliveCard!.textContent).toContain('edge://settings/system');
-    expect(keepAliveCard!.textContent).toContain('Window Occlusion');
+    expect(keepAliveCard!.textContent).toContain('独立小窗口');
     root.querySelector<HTMLButtonElement>('[data-testid="btn-open-compact-gemini-window"]')!.click();
     await vi.waitFor(() => {
       expect(compactWindowUrl).toBe('https://gemini.google.com/app');
     });
     expect(root.textContent).toContain('gcb-setup.exe');
-    expect(root.textContent).toContain('第一次会话（Round 1）启动内容');
+    expect(root.textContent).toContain('新对话默认带上的信息与使用习惯');
 
     expect(root.textContent).toContain('✓ 1. 复制扩展 ID');
-    expect(root.textContent).toContain('○ 2. gcb-setup.exe 绑定握手');
-    expect(root.textContent).toContain('○ 3. 项目已授权');
+    expect(root.textContent).toContain('○ 2. 连接本地助手');
+    expect(root.textContent).toContain('○ 3. 授权代码目录');
 
     root.querySelector<HTMLButtonElement>('[data-testid="mode-option-agent"]')!.click();
     expect(root.querySelector('[data-testid="input-agent-commands"]')).not.toBeNull();
@@ -261,9 +261,8 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     expect(
       root.querySelector<HTMLButtonElement>('[data-testid="btn-setup-pick-workspace"]')!.disabled,
     ).toBe(true);
-    expect(
-      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.disabled,
-    ).toBe(true);
+    expect(root.querySelector('[data-testid="btn-save-preferences"]')).toBeNull();
+    expect(root.querySelector('[data-testid="btn-save-dock-prefs"]')).toBeNull();
     expect(
       root.querySelector<HTMLButtonElement>('[data-testid="btn-save-and-open-gemini"]')!.disabled,
     ).toBe(true);
@@ -271,13 +270,13 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     // Complete Host handshake
     root.querySelector<HTMLButtonElement>('[data-testid="btn-verify-handshake"]')!.click();
     await vi.waitFor(() => {
-      expect(root.textContent).toContain('✓ 2. gcb-setup.exe 绑定握手');
-      expect(root.textContent).toContain('✓ 3. 项目已授权');
+      expect(root.textContent).toContain('✓ 2. 连接本地助手');
+      expect(root.textContent).toContain('✓ 3. 授权代码目录');
       expect(root.textContent).toContain('order-service');
-      expect(root.textContent).toContain('子目录自动收窄 ✓');
+      expect(root.textContent).toContain('子项目自动隔离 ✓');
     });
 
-    // Toggle Round-1 Git status and persistent Rule 3.1 off and save preferences
+    // Toggle Round-1 Git status and persistent Rule 3.1 off -> auto-saves immediately with top-right toast
     const gitBootstrapChk = root.querySelector<HTMLInputElement>(
       '[data-testid="check-bootstrap-git"]',
     )!;
@@ -290,7 +289,6 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     expect(lessonRuleChk.checked).toBe(true);
     lessonRuleChk.click();
 
-    root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.click();
     await vi.waitFor(() => {
       expect(savedPatch).toMatchObject({
         mode: 'agent',
@@ -302,14 +300,14 @@ describe('Organized 4-Section Setup Control Center UI', () => {
         bootstrapIncludeLessonDisciplineRule: false,
         bootstrapIncludeMcpTools: true,
       });
-      expect(root.textContent).toContain('已保存首轮注入与默认策略');
+      expect(root.querySelector('[data-testid="setup-toast"]')?.textContent).toContain('已自动保存');
     });
 
     // Toggle workspace subdirectory narrowing directly from Setup UI
     root.querySelector<HTMLButtonElement>('[data-testid="btn-toggle-subdir-ws_demo"]')!.click();
     await vi.waitFor(() => {
       expect(toggledSubdirArgs).toEqual(['ws_demo', false]);
-      expect(root.textContent).toContain('仅精确根目录');
+      expect(root.textContent).toContain('仅限该目录本身');
     });
 
     // Configure Multi-Account Chrome User Data Dir & 1-click install Dock agents
@@ -399,7 +397,7 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     expect(
       root.querySelector<HTMLButtonElement>('[data-testid="btn-verify-handshake"]')!.disabled,
     ).toBe(true);
-    expect(root.querySelector('[data-testid="step-gate-hint"]')!.textContent).toContain('扩展 ID 格式无效');
+    expect(root.querySelector('[data-testid="step-gate-hint"]')!.textContent).toContain('扩展 ID 异常');
 
     mountSetupPageApp(root, {
       detectedExtensionId: VALID_EXT_ID,
@@ -412,17 +410,17 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     const btn = (id: string) => root.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
     btn('btn-verify-handshake').click();
     await vi.waitFor(() => {
-      expect(root.textContent).toContain('✓ 2. gcb-setup.exe 绑定握手');
+      expect(root.textContent).toContain('✓ 2. 连接本地助手');
     });
     expect(btn('btn-setup-pick-workspace').disabled).toBe(false);
-    expect(btn('btn-save-preferences').disabled).toBe(true);
+    expect(btn('btn-save-and-open-gemini').disabled).toBe(true);
 
     btn('btn-setup-pick-workspace').click();
     await vi.waitFor(() => {
       expect(pickWorkspace).toHaveBeenCalledTimes(1);
-      expect(btn('btn-save-preferences').disabled).toBe(false);
+      expect(btn('btn-save-and-open-gemini').disabled).toBe(false);
     });
-    expect(root.textContent).toContain('✓ 3. 项目已授权');
+    expect(root.textContent).toContain('✓ 3. 授权代码目录');
 
     root.remove();
   });
@@ -466,7 +464,7 @@ describe('SidePanel Settings Management Panel (Migrated Metadata)', () => {
     expect(panel).not.toBeNull();
     expect(panel.querySelector('[data-testid="settings-extension-id"]')!.textContent).toBe(VALID_EXT_ID);
     expect(panel.querySelector('[data-testid="settings-host-meta"]')!.textContent).toContain('v0.2.2');
-    expect(panel.querySelector('[data-testid="settings-host-meta"]')!.textContent).toContain('GCB/1');
+    expect(panel.querySelector('[data-testid="settings-host-meta"]')!.textContent).toContain('已连接');
     expect(panel.querySelector('[data-testid="settings-workspace-item"]')!.textContent).toContain('order-service');
 
     panel.querySelector<HTMLButtonElement>('[data-testid="btn-settings-check-host"]')!.click();

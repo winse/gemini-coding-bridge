@@ -1,31 +1,11 @@
 import { WebModelPlatform } from '../../platform/registry';
 import { ModelPickerSnapshot } from '../../runtime-messages';
 import { PersistedModelSelection } from '../../storage/preferences';
-import {
-  doesModelLabelMatchSelection,
-  extractModelShortNameFromOption,
-  formatModelDisplayLabel,
-  isAutoModelLabel,
-  matchesCurrentSubOptionLabel,
-  normalizeModelPickerHierarchy,
-  resolveModelDisplayLabel,
-  splitModelDisplayLabel,
-} from '../gemini/model-picker';
 import { getPlatformDomDriver } from '../registry';
 
+export * from './model-picker-labels';
 export * from './model-picker-shared';
 export { readAIStudioRunSettingsModelSnapshot } from '../aistudio/model-picker';
-export {
-  doesModelLabelMatchSelection,
-  extractModelShortNameFromOption,
-  formatModelDisplayLabel,
-  isAutoModelLabel,
-  matchesCurrentSubOptionLabel,
-  normalizeModelPickerHierarchy,
-  resolveModelDisplayLabel,
-  splitModelDisplayLabel,
-};
-export type { ModelDisplayLabelParts } from '../gemini/model-picker';
 
 export function findModelPickerTrigger(
   doc: Document,

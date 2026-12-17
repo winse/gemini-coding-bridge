@@ -1,4 +1,4 @@
-import { formatModelDisplayLabel, resolveModelDisplayLabel } from '../adapter/common/model-picker';
+import { formatModelDisplayLabel, resolveModelDisplayLabel } from '../adapter/common/model-picker-labels';
 import { resolveCheckpointStartedAtMs } from '../storage/history-sync';
 import { ChatMessage, TaskCheckpoint } from '../storage/indexeddb';
 import { PersistedModelSelection } from '../storage/preferences';

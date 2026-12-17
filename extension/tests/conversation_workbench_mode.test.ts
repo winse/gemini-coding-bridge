@@ -663,11 +663,11 @@ describe('per-conversation & shared workbench state (full / split / hidden)', ()
       expect(sharedOpt).not.toBeNull();
       sharedOpt.click();
 
-      root.querySelector<HTMLButtonElement>('[data-testid="btn-save-preferences"]')!.click();
       await vi.waitFor(() => {
         expect(savePreferences).toHaveBeenCalledWith(
           expect.objectContaining({ workbenchModeScope: 'shared' }),
         );
+        expect(root.querySelector('[data-testid="setup-toast"]')?.textContent).toContain('已自动保存');
       });
     });
 

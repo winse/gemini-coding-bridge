@@ -1,6 +1,6 @@
 # GCB Dock（`gcb-dock`）外部 Agent 协同与反向调度使用指南
 
-`gcb-dock` 将浏览器中已登录的 **Gemini 网页版（`gemini.google.com`）** 与 **Google AI Studio（`aistudio.google.com`）** 封装为标准的本地 MCP 子代理服务，供 **Antigravity、Cursor、Codex CLI、Claude Code** 等主力 IDE / CLI Agent 随时派发独立开发、补测、架构审查或联网调研任务。
+`gcb-dock` 将浏览器中已登录的 **Gemini 网页版（`gemini.google.com`）**、**Google AI Studio（`aistudio.google.com`）** 以及（在编译 `chatgpt` / `all` 扩展模式时）**ChatGPT 网页版（`chatgpt.com`）** 封装为标准的本地 MCP 子代理服务，供 **Antigravity、Cursor、Codex CLI、Claude Code** 等主力 IDE / CLI Agent 随时派发独立开发、补测、架构审查或联网调研任务。
 
 相比纯 API 子代理或单平台脚本，`gcb-dock` 直接复用现有网页端会员/免费额度，具备**浏览器离线自动唤醒、多账号 Chrome 数据目录隔离、未授权目录按需弹窗加入、会话级路径强锁死、可选 Git Worktree 零冲突并发，以及工作台可视化旁观与人工一键接管**的完整工程闭环。
 
@@ -65,7 +65,7 @@ gcb-setup install-agent all \
 | `GCB_CHROME_USER_DATA_DIR`（兼容 `GCB_CHROME_DATA_DIR`） | `--chrome-user-data-dir <dir>` | 系统默认 Chrome 配置 | 指定独立的 Chrome `--user-data-dir`，适合多账号并行或专用自动化实例 |
 | `GCB_CHROME_PROFILE_DIRECTORY`（兼容 `GCB_CHROME_PROFILE`） | `--chrome-profile <name>` | 当前上次活动 Profile | 指定同一数据目录下的子账号目录（如 `Default`、`Profile 1`、`Profile 2`） |
 | `GCB_CHROME_BIN` | `--chrome-bin <path>` | 自动探测 Chrome / Chromium / Edge | 显式指定浏览器可执行文件路径（适合便携版 Chrome 或 Canary） |
-| `GCB_CHROME_URL` | `--chrome-url <url>` | `https://gemini.google.com/app`（或 AI Studio） | 自定义自动唤醒时打开的初始页面（例如 `https://gemini.google.com/u/1/app`） |
+| `GCB_CHROME_URL` | `--chrome-url <url>` | 按目标自动匹配（`gemini.google.com/app`、`aistudio.google.com/prompts/new_chat` 或 `chatgpt.com/`） | 自定义自动唤醒时打开的初始页面（例如 `https://gemini.google.com/u/1/app`） |
 | `GCB_AUTO_LAUNCH_TIMEOUT_SEC` | `--auto-launch-timeout-sec <sec>` | `25`（范围 `1..=120`） | 自动拉起浏览器后等待扩展与 Loopback 端口上线的超时秒数 |
 | `GCB_AUTO_LAUNCH_BROWSER` | `--no-auto-launch` | `1`（默认开启） | 设为 `0` / `false` 可关闭自动拉起浏览器（离线时直接返回 `GCB_BROWSER_OFFLINE`） |
 | `GCB_AUTO_PROMPT_AUTHORIZE` | — | `1`（默认开启） | 设为 `0` / `false` 可关闭未授权目录弹窗（未授权时直接返回 `WORKSPACE_NOT_AUTHORIZED`） |
@@ -96,12 +96,12 @@ gcb-setup install-agent all \
 
 ### 方法一：Google Chrome 浏览器
 1. **打开性能设置**：地址栏输入 `chrome://settings/performance` 并回车（或右上角 `⋮ -> 设置 -> 性能`）。
-2. **加入常驻活跃白名单**：在「常规 -> **始终让这些网站保持活跃状态**」点击 **添加**，手动添加 `gemini.google.com`（若同时使用 AI Studio 可一并添加 `aistudio.google.com`）。
+2. **加入常驻活跃白名单**：在「常规 -> **始终让这些网站保持活跃状态**」点击 **添加**，按所用编译模式添加对应站点（`gemini.google.com`、`aistudio.google.com`、`chatgpt.com`）。
 3. **关闭节能模式**：向下滚到「电源」区块，关闭 **节能模式（Energy Saver）**（尤其笔记本未插电时会强行限频后台网页 CPU）。
 
 ### 方法二：Microsoft Edge 浏览器
 1. **进入系统和性能**：地址栏输入 `edge://settings/system` 并回车（或右上角 `⋯ -> 设置 -> 系统和性能 -> 优化性能`）。
-2. **排除睡眠标签页**：在「睡眠标签页 -> **从不将这些网站置于睡眠状态**」点击 **添加**，输入 `gemini.google.com`（与 `aistudio.google.com`）保存。
+2. **排除睡眠标签页**：在「睡眠标签页 -> **从不将这些网站置于睡眠状态**」点击 **添加**，按所用编译模式添加 `gemini.google.com`、`aistudio.google.com` 或 `chatgpt.com` 保存。
 3. **关闭效率模式**：将页面上方的 **效率模式（Efficiency Mode）** 关闭（右上角绿色叶子图标消失）。
 
 ### 额外实用技巧：独立小窗口防系统遮挡（Window Occlusion）
@@ -149,7 +149,7 @@ gcb-setup install-agent all \
 | :--- | :--- | :--- | :--- | :--- |
 | `brief_text` | `string` | 是 | — | Markdown 格式完整任务书（目标、涉及文件、约束、验收测试命令；模板参考 [`brief-template.md`](./examples/brief-template.md)） |
 | `workspace_dir` | `string` | 强烈建议 | 自动按 MCP `roots/list` 或有效 `cwd` 推断 | 目标项目绝对路径（别名兼容 `dir` / `cwd`）；严禁传 `$HOME` / `/` / `C:\` 等退化根目录 |
-| `target` | `string` | 否 | `"auto"` | 目标网页模型平台：`"gemini-web"` \| `"aistudio"` \| `"auto"` |
+| `target` | `string` | 否 | `"auto"` | 目标网页模型平台：`"gemini-web"` \| `"aistudio"` \| `"chatgpt"` \| `"auto"`（`"chatgpt"` 需安装 `chatgpt` 或 `all` 编译模式的扩展） |
 | `model` | `string` | 否 | 页面当前模型 | 期望在目标网页切换的模型名称（如 `"Gemini 2.5 Pro"`） |
 | `mode` | `string` | 否 | `"edit"` | 权限档位：`"read_only"`（仅检索阅读）或 `"edit"`（允许改文件与跑验证命令） |
 | `use_worktree` | `boolean` | 否 | `false` | 设为 `true` 时自动创建独立 Git Worktree，子代理在隔离副本中改码跑测，绝不触碰主工作树或抢占文件锁 |
@@ -183,7 +183,7 @@ gcb-setup install-agent all \
 3. **工作台实时旁观、一键中止与人工接管**：
    - 所有外部派发的后台任务均不会抢占你当前正在聊的前台 Gemini / AI Studio 标签页。
    - 打开任意 GCB 工作台，左侧会话栏与任务列表会实时显示带有来源徽章（如 `Cursor`、`Antigravity`、`Codex`、`Claude Code`）的外部任务进度；遇到需要人工确认的命令锁或想手动介入微调时，点击 **接管** 即可立即暂停自动循环并跳转到对应后台标签页。
-   - 在工作台 **设置 -> 外部 Agent 协同（GCB Dock）** 中，可随时开关外部调度、调整默认平台（Gemini Web / AI Studio）、设置最大并发后台标签页数或切换安全编辑自动放行策略。
+   - 在工作台 **设置 -> 外部 Agent 协同（GCB Dock）** 中，可随时开关外部调度、调整默认平台（随当前扩展编译模式展示可用平台）、设置最大并发后台标签页数或切换安全编辑自动放行策略。
 
 ## 6. 诊断与常用 CLI 命令（无头 / 批量环境）
 

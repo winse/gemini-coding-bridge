@@ -26,19 +26,19 @@ export const APPROVAL_POLICY_OPTIONS: readonly ApprovalPolicyOptionMeta[] = [
     id: 'ask',
     label: '每次询问',
     shortLabel: '每次询问',
-    description: '按权限模式对受控编辑、命令与外部 MCP 请求审批',
+    description: '修改代码、运行命令或调用外部工具前，都会先弹窗请你确认',
   },
   {
     id: 'smart',
     label: '智能放行',
     shortLabel: '智能放行',
-    description: '自动放行常规操作，仅对检测到潜在风险的操作请求审批',
+    description: '常规修改和普通命令自动同意，检测到删除、联网等高风险操作时再弹窗确认',
   },
   {
     id: 'full_access',
     label: 'Full access',
     shortLabel: 'Full access',
-    description: '自动放行工作区内所有编辑、命令与 MCP 工具（仍保留敏感文件保护与审计日志）',
+    description: '授权文件夹内的修改和命令全部自动同意（仍会自动保护密码/私钥等敏感文件并保留记录）',
     danger: true,
   },
 ];

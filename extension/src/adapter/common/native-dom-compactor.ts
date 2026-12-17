@@ -1,4 +1,4 @@
-import { classifyDomUserTurn } from '../../storage/history-sync';
+import { classifyDomUserTurn } from './dom-turn-classifier';
 import {
   extractUserText,
   extractUserTurnBlockText,
@@ -510,7 +510,7 @@ function findAssistantGcbBlockContainers(
       return;
     }
     const rawContainer =
-      blockEl.closest<HTMLElement>('code-block, ms-code-block') ??
+      blockEl.closest<HTMLElement>('code-block, ms-code-block, [data-code-block="true"]') ??
       blockEl.closest<HTMLElement>('pre') ??
       blockEl;
     if (!rawContainer || rawContainer === assistantEl || !assistantEl.contains(rawContainer)) {
@@ -533,7 +533,7 @@ function findAssistantGcbBlockContainers(
   if (results.length === 0) {
     const genericBlocks = Array.from(
       assistantEl.querySelectorAll<HTMLElement>(
-        'pre code, code-block pre, code-block code, ms-code-block pre, ms-code-block code, pre',
+        'pre code, code-block pre, code-block code, ms-code-block pre, ms-code-block code, [data-code-block="true"] code, [data-code-block-source="true"] code, pre',
       ),
     );
     for (const block of genericBlocks) {
@@ -851,6 +851,16 @@ export function clearNativePageCompaction(doc: Document): void {
   for (const node of Array.from(doc.querySelectorAll('[data-gcb-pill-layout]'))) {
     node.removeAttribute('data-gcb-pill-layout');
   }
+  doc.getElementById(COMPACTOR_STYLE_ID)?.remove();
+}
+
+function hasResidualCompactionArtifacts(doc: Document): boolean {
+  return Boolean(
+    doc.getElementById(COMPACTOR_STYLE_ID) ||
+      doc.querySelector(
+        `[${COMPACTOR_PILL_ATTR}="true"], .${COMPACTOR_COLLAPSED_CLASS}, .${COMPACTOR_OFFSCREEN_CLASS}, [data-gcb-compacted]`,
+      ),
+  );
 }
 
 export function mountNativeDomCompactor(
@@ -860,9 +870,22 @@ export function mountNativeDomCompactor(
   const throttleMs = Math.max(50, options.throttleMs ?? 150);
   let enabled = options.enabled !== false;
   let disposed = false;
+  let workbenchOccluded = false;
   let ownsOccludedAttr = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let observer: MutationObserver | null = null;
+
+  const syncWorkbenchOccludedAttr = () => {
+    if (disposed) return;
+    if (workbenchOccluded && enabled) {
+      ensureCompactorStyle(doc);
+      doc.documentElement?.setAttribute(WORKBENCH_OCCLUDED_ATTR, 'true');
+      ownsOccludedAttr = true;
+    } else if (ownsOccludedAttr) {
+      doc.documentElement?.removeAttribute(WORKBENCH_OCCLUDED_ATTR);
+      ownsOccludedAttr = false;
+    }
+  };
 
   const runScan = (): NativeDomCompactorStats => {
     if (disposed || !enabled) {
@@ -935,7 +958,15 @@ export function mountNativeDomCompactor(
     scan: runScan,
     setEnabled(next: boolean) {
       const normalized = Boolean(next);
-      if (enabled === normalized) return;
+      if (enabled === normalized) {
+        if (!normalized && !disposed) {
+          if (hasResidualCompactionArtifacts(doc)) {
+            clearNativePageCompaction(doc);
+          }
+          syncWorkbenchOccludedAttr();
+        }
+        return;
+      }
       enabled = normalized;
       if (timer !== null) {
         clearTimeout(timer);
@@ -945,25 +976,20 @@ export function mountNativeDomCompactor(
         ensureCompactorStyle(doc);
         runScan();
         startObserver();
+        syncWorkbenchOccludedAttr();
       } else {
         observer?.disconnect();
         observer = null;
         clearNativePageCompaction(doc);
+        syncWorkbenchOccludedAttr();
       }
     },
     isEnabled() {
       return enabled;
     },
     setWorkbenchOccluded(occluded: boolean) {
-      if (disposed) return;
-      if (occluded && enabled) {
-        ensureCompactorStyle(doc);
-        doc.documentElement?.setAttribute(WORKBENCH_OCCLUDED_ATTR, 'true');
-        ownsOccludedAttr = true;
-      } else {
-        doc.documentElement?.removeAttribute(WORKBENCH_OCCLUDED_ATTR);
-        ownsOccludedAttr = false;
-      }
+      workbenchOccluded = Boolean(occluded);
+      syncWorkbenchOccludedAttr();
     },
     dispose(disposeOptions?: { preserveDom?: boolean }) {
       disposed = true;

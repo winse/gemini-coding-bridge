@@ -1,40 +1,31 @@
 import {
-  LOADED_PLUGINS_STORAGE_KEY,
-  parseValidPluginSpecs,
-  RESERVED_BUILTIN_PLATFORM_IDS,
-  WebPlatformPluginSpec,
-} from '../plugin/schema';
+  BuildPlatformFlavor,
+  COMPILE_BUILD_FLAVOR,
+  COMPILE_ENABLE_CHATGPT,
+  COMPILE_ENABLE_GOOGLE,
+  CompiledPlatformId,
+  getActiveBuildFlavorSpec,
+} from './build-config';
 
 export const MAX_TURN_PAYLOAD_BYTES_DEFAULT = 160 * 1024; // 160 KiB standard web chat single-turn hard budget
 export const MAX_TURN_PAYLOAD_BYTES_LONG_CONTEXT = 320 * 1024; // 320 KiB AI Studio single-turn hard budget
 export const SOFT_TURN_PAYLOAD_BYTES_DEFAULT = 64 * 1024; // 64 KiB routine-turn soft budget
 export const SOFT_TURN_PAYLOAD_BYTES_LONG_CONTEXT = 128 * 1024; // 128 KiB AI Studio routine-turn soft budget
 
-/**
- * Built-in first-class platforms shipped in core (`gemini` & `aistudio` ONLY).
- * Additional platforms (such as `chatgpt`) are loaded dynamically as Lite Plugins.
- */
-export const BUILTIN_PLATFORM_IDS = ['gemini', 'aistudio'] as const;
-
-export type BuiltinWebModelPlatform = (typeof BUILTIN_PLATFORM_IDS)[number];
+export type { BuildPlatformFlavor, CompiledPlatformId };
 
 /**
- * Open platform identifier union preserving strict autocomplete for built-ins (`'gemini' | 'aistudio'`)
- * while allowing dynamically loaded plugin IDs (such as `'chatgpt'`).
+ * All known compile-time web model platforms.
+ * Individual builds enable a strict subset according to `GCB_PLATFORMS` (`google` | `chatgpt` | `all`).
  */
-export type WebModelPlatform = BuiltinWebModelPlatform | (string & {});
+export const ALL_SUPPORTED_PLATFORM_IDS = ['gemini', 'aistudio', 'chatgpt'] as const;
 
-export const DEFAULT_WEB_MODEL_PLATFORM: BuiltinWebModelPlatform = 'gemini';
+export type WebModelPlatform = CompiledPlatformId | (string & {});
 
-/**
- * Explicit HTTPS origins pre-declared in MV3 `optional_host_permissions` (never `<all_urls>`)
- * so users can activate official/custom plugins on demand without install-time permission creep.
- */
-export const OPTIONAL_PLUGIN_MATCH_PATTERNS = [
-  'https://chatgpt.com/*',
-  'https://claude.ai/*',
-  'https://chat.deepseek.com/*',
-] as const;
+export const ACTIVE_BUILD_FLAVOR: BuildPlatformFlavor = COMPILE_BUILD_FLAVOR;
+
+export const DEFAULT_WEB_MODEL_PLATFORM: CompiledPlatformId =
+  getActiveBuildFlavorSpec().defaultPlatform;
 
 export interface PlatformCapabilities {
   /** True when GCB can programmatically inspect & switch models on the web page. */
@@ -52,9 +43,7 @@ export interface PlatformCapabilities {
 }
 
 export interface PlatformDescriptor {
-  readonly id: WebModelPlatform;
-  readonly isPlugin: boolean;
-  readonly pluginSpec?: WebPlatformPluginSpec;
+  readonly id: CompiledPlatformId;
   readonly displayName: string;
   readonly shortLabel: string;
   readonly statusLabel: string;
@@ -91,6 +80,16 @@ export function normalizeGoogleAccountPathname(pathname: string): string {
 export function normalizeStandardPathname(pathname: string): string {
   const cleaned = (pathname || '/').replace(/\/+$/, '');
   return cleaned || '/';
+}
+
+const CHATGPT_LOCALE_PREFIX_RE = /^\/[a-z]{2}(?:-[A-Za-z]{2,4}){0,2}(?=\/|$)/;
+
+/**
+ * Strips optional locale prefix (`/zh-CN`, `/zh-Hans-CN`, etc.) and trailing slashes on ChatGPT.
+ */
+export function normalizeChatGptRegistryPathname(pathname: string): string {
+  const cleaned = (pathname || '/').replace(/\/+$/, '') || '/';
+  return cleaned.replace(CHATGPT_LOCALE_PREFIX_RE, '') || '/';
 }
 
 export function isSupportedGeminiChatPathname(pathname: string): boolean {
@@ -194,10 +193,40 @@ export function deriveAIStudioConversationKey(pathname: string, search = ''): st
   return 'conv:new';
 }
 
-const BUILTIN_DESCRIPTOR_TABLE: Record<BuiltinWebModelPlatform, PlatformDescriptor> = {
-  gemini: {
+// ChatGPT 2026 (`codex-web`) briefly transitions a newly created thread from `/` to an optimistic
+// local route such as `/c/local-chatgpt%3A<uuid>` (or decoded `/c/local-chatgpt:<uuid>`) for 1-5s
+// before the server replaces it with the permanent `/c/<uuid>` route.
+// It MUST remain a supported chat pathname (so the in-page Workbench never hides/flickers mid-send),
+// while still deriving `conv:new` until the permanent server UUID lands.
+const CHATGPT_OPTIMISTIC_LOCAL_THREAD_PATH_RE =
+  /^(?:\/g\/(?!create(?:\/|$))[A-Za-z0-9_-]+)?\/c\/local(?:-[A-Za-z0-9_]+)?(?:%3A|:)[A-Za-z0-9_-]+$/i;
+
+export function isSupportedChatGptRegistryPathname(pathname: string): boolean {
+  const norm = normalizeChatGptRegistryPathname(pathname);
+  if (norm === '/') return true;
+  if (/^\/c\/[A-Za-z0-9_-]+$/i.test(norm)) return true;
+  if (CHATGPT_OPTIMISTIC_LOCAL_THREAD_PATH_RE.test(norm)) return true;
+  if (/^\/g\/(?!create(?:\/|$))[A-Za-z0-9_-]+(?:\/project|\/c\/[A-Za-z0-9_-]+)?$/i.test(norm)) {
+    return true;
+  }
+  return false;
+}
+
+export function deriveChatGptRegistryConversationKey(pathname: string): string {
+  const norm = normalizeChatGptRegistryPathname(pathname);
+  if (CHATGPT_OPTIMISTIC_LOCAL_THREAD_PATH_RE.test(norm)) {
+    return 'conv:new';
+  }
+  const match = norm.match(/^(?:\/g\/[A-Za-z0-9_-]+)?\/c\/([A-Za-z0-9_-]+)$/i);
+  if (match?.[1]) {
+    return `chatgpt:c:${match[1]}`;
+  }
+  return 'conv:new';
+}
+
+function createGeminiDescriptor(): PlatformDescriptor {
+  return {
     id: 'gemini',
-    isPlugin: false,
     displayName: 'Gemini Web',
     shortLabel: 'Gemini',
     statusLabel: 'Gemini',
@@ -239,11 +268,12 @@ const BUILTIN_DESCRIPTOR_TABLE: Record<BuiltinWebModelPlatform, PlatformDescript
     },
     fallbackAccountKey: (idx) => `google-u${idx}`,
     fallbackAccountLabel: (idx) => `Google 账号 #${idx}（未识别邮箱）`,
-  },
+  };
+}
 
-  aistudio: {
+function createAIStudioDescriptor(): PlatformDescriptor {
+  return {
     id: 'aistudio',
-    isPlugin: false,
     displayName: 'Google AI Studio',
     shortLabel: 'AI Studio',
     statusLabel: 'Google AI Studio',
@@ -286,226 +316,87 @@ const BUILTIN_DESCRIPTOR_TABLE: Record<BuiltinWebModelPlatform, PlatformDescript
     },
     fallbackAccountKey: (idx) => `google-u${idx}`,
     fallbackAccountLabel: (idx) => `Google 账号 #${idx}（未识别邮箱）`,
-  },
-};
-
-export function createDescriptorFromPluginSpec(spec: WebPlatformPluginSpec): PlatformDescriptor {
-  const allowedRegexes = spec.allowedPathPatterns.map((p) => new RegExp(p, 'i'));
-  const convKeyRe = new RegExp(spec.conversationKeyRegex, 'i');
-  const titleSuffixRe = spec.documentTitleSuffixRegex
-    ? new RegExp(spec.documentTitleSuffixRegex, 'i')
-    : new RegExp(`\\s*[-–—|·]\\s*${spec.shortLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
-  const hasModelPicker = (spec.dom.modelTriggerSelectors?.length ?? 0) > 0;
-  const originClean = spec.origin.replace(/\/+$/, '');
-  const hostnameClean = spec.hostname.toLowerCase();
-
-  return {
-    id: spec.id,
-    isPlugin: true,
-    pluginSpec: spec,
-    displayName: spec.displayName,
-    shortLabel: spec.shortLabel,
-    statusLabel: spec.statusLabel ?? spec.shortLabel,
-    switcherIcon: spec.switcherIcon ?? '◎',
-    hostname: hostnameClean,
-    origin: originClean,
-    matchPattern: spec.matchPattern,
-    newChatUrl: spec.newChatUrl,
-    dockTargetAliases: Array.from(
-      new Set([
-        spec.id,
-        ...(spec.mcpTarget ? [spec.mcpTarget] : []),
-        ...spec.dockTargetAliases,
-      ]),
-    ),
-    conversationKeyPrefixes: [spec.conversationKeyPrefix],
-    documentTitleSuffixRe: titleSuffixRe,
-    // Lite Plugin capability boundary: plugins NEVER unlock complex built-in exclusives!
-    capabilities: {
-      supportsInteractiveModelPicker: hasModelPicker,
-      supportsGoogleAccountIndex: false,
-      supportsCloudConnectors: false,
-      supportsNativeComposerTools: false,
-      maxTurnPayloadBytes: spec.maxTurnPayloadBytes,
-      softTurnPayloadBytes: spec.softTurnPayloadBytes,
-    },
-    normalizePathname: normalizeStandardPathname,
-    isSupportedChatPathname(pathname: string): boolean {
-      const norm = normalizeStandardPathname(pathname);
-      return allowedRegexes.some((re) => re.test(norm));
-    },
-    deriveConversationKey(pathname: string): string {
-      const norm = normalizeStandardPathname(pathname);
-      const match = norm.match(convKeyRe);
-      if (match?.[1]) {
-        return `${spec.conversationKeyPrefix}${match[1]}`;
-      }
-      return 'conv:new';
-    },
-    buildConversationUrlFromKey(conversationKey, _accountPrefix = '', allowBareIdFallback = false) {
-      if (conversationKey.startsWith(spec.conversationKeyPrefix)) {
-        const id = conversationKey.slice(spec.conversationKeyPrefix.length);
-        return id
-          ? spec.conversationUrlTemplate.replace('{id}', encodeURIComponent(id))
-          : null;
-      }
-      if (allowBareIdFallback && conversationKey) {
-        return spec.conversationUrlTemplate.replace('{id}', encodeURIComponent(conversationKey));
-      }
-      return null;
-    },
-    fallbackAccountKey: () => `${spec.id}-default`,
-    fallbackAccountLabel: () => `${spec.shortLabel} 账号（未识别邮箱）`,
   };
 }
 
-const BUILTIN_DESCRIPTORS: readonly PlatformDescriptor[] = BUILTIN_PLATFORM_IDS.map(
-  (id) => BUILTIN_DESCRIPTOR_TABLE[id],
-);
+function createChatGptDescriptor(): PlatformDescriptor {
+  return {
+    id: 'chatgpt',
+    displayName: 'ChatGPT Web',
+    shortLabel: 'ChatGPT',
+    statusLabel: 'ChatGPT',
+    switcherIcon: '◎',
+    hostname: 'chatgpt.com',
+    origin: 'https://chatgpt.com',
+    matchPattern: 'https://chatgpt.com/*',
+    newChatUrl: 'https://chatgpt.com/',
+    dockTargetAliases: ['chatgpt', 'chatgpt-web', 'openai'],
+    conversationKeyPrefixes: ['chatgpt:c:'],
+    documentTitleSuffixRe: /\s*[-–—|·]\s*(?:OpenAI\s+)?ChatGPT$/i,
+    capabilities: {
+      supportsInteractiveModelPicker: true,
+      supportsGoogleAccountIndex: false,
+      supportsCloudConnectors: false,
+      supportsNativeComposerTools: false,
+      maxTurnPayloadBytes: MAX_TURN_PAYLOAD_BYTES_DEFAULT,
+      softTurnPayloadBytes: SOFT_TURN_PAYLOAD_BYTES_DEFAULT,
+    },
+    normalizePathname: normalizeChatGptRegistryPathname,
+    isSupportedChatPathname: isSupportedChatGptRegistryPathname,
+    deriveConversationKey: deriveChatGptRegistryConversationKey,
+    buildConversationUrlFromKey(conversationKey, _accountPrefix = '', allowBareIdFallback = false) {
+      if (conversationKey.startsWith('chatgpt:c:')) {
+        const id = conversationKey.slice('chatgpt:c:'.length);
+        return id ? `https://chatgpt.com/c/${encodeURIComponent(id)}` : null;
+      }
+      if (allowBareIdFallback && conversationKey) {
+        return `https://chatgpt.com/c/${encodeURIComponent(conversationKey)}`;
+      }
+      return null;
+    },
+    fallbackAccountKey: () => 'chatgpt-default',
+    fallbackAccountLabel: () => 'ChatGPT 网页账号',
+  };
+}
 
-let loadedPluginSpecs: WebPlatformPluginSpec[] = [];
-let activeDescriptors: PlatformDescriptor[] = [...BUILTIN_DESCRIPTORS];
+const activeDescriptors: PlatformDescriptor[] = [];
+if (COMPILE_ENABLE_GOOGLE) {
+  activeDescriptors.push(createGeminiDescriptor(), createAIStudioDescriptor());
+}
+if (COMPILE_ENABLE_CHATGPT) {
+  activeDescriptors.push(createChatGptDescriptor());
+}
+
 const descriptorById = new Map<string, PlatformDescriptor>();
 const descriptorByHostname = new Map<string, PlatformDescriptor>();
 const descriptorByAlias = new Map<string, PlatformDescriptor>();
-const registryListeners = new Set<() => void>();
 
-function rebuildLookupTables(): void {
-  descriptorById.clear();
-  descriptorByHostname.clear();
-  descriptorByAlias.clear();
-
-  const nextList: PlatformDescriptor[] = [...BUILTIN_DESCRIPTORS];
-  for (const desc of BUILTIN_DESCRIPTORS) {
-    descriptorById.set(desc.id, desc);
-    descriptorByHostname.set(desc.hostname, desc);
-    descriptorByAlias.set(desc.id, desc);
-    for (const alias of desc.dockTargetAliases) {
-      descriptorByAlias.set(alias.toLowerCase(), desc);
-    }
+for (const desc of activeDescriptors) {
+  descriptorById.set(desc.id, desc);
+  descriptorByHostname.set(desc.hostname.toLowerCase(), desc);
+  descriptorByAlias.set(desc.id.toLowerCase(), desc);
+  for (const alias of desc.dockTargetAliases) {
+    descriptorByAlias.set(alias.toLowerCase(), desc);
   }
-
-  for (const spec of loadedPluginSpecs) {
-    if (
-      RESERVED_BUILTIN_PLATFORM_IDS.has(spec.id.toLowerCase()) ||
-      descriptorById.has(spec.id) ||
-      descriptorByHostname.has(spec.hostname.toLowerCase())
-    ) {
-      continue;
-    }
-    const pluginDesc = createDescriptorFromPluginSpec(spec);
-    nextList.push(pluginDesc);
-    descriptorById.set(pluginDesc.id, pluginDesc);
-    descriptorByHostname.set(pluginDesc.hostname, pluginDesc);
-    descriptorByAlias.set(pluginDesc.id.toLowerCase(), pluginDesc);
-    for (const alias of pluginDesc.dockTargetAliases) {
-      const lower = alias.toLowerCase();
-      if (!descriptorByAlias.has(lower)) {
-        descriptorByAlias.set(lower, pluginDesc);
-      }
-    }
-  }
-
-  activeDescriptors = nextList;
-}
-
-rebuildLookupTables();
-
-export function registerPluginPlatforms(specs: readonly WebPlatformPluginSpec[]): void {
-  const valid = parseValidPluginSpecs(specs);
-  const prevSig = loadedPluginSpecs.map((s) => `${s.id}@${s.version}:${s.hostname}`).join('|');
-  const nextSig = valid.map((s) => `${s.id}@${s.version}:${s.hostname}`).join('|');
-  loadedPluginSpecs = valid;
-  rebuildLookupTables();
-  if (prevSig !== nextSig) {
-    for (const fn of registryListeners) {
-      try {
-        fn();
-      } catch {
-        // Ignore listener errors
-      }
-    }
-  }
-}
-
-export function clearPluginPlatforms(): void {
-  registerPluginPlatforms([]);
-}
-
-export function listLoadedPluginSpecs(): readonly WebPlatformPluginSpec[] {
-  return loadedPluginSpecs;
-}
-
-export function subscribePlatformRegistry(listener: () => void): () => void {
-  registryListeners.add(listener);
-  return () => registryListeners.delete(listener);
-}
-
-let storageSyncInstalled = false;
-
-/**
- * Hydrates active plugin specifications from `chrome.storage.local` and keeps the in-memory
- * `PlatformRegistry` synchronized across Background, Workbench, Setup, SidePanel, and Content Scripts.
- */
-export async function hydratePluginRegistryFromStorage(): Promise<readonly WebPlatformPluginSpec[]> {
-  if (typeof chrome === 'undefined' || !chrome.storage?.local) {
-    return loadedPluginSpecs;
-  }
-  if (!storageSyncInstalled && chrome.storage.onChanged) {
-    storageSyncInstalled = true;
-    try {
-      chrome.storage.onChanged.addListener((changes, area) => {
-        if (area !== 'local' || !(LOADED_PLUGINS_STORAGE_KEY in changes)) return;
-        const rawNext = changes[LOADED_PLUGINS_STORAGE_KEY]?.newValue;
-        registerPluginPlatforms(parseValidPluginSpecs(rawNext));
-      });
-    } catch {
-      // Ignore invalidated extension context
-    }
-  }
-  try {
-    const data = await chrome.storage.local.get(LOADED_PLUGINS_STORAGE_KEY);
-    const rawStored = data?.[LOADED_PLUGINS_STORAGE_KEY];
-    if (Array.isArray(rawStored)) {
-      registerPluginPlatforms(parseValidPluginSpecs(rawStored));
-    }
-  } catch {
-    // Ignore storage read errors in restricted contexts
-  }
-  return loadedPluginSpecs;
-}
-
-export function listBuiltinPlatformDescriptors(): readonly PlatformDescriptor[] {
-  return BUILTIN_DESCRIPTORS;
-}
-
-export function listBuiltinPlatformMatchPatterns(): string[] {
-  return BUILTIN_DESCRIPTORS.map((d) => d.matchPattern);
-}
-
-export function listAllWebAccessibleMatchPatterns(): string[] {
-  return Array.from(
-    new Set([...listBuiltinPlatformMatchPatterns(), ...OPTIONAL_PLUGIN_MATCH_PATTERNS]),
-  );
 }
 
 export function listPlatformDescriptors(): readonly PlatformDescriptor[] {
   return activeDescriptors;
 }
 
-export function listRegisteredPlatformIds(): WebModelPlatform[] {
+export function listRegisteredPlatformIds(): CompiledPlatformId[] {
   return activeDescriptors.map((d) => d.id);
 }
 
 export function getPlatformDescriptor(platform: WebModelPlatform): PlatformDescriptor {
-  return descriptorById.get(platform) ?? BUILTIN_DESCRIPTOR_TABLE[DEFAULT_WEB_MODEL_PLATFORM];
+  return (
+    descriptorById.get(platform) ??
+    descriptorById.get(DEFAULT_WEB_MODEL_PLATFORM) ??
+    activeDescriptors[0]!
+  );
 }
 
-export function isBuiltinPlatformId(raw: unknown): raw is BuiltinWebModelPlatform {
-  return raw === 'gemini' || raw === 'aistudio';
-}
-
-export function isRegisteredPlatformId(raw: unknown): raw is WebModelPlatform {
+export function isRegisteredPlatformId(raw: unknown): raw is CompiledPlatformId {
   return typeof raw === 'string' && descriptorById.has(raw);
 }
 
@@ -516,8 +407,11 @@ export function isValidPlatformKeyFormat(raw: unknown): raw is WebModelPlatform 
 export function normalizePlatformId(
   raw: unknown,
   fallback: WebModelPlatform = DEFAULT_WEB_MODEL_PLATFORM,
-): WebModelPlatform {
-  return isRegisteredPlatformId(raw) ? raw : fallback;
+): CompiledPlatformId {
+  if (isRegisteredPlatformId(raw)) {
+    return raw;
+  }
+  return isRegisteredPlatformId(fallback) ? fallback : DEFAULT_WEB_MODEL_PLATFORM;
 }
 
 export function listPlatformMatchPatterns(): string[] {
@@ -561,7 +455,7 @@ export function isSupportedPlatformUrl(
 
 export function detectPlatformFromSupportedUrl(
   rawUrl: string | undefined,
-): WebModelPlatform | null {
+): CompiledPlatformId | null {
   if (!rawUrl) return null;
   try {
     const parsed = new URL(rawUrl);
@@ -574,13 +468,33 @@ export function detectPlatformFromSupportedUrl(
   }
 }
 
+export function detectPlatformFromConversationKey(
+  conversationKey: string | undefined,
+  fallback: WebModelPlatform = DEFAULT_WEB_MODEL_PLATFORM,
+): CompiledPlatformId {
+  const safeFallback = normalizePlatformId(fallback, DEFAULT_WEB_MODEL_PLATFORM);
+  if (!conversationKey || conversationKey === 'conv:new') return safeFallback;
+  for (const desc of activeDescriptors) {
+    for (const prefix of desc.conversationKeyPrefixes) {
+      if (conversationKey.startsWith(prefix)) {
+        return desc.id;
+      }
+    }
+    if (conversationKey.startsWith(`${desc.id}:`)) {
+      return desc.id;
+    }
+  }
+  return safeFallback;
+}
+
 export function resolvePlatformFromAlias(
   rawAlias: string | undefined,
   fallback: WebModelPlatform = DEFAULT_WEB_MODEL_PLATFORM,
-): WebModelPlatform {
+): CompiledPlatformId {
+  const safeFallback = normalizePlatformId(fallback, DEFAULT_WEB_MODEL_PLATFORM);
   const norm = (rawAlias ?? '').trim().toLowerCase();
-  if (!norm || norm === 'auto') return fallback;
-  return descriptorByAlias.get(norm)?.id ?? fallback;
+  if (!norm || norm === 'auto') return safeFallback;
+  return descriptorByAlias.get(norm)?.id ?? safeFallback;
 }
 
 export function formatPlatformConversationShortId(
@@ -599,7 +513,6 @@ export function formatPlatformConversationShortId(
       }
     }
   }
-  // Generic fallback for unloaded plugin history keys (e.g. `chatgpt:c:67f1a2b3` -> `67f1a2b3`)
   if (conversationKey.includes(':')) {
     const tail = conversationKey.split(':').pop() ?? conversationKey;
     return tail.slice(0, 8);

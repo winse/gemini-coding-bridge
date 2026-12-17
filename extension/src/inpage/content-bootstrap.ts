@@ -34,7 +34,12 @@ import {
   NavGuardConfirmedMessage,
   WorkbenchModeChangedMessage,
 } from '../runtime-messages';
-import { loadPreferences, normalizeWorkbenchModeScope } from '../storage/preferences';
+import {
+  DEFAULT_PREFERENCES,
+  loadPreferences,
+  normalizeWorkbenchModeScope,
+  PREFERENCES_STORAGE_KEY,
+} from '../storage/preferences';
 import { setBackgroundKeepAliveFlag } from './background-keepalive';
 import {
   createInPageConversationOwnershipController,
@@ -120,7 +125,7 @@ export function bootstrapPlatformContentScript(
   const domCompactor = mountNativeDomCompactor({
     platform,
     doc,
-    enabled: true,
+    enabled: false,
     isGenerating: () => isPageGenerating,
   });
   contextGuard.onInvalidated(() => domCompactor.dispose({ preserveDom: true }));
@@ -200,13 +205,19 @@ export function bootstrapPlatformContentScript(
     inPageWorkbench.handleContextInvalidated();
   });
 
+  let prefSyncSeq = 0;
+  const applyCompactPreference = (enabled: boolean) => {
+    domCompactor.setEnabled(enabled);
+    domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
+  };
+
   domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
+  const initialPrefSeq = ++prefSyncSeq;
   void loadPreferences()
     .then((prefs) => {
-      if (!contextGuard.isValid()) return;
+      if (!contextGuard.isValid() || initialPrefSeq !== prefSyncSeq) return;
       inPageWorkbench.setModeScope(normalizeWorkbenchModeScope(prefs.workbenchModeScope));
-      domCompactor.setEnabled(prefs.compactNativePageHistory !== false);
-      domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
+      applyCompactPreference(prefs.compactNativePageHistory !== false);
     })
     .catch(() => {});
 
@@ -217,16 +228,25 @@ export function bootstrapPlatformContentScript(
     ) => {
       if (!contextGuard.isValid()) return;
       inPageWorkbench.handleStorageChanged(changes, area);
-      if (area !== 'local' || !changes.gcb_preferences_v1?.newValue) return;
-      const nextPrefs = changes.gcb_preferences_v1.newValue as {
-        compactNativePageHistory?: boolean;
-        workbenchModeScope?: unknown;
-      };
-      if ('workbenchModeScope' in nextPrefs) {
+      if (area !== 'local' || !(PREFERENCES_STORAGE_KEY in changes)) return;
+      prefSyncSeq += 1;
+      const rawNext = changes[PREFERENCES_STORAGE_KEY]?.newValue;
+      const nextPrefs =
+        rawNext && typeof rawNext === 'object'
+          ? (rawNext as {
+              compactNativePageHistory?: boolean;
+              workbenchModeScope?: unknown;
+            })
+          : null;
+      if (nextPrefs && 'workbenchModeScope' in nextPrefs) {
         inPageWorkbench.setModeScope(normalizeWorkbenchModeScope(nextPrefs.workbenchModeScope));
+      } else if (!nextPrefs) {
+        inPageWorkbench.setModeScope(normalizeWorkbenchModeScope(DEFAULT_PREFERENCES.workbenchModeScope));
       }
-      domCompactor.setEnabled(nextPrefs.compactNativePageHistory !== false);
-      domCompactor.setWorkbenchOccluded(inPageWorkbench.getMode() === 'full');
+      const nextCompactEnabled = nextPrefs
+        ? nextPrefs.compactNativePageHistory !== false
+        : DEFAULT_PREFERENCES.compactNativePageHistory !== false;
+      applyCompactPreference(nextCompactEnabled);
     };
     try {
       chrome.storage.onChanged.addListener(onStorageChanged);

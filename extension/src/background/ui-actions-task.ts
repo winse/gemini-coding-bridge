@@ -1,16 +1,22 @@
+import { DEFAULT_WEB_MODEL_PLATFORM, normalizePlatformId } from '../platform/registry';
 import { isActiveAgentState } from '../agent/loop';
 import { isExternalNonWorkbenchCheckpoint } from '../storage/history-sync';
-import { formatModelDisplayLabel, resolveModelDisplayLabel } from '../adapter/common/model-picker';
+import { formatModelDisplayLabel, resolveModelDisplayLabel } from '../adapter/common/model-picker-labels';
 import {
   applyEditRerunModelSwitchOnCheckpoint,
   initializeCheckpointStartAndModel,
   recordModelSwitchOnCheckpoint,
 } from '../agent/checkpoint-model-switch';
 import { isCheckpointMatchingTabConversation } from '../workbench/timeline';
-import { resolveStartTaskPlan } from '../agent/session-manager';
+import { resolveStartTaskPlan, TabSessionSlot } from '../agent/session-manager';
 import { ConversationSnapshot } from '../adapter/common/types';
 import { InPageWorkbenchMode } from '../runtime-messages';
-import { loadPreferences, savePreferences, WebModelPlatform } from '../storage/preferences';
+import {
+  loadPreferences,
+  PersistedModelSelection,
+  savePreferences,
+  WebModelPlatform,
+} from '../storage/preferences';
 import {
   createCustomProjectId,
   findProjectForWorkspaceOrId,
@@ -34,6 +40,7 @@ import {
   ModelTabRef,
   resolveExistingConversationTabId,
   sendTopFrameContentCmd,
+  TabMessagingAdapter,
 } from './tab-adapter';
 import { getPlatformDescriptor } from '../platform/registry';
 import { resolveConversationModel, setConversationModel } from '../storage/conversation-model';
@@ -105,6 +112,49 @@ export async function handleTaskLifecycleUiAction(
   } = call;
   void isStandaloneWorkbench;
 
+  const markCheckpointUpdated = (cp: ReturnType<TabSessionSlot<TabMessagingAdapter>['runtime']['getCheckpoint']>) => {
+    if (env.upsertCachedCheckpoint) {
+      env.upsertCachedCheckpoint(cp);
+    } else {
+      env.recentSessionsDirty = true;
+    }
+  };
+
+  const dispatchDeferredOutboundSend = (
+    targetSlot: TabSessionSlot<TabMessagingAdapter>,
+    platform: WebModelPlatform,
+    opts?: {
+      initialSnapshot?: ConversationSnapshot | null;
+      startModelSel?: PersistedModelSelection;
+    },
+  ) => {
+    const liveCp = targetSlot.runtime.getCheckpoint();
+    if (!liveCp || liveCp.state !== 'SEND_RESULT' || !liveCp.sendingOutbound) {
+      return;
+    }
+    void targetSlot.runtime
+      .confirmAndSendPending(
+        opts?.initialSnapshot ? { initialSnapshot: opts.initialSnapshot } : undefined,
+      )
+      .then(async () => {
+        if (opts?.startModelSel) {
+          const postCp = targetSlot.runtime.getCheckpoint();
+          if (
+            postCp?.binding.conversationKey &&
+            postCp.binding.conversationKey !== 'conv:new'
+          ) {
+            await setConversationModel(
+              platform,
+              postCp.binding.conversationKey,
+              opts.startModelSel,
+              { onlyIfAbsent: true },
+            ).catch(() => undefined);
+          }
+        }
+      })
+      .catch(() => undefined);
+  };
+
   switch (msg.action) {
               case 'startTask': {
                 const prefs = await loadPreferences();
@@ -130,7 +180,9 @@ export async function handleTaskLifecycleUiAction(
                     if (activeModel && !sessionManager.isTabRunning(activeModel.tabId)) {
                       target = activeModel;
                     } else {
-                      const targetPlatform = prefs.preferredPlatform ?? 'gemini';
+                      const targetPlatform = normalizePlatformId(
+                        prefs.preferredPlatform ?? DEFAULT_WEB_MODEL_PLATFORM,
+                      );
                       const found = await findOrCreatePlatformTab(targetPlatform, false, {
                         preferIdle: true,
                         preferBlankNewChat: true,
@@ -168,8 +220,23 @@ export async function handleTaskLifecycleUiAction(
 
                 const compositeKey = `${targetPlatform}::${convKey}`;
                 const isSuppressedConv = slot.suppressedAutoSyncKey === compositeKey;
-                if (convKey !== 'conv:new' && !isSuppressedConv) {
-                  await syncTabConversationHistory(target, { retryIfEmpty: false });
+                const existingCp = slot.runtime.getCheckpoint();
+                const alreadySyncedConv = Boolean(
+                  existingCp &&
+                    !isExternalNonWorkbenchCheckpoint(existingCp) &&
+                    isCheckpointMatchingTabConversation(existingCp, {
+                      platform: targetPlatform,
+                      conversationKey: convKey,
+                      tabId: targetTabId,
+                      documentId: preSnap?.documentId,
+                    }),
+                );
+                if (convKey !== 'conv:new' && !isSuppressedConv && !alreadySyncedConv) {
+                  await syncTabConversationHistory(target, {
+                    retryIfEmpty: false,
+                    prefetchedSnapshot: preSnap,
+                    waitForEmail: false,
+                  });
                 }
 
                 const fallbackWsId = sessionManager.getEffectiveWorkspaceId(
@@ -280,6 +347,12 @@ export async function handleTaskLifecycleUiAction(
                   }
 
                   const startAccount = await resolveTabAccount(newTabId).catch(() => null);
+                  const isolatedStartSel = prefs.selectedModelByPlatform?.[targetPlatform];
+                  const isolatedModelLabel = resolveEffectiveActionModelLabel(
+                    targetPlatform,
+                    msg.modelLabel,
+                    isolatedStartSel,
+                  );
                   await newSlot.runtime.startTask({
                     tabId: newTabId,
                     workspaceId: wsId,
@@ -291,10 +364,15 @@ export async function handleTaskLifecycleUiAction(
                     autoSend: prefs.autoSend,
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: targetPlatform,
+                    initialModelLabel: isolatedModelLabel,
+                    deferOutboundSend: true,
                   });
                   const isolatedCp = newSlot.runtime.getCheckpoint();
-                  const isolatedStartSel = prefs.selectedModelByPlatform?.[targetPlatform];
-                  if (isolatedStartSel && isolatedCp?.binding.conversationKey) {
+                  if (
+                    isolatedStartSel &&
+                    isolatedCp?.binding.conversationKey &&
+                    isolatedCp.binding.conversationKey !== 'conv:new'
+                  ) {
                     await setConversationModel(
                       targetPlatform,
                       isolatedCp.binding.conversationKey,
@@ -304,33 +382,35 @@ export async function handleTaskLifecycleUiAction(
                   }
                   if (
                     initializeCheckpointStartAndModel(isolatedCp, {
-                      modelLabel: resolveEffectiveActionModelLabel(
-                        targetPlatform,
-                        msg.modelLabel,
-                        isolatedStartSel,
-                      ),
+                      modelLabel: isolatedModelLabel,
                     })
                   ) {
                     await store
                       .saveCheckpoint(isolatedCp!, { preserveUpdatedAt: true })
                       .catch(() => undefined);
                   }
-                  env.recentSessionsDirty = true;
+                  markCheckpointUpdated(isolatedCp);
                   const responseTarget = isEmbedded ? senderHostTab! : newTarget;
                   const nextState = await buildDashboardState(responseTarget, {
                     includeInPageMode: isEmbedded,
+                    allowCachedSidebar: true,
                   });
-                  await broadcastDashboardState();
                   sendResponse({
                     ok: true,
                     openedNewTab: true,
                     tabId: newTabId,
                     state: nextState,
                   });
+                  void broadcastDashboardState();
+                  dispatchDeferredOutboundSend(newSlot, targetPlatform, {
+                    startModelSel: isolatedStartSel,
+                  });
                   break;
                 }
 
                 let continuedExisting = false;
+                let responseSnapshot: ConversationSnapshot | null = preSnap;
+                let deferredModelSel: PersistedModelSelection | undefined;
                 if (plan.shouldAutoContinue) {
                   slot.suppressedAutoSyncKey = null;
                   recordModelSwitchOnCheckpoint(slot.runtime.getCheckpoint(), {
@@ -349,19 +429,22 @@ export async function handleTaskLifecycleUiAction(
                     tabId: targetTabId,
                     workspaceId: wsId,
                     ...projMetaForStart,
+                    ...(preSnap ? { initialSnapshot: preSnap } : {}),
+                    deferOutboundSend: true,
                   });
                   continuedExisting = true;
                 }
 
                 if (!continuedExisting) {
                   slot.suppressedAutoSyncKey = null;
-                  if (msg.images && msg.images.length > 0) {
+                  const hadImagesToAttach = Boolean(msg.images && msg.images.length > 0);
+                  if (hadImagesToAttach) {
                     const imgResp = await sendTopFrameContentCmd<{ ok: boolean; error?: string }>(
                       targetTabId,
                       {
                         channel: 'gcb:content-cmd',
                         cmd: 'attachImages',
-                        images: msg.images,
+                        images: msg.images!,
                         preserveFocus: false,
                         uploadSettleTimeoutMs: 6_000,
                       },
@@ -369,7 +452,13 @@ export async function handleTaskLifecycleUiAction(
                     if (imgResp && imgResp.ok === false) {
                       throw new Error(imgResp.error ?? '图片上传到左侧页面失败');
                     }
+                    responseSnapshot = null;
                   }
+                  const initialModelLabel = resolveEffectiveActionModelLabel(
+                    targetPlatform,
+                    msg.modelLabel,
+                    startModelSel,
+                  );
                   const startAccount = await resolveTabAccount(targetTabId).catch(() => null);
                   await slot.runtime.startTask({
                     tabId: targetTabId,
@@ -382,9 +471,17 @@ export async function handleTaskLifecycleUiAction(
                     autoSend: prefs.autoSend,
                     agentAllowedCommands: prefs.agentAllowedCommands,
                     platform: targetPlatform,
+                    ...(responseSnapshot ? { initialSnapshot: responseSnapshot } : {}),
+                    initialModelLabel,
+                    deferOutboundSend: true,
                   });
                   const startedCp = slot.runtime.getCheckpoint();
-                  if (startModelSel && startedCp?.binding.conversationKey) {
+                  deferredModelSel = startModelSel;
+                  if (
+                    startModelSel &&
+                    startedCp?.binding.conversationKey &&
+                    startedCp.binding.conversationKey !== 'conv:new'
+                  ) {
                     await setConversationModel(
                       targetPlatform,
                       startedCp.binding.conversationKey,
@@ -394,11 +491,7 @@ export async function handleTaskLifecycleUiAction(
                   }
                   if (
                     initializeCheckpointStartAndModel(startedCp, {
-                      modelLabel: resolveEffectiveActionModelLabel(
-                        targetPlatform,
-                        msg.modelLabel,
-                        startModelSel,
-                      ),
+                      modelLabel: initialModelLabel,
                     })
                   ) {
                     await store
@@ -406,13 +499,24 @@ export async function handleTaskLifecycleUiAction(
                       .catch(() => undefined);
                   }
                 }
-                env.recentSessionsDirty = true;
-                sendResponse({ ok: true, tabId: targetTabId, state: await stateFor(target) });
+                markCheckpointUpdated(slot.runtime.getCheckpoint());
+                const nextStartState = await stateFor(target, {
+                  prefetchedSnapshot: responseSnapshot,
+                  allowCachedSidebar: true,
+                  preferFreshCachedSnapshot: true,
+                });
+                sendResponse({ ok: true, tabId: targetTabId, state: nextStartState });
+                dispatchDeferredOutboundSend(slot, targetPlatform, {
+                  initialSnapshot: responseSnapshot,
+                  startModelSel: deferredModelSel,
+                });
                 return true;
               }
               case 'continueTask': {
-                const prefs = await loadPreferences();
-                const target = await resolveSenderTargetTab(sender, msg.targetTabId);
+                const [prefs, target] = await Promise.all([
+                  loadPreferences(),
+                  resolveSenderTargetTab(sender, msg.targetTabId),
+                ]);
                 if (!target) {
                   throw new Error('当前无历史会话可继续，请直接发送新任务');
                 }
@@ -451,15 +555,19 @@ export async function handleTaskLifecycleUiAction(
                   projectId: cp.projectId,
                   workspaceId: wsIdForContinue,
                 });
+                const [continueModelSel, continueSnap] = await Promise.all([
+                  resolveConversationModel({
+                    platform: target.platform,
+                    conversationKey: cp.binding.conversationKey,
+                    globalSelection: prefs.selectedModelByPlatform?.[target.platform],
+                  }),
+                  slot.adapter.snapshot().catch(() => null),
+                ]);
                 recordModelSwitchOnCheckpoint(cp, {
                   toModel: resolveEffectiveActionModelLabel(
                     target.platform,
                     msg.modelLabel,
-                    await resolveConversationModel({
-                      platform: target.platform,
-                      conversationKey: cp.binding.conversationKey,
-                      globalSelection: prefs.selectedModelByPlatform?.[target.platform],
-                    }),
+                    continueModelSel,
                   ),
                 });
                 await slot.runtime.continueUserConversation({
@@ -472,9 +580,19 @@ export async function handleTaskLifecycleUiAction(
                   workspaceId: wsIdForContinue,
                   ...projMetaForContinue,
                   sendImmediately: msg.sendImmediately,
+                  ...(continueSnap ? { initialSnapshot: continueSnap } : {}),
+                  deferOutboundSend: true,
                 });
-                env.recentSessionsDirty = true;
-                sendResponse({ ok: true, state: await stateFor(target) });
+                markCheckpointUpdated(slot.runtime.getCheckpoint());
+                const nextContinueState = await stateFor(target, {
+                  prefetchedSnapshot: continueSnap,
+                  allowCachedSidebar: true,
+                  preferFreshCachedSnapshot: true,
+                });
+                sendResponse({ ok: true, state: nextContinueState });
+                dispatchDeferredOutboundSend(slot, target.platform, {
+                  initialSnapshot: continueSnap,
+                });
                 return true;
               }
               case 'recordModelSwitch': {

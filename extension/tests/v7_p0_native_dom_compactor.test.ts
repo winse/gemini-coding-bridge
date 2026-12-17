@@ -237,13 +237,24 @@ describe('V7 P0: Native DOM Compactor (Gemini & AI Studio)', () => {
     expect(afterSnap).toEqual(beforeSnap);
     expect(afterTranscript).toEqual(beforeTranscript);
 
-    // Disable & dispose restores DOM completely
+    // Disable & dispose restores DOM completely (including injected style & occluded attr)
     handle.setEnabled(false);
     expect(doc.querySelectorAll(`[${COMPACTOR_PILL_ATTR}="true"]`).length).toBe(0);
     expect(doc.querySelectorAll(`.${COMPACTOR_COLLAPSED_CLASS}`).length).toBe(0);
+    expect(doc.querySelectorAll(`.${COMPACTOR_OFFSCREEN_CLASS}`).length).toBe(0);
     expect(doc.querySelectorAll('[data-gcb-pill-layout]').length).toBe(0);
     expect(doc.querySelectorAll('[data-gcb-muted-turn]').length).toBe(0);
+    expect(doc.getElementById(COMPACTOR_STYLE_ID)).toBeNull();
+    expect(doc.documentElement.getAttribute(WORKBENCH_OCCLUDED_ATTR)).toBeNull();
+
+    // Re-enabling restores compaction and previously recorded occluded state
+    handle.setEnabled(true);
+    expect(doc.getElementById(COMPACTOR_STYLE_ID)).not.toBeNull();
+    expect(doc.querySelectorAll(`[${COMPACTOR_PILL_ATTR}="true"]`).length).toBeGreaterThan(0);
+    expect(doc.documentElement.getAttribute(WORKBENCH_OCCLUDED_ATTR)).toBe('true');
+
     handle.dispose();
+    expect(doc.getElementById(COMPACTOR_STYLE_ID)).toBeNull();
     expect(doc.documentElement.getAttribute(WORKBENCH_OCCLUDED_ATTR)).toBeNull();
   });
 

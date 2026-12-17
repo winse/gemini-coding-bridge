@@ -50,7 +50,7 @@ const ASSISTANT_CHROME_SELECTOR = [
 ].join(', ');
 
 const CHROME_BUTTON_LABEL_RE =
-  /^(?:copy|copy code|download|stop|stop audio|listen|read aloud|good response|bad response|share|more|show thinking|hide thinking|thought|thoughts|thinking|answer now|skip thinking|show code|hide code|generating code|view code|expand|collapse|redo|rerun|re-run|edit|modify|复制|复制代码|下载|停止|朗读|好|差|分享|更多|重新生成|思考|立即回答|直接回答|跳过思考|显示代码|隐藏代码|生成代码中|展开|收起)/i;
+  /^(?:copy(?:\s+code|\s+message)?|download|stop(?:\s+audio|\s+generating|\s+streaming)?|listen|read\s+aloud|speak|good(?:\s+response)?|bad(?:\s+response)?|thumbs?\s*(?:up|down)|helpful|unhelpful|feedback|report|share|more|wrap|unwrap|toggle\s+wrap|word\s+wrap|show\s+thinking|hide\s+thinking|thought|thoughts|thinking|thought\s+for|answer\s+now|skip\s+thinking|show\s+code|hide\s+code|generating\s+code|view\s+code|expand|collapse|redo|rerun|re-run|regenerate|edit|modify|复制(?:代码|消息)?|下载|停止|朗读|播放|好(?:回复)?|差(?:回复)?|点赞|点踩|有帮助|无帮助|反馈|举报|分享|更多|自动换行|切换换行|换行|重新生成|思考|已思考|思考了|立即回答|直接回答|跳过思考|要想那么久吗|显示代码|隐藏代码|生成代码中|展开|收起)/i;
 
 const BLOCK_TAG_NAMES = new Set([
   'P',
@@ -107,10 +107,10 @@ const TURN_METADATA_TIMESTAMP_LINE_RE =
 const TURN_STANDALONE_DURATION_LINE_RE = /^(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i;
 
 const TURN_STANDALONE_ROLE_HEADER_RE =
-  /^(?:model|gemini|thought|thoughts|thinking(?:\s+process)?(?:[.…\s]+)?|(?:show|hide)\s+(?:thinking|thoughts?)|generating\s+code(?:[.…\s]+)?|show\s+code|hide\s+code|思考中(?:[.…\s]+)?|正在思考(?:[.…\s]+)?|深度思考(?:[.…\s]+)?|思考过程|(?:显示|隐藏)思考(?:过程)?|生成代码中(?:[.…\s]+)?|正在生成代码(?:[.…\s]+)?|显示代码|隐藏代码)$/i;
+  /^(?:#{1,6}[ \t]+)?(?:model|gemini|chatgpt(?:\s+said)?[:：]?|assistant(?:\s+said)?[:：]?|thought|thoughts|thinking(?:\s+process)?(?:[.…\s]+)?|thought\s+for\s+(?:(?:\d+\s*[hms]\s*)+|\d+\s*(?:sec(?:ond)?s?|min(?:ute)?s?)|a\s+(?:sec(?:ond)?|few\s+seconds))[>›»]?|(?:show|hide)\s+(?:thinking|thoughts?)|answer\s+now|skip\s+thinking|generating\s+code(?:[.…\s]+)?|show\s+code|hide\s+code|思考中(?:[.…\s]+)?|正在思考(?:[.…\s]+)?|深度思考(?:[.…\s]+)?|已深度思考|思考过程|(?:已思考|思考了)\s*(?:\d+\s*(?:小时|分(?:钟)?|秒|[hms])\s*)+[>›»]?|要想那么久吗[？?]?|(?:显示|隐藏)思考(?:过程)?|生成代码中(?:[.…\s]+)?|正在生成代码(?:[.…\s]+)?|显示代码|隐藏代码)$/i;
 
 const THINKING_ONLY_PLACEHOLDER_LINE_RE =
-  /^(?:thinking(?:\s+process)?(?:[.…\s]+)?|deep\s+think(?:ing)?(?:[.…\s]+)?|just\s+a\s+(?:sec|second|moment)(?:[.…\s]+)?|generating\s+code(?:[.…\s]+)?|思考中(?:[.…\s]+)?|正在思考(?:[.…\s]+)?|深度思考(?:[.…\s]+)?|生成代码中(?:[.…\s]+)?|正在生成代码(?:[.…\s]+)?)$/i;
+  /^(?:thinking(?:\s+process)?(?:[.…\s]+)?|deep\s+think(?:ing)?(?:[.…\s]+)?|just\s+a\s+(?:sec|second|moment)(?:[.…\s]+)?|thought\s+for\s+(?:(?:\d+\s*[hms]\s*)+|\d+\s*(?:sec(?:ond)?s?|min(?:ute)?s?)|a\s+(?:sec(?:ond)?|few\s+seconds))[>›»]?|answer\s+now|skip\s+thinking|generating\s+code(?:[.…\s]+)?|思考中(?:[.…\s]+)?|正在思考(?:[.…\s]+)?|深度思考(?:[.…\s]+)?|已深度思考|(?:已思考|思考了)\s*(?:\d+\s*(?:小时|分(?:钟)?|秒|[hms])\s*)+[>›»]?|要想那么久吗[？?]?|生成代码中(?:[.…\s]+)?|正在生成代码(?:[.…\s]+)?)$/i;
 
 function normalizeMetadataProbeLine(line: string): string {
   return line.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ').trim();
@@ -742,10 +742,21 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     return;
   }
   if (tag === 'BUTTON') {
-    const label = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`.trim();
+    const rawBtnText = (el.textContent ?? '')
+      .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const label = `${el.getAttribute('aria-label') ?? ''} ${rawBtnText}`
+      .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (
       !label ||
+      !rawBtnText ||
+      rawBtnText.length <= 1 ||
+      !/[\p{L}\p{N}]/u.test(rawBtnText) ||
       CHROME_BUTTON_LABEL_RE.test(label) ||
+      CHROME_BUTTON_LABEL_RE.test(rawBtnText) ||
       el.hasAttribute('aria-expanded') ||
       el.hasAttribute('aria-controls') ||
       el.hasAttribute('aria-haspopup') ||
@@ -757,17 +768,20 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     ) {
       return;
     }
-    const chipText = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
-    if (chipText) {
-      out.push(`\n- ${chipText}\n`);
-    }
+    out.push(`\n- ${rawBtnText}\n`);
     return;
   }
   if (tag === 'CODE' && !el.closest('pre')) {
-    const inline = (el.textContent ?? '').trim();
-    if (inline) {
-      out.push(`\`${inline}\``);
+    const inline = normalizeCodeBlockText(el.textContent ?? '');
+    if (
+      !inline ||
+      isStandaloneGcbV1Json(inline) ||
+      isStandaloneGcbResultsJson(inline) ||
+      isLikelyGcbProtocolJsonPrefix(inline, false)
+    ) {
+      return;
     }
+    out.push(`\`${inline}\``);
     return;
   }
   if (tag === 'UL' || tag === 'OL') {
@@ -919,18 +933,33 @@ export function extractAssistantDisplay(
     }
   }
 
-  // Inspect structured code-block containers first (Gemini `<code-block>` & AI Studio `<ms-code-block>`)
-  const codeContainers = Array.from(clone.querySelectorAll<HTMLElement>('code-block, ms-code-block'));
+  // Inspect structured code-block containers first (Gemini `<code-block>`, AI Studio `<ms-code-block>`,
+  // and ChatGPT 2026 `<div data-code-block="true" data-language="...">`)
+  const codeContainers = Array.from(
+    clone.querySelectorAll<HTMLElement>('code-block, ms-code-block, [data-code-block="true"]'),
+  );
   for (let i = 0; i < codeContainers.length; i++) {
     const box = codeContainers[i]!;
     if (!box.isConnected || box.closest('blockquote')) continue;
-    const codeEl = box.querySelector<HTMLElement>('pre code, pre, code');
+    const codeEl = box.querySelector<HTMLElement>(
+      '[data-code-block-source="true"] code, .cm-content, pre code, pre, code',
+    );
     const codeText = normalizeCodeBlockText(codeEl?.textContent ?? '');
-    const headerLabel = normalizeCodeBlockText(
-      box.querySelector<HTMLElement>(
-        '.code-block-decoration span, .code-block-decoration, .language-label, header, [class*="header"]',
-      )?.textContent ?? '',
-    ).toLowerCase();
+    const attrLang = (
+      box.getAttribute('data-language') ??
+      codeEl?.getAttribute('data-language') ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    const headerLabel = (
+      attrLang ||
+      normalizeCodeBlockText(
+        box.querySelector<HTMLElement>(
+          '.code-block-decoration span, .code-block-decoration, .language-label, header, [class*="header"]',
+        )?.textContent ?? '',
+      ).toLowerCase()
+    ).trim();
     const isExplicitGcb = explicitGcbSelectors.some((sel) => box.matches(sel) || Boolean(box.querySelector(sel)));
     const isGeneratingCodeHeader =
       headerLabel.includes('generating code') ||
@@ -987,12 +1016,43 @@ export function extractAssistantDisplay(
     box.replaceWith(replacement);
   }
 
-  // Also inspect bare `<pre>` elements not wrapped in `<code-block>`
-  const barePres = Array.from(clone.querySelectorAll<HTMLElement>('pre'));
+  // Also inspect bare `<pre>` and CodeMirror/ARIA code blocks (`.cm-editor`, `.cm-content`, `[role="code"]`) not wrapped in `<code-block>`
+  const readCodeElementText = (node: HTMLElement): string => {
+    const cmLines = Array.from(node.querySelectorAll<HTMLElement>('.cm-line'));
+    if (cmLines.length > 0) {
+      return cmLines.map((line) => line.textContent ?? '').join('\n');
+    }
+    return node.textContent ?? '';
+  };
+  const stripLeadingCodeHeaderNoise = (raw: string): string => {
+    const lines = raw.replace(/\r\n/g, '\n').split('\n');
+    while (
+      lines.length > 1 &&
+      /^(?:<\/>\s*)?(?:(?:gcb|json|plaintext|text)(?:\s*(?:copy(?:\s+code)?|复制(?:代码)?))?|(?:copy(?:\s+code)?|复制(?:代码)?))$/i.test(
+        (lines[0] ?? '').trim(),
+      )
+    ) {
+      lines.shift();
+    }
+    return normalizeCodeBlockText(
+      lines
+        .join('\n')
+        .replace(/^(?:<\/>\s*)?(?:gcb|json|plaintext|text)\s*(?:copy(?:\s+code)?|复制(?:代码)?)?\s*(?=\{)/i, '')
+        .replace(/^(?:copy(?:\s+code)?|复制(?:代码)?)\s*(?=\{)/i, ''),
+    );
+  };
+
+  const barePres = Array.from(
+    clone.querySelectorAll<HTMLElement>('pre, .cm-editor, .cm-content, [role="code"], code'),
+  );
   for (const pre of barePres) {
     if (!pre.isConnected || pre.closest('blockquote')) continue;
-    const codeEl = pre.querySelector<HTMLElement>('code') ?? pre;
-    const codeText = normalizeCodeBlockText(codeEl.textContent ?? '');
+    const isBareCodeTag =
+      pre.tagName === 'CODE' &&
+      !pre.matches('.cm-editor, .cm-content, [role="code"]') &&
+      !pre.closest('pre, .cm-editor, .cm-content, [role="code"]');
+    const codeEl = isBareCodeTag ? pre : (pre.querySelector<HTMLElement>('.cm-content, code') ?? pre);
+    const codeText = stripLeadingCodeHeaderNoise(readCodeElementText(codeEl));
     const isExplicitGcb = explicitGcbSelectors.some((sel) => pre.matches(sel) || Boolean(pre.querySelector(sel)));
     const isCompleteResults = isStandaloneGcbResultsJson(codeText);
     const isPartialResults = !isCompleteResults && isLikelyGcbResultsJsonPrefix(codeText);
@@ -1013,8 +1073,30 @@ export function extractAssistantDisplay(
       if (generating || !isCompleteGcb) {
         streamingGcbBlock = true;
       }
+      const parentCard = pre.parentElement;
       pre.remove();
-    } else if (codeText) {
+      // Also strip enclosing code-block chrome wrapper (e.g. ChatGPT 2026's `</> gcb` header + icon buttons)
+      let wrapper: HTMLElement | null = parentCard;
+      for (let depth = 0; depth < 2 && wrapper && wrapper !== clone && wrapper.isConnected; depth += 1) {
+        const nextParent = wrapper.parentElement;
+        const residual = Array.from(wrapper.childNodes)
+          .map((n) => (n.nodeType === 1 && (n as HTMLElement).tagName === 'BUTTON' ? '' : (n.textContent ?? '')))
+          .join(' ')
+          .replace(/[\u200B-\u200D\uFEFF\u00A0\s]+/g, ' ')
+          .trim();
+        if (
+          !residual ||
+          /^(?:<\/>\s*)?(?:gcb|json|plaintext|text|code\s+snippet|代码片段)(?:\s*(?:copy(?:\s+code)?|复制(?:代码)?))?$/i.test(
+            residual,
+          )
+        ) {
+          wrapper.remove();
+          wrapper = nextParent;
+        } else {
+          break;
+        }
+      }
+    } else if (!isBareCodeTag && codeText) {
       const langCls = codeEl.className.match(/language-([a-z0-9_+-]+)/i)?.[1] ?? '';
       pre.replaceWith(
         el.ownerDocument.createTextNode(`\n\n\`\`\`${langCls}\n${codeText}\n\`\`\`\n\n`),

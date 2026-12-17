@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContentScriptContext } from 'wxt/client';
-import aistudioContentScript from '../entrypoints/aistudio.content';
-import geminiContentScript from '../entrypoints/gemini.content';
+import { handleNativeComposerToolCommand } from '../entrypoints/page.content';
+import { bootstrapPlatformContentScript } from '../src/inpage/content-bootstrap';
 import {
   COMPACTOR_PILL_ATTR,
   mountNativeDomCompactor,
@@ -278,11 +278,22 @@ describe('Extension context invalidation protection', () => {
   });
 
   it.each([
-    { name: 'gemini.content.ts', script: geminiContentScript },
-    { name: 'aistudio.content.ts', script: aistudioContentScript },
+    {
+      name: 'page.content.ts (gemini)',
+      boot: (ctx: ContentScriptContext) =>
+        bootstrapPlatformContentScript(ctx, {
+          platform: 'gemini',
+          onExtraCommand: handleNativeComposerToolCommand,
+        }),
+    },
+    {
+      name: 'page.content.ts (aistudio)',
+      boot: (ctx: ContentScriptContext) =>
+        bootstrapPlatformContentScript(ctx, { platform: 'aistudio' }),
+    },
   ])(
     '$name gracefully tears down without uncaught errors when extension context is invalidated mid-session',
-    async ({ script }) => {
+    async ({ boot }) => {
       vi.useFakeTimers();
       document.body.innerHTML = `
         <main>
@@ -343,7 +354,7 @@ describe('Extension context invalidation protection', () => {
         onInvalidated: vi.fn(),
       } as unknown as ContentScriptContext;
 
-      script.main(fakeCtx);
+      boot(fakeCtx);
       expect(runtimeListeners.size).toBe(1);
       expect(storageListeners.size).toBe(1);
       expect(document.getElementById(INPAGE_WORKBENCH_HOST_ID)).not.toBeNull();
@@ -408,7 +419,10 @@ describe('Extension context invalidation protection', () => {
       onInvalidated: vi.fn(),
     } as unknown as ContentScriptContext;
 
-    geminiContentScript.main(fakeCtx);
+    bootstrapPlatformContentScript(fakeCtx, {
+      platform: 'gemini',
+      onExtraCommand: handleNativeComposerToolCommand,
+    });
     expect(runtimeListeners).toHaveLength(1);
 
     const listener = runtimeListeners[0]!;

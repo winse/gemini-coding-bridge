@@ -136,6 +136,24 @@ export function collectAttachmentPreviewChips(doc: Document): HTMLElement[] {
       }
     }
   }
+  // Detect generic composer file chips (e.g. ChatGPT `.txt` chips inside `<form>` that have a
+  // remove button alongside a `.txt` filename without an explicit `attachment` data-testid).
+  for (const form of Array.from(doc.querySelectorAll<HTMLElement>('form'))) {
+    if (isInsideGcbUi(form)) continue;
+    for (const removeBtn of Array.from(
+      form.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label*="remove" i], button[aria-label*="delete" i], button[aria-label*="移除"], button[aria-label*="删除"]',
+      ),
+    )) {
+      if (isInsideGcbUi(removeBtn)) continue;
+      const chip = removeBtn.parentElement;
+      if (!chip || chip === form || isInsideGcbUi(chip)) continue;
+      const chipText = (chip.textContent ?? '').trim();
+      if (chipText.length > 0 && chipText.length <= 160 && /\.(?:txt|md|json|log|csv|pdf)\b/i.test(chipText)) {
+        seen.add(chip);
+      }
+    }
+  }
   const all = Array.from(seen);
   // Keep outermost distinct chip elements (avoid double-counting an <img> inside uploader-file-preview)
   return all.filter((el) => !all.some((other) => other !== el && other.contains(el)));

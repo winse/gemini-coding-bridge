@@ -1,6 +1,6 @@
 # V10 ChatGPT Web (`https://chatgpt.com/*`) 多平台接入与全链路对齐执行计划
 
-* **状态**：已完成原型验证并由 [V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md](./V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md) 演进为外部动态插件形态（`plugins/chatgpt/`）
+* **状态**：已完成专用 TypeScript Adapter 落地与 2026 DOM 实战加固，并由 [V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md](./V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md) 收敛为**编译期按需可选模式**（`npm run build:chatgpt` / `npm run build:all`，默认 `google` 模式零 ChatGPT 代码与权限）
 * **日期**：2026-12-15
 * **落库路径**：`docs/plans/V10_CHATGPT_WEB_SUPPORT_PLAN.md`
 * **核心目标**：在完全保持 `gcb-host`（Rust Native Host）零端口安全模型与 GCB/1 带内协议不变的前提下，将 `gemini-coding-bridge` 的浏览器模型推理通道从 **Gemini Web + Google AI Studio** 双通道扩展为 **Gemini Web + Google AI Studio + ChatGPT Web (`https://chatgpt.com/*`)** 三通道架构，一次性打通本地文件读写、终端执行、Worktree 隔离、`@` 本地文件 Suggest 与按预算水合、V7 原生 DOM 折叠、Radix 模型选择器以及 V8 `gcb-dock` 外部代理调度。
@@ -104,7 +104,7 @@ extension/src/adapter/chatgpt/
 
 1. **静态类型与构建校验**：
    * `cd extension && npm run typecheck` 零错误通过；
-   * `cd extension && npm run build` 产出的 `.output/chrome-mv3/manifest.json` 包含 `https://chatgpt.com/*` 且成功生成 `.output/chrome-mv3/content-scripts/chatgpt.js`；
+   * `cd extension && npm run build:chatgpt` 或 `npm run build:all` 产出的 `.output/chrome-mv3/manifest.json` 包含 `https://chatgpt.com/*` 并通过统一单入口 `.output/chrome-mv3/content-scripts/page.js` 挂载 `DomChatGptAdapter`（默认 `npm run build` / `build:google` 不含 `chatgpt.com` 权限与代码）；
    * `cd host && cargo test --lib` 编译与单测通过。
 2. **Vitest 全量与专项单测矩阵（`tests/v10_chatgpt_web_support.test.ts`）**：
    * URL 白名单与 `deriveChatGptConversationKey`（覆盖 `/`、`/c/<uuid>`、`/g/<proj>/c/<uuid>`，拦截 `/gpts`、`/settings`、`/share/*`、`/codex`）；

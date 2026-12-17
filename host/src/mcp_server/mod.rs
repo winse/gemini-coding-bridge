@@ -746,7 +746,7 @@ pub fn exposed_mcp_tools() -> Value {
                     "target": {
                         "type": "string",
                         "enum": browser_launcher::mcp_dispatch_target_enum_values(),
-                        "description": "Target web model platform ('gemini-web' for live Google Search grounding, 'aistudio' for ultra-long context, 'chatgpt' for ChatGPT Web, default 'auto')."
+                        "description": browser_launcher::mcp_dispatch_target_description()
                     },
                     "model": {
                         "type": "string",

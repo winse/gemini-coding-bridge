@@ -1,4 +1,4 @@
-import { classifyDomUserTurn } from '../../storage/history-sync';
+import { classifyDomUserTurn } from '../common/dom-turn-classifier';
 import {
   extractAssistantDisplay,
   extractAssistantText,

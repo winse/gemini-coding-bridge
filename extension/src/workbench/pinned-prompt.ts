@@ -9,12 +9,14 @@ export interface PinnedTurnMetrics {
   totalTurns: number;
   /** Full raw user prompt text (preserving newlines & markdown). */
   rawText: string;
-  /** Single-line collapsed summary text for the compact pinned bar. */
-  previewText: string;
   /** Number of attached image thumbnails / file chips on this user prompt. */
   attachmentCount: number;
   /** True while the inline message editor is open on this user prompt. */
   isEditing: boolean;
+  /** True when the original bubble in the stream is currently expanded (`is-collapsible.is-expanded`). */
+  isOriginalExpanded?: boolean;
+  /** True when the original bubble contains image thumbnails taller than a compact pinned bubble. */
+  hasImageThumbs?: boolean;
   /** Turn section bounding box top in viewport coordinates. */
   turnTop: number;
   /** Turn section bounding box bottom in viewport coordinates. */
@@ -30,11 +32,10 @@ export interface PinnedPromptResolution {
   turnIndex: number;
   totalTurns: number;
   rawText: string;
-  previewText: string;
   attachmentCount: number;
-  /** True when the prompt spans multiple lines or is predicted to exceed a compact line. */
-  isInherentlyExpandable: boolean;
-  /** Negative Y translation (px) that smoothly pushes the bar up when the next turn approaches. */
+  /** True when the prompt exceeds ~3 lines and should show the `展开更多` toggle inside the bubble. */
+  isCollapsible: boolean;
+  /** Negative Y translation (px) that smoothly pushes the pinned bubble up as the next turn arrives. */
   pushOffsetPx: number;
 }
 
@@ -45,36 +46,34 @@ export interface ResolvePinnedTurnPromptInput {
   turns: readonly PinnedTurnMetrics[];
 }
 
+/** Vertical offset (px) from the top edge of `.wb-stream` where the pinned user bubble rests. */
+export const PIN_TOP_OFFSET_PX = 10;
+
 /**
- * Trigger pinning once at most this many pixels of the user bubble's bottom padding remain
- * inside the top edge of `.wb-stream` (at that point the bubble's text has already left view).
+ * Maximum height of an original bubble that matches the pinned bubble's collapsed height and can
+ * therefore hand off seamlessly right at `promptTop <= viewportTop + PIN_TOP_OFFSET_PX`.
  */
-export const PIN_TRIGGER_SLOP_PX = 12;
+export const SEAMLESS_MAX_PROMPT_HEIGHT_PX = 148;
+
+/**
+ * For tall/expanded/image-heavy original bubbles, trigger pinning once at most this many pixels
+ * remain below `viewportTop + PIN_TOP_OFFSET_PX` so the original bubble isn't covered while read.
+ */
+export const TALL_PROMPT_TRIGGER_SLOP_PX = 12;
 
 /** Minimum visible answer height below the viewport top required to keep the last turn pinned. */
 export const LAST_TURN_MIN_REMAINING_PX = 48;
 
-/** Minimum total answer height below the user bubble before a turn qualifies for pinning (avoids flicker on trivial 1-line replies). */
+/** Minimum total answer height below the user bubble before a turn qualifies for pinning. */
 export const MIN_PINNABLE_ANSWER_HEIGHT_PX = 72;
 
-/** Minimum clearance between the bottom of the pinned bar and the next turn's top edge. */
-export const NEXT_TURN_GAP_PX = 12;
-
-/** Normalize a raw user prompt into a clean single-line summary for the collapsed pinned bar. */
-export function formatPinnedPromptPreview(rawText: string): string {
-  return rawText.replace(/\s+/g, ' ').trim();
-}
-
-/** Predict whether a prompt should show the expand toggle even before horizontal width measurement. */
-export function isPromptInherentlyExpandable(rawText: string): boolean {
-  const trimmed = rawText.trim();
-  if (!trimmed) return false;
-  return trimmed.includes('\n') || isLongUserPrompt(trimmed);
-}
+/** Breathing gap (px) preserved between the bottom of the pinned bubble and the next turn's top edge. */
+export const NEXT_TURN_GAP_PX = 16;
 
 /**
  * Resolves which conversation turn's user prompt (if any) should be pinned at the top of
- * the chat stream viewport, along with a smooth push-up offset as the next turn arrives.
+ * the chat stream viewport in its original user-bubble style, along with a smooth push-up
+ * offset as the next turn approaches.
  */
 export function resolvePinnedTurnPrompt(
   input: ResolvePinnedTurnPromptInput,
@@ -82,8 +81,8 @@ export function resolvePinnedTurnPrompt(
   const { viewportTop, streamInnerBottom, barHeight, turns } = input;
   if (turns.length === 0) return null;
 
-  const effectiveBarHeight = Math.max(36, Number.isFinite(barHeight) ? barHeight : 42);
-  const clearance = effectiveBarHeight + NEXT_TURN_GAP_PX;
+  const effectiveBarHeight = Math.max(38, Number.isFinite(barHeight) ? barHeight : 42);
+  const clearance = PIN_TOP_OFFSET_PX + effectiveBarHeight + NEXT_TURN_GAP_PX;
 
   let matched: PinnedPromptResolution | null = null;
 
@@ -96,20 +95,30 @@ export function resolvePinnedTurnPrompt(
       : turn.turnBottom;
 
     if (!turn.rawText.trim() || turn.isEditing) continue;
-    if (turn.promptBottom <= turn.promptTop) continue;
+    const promptHeight = turn.promptBottom - turn.promptTop;
+    if (promptHeight <= 0) continue;
     if (effectiveBottom <= turn.turnTop) continue;
     if (effectiveBottom - turn.promptBottom < MIN_PINNABLE_ANSWER_HEIGHT_PX) continue;
 
-    // Only pin once the user's bubble has genuinely scrolled past the top of the viewport.
-    const promptScrolledOffTop =
-      turn.promptTop < viewportTop && turn.promptBottom <= viewportTop + PIN_TRIGGER_SLOP_PX;
-    if (!promptScrolledOffTop) continue;
+    // Normal or collapsed bubbles hand off seamlessly the instant their top hits `PIN_TOP_OFFSET_PX`;
+    // tall/expanded/image-heavy bubbles wait until their bottom scrolls past the top so reading
+    // the original bubble is never obstructed and nothing pokes out underneath the pinned copy.
+    const isTallOriginal =
+      Boolean(turn.isOriginalExpanded) ||
+      Boolean(turn.hasImageThumbs) ||
+      promptHeight > SEAMLESS_MAX_PROMPT_HEIGHT_PX;
 
-    // Ensure there is still visible turn space before the next turn reaches the top edge
-    // (including the flex gap between turns so the push-up glide finishes cleanly off-screen).
+    const shouldPin = isTallOriginal
+      ? turn.promptTop < viewportTop &&
+        turn.promptBottom <= viewportTop + PIN_TOP_OFFSET_PX + TALL_PROMPT_TRIGGER_SLOP_PX
+      : turn.promptTop <= viewportTop + PIN_TOP_OFFSET_PX + 0.5;
+
+    if (!shouldPin) continue;
+
+    // Keep pinned across the turn and its trailing flex gap until the next turn reaches the top.
     const hasRemainingTurnArea =
       nextTurnTop !== null
-        ? nextTurnTop > viewportTop + 4
+        ? nextTurnTop > viewportTop + PIN_TOP_OFFSET_PX + 0.5
         : effectiveBottom > viewportTop + LAST_TURN_MIN_REMAINING_PX;
     if (!hasRemainingTurnArea) continue;
 
@@ -126,9 +135,8 @@ export function resolvePinnedTurnPrompt(
       turnIndex: turn.turnIndex,
       totalTurns: turn.totalTurns,
       rawText: turn.rawText,
-      previewText: turn.previewText || formatPinnedPromptPreview(turn.rawText),
       attachmentCount: turn.attachmentCount,
-      isInherentlyExpandable: isPromptInherentlyExpandable(turn.rawText),
+      isCollapsible: isLongUserPrompt(turn.rawText),
       pushOffsetPx,
     };
   }
@@ -138,8 +146,8 @@ export function resolvePinnedTurnPrompt(
 
 /**
  * Binary-searches monotonically ordered `.wb-turn` sections to find the rightmost turn
- * whose top edge is strictly above `viewportTop` in O(1) at the bottom and O(log N) mid-thread,
- * avoiding layout reads inside off-screen `content-visibility: auto` historical turns.
+ * whose top edge has reached `viewportTop + PIN_TOP_OFFSET_PX` in O(1) at the bottom and
+ * O(log N) mid-thread, avoiding layout reads inside off-screen `content-visibility: auto` turns.
  */
 export function findCandidateTurnIndex(
   turnEls: readonly HTMLElement[],
@@ -148,9 +156,11 @@ export function findCandidateTurnIndex(
   const count = turnEls.length;
   if (count === 0) return -1;
 
+  const threshold = viewportTop + PIN_TOP_OFFSET_PX + 0.5;
+
   // Fast path: user is almost always reading or streaming at the final turn.
   const lastIdx = count - 1;
-  if (turnEls[lastIdx]!.getBoundingClientRect().top < viewportTop) {
+  if (turnEls[lastIdx]!.getBoundingClientRect().top <= threshold) {
     return lastIdx;
   }
 
@@ -160,7 +170,7 @@ export function findCandidateTurnIndex(
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     const top = turnEls[mid]!.getBoundingClientRect().top;
-    if (top < viewportTop) {
+    if (top <= threshold) {
       candidate = mid;
       lo = mid + 1;
     } else {
@@ -182,7 +192,6 @@ function findTurnPromptElement(turnEl: HTMLElement): HTMLElement | null {
       return child;
     }
   }
-  // Fallback for older/custom DOM fixtures that don't stamp `data-turn-prompt`.
   for (let i = 0; i < turnEl.children.length; i += 1) {
     const child = turnEl.children[i] as HTMLElement;
     if (child.classList.contains('wb-msg-user') && child.querySelector('.wb-user-bubble')) {
@@ -254,9 +263,12 @@ export function readPinnedPromptFromStream(
       ? parsedTurnTotal
       : Math.max(turnEls.length, turnIndex);
 
-  const attachmentCount = promptEl.querySelectorAll(
-    '.wb-bubble-img-thumb, [data-testid="wb-user-bubble-file-chip"]',
-  ).length;
+  const imageThumbCount = promptEl.querySelectorAll('.wb-bubble-img-thumb').length;
+  const fileChipCount = promptEl.querySelectorAll('[data-testid="wb-user-bubble-file-chip"]').length;
+  const attachmentCount = imageThumbCount + fileChipCount;
+  const isOriginalExpanded = Boolean(
+    bubbleEl?.classList.contains('is-collapsible') && bubbleEl.classList.contains('is-expanded'),
+  );
 
   const key = promptEl.dataset.msgId || candidateTurn.dataset.turnKey || `turn-${turnIndex}`;
 
@@ -266,9 +278,10 @@ export function readPinnedPromptFromStream(
       turnIndex,
       totalTurns,
       rawText,
-      previewText: formatPinnedPromptPreview(rawText),
       attachmentCount,
       isEditing,
+      isOriginalExpanded,
+      hasImageThumbs: imageThumbCount > 0,
       turnTop: turnRect.top,
       turnBottom: turnRect.bottom,
       promptTop: promptRect.top,
@@ -285,7 +298,6 @@ export function readPinnedPromptFromStream(
       turnIndex: turnIndex + 1,
       totalTurns,
       rawText: '',
-      previewText: '',
       attachmentCount: 0,
       isEditing: false,
       turnTop: nextRect.top,

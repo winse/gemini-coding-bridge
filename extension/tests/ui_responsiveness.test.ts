@@ -258,7 +258,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
 
     window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0 }));
     settingsBtn.click();
-    expect(root.textContent).toContain('权限与交互设置');
+    expect(root.textContent).toContain('权限与使用习惯');
 
     app.dispose();
     root.remove();
@@ -321,13 +321,13 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
 
     // Clicking copy Extension ID starts auto-handshake polling indicator
     root.querySelector<HTMLButtonElement>('[data-testid="btn-copy-extension-id"]')!.click();
-    expect(root.textContent).toContain('正在自动监听本地 Host 握手');
+    expect(root.textContent).toContain('正在自动检测本地助手连接');
 
     // Once Host connects, live verification card reflects readiness
     app.updateDashboard(connectedState);
     const rightCards = Array.from(root.querySelectorAll('.setup-col:last-child > .panel-card'));
     expect((rightCards[0] as HTMLElement).dataset.testid).toBe('card-live-verify');
-    expect(rightCards[0]!.textContent).toContain('本地 Host 连接与项目授权');
+    expect(rightCards[0]!.textContent).toContain('授权代码文件夹');
 
     root.remove();
   });

@@ -4,6 +4,20 @@ import { PersistedModelSelection, WebModelPlatform } from '../../storage/prefere
 import { readAIStudioRunSettingsModelSnapshot } from '../aistudio/model-picker';
 import { isInsideGcbUi } from '../common/dom';
 import {
+  CJK_THINKING_LEVEL_LABELS,
+  doesModelLabelMatchSelection,
+  extractModelShortNameFromOption,
+  formatModelDisplayLabel,
+  isAutoModelLabel,
+  KNOWN_THINKING_LEVEL_LABELS,
+  matchesCurrentModelLabel,
+  matchesCurrentSubOptionLabel,
+  ModelDisplayLabelParts,
+  normalizeModelPickerHierarchy,
+  resolveModelDisplayLabel,
+  splitModelDisplayLabel,
+} from '../common/model-picker-labels';
+import {
   collectLeafTexts,
   escapeRegExp,
   EXCLUDED_MENU_BUTTON_RE,
@@ -16,6 +30,18 @@ import {
   looksLikeExcludedTrigger,
   THINKING_LEVEL_TRIGGER_RE,
 } from '../common/model-picker-shared';
+
+export {
+  doesModelLabelMatchSelection,
+  extractModelShortNameFromOption,
+  formatModelDisplayLabel,
+  isAutoModelLabel,
+  matchesCurrentSubOptionLabel,
+  normalizeModelPickerHierarchy,
+  resolveModelDisplayLabel,
+  splitModelDisplayLabel,
+};
+export type { ModelDisplayLabelParts };
 
 const STEALTH_STYLE_ID = 'gcb-stealth-model-overlay-style';
 
@@ -136,198 +162,6 @@ const MENU_PANEL_SELECTORS = [
   '.cdk-overlay-container [role="listbox"]',
   '.cdk-overlay-container .cdk-overlay-pane',
 ];
-
-
-const KNOWN_THINKING_LEVEL_LABELS = new Set([
-  'off',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'extra high',
-  'max',
-  '关闭',
-  '极低',
-  '低',
-  '中',
-  '高',
-  '超高',
-]);
-
-const CJK_THINKING_LEVEL_LABELS = new Set(['关闭', '极低', '低', '中', '高', '超高']);
-
-export interface ModelDisplayLabelParts {
-  modelName: string;
-  thinkingLevel: string | null;
-}
-
-const VERSIONED_MODEL_DESC_RE =
-  /^(?:Gemini\s+)?\d+(?:\.\d+)*\s+([A-Z][A-Za-z0-9._-]*(?:\s+[A-Z][A-Za-z0-9._-]*)?)$/;
-
-const AUTO_MODEL_LABEL_RE = /^(?:auto|自动)$/i;
-
-export function isAutoModelLabel(label: string | null | undefined): boolean {
-  return AUTO_MODEL_LABEL_RE.test((label ?? '').replace(/\s+/g, ' ').trim());
-}
-
-/**
- * Extracts the concise model name for display on the pill trigger from a menu option.
- * For Gemini's task-oriented menu titles whose subtitle holds the actual model name
- * (e.g. `label: "Deeper analysis", description: "4 Neon"` -> `"Neon"`,
- * `label: "Code and complex work", description: "4 Carbon"` -> `"Carbon"`),
- * this returns the concise model name while preserving labels like `"Auto"`, `"Fast"`,
- * or `"Gemini 2.5 Pro"`.
- */
-export function extractModelShortNameFromOption(
-  opt: Pick<ModelPickerOptionInfo, 'label' | 'description'>,
-): string {
-  const label = (opt.label ?? '').replace(/\s+/g, ' ').trim();
-  const desc = (opt.description ?? '').replace(/\s+/g, ' ').trim();
-  if (!desc) return label;
-  const m = desc.match(VERSIONED_MODEL_DESC_RE);
-  if (m?.[1]) {
-    const candidate = m[1].trim();
-    if (candidate) {
-      const labelContainsCandidate = new RegExp(
-        `(?:^|[\\s·•\\-/|()])${escapeRegExp(candidate)}(?:$|[\\s·•\\-/|()])`,
-        'i',
-      ).test(label);
-      if (!labelContainsCandidate) {
-        return candidate;
-      }
-    }
-  }
-  return label;
-}
-
-export function formatModelDisplayLabel(parts: ModelDisplayLabelParts): string {
-  const name = parts.modelName.replace(/\s+/g, ' ').trim();
-  const level = (parts.thinkingLevel ?? '').replace(/\s+/g, ' ').trim();
-  if (!name) return level;
-  if (!level) return name;
-  return `${name} ${level}`;
-}
-
-/**
- * Resolves a model label into canonical display parts (`modelName` + optional `thinkingLevel`),
- * always preferring the actual model name over task-oriented menu titles
- * (e.g. `"Deeper analysis High"` -> `{ modelName: "Neon", thinkingLevel: "High" }`,
- * `"Code and complex work High"` -> `{ modelName: "Carbon", thinkingLevel: "High" }`).
- */
-export function resolveModelDisplayLabel(
-  rawLabel: string | null | undefined,
-  options: readonly ModelPickerOptionInfo[] = [],
-  hintSubmenuLabel?: string | null,
-): ModelDisplayLabelParts {
-  const parts = splitModelDisplayLabel(rawLabel, options, hintSubmenuLabel);
-  const rawTrimmed = (rawLabel ?? '').replace(/\s+/g, ' ').trim();
-  const baseLower = parts.modelName.toLowerCase();
-  const rawLower = rawTrimmed.toLowerCase();
-  if (!baseLower && !rawLower) {
-    return parts;
-  }
-  const matchedPrimary = options.find((o) => {
-    if (o.submenuParent) return false;
-    const optLabel = o.label.replace(/\s+/g, ' ').trim().toLowerCase();
-    const optDesc = (o.description ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
-    return (
-      (baseLower && (optLabel === baseLower || (optDesc && optDesc === baseLower))) ||
-      (rawLower && (optLabel === rawLower || (optDesc && optDesc === rawLower)))
-    );
-  });
-  if (!matchedPrimary) {
-    return parts;
-  }
-  const shortName = extractModelShortNameFromOption(matchedPrimary);
-  const isTaskMenuTitle =
-    Boolean(shortName) &&
-    shortName.toLowerCase() !== matchedPrimary.label.replace(/\s+/g, ' ').trim().toLowerCase() &&
-    (baseLower === matchedPrimary.label.replace(/\s+/g, ' ').trim().toLowerCase() ||
-      rawLower === matchedPrimary.label.replace(/\s+/g, ' ').trim().toLowerCase());
-  const cleanHint = (hintSubmenuLabel ?? '').replace(/\s+/g, ' ').trim() || null;
-  const resolvedLevel = isAutoModelLabel(shortName)
-    ? null
-    : (parts.thinkingLevel ?? (isTaskMenuTitle ? cleanHint : null));
-  return {
-    modelName: shortName || parts.modelName,
-    thinkingLevel: resolvedLevel,
-  };
-}
-
-/**
- * Splits a combined model trigger label (e.g. `"Neon High"`, `"2.5 Pro Extra high"`, `"Neon 高"`)
- * into its primary model name and trailing thinking-level token so Workbench can match Gemini's
- * two-tone pill typography (medium primary model name + muted regular thinking level).
- */
-export function splitModelDisplayLabel(
-  rawLabel: string | null | undefined,
-  options: readonly ModelPickerOptionInfo[] = [],
-  hintSubmenuLabel?: string | null,
-): ModelDisplayLabelParts {
-  const trimmed = (rawLabel ?? '').replace(/\s+/g, ' ').trim();
-  if (!trimmed) {
-    return { modelName: '', thinkingLevel: null };
-  }
-
-  const candidateMap = new Map<string, string>();
-  const addCandidate = (token: string | null | undefined) => {
-    const clean = (token ?? '').replace(/\s+/g, ' ').trim();
-    if (!clean) return;
-    const key = clean.toLowerCase();
-    if (!candidateMap.has(key)) {
-      candidateMap.set(key, clean);
-    }
-  };
-  for (const opt of options) {
-    if (opt.submenuParent) {
-      addCandidate(opt.label);
-    }
-  }
-  addCandidate(hintSubmenuLabel);
-  for (const known of KNOWN_THINKING_LEVEL_LABELS) {
-    addCandidate(known);
-  }
-
-  // Match longest candidate first so "Extra high" wins over "High" and "超高" wins over "高"
-  const candidates = Array.from(candidateMap.values()).sort((a, b) => b.length - a.length);
-
-  for (const cand of candidates) {
-    const escaped = escapeRegExp(cand);
-    const isCjk = /[\u4e00-\u9fff]/.test(cand);
-    if (isCjk) {
-      const spacedMatch = trimmed.match(
-        new RegExp(`^(.+?)\\s*(?:[·•\\-–—/|]\\s*|\\s+)(${escaped})$`),
-      );
-      if (spacedMatch?.[1] && spacedMatch[2]) {
-        const base = spacedMatch[1].trim();
-        if (base) return { modelName: base, thinkingLevel: spacedMatch[2] };
-      }
-      // For compact CJK suffixes without spaces (e.g. "Neon高" or "Neon超高"), avoid splitting
-      // ordinary Chinese words like "运行中" on a single-character suffix.
-      const compactRe =
-        cand.length >= 2
-          ? new RegExp(`^(.+?)(${escaped})$`)
-          : new RegExp(`^(.*[A-Za-z0-9)])(${escaped})$`);
-      const compactMatch = trimmed.match(compactRe);
-      if (compactMatch?.[1] && compactMatch[2]) {
-        const base = compactMatch[1].trim();
-        if (base) return { modelName: base, thinkingLevel: compactMatch[2] };
-      }
-      continue;
-    }
-
-    const latinMatch = trimmed.match(
-      new RegExp(`^(.+?)(?:\\s*[·•\\-–—/|]\\s*|\\s+)(${escaped})$`, 'i'),
-    );
-    if (latinMatch?.[1] && latinMatch[2]) {
-      const base = latinMatch[1].trim();
-      if (base) return { modelName: base, thinkingLevel: latinMatch[2] };
-    }
-  }
-
-  return { modelName: trimmed, thinkingLevel: null };
-}
 
 function hasSubmenuTriggerAttrs(el: HTMLElement): boolean {
   if (el.classList.contains('mat-mdc-menu-item-submenu-trigger')) return true;
@@ -601,137 +435,6 @@ function collectSubmenuTriggersFromOpenMenus(
   }
 
   return results;
-}
-
-function matchesCurrentModelLabel(info: ModelPickerOptionInfo, currentLabel: string | null): boolean {
-  if (info.selected) return true;
-  if (!currentLabel) return false;
-  const cur = currentLabel.trim().toLowerCase();
-  const lbl = info.label.trim().toLowerCase();
-  const desc = (info.description ?? '').trim().toLowerCase();
-  const shortName = extractModelShortNameFromOption(info).trim().toLowerCase();
-  if (lbl === cur || desc === cur || (shortName && shortName === cur)) return true;
-  const curBase = splitModelDisplayLabel(currentLabel).modelName.trim().toLowerCase();
-  if (curBase && (curBase === lbl || curBase === desc || (shortName && curBase === shortName))) {
-    return true;
-  }
-  // e.g. trigger shows "Neon" or "Neon High" while subtitle says "4 Neon"
-  const curFirstWord = cur.split(/\s+/)[0] ?? '';
-  if (curFirstWord.length >= 3 && (desc.includes(curFirstWord) || lbl.includes(curFirstWord))) {
-    return true;
-  }
-  return false;
-}
-
-
-export function matchesCurrentSubOptionLabel(
-  info: Pick<ModelPickerOptionInfo, 'label' | 'selected'>,
-  currentLabel: string | null,
-): boolean {
-  if (!currentLabel) return Boolean(info.selected);
-  const cur = currentLabel.trim().toLowerCase();
-  const lbl = info.label.trim().toLowerCase();
-  if (!cur || !lbl) return Boolean(info.selected);
-  if (cur === lbl) return true;
-  if (/[\u4e00-\u9fff]/.test(lbl)) {
-    return cur.endsWith(lbl) || cur.includes(` ${lbl}`);
-  }
-  const re = new RegExp(`(?:^|[\\s·•\\-/|()])${escapeRegExp(lbl)}(?:$|[\\s·•\\-/|()])`, 'i');
-  return re.test(cur);
-}
-
-/**
- * Ensures model picker options maintain a clean two-tier hierarchy (`primary` vs `submenuParent`)
- * even when the underlying page DOM briefly exposes both panes simultaneously or flattens
- * thinking-level options (`Low` / `Medium` / `High`) alongside primary models.
- */
-export function normalizeModelPickerHierarchy(
-  rawOptions: readonly ModelPickerOptionInfo[],
-  currentLabel: string | null,
-  opts?: { syncSelectionFromLabel?: boolean },
-): ModelPickerOptionInfo[] {
-  const deduped: ModelPickerOptionInfo[] = [];
-  const seen = new Set<string>();
-  for (const raw of rawOptions) {
-    const label = raw.label.trim();
-    if (!label) continue;
-    const subParent = raw.submenuParent?.trim() || undefined;
-    const key = `${(subParent ?? '').toLowerCase()}::${label.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    deduped.push({
-      label,
-      ...(raw.description ? { description: raw.description } : {}),
-      selected: Boolean(raw.selected),
-      ...(subParent ? { submenuParent: subParent } : {}),
-    });
-  }
-
-  let normalized = deduped;
-  const hasExplicitSub = deduped.some((o) => Boolean(o.submenuParent));
-  if (!hasExplicitSub) {
-    const levelCandidates = deduped.filter((o) =>
-      KNOWN_THINKING_LEVEL_LABELS.has(o.label.trim().toLowerCase()),
-    );
-    const nonLevelCandidates = deduped.filter(
-      (o) => !KNOWN_THINKING_LEVEL_LABELS.has(o.label.trim().toLowerCase()),
-    );
-    if (levelCandidates.length >= 2 && nonLevelCandidates.length >= 2) {
-      const useChineseGroup = levelCandidates.every((o) =>
-        CJK_THINKING_LEVEL_LABELS.has(o.label.trim().toLowerCase()),
-      );
-      const fallbackGroup = useChineseGroup ? '思考等级' : 'Thinking level';
-      normalized = [
-        ...nonLevelCandidates,
-        ...levelCandidates.map((o) => ({
-          ...o,
-          submenuParent: fallbackGroup,
-        })),
-      ];
-    }
-  }
-
-  // Reconcile `selected` flags for submenu groups from `currentLabel` when requested or absent
-  const subGroupNames = new Set(
-    normalized.map((o) => o.submenuParent).filter((p): p is string => Boolean(p)),
-  );
-  for (const groupName of subGroupNames) {
-    const groupItems = normalized.filter((o) => o.submenuParent === groupName);
-    const labelMatched = groupItems.filter((o) =>
-      matchesCurrentSubOptionLabel({ label: o.label, selected: false }, currentLabel),
-    );
-    const hasExistingCheck = groupItems.some((o) => o.selected);
-    let winningMatch: ModelPickerOptionInfo | undefined;
-    if (labelMatched.length === 1) {
-      winningMatch = labelMatched[0];
-    } else if (labelMatched.length > 1) {
-      const sorted = [...labelMatched].sort((a, b) => b.label.length - a.label.length);
-      if (sorted[0]!.label.length > sorted[1]!.label.length) {
-        winningMatch = sorted[0];
-      }
-    }
-    if (winningMatch && (opts?.syncSelectionFromLabel || !hasExistingCheck)) {
-      const winner = winningMatch.label;
-      normalized = normalized.map((o) =>
-        o.submenuParent === groupName ? { ...o, selected: o.label === winner } : o,
-      );
-    }
-  }
-
-  if (opts?.syncSelectionFromLabel && currentLabel) {
-    const primaries = normalized.filter((o) => !o.submenuParent);
-    const matchedPrimaries = primaries.filter((o) =>
-      matchesCurrentModelLabel({ ...o, selected: false }, currentLabel),
-    );
-    if (matchedPrimaries.length === 1) {
-      const winner = matchedPrimaries[0]!.label;
-      normalized = normalized.map((o) =>
-        !o.submenuParent ? { ...o, selected: o.label === winner } : o,
-      );
-    }
-  }
-
-  return normalized;
 }
 
 function findDistinctOpenMenuPanels(doc: Document): HTMLElement[] {
@@ -1675,80 +1378,6 @@ export function selectModelPickerOption(
   return runSerializedMenuOp(doc, () =>
     selectModelPickerOptionInner(doc, platform, targetLabel, submenuParent),
   );
-}
-
-function normalizeLabelToken(label: string | null | undefined): string {
-  return (label ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
-}
-
-export function doesModelLabelMatchSelection(
-  currentLabel: string | null | undefined,
-  selection: PersistedModelSelection,
-  options: readonly ModelPickerOptionInfo[] = [],
-  opts?: { trustOptionSelection?: boolean },
-): boolean {
-  const cur = normalizeLabelToken(currentLabel);
-  if (!cur) return false;
-  const targetCur = normalizeLabelToken(selection.currentLabel);
-  const targetPrimary = normalizeLabelToken(selection.primaryLabel);
-  const targetSub = normalizeLabelToken(selection.submenuLabel);
-
-  if (targetSub) {
-    const subMatchedByLabel = matchesCurrentSubOptionLabel(
-      { label: selection.submenuLabel!, selected: false },
-      currentLabel ?? null,
-    );
-    if (!subMatchedByLabel) {
-      // Some models omit their default thinking level from the trigger label (e.g. "Neon" for "Medium").
-      // When reading a fresh page snapshot whose submenu checkmark confirms the exact level and the label
-      // does not show a conflicting level token, accept it as matched.
-      const subMatchedByOption = Boolean(
-        opts?.trustOptionSelection &&
-          !splitModelDisplayLabel(currentLabel, options, selection.submenuLabel).thinkingLevel &&
-          options.some(
-            (o) =>
-              Boolean(o.submenuParent) &&
-              Boolean(o.selected) &&
-              normalizeLabelToken(o.label) === targetSub &&
-              (!selection.submenuParent ||
-                normalizeLabelToken(o.submenuParent) === normalizeLabelToken(selection.submenuParent)),
-          ),
-      );
-      if (!subMatchedByOption) return false;
-    }
-  }
-
-  if (targetCur && cur === targetCur) return true;
-  if (targetPrimary && cur === targetPrimary) return true;
-
-  if (targetPrimary && options.length > 0) {
-    const primaryOpt = options.find(
-      (o) => !o.submenuParent && normalizeLabelToken(o.label) === targetPrimary,
-    );
-    if (primaryOpt && matchesCurrentModelLabel({ ...primaryOpt, selected: false }, currentLabel ?? null)) {
-      return true;
-    }
-  }
-
-  // Compare primary base label ignoring trailing thinking-level tokens (e.g. "Neon" vs "Neon High")
-  if (targetCur) {
-    const curBase = normalizeLabelToken(
-      splitModelDisplayLabel(currentLabel, options, selection.submenuLabel).modelName,
-    );
-    const targetBase = normalizeLabelToken(
-      splitModelDisplayLabel(selection.currentLabel, options, selection.submenuLabel).modelName,
-    );
-    if (curBase && targetBase && curBase === targetBase) {
-      return true;
-    }
-    const curFirst = cur.split(/\s+/)[0] ?? '';
-    const targetFirst = targetCur.split(/\s+/)[0] ?? '';
-    if (targetSub && curFirst.length >= 3 && curFirst === targetFirst) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 /**

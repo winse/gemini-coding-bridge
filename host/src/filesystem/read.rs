@@ -308,6 +308,69 @@ pub fn collect_workspace_bootstrap(canonical_root: &Path, project_name: &str) ->
     collect_workspace_bootstrap_with_lessons_dir(canonical_root, project_name, None)
 }
 
+fn read_git_head_branch(canonical_root: &Path) -> Option<String> {
+    let dot_git = canonical_root.join(".git");
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let raw_dir = content
+            .lines()
+            .next()
+            .and_then(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        let git_dir = Path::new(raw_dir);
+        if git_dir.is_absolute() {
+            git_dir.join("HEAD")
+        } else {
+            canonical_root.join(git_dir).join("HEAD")
+        }
+    } else {
+        return None;
+    };
+    let head = fs::read_to_string(head_path).ok()?;
+    let trimmed = head.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        let b = branch.trim();
+        if !b.is_empty() {
+            return Some(b.to_string());
+        }
+    }
+    if let Some(other_ref) = trimmed.strip_prefix("ref: ") {
+        let r = other_ref.trim();
+        if !r.is_empty() {
+            return Some(r.to_string());
+        }
+    }
+    Some("HEAD".to_string())
+}
+
+fn parse_porcelain_branch_header(header_line: &str) -> Option<String> {
+    let rest = header_line.strip_prefix("## ")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with("HEAD (no branch)") {
+        return Some("HEAD".to_string());
+    }
+    if let Some(unborn) = rest
+        .strip_prefix("No commits yet on ")
+        .or_else(|| rest.strip_prefix("Initial commit on "))
+    {
+        let b = unborn.trim();
+        return if b.is_empty() { None } else { Some(b.to_string()) };
+    }
+    let before_upstream = rest.split("...").next().unwrap_or(rest).trim();
+    if before_upstream.is_empty() {
+        None
+    } else {
+        Some(before_upstream.to_string())
+    }
+}
+
 pub fn collect_workspace_bootstrap_with_lessons_dir(
     canonical_root: &Path,
     project_name: &str,
@@ -355,32 +418,36 @@ pub fn collect_workspace_bootstrap_with_lessons_dir(
     }
     let tree_truncated_count = total_tree_seen.saturating_sub(tree.len());
 
-    // Quick Git snapshot (300ms timeout)
+    // Quick Git snapshot (single git spawn for branch + status, with instant .git/HEAD fallback)
     let git = if canonical_root.join(".git").exists() {
-        let branch = run_git_quick(
-            canonical_root,
-            &["rev-parse", "--abbrev-ref", "HEAD"],
-            BOOTSTRAP_GIT_TIMEOUT_MS,
-        )
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
         let status_raw = run_git_quick(
             canonical_root,
-            &["status", "--porcelain", "-uno"],
+            &["status", "--porcelain", "-b", "-uno"],
             BOOTSTRAP_GIT_TIMEOUT_MS,
         );
+        let mut branch: Option<String> = None;
         let (status_lines, status_truncated) = match status_raw {
             Some(raw) => {
-                let all: Vec<String> = raw
-                    .lines()
-                    .map(|l| l.trim_end().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
+                let mut all: Vec<String> = Vec::new();
+                for line in raw.lines() {
+                    let trimmed_end = line.trim_end();
+                    if trimmed_end.is_empty() {
+                        continue;
+                    }
+                    if branch.is_none() && trimmed_end.starts_with("## ") {
+                        branch = parse_porcelain_branch_header(trimmed_end);
+                        continue;
+                    }
+                    all.push(trimmed_end.to_string());
+                }
                 let trunc = all.len().saturating_sub(BOOTSTRAP_MAX_GIT_STATUS_LINES);
                 (all.into_iter().take(BOOTSTRAP_MAX_GIT_STATUS_LINES).collect(), trunc)
             }
             None => (Vec::new(), 0),
         };
+        if branch.is_none() {
+            branch = read_git_head_branch(canonical_root);
+        }
         Some(json!({
             "branch": branch,
             "status": status_lines,

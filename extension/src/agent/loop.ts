@@ -8,6 +8,7 @@ import {
   TextAttachmentPayload,
 } from '../adapter/common/types';
 import { isSnapshotVisiblyEmpty } from '../adapter/common/display';
+import { detectPlatformFromConversationKey, getPlatformDescriptor } from '../platform/registry';
 import { isSamePayloadText, normalizeComparablePayload } from '../adapter/common/payload';
 import { ProjectFolderRef } from '../storage/projects';
 import { PermissionMode, ToolClient, ToolPreviewInfo } from '../native/client';
@@ -235,6 +236,10 @@ export interface ContinueConversationInput {
   projectNameOverride?: string;
   projectFolders?: ProjectFolderRef[];
   sendImmediately?: boolean;
+  /** Optional freshly-captured page snapshot to avoid a redundant content-script IPC round-trip. */
+  initialSnapshot?: ConversationSnapshot;
+  /** When true, return right after `persistAndEmit()` so the caller can acknowledge UI immediately and trigger `confirmAndSendPending()` asynchronously. */
+  deferOutboundSend?: boolean;
 }
 
 export type SteerDeliveryOutcome =
@@ -309,6 +314,10 @@ export function isActiveAgentState(state: AgentStateName | undefined | null): bo
   return Boolean(state && ACTIVE_AGENT_STATES.has(state));
 }
 
+function resolvePlatformStatusLabel(platform?: WebModelPlatform): string {
+  return getPlatformDescriptor(platform ?? 'gemini').statusLabel;
+}
+
 export interface StartTaskInput {
   tabId: number;
   workspaceId: string;
@@ -325,6 +334,12 @@ export interface StartTaskInput {
   platform?: WebModelPlatform;
   inheritedModifiedFiles?: string[];
   inheritedTestStatus?: TaskCheckpoint['testStatus'];
+  /** Optional freshly-captured page snapshot to avoid a redundant content-script IPC round-trip. */
+  initialSnapshot?: ConversationSnapshot;
+  /** Optional human-readable model label to record on the initial checkpoint in a single write. */
+  initialModelLabel?: string;
+  /** When true, return right after `persistAndEmit()` so the caller can acknowledge UI immediately and trigger `confirmAndSendPending()` asynchronously. */
+  deferOutboundSend?: boolean;
 }
 
 type StateListener = (checkpoint: TaskCheckpoint | null) => void;
@@ -1137,20 +1152,21 @@ export class AgentRuntime {
     this.unsentDraftPollHits = 0;
     this.ignoredPreEditSignatures.clear();
 
-    const hello = await this.host.hello();
+    const [hello, snap] = await Promise.all([
+      this.host.hello(),
+      input.initialSnapshot ? Promise.resolve(input.initialSnapshot) : this.adapter.snapshot(),
+    ]);
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
       throw new Error(`Protocol version mismatch: Host=${hello.protocolVersion}`);
     }
 
-    const snap = await this.adapter.snapshot();
     const sessionId =
       input.sessionIdOverride ??
       `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const requestId = 'r1';
     const platform: WebModelPlatform =
-      input.platform ??
-      (snap.conversationKey.startsWith('aistudio:') ? 'aistudio' : 'gemini');
-    const platformLabel = platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      input.platform ?? detectPlatformFromConversationKey(snap.conversationKey, 'gemini');
+    const platformLabel = resolvePlatformStatusLabel(platform);
 
     const binding: ConversationBinding = {
       tabId: input.tabId,
@@ -1160,22 +1176,22 @@ export class AgentRuntime {
       workspaceId: input.workspaceId,
     };
 
-    const bound = await this.host.bindSession({
-      sessionId,
-      parentSessionId: this.subagentContext?.parentSessionId,
-      workspaceId: input.workspaceId,
-      mode: input.mode,
-      scopePaths: this.subagentContext?.scopePaths,
-      agentAllowedCommands: input.agentAllowedCommands,
-    });
-
-    if (!this.subagentContext && this.host.listMcpServers) {
-      try {
-        const mcpSnap = await this.host.listMcpServers(input.workspaceId);
-        this.mcpCatalog.updateSnapshot(mcpSnap);
-      } catch {
-        // Non-fatal if MCP catalog unavailable
-      }
+    const [bound, mcpSnap] = await Promise.all([
+      this.host.bindSession({
+        sessionId,
+        parentSessionId: this.subagentContext?.parentSessionId,
+        workspaceId: input.workspaceId,
+        mode: input.mode,
+        scopePaths: this.subagentContext?.scopePaths,
+        agentAllowedCommands: input.agentAllowedCommands,
+        includeBootstrap: !this.subagentContext,
+      }),
+      !this.subagentContext && this.host.listMcpServers
+        ? this.host.listMcpServers(input.workspaceId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    if (mcpSnap) {
+      this.mcpCatalog.updateSnapshot(mcpSnap);
     }
     const readOnlyMcpOnly =
       input.mode === 'ask' ||
@@ -1218,6 +1234,8 @@ export class AgentRuntime {
           enableSubagents: Boolean(this.orchestrator),
           mcpTools: activeMcpTools,
           readOnlyMcpOnly,
+          supportsCloudConnectors: getPlatformDescriptor(input.platform ?? 'gemini').capabilities
+            .supportsCloudConnectors,
           bootstrap: bound.bootstrap,
         });
 
@@ -1228,6 +1246,8 @@ export class AgentRuntime {
     const willAutoSend =
       input.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
 
+    const startNow = Date.now();
+    const cleanInitialModelLabel = (input.initialModelLabel ?? '').replace(/\s+/g, ' ').trim();
     this.current = {
       sessionId,
       ...(input.accountKey ? { accountKey: input.accountKey } : {}),
@@ -1257,7 +1277,7 @@ export class AgentRuntime {
       currentActivity: willAutoSend
         ? `初始任务提示词已生成，正在自动发送到 ${platformLabel}...`
         : `初始任务提示词已生成，等待确认发送到 ${platformLabel}`,
-      phaseStartedAtMs: Date.now(),
+      phaseStartedAtMs: startNow,
       recentSummary: '已初始化任务与会话基线',
       modifiedFiles: input.inheritedModifiedFiles ? [...input.inheritedModifiedFiles] : [],
       testStatus: input.inheritedTestStatus ?? 'not_run',
@@ -1271,7 +1291,7 @@ export class AgentRuntime {
       finalSummary: null,
       logs: [
         {
-          timestampMs: Date.now(),
+          timestampMs: startNow,
           round: 1,
           kind: 'info',
           summary: `绑定项目 ${bound.projectName}（通道：${platformLabel} · 模式：${input.mode.toUpperCase()}）`,
@@ -1279,10 +1299,10 @@ export class AgentRuntime {
       ],
       messages: [
         {
-          id: `msg-u-${Date.now().toString(36)}`,
+          id: `msg-u-${startNow.toString(36)}`,
           role: 'user',
           round: 1,
-          timestampMs: Date.now(),
+          timestampMs: startNow,
           parts: [{ kind: 'text', text: input.userTask }],
         },
       ],
@@ -1297,14 +1317,16 @@ export class AgentRuntime {
       waitBaselineCount: snap.assistantTurnCount,
       waitBaselineKey: snap.assistantMessageKey,
       lastProcessedTurnSignature: null,
-      updatedAtMs: Date.now(),
+      ...(cleanInitialModelLabel ? { activeModelLabel: cleanInitialModelLabel } : {}),
+      startedAtMs: startNow,
+      updatedAtMs: startNow,
     };
 
     this.adapter.markTurnBaseline(snap);
     await this.persistAndEmit();
 
-    if (willAutoSend) {
-      await this.confirmAndSendPending();
+    if (willAutoSend && !input.deferOutboundSend) {
+      await this.confirmAndSendPending({ initialSnapshot: snap });
     }
 
     return this.current;
@@ -1335,6 +1357,7 @@ export class AgentRuntime {
       workspaceId: cp.binding.workspaceId,
       mode: cp.mode,
       scopePaths: this.subagentContext?.scopePaths,
+      includeBootstrap: false,
     });
     this.needsHostRebind = false;
 
@@ -1361,7 +1384,7 @@ export class AgentRuntime {
         label: '本轮标识',
       }),
     ].join('\n');
-    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+    const platformLabel = resolvePlatformStatusLabel(cp.platform);
     cp.state = 'SEND_RESULT';
     cp.sendingOutbound = true;
     cp.phaseStartedAtMs = Date.now();
@@ -1407,7 +1430,7 @@ export class AgentRuntime {
     this.consecutivePollErrors = 0;
     this.ignoredPreEditSignatures.clear();
 
-    const snap = await this.adapter.snapshot();
+    const snap = input.initialSnapshot ?? (await this.adapter.snapshot());
     if (
       cp.binding.conversationKey === 'conv:new' &&
       snap.documentId === cp.binding.documentId &&
@@ -1458,14 +1481,24 @@ export class AgentRuntime {
       cp.agentAllowedCommands = input.agentAllowedCommands;
     }
 
-    const bound = await this.host.bindSession({
-      sessionId: cp.sessionId,
-      parentSessionId: this.subagentContext?.parentSessionId,
-      workspaceId: cp.binding.workspaceId,
-      mode: cp.mode,
-      scopePaths: this.subagentContext?.scopePaths,
-      agentAllowedCommands: cp.agentAllowedCommands,
-    });
+    const needsBootstrap = cp.protocolBootstrapped === false;
+    const [bound, continueMcpSnap] = await Promise.all([
+      this.host.bindSession({
+        sessionId: cp.sessionId,
+        parentSessionId: this.subagentContext?.parentSessionId,
+        workspaceId: cp.binding.workspaceId,
+        mode: cp.mode,
+        scopePaths: this.subagentContext?.scopePaths,
+        agentAllowedCommands: cp.agentAllowedCommands,
+        includeBootstrap: needsBootstrap,
+      }),
+      needsBootstrap && !this.subagentContext && this.host.listMcpServers
+        ? this.host.listMcpServers(cp.binding.workspaceId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    if (continueMcpSnap) {
+      this.mcpCatalog.updateSnapshot(continueMcpSnap);
+    }
     if (input.projectId) {
       cp.projectId = input.projectId;
     }
@@ -1505,7 +1538,7 @@ export class AgentRuntime {
         snap.text.trim().length > 0 &&
         !cp.finalSummary);
 
-    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+    const platformLabel = resolvePlatformStatusLabel(cp.platform);
     const priorFileLock = cp.pendingFileLock ?? null;
     const priorFileLockBatch = this.pendingFileLockBatch ?? priorFileLock?.batchState ?? null;
     this.lastCompletedTurnMissedEnvelope = false;
@@ -1556,14 +1589,6 @@ export class AgentRuntime {
     }
 
     if (cp.protocolBootstrapped === false) {
-      if (!this.subagentContext && this.host.listMcpServers) {
-        try {
-          const mcpSnap = await this.host.listMcpServers(cp.binding.workspaceId);
-          this.mcpCatalog.updateSnapshot(mcpSnap);
-        } catch {
-          // Non-fatal if MCP catalog unavailable
-        }
-      }
       const readOnlyMcpOnly = cp.mode === 'ask';
       const activeMcpTools = this.mcpCatalog.getActiveTools({ readOnlyOnly: readOnlyMcpOnly });
       const bootstrapPrompt = buildInitialTaskPrompt({
@@ -1576,6 +1601,8 @@ export class AgentRuntime {
         enableSubagents: Boolean(this.orchestrator),
         mcpTools: activeMcpTools,
         readOnlyMcpOnly,
+        supportsCloudConnectors: getPlatformDescriptor(cp.platform ?? 'gemini').capabilities
+          .supportsCloudConnectors,
         bootstrap: bound.bootstrap,
       });
       cp.pendingOutboundText = `（请结合上方已有对话历史继续处理以下请求）\n${bootstrapPrompt}`;
@@ -1664,8 +1691,8 @@ export class AgentRuntime {
     this.adapter.markTurnBaseline(snap);
     await this.persistAndEmit();
 
-    if (shouldSendNow) {
-      await this.confirmAndSendPending();
+    if (shouldSendNow && !input.deferOutboundSend) {
+      await this.confirmAndSendPending({ initialSnapshot: snap });
     }
 
     return cp;
@@ -1757,7 +1784,7 @@ export class AgentRuntime {
       throw new Error('请输入修改后的消息内容');
     }
 
-    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+    const platformLabel = resolvePlatformStatusLabel(cp.platform);
 
     // 1. Cleanly halt any active execution before inspecting or editing the page DOM.
     const wasActive = isActiveAgentState(cp.state);
@@ -2006,6 +2033,7 @@ export class AgentRuntime {
         mode: cp.mode,
         scopePaths: this.subagentContext?.scopePaths,
         agentAllowedCommands: cp.agentAllowedCommands,
+        includeBootstrap: hasZeroSentUserTurns || cp.protocolBootstrapped === false,
       });
       if (bound?.projectName) {
         cp.projectName = bound.projectName;
@@ -2043,6 +2071,8 @@ export class AgentRuntime {
           enableSubagents: Boolean(this.orchestrator),
           mcpTools: activeMcpTools,
           readOnlyMcpOnly,
+          supportsCloudConnectors: getPlatformDescriptor(cp.platform ?? 'gemini').capabilities
+            .supportsCloudConnectors,
           bootstrap: bound.bootstrap,
         });
         outboundText = hasZeroSentUserTurns
@@ -2219,6 +2249,7 @@ export class AgentRuntime {
       mode: cp.mode,
       scopePaths: this.subagentContext?.scopePaths,
       agentAllowedCommands: cp.agentAllowedCommands,
+      includeBootstrap: false,
     });
     if (input.projectId) {
       cp.projectId = input.projectId;
@@ -2664,6 +2695,8 @@ export class AgentRuntime {
     desiredModel?: PersistedModelSelection;
     /** Force re-submitting even when the same round's user message is already the last rendered turn (used on explicit user retry after timeout exhaustion). */
     forceResend?: boolean;
+    /** Optional freshly-captured page snapshot to skip a redundant pre-send snapshot IPC. */
+    initialSnapshot?: ConversationSnapshot;
   }): Promise<void> {
     if (this.sendInFlight) {
       return;
@@ -2685,7 +2718,7 @@ export class AgentRuntime {
         this.failureTracker.reset();
       }
 
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      const platformLabel = resolvePlatformStatusLabel(cp.platform);
       const targetRound = cp.pendingNextRound ?? cp.round;
       const targetRequestId = cp.pendingNextRequestId ?? cp.requestId;
       if (!cp.sendingOutbound || cp.state !== 'SEND_RESULT') {
@@ -2700,7 +2733,12 @@ export class AgentRuntime {
         return;
       }
 
-      const preSnap = await this.adapter.snapshot().catch(() => null);
+      const preSnap =
+        !options?.allowDocumentRebind &&
+        options?.initialSnapshot &&
+        options.initialSnapshot.documentId === cp.binding.documentId
+          ? options.initialSnapshot
+          : await this.adapter.snapshot().catch(() => null);
       if (preSnap && options?.allowDocumentRebind) {
         if (
           cp.binding.conversationKey === 'conv:new' &&
@@ -3069,7 +3107,7 @@ export class AgentRuntime {
     cp.aiQuestion = null;
     cp.pendingFileLock = null;
     this.pendingFileLockBatch = null;
-    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+    const platformLabel = resolvePlatformStatusLabel(cp.platform);
     const willAutoSend = cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
     cp.state = 'SEND_RESULT';
     cp.sendingOutbound = willAutoSend;
@@ -3678,7 +3716,7 @@ export class AgentRuntime {
       cp.nativeConfirmationPending = snap.nativeConfirmationPending ?? null;
       this.resetAiRetryState(cp);
 
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      const platformLabel = resolvePlatformStatusLabel(cp.platform);
       cp.state = 'WAIT_AI';
       cp.phaseStartedAtMs = Date.now();
       cp.currentActivity = snap.nativeConfirmationPending
@@ -3785,7 +3823,7 @@ export class AgentRuntime {
     }
 
     if (cp.pendingOutboundText) {
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      const platformLabel = resolvePlatformStatusLabel(cp.platform);
       const targetRound = cp.pendingNextRound ?? cp.round;
       const targetRequestId = cp.pendingNextRequestId ?? cp.requestId;
       const alreadySubmitted =
@@ -3870,7 +3908,7 @@ export class AgentRuntime {
         round: cp.round,
       })
     ) {
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      const platformLabel = resolvePlatformStatusLabel(cp.platform);
       const willAutoSend = cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
       const recoveredPayload = resolveRecoveredOutboundPayload(cp, snap.draft);
       cp.pendingOutboundText = recoveredPayload;
@@ -4172,7 +4210,7 @@ export class AgentRuntime {
 
   async steerImmediately(
     instruction: string,
-    options?: { images?: ComposerImageAttachment[] },
+    options?: { images?: ComposerImageAttachment[]; deferOutboundSend?: boolean },
   ): Promise<SteerDeliveryOutcome> {
     const trimmed = instruction.trim();
     const cp = this.current;
@@ -4211,6 +4249,7 @@ export class AgentRuntime {
         autoSend: cp.autoSend,
         agentAllowedCommands: cp.agentAllowedCommands,
         sendImmediately: this.uiPanelConnected || Boolean(this.subagentContext),
+        ...(options?.deferOutboundSend ? { deferOutboundSend: true } : {}),
       });
       return 'continued';
     }
@@ -4327,7 +4366,7 @@ export class AgentRuntime {
         const nextReq = `r${nextRound}`;
         this.normalizeCheckpointRoundLimit(cp, nextRound);
 
-        const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+        const platformLabel = resolvePlatformStatusLabel(cp.platform);
         const isIdleContinuation = !wasActivelyGenerating;
         const isPureContinue = allSteers.length === 1 && isPureContinuationCue(trimmed);
         const priorWasRefusal =
@@ -4423,8 +4462,8 @@ export class AgentRuntime {
             : `已中断当前生成并直接插队发送：${trimmed.slice(0, 80)}`,
         );
         await this.persistAndEmit();
-        if (shouldSendNow) {
-          await this.confirmAndSendPending();
+        if (shouldSendNow && !options?.deferOutboundSend) {
+          await this.confirmAndSendPending({ initialSnapshot: afterStop });
         }
         return isIdleContinuation ? 'continued' : 'interrupted';
       }
@@ -4653,7 +4692,7 @@ export class AgentRuntime {
           this.refreshAiIdleDeadline();
         }
         cp.nativeConfirmationPending = event.summary;
-        cp.currentActivity = `等待你在 Gemini 网页端确认云端连接器操作：${event.summary}`;
+        cp.currentActivity = `等待你在 ${resolvePlatformStatusLabel(cp.platform)} 网页端确认云端连接器操作：${event.summary}`;
         await this.persistAndEmit();
       }
       return;
@@ -4916,7 +4955,7 @@ export class AgentRuntime {
           cp.nativeConfirmationPending = liveSnap.nativeConfirmationPending ?? null;
           cp.state = 'WAIT_AI';
           cp.phaseStartedAtMs = Date.now();
-          const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+          const platformLabel = resolvePlatformStatusLabel(cp.platform);
           cp.currentActivity = liveSnap.nativeConfirmationPending
             ? `等待你在 ${platformLabel} 网页端确认云端连接器操作：${liveSnap.nativeConfirmationPending}`
             : `检测到左侧 ${platformLabel} 仍在生成第 ${cp.round} 轮回复，继续监听...`;
@@ -5097,7 +5136,7 @@ export class AgentRuntime {
         ]
           .filter(Boolean)
           .join('\n');
-        const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+        const platformLabel = resolvePlatformStatusLabel(cp.platform);
         const willAutoSend =
           cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
         cp.state = 'SEND_RESULT';
@@ -5169,7 +5208,7 @@ export class AgentRuntime {
                 taskContext: activeTaskGoal,
                 recentProgress: priorAssistantProse,
               });
-              const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+              const platformLabel = resolvePlatformStatusLabel(cp.platform);
               this.appendLog(
                 'protocol',
                 `[能力限制单次纯文本自愈 1/1] 检测到瞬时文本限制回复，已改用纯文本 JSON 提示重试`,
@@ -5202,6 +5241,7 @@ export class AgentRuntime {
         await this.transitionToPaused(pauseMsg);
         return;
       }
+      const platformLabel = resolvePlatformStatusLabel(cp.platform);
       if (questionDetected) {
         this.lastCompletedTurnMissedEnvelope = true;
         if (this.subagentContext) {
@@ -5212,13 +5252,12 @@ export class AgentRuntime {
           );
           return;
         }
-        this.appendLog('info', 'Gemini 返回普通文本提问（无 GCB 工具块），已暂停等待回复');
+        this.appendLog('info', `${platformLabel} 返回普通文本提问（无 GCB 工具块），已暂停等待回复`);
         await this.transitionToPaused(
-          'Gemini 返回普通文本提问（未请求工具），任务已暂停；请直接回复或点击「提醒输出工具块并继续」',
+          `${platformLabel} 返回普通文本提问（未请求工具），任务已暂停；请直接回复或点击「提醒输出工具块并继续」`,
         );
         return;
       }
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
       const missingReason = trimmedProse
         ? `${platformLabel} 返回普通文本回复（未附带 \`\`\`gcb 工具代码块）`
         : `${platformLabel} 返回空回复（未输出任何可见文本或 \`\`\`gcb 工具代码块）`;
@@ -5349,7 +5388,7 @@ export class AgentRuntime {
         const nextRound = cp.round + 1;
         const nextReq = `r${nextRound}`;
         this.normalizeCheckpointRoundLimit(cp, nextRound);
-        const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+        const platformLabel = resolvePlatformStatusLabel(cp.platform);
         cp.pendingNextRound = nextRound;
         cp.pendingNextRequestId = nextReq;
         cp.pendingOutboundText = [
@@ -7068,7 +7107,7 @@ export class AgentRuntime {
       return;
     }
 
-    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+    const platformLabel = resolvePlatformStatusLabel(cp.platform);
     const willAutoSend = cp.autoSend;
     cp.state = 'SEND_RESULT';
     cp.sendingOutbound = willAutoSend;
@@ -7154,6 +7193,7 @@ export class AgentRuntime {
         mode: cp.mode,
         scopePaths: this.subagentContext?.scopePaths,
         agentAllowedCommands: cp.agentAllowedCommands,
+        includeBootstrap: false,
       });
       this.needsHostRebind = false;
       return true;
@@ -7250,7 +7290,7 @@ export class AgentRuntime {
     const priorDriftConsumed = this.driftBudget.getRemaining() === 0;
     const nextRound = cp.round + 1;
     const nextReq = `r${nextRound}`;
-    const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+    const platformLabel = resolvePlatformStatusLabel(cp.platform);
     const altPlatformLabel = cp.platform === 'aistudio' ? 'Gemini Web' : 'AI Studio';
     const code = isEmptyReply ? 'DRIFT_EMPTY_REPLY' : 'TYPE_F_MISSING_ENVELOPE';
     const auditDetail = (trimmedProse || assistantText || '(empty reply)').slice(0, 600);
@@ -7481,7 +7521,7 @@ export class AgentRuntime {
         this.refreshAiIdleDeadline();
         if (cp.nativeConfirmationPending !== snap.nativeConfirmationPending) {
           cp.nativeConfirmationPending = snap.nativeConfirmationPending;
-          cp.currentActivity = `等待你在 Gemini 网页端确认云端连接器操作：${snap.nativeConfirmationPending}`;
+          cp.currentActivity = `等待你在 ${resolvePlatformStatusLabel(cp.platform)} 网页端确认云端连接器操作：${snap.nativeConfirmationPending}`;
           await this.persistAndEmit();
         }
         return;
@@ -7865,7 +7905,7 @@ export class AgentRuntime {
         retryAfterMs: activeErr?.retryAfterMs ?? null,
       });
 
-      const platformLabel = cp.platform === 'aistudio' ? 'Google AI Studio' : 'Gemini';
+      const platformLabel = resolvePlatformStatusLabel(cp.platform);
 
       if (!step.shouldRetry) {
         cp.timeoutPaused = true;

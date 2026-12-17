@@ -767,8 +767,13 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
           .join(' + ')}）`
       : '';
 
+  const platformLabel = getPlatformDescriptor(
+    cp.platform ?? state.activeTabGemini?.platform ?? DEFAULT_WEB_MODEL_PLATFORM,
+  ).statusLabel;
   const roundSuffix = ` · ${formatRoundLabel(cp.round, cp.maxRounds)}`;
-  const headline = `状态：${STATE_HEADLINES[cp.state]}${roundSuffix}`;
+  const stateHeadline =
+    cp.state === 'WAIT_AI' ? `等待 ${platformLabel} 回复` : STATE_HEADLINES[cp.state];
+  const headline = `状态：${stateHeadline}${roundSuffix}`;
   const phaseStartedAtMs = cp.phaseStartedAtMs ?? cp.updatedAtMs;
   const roundSteps = buildRoundSteps(cp);
   const badge = deriveBadgeForCheckpoint(cp);
@@ -793,8 +798,8 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
           (!cp.streamingText && !cp.streamingInFence ? cp.streamingThought : null) ||
           cp.currentActivity ||
           (geminiStreaming
-            ? `Gemini 网页端正在流式输出第 ${cp.round} 轮回复...`
-            : `已发送第 ${cp.round} 轮上下文，正在等待 Gemini 回复`),
+            ? `${platformLabel} 网页端正在流式输出第 ${cp.round} 轮回复...`
+            : `已发送第 ${cp.round} 轮上下文，正在等待 ${platformLabel} 回复`),
         nextActionHint:
           retryCount > 0 && retryMax > 0
             ? `空闲超时看门狗已自动重试 ${retryCount}/${retryMax} 次（输出/思考推进会自动续期）；若全部超时将暂停请你确认。`
@@ -813,7 +818,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         actorLabel: '自动进行中 · 解析协议（无需操作）',
         isAnimating: true,
         headline,
-        activityLine: cp.currentActivity ?? '已收到 Gemini 回复，正在校验 GCB/1 工具指令...',
+        activityLine: cp.currentActivity ?? `已收到 ${platformLabel} 回复，正在校验 GCB/1 工具指令...`,
         nextActionHint: '解析完成后将自动进入审批或本地工具执行。',
         showElapsedTimer: true,
         elapsedPrefix: '已耗时',
@@ -861,8 +866,8 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         headline,
         activityLine: cp.currentActivity ?? `本地 Host 正在项目 ${cp.projectName} 中执行工具调用...`,
         nextActionHint: cp.autoSend
-          ? '本地工具或并行子代理完成后将自动把结果发回 Gemini 进入下一轮。'
-          : '当前批次完成后将停在「待确认发送」提醒你把结果发回 Gemini。',
+          ? `本地工具或并行子代理完成后将自动把结果发回 ${platformLabel} 进入下一轮。`
+          : `当前批次完成后将停在「待确认发送」提醒你把结果发回 ${platformLabel}。`,
         showElapsedTimer: true,
         elapsedPrefix: '已执行',
         phaseStartedAtMs,
@@ -882,7 +887,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         activityLine: `${srcPrefix}${
           cp.pendingApproval?.preview.summary ??
           cp.currentActivity ??
-          'Gemini 请求执行写入或命令操作，等待你的单次授权'
+          `${platformLabel} 请求执行写入或命令操作，等待你的单次授权`
         }`,
         nextActionHint: '请查看下方审批卡片（可展开预览 Diff/命令），点击「允许一次」或「拒绝」继续。',
         showElapsedTimer: true,
@@ -895,7 +900,6 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
 
     case 'SEND_RESULT': {
       const isInitialTask = cp.round === 1 && cp.operations.length === 0;
-      const platformLabel = getPlatformDescriptor(cp.platform ?? DEFAULT_WEB_MODEL_PLATFORM).statusLabel;
       if (isAutoSendingCheckpoint(cp)) {
         return {
           actor: 'busy_local',
@@ -925,13 +929,13 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
         activityLine:
           cp.currentActivity ??
           (isInitialTask
-            ? '初始任务提示词已准备就绪，尚未提交至 Gemini'
-            : `本轮本地工具已执行完毕（${cp.recentSummary}），结果尚未发回 Gemini`),
+            ? `初始任务提示词已准备就绪，尚未提交至 ${platformLabel}`
+            : `本轮本地工具已执行完毕（${cp.recentSummary}），结果尚未发回 ${platformLabel}`),
         nextActionHint: isInitialTask
-          ? '请点击下方「确认发送到 Gemini」正式发起第 1 轮对话。'
+          ? `请点击下方「确认发送到 ${platformLabel}」正式发起第 1 轮对话。`
           : cp.autoSend
-            ? '本轮结果待确认发送，请点击「确认发送到 Gemini」继续下一轮。'
-            : '当前未开启自动回传（autoSend=关），请点击「确认发送到 Gemini」继续下一轮。',
+            ? `本轮结果待确认发送，请点击「确认发送到 ${platformLabel}」继续下一轮。`
+            : `当前未开启自动回传（autoSend=关），请点击「确认发送到 ${platformLabel}」继续下一轮。`,
         showElapsedTimer: true,
         elapsedPrefix: '等待发送',
         phaseStartedAtMs,
@@ -947,8 +951,8 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
           actorLabel: '需要你介入 · AI 向你提问',
           isAnimating: false,
           headline,
-          activityLine: `Gemini 提问：${cp.aiQuestion}`,
-          nextActionHint: '请在左侧 Gemini 网页输入框回复你的决定，随后点击「继续监听」。',
+          activityLine: `${platformLabel} 提问：${cp.aiQuestion}`,
+          nextActionHint: `请在左侧 ${platformLabel} 网页输入框回复你的决定，随后点击「继续监听」。`,
           showElapsedTimer: false,
           elapsedPrefix: '',
           phaseStartedAtMs,
@@ -963,7 +967,7 @@ export function deriveTurnFeedback(state: BridgeDashboardState): TurnFeedbackMod
           isAnimating: false,
           headline,
           activityLine: cp.pauseReason ?? '本轮结果已暂存，等待确认发送',
-          nextActionHint: '核对状态无误后，点击「确认发送到 Gemini」继续对话，或点击「停止」结束任务。',
+          nextActionHint: `核对状态无误后，点击「确认发送到 ${platformLabel}」继续对话，或点击「停止」结束任务。`,
           showElapsedTimer: false,
           elapsedPrefix: '',
           phaseStartedAtMs,

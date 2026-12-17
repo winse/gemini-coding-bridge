@@ -108,26 +108,53 @@ jobs:
       - name: Run Vitest unit & integration tests
         run: npm test
 
-      - name: Build WXT Chrome MV3 bundle
-        run: npm run build
+      - name: Build & zip all 3 extension flavors (google / chatgpt / all)
+        run: npm run zip:flavors
 
-      - name: Package extension zip
-        run: npm run zip
+      - name: Verify 3-flavor manifests & tree-shaking isolation
+        run: |
+          node -e "
+          const fs = require('fs');
+          const checks = {
+            google: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+            chatgpt: ['https://chatgpt.com/*'],
+            all: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
+          };
+          for (const [flavor, expectedHosts] of Object.entries(checks)) {
+            const m = JSON.parse(fs.readFileSync('.output/' + flavor + '/chrome-mv3/manifest.json', 'utf8'));
+            const actual = [...(m.host_permissions || [])].sort();
+            const want = [...expectedHosts].sort();
+            if (JSON.stringify(actual) !== JSON.stringify(want)) {
+              throw new Error(flavor + ' host_permissions mismatch: ' + JSON.stringify(actual));
+            }
+            if (m.optional_host_permissions) {
+              throw new Error(flavor + ' must not declare optional_host_permissions');
+            }
+          }
+          const googlePage = fs.readFileSync('.output/google/chrome-mv3/content-scripts/page.js', 'utf8');
+          if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
+            throw new Error('google flavor leaked ChatGPT code into page.js');
+          }
+          console.log('All 3 extension flavors verified cleanly.');
+          "
 
-      - name: Upload unpacked extension
+      - name: Upload unpacked extensions (all 3 flavors)
         uses: actions/upload-artifact@v6
         with:
-          name: gcb-extension-unpacked
-          path: extension/.output/chrome-mv3
+          name: gcb-extension-unpacked-flavors
+          path: |
+            extension/.output/google/chrome-mv3
+            extension/.output/chatgpt/chrome-mv3
+            extension/.output/all/chrome-mv3
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload extension zip
+      - name: Upload extension zips (all 3 flavors)
         uses: actions/upload-artifact@v6
         with:
-          name: gcb-extension-zip
-          path: extension/.output/*.zip
+          name: gcb-extension-zips
+          path: extension/.output/gemini-coding-bridge-*-chrome.zip
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

@@ -1,4 +1,4 @@
-import { isInsideGcbUi } from '../adapter/common/dom';
+import { isElementVisible, isInsideGcbUi } from '../adapter/common/dom';
 import { getPlatformDomDriver } from '../adapter/registry';
 import { getPlatformDescriptor, WebModelPlatform } from '../platform/registry';
 import { ActiveTaskGuardState } from '../runtime-messages';
@@ -243,6 +243,9 @@ function isSelectedConversationItem(item: HTMLElement): boolean {
     : activeAncestor === item);
 }
 
+const NEW_CHAT_TEXT_RE =
+  /^(?:new chat|start new chat|new prompt|发起新对话|发起新聊天|新对话|新聊天)$/i;
+
 /**
  * Pure detector identifying whether a click/keyboard target on Gemini Web or Google AI Studio
  * will switch away from the currently bound conversation page.
@@ -255,11 +258,12 @@ export function detectConversationSwitchTarget(
 ): ConversationSwitchTarget | null {
   if (!guard.active) return null;
 
-  const el =
-    rawTarget instanceof Element
-      ? rawTarget
-      : rawTarget instanceof Node
-        ? rawTarget.parentElement
+  const rawNode = rawTarget as (Node & { nodeType?: number; parentElement?: Element | null }) | null;
+  const el: Element | null =
+    rawNode && rawNode.nodeType === 1
+      ? (rawNode as unknown as Element)
+      : rawNode && typeof rawNode.nodeType === 'number'
+        ? (rawNode.parentElement ?? null)
         : null;
   if (!el || isInsideGcbUi(el)) return null;
 
@@ -352,6 +356,22 @@ export function detectConversationSwitchTarget(
       isNewChat: true,
     };
   }
+  const plainNewChatBtn = el.closest<HTMLElement>('button, [role="button"]');
+  if (
+    plainNewChatBtn &&
+    !isInsideGcbUi(plainNewChatBtn) &&
+    plainNewChatBtn.closest('bard-sidenav, nav, aside, header')
+  ) {
+    const label = extractCompactLabel(plainNewChatBtn);
+    if (label && NEW_CHAT_TEXT_RE.test(label)) {
+      return {
+        element: plainNewChatBtn,
+        targetLabel: label,
+        targetUrl: null,
+        isNewChat: true,
+      };
+    }
+  }
 
   // 3. Non-anchor SPA sidebar conversation list items
   const convItem = el.closest<HTMLElement>(navSpec.conversationItemSelectors);
@@ -391,34 +411,73 @@ export function findNewChatTriggerElement(
   platform: WebModelPlatform,
 ): HTMLElement | null {
   const navSpec = getPlatformDomDriver(platform).navigation;
-  const candidates = Array.from(doc.querySelectorAll<HTMLElement>(navSpec.newChatSelectors));
-  for (const el of candidates) {
-    if (isInsideGcbUi(el)) continue;
-    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') continue;
+  const resolveClickable = (el: HTMLElement): HTMLElement | null => {
+    if (isInsideGcbUi(el)) return null;
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return null;
     // Unwrap custom Angular host wrappers (e.g. <side-nav-action-button>) to click the inner button/link
     const innerClickable = el.matches('button, a[href], [role="button"]')
       ? el
       : el.querySelector<HTMLElement>('button, a[href], [role="button"]');
-    if (innerClickable && !innerClickable.hasAttribute('disabled') && innerClickable.getAttribute('aria-disabled') !== 'true') {
+    if (
+      innerClickable &&
+      !innerClickable.hasAttribute('disabled') &&
+      innerClickable.getAttribute('aria-disabled') !== 'true'
+    ) {
       return innerClickable;
     }
     return el;
+  };
+
+  const isPrimaryNewChatButton = (el: HTMLElement): boolean => {
+    const testId = (el.getAttribute('data-testid') ?? el.getAttribute('data-test-id') ?? '').toLowerCase();
+    if (testId === 'create-new-chat-button' || testId === 'new-chat-button') return true;
+    const href = (el.getAttribute('href') ?? '').trim();
+    if (href === '/' || href === '/app' || href === '/prompts/new_chat') return true;
+    const aria = (el.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
+    if (aria && NEW_CHAT_TEXT_RE.test(aria)) return true;
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (text && NEW_CHAT_TEXT_RE.test(text)) return true;
+    return false;
+  };
+
+  const seen = new Set<HTMLElement>();
+  const collected: HTMLElement[] = [];
+  const pushCandidate = (raw: HTMLElement) => {
+    const clickable = resolveClickable(raw);
+    if (!clickable || seen.has(clickable)) return;
+    seen.add(clickable);
+    collected.push(clickable);
+  };
+
+  for (const el of Array.from(doc.querySelectorAll<HTMLElement>(navSpec.newChatSelectors))) {
+    pushCandidate(el);
   }
 
-  // Fallback: match visible sidebar "New chat" / "新对话" / "发起新对话" button or link by text
-  const NEW_CHAT_TEXT_RE = /^(?:new chat|start new chat|new prompt|发起新对话|发起新聊天|新对话|新聊天)$/i;
-  const navRoot = doc.querySelector<HTMLElement>('bard-sidenav, nav, aside') ?? doc.body;
-  const navClickables = Array.from(navRoot.querySelectorAll<HTMLElement>('a[href], button, [role="button"]'));
-  for (const el of navClickables) {
-    if (isInsideGcbUi(el)) continue;
-    if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') continue;
-    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
-    if (NEW_CHAT_TEXT_RE.test(text)) {
-      return el;
+  // Also scan sidebar/header buttons whose visible text directly matches "新聊天" / "New chat"
+  // (e.g. ChatGPT 2026 expanded sidebar `<button>新聊天</button>` which carries no aria-label or href).
+  const navRoots = Array.from(doc.querySelectorAll<HTMLElement>('bard-sidenav, nav, aside, header'));
+  const textScanRoots = navRoots.length > 0 ? navRoots : doc.body ? [doc.body] : [];
+  for (const root of textScanRoots) {
+    if (isInsideGcbUi(root)) continue;
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('a[href], button, [role="button"]'))) {
+      const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (NEW_CHAT_TEXT_RE.test(text)) {
+        pushCandidate(el);
+      }
     }
   }
 
-  return null;
+  if (collected.length === 0) return null;
+
+  // Prefer visible primary buttons (e.g. `<button>新聊天</button>` or visible `aria-label="新聊天"`)
+  // over secondary buttons (`在项目外开启新聊天`) or 0x0 hidden triggers.
+  const visible = collected.filter((el) => isElementVisible(el));
+  const visiblePrimary = visible.find((el) => isPrimaryNewChatButton(el));
+  if (visiblePrimary) return visiblePrimary;
+  if (visible[0]) return visible[0];
+
+  const primary = collected.find((el) => isPrimaryNewChatButton(el));
+  return primary ?? collected[0] ?? null;
 }
 
 export function mountConversationNavigationGuard(

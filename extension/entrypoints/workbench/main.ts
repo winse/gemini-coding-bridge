@@ -1,4 +1,4 @@
-import { NativeSidebarActionKind } from '../../src/adapter/common/sidebar-conversations';
+import type { NativeSidebarActionKind } from '../../src/adapter/common/sidebar-conversations';
 import { FileLockDecisionAction, ResolveFileLockResult } from '../../src/agent/file-lock';
 import { WorkspaceSummary } from '../../src/native/client';
 import {
@@ -330,7 +330,9 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
     },
     async startTask(userTask) {
-      await flushPendingModelPersist();
+      if (pendingModelPersistTasks.size > 0) {
+        await flushPendingModelPersist();
+      }
       const deferImagesToBackground = isLatestExternalConversation();
       const startingFromNewChat =
         !deferImagesToBackground && isNewConversationKey(resolveActiveConversationKey());
@@ -368,7 +370,9 @@ function bootstrapWorkbench(): void {
       }
     },
     async continueTask(userMessage, sendImmediately) {
-      await flushPendingModelPersist();
+      if (pendingModelPersistTasks.size > 0) {
+        await flushPendingModelPersist();
+      }
       const attached = await uploadPendingImagesToPage(userMessage);
       try {
         const r = await sendScopedAction({
@@ -745,14 +749,15 @@ function bootstrapWorkbench(): void {
     const isExternalConv = Boolean(next.activeTabGemini?.isExternalConversation);
 
     const platformChanged = nextPlatform !== lastModelPlatform;
-    const isReadOnlyPlatform = !getPlatformDescriptor(nextPlatform).capabilities
-      .supportsInteractiveModelPicker;
+    const nextPlatformDesc = getPlatformDescriptor(nextPlatform);
+    const isReadOnlyPlatform = !nextPlatformDesc.capabilities.supportsInteractiveModelPicker;
     if (!hasHydratedModelContext || platformChanged) {
       hasHydratedModelContext = true;
       lastModelPlatform = nextPlatform;
       if (isReadOnlyPlatform) {
         modelPickerUi.setPersistedContext({
           readOnly: true,
+          platformLabel: nextPlatformDesc.shortLabel,
           selection: null,
           options: [],
           restoreOnNextSync: false,
@@ -764,6 +769,7 @@ function bootstrapWorkbench(): void {
         // per conversation by `syncModelContext` below.
         modelPickerUi.setPersistedContext({
           readOnly: false,
+          platformLabel: nextPlatformDesc.shortLabel,
           options: savedOptions,
         });
       }

@@ -225,7 +225,7 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
     handle.dispose();
   });
 
-  it('upgrades left-sidebar brand badge to V9, accepts code/PDF attachments, and renders tools conflict banner', async () => {
+  it('syncs left-sidebar brand badge to app version, accepts code/PDF attachments, and renders tools conflict banner', async () => {
     document.body.innerHTML = '';
     const root = document.createElement('div');
     const brandBar = document.createElement('div');
@@ -280,13 +280,13 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
       },
       document,
     );
-    expect(brandPill.textContent).toBe('V9');
-    // Simulate left pane rebuild recreating V7 pill -> MutationObserver keeps it at V9
+    expect(brandPill.textContent).toMatch(/^v\d+\.\d+\.\d+/);
+    // Simulate left pane rebuild recreating legacy V7 pill -> MutationObserver restores real version
     brandPill.textContent = 'V7';
     const rebuiltMarker = document.createElement('span');
     brandBar.appendChild(rebuiltMarker);
     await new Promise((r) => setTimeout(r, 10));
-    expect(brandPill.textContent).toBe('V9');
+    expect(brandPill.textContent).toMatch(/^v\d+\.\d+\.\d+/);
     caps.updateState({
       hostConnected: true,
       hostError: null,

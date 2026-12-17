@@ -1750,7 +1750,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(expandedLeftBtn.closest('.wb-brand-bar')).not.toBeNull();
     expect(brandBar?.firstElementChild?.classList.contains('wb-brand-title')).toBe(true);
     expect(brandBar?.firstElementChild?.nextElementSibling?.classList.contains('wb-pill')).toBe(true);
-    expect(brandBar?.firstElementChild?.nextElementSibling?.textContent).toBe('V7');
+    expect(brandBar?.firstElementChild?.nextElementSibling?.textContent).toMatch(/^v\d+\.\d+\.\d+/);
     expect(brandBar?.lastElementChild).toBe(expandedLeftBtn);
     expect(root.querySelector('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')).toBeNull();
     expect(expandedRightBtn.closest('.wb-right-header')).not.toBeNull();

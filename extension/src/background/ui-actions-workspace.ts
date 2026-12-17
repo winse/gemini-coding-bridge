@@ -1,3 +1,4 @@
+import { DEFAULT_WEB_MODEL_PLATFORM, normalizePlatformId } from '../platform/registry';
 import { isActiveAgentState } from '../agent/loop';
 import { resolveStartTaskPlan } from '../agent/session-manager';
 import { ConversationSnapshot } from '../adapter/common/types';
@@ -31,7 +32,6 @@ import {
   resolveExistingConversationTabId,
   sendTopFrameContentCmd,
 } from './tab-adapter';
-import { handlePluginUiAction } from './plugin-runtime';
 import { BackgroundActionEnv, UiActionInvocation } from './ui-action-env';
 
 export async function handleWorkspaceAndSystemUiAction(
@@ -109,7 +109,9 @@ export async function handleWorkspaceAndSystemUiAction(
                   break;
                 }
                 const prefs = await loadPreferences();
-                const fallbackPlatform = prefs.preferredPlatform ?? 'gemini';
+                const fallbackPlatform = normalizePlatformId(
+                  prefs.preferredPlatform ?? DEFAULT_WEB_MODEL_PLATFORM,
+                );
                 let target = await resolveSenderTargetTab(sender, msg.targetTabId, {
                   fallbackAnyTab: false,
                 });
@@ -209,7 +211,9 @@ export async function handleWorkspaceAndSystemUiAction(
                 }
                 if (!focusedTarget) {
                   const prefs = await loadPreferences();
-                  const targetPlatform = msg.platform ?? prefs.preferredPlatform ?? 'gemini';
+                  const targetPlatform = normalizePlatformId(
+                    msg.platform ?? prefs.preferredPlatform ?? DEFAULT_WEB_MODEL_PLATFORM,
+                  );
                   const found = await findOrCreatePlatformTab(targetPlatform, true);
                   focusedTarget = { tabId: found.tabId, platform: targetPlatform };
                   recordClientFocus(sender, found.tabId);
@@ -302,18 +306,27 @@ export async function handleWorkspaceAndSystemUiAction(
                 if (!resolved) throw new Error('当前无活动会话可发送纠偏指令');
                 const steerImages = msg.images && msg.images.length > 0 ? msg.images : undefined;
                 const outcome = msg.interrupt
-                  ? await resolved.slot.runtime.steerImmediately(
-                      msg.instruction,
-                      steerImages ? { images: steerImages } : undefined,
-                    )
+                  ? await resolved.slot.runtime.steerImmediately(msg.instruction, {
+                      ...(steerImages ? { images: steerImages } : {}),
+                      deferOutboundSend: true,
+                    })
                   : (await resolved.slot.runtime.enqueueSteering(
                       msg.instruction,
                       steerImages ? { images: steerImages } : undefined,
                     ),
                     'injected' as const);
-                const state = await stateFor(senderHostTab ?? resolved.target);
-                await broadcastDashboardState();
+                const state = await stateFor(senderHostTab ?? resolved.target, {
+                  allowCachedSidebar: true,
+                  preferFreshCachedSnapshot: true,
+                });
                 sendResponse({ ok: true, outcome, state });
+                void broadcastDashboardState();
+                if (msg.interrupt) {
+                  const liveCp = resolved.slot.runtime.getCheckpoint();
+                  if (liveCp?.state === 'SEND_RESULT' && liveCp.sendingOutbound) {
+                    void resolved.slot.runtime.confirmAndSendPending().catch(() => undefined);
+                  }
+                }
                 return true;
               }
               case 'enqueueFollowUp': {
@@ -323,9 +336,12 @@ export async function handleWorkspaceAndSystemUiAction(
                   msg.message,
                   msg.images && msg.images.length > 0 ? { images: msg.images } : undefined,
                 );
-                const state = await stateFor(senderHostTab ?? resolved.target);
-                await broadcastDashboardState();
+                const state = await stateFor(senderHostTab ?? resolved.target, {
+                  allowCachedSidebar: true,
+                  preferFreshCachedSnapshot: true,
+                });
                 sendResponse({ ok: true, item, state });
+                void broadcastDashboardState();
                 return true;
               }
               case 'editQueuedFollowUp': {
@@ -1186,7 +1202,7 @@ export async function handleWorkspaceAndSystemUiAction(
                 return true;
               }
     default:
-      return handlePluginUiAction(env, call);
+      return false;
   }
   return true;
 }

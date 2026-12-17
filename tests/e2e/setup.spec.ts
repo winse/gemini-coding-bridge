@@ -284,13 +284,13 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     await expect(page.getByTestId('btn-save-preferences')).toBeDisabled();
     await expect(page.getByTestId('btn-save-and-open-gemini')).toBeDisabled();
 
-    // Click "1. 检测 Host 握手" on the same page -> verify all 3 header pills turn green!
+    // Click "检测连接" on the same page -> verify all 3 header pills turn green!
     await page.getByTestId('btn-verify-handshake').click();
-    await expect(page.getByTestId('verify-status-box')).toContainText('本地 Host 握手成功 · v0.2.4');
+    await expect(page.getByTestId('verify-status-box')).toContainText('本地助手已连接 · v0.2.5');
     await expect(page.getByTestId('card-live-verify')).toContainText('order-service');
     await expect(page.locator('.setup-steps')).toContainText('✓ 1. 复制扩展 ID');
-    await expect(page.locator('.setup-steps')).toContainText('✓ 2. gcb-setup.exe 绑定握手');
-    await expect(page.locator('.setup-steps')).toContainText('✓ 3. 项目已授权');
+    await expect(page.locator('.setup-steps')).toContainText('✓ 2. 连接本地助手');
+    await expect(page.locator('.setup-steps')).toContainText('✓ 3. 授权代码目录');
 
     // Downstream buttons unlock only after the handshake + workspace authorization succeeded
     await expect(page.getByTestId('btn-setup-pick-workspace')).toBeEnabled();
