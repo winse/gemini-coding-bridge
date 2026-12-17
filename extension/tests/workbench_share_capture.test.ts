@@ -168,7 +168,7 @@ function makeDashboardState(checkpoint: TaskCheckpoint | null): BridgeDashboardS
     hostError: null,
     hostInfo: {
       hostName: 'gcb-host',
-      hostVersion: '0.2.5',
+      hostVersion: '0.2.6',
       protocolVersion: 1,
       os: 'windows',
       arch: 'x64',

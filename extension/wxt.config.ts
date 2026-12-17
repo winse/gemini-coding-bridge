@@ -25,7 +25,7 @@ export default defineConfig({
   }),
   manifest: {
     name: flavorSpec.extensionName,
-    version: '0.2.5',
+    version: '0.2.6',
     description: flavorSpec.description,
     minimum_chrome_version: '116',
     permissions: ['nativeMessaging', 'storage', 'sidePanel'],

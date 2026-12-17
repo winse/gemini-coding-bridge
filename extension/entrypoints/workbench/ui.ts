@@ -6352,7 +6352,7 @@ export function mountWorkbenchApp(
       typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
         ? chrome.runtime.getManifest()?.version
         : undefined;
-    const appVersionLabel = `v${state?.hostInfo?.hostVersion ?? manifestVersion ?? '0.2.5'}`;
+    const appVersionLabel = `v${state?.hostInfo?.hostVersion ?? manifestVersion ?? '0.2.6'}`;
     const brandBar = el('div', 'wb-brand-bar');
     brandBar.append(
       el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
