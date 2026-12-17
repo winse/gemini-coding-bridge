@@ -116,7 +116,7 @@ pub fn write_daemon_record_at(target: &Path, record: &DaemonRecord) -> io::Resul
         let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
     }
 
-    tmp.persist(target)
+    crate::filesystem::persist_temp_file_atomic(tmp, target)
         .map_err(|e| io::Error::new(e.error.kind(), e.error))?;
 
     #[cfg(unix)]

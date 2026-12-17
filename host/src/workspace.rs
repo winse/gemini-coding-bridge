@@ -148,7 +148,7 @@ impl WorkspaceRegistry {
             HostError::permission_denied(format!("Failed writing temp workspaces file: {e}"))
         })?;
         let _ = tmp.as_file().sync_data();
-        tmp.persist(&self.state_file).map_err(|e| {
+        crate::filesystem::persist_temp_file_atomic(tmp, &self.state_file).map_err(|e| {
             HostError::permission_denied(format!("Failed persisting workspaces.json: {}", e.error))
         })?;
         restrict_file_permissions(&self.state_file);

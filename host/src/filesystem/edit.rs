@@ -818,10 +818,12 @@ fn atomic_write_and_verify(
         .map_err(|e| HostError::permission_denied(format!("Failed syncing temp file: {e}")))?;
 
     if let Some(perms) = existing_perms {
-        let _ = temp.as_file().set_permissions(perms);
+        if !perms.readonly() {
+            let _ = temp.as_file().set_permissions(perms);
+        }
     }
 
-    temp.persist(&resolved.absolute).map_err(|e| {
+    crate::filesystem::persist_temp_file_atomic(temp, &resolved.absolute).map_err(|e| {
         HostError::permission_denied(format!(
             "Atomic file replacement failed for '{}': {}",
             resolved.relative, e.error
@@ -869,7 +871,7 @@ pub fn rollback_prepared_edits(canonical_root: &Path, edits: &[PreparedFileEdit]
             temp.write_all(orig_bytes)
                 .map_err(|e| HostError::permission_denied(format!("Rollback write failed: {e}")))?;
             let _ = temp.as_file().sync_all();
-            temp.persist(&src_resolved.absolute)
+            crate::filesystem::persist_temp_file_atomic(temp, &src_resolved.absolute)
                 .map_err(|e| HostError::permission_denied(format!("Rollback persist failed: {}", e.error)))?;
             let hash = compute_sha256_prefixed(orig_bytes);
             restored.push(json!({

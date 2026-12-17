@@ -103,7 +103,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> HostResult<()> {
     let mut tmp = NamedTempFile::new_in(parent).map_err(|e| io_err("create temp file", e))?;
     tmp.write_all(bytes).map_err(|e| io_err("write temp file", e))?;
     let _ = tmp.as_file().sync_data();
-    tmp.persist(path)
+    crate::filesystem::persist_temp_file_atomic(tmp, path)
         .map_err(|e| io_err("commit file", e.error))?;
     Ok(())
 }

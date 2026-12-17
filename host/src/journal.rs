@@ -312,7 +312,7 @@ impl OperationJournal {
             }
         }
         let _ = tmp.as_file().sync_data();
-        tmp.persist(&self.journal_path).map_err(|e| {
+        crate::filesystem::persist_temp_file_atomic(tmp, &self.journal_path).map_err(|e| {
             HostError::permission_denied(format!("Persist journal failed: {}", e.error))
         })?;
         Ok(removed)
