@@ -49,18 +49,13 @@ import {
   BackgroundJobRecord,
   ChatMessage,
   QueuedFollowUpMessage,
-  SubagentRunStatus,
   SubagentSummaryRecord,
   TaskCheckpoint,
   ToolCallCardItem,
 } from '../../src/storage/indexeddb';
 import {
   ApprovalPolicy,
-  clampConcurrency,
   FollowUpBehavior,
-  MAX_WORKER_CONCURRENCY,
-  MIN_WORKER_CONCURRENCY,
-  normalizeWorkbenchModeScope,
   WebModelPlatform,
   WorkbenchModeScope,
 } from '../../src/storage/preferences';
@@ -86,7 +81,6 @@ import {
   OptimisticSendKind,
   reconcileOptimisticSends,
 } from '../../src/workbench/optimistic-send';
-import { openProjectModal, ProjectModalHandle } from '../../src/workbench/project-modal';
 import {
   buildProcessNarrativeUnits,
   canContinueConversationThread,
@@ -118,15 +112,6 @@ import {
   WorkbenchPaneSide,
 } from '../../src/workbench/pane-layout';
 import {
-  buildConversationShareUrl,
-  buildSidebarTreeModel,
-  DEFAULT_VISIBLE_SESSIONS_PER_PROJECT,
-  formatSessionUpdatedLabel,
-  normalizeProjectKey,
-  SidebarProjectGroup,
-  SidebarSessionItem,
-} from '../../src/workbench/sidebar-model';
-import {
   autoResizeTextarea,
   COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
   COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
@@ -145,13 +130,41 @@ import {
   reconcileKeyedChildren,
 } from '../../src/workbench/stream-reconcile';
 import {
+  buildRightInspectorTabsConfig,
+  computeRightInspectorSignature,
+  el,
+  findFleetTargetElement,
+  fleetJumpTargetKey,
+  FleetJumpTarget,
+  formatSubagentStatus,
+  renderDiffInspectorPane,
+  renderDiffLines,
+  renderFleetInspectorPane,
+  renderMcpInspectorPane,
+  renderProgressSettingsInspectorPane,
+  renderTerminalInspectorPane,
+  ROLE_LABELS,
+  scrollRightInspectorToElement,
+} from '../../src/workbench/inspector';
+import {
+  closeSidebarMenu as closeLeftSidebarMenu,
+  createLeftSidebarStore,
+  createSidebarSessionTooltipController,
+  handleProjectMenuKeyShortcut,
+  hydrateLeftSidebarStore,
+  isClickOutsideSidebarMenu,
+  LeftSidebarActionDeps,
+  reanchorOpenSidebarMenu,
+  renderLeftSidebarPane,
+  serializeLeftSidebarPersistedFields,
+  syncLeftSidebarFromStorageChange,
+} from '../../src/workbench/sidebar';
+import {
   loadWorkbenchUiStateAsync,
   loadWorkbenchUiStateSync,
   parsePersistedWorkbenchUiState,
   PersistedWorkbenchUiState,
   saveWorkbenchUiState,
-  SidebarOrganizeMode,
-  SidebarSortMode,
   WORKBENCH_UI_STATE_STORAGE_KEY,
   WorkbenchRightTab,
 } from '../../src/workbench/workbench-state';
@@ -329,35 +342,7 @@ function getComposerModeOption(mode: PermissionMode): ComposerModeOption {
   );
 }
 
-const ROLE_LABELS: Record<SubagentRoleName, string> = {
-  explore: 'explore',
-  verifier: 'verifier',
-  coder: 'coder',
-  reviewer: 'reviewer',
-};
 
-function formatSubagentStatus(status: SubagentRunStatus): {
-  label: string;
-  dotClass: string;
-  badgeClass: string;
-} {
-  switch (status) {
-    case 'running':
-      return { label: '运行中', dotClass: 'wb-dot dot-running pulse', badgeClass: 'wb-status-tag active' };
-    case 'waiting_approval':
-      return { label: '待审批', dotClass: 'wb-dot dot-warn pulse', badgeClass: 'wb-status-tag warn' };
-    case 'completed':
-      return { label: '已完成', dotClass: 'wb-dot dot-ok', badgeClass: 'wb-status-tag ok' };
-    case 'queued':
-      return { label: '排队中', dotClass: 'wb-dot', badgeClass: 'wb-status-tag' };
-    case 'paused':
-      return { label: '已暂停', dotClass: 'wb-dot dot-warn', badgeClass: 'wb-status-tag warn' };
-    case 'failed':
-      return { label: '失败', dotClass: 'wb-dot dot-err', badgeClass: 'wb-status-tag err' };
-    case 'stopped':
-      return { label: '已终止', dotClass: 'wb-dot', badgeClass: 'wb-status-tag' };
-  }
-}
 
 /**
  * V5 Primary 3-Pane AI Coding Workbench (`workbench.html`).
@@ -428,7 +413,6 @@ export function mountWorkbenchApp(
   let persistentRightBodyEl: HTMLElement | null = null;
   let persistentLeftBackdropEl: HTMLElement | null = null;
   let persistentToastEl: HTMLElement | null = null;
-  let lastLeftPaneSignature: string | null = null;
   let lastTopbarSignature: string | null = null;
   let lastComposerSignature: string | null = null;
   let lastRightHeaderSignature: string | null = null;
@@ -473,20 +457,7 @@ export function mountWorkbenchApp(
     handle: HTMLElement;
   } | null = null;
   let rightTab: RightTab = persistedUi.rightTab ?? 'diff';
-  let collapsedProjects = new Set<string>(persistedUi.collapsedProjects ?? []);
-  let expandedMoreProjects = new Set<string>(persistedUi.expandedMoreProjects ?? []);
-  let pinnedProjects = new Set<string>(persistedUi.pinnedProjects ?? []);
-  let pinnedOverrides: Record<string, boolean> = { ...(persistedUi.pinnedOverrides ?? {}) };
-  let unreadOverrides: Record<string, boolean> = { ...(persistedUi.unreadOverrides ?? {}) };
-  let archivedSessions = new Set<string>(persistedUi.archivedSessions ?? []);
-  let customTitles: Record<string, string> = { ...(persistedUi.customTitles ?? {}) };
-  let showArchivedSessions = Boolean(persistedUi.showArchivedSessions);
-  let sidebarOrganize: SidebarOrganizeMode = persistedUi.sidebarOrganize ?? 'project';
-  let sidebarSort: SidebarSortMode = persistedUi.sidebarSort ?? 'recent';
-  let projectOrder: string[] = [...(persistedUi.projectOrder ?? [])];
-  let sessionOrder: string[] = [...(persistedUi.sessionOrder ?? [])];
-  let projectSections: string[] = [...(persistedUi.projectSections ?? [])];
-  let projectSectionMap: Record<string, string> = { ...(persistedUi.projectSectionMap ?? {}) };
+  const sidebarStore = createLeftSidebarStore(persistedUi);
   let composerIntroPlaceholderUsed = Boolean(persistedUi.composerIntroPlaceholderUsed);
   let expandedChains = new Set<string>();
   let expandedProcessGroups = new Set<string>();
@@ -497,10 +468,6 @@ export function mountWorkbenchApp(
   let selectedLogIdx: number | null = null;
   let selectedSubagentId: string | null = null;
   let subagentSteerDraft = '';
-  type FleetJumpTarget =
-    | { kind: 'job'; jobId: string }
-    | { kind: 'subagent'; subagentId: string }
-    | { kind: 'fleet_overview' };
   let pendingFleetJump: { target: FleetJumpTarget; smooth: boolean } | null = null;
   let activeFleetJumpLanding: { target: FleetJumpTarget; expiresAtMs: number } | null = null;
   let highlightedFleetKey: string | null = null;
@@ -900,21 +867,6 @@ export function mountWorkbenchApp(
   let approvalPopoverEl: HTMLDivElement | null = null;
   let openQueueMenuId: string | null = null;
   let queueMenuPopoverEl: HTMLDivElement | null = null;
-  let openSidebarMenu:
-    | { kind: 'session'; compositeKey: string; confirmDelete?: boolean }
-    | { kind: 'project'; projectKey: string; confirmDelete?: boolean; openSubmenu?: 'section' }
-    | { kind: 'filter'; openSubmenu?: 'organize' | 'sort' }
-    | null = null;
-  let sidebarMenuPopoverEl: HTMLDivElement | null = null;
-  let sidebarSubmenuEl: HTMLDivElement | null = null;
-  let activeProjectModal: ProjectModalHandle | null = null;
-  let draggedProjectKey: string | null = null;
-  let draggedSessionKey: string | null = null;
-  let renamingSessionKey: string | null = null;
-  let renamingSessionDraft = '';
-  let latestSidebarSessionItems = new Map<string, SidebarSessionItem>();
-  let latestSidebarProjects = new Map<string, SidebarProjectGroup>();
-  let latestArchivedCount = 0;
 
   function activeLayoutBucket(): 'full' | 'split' {
     if (!isEmbedded) return 'full';
@@ -929,20 +881,7 @@ export function mountWorkbenchApp(
     const next: PersistedWorkbenchUiState = {
       ...persistedUi,
       rightTab,
-      collapsedProjects: Array.from(collapsedProjects),
-      expandedMoreProjects: Array.from(expandedMoreProjects),
-      pinnedProjects: Array.from(pinnedProjects),
-      pinnedOverrides: { ...pinnedOverrides },
-      unreadOverrides: { ...unreadOverrides },
-      archivedSessions: Array.from(archivedSessions),
-      customTitles: { ...customTitles },
-      showArchivedSessions,
-      sidebarOrganize,
-      sidebarSort,
-      projectOrder: [...projectOrder],
-      sessionOrder: [...sessionOrder],
-      projectSections: [...projectSections],
-      projectSectionMap: { ...projectSectionMap },
+      ...serializeLeftSidebarPersistedFields(sidebarStore),
       composerIntroPlaceholderUsed,
     };
     if (isEmbedded && (state?.inPageWorkbenchMode === 'full' || state?.inPageWorkbenchMode === 'split')) {
@@ -961,6 +900,23 @@ export function mountWorkbenchApp(
     saveWorkbenchUiState(next);
   }
 
+  const closeSidebarMenu = (): void => closeLeftSidebarMenu(sidebarStore, root);
+  const sidebarDeps: LeftSidebarActionDeps = {
+    root,
+    controller,
+    getState: () => state,
+    getLatestIsActiveRun: () => latestIsActiveRun,
+    persistUiState,
+    render: () => render(),
+    showToast: (msg) => showToast(msg),
+    closeOtherPopovers: () => {
+      closeModePopover();
+      closeApprovalPopover();
+      closeHandoffPopover();
+      closeQueueMoreMenu();
+    },
+  };
+
   function setRightTabPersisted(nextTab: RightTab, opts: { showInspector?: boolean } = {}): void {
     rightTab = nextTab;
     if (opts.showInspector) {
@@ -969,16 +925,7 @@ export function mountWorkbenchApp(
     persistUiState({ saveVisibility: Boolean(opts.showInspector) });
   }
 
-  function el<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    className?: string,
-    text?: string,
-  ): HTMLElementTagNameMap[K] {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text !== undefined) node.textContent = text;
-    return node;
-  }
+
 
   /**
    * Build a topbar tool item that degrades to icon-only when horizontal space is tight.
@@ -1062,91 +1009,9 @@ export function mountWorkbenchApp(
     }
   }
 
-  // Rich floating tooltip card for left sidebar session rows (positioned to the right of the row).
-  let sessionTipNode: HTMLDivElement | null = null;
-  let activeSessionTipKey: string | null = null;
-  function hideSessionTip(remove = false): void {
-    if (!remove && activeSessionTipKey === null && (!sessionTipNode || sessionTipNode.style.display === 'none')) {
-      return;
-    }
-    activeSessionTipKey = null;
-    if (!sessionTipNode) return;
-    if (remove) {
-      sessionTipNode.remove();
-      sessionTipNode = null;
-    } else {
-      sessionTipNode.style.display = 'none';
-    }
-  }
-  function showSessionTip(row: HTMLElement): void {
-    const key = row.dataset.sessionKey;
-    if (!key || openSidebarMenu !== null || renamingSessionKey === key) {
-      hideSessionTip();
-      return;
-    }
-    const item = latestSidebarSessionItems.get(key);
-    if (!item) {
-      hideSessionTip();
-      return;
-    }
-    if (!sessionTipNode || !sessionTipNode.isConnected) {
-      sessionTipNode = document.createElement('div');
-      sessionTipNode.className = 'wb-sidebar-session-tip';
-      sessionTipNode.setAttribute('role', 'tooltip');
-      sessionTipNode.dataset.testid = 'wb-sidebar-session-tooltip';
-      document.body.appendChild(sessionTipNode);
-    }
-    if (activeSessionTipKey !== key || sessionTipNode.style.display !== 'block') {
-      activeSessionTipKey = key;
-      sessionTipNode.dataset.sessionKey = key;
-      sessionTipNode.textContent = '';
-      sessionTipNode.appendChild(el('div', 'wb-sidebar-session-tip-title', item.title));
-
-      const metaRows: HTMLElement[] = [];
-      if (item.projectName) {
-        const projRow = el('div', 'wb-sidebar-session-tip-row');
-        projRow.append(
-          createWorkbenchIcon('folder', 'wb-svg-icon wb-sidebar-session-tip-icon'),
-          el('span', 'wb-sidebar-session-tip-text', item.projectName),
-        );
-        metaRows.push(projRow);
-      }
-      const updatedLabel =
-        formatSessionUpdatedLabel(item.updatedAtMs) ||
-        (item.relativeTime ? `Updated ${item.relativeTime}` : '');
-      if (updatedLabel) {
-        const timeRow = el('div', 'wb-sidebar-session-tip-row');
-        timeRow.append(
-          createWorkbenchIcon('clock', 'wb-svg-icon wb-sidebar-session-tip-icon'),
-          el('span', 'wb-sidebar-session-tip-text', updatedLabel),
-        );
-        metaRows.push(timeRow);
-      }
-      if (metaRows.length > 0) {
-        const metaWrap = el('div', 'wb-sidebar-session-tip-meta');
-        metaWrap.append(...metaRows);
-        sessionTipNode.appendChild(metaWrap);
-      }
-      sessionTipNode.style.display = 'block';
-    }
-    const r = row.getBoundingClientRect();
-    const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
-    const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
-    const tw = sessionTipNode.offsetWidth || 240;
-    const th = sessionTipNode.offsetHeight || 84;
-    let left = r.right + 10;
-    if (left + tw > vw - 8) {
-      left = r.left - tw - 10;
-    }
-    left = Math.max(8, Math.min(left, Math.max(8, vw - tw - 8)));
-    let top = r.top - 4;
-    if (top + th > vh - 8) {
-      top = vh - th - 8;
-    }
-    top = Math.max(8, top);
-    sessionTipNode.style.left = `${Math.round(left)}px`;
-    sessionTipNode.style.top = `${Math.round(top)}px`;
-  }
+  const sessionTooltip = createSidebarSessionTooltipController(sidebarStore);
+  const showSessionTip = (row: HTMLElement): void => sessionTooltip.show(row);
+  const hideSessionTip = (remove = false): void => sessionTooltip.hide(remove);
 
   root.addEventListener('mouseover', (e) => {
     const target = e.target as HTMLElement | null;
@@ -1154,7 +1019,7 @@ export function mountWorkbenchApp(
     // Fast-path: inside chat stream, only do O(1) direct/parent `data-tip` checks instead of
     // ancestor `.closest()` scans while scrolling long histories.
     if (persistentStreamEl && persistentStreamEl.contains(target)) {
-      if (activeSessionTipKey !== null) hideSessionTip();
+      if (sessionTooltip.isActive()) hideSessionTip();
       const streamTip = target.dataset?.tip
         ? target
         : target.parentElement?.dataset?.tip
@@ -1181,7 +1046,7 @@ export function mountWorkbenchApp(
     const sessionRow = target.closest?.('.wb-sidebar-item') as HTMLElement | null;
     if (sessionRow) {
       showSessionTip(sessionRow);
-    } else if (activeSessionTipKey !== null) {
+    } else if (sessionTooltip.isActive()) {
       hideSessionTip();
     }
   });
@@ -1530,37 +1395,7 @@ export function mountWorkbenchApp(
     }
   }
 
-  function closeSidebarSubmenu(): void {
-    if (sidebarSubmenuEl) {
-      sidebarSubmenuEl.remove();
-      sidebarSubmenuEl = null;
-    }
-    if (sidebarMenuPopoverEl) {
-      for (const n of Array.from(sidebarMenuPopoverEl.querySelectorAll('.has-sub-open'))) {
-        n.classList.remove('has-sub-open');
-      }
-    }
-  }
 
-  function closeSidebarMenu(): void {
-    openSidebarMenu = null;
-    closeSidebarSubmenu();
-    if (sidebarMenuPopoverEl) {
-      sidebarMenuPopoverEl.remove();
-      sidebarMenuPopoverEl = null;
-    }
-    for (const node of Array.from(root.querySelectorAll<HTMLElement>('.menu-open'))) {
-      node.classList.remove('menu-open');
-    }
-    for (const btn of Array.from(
-      root.querySelectorAll<HTMLButtonElement>(
-        '[data-testid="wb-sidebar-item-more"], [data-testid="wb-sidebar-project-more"], [data-testid="wb-sidebar-filter-btn"]',
-      ),
-    )) {
-      btn.setAttribute('aria-expanded', 'false');
-      btn.classList.remove('active');
-    }
-  }
 
   function selectComposerMode(nextMode: PermissionMode): void {
     closeModePopover();
@@ -1648,1238 +1483,11 @@ export function mountWorkbenchApp(
     pop.style.top = `${Math.round(top)}px`;
   }
 
-  function startInlineSessionRename(item: SidebarSessionItem): void {
-    closeSidebarMenu();
-    renamingSessionKey = item.compositeKey;
-    renamingSessionDraft = item.title;
-    render();
-    const input = root.querySelector<HTMLInputElement>('[data-testid="wb-sidebar-rename-input"]');
-    if (input) {
-      input.focus();
-      input.select();
-    }
-  }
 
-  function commitInlineSessionRename(item: SidebarSessionItem): void {
-    const nextTitle = renamingSessionDraft.replace(/\s+/g, ' ').trim().slice(0, 160);
-    const prevTitle = item.title;
-    renamingSessionKey = null;
-    renamingSessionDraft = '';
-    if (!nextTitle || nextTitle === prevTitle) {
-      render();
-      return;
-    }
-    customTitles = { ...customTitles, [item.compositeKey]: nextTitle };
-    persistUiState({ saveVisibility: false });
-    render();
-    const shouldSyncNative =
-      item.hasNativeEntry ||
-      (Boolean(item.conversationKey) && item.conversationKey !== 'conv:new');
-    if (controller.renameSession) {
-      void controller
-        .renameSession({
-          platform: item.platform,
-          conversationKey: item.conversationKey,
-          newTitle: nextTitle,
-          titleHint: prevTitle,
-          syncNative: shouldSyncNative,
-        })
-        .then((res) => {
-          showToast(
-            res?.syncedNative
-              ? `已重命名为「${nextTitle}」（已同步原网页）。`
-              : res?.reason
-                ? `已重命名为「${nextTitle}」（仅本地生效：${res.reason}）。`
-                : `已重命名为「${nextTitle}」。`,
-          );
-        })
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-    } else {
-      showToast(`已重命名为「${nextTitle}」。`);
-    }
-  }
 
-  function togglePinSession(item: SidebarSessionItem): void {
-    const nextPinned = !item.isPinned;
-    pinnedOverrides = { ...pinnedOverrides, [item.compositeKey]: nextPinned };
-    persistUiState({ saveVisibility: false });
-    render();
-    if (item.hasNativeEntry && controller.nativeSidebarAction) {
-      void controller
-        .nativeSidebarAction({
-          platform: item.platform,
-          conversationKey: item.conversationKey,
-          action: 'pin',
-          titleHint: item.title,
-        })
-        .catch(() => undefined);
-    }
-    showToast(nextPinned ? `已置顶「${item.title}」。` : `已取消置顶「${item.title}」。`);
-  }
 
-  function toggleUnreadSession(item: SidebarSessionItem): void {
-    const nextUnread = !item.isUnread;
-    unreadOverrides = { ...unreadOverrides, [item.compositeKey]: nextUnread };
-    persistUiState({ saveVisibility: false });
-    render();
-    if (item.hasNativeEntry && controller.nativeSidebarAction) {
-      void controller
-        .nativeSidebarAction({
-          platform: item.platform,
-          conversationKey: item.conversationKey,
-          action: 'mark_unread',
-          titleHint: item.title,
-        })
-        .catch(() => undefined);
-    }
-    showToast(nextUnread ? '已标为未读。' : '已标为已读。');
-  }
 
-  function toggleArchiveSession(item: SidebarSessionItem): void {
-    const nextArchived = !item.isArchived;
-    if (nextArchived) {
-      archivedSessions.add(item.compositeKey);
-    } else {
-      archivedSessions.delete(item.compositeKey);
-    }
-    persistUiState({ saveVisibility: false });
-    render();
-    showToast(
-      nextArchived
-        ? `已归档「${item.title}」（可在顶部筛选图标中查看）。`
-        : `已取消归档「${item.title}」。`,
-    );
-  }
 
-  function togglePinProject(projectKey: string, projectName: string): void {
-    const nextPinned = !pinnedProjects.has(projectKey);
-    if (nextPinned) pinnedProjects.add(projectKey);
-    else pinnedProjects.delete(projectKey);
-    persistUiState({ saveVisibility: false });
-    render();
-    showToast(nextPinned ? `已置顶项目「${projectName}」。` : `已取消置顶项目「${projectName}」。`);
-  }
-
-  async function createNewSessionForProject(group?: SidebarProjectGroup): Promise<void> {
-    const curState = state?.checkpoint?.state;
-    const runningNow = Boolean(
-      curState &&
-        [
-          'BINDING',
-          'WAIT_AI',
-          'PARSE',
-          'APPROVAL',
-          'EXECUTE',
-          'WAIT_SUBAGENTS',
-          'WAIT_JOBS',
-          'CHECKPOINT',
-          'SEND_RESULT',
-        ].includes(curState),
-    );
-    if (runningNow && controller.resetSession) {
-      const hasCustomProjectId = Boolean(group?.projectId && !group.projectId.startsWith('ws:'));
-      const res = await controller.resetSession({
-        ...(group?.workspaceId ? { workspaceId: group.workspaceId } : {}),
-        ...(hasCustomProjectId && group?.projectId ? { projectId: group.projectId } : {}),
-        openInNewTab: true,
-      });
-      if (res && typeof res === 'object' && res.openedNewTab) {
-        showToast(
-          group
-            ? `已在「${group.name}」新开并行会话，原任务仍在后台继续运行。`
-            : '已新开并行空白会话，原任务仍在后台继续运行。',
-        );
-      } else {
-        showToast(group ? `已在「${group.name}」新建空白会话。` : '已新建空白会话线程。');
-      }
-      return;
-    }
-    if (controller.resetSession) {
-      const hasCustomProjectId = Boolean(group?.projectId && !group.projectId.startsWith('ws:'));
-      const resetOpts =
-        group?.workspaceId || hasCustomProjectId
-          ? {
-              ...(group?.workspaceId ? { workspaceId: group.workspaceId } : {}),
-              ...(hasCustomProjectId && group?.projectId ? { projectId: group.projectId } : {}),
-            }
-          : undefined;
-      const res = await controller.resetSession(resetOpts);
-      if (res && typeof res === 'object' && res.openedNewTab) {
-        showToast(
-          group
-            ? `已在「${group.name}」新开并行会话，原任务仍在后台继续运行。`
-            : '已新开并行空白会话，原任务仍在后台继续运行。',
-        );
-      } else {
-        showToast(group ? `已在「${group.name}」新建空白会话。` : '已新建空白会话线程。');
-      }
-    } else {
-      if (group?.workspaceId && group.workspaceId !== state?.preferences.selectedWorkspaceId) {
-        await controller.selectWorkspace(group.workspaceId);
-      }
-      showToast(group ? `已切换至项目「${group.name}」。` : '已就绪。');
-    }
-  }
-
-  function performDeleteSession(item: SidebarSessionItem, deleteNative: boolean): void {
-    closeSidebarMenu();
-    delete customTitles[item.compositeKey];
-    delete pinnedOverrides[item.compositeKey];
-    delete unreadOverrides[item.compositeKey];
-    archivedSessions.delete(item.compositeKey);
-    persistUiState({ saveVisibility: false });
-
-    if (controller.deleteSession) {
-      void controller
-        .deleteSession({
-          platform: item.platform,
-          conversationKey: item.conversationKey,
-          titleHint: item.title,
-          deleteNative,
-        })
-        .then((res) => {
-          showToast(
-            deleteNative && res?.syncedNative
-              ? `已删除「${item.title}」（含原网页会话）。`
-              : `已移除「${item.title}」的本地记录。`,
-          );
-        })
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-    } else if (deleteNative && controller.nativeSidebarAction) {
-      void controller
-        .nativeSidebarAction({
-          platform: item.platform,
-          conversationKey: item.conversationKey,
-          action: 'delete',
-          titleHint: item.title,
-        })
-        .then(() => showToast(`已请求删除「${item.title}」。`))
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-    } else {
-      archivedSessions.add(item.compositeKey);
-      persistUiState({ saveVisibility: false });
-      render();
-      showToast(`已从列表隐藏「${item.title}」。`);
-    }
-  }
-
-  function migrateProjectUiKey(oldKey: string, newKey: string): void {
-    if (!oldKey || !newKey || oldKey === newKey) return;
-    if (pinnedProjects.delete(oldKey)) pinnedProjects.add(newKey);
-    if (collapsedProjects.delete(oldKey)) collapsedProjects.add(newKey);
-    if (expandedMoreProjects.delete(oldKey)) expandedMoreProjects.add(newKey);
-    if (oldKey in projectSectionMap) {
-      projectSectionMap[newKey] = projectSectionMap[oldKey]!;
-      delete projectSectionMap[oldKey];
-    }
-    const idx = projectOrder.indexOf(oldKey);
-    if (idx >= 0) {
-      projectOrder = projectOrder.filter((k, i) => i === idx || k !== newKey);
-      projectOrder[projectOrder.indexOf(oldKey)] = newKey;
-    }
-    persistUiState({ saveVisibility: false });
-  }
-
-  function reorderProjectKeys(sourceKey: string, targetKey: string): void {
-    if (!sourceKey || !targetKey || sourceKey === targetKey) return;
-    const currentKeys = Array.from(latestSidebarProjects.keys());
-    const merged = [
-      ...projectOrder.filter((k) => currentKeys.includes(k)),
-      ...currentKeys.filter((k) => !projectOrder.includes(k)),
-    ];
-    const fromIdx = merged.indexOf(sourceKey);
-    const toIdx = merged.indexOf(targetKey);
-    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-    merged.splice(fromIdx, 1);
-    merged.splice(toIdx, 0, sourceKey);
-    projectOrder = merged;
-    persistUiState({ saveVisibility: false });
-    render();
-  }
-
-  function reorderSessionKeys(sourceKey: string, targetKey: string, scopeKeys: string[]): void {
-    if (!sourceKey || !targetKey || sourceKey === targetKey) return;
-    const merged = [
-      ...sessionOrder.filter((k) => latestSidebarSessionItems.has(k) || scopeKeys.includes(k)),
-      ...scopeKeys.filter((k) => !sessionOrder.includes(k)),
-    ];
-    const fromIdx = merged.indexOf(sourceKey);
-    const toIdx = merged.indexOf(targetKey);
-    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-    merged.splice(fromIdx, 1);
-    merged.splice(toIdx, 0, sourceKey);
-    sessionOrder = merged;
-    persistUiState({ saveVisibility: false });
-    render();
-  }
-
-  function archiveAllChatsInProject(group: SidebarProjectGroup): void {
-    let count = 0;
-    for (const it of latestSidebarSessionItems.values()) {
-      if (it.projectKey !== group.projectKey) continue;
-      if (
-        it.isRunning ||
-        it.hasPendingApproval ||
-        it.hasPendingFileLock ||
-        it.hasPendingOutbound ||
-        it.needsAttention ||
-        it.isArchived
-      ) {
-        continue;
-      }
-      archivedSessions.add(it.compositeKey);
-      count += 1;
-    }
-    if (count === 0) {
-      showToast(`「${group.name}」中没有可归档的非运行中会话。`);
-      return;
-    }
-    persistUiState({ saveVisibility: false });
-    render();
-    showToast(`已归档「${group.name}」下的 ${count} 条会话（可在筛选菜单查看已归档）。`);
-  }
-
-  function assignProjectSection(group: SidebarProjectGroup, sectionName: string | null): void {
-    const cleaned = sectionName ? sectionName.replace(/\s+/g, ' ').trim().slice(0, 48) : '';
-    if (cleaned) {
-      if (!projectSections.includes(cleaned)) {
-        projectSections = [...projectSections, cleaned];
-      }
-      projectSectionMap[group.projectKey] = cleaned;
-    } else {
-      delete projectSectionMap[group.projectKey];
-    }
-    persistUiState({ saveVisibility: false });
-
-    if (group.isAuthorized && group.projectId && controller.updateProject && group.folders.length > 0) {
-      const primaryId =
-        group.folders.find((f) => f.isPrimary)?.workspaceId ??
-        group.workspaceId ??
-        group.folders[0]!.workspaceId;
-      void controller
-        .updateProject({
-          projectId: group.projectId,
-          name: group.name,
-          folderWorkspaceIds: group.folders.map((f) => f.workspaceId),
-          primaryWorkspaceId: primaryId,
-          section: cleaned || null,
-        })
-        .catch(() => undefined);
-    }
-    render();
-    showToast(
-      cleaned
-        ? `已将「${group.name}」移入分组「${cleaned}」。`
-        : `已将「${group.name}」移出自定义分组。`,
-    );
-  }
-
-  function openCreateProjectDialog(): void {
-    closeSidebarMenu();
-    if (!controller.createProject || !controller.pickFolderOnly) {
-      void controller.pickWorkspace();
-      return;
-    }
-    activeProjectModal?.close();
-    activeProjectModal = openProjectModal(
-      { mode: 'create' },
-      {
-        getAvailableWorkspaces: () => state?.workspaces ?? [],
-        pickFolderOnly: () => controller.pickFolderOnly!(),
-        cancelUncommittedFolders: controller.cancelUncommittedFolders,
-        async onCreate({ name, folderWorkspaceIds, primaryWorkspaceId }) {
-          const created = await controller.createProject!({
-            name,
-            folderWorkspaceIds,
-            primaryWorkspaceId,
-          });
-          const nextKey = normalizeProjectKey(created?.name ?? name);
-          if (!projectOrder.includes(nextKey)) {
-            const currentKeys = Array.from(latestSidebarProjects.keys());
-            projectOrder = [
-              ...projectOrder.filter((k) => currentKeys.includes(k)),
-              ...currentKeys.filter((k) => !projectOrder.includes(k)),
-              nextKey,
-            ];
-            persistUiState({ saveVisibility: false });
-          }
-          showToast(
-            folderWorkspaceIds.length > 1
-              ? `已创建多文件夹项目「${name}」（共 ${folderWorkspaceIds.length} 个源文件夹）。`
-              : `已创建项目「${name}」。`,
-          );
-        },
-        async onUpdate() {},
-        onClosed() {
-          activeProjectModal = null;
-        },
-      },
-      document,
-    );
-  }
-
-  function openEditProjectDialog(group: SidebarProjectGroup): void {
-    closeSidebarMenu();
-    if (!group.isAuthorized || !group.projectId || !controller.updateProject || !controller.pickFolderOnly) {
-      showToast('当前项目暂不支持编辑源文件夹。');
-      return;
-    }
-    const existingFolders =
-      group.folders.length > 0
-        ? group.folders
-        : group.workspaceId
-          ? [
-              {
-                workspaceId: group.workspaceId,
-                name: group.name,
-                displayHint: group.displayHint,
-                isPrimary: true,
-              },
-            ]
-          : [];
-    activeProjectModal?.close();
-    activeProjectModal = openProjectModal(
-      {
-        mode: 'edit',
-        projectId: group.projectId,
-        projectKey: group.projectKey,
-        name: group.name,
-        folders: existingFolders,
-        localSessionCount: group.localSessionCount,
-        section: group.section,
-      },
-      {
-        getAvailableWorkspaces: () => state?.workspaces ?? [],
-        pickFolderOnly: () => controller.pickFolderOnly!(),
-        cancelUncommittedFolders: controller.cancelUncommittedFolders,
-        async onCreate() {},
-        async onUpdate({ projectId, name, folderWorkspaceIds, primaryWorkspaceId }) {
-          await controller.updateProject!({
-            projectId,
-            name,
-            folderWorkspaceIds,
-            primaryWorkspaceId,
-          });
-          const nextKey = normalizeProjectKey(name);
-          if (nextKey !== group.projectKey) {
-            migrateProjectUiKey(group.projectKey, nextKey);
-          }
-          showToast(
-            folderWorkspaceIds.length > 1
-              ? `已保存项目「${name}」（${folderWorkspaceIds.length} 个源文件夹）。`
-              : `已保存项目「${name}」。`,
-          );
-        },
-        async onRemoveProject({ removeLocalSessions }) {
-          await executeDeleteProject(group, removeLocalSessions);
-        },
-        onClosed() {
-          activeProjectModal = null;
-        },
-      },
-      document,
-    );
-  }
-
-  async function executeDeleteProject(
-    group: SidebarProjectGroup,
-    removeLocalSessions: boolean,
-  ): Promise<void> {
-    const cleanupLocalUi = (deletedKeys?: readonly string[]) => {
-      if (removeLocalSessions || group.localSessionCount === 0) {
-        pinnedProjects.delete(group.projectKey);
-        collapsedProjects.delete(group.projectKey);
-        expandedMoreProjects.delete(group.projectKey);
-        delete projectSectionMap[group.projectKey];
-        projectOrder = projectOrder.filter((k) => k !== group.projectKey);
-      }
-      if (removeLocalSessions) {
-        const keys = new Set<string>(deletedKeys ?? []);
-        for (const it of group.items) keys.add(it.compositeKey);
-        for (const it of latestSidebarSessionItems.values()) {
-          if (it.projectKey === group.projectKey) keys.add(it.compositeKey);
-        }
-        for (const ck of keys) {
-          delete customTitles[ck];
-          delete pinnedOverrides[ck];
-          delete unreadOverrides[ck];
-          archivedSessions.delete(ck);
-        }
-        sessionOrder = sessionOrder.filter((k) => !keys.has(k));
-      }
-      persistUiState({ saveVisibility: false });
-      render();
-    };
-
-    if (controller.deleteProject) {
-      const hasCustomProjectId = Boolean(
-        group.isAuthorized && group.projectId && !group.projectId.startsWith('ws:'),
-      );
-      const res = await controller.deleteProject({
-        projectKey: group.projectKey,
-        ...(hasCustomProjectId && group.projectId ? { projectId: group.projectId } : {}),
-        workspaceId: group.isAuthorized ? group.workspaceId : null,
-        removeLocalSessions,
-      });
-      cleanupLocalUi(res?.deletedSessionKeys);
-      if (group.isAuthorized && !removeLocalSessions && group.localSessionCount > 0) {
-        showToast(
-          `已撤销「${group.name}」的本地授权（保留 ${group.localSessionCount} 条本地会话记录，未删硬盘文件）。`,
-        );
-      } else if (group.isAuthorized) {
-        showToast(`已移除项目「${group.name}」（未删除硬盘文件与原网页会话）。`);
-      } else {
-        showToast(`已移除「${group.name}」的本地会话记录（未删除原网页会话）。`);
-      }
-    } else if (group.isAuthorized && group.workspaceId && controller.revokeWorkspace) {
-      await controller.revokeWorkspace(group.workspaceId);
-      cleanupLocalUi();
-      showToast(`已撤销项目「${group.name}」的本地授权（未删除硬盘文件）。`);
-    } else {
-      throw new Error('当前环境暂不支持删除项目文件夹。');
-    }
-  }
-
-  function performDeleteProject(group: SidebarProjectGroup, removeLocalSessions: boolean): void {
-    closeSidebarMenu();
-    void executeDeleteProject(group, removeLocalSessions).catch((err) =>
-      showToast(err instanceof Error ? err.message : String(err)),
-    );
-  }
-
-  function positionFloatingMenu(
-    menu: HTMLDivElement,
-    anchorBtn: HTMLElement,
-    opts: { fallbackW?: number; fallbackH?: number; preferRightEdge?: boolean } = {},
-  ): void {
-    const r = anchorBtn.getBoundingClientRect();
-    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
-    const winH = window.innerHeight || document.documentElement?.clientHeight || 800;
-    const menuW = menu.offsetWidth || opts.fallbackW || 196;
-    const menuH = menu.offsetHeight || opts.fallbackH || 220;
-    const rawLeft = opts.preferRightEdge ? r.right - menuW : r.left;
-    const left = Math.max(8, Math.min(rawLeft, winW - menuW - 8));
-    const preferBelow = r.bottom + 6 + menuH <= winH - 8;
-    const top = preferBelow ? r.bottom + 6 : Math.max(8, r.top - menuH - 6);
-    menu.style.left = `${Math.round(left)}px`;
-    menu.style.top = `${Math.round(top)}px`;
-  }
-
-  function positionFloatingSubmenu(submenu: HTMLDivElement, parentItemEl: HTMLElement): void {
-    const r = parentItemEl.getBoundingClientRect();
-    const winW = window.innerWidth || document.documentElement?.clientWidth || 1280;
-    const winH = window.innerHeight || document.documentElement?.clientHeight || 800;
-    const subW = submenu.offsetWidth || 184;
-    const subH = submenu.offsetHeight || 136;
-    const preferRight = r.right + 6 + subW <= winW - 8;
-    const left = preferRight ? r.right + 6 : Math.max(8, r.left - subW - 6);
-    const top = Math.max(8, Math.min(r.top - 4, winH - subH - 8));
-    submenu.style.left = `${Math.round(left)}px`;
-    submenu.style.top = `${Math.round(top)}px`;
-  }
-
-  function renderSidebarMenuPopover(anchorBtn: HTMLButtonElement): void {
-    closeSidebarSubmenu();
-    if (sidebarMenuPopoverEl) {
-      sidebarMenuPopoverEl.remove();
-      sidebarMenuPopoverEl = null;
-    }
-    if (!openSidebarMenu || !anchorBtn.isConnected) return;
-
-    const menu = el('div', 'wb-sidebar-menu') as HTMLDivElement;
-    menu.setAttribute('role', 'menu');
-
-    const mkItem = (
-      icon: WorkbenchIconName,
-      label: string,
-      opts: {
-        testid?: string;
-        danger?: boolean;
-        checked?: boolean;
-        shortcut?: string;
-        hasSubmenu?: boolean;
-        subOpen?: boolean;
-        onClick: () => void;
-      },
-    ): HTMLButtonElement => {
-      const btn = el(
-        'button',
-        `wb-sidebar-menu-item ${opts.danger ? 'is-danger' : ''} ${opts.subOpen ? 'has-sub-open' : ''}`.trim(),
-      ) as HTMLButtonElement;
-      btn.type = 'button';
-      if (opts.testid) btn.dataset.testid = opts.testid;
-      btn.setAttribute('role', opts.checked !== undefined ? 'menuitemcheckbox' : 'menuitem');
-      if (opts.checked !== undefined) btn.setAttribute('aria-checked', String(opts.checked));
-      if (opts.hasSubmenu) {
-        btn.setAttribute('aria-haspopup', 'menu');
-        btn.setAttribute('aria-expanded', String(Boolean(opts.subOpen)));
-      }
-      btn.append(
-        createWorkbenchIcon(icon, 'wb-svg-icon wb-sidebar-menu-icon'),
-        el('span', 'wb-sidebar-menu-label', label),
-      );
-      if (opts.shortcut) {
-        btn.appendChild(el('span', 'wb-sidebar-menu-kbd', opts.shortcut));
-      }
-      if (opts.checked) {
-        btn.appendChild(createWorkbenchIcon('check', 'wb-svg-icon wb-sidebar-menu-check'));
-      }
-      if (opts.hasSubmenu) {
-        btn.appendChild(createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-sidebar-menu-arrow'));
-      }
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        opts.onClick();
-      });
-      return btn;
-    };
-
-    const showSubmenu = (
-      triggerBtn: HTMLButtonElement,
-      testid: string,
-      populate: (sub: HTMLDivElement) => void,
-    ): void => {
-      closeSidebarSubmenu();
-      const sub = el('div', 'wb-sidebar-menu wb-sidebar-submenu') as HTMLDivElement;
-      sub.setAttribute('role', 'menu');
-      sub.dataset.testid = testid;
-      populate(sub);
-      document.body.appendChild(sub);
-      sidebarSubmenuEl = sub;
-      triggerBtn.classList.add('has-sub-open');
-      triggerBtn.setAttribute('aria-expanded', 'true');
-      positionFloatingSubmenu(sub, triggerBtn);
-    };
-
-    let deferredSubmenu: (() => void) | null = null;
-
-    const addDivider = () => menu.appendChild(el('div', 'wb-sidebar-menu-divider'));
-
-    if (openSidebarMenu.kind === 'session') {
-      const sessionMenuState = openSidebarMenu;
-      const item = latestSidebarSessionItems.get(sessionMenuState.compositeKey);
-      if (!item) {
-        closeSidebarMenu();
-        return;
-      }
-      menu.dataset.testid = 'wb-sidebar-item-menu';
-
-      menu.appendChild(
-        mkItem('pencil', '重命名', {
-          testid: 'wb-sidebar-menu-rename',
-          onClick: () => startInlineSessionRename(item),
-        }),
-      );
-      menu.appendChild(
-        mkItem('pin', item.isPinned ? '取消置顶' : '置顶此会话', {
-          testid: 'wb-sidebar-menu-pin',
-          onClick: () => {
-            closeSidebarMenu();
-            togglePinSession(item);
-          },
-        }),
-      );
-      if (item.projectKey && item.projectName) {
-        const projKey = item.projectKey;
-        const projName = item.projectName;
-        const projPinned = pinnedProjects.has(projKey);
-        menu.appendChild(
-          mkItem('pin', projPinned ? '取消置顶项目' : '置顶整个项目', {
-            testid: 'wb-sidebar-menu-pin-project',
-            onClick: () => {
-              closeSidebarMenu();
-              togglePinProject(projKey, projName);
-            },
-          }),
-        );
-      }
-      menu.appendChild(
-        mkItem('mark-unread', item.isUnread ? '标为已读' : '标为未读', {
-          testid: 'wb-sidebar-menu-unread',
-          onClick: () => {
-            closeSidebarMenu();
-            toggleUnreadSession(item);
-          },
-        }),
-      );
-
-      addDivider();
-
-      const shareUrl = buildConversationShareUrl(item.platform, item.conversationKey, item.route);
-      menu.appendChild(
-        mkItem('share', '分享会话', {
-          testid: 'wb-sidebar-menu-share',
-          onClick: () => {
-            closeSidebarMenu();
-            if (item.hasNativeEntry && controller.nativeSidebarAction) {
-              void controller
-                .nativeSidebarAction({
-                  platform: item.platform,
-                  conversationKey: item.conversationKey,
-                  action: 'share',
-                  titleHint: item.title,
-                })
-                .then((res) => {
-                  if (res?.syncedNative) {
-                    showToast('已在原网页打开分享对话窗口。');
-                  } else {
-                    void navigator.clipboard?.writeText(shareUrl);
-                    showToast('已复制会话链接到剪贴板。');
-                  }
-                })
-                .catch(() => {
-                  void navigator.clipboard?.writeText(shareUrl);
-                  showToast('已复制会话链接到剪贴板。');
-                });
-            } else {
-              void navigator.clipboard?.writeText(shareUrl);
-              showToast('已复制会话链接到剪贴板。');
-            }
-          },
-        }),
-      );
-      menu.appendChild(
-        mkItem('copy', '复制标题', {
-          testid: 'wb-sidebar-menu-copy-title',
-          onClick: () => {
-            closeSidebarMenu();
-            void navigator.clipboard?.writeText(item.title);
-            showToast('已复制会话标题。');
-          },
-        }),
-      );
-      menu.appendChild(
-        mkItem('link', '复制链接', {
-          testid: 'wb-sidebar-menu-copy-link',
-          onClick: () => {
-            closeSidebarMenu();
-            void navigator.clipboard?.writeText(shareUrl);
-            showToast('已复制会话链接。');
-          },
-        }),
-      );
-      menu.appendChild(
-        mkItem('external-link', '在新页面打开', {
-          testid: 'wb-sidebar-menu-open-new-tab',
-          onClick: () => {
-            closeSidebarMenu();
-            if (controller.switchConversation) {
-              void controller
-                .switchConversation({
-                  platform: item.platform,
-                  conversationKey: item.conversationKey,
-                  route: item.route,
-                  openInNewTab: true,
-                })
-                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-            } else {
-              window.open(shareUrl, '_blank', 'noopener');
-            }
-          },
-        }),
-      );
-      if (item.platform === 'gemini' && item.hasNativeEntry && controller.nativeSidebarAction) {
-        menu.appendChild(
-          mkItem('notebook', '添加到 Notebook', {
-            testid: 'wb-sidebar-menu-notebook',
-            onClick: () => {
-              closeSidebarMenu();
-              void controller
-                .nativeSidebarAction!({
-                  platform: item.platform,
-                  conversationKey: item.conversationKey,
-                  action: 'add_to_notebook',
-                  titleHint: item.title,
-                })
-                .then((res) => {
-                  showToast(
-                    res?.syncedNative
-                      ? '已在 Gemini 网页触发「添加到 Notebook」。'
-                      : (res?.reason ?? '当前页面未找到「添加到 Notebook」菜单项。'),
-                  );
-                })
-                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-            },
-          }),
-        );
-      }
-
-      addDivider();
-
-      menu.appendChild(
-        mkItem('archive', item.isArchived ? '取消归档' : '归档', {
-          testid: 'wb-sidebar-menu-archive',
-          onClick: () => {
-            closeSidebarMenu();
-            toggleArchiveSession(item);
-          },
-        }),
-      );
-
-      if (sessionMenuState.confirmDelete) {
-        const confirmBox = el('div', 'wb-sidebar-delete-confirm');
-        confirmBox.dataset.testid = 'wb-sidebar-delete-confirm';
-        confirmBox.appendChild(
-          el(
-            'div',
-            'wb-sidebar-delete-hint',
-            item.hasLocalCheckpoint && item.hasNativeEntry
-              ? '确认删除此会话？'
-              : item.hasNativeEntry && !item.hasLocalCheckpoint
-                ? '将在原网页删除此会话'
-                : '确认移除本地会话记录？',
-          ),
-        );
-        const btnRow = el('div', 'wb-sidebar-delete-btns');
-        if (item.hasLocalCheckpoint) {
-          const localBtn = el(
-            'button',
-            'wb-sidebar-confirm-btn danger',
-            item.hasNativeEntry ? '仅删本地' : '确认删除',
-          ) as HTMLButtonElement;
-          localBtn.type = 'button';
-          localBtn.dataset.testid = 'wb-sidebar-confirm-delete-local';
-          localBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            performDeleteSession(item, false);
-          });
-          btnRow.appendChild(localBtn);
-        }
-        if (item.hasNativeEntry) {
-          const nativeBtn = el(
-            'button',
-            'wb-sidebar-confirm-btn danger',
-            item.hasLocalCheckpoint ? '同步删网页' : '确认删除',
-          ) as HTMLButtonElement;
-          nativeBtn.type = 'button';
-          nativeBtn.dataset.testid = 'wb-sidebar-confirm-delete-native';
-          nativeBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            performDeleteSession(item, true);
-          });
-          btnRow.appendChild(nativeBtn);
-        }
-        const cancelBtn = el('button', 'wb-sidebar-confirm-btn', '取消') as HTMLButtonElement;
-        cancelBtn.type = 'button';
-        cancelBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          openSidebarMenu = { kind: 'session', compositeKey: item.compositeKey, confirmDelete: false };
-          renderSidebarMenuPopover(anchorBtn);
-        });
-        btnRow.appendChild(cancelBtn);
-        confirmBox.appendChild(btnRow);
-        menu.appendChild(confirmBox);
-      } else {
-        menu.appendChild(
-          mkItem('trash', '删除', {
-            testid: 'wb-sidebar-menu-delete',
-            danger: true,
-            onClick: () => {
-              openSidebarMenu = {
-                kind: 'session',
-                compositeKey: item.compositeKey,
-                confirmDelete: true,
-              };
-              renderSidebarMenuPopover(anchorBtn);
-            },
-          }),
-        );
-      }
-    } else if (openSidebarMenu.kind === 'project') {
-      const projectMenuState = openSidebarMenu;
-      const group = latestSidebarProjects.get(projectMenuState.projectKey);
-      if (!group) {
-        closeSidebarMenu();
-        return;
-      }
-      menu.dataset.testid = 'wb-sidebar-project-menu';
-      const pinItem = mkItem('pin', group.isPinned ? '取消置顶' : '置顶', {
-        testid: 'wb-sidebar-project-menu-pin',
-        shortcut: 'P',
-        onClick: () => {
-          closeSidebarMenu();
-          togglePinProject(group.projectKey, group.name);
-        },
-      });
-      pinItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
-      menu.appendChild(pinItem);
-
-      if (group.isAuthorized && group.projectId && controller.updateProject && controller.pickFolderOnly) {
-        const editItem = mkItem('settings', '编辑项目', {
-          testid: 'wb-sidebar-project-menu-edit',
-          shortcut: 'E',
-          onClick: () => openEditProjectDialog(group),
-        });
-        editItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
-        menu.appendChild(editItem);
-      }
-
-      addDivider();
-
-      const openSectionSub = (secBtn: HTMLButtonElement) => {
-        const allSectionNames = Array.from(
-          new Set<string>([
-            ...projectSections,
-            ...Array.from(latestSidebarProjects.values())
-              .map((g) => g.section)
-              .filter((s): s is string => Boolean(s)),
-          ]),
-        );
-        showSubmenu(secBtn, 'wb-sidebar-section-submenu', (sub) => {
-          sub.appendChild(
-            mkItem('folder', '无分组', {
-              testid: 'wb-sidebar-section-none',
-              checked: !group.section,
-              onClick: () => {
-                closeSidebarMenu();
-                assignProjectSection(group, null);
-              },
-            }),
-          );
-          for (const secName of allSectionNames) {
-            sub.appendChild(
-              mkItem('list', secName, {
-                checked: group.section === secName,
-                onClick: () => {
-                  closeSidebarMenu();
-                  assignProjectSection(group, secName);
-                },
-              }),
-            );
-          }
-          sub.appendChild(el('div', 'wb-sidebar-menu-divider'));
-          const createRow = el('div', 'wb-sidebar-section-add');
-          const secInput = el('input', 'wb-sidebar-section-input') as HTMLInputElement;
-          secInput.type = 'text';
-          secInput.dataset.testid = 'wb-sidebar-section-input';
-          secInput.placeholder = '新建分组名…';
-          secInput.maxLength = 48;
-          secInput.addEventListener('click', (e) => e.stopPropagation());
-          const commitNewSec = () => {
-            const val = secInput.value.replace(/\s+/g, ' ').trim();
-            if (!val) return;
-            closeSidebarMenu();
-            assignProjectSection(group, val);
-          };
-          secInput.addEventListener('keydown', (e) => {
-            e.stopPropagation();
-            if (e.key === 'Enter' && !e.isComposing) {
-              e.preventDefault();
-              commitNewSec();
-            } else if (e.key === 'Escape') {
-              closeSidebarSubmenu();
-            }
-          });
-          const okBtn = el('button', 'wb-sidebar-confirm-btn', '添加') as HTMLButtonElement;
-          okBtn.type = 'button';
-          okBtn.dataset.testid = 'wb-sidebar-section-add-btn';
-          okBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            commitNewSec();
-          });
-          createRow.append(secInput, okBtn);
-          sub.appendChild(createRow);
-        });
-      };
-
-      const sectionBtn = mkItem('list', '分组', {
-        testid: 'wb-sidebar-project-menu-section',
-        hasSubmenu: true,
-        subOpen: projectMenuState.openSubmenu === 'section',
-        onClick: () => {
-          openSidebarMenu = {
-            kind: 'project',
-            projectKey: group.projectKey,
-            openSubmenu: 'section',
-          };
-          openSectionSub(sectionBtn);
-        },
-      });
-      sectionBtn.addEventListener('mouseenter', () => {
-        if (openSidebarMenu?.kind === 'project') {
-          openSidebarMenu.openSubmenu = 'section';
-        }
-        openSectionSub(sectionBtn);
-      });
-      menu.appendChild(sectionBtn);
-      if (projectMenuState.openSubmenu === 'section') {
-        deferredSubmenu = () => openSectionSub(sectionBtn);
-      }
-
-      addDivider();
-
-      const archiveAllItem = mkItem('archive', '归档会话', {
-        testid: 'wb-sidebar-project-menu-archive-all',
-        shortcut: 'A',
-        onClick: () => {
-          closeSidebarMenu();
-          archiveAllChatsInProject(group);
-        },
-      });
-      archiveAllItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
-      menu.appendChild(archiveAllItem);
-
-      addDivider();
-
-      if (projectMenuState.confirmDelete) {
-        const confirmBox = el('div', 'wb-sidebar-delete-confirm');
-        confirmBox.dataset.testid = 'wb-sidebar-project-delete-confirm';
-        const localCount = group.localSessionCount;
-        confirmBox.appendChild(
-          el(
-            'div',
-            'wb-sidebar-delete-hint',
-            group.isAuthorized && localCount > 0
-              ? `含 ${localCount} 条本地记录（不删硬盘文件与网页会话）`
-              : group.isAuthorized
-                ? '确认移除此项目？（不删硬盘文件）'
-                : `确认清理 ${localCount} 条本地记录？（不删网页会话）`,
-          ),
-        );
-        const btnRow = el('div', 'wb-sidebar-delete-btns');
-        const confirmAllBtn = el(
-          'button',
-          'wb-sidebar-confirm-btn danger',
-          group.isAuthorized && localCount > 0 ? '删除并清记录' : '确认移除',
-        ) as HTMLButtonElement;
-        confirmAllBtn.type = 'button';
-        confirmAllBtn.dataset.testid = 'wb-sidebar-project-confirm-delete-all';
-        confirmAllBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          performDeleteProject(group, true);
-        });
-        btnRow.appendChild(confirmAllBtn);
-
-        if (group.isAuthorized && localCount > 0) {
-          const revokeOnlyBtn = el(
-            'button',
-            'wb-sidebar-confirm-btn',
-            '仅撤销授权',
-          ) as HTMLButtonElement;
-          revokeOnlyBtn.type = 'button';
-          revokeOnlyBtn.dataset.testid = 'wb-sidebar-project-confirm-revoke-only';
-          revokeOnlyBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            performDeleteProject(group, false);
-          });
-          btnRow.appendChild(revokeOnlyBtn);
-        }
-
-        const cancelBtn = el('button', 'wb-sidebar-confirm-btn', '取消') as HTMLButtonElement;
-        cancelBtn.type = 'button';
-        cancelBtn.dataset.testid = 'wb-sidebar-project-confirm-cancel';
-        cancelBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          openSidebarMenu = {
-            kind: 'project',
-            projectKey: group.projectKey,
-            confirmDelete: false,
-          };
-          renderSidebarMenuPopover(anchorBtn);
-        });
-        btnRow.appendChild(cancelBtn);
-        confirmBox.appendChild(btnRow);
-        menu.appendChild(confirmBox);
-      } else {
-        const delItem = mkItem('x', group.isAuthorized ? '移除项目' : '移除本地记录', {
-          testid: 'wb-sidebar-project-menu-delete',
-          danger: true,
-          onClick: () => {
-            openSidebarMenu = {
-              kind: 'project',
-              projectKey: group.projectKey,
-              confirmDelete: true,
-            };
-            renderSidebarMenuPopover(anchorBtn);
-          },
-        });
-        delItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
-        menu.appendChild(delItem);
-      }
-    } else {
-      const filterState = openSidebarMenu;
-      menu.dataset.testid = 'wb-sidebar-filter-menu';
-
-      const openOrganizeSub = (trigger: HTMLButtonElement) => {
-        showSubmenu(trigger, 'wb-sidebar-organize-submenu', (sub) => {
-          sub.appendChild(
-            mkItem('folder', '按项目分组', {
-              testid: 'wb-sidebar-org-project',
-              checked: sidebarOrganize === 'project',
-              onClick: () => {
-                sidebarOrganize = 'project';
-                persistUiState({ saveVisibility: false });
-                closeSidebarMenu();
-                render();
-              },
-            }),
-          );
-          sub.appendChild(
-            mkItem('monitor', '按通道分组', {
-              testid: 'wb-sidebar-org-connection',
-              checked: sidebarOrganize === 'connection',
-              onClick: () => {
-                sidebarOrganize = 'connection';
-                persistUiState({ saveVisibility: false });
-                closeSidebarMenu();
-                render();
-              },
-            }),
-          );
-          sub.appendChild(
-            mkItem('list', '单一列表', {
-              testid: 'wb-sidebar-org-list',
-              checked: sidebarOrganize === 'list',
-              onClick: () => {
-                sidebarOrganize = 'list';
-                persistUiState({ saveVisibility: false });
-                closeSidebarMenu();
-                render();
-              },
-            }),
-          );
-        });
-      };
-
-      const openSortSub = (trigger: HTMLButtonElement) => {
-        showSubmenu(trigger, 'wb-sidebar-sort-submenu', (sub) => {
-          sub.appendChild(
-            mkItem('calendar', '最近更新', {
-              testid: 'wb-sidebar-sort-recent',
-              checked: sidebarSort === 'recent',
-              onClick: () => {
-                sidebarSort = 'recent';
-                persistUiState({ saveVisibility: false });
-                closeSidebarMenu();
-                render();
-              },
-            }),
-          );
-          sub.appendChild(
-            mkItem('grip-vertical', '手动排序', {
-              testid: 'wb-sidebar-sort-manual',
-              checked: sidebarSort === 'manual',
-              onClick: () => {
-                sidebarSort = 'manual';
-                persistUiState({ saveVisibility: false });
-                closeSidebarMenu();
-                render();
-                showToast('已切换为手动排序，可拖动会话调整顺序。');
-              },
-            }),
-          );
-        });
-      };
-
-      const orgBtn = mkItem('sidebar-panel', '侧边栏分组', {
-        testid: 'wb-sidebar-menu-organize',
-        hasSubmenu: true,
-        subOpen: filterState.openSubmenu === 'organize',
-        onClick: () => {
-          openSidebarMenu = { kind: 'filter', openSubmenu: 'organize' };
-          openOrganizeSub(orgBtn);
-        },
-      });
-      orgBtn.addEventListener('mouseenter', () => {
-        if (openSidebarMenu?.kind === 'filter') openSidebarMenu.openSubmenu = 'organize';
-        openOrganizeSub(orgBtn);
-      });
-      menu.appendChild(orgBtn);
-
-      const sortBtn = mkItem('arrow-up-down', '会话排序', {
-        testid: 'wb-sidebar-menu-sort',
-        hasSubmenu: true,
-        subOpen: filterState.openSubmenu === 'sort',
-        onClick: () => {
-          openSidebarMenu = { kind: 'filter', openSubmenu: 'sort' };
-          openSortSub(sortBtn);
-        },
-      });
-      sortBtn.addEventListener('mouseenter', () => {
-        if (openSidebarMenu?.kind === 'filter') openSidebarMenu.openSubmenu = 'sort';
-        openSortSub(sortBtn);
-      });
-      menu.appendChild(sortBtn);
-
-      if (filterState.openSubmenu === 'organize') {
-        deferredSubmenu = () => openOrganizeSub(orgBtn);
-      } else if (filterState.openSubmenu === 'sort') {
-        deferredSubmenu = () => openSortSub(sortBtn);
-      }
-
-      addDivider();
-      const archivedItem = mkItem(
-        'archive',
-        latestArchivedCount > 0 ? `显示已归档 (${latestArchivedCount})` : '显示已归档',
-        {
-          testid: 'wb-sidebar-filter-archived',
-          checked: showArchivedSessions,
-          onClick: () => {
-            showArchivedSessions = !showArchivedSessions;
-            persistUiState({ saveVisibility: false });
-            closeSidebarMenu();
-            render();
-          },
-        },
-      );
-      archivedItem.addEventListener('mouseenter', () => closeSidebarSubmenu());
-      menu.appendChild(archivedItem);
-
-      if (sidebarOrganize !== 'list') {
-        addDivider();
-        const expAll = mkItem('chevron-down', '展开全部', {
-          onClick: () => {
-            collapsedProjects.clear();
-            persistUiState({ saveVisibility: false });
-            closeSidebarMenu();
-            render();
-          },
-        });
-        expAll.addEventListener('mouseenter', () => closeSidebarSubmenu());
-        menu.appendChild(expAll);
-
-        const colAll = mkItem('chevron-right', '收起全部', {
-          onClick: () => {
-            if (sidebarOrganize === 'connection') {
-              collapsedProjects.add('conn:gemini');
-              collapsedProjects.add('conn:aistudio');
-            } else {
-              for (const pk of latestSidebarProjects.keys()) {
-                collapsedProjects.add(pk);
-              }
-            }
-            persistUiState({ saveVisibility: false });
-            closeSidebarMenu();
-            render();
-          },
-        });
-        colAll.addEventListener('mouseenter', () => closeSidebarSubmenu());
-        menu.appendChild(colAll);
-      }
-    }
-
-    document.body.appendChild(menu);
-    sidebarMenuPopoverEl = menu;
-    anchorBtn.setAttribute('aria-expanded', 'true');
-    anchorBtn.classList.add('active');
-    anchorBtn.closest('.wb-sidebar-item, .wb-sidebar-project-head')?.classList.add('menu-open');
-
-    positionFloatingMenu(menu, anchorBtn, {
-      fallbackW: 204,
-      fallbackH:
-        openSidebarMenu.kind === 'session'
-          ? 300
-          : openSidebarMenu.kind === 'project'
-            ? openSidebarMenu.confirmDelete
-              ? 260
-              : 210
-            : 184,
-      preferRightEdge: false,
-    });
-    if (deferredSubmenu) {
-      deferredSubmenu();
-    }
-  }
 
   function closeApprovalPopover(): void {
     approvalMenuOpen = false;
@@ -3510,21 +2118,8 @@ export function mountWorkbenchApp(
         closeQueueMoreMenu();
       }
     }
-    if (openSidebarMenu !== null) {
-      const hitTrigger =
-        target instanceof HTMLElement &&
-        Boolean(
-          target.closest(
-            '[data-testid="wb-sidebar-item-more"], [data-testid="wb-sidebar-project-more"], [data-testid="wb-sidebar-filter-btn"]',
-          ),
-        );
-      if (
-        !(sidebarMenuPopoverEl && target && sidebarMenuPopoverEl.contains(target)) &&
-        !(sidebarSubmenuEl && target && sidebarSubmenuEl.contains(target)) &&
-        !hitTrigger
-      ) {
-        closeSidebarMenu();
-      }
+    if (sidebarStore.openSidebarMenu !== null && isClickOutsideSidebarMenu(sidebarStore, target)) {
+      closeSidebarMenu();
     }
     if (
       pinnedPromptExpanded &&
@@ -3543,7 +2138,7 @@ export function mountWorkbenchApp(
       closeHandoffPopover();
       closeQueueMoreMenu();
       closeSidebarMenu();
-      activeProjectModal?.close();
+      sidebarStore.activeProjectModal?.close();
       hideTip(true);
       hideSessionTip(true);
       document.removeEventListener('click', onDocPopoverClick);
@@ -3559,13 +2154,13 @@ export function mountWorkbenchApp(
         approvalMenuOpen ||
         handoffPopoverOpen ||
         openQueueMenuId !== null ||
-        openSidebarMenu !== null ||
+        sidebarStore.openSidebarMenu !== null ||
         pinnedPromptExpanded;
       if (modeMenuOpen) closeModePopover();
       if (approvalMenuOpen) closeApprovalPopover();
       if (handoffPopoverOpen) closeHandoffPopover();
       if (openQueueMenuId !== null) closeQueueMoreMenu();
-      if (openSidebarMenu !== null) closeSidebarMenu();
+      if (sidebarStore.openSidebarMenu !== null) closeSidebarMenu();
       if (pinnedPromptExpanded) {
         setPinnedPromptExpanded(false);
         if (document.activeElement === persistentPinnedPromptToggleBtnEl) {
@@ -3580,37 +2175,7 @@ export function mountWorkbenchApp(
       }
       return;
     }
-    if (
-      openSidebarMenu?.kind === 'project' &&
-      !openSidebarMenu.confirmDelete &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey
-    ) {
-      const activeTag = (document.activeElement?.tagName ?? '').toLowerCase();
-      if (activeTag === 'input' || activeTag === 'textarea') return;
-      const grp = latestSidebarProjects.get(openSidebarMenu.projectKey);
-      if (!grp) return;
-      const lower = e.key.toLowerCase();
-      if (lower === 'p') {
-        e.preventDefault();
-        closeSidebarMenu();
-        togglePinProject(grp.projectKey, grp.name);
-      } else if (
-        lower === 'e' &&
-        grp.isAuthorized &&
-        grp.projectId &&
-        controller.updateProject &&
-        controller.pickFolderOnly
-      ) {
-        e.preventDefault();
-        openEditProjectDialog(grp);
-      } else if (lower === 'a') {
-        e.preventDefault();
-        closeSidebarMenu();
-        archiveAllChatsInProject(grp);
-      }
-    }
+    handleProjectMenuKeyShortcut(sidebarStore, sidebarDeps, e);
   };
 
   document.addEventListener('click', onDocPopoverClick);
@@ -3663,7 +2228,7 @@ export function mountWorkbenchApp(
         root.querySelector<HTMLButtonElement>('[data-testid="wb-handoff-lamp-btn"]');
       if (hBtn) renderHandoffPopover(hBtn);
     }
-    if (openSidebarMenu) {
+    if (sidebarStore.openSidebarMenu) {
       closeSidebarMenu();
     }
     const nextLeftAutoCollapsed = getViewportWidth() <= HIDE_LEFT_BREAKPOINT_PX;
@@ -3685,21 +2250,7 @@ export function mountWorkbenchApp(
   };
   window.addEventListener('resize', onWindowResize);
 
-  function renderDiffLines(container: HTMLElement, diffText: string): void {
-    const box = el('div', 'wb-diff-box');
-    for (const line of diffText.split(/\r?\n/)) {
-      const cls =
-        line.startsWith('+') && !line.startsWith('+++')
-          ? 'add'
-          : line.startsWith('-') && !line.startsWith('---')
-            ? 'del'
-            : line.startsWith('@@')
-              ? 'hunk'
-              : '';
-      box.appendChild(el('div', `wb-diff-line ${cls}`.trim(), line));
-    }
-    container.appendChild(box);
-  }
+
 
   function iconForToolCategory(cat: ToolActivityCategory): WorkbenchIconName {
     switch (cat) {
@@ -3769,69 +2320,7 @@ export function mountWorkbenchApp(
     }
   }
 
-  function fleetJumpTargetKey(target: FleetJumpTarget): string | null {
-    if (target.kind === 'job') return `job:${target.jobId}`;
-    if (target.kind === 'subagent') return `sub:${target.subagentId}`;
-    return null;
-  }
 
-  function findFleetTargetElement(
-    container: HTMLElement,
-    target: FleetJumpTarget,
-  ): HTMLElement | null {
-    if (target.kind === 'job') {
-      const cards = container.querySelectorAll<HTMLElement>('[data-job-id]');
-      for (const card of cards) {
-        if (card.dataset.jobId === target.jobId) return card;
-      }
-      return null;
-    }
-    if (target.kind === 'subagent') {
-      const cards = container.querySelectorAll<HTMLElement>('[data-subagent-id]');
-      for (const card of cards) {
-        if (card.dataset.subagentId === target.subagentId) return card;
-      }
-      return null;
-    }
-    return null;
-  }
-
-  function scrollRightInspectorToElement(
-    container: HTMLElement,
-    targetEl: HTMLElement,
-    smooth: boolean,
-  ): void {
-    const cRect = container.getBoundingClientRect();
-    const tRect = targetEl.getBoundingClientRect();
-    if (cRect.height > 0 && tRect.height > 0) {
-      const relativeTop = tRect.top - cRect.top + container.scrollTop;
-      const desiredTop =
-        tRect.height < cRect.height
-          ? Math.max(0, relativeTop - Math.round((cRect.height - tRect.height) / 3))
-          : Math.max(0, relativeTop - 12);
-      if (smooth && typeof container.scrollTo === 'function') {
-        try {
-          container.scrollTo({ top: desiredTop, behavior: 'smooth' });
-          return;
-        } catch {
-          // fallback below
-        }
-      }
-      container.scrollTop = desiredTop;
-      return;
-    }
-    if (typeof targetEl.scrollIntoView === 'function') {
-      try {
-        targetEl.scrollIntoView({
-          behavior: smooth ? 'smooth' : 'auto',
-          block: 'center',
-          inline: 'nearest',
-        });
-      } catch {
-        targetEl.scrollIntoView();
-      }
-    }
-  }
 
   function clearFleetHighlight(rBodyEl: HTMLElement | null = persistentRightBodyEl): void {
     if (highlightedFleetTimer !== null) {
@@ -4995,760 +3484,7 @@ export function mountWorkbenchApp(
     }
   }
 
-  function renderFleetInspector(
-    container: HTMLElement,
-    subagents: SubagentSummaryRecord[],
-    bgJobs: BackgroundJobRecord[],
-  ): void {
-    const pool = state?.checkpoint?.workerPoolStatus;
-    const selectedSub = selectedSubagentId
-      ? subagents.find((s) => s.subagentId === selectedSubagentId) ?? null
-      : null;
 
-    if (selectedSubagentId && !selectedSub) {
-      selectedSubagentId = null;
-    }
-
-    if (selectedSub) {
-      const detail = el('div', 'wb-subagent-detail');
-      detail.dataset.testid = 'wb-subagent-detail';
-
-      const navBar = el('div', 'wb-row');
-      const backBtn = el('button', 'wb-btn wb-btn-ghost', '← 返回并行总览');
-      backBtn.type = 'button';
-      backBtn.dataset.testid = 'wb-subagent-back';
-      backBtn.addEventListener('click', () => {
-        selectedSubagentId = null;
-        render();
-      });
-
-      const navRight = el('div', 'wb-composer-left');
-      const st = formatSubagentStatus(selectedSub.status);
-      navRight.appendChild(el('span', st.badgeClass, st.label));
-      if (
-        (selectedSub.status === 'running' ||
-          selectedSub.status === 'queued' ||
-          selectedSub.status === 'waiting_approval') &&
-        controller.stopSubagent
-      ) {
-        const stopSubBtn = el('button', 'wb-btn wb-btn-danger', '终止子代理');
-        stopSubBtn.type = 'button';
-        stopSubBtn.dataset.testid = 'wb-btn-stop-subagent';
-        stopSubBtn.addEventListener('click', () => {
-          void controller
-            .stopSubagent!(selectedSub.subagentId)
-            .then(() => showToast(`已终止子代理 @${selectedSub.subagentId}`))
-            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-        });
-        navRight.appendChild(stopSubBtn);
-      }
-      navBar.append(backBtn, navRight);
-      detail.appendChild(navBar);
-
-      // Identity & Scope Card
-      const metaCard = el('div', 'wb-fleet-card');
-      const titleRow = el('div', 'wb-subagent-row-title-wrap');
-      titleRow.append(
-        el('span', st.dotClass),
-        el('span', 'wb-role-tag', ROLE_LABELS[selectedSub.role]),
-        el('strong', undefined, selectedSub.title),
-        el('span', 'wb-subagent-handle', `@${selectedSub.subagentId}`),
-      );
-      metaCard.appendChild(titleRow);
-
-      const scopeInfo: string[] = [
-        `轮次 R${selectedSub.round}/${selectedSub.maxRounds}`,
-        selectedSub.isolation === 'worktree' ? 'Git Worktree 隔离副本' : '共享工作区路径租约',
-      ];
-      if (selectedSub.scopePaths && selectedSub.scopePaths.length > 0) {
-        scopeInfo.push(`授权路径: ${selectedSub.scopePaths.join(', ')}`);
-      }
-      metaCard.appendChild(el('div', 'wb-muted', scopeInfo.join(' · ')));
-      if (selectedSub.currentActivity) {
-        metaCard.appendChild(el('div', 'wb-subagent-activity-line', selectedSub.currentActivity));
-      }
-      if (
-        selectedSub.errorMessage &&
-        (selectedSub.status === 'failed' ||
-          selectedSub.status === 'paused' ||
-          selectedSub.status === 'stopped') &&
-        selectedSub.errorMessage !== selectedSub.currentActivity
-      ) {
-        metaCard.appendChild(el('div', 'wb-badge-err', selectedSub.errorMessage));
-      }
-      detail.appendChild(metaCard);
-
-      // Git Worktree Diff & Apply Card
-      if (
-        selectedSub.isolation === 'worktree' &&
-        (selectedSub.worktreeWorkspaceId || selectedSub.worktreeDiff)
-      ) {
-        const wtCard = el('div', 'wb-fleet-card');
-        const wtHead = el('div', 'wb-row');
-        wtHead.appendChild(
-          el('strong', undefined, `Worktree 隔离变更 (${selectedSub.modifiedFiles.length})`),
-        );
-        if (selectedSub.worktreeApplied) {
-          wtHead.appendChild(el('span', 'wb-badge-ok', '✓ 已合入主工作区'));
-        } else if (selectedSub.worktreeDiscarded) {
-          wtHead.appendChild(el('span', 'wb-status-tag', '已丢弃副本'));
-        } else if (selectedSub.worktreeWorkspaceId) {
-          const wtBtns = el('div', 'wb-composer-left');
-          if (controller.discardSubagentWorktree) {
-            const discardBtn = el('button', 'wb-btn wb-btn-danger', '丢弃副本');
-            discardBtn.type = 'button';
-            discardBtn.dataset.testid = 'wb-btn-discard-worktree';
-            discardBtn.addEventListener('click', () => {
-              void controller
-                .discardSubagentWorktree!(selectedSub.subagentId)
-                .then(() => showToast(`已丢弃并清理 @${selectedSub.subagentId} 的独立 Worktree 副本。`))
-                .catch((err) => showToast(`清理失败：${err instanceof Error ? err.message : String(err)}`));
-            });
-            wtBtns.appendChild(discardBtn);
-          }
-          if (controller.applySubagentWorktree) {
-            const applyBtn = el('button', 'wb-btn wb-btn-primary', '合入主工作区');
-            applyBtn.type = 'button';
-            applyBtn.dataset.testid = 'wb-btn-apply-worktree';
-            applyBtn.disabled = selectedSub.modifiedFiles.length === 0;
-            applyBtn.addEventListener('click', () => {
-              void controller
-                .applySubagentWorktree!(selectedSub.subagentId)
-                .then((files) =>
-                  showToast(`已将 @${selectedSub.subagentId} 的 ${files.length} 个文件合入主工作区（支持 /undo 回滚）。`),
-                )
-                .catch((err) => showToast(`合入失败：${err instanceof Error ? err.message : String(err)}`));
-            });
-            wtBtns.appendChild(applyBtn);
-          }
-          wtHead.appendChild(wtBtns);
-        }
-        wtCard.appendChild(wtHead);
-
-        if (selectedSub.modifiedFiles.length > 0) {
-          const fileRow = el('div', 'wb-composer-left');
-          for (const f of selectedSub.modifiedFiles) {
-            fileRow.appendChild(el('span', 'md-file-mention', f));
-          }
-          wtCard.appendChild(fileRow);
-        }
-        if (selectedSub.worktreeDiff) {
-          renderDiffLines(wtCard, selectedSub.worktreeDiff);
-        } else {
-          wtCard.appendChild(el('div', 'wb-muted', '该 Worktree 尚未产生未提交文件差异。'));
-        }
-        detail.appendChild(wtCard);
-      }
-
-      // Final / Partial Summary Card
-      if (selectedSub.summary) {
-        const sumCard = el('div', 'wb-fleet-card');
-        sumCard.appendChild(el('div', 'wb-sec-label', '子代理产出结论'));
-        const mdBox = el('div');
-        renderSafeMarkdown(mdBox, selectedSub.summary);
-        sumCard.appendChild(mdBox);
-        detail.appendChild(sumCard);
-      }
-
-      // Isolated Transcript & Tool Calls
-      const traceCard = el('div', 'wb-fleet-card');
-      traceCard.appendChild(
-        el('div', 'wb-sec-label', `独立执行轨迹 (${selectedSub.logs.length} 条记录)`),
-      );
-      if (selectedSub.logs.length === 0) {
-        traceCard.appendChild(el('div', 'wb-muted', '暂无工具调用记录。'));
-      } else {
-        const logList = el('div', 'wb-subagent-log-list');
-        for (const lg of selectedSub.logs.slice(-12)) {
-          const line = el('div', 'wb-subagent-log-item');
-          line.append(
-            el('span', 'wb-tool-name', lg.toolName ?? lg.kind),
-            el('span', 'wb-subagent-log-text', `R${lg.round} · ${lg.summary}`),
-          );
-          logList.appendChild(line);
-        }
-        traceCard.appendChild(logList);
-      }
-      detail.appendChild(traceCard);
-
-      // Targeted @subagent Steer / Follow-up Box
-      const steerBox = el('div', 'wb-subagent-steer-box');
-      const steerInput = el('input', 'wb-subagent-steer-input') as HTMLInputElement;
-      steerInput.type = 'text';
-      steerInput.dataset.testid = 'wb-subagent-steer-input';
-      steerInput.value = subagentSteerDraft;
-      steerInput.placeholder = `向 @${selectedSub.subagentId} 发送追加或纠偏指令...`;
-      steerInput.addEventListener('input', () => {
-        subagentSteerDraft = steerInput.value;
-      });
-      steerInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.isComposing) {
-          e.preventDefault();
-          void handleSubmitSubagentSteer(selectedSub.subagentId);
-        }
-      });
-
-      const steerBtn = el('button', 'wb-btn wb-btn-primary', '发送 →');
-      steerBtn.type = 'button';
-      steerBtn.dataset.testid = 'wb-subagent-steer-submit';
-      steerBtn.addEventListener('click', () => {
-        void handleSubmitSubagentSteer(selectedSub.subagentId);
-      });
-      steerBox.append(steerInput, steerBtn);
-      detail.appendChild(steerBox);
-
-      container.appendChild(detail);
-      return;
-    }
-
-    // Overview Mode
-    const workingSubs = subagents.filter(
-      (s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
-    ).length;
-    const doneSubs = subagents.filter((s) => s.status === 'completed').length;
-    const runningJobs = bgJobs.filter((j) => j.status === 'running').length;
-
-    const summaryStrip = el('div', 'wb-fleet-card');
-    summaryStrip.dataset.testid = 'wb-fleet-summary';
-    const sumTop = el('div', 'wb-row');
-    sumTop.append(
-      el('strong', undefined, '并行子代理与后台作业'),
-      el(
-        'span',
-        'wb-muted',
-        pool
-          ? `并发槽位 ${pool.activeWorkers}/${pool.maxConcurrency}${pool.degradedSerial ? ' (串行保护)' : ''}`
-          : '并发上限 3',
-      ),
-    );
-    const metricsRow = el('div', 'wb-fleet-metrics');
-    metricsRow.append(
-      el('span', 'wb-fleet-metric', `${workingSubs} 子代理运行中`),
-      el('span', 'wb-fleet-metric', `${doneSubs} 已完成`),
-      el('span', 'wb-fleet-metric', `${runningJobs} 后台作业`),
-    );
-    const limitRow = el('div', 'wb-row');
-    limitRow.appendChild(el('span', 'wb-muted', '后台并发标签上限'));
-    const limitPos = el('span', 'wb-conc-pos');
-    limitPos.dataset.testid = 'wb-concurrency-pos';
-    limitRow.appendChild(limitPos);
-
-    const currentLimit = clampConcurrency(
-      state?.preferences.maxConcurrentWorkers ?? pool?.maxConcurrency ?? 3,
-    );
-    const sliderWrap = el('div', 'wb-conc-slider-wrap');
-    sliderWrap.dataset.testid = 'wb-concurrency-slider-wrap';
-
-    const slider = document.createElement('input');
-    slider.type = 'range';
-    slider.className = 'wb-conc-slider';
-    slider.min = String(MIN_WORKER_CONCURRENCY);
-    slider.max = String(MAX_WORKER_CONCURRENCY);
-    slider.step = '1';
-    slider.value = String(currentLimit);
-    slider.dataset.testid = 'wb-concurrency-slider';
-    slider.setAttribute('aria-label', '后台并发标签上限');
-
-    const ticksRow = el('div', 'wb-conc-ticks');
-    const tickValues = [1, 4, 8, 12, 16] as const;
-    const tickButtons: Array<{ value: number; btn: HTMLButtonElement }> = [];
-
-    const syncSliderVisual = (val: number): void => {
-      const clamped = clampConcurrency(val);
-      const ratio =
-        (clamped - MIN_WORKER_CONCURRENCY) / (MAX_WORKER_CONCURRENCY - MIN_WORKER_CONCURRENCY);
-      slider.style.setProperty(
-        '--wb-slider-pct',
-        `calc(7px + (100% - 14px) * ${ratio.toFixed(6)})`,
-      );
-      slider.title = `后台并发标签上限 ${clamped} / ${MAX_WORKER_CONCURRENCY}`;
-      limitPos.textContent = `当前 ${clamped} / ${MAX_WORKER_CONCURRENCY}`;
-      for (const item of tickButtons) {
-        item.btn.classList.toggle('active', item.value === clamped);
-      }
-    };
-
-    for (const n of tickValues) {
-      const tb = el('button', 'wb-conc-tick', String(n));
-      tb.type = 'button';
-      tb.dataset.testid = `wb-concurrency-tick-${n}`;
-      tb.title = `后台并发标签上限 ${n}`;
-      const ratio =
-        (n - MIN_WORKER_CONCURRENCY) / (MAX_WORKER_CONCURRENCY - MIN_WORKER_CONCURRENCY);
-      if (n === MIN_WORKER_CONCURRENCY) {
-        tb.dataset.edge = 'start';
-        tb.style.left = '0%';
-      } else if (n === MAX_WORKER_CONCURRENCY) {
-        tb.dataset.edge = 'end';
-        tb.style.left = '100%';
-      } else {
-        tb.style.left = `calc(7px + (100% - 14px) * ${ratio.toFixed(6)})`;
-      }
-      tb.addEventListener('click', () => {
-        slider.value = String(n);
-        syncSliderVisual(n);
-        void controller.updatePreferences({ maxConcurrentWorkers: n });
-      });
-      ticksRow.appendChild(tb);
-      tickButtons.push({ value: n, btn: tb });
-    }
-
-    slider.addEventListener('input', () => {
-      syncSliderVisual(Number(slider.value));
-    });
-    slider.addEventListener('change', () => {
-      const nextLimit = clampConcurrency(Number(slider.value));
-      slider.value = String(nextLimit);
-      syncSliderVisual(nextLimit);
-      void controller.updatePreferences({ maxConcurrentWorkers: nextLimit });
-    });
-
-    syncSliderVisual(currentLimit);
-    sliderWrap.append(slider, ticksRow);
-
-    summaryStrip.append(sumTop, metricsRow, limitRow, sliderWrap);
-    container.appendChild(summaryStrip);
-
-    // Section 1: Subagents
-    const subSecLabel = el('div', 'wb-sec-label');
-    subSecLabel.append(
-      el('span', undefined, `子代理实例 (${subagents.length})`),
-      el('span', 'wb-muted', subagents.length > 0 ? '点击查看独立轨迹' : ''),
-    );
-    container.appendChild(subSecLabel);
-
-    if (subagents.length === 0) {
-      container.appendChild(
-        el('div', 'wb-muted', '主代理调用 spawn_subagents 后，将在此实时展示各路子代理进度与产出。'),
-      );
-    } else {
-      for (const sub of subagents) {
-        const st = formatSubagentStatus(sub.status);
-        const card = el(
-          'button',
-          `wb-fleet-sub-card ${highlightedFleetKey === `sub:${sub.subagentId}` ? 'is-jump-target' : ''}`.trim(),
-        );
-        card.type = 'button';
-        card.dataset.testid = `wb-inspector-sub-${sub.subagentId}`;
-        card.dataset.subagentId = sub.subagentId;
-
-        const top = el('div', 'wb-row');
-        const left = el('div', 'wb-subagent-row-title-wrap');
-        left.append(
-          el('span', st.dotClass),
-          el('span', 'wb-role-tag', ROLE_LABELS[sub.role]),
-          el('strong', 'wb-subagent-title', sub.title),
-        );
-        top.append(left, el('span', st.badgeClass, st.label));
-
-        const mid = el(
-          'div',
-          'wb-muted',
-          `@${sub.subagentId} · R${sub.round}/${sub.maxRounds} · ${
-            sub.isolation === 'worktree'
-              ? sub.worktreeApplied
-                ? 'Worktree 已合入'
-                : 'Worktree 隔离'
-              : '共享工作区'
-          }`,
-        );
-
-        const bottomText = (sub.summary ?? sub.currentActivity ?? '').replace(/\s+/g, ' ').trim();
-        const bottom = el('div', 'wb-subagent-row-sub', bottomText || '正在等待响应...');
-
-        card.append(top, mid, bottom);
-        card.addEventListener('click', () => {
-          selectedSubagentId = sub.subagentId;
-          render();
-        });
-        container.appendChild(card);
-      }
-    }
-
-    // Section 2: Background Jobs (`start_job`)
-    const jobSecLabel = el('div', 'wb-sec-label');
-    jobSecLabel.appendChild(el('span', undefined, `后台异步命令 (${bgJobs.length})`));
-    container.appendChild(jobSecLabel);
-
-    if (bgJobs.length === 0) {
-      container.appendChild(
-        el('div', 'wb-muted', '长耗时编译、测试或第三方 CLI 通过 start_job 启动后在此后台流式输出。'),
-      );
-    } else {
-      for (const job of bgJobs) {
-        const jCard = el(
-          'div',
-          `wb-fleet-card ${highlightedFleetKey === `job:${job.jobId}` ? 'is-jump-target' : ''}`.trim(),
-        );
-        jCard.dataset.testid = `wb-bg-job-card-${job.jobId}`;
-        jCard.dataset.jobId = job.jobId;
-
-        const jTop = el('div', 'wb-row');
-        jTop.appendChild(el('span', 'wb-tool-name wb-bg-job-cmd', `$ ${job.commandLine}`));
-
-        const jRight = el('div', 'wb-composer-left');
-        if (job.compactionLabel) {
-          jRight.appendChild(el('span', 'wb-role-tag', job.compactionLabel));
-        }
-        if (job.status === 'running') {
-          jRight.appendChild(el('span', 'wb-status-tag active', '运行中'));
-          if (controller.stopBackgroundJob) {
-            const stopJobBtn = el('button', 'wb-btn wb-btn-danger', '终止');
-            stopJobBtn.type = 'button';
-            stopJobBtn.dataset.testid = `wb-btn-stop-job-${job.jobId}`;
-            stopJobBtn.addEventListener('click', () => {
-              void controller
-                .stopBackgroundJob!(job.jobId)
-                .then(() => showToast(`已终止后台作业 ${job.jobId}`))
-                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-            });
-            jRight.appendChild(stopJobBtn);
-          }
-        } else if (job.status === 'completed') {
-          jRight.appendChild(el('span', 'wb-badge-ok', `exit ${job.exitCode ?? 0}`));
-        } else if (job.status === 'failed') {
-          jRight.appendChild(el('span', 'wb-badge-err', `exit ${job.exitCode ?? -1}`));
-        } else {
-          jRight.appendChild(el('span', 'wb-status-tag', '已终止'));
-        }
-        jTop.appendChild(jRight);
-        jCard.appendChild(jTop);
-
-        jCard.appendChild(
-          el('div', 'wb-muted', `${job.jobId} · 耗时 ${formatDurationMs(job.durationMs)}`),
-        );
-
-        const combinedOut = [job.stdout, job.stderr].filter(Boolean).join('\n').trim();
-        if (combinedOut) {
-          jCard.appendChild(el('pre', 'wb-pre', combinedOut.slice(-2000)));
-        }
-        container.appendChild(jCard);
-      }
-    }
-  }
-
-  function renderMcpInspector(container: HTMLElement): void {
-    const hub = state?.mcpHub ?? {
-      servers: [],
-      tools: [],
-      projectMcpPath: null,
-      projectMcpTrusted: false,
-    };
-    const candidates = state?.mcpImportCandidates ?? [];
-    const currentWsId =
-      state?.checkpoint?.binding.workspaceId ??
-      state?.preferences.selectedWorkspaceId ??
-      state?.workspaces[0]?.workspaceId ??
-      null;
-
-    // Dual-Channel Golden Division Guidance Card
-    const guideCard = el('div', 'wb-fleet-card');
-    guideCard.dataset.testid = 'wb-mcp-dual-channel-card';
-    guideCard.append(
-      el('strong', undefined, '双通道 MCP 协同边界'),
-      el(
-        'div',
-        'wb-muted',
-        '1. 云端公网服务（GitHub / Workspace / Notion 等）：推荐直接在 Gemini 网页的 Customize → Connectors 开启，由 Google 服务器原生零配置执行，不占本地上下文。',
-      ),
-      el(
-        'div',
-        'wb-muted',
-        '2. 本机命令行与内网服务（SQLite / Docker / Playwright / 内网 API）：在此由 Rust gcb-host 原生托管，使用 local_mcp__* 命名空间与三档安全审批。',
-      ),
-    );
-
-    const actionRow = el('div', 'wb-composer-left');
-    const toggleAddBtn = el(
-      'button',
-      'wb-btn wb-btn-primary',
-      showMcpAddForm ? '收起配置框' : '+ 添加 / 导入 MCP JSON',
-    );
-    toggleAddBtn.type = 'button';
-    toggleAddBtn.dataset.testid = 'wb-btn-toggle-mcp-add';
-    toggleAddBtn.addEventListener('click', () => {
-      showMcpAddForm = !showMcpAddForm;
-      render();
-    });
-    actionRow.appendChild(toggleAddBtn);
-
-    if (controller.scanMcpImports) {
-      const scanBtn = el('button', 'wb-btn', '扫描 Claude/Cursor 配置');
-      scanBtn.type = 'button';
-      scanBtn.dataset.testid = 'wb-btn-scan-mcp';
-      scanBtn.addEventListener('click', () => {
-        void controller
-          .scanMcpImports!()
-          .then(() => showToast('已扫描本机 Claude Desktop / Cursor MCP 配置。'))
-          .catch((err) => showToast(`扫描失败：${err instanceof Error ? err.message : String(err)}`));
-      });
-      actionRow.appendChild(scanBtn);
-    }
-
-    if (controller.refreshMcpHub) {
-      const refBtn = el('button', 'wb-btn wb-btn-ghost', '↻ 刷新重连');
-      refBtn.type = 'button';
-      refBtn.dataset.testid = 'wb-btn-refresh-mcp';
-      refBtn.addEventListener('click', () => {
-        void controller
-          .refreshMcpHub!()
-          .then(() => showToast('已刷新本地 MCP 连接与工具目录。'))
-          .catch((err) => showToast(`刷新失败：${err instanceof Error ? err.message : String(err)}`));
-      });
-      actionRow.appendChild(refBtn);
-    }
-    guideCard.appendChild(actionRow);
-    container.appendChild(guideCard);
-
-    // Untrusted Project `.mcp.json` Security Gate Banner
-    if (hub.projectMcpPath && !hub.projectMcpTrusted && currentWsId && controller.setProjectMcpTrust) {
-      const trustCard = el('div', 'wb-decision-card');
-      trustCard.dataset.testid = 'wb-mcp-project-trust-card';
-      trustCard.append(
-        el('strong', undefined, '⚠ 检测到项目级 MCP 配置（待信任授权）'),
-        el(
-          'div',
-          'wb-muted',
-          `当前仓库包含 ${hub.projectMcpPath}。为防止陌生仓库自动执行恶意命令，需你确认信任后才会启动其中的本地 MCP 进程。`,
-        ),
-      );
-      const trustBtn = el('button', 'wb-btn wb-btn-attention', '信任并启用此项目 MCP →');
-      trustBtn.type = 'button';
-      trustBtn.dataset.testid = 'wb-btn-trust-project-mcp';
-      trustBtn.addEventListener('click', () => {
-        void controller
-          .setProjectMcpTrust!(currentWsId, true)
-          .then(() => showToast('已信任并加载当前项目的本地 MCP 配置。'))
-          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-      });
-      trustCard.appendChild(trustBtn);
-      container.appendChild(trustCard);
-    }
-
-    // Add / Paste standard `mcpServers` JSON form
-    if (showMcpAddForm && controller.importMcpJson) {
-      const formCard = el('div', 'wb-fleet-card');
-      formCard.dataset.testid = 'wb-mcp-import-form';
-      formCard.appendChild(
-        el('div', 'wb-sec-label', '粘贴兼容 Claude / Cursor 的 mcpServers JSON（支持 ${ENV_VAR}）'),
-      );
-      const ta = el('textarea', 'wb-textarea') as HTMLTextAreaElement;
-      ta.dataset.testid = 'wb-mcp-json-input';
-      ta.rows = 6;
-      ta.value =
-        mcpJsonDraft ||
-        '{\n  "mcpServers": {\n    "sqlite_local": {\n      "command": "uvx",\n      "args": ["mcp-server-sqlite", "--db-path", "./dev.db"]\n    }\n  }\n}';
-      if (!mcpJsonDraft) {
-        mcpJsonDraft = ta.value;
-      }
-      ta.addEventListener('input', () => {
-        mcpJsonDraft = ta.value;
-      });
-      const saveBtn = el('button', 'wb-btn wb-btn-primary', '保存并连接 →');
-      saveBtn.type = 'button';
-      saveBtn.dataset.testid = 'wb-btn-save-mcp-json';
-      saveBtn.addEventListener('click', () => {
-        void controller
-          .importMcpJson!(mcpJsonDraft)
-          .then(() => {
-            showMcpAddForm = false;
-            mcpJsonDraft = '';
-            showToast('已导入并保存本地 MCP Server 配置（密钥仅保存在本机 Host）。');
-          })
-          .catch((err) => showToast(`导入失败：${err instanceof Error ? err.message : String(err)}`));
-      });
-      formCard.append(ta, saveBtn);
-      container.appendChild(formCard);
-    }
-
-    // Discovered Claude / Cursor Import Candidates
-    if (candidates.length > 0 && controller.importMcpJson) {
-      const candSec = el('div', 'wb-fleet-card');
-      candSec.dataset.testid = 'wb-mcp-candidates';
-      candSec.appendChild(el('div', 'wb-sec-label', `发现本机可导入配置 (${candidates.length})`));
-      for (const c of candidates) {
-        const row = el('div', 'wb-fleet-card');
-        const rTop = el('div', 'wb-row');
-        rTop.append(
-          el('strong', undefined, `${c.serverId} (${c.sourceApp})`),
-          el('span', 'wb-role-tag', c.transport),
-        );
-        row.appendChild(rTop);
-        row.appendChild(el('div', 'wb-muted', c.commandOrUrl));
-        if (c.cloudOverlapHint) {
-          row.appendChild(el('div', 'wb-muted', `💡 ${c.cloudOverlapHint}`));
-        }
-        const impBtn = el('button', 'wb-btn', '导入此服务');
-        impBtn.type = 'button';
-        impBtn.addEventListener('click', () => {
-          const payload = JSON.stringify({ mcpServers: { [c.serverId]: c.config } });
-          void controller
-            .importMcpJson!(payload)
-            .then(() => showToast(`已导入 ${c.serverId}`))
-            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-        });
-        row.appendChild(impBtn);
-        candSec.appendChild(row);
-      }
-      container.appendChild(candSec);
-    }
-
-    // Active / Configured Local MCP Servers List
-    const srvLabel = el('div', 'wb-sec-label');
-    srvLabel.append(
-      el('span', undefined, `本地 MCP 服务 (${hub.servers.length})`),
-      el('span', 'wb-muted', `已启用工具 ${hub.tools.length}`),
-    );
-    container.appendChild(srvLabel);
-
-    if (hub.servers.length === 0) {
-      container.appendChild(
-        el('div', 'wb-muted', '尚未配置本地 MCP 服务。点击上方「+ 添加 / 导入 MCP JSON」即可接入本机 stdio 或内网 HTTP/SSE 工具。'),
-      );
-      return;
-    }
-
-    for (const srv of hub.servers) {
-      const sCard = el('div', 'wb-fleet-card');
-      sCard.dataset.testid = `wb-mcp-server-${srv.serverId}`;
-
-      const sTop = el('div', 'wb-row');
-      const sTitle = el('div', 'wb-subagent-row-title-wrap');
-      const dotCls =
-        srv.status === 'connected'
-          ? 'wb-dot dot-ok'
-          : srv.status === 'error'
-            ? 'wb-dot dot-err'
-            : 'wb-dot';
-      sTitle.append(
-        el('span', dotCls),
-        el('strong', undefined, srv.serverId),
-        el('span', 'wb-role-tag', srv.transport === 'streamable_http' ? 'HTTP/SSE' : 'stdio'),
-      );
-      if (srv.scope === 'project') {
-        sTitle.appendChild(el('span', 'wb-role-tag', '项目级'));
-      }
-
-      const sControls = el('div', 'wb-composer-left');
-      const statusText =
-        srv.status === 'connected'
-          ? `${srv.tools.filter((t) => t.enabled).length}/${srv.tools.length} 工具`
-          : srv.status === 'untrusted_project'
-            ? '待信任'
-            : srv.status === 'error'
-              ? '连接失败'
-              : '已停用';
-      sControls.appendChild(
-        el(
-          'span',
-          srv.status === 'connected'
-            ? 'wb-status-tag ok'
-            : srv.status === 'error'
-              ? 'wb-status-tag err'
-              : 'wb-status-tag',
-          statusText,
-        ),
-      );
-
-      if (srv.scope === 'global' && controller.toggleMcpServer) {
-        const togBtn = el('button', 'wb-btn wb-btn-ghost', srv.enabled ? '停用' : '启用');
-        togBtn.type = 'button';
-        togBtn.dataset.testid = `wb-mcp-toggle-${srv.serverId}`;
-        togBtn.addEventListener('click', () => {
-          void controller
-            .toggleMcpServer!(srv.serverId, !srv.enabled)
-            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-        });
-        sControls.appendChild(togBtn);
-      }
-      if (srv.scope === 'global' && controller.removeMcpServer) {
-        const delBtn = el('button', 'wb-btn wb-btn-danger', '移除');
-        delBtn.type = 'button';
-        delBtn.addEventListener('click', () => {
-          void controller
-            .removeMcpServer!(srv.serverId)
-            .then(() => showToast(`已移除本地 MCP 服务 ${srv.serverId}`))
-            .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-        });
-        sControls.appendChild(delBtn);
-      }
-
-      sTop.append(sTitle, sControls);
-      sCard.appendChild(sTop);
-
-      const endpointDesc =
-        srv.transport === 'streamable_http'
-          ? srv.url ?? ''
-          : `${srv.command ?? ''} ${srv.args.join(' ')}`.trim();
-      if (endpointDesc) {
-        sCard.appendChild(el('div', 'wb-muted', endpointDesc));
-      }
-      if (srv.envKeys.length > 0 || srv.headerKeys.length > 0) {
-        const secretKeys = [...srv.envKeys, ...srv.headerKeys];
-        sCard.appendChild(
-          el('div', 'wb-muted', `已托管密钥字段（Host 侧隔离）：${secretKeys.join(', ')}`),
-        );
-      }
-      if (srv.cloudOverlapHint) {
-        sCard.appendChild(el('div', 'wb-muted', `💡 ${srv.cloudOverlapHint}`));
-      }
-      if (srv.lastError) {
-        sCard.appendChild(el('div', 'wb-badge-err', `错误：${srv.lastError}`));
-      }
-
-      const isExpanded = expandedMcpServers.has(srv.serverId);
-      if (srv.tools.length > 0 || srv.stderrTail.length > 0) {
-        const expBtn = el(
-          'button',
-          'wb-btn wb-btn-ghost',
-          isExpanded
-            ? `▾ 收起工具与日志`
-            : `▸ 管理 ${srv.tools.length} 个工具${srv.stderrTail.length > 0 ? ' / 查看排障日志' : ''}`,
-        );
-        expBtn.type = 'button';
-        expBtn.dataset.testid = `wb-mcp-expand-${srv.serverId}`;
-        expBtn.addEventListener('click', () => {
-          if (isExpanded) expandedMcpServers.delete(srv.serverId);
-          else expandedMcpServers.add(srv.serverId);
-          render();
-        });
-        sCard.appendChild(expBtn);
-      }
-
-      if (isExpanded) {
-        for (const t of srv.tools) {
-          const tRow = el('div', 'wb-subagent-log-item');
-          const tLeft = el('div', 'wb-subagent-row-title-wrap');
-          const chk = document.createElement('input');
-          chk.type = 'checkbox';
-          chk.checked = t.enabled;
-          chk.disabled = srv.scope !== 'global' || !controller.updateMcpToolPolicy;
-          chk.addEventListener('change', () => {
-            void controller.updateMcpToolPolicy?.({
-              serverId: srv.serverId,
-              toolName: t.rawName,
-              enabled: chk.checked,
-            });
-          });
-          tLeft.append(
-            chk,
-            el('span', 'wb-tool-name', t.rawName),
-            el('span', 'wb-muted', t.effectiveReadOnly ? '只读免批' : '写/需审批'),
-          );
-          tRow.append(tLeft, el('div', 'wb-muted', t.description.slice(0, 80)));
-          sCard.appendChild(tRow);
-        }
-        if (srv.stderrTail.length > 0) {
-          sCard.append(
-            el('div', 'wb-muted', 'STDERR 诊断日志'),
-            el('pre', 'wb-pre', srv.stderrTail.join('\n')),
-          );
-        }
-      }
-
-      container.appendChild(sCard);
-    }
-  }
 
   function render(): void {
     if (activeResize !== null) {
@@ -6124,7 +3860,7 @@ export function mountWorkbenchApp(
       persistentRightBodyEl = rBody;
       persistentLeftBackdropEl = null;
       persistentToastEl = null;
-      lastLeftPaneSignature = null;
+      sidebarStore.lastLeftPaneSignature = null;
       lastTopbarSignature = null;
       lastComposerSignature = null;
       lastRightHeaderSignature = null;
@@ -6253,795 +3989,41 @@ export function mountWorkbenchApp(
     };
 
     // ================= LEFT PANE =================
-    if (isLeftOverlayActive) {
-      leftPane.dataset.overlay = 'true';
-      leftPane.setAttribute('aria-label', '左侧导航栏（浮层）');
-    } else {
-      delete leftPane.dataset.overlay;
-      leftPane.removeAttribute('aria-label');
-    }
-
-    const workspaces = state?.workspaces ?? [];
-    const selectedWsId =
-      state?.preferences.selectedWorkspaceId ?? workspaces[0]?.workspaceId ?? null;
-    const selectedProjId = state?.preferences.selectedProjectId ?? null;
-    const sidebarTree = buildSidebarTreeModel({
-      workspaces,
-      projects: state?.projects,
-      selectedWorkspaceId: selectedWsId,
-      selectedProjectId: selectedProjId,
+    const { rebuiltSessList, prevSessScrollTop, shouldRebuildLeftPane } = renderLeftSidebarPane({
+      leftPane,
+      store: sidebarStore,
+      deps: sidebarDeps,
+      state,
       checkpoint: cp,
-      recentSessions: state?.recentSessions ?? [],
-      activeTasks: state?.activeTasks ?? [],
-      activeTabId: state?.activeTabGemini?.tabId ?? cp?.binding.tabId ?? null,
-      nativeConversations: state?.sidebarConversations ?? [],
-      activeTabPlatform: state?.activeTabGemini?.platform,
-      activeTabConversationKey: state?.activeTabGemini?.conversationKey ?? null,
-      activeTabTitle: state?.activeTabGemini?.conversationTitle ?? null,
-      pinnedProjects,
-      collapsedProjects,
-      expandedMoreProjects,
-      pinnedOverrides,
-      unreadOverrides,
-      archivedSessions,
-      customTitles,
-      showArchivedSessions,
-      organizeMode: sidebarOrganize,
-      sortMode: sidebarSort,
-      projectOrder,
-      sessionOrder,
-      projectSectionMap,
-      maxVisiblePerProject: DEFAULT_VISIBLE_SESSIONS_PER_PROJECT,
+      subagents,
+      isLeftOverlayActive,
+      leftEffectivelyOpen,
+      layoutFreshlyMounted,
+      isActiveRun,
+      rightTab,
+      selectedSubagentId,
+      isLeftOverlayOpen: () => leftOverlayOpen,
+      onDismissLeftOverlay: () => {
+        leftOverlayOpen = false;
+        closeSidebarMenu();
+        hideSessionTip();
+      },
+      onClearSelectedSubagent: () => {
+        if (selectedSubagentId !== null) {
+          selectedSubagentId = null;
+        }
+      },
+      onSelectSubagentInFleet: (subId) => {
+        selectedSubagentId = subId;
+        setRightTabPersisted('fleet', { showInspector: true });
+        render();
+      },
+      createToggleLeftBtn,
     });
 
-    latestSidebarSessionItems = new Map<string, SidebarSessionItem>();
-    for (const it of sidebarTree.pinnedItems) latestSidebarSessionItems.set(it.compositeKey, it);
-    for (const grp of sidebarTree.projects) {
-      for (const it of grp.items) latestSidebarSessionItems.set(it.compositeKey, it);
-    }
-    latestSidebarProjects = new Map(sidebarTree.projects.map((g) => [g.projectKey, g]));
-    latestArchivedCount = sidebarTree.archivedCount;
 
-    let leftPaneSignature: string | null = null;
-    try {
-      leftPaneSignature = JSON.stringify(
-        {
-          leftEffectivelyOpen,
-          isActiveRun,
-          hasResetSession: Boolean(controller.resetSession),
-          sidebarTree,
-          subagents: subagents.map((s) => [s.subagentId, s.status]),
-          activeFleetSubagentId: rightTab === 'fleet' ? selectedSubagentId : null,
-          renamingSessionKey,
-          sidebarSort,
-          showArchivedSessions,
-          expandedMoreProjects: Array.from(expandedMoreProjects).sort(),
-          hostConnected: Boolean(state?.hostConnected),
-          hostError: state?.hostError ?? null,
-          hostVersion: state?.hostInfo?.hostVersion ?? null,
-          accountKey: state?.account?.accountKey ?? null,
-          accountLabel: state?.account?.label ?? null,
-        },
-        (key, val) => (key === 'updatedAtMs' || key === 'latestUpdatedAtMs' ? undefined : val),
-      );
-    } catch {
-      leftPaneSignature = null;
-    }
-    const activeRenameInput =
-      renamingSessionKey !== null
-        ? leftPane.querySelector<HTMLInputElement>('[data-testid="wb-sidebar-rename-input"]')
-        : null;
-    const preserveActiveRenameInput = Boolean(
-      !layoutFreshlyMounted &&
-        leftEffectivelyOpen &&
-        activeRenameInput &&
-        activeRenameInput.dataset.sessionKey === renamingSessionKey,
-    );
-    const shouldRebuildLeftPane =
-      !preserveActiveRenameInput &&
-      (layoutFreshlyMounted ||
-        leftPaneSignature === null ||
-        leftPaneSignature !== lastLeftPaneSignature);
-    let rebuiltSessList: HTMLElement | null = null;
-    let prevSessScrollTop = 0;
 
-    if (shouldRebuildLeftPane) {
-    const prevSessList = leftPane.querySelector<HTMLElement>('.wb-session-list');
-    prevSessScrollTop = prevSessList ? prevSessList.scrollTop : 0;
-    const manifestVersion =
-      typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
-        ? chrome.runtime.getManifest()?.version
-        : undefined;
-    const appVersionLabel = `v${state?.hostInfo?.hostVersion ?? manifestVersion ?? '0.2.6'}`;
-    const brandBar = el('div', 'wb-brand-bar');
-    brandBar.append(
-      el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
-      el('span', 'wb-pill', appVersionLabel),
-    );
-    if (leftEffectivelyOpen) {
-      brandBar.appendChild(createToggleLeftBtn());
-    }
 
-    const makeFilterIconBtn = (): HTMLButtonElement => {
-      const btn = el(
-        'button',
-        `wb-sidebar-hdr-btn ${showArchivedSessions || sidebarOrganize !== 'project' || sidebarSort !== 'recent' ? 'is-filtered' : ''} ${openSidebarMenu?.kind === 'filter' ? 'active' : ''}`.trim(),
-      ) as HTMLButtonElement;
-      btn.type = 'button';
-      btn.dataset.testid = 'wb-sidebar-filter-btn';
-      btn.title = '排序与筛选会话';
-      btn.setAttribute('aria-label', '排序与筛选会话');
-      btn.setAttribute('aria-haspopup', 'menu');
-      btn.setAttribute('aria-expanded', String(openSidebarMenu?.kind === 'filter'));
-      btn.appendChild(createWorkbenchIcon('sliders', 'wb-svg-icon'));
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (openSidebarMenu?.kind === 'filter' && sidebarMenuPopoverEl) {
-          closeSidebarMenu();
-        } else {
-          closeModePopover();
-          closeApprovalPopover();
-          closeHandoffPopover();
-          closeQueueMoreMenu();
-          openSidebarMenu = { kind: 'filter' };
-          renderSidebarMenuPopover(btn);
-        }
-      });
-      return btn;
-    };
-
-    const renderSidebarSessionRow = (
-      item: SidebarSessionItem,
-      opts: { indented?: boolean; inPinnedSection?: boolean; scopeKeys?: string[] } = {},
-    ): HTMLElement => {
-      const isMenuOpen =
-        openSidebarMenu?.kind === 'session' && openSidebarMenu.compositeKey === item.compositeKey;
-      const isRenaming = renamingSessionKey === item.compositeKey;
-      const isManualDraggable = sidebarSort === 'manual' && !isRenaming;
-
-      const row = el(
-        'div',
-        `wb-sidebar-item ${opts.indented ? 'is-indented' : ''} ${item.isActive ? 'active' : ''} ${item.isUnread ? 'is-unread' : ''} ${item.isArchived ? 'is-archived' : ''} ${isMenuOpen ? 'menu-open' : ''} ${isManualDraggable ? 'is-draggable' : ''}`.trim(),
-      );
-      row.dataset.sessionKey = item.compositeKey;
-      if (isManualDraggable) {
-        row.draggable = true;
-        row.addEventListener('dragstart', (e) => {
-          draggedSessionKey = item.compositeKey;
-          draggedProjectKey = null;
-          row.classList.add('is-dragging');
-          try {
-            e.dataTransfer?.setData('text/plain', item.compositeKey);
-            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
-          } catch {
-            // ignore in jsdom
-          }
-        });
-        row.addEventListener('dragover', (e) => {
-          if (!draggedSessionKey || draggedSessionKey === item.compositeKey) return;
-          e.preventDefault();
-          row.classList.add('is-drag-over');
-        });
-        row.addEventListener('dragleave', () => {
-          row.classList.remove('is-drag-over');
-        });
-        row.addEventListener('drop', (e) => {
-          row.classList.remove('is-drag-over');
-          if (!draggedSessionKey || draggedSessionKey === item.compositeKey) return;
-          e.preventDefault();
-          const src = draggedSessionKey;
-          draggedSessionKey = null;
-          reorderSessionKeys(src, item.compositeKey, opts.scopeKeys ?? [src, item.compositeKey]);
-        });
-        row.addEventListener('dragend', () => {
-          draggedSessionKey = null;
-          row.classList.remove('is-dragging', 'is-drag-over');
-        });
-      }
-
-      if (isRenaming) {
-        const input = el('input', 'wb-sidebar-rename-input') as HTMLInputElement;
-        input.type = 'text';
-        input.dataset.testid = 'wb-sidebar-rename-input';
-        input.dataset.sessionKey = item.compositeKey;
-        input.value = renamingSessionDraft;
-        input.setAttribute('aria-label', '重命名会话');
-        let finished = false;
-        let imeComposing = false;
-        const finishCommit = () => {
-          if (finished) return;
-          finished = true;
-          renamingSessionDraft = input.value;
-          commitInlineSessionRename(item);
-        };
-        const finishCancel = () => {
-          if (finished) return;
-          finished = true;
-          renamingSessionKey = null;
-          renamingSessionDraft = '';
-          render();
-        };
-        input.addEventListener('compositionstart', () => {
-          imeComposing = true;
-        });
-        input.addEventListener('compositionend', () => {
-          imeComposing = false;
-          renamingSessionDraft = input.value;
-        });
-        input.addEventListener('input', () => {
-          renamingSessionDraft = input.value;
-        });
-        input.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' && !e.isComposing && !imeComposing && e.keyCode !== 229) {
-            e.preventDefault();
-            finishCommit();
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            finishCancel();
-          }
-        });
-        input.addEventListener('blur', finishCommit);
-        row.appendChild(input);
-        return row;
-      }
-
-      const mainBtn = el('button', 'wb-sidebar-item-btn') as HTMLButtonElement;
-      mainBtn.type = 'button';
-      mainBtn.dataset.testid = item.isActive
-        ? 'wb-active-session-item'
-        : 'wb-recent-session-item';
-      mainBtn.dataset.sessionKey = item.compositeKey;
-
-      const statusVisual = resolveTaskStatusVisual({
-        state: item.state,
-        hasPendingApproval: item.hasPendingApproval,
-        hasPendingFileLock: item.hasPendingFileLock,
-        hasPendingOutbound: item.hasPendingOutbound,
-        isAutoSending: item.isAutoSending,
-        needsAttention: item.needsAttention,
-      });
-
-      const tipParts = [item.title];
-      if (statusVisual.showListDot) tipParts.push(statusVisual.tagLabel);
-      if (item.projectName) tipParts.push(item.projectName);
-      if (typeof item.round === 'number' && item.round > 0) tipParts.push(`R${item.round}`);
-      if (item.platform && item.platform !== 'gemini') {
-        tipParts.push(getPlatformDescriptor(item.platform).shortLabel);
-      }
-      if (item.isArchived) tipParts.push('已归档');
-      mainBtn.setAttribute('aria-label', tipParts.join(' · '));
-
-      if (statusVisual.showListDot) {
-        const toneDotClass =
-          statusVisual.tone === 'warn'
-            ? 'dot-warn'
-            : statusVisual.tone === 'error'
-              ? 'dot-err'
-              : statusVisual.tone === 'success'
-                ? 'dot-ok'
-                : statusVisual.tone === 'running'
-                  ? 'dot-running'
-                  : '';
-        const stateDot = el(
-          'span',
-          `wb-dot ${toneDotClass} ${statusVisual.pulse ? 'pulse' : ''} wb-sidebar-state-dot`.trim(),
-        );
-        stateDot.dataset.testid = 'wb-sidebar-state-dot';
-        stateDot.dataset.statusTone = statusVisual.tone;
-        stateDot.title = statusVisual.tooltip;
-        mainBtn.appendChild(stateDot);
-      } else if (item.isUnread) {
-        const unreadDot = el('span', 'wb-sidebar-unread-dot');
-        unreadDot.title = '未读';
-        mainBtn.appendChild(unreadDot);
-      }
-
-      const titleSpan = el('span', 'wb-sidebar-item-title', item.title);
-      mainBtn.appendChild(titleSpan);
-
-      mainBtn.addEventListener('click', () => {
-        if (item.isUnread) {
-          unreadOverrides = { ...unreadOverrides, [item.compositeKey]: false };
-          persistUiState({ saveVisibility: false });
-        }
-        const closedOverlay = leftOverlayOpen;
-        if (leftOverlayOpen) {
-          leftOverlayOpen = false;
-          closeSidebarMenu();
-          hideSessionTip();
-        }
-        if (item.isActive) {
-          if (selectedSubagentId !== null) {
-            selectedSubagentId = null;
-          }
-          render();
-          return;
-        }
-        if (!controller.switchConversation) {
-          if (closedOverlay) render();
-          return;
-        }
-        if (closedOverlay) render();
-        const wasRunningHere = latestIsActiveRun;
-        void controller
-          .switchConversation({
-            platform: item.platform,
-            conversationKey: item.conversationKey,
-            route: item.route,
-            ...(typeof item.tabId === 'number' ? { sessionTabId: item.tabId } : {}),
-          })
-          .then((res) => {
-            if (wasRunningHere && res && typeof res === 'object' && res.openedNewTab) {
-              showToast('已在新页签打开会话，原任务仍在后台继续运行。');
-            }
-          })
-          .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-      });
-
-      const meta = el('span', 'wb-sidebar-item-meta');
-      if (item.relativeTime) {
-        meta.appendChild(el('span', 'wb-sidebar-item-time', item.relativeTime));
-      } else if (item.isPinned) {
-        const pinBadge = el('span', 'wb-sidebar-pin-mark');
-        pinBadge.title = '已置顶';
-        pinBadge.appendChild(createWorkbenchIcon('pin', 'wb-svg-icon'));
-        meta.appendChild(pinBadge);
-      } else if (opts.inPinnedSection) {
-        const pinBadge = el('span', 'wb-sidebar-pin-mark');
-        pinBadge.appendChild(createWorkbenchIcon('pin', 'wb-svg-icon'));
-        meta.appendChild(pinBadge);
-      }
-
-      const actions = el('span', 'wb-sidebar-item-actions');
-      const archiveBtn = el('button', 'wb-sidebar-row-icon-btn') as HTMLButtonElement;
-      archiveBtn.type = 'button';
-      archiveBtn.dataset.testid = 'wb-sidebar-item-archive';
-      archiveBtn.title = item.isArchived ? '取消归档' : '归档会话';
-      archiveBtn.setAttribute('aria-label', item.isArchived ? '取消归档' : '归档会话');
-      archiveBtn.appendChild(createWorkbenchIcon('archive', 'wb-svg-icon'));
-      archiveBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        closeSidebarMenu();
-        toggleArchiveSession(item);
-      });
-
-      const moreBtn = el(
-        'button',
-        `wb-sidebar-row-icon-btn wb-sidebar-more-btn ${isMenuOpen ? 'active' : ''}`.trim(),
-      ) as HTMLButtonElement;
-      moreBtn.type = 'button';
-      moreBtn.dataset.testid = 'wb-sidebar-item-more';
-      moreBtn.dataset.sessionKey = item.compositeKey;
-      moreBtn.title = '更多操作';
-      moreBtn.setAttribute('aria-label', '更多操作');
-      moreBtn.setAttribute('aria-haspopup', 'menu');
-      moreBtn.setAttribute('aria-expanded', String(isMenuOpen));
-      moreBtn.appendChild(createWorkbenchIcon('more-vertical', 'wb-svg-icon'));
-      moreBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (
-          openSidebarMenu?.kind === 'session' &&
-          openSidebarMenu.compositeKey === item.compositeKey &&
-          sidebarMenuPopoverEl
-        ) {
-          closeSidebarMenu();
-        } else {
-          closeModePopover();
-          closeApprovalPopover();
-          closeHandoffPopover();
-          closeQueueMoreMenu();
-          openSidebarMenu = { kind: 'session', compositeKey: item.compositeKey };
-          renderSidebarMenuPopover(moreBtn);
-        }
-      });
-
-      actions.append(archiveBtn, moreBtn);
-      row.append(mainBtn, meta, actions);
-      return row;
-    };
-
-    const appendActiveSubagentTree = (container: HTMLElement, item: SidebarSessionItem): void => {
-      if (!item.isActive || subagents.length === 0) return;
-      for (const sub of subagents) {
-        const st = formatSubagentStatus(sub.status);
-        const subBtn = el(
-          'button',
-          `wb-session-subitem ${selectedSubagentId === sub.subagentId && rightTab === 'fleet' ? 'active' : ''}`.trim(),
-        );
-        subBtn.type = 'button';
-        const subLeft = el('div', 'wb-subagent-row-title-wrap');
-        subLeft.append(
-          el('span', st.dotClass),
-          el('span', 'wb-session-subname', `@${sub.subagentId}`),
-        );
-        subBtn.append(subLeft, el('span', 'wb-muted', st.label));
-        subBtn.addEventListener('click', () => {
-          selectedSubagentId = sub.subagentId;
-          setRightTabPersisted('fleet', { showInspector: true });
-          render();
-        });
-        container.appendChild(subBtn);
-      }
-    };
-
-    const sessList = el('div', 'wb-session-list');
-
-    // Section A: Pinned conversations (matching Image 4 & Image 5)
-    if (sidebarTree.pinnedItems.length > 0) {
-      const pinnedHead = el('div', 'wb-sidebar-sec-head');
-      pinnedHead.append(el('span', 'wb-sidebar-sec-title', '已置顶'), makeFilterIconBtn());
-      sessList.appendChild(pinnedHead);
-
-      const pinnedList = el('div', 'wb-sidebar-group-items');
-      pinnedList.dataset.testid = 'wb-sidebar-pinned-section';
-      for (const pItem of sidebarTree.pinnedItems) {
-        pinnedList.appendChild(
-          renderSidebarSessionRow(pItem, { indented: false, inPinnedSection: true }),
-        );
-        appendActiveSubagentTree(pinnedList, pItem);
-      }
-      sessList.appendChild(pinnedList);
-    }
-
-    // Section B: Projects / Connections / Flat list (matching Screenshots 1, 2, 4, 5)
-    const projHead = el(
-      'div',
-      `wb-sidebar-sec-head ${sidebarTree.pinnedItems.length > 0 ? 'has-top-gap' : ''}`.trim(),
-    );
-    const secHeadingLabel =
-      sidebarTree.organizeMode === 'connection'
-        ? '通道'
-        : sidebarTree.organizeMode === 'list'
-          ? '全部会话'
-          : '项目';
-    projHead.appendChild(el('span', 'wb-sidebar-sec-title', secHeadingLabel));
-    const projHeadActions = el('div', 'wb-sidebar-hdr-actions');
-    if (sidebarTree.pinnedItems.length === 0) {
-      projHeadActions.appendChild(makeFilterIconBtn());
-    }
-    const addWsBtn = el('button', 'wb-sidebar-hdr-btn') as HTMLButtonElement;
-    addWsBtn.type = 'button';
-    addWsBtn.dataset.testid = 'wb-btn-add-workspace';
-    addWsBtn.title = '新建项目（支持添加多个本地文件夹）';
-    addWsBtn.setAttribute('aria-label', '新建项目');
-    addWsBtn.appendChild(createWorkbenchIcon('plus', 'wb-svg-icon'));
-    addWsBtn.addEventListener('click', () => openCreateProjectDialog());
-    projHeadActions.appendChild(addWsBtn);
-    projHead.appendChild(projHeadActions);
-    sessList.appendChild(projHead);
-
-    let assignedPrimaryNewSessTestId = false;
-
-    const renderProjectGroupBlock = (group: SidebarProjectGroup): HTMLElement => {
-      const isConn = group.kind === 'connection';
-      const isProjMenuOpen =
-        !isConn &&
-        openSidebarMenu?.kind === 'project' &&
-        openSidebarMenu.projectKey === group.projectKey;
-      const projWrap = el('div', 'wb-sidebar-project');
-      projWrap.dataset.testid = isConn ? 'wb-sidebar-connection' : 'wb-sidebar-project';
-      projWrap.dataset.projectKey = group.projectKey;
-
-      const folderHead = el(
-        'div',
-        `wb-sidebar-project-head ${group.isSelectedWorkspace ? 'is-selected' : ''} ${group.isCollapsed ? 'is-collapsed' : ''} ${isProjMenuOpen ? 'menu-open' : ''}`.trim(),
-      );
-
-      if (!isConn) {
-        folderHead.draggable = true;
-        folderHead.addEventListener('dragstart', (e) => {
-          draggedProjectKey = group.projectKey;
-          draggedSessionKey = null;
-          folderHead.classList.add('is-dragging');
-          try {
-            e.dataTransfer?.setData('text/plain', group.projectKey);
-            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
-          } catch {
-            // ignore in jsdom
-          }
-        });
-        folderHead.addEventListener('dragover', (e) => {
-          if (!draggedProjectKey || draggedProjectKey === group.projectKey) return;
-          e.preventDefault();
-          folderHead.classList.add('is-drag-over');
-        });
-        folderHead.addEventListener('dragleave', () => {
-          folderHead.classList.remove('is-drag-over');
-        });
-        folderHead.addEventListener('drop', (e) => {
-          folderHead.classList.remove('is-drag-over');
-          if (!draggedProjectKey || draggedProjectKey === group.projectKey) return;
-          e.preventDefault();
-          const src = draggedProjectKey;
-          draggedProjectKey = null;
-          reorderProjectKeys(src, group.projectKey);
-        });
-        folderHead.addEventListener('dragend', () => {
-          draggedProjectKey = null;
-          folderHead.classList.remove('is-dragging', 'is-drag-over');
-        });
-      }
-
-      const folderToggle = el('button', 'wb-sidebar-project-btn') as HTMLButtonElement;
-      folderToggle.type = 'button';
-      folderToggle.setAttribute('aria-expanded', String(!group.isCollapsed));
-      if (group.isSelectedWorkspace) {
-        folderToggle.setAttribute('aria-current', 'true');
-      }
-      folderToggle.title = group.displayHint ? `${group.name} (${group.displayHint})` : group.name;
-      folderToggle.append(
-        createWorkbenchIcon(
-          isConn ? 'monitor' : 'folder',
-          'wb-svg-icon wb-sidebar-folder-icon',
-        ),
-        el('span', 'wb-sidebar-project-name', group.name),
-      );
-      if (!isConn && group.folders.length > 1) {
-        const countTag = el(
-          'span',
-          'wb-sidebar-proj-folder-count',
-          String(group.folders.length),
-        );
-        countTag.dataset.testid = 'wb-sidebar-project-folder-count';
-        countTag.title = `包含 ${group.folders.length} 个源文件夹：${group.displayHint ?? ''}`;
-        folderToggle.appendChild(countTag);
-      }
-      if (group.isPinned) {
-        const pPin = el('span', 'wb-sidebar-proj-pin');
-        pPin.title = '已置顶项目';
-        pPin.appendChild(createWorkbenchIcon('pin', 'wb-svg-icon'));
-        folderToggle.appendChild(pPin);
-      }
-      folderToggle.addEventListener('click', () => {
-        if (!isConn) {
-          const liveCp = state?.checkpoint ?? null;
-          const hasBoundConversation = Boolean(
-            liveCp && liveCp.state !== 'IDLE' && liveCp.binding.workspaceId,
-          );
-          const switchingWs = Boolean(
-            !hasBoundConversation &&
-              group.isAuthorized &&
-              group.workspaceId &&
-              !group.isSelectedWorkspace,
-          );
-          if (switchingWs && group.workspaceId) {
-            collapsedProjects.delete(group.projectKey);
-            persistUiState({ saveVisibility: false });
-            if (group.projectId && !group.projectId.startsWith('ws:') && controller.selectProject) {
-              void controller.selectProject(group.projectId);
-            } else {
-              void controller.selectWorkspace(group.workspaceId);
-            }
-            render();
-            return;
-          }
-        }
-        if (collapsedProjects.has(group.projectKey)) {
-          collapsedProjects.delete(group.projectKey);
-        } else {
-          collapsedProjects.add(group.projectKey);
-        }
-        persistUiState({ saveVisibility: false });
-        render();
-      });
-
-      const folderActions = el('span', 'wb-sidebar-project-actions');
-      if (!isConn) {
-        const projMoreBtn = el(
-          'button',
-          `wb-sidebar-row-icon-btn ${isProjMenuOpen ? 'active' : ''}`.trim(),
-        ) as HTMLButtonElement;
-        projMoreBtn.type = 'button';
-        projMoreBtn.dataset.testid = 'wb-sidebar-project-more';
-        projMoreBtn.dataset.projectKey = group.projectKey;
-        projMoreBtn.title = '项目操作';
-        projMoreBtn.setAttribute('aria-label', `${group.name} 项目操作`);
-        projMoreBtn.setAttribute('aria-haspopup', 'menu');
-        projMoreBtn.setAttribute('aria-expanded', String(isProjMenuOpen));
-        projMoreBtn.appendChild(createWorkbenchIcon('more-horizontal', 'wb-svg-icon'));
-        projMoreBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          if (
-            openSidebarMenu?.kind === 'project' &&
-            openSidebarMenu.projectKey === group.projectKey &&
-            sidebarMenuPopoverEl
-          ) {
-            closeSidebarMenu();
-          } else {
-            closeModePopover();
-            closeApprovalPopover();
-            closeHandoffPopover();
-            closeQueueMoreMenu();
-            openSidebarMenu = { kind: 'project', projectKey: group.projectKey };
-            renderSidebarMenuPopover(projMoreBtn);
-          }
-        });
-        folderActions.appendChild(projMoreBtn);
-
-        if (controller.resetSession) {
-          const newBtn = el('button', 'wb-sidebar-row-icon-btn') as HTMLButtonElement;
-          newBtn.type = 'button';
-          if (!assignedPrimaryNewSessTestId && group.isSelectedWorkspace) {
-            newBtn.dataset.testid = 'wb-btn-new-session';
-            assignedPrimaryNewSessTestId = true;
-          } else {
-            newBtn.dataset.testid = 'wb-sidebar-project-new';
-          }
-          newBtn.title = isActiveRun
-            ? `在「${group.name}」新开并行会话（不中断当前任务）`
-            : `在「${group.name}」新建会话`;
-          newBtn.setAttribute('aria-label', `在 ${group.name} 新建会话`);
-          newBtn.appendChild(createWorkbenchIcon('square-pen', 'wb-svg-icon'));
-          newBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            void createNewSessionForProject(group).catch((err) =>
-              showToast(err instanceof Error ? err.message : String(err)),
-            );
-          });
-          folderActions.appendChild(newBtn);
-        }
-      }
-
-      folderHead.append(folderToggle, folderActions);
-      projWrap.appendChild(folderHead);
-
-      if (!group.isCollapsed && group.visibleItems.length > 0) {
-        const itemsWrap = el('div', 'wb-sidebar-group-items');
-        const scopeKeys = group.items.map((it) => it.compositeKey);
-        for (const sItem of group.visibleItems) {
-          itemsWrap.appendChild(renderSidebarSessionRow(sItem, { indented: true, scopeKeys }));
-          appendActiveSubagentTree(itemsWrap, sItem);
-        }
-        if (group.hiddenCount > 0) {
-          const moreLink = el(
-            'button',
-            'wb-sidebar-show-more',
-            `显示更多 ${group.hiddenCount} 项`,
-          ) as HTMLButtonElement;
-          moreLink.type = 'button';
-          moreLink.dataset.testid = 'wb-sidebar-show-more';
-          moreLink.addEventListener('click', () => {
-            expandedMoreProjects.add(group.projectKey);
-            persistUiState({ saveVisibility: false });
-            render();
-          });
-          itemsWrap.appendChild(moreLink);
-        } else if (
-          expandedMoreProjects.has(group.projectKey) &&
-          group.items.length > DEFAULT_VISIBLE_SESSIONS_PER_PROJECT
-        ) {
-          const lessLink = el('button', 'wb-sidebar-show-more', '收起') as HTMLButtonElement;
-          lessLink.type = 'button';
-          lessLink.addEventListener('click', () => {
-            expandedMoreProjects.delete(group.projectKey);
-            persistUiState({ saveVisibility: false });
-            render();
-          });
-          itemsWrap.appendChild(lessLink);
-        }
-        projWrap.appendChild(itemsWrap);
-      }
-
-      return projWrap;
-    };
-
-    if (sidebarTree.organizeMode === 'list') {
-      const flatWrap = el('div', 'wb-sidebar-group-items');
-      flatWrap.dataset.testid = 'wb-sidebar-flat-list';
-      if (sidebarTree.flatItems.length === 0) {
-        const emptyBox = el('div', 'wb-sidebar-empty');
-        emptyBox.appendChild(el('span', 'wb-muted', '暂无本地会话记录'));
-        sessList.appendChild(emptyBox);
-      } else {
-        const scopeKeys = sidebarTree.flatItems.map((it) => it.compositeKey);
-        for (const sItem of sidebarTree.flatItems) {
-          flatWrap.appendChild(renderSidebarSessionRow(sItem, { indented: false, scopeKeys }));
-          appendActiveSubagentTree(flatWrap, sItem);
-        }
-        sessList.appendChild(flatWrap);
-      }
-    } else if (sidebarTree.organizeMode === 'connection') {
-      if (sidebarTree.connections.length === 0) {
-        const emptyBox = el('div', 'wb-sidebar-empty');
-        emptyBox.appendChild(el('span', 'wb-muted', '暂无通道会话'));
-        sessList.appendChild(emptyBox);
-      } else {
-        for (const cGroup of sidebarTree.connections) {
-          sessList.appendChild(renderProjectGroupBlock(cGroup));
-        }
-      }
-    } else if (sidebarTree.projects.length === 0) {
-      const emptyBox = el('div', 'wb-sidebar-empty');
-      const authBtn = el('button', 'wb-sidebar-empty-btn') as HTMLButtonElement;
-      authBtn.type = 'button';
-      authBtn.append(
-        createWorkbenchIcon('folder-plus', 'wb-svg-icon'),
-        el('span', undefined, '新建项目 / 授权目录…'),
-      );
-      authBtn.addEventListener('click', () => openCreateProjectDialog());
-      emptyBox.appendChild(authBtn);
-      sessList.appendChild(emptyBox);
-    } else if (sidebarTree.sections.length > 0) {
-      const unsectioned = sidebarTree.projects.filter((g) => !g.section);
-      for (const group of unsectioned) {
-        sessList.appendChild(renderProjectGroupBlock(group));
-      }
-      for (const secName of sidebarTree.sections) {
-        const secLabel = el('div', 'wb-sidebar-custom-section-head', secName);
-        secLabel.dataset.testid = 'wb-sidebar-custom-section';
-        sessList.appendChild(secLabel);
-        for (const group of sidebarTree.projects.filter((g) => g.section === secName)) {
-          sessList.appendChild(renderProjectGroupBlock(group));
-        }
-      }
-    } else {
-      for (const group of sidebarTree.projects) {
-        sessList.appendChild(renderProjectGroupBlock(group));
-      }
-    }
-
-    if (sidebarTree.totalSessionCount === 0 && sidebarTree.projects.length > 0) {
-      const hint = el('div', 'wb-sidebar-empty-hint', '发起任务或点击项目右侧 + 开始新会话');
-      sessList.appendChild(hint);
-    }
-
-    if (showArchivedSessions) {
-      const archNote = el('div', 'wb-sidebar-filter-banner');
-      archNote.appendChild(el('span', undefined, `正在显示已归档 (${sidebarTree.archivedCount})`));
-      const hideArchBtn = el('button', 'wb-sidebar-filter-reset', '隐藏') as HTMLButtonElement;
-      hideArchBtn.type = 'button';
-      hideArchBtn.addEventListener('click', () => {
-        showArchivedSessions = false;
-        persistUiState({ saveVisibility: false });
-        render();
-      });
-      archNote.appendChild(hideArchBtn);
-      sessList.appendChild(archNote);
-    }
-
-    const leftFooter = el('div', 'wb-left-footer');
-    const hostLine = el('div', 'wb-row wb-host-line');
-    const isHostConnected = Boolean(state?.hostConnected);
-    const hostStatus = el(
-      'span',
-      `wb-host-status ${isHostConnected ? 'is-connected' : 'is-disconnected'}`,
-    );
-    hostStatus.dataset.testid = 'wb-host-status';
-    hostStatus.dataset.status = isHostConnected ? 'connected' : 'disconnected';
-    if (!isHostConnected && state?.hostError) {
-      hostStatus.title = state.hostError;
-    } else {
-      hostStatus.title = isHostConnected
-        ? '本地 Rust Host 连接正常'
-        : '本地助手未连接，请在右侧「配置项」中打开「完整设置」完成绑定';
-    }
-    const hostDot = el('span', 'wb-host-status-dot');
-    hostDot.setAttribute('aria-hidden', 'true');
-    hostStatus.append(
-      hostDot,
-      el('span', 'wb-host-status-label', isHostConnected ? 'Rust Host 已连接' : 'Host 未连接'),
-    );
-    hostLine.append(
-      hostStatus,
-      el('span', 'wb-muted wb-host-version', state?.hostInfo ? `v${state.hostInfo.hostVersion}` : ''),
-    );
-    if (state?.account?.accountKey) {
-      const acctLine = el('div', 'wb-account-db-line');
-      acctLine.dataset.testid = 'wb-account-db-badge';
-      acctLine.title = `当前账号独立历史库：accounts/${state.account.accountKey}/（自动持久备份到本地 Host）`;
-      const acctName = state.account.email ?? state.account.label;
-      acctLine.append(
-        el('span', 'wb-account-db-dot', ''),
-        el('span', 'wb-account-db-text', acctName),
-      );
-      leftFooter.append(acctLine, hostLine);
-    } else {
-      leftFooter.append(hostLine);
-    }
-    leftPane.replaceChildren(brandBar, sessList, leftFooter);
-    rebuiltSessList = sessList;
-    lastLeftPaneSignature = leftPaneSignature;
-    }
 
     // ================= CENTER MAIN CHAT =================
     const outFilter = state?.outputFilter ?? state?.hostInfo?.outputFilter ?? null;
@@ -9715,13 +6697,11 @@ export function mountWorkbenchApp(
         nextHeaderNodes.push(createToggleRightBtn(false));
       }
       const nextTabs = el('div', 'wb-right-tabs');
-      for (const t of [
-        { id: 'fleet', label: fleetCount > 0 ? `任务 (${fleetCount})` : '任务' },
-        { id: 'terminal', label: '终端与调用' },
-        { id: 'diff', label: `Diff (${cp?.modifiedFiles.length ?? 0})` },
-        { id: 'mcp', label: activeMcpToolCount > 0 ? `MCP (${activeMcpToolCount})` : 'MCP' },
-        { id: 'progress', label: '配置项' },
-      ] as const) {
+      for (const t of buildRightInspectorTabsConfig({
+        fleetCount,
+        modifiedCount: cp?.modifiedFiles.length ?? 0,
+        activeMcpToolCount,
+      })) {
         const tb = el('button', `wb-rtab ${rightTab === t.id ? 'active' : ''}`.trim(), t.label);
         tb.type = 'button';
         tb.dataset.testid = `wb-rtab-${t.id}`;
@@ -9779,97 +6759,50 @@ export function mountWorkbenchApp(
       lastRightBodyViewKey = rightBodyViewKey;
     } else {
       const reversedLogs = [...(cp?.logs ?? [])].reverse();
-      let rightBodySignature = '';
-      if (rightTab === 'diff') {
-        const diffLogs = reversedLogs.filter((l) => Boolean(l.diff));
-        rightBodySignature = hashStringFast(
-          [
-            'diff',
-            (cp?.modifiedFiles ?? []).join('\u001f'),
-            ...diffLogs.map(
-              (dl) =>
-                `${dl.id}:${dl.round}:${dl.subagentId ?? ''}:${(dl.targetPaths ?? []).join(',')}:${dl.summary}:${hashStringFast(dl.diff!)}`,
-            ),
-          ].join('\u001e'),
-        );
-      } else if (rightTab === 'fleet') {
-        rightBodySignature = hashStringFast(
-          JSON.stringify({
-            tab: 'fleet',
-            selectedSubagentId,
-            subagents,
-            bgJobs,
-            pool: cp?.workerPoolStatus ?? null,
-            maxWorkers: state?.preferences.maxConcurrentWorkers ?? null,
-            aiTimeoutMs: state?.preferences.aiTimeoutMs ?? null,
-            aiTimeoutMaxRetries: state?.preferences.aiTimeoutMaxRetries ?? null,
-            caps: [
-              Boolean(controller.stopSubagent),
-              Boolean(controller.steerSubagent),
-              Boolean(controller.applySubagentWorktree),
-              Boolean(controller.discardSubagentWorktree),
-              Boolean(controller.stopBackgroundJob),
-              Boolean(controller.switchConversation),
-            ],
-          }),
-        );
-      } else if (rightTab === 'mcp') {
-        rightBodySignature = hashStringFast(
-          JSON.stringify({
-            tab: 'mcp',
-            hub: state?.mcpHub ?? null,
-            candidates: state?.mcpImportCandidates ?? [],
-            wsId:
-              cp?.binding.workspaceId ??
-              state?.preferences.selectedWorkspaceId ??
-              state?.workspaces[0]?.workspaceId ??
-              null,
-            showMcpAddForm,
-            expanded: Array.from(expandedMcpServers).sort(),
-          }),
-        );
-      } else if (rightTab === 'terminal') {
-        const toolLogs = reversedLogs.filter((l) => l.toolName || l.kind === 'tool' || l.kind === 'error');
-        const activeLog = toolLogs.length > 0 ? (toolLogs[selectedLogIdx ?? 0] ?? toolLogs[0]!) : null;
-        rightBodySignature = activeLog
-          ? hashStringFast(
-              [
-                'terminal',
-                String(toolLogs.length),
-                String(selectedLogIdx ?? 0),
-                activeLog.id,
-                String(activeLog.round),
-                activeLog.toolName ?? activeLog.kind,
-                String(activeLog.durationMs ?? ''),
-                activeLog.compactionLabel ?? '',
-                activeLog.commandLine ? hashStringFast(activeLog.commandLine) : '',
-                activeLog.stdout ? hashStringFast(activeLog.stdout) : '',
-                activeLog.stderr ? hashStringFast(activeLog.stderr) : '',
-                activeLog.rawOutputJson ? hashStringFast(activeLog.rawOutputJson) : '',
-              ].join('\u001e'),
-            )
-          : 'terminal:empty';
-      } else {
-        rightBodySignature = hashStringFast(
-          JSON.stringify({
-            tab: 'progress',
-            followUpBehavior,
-            workbenchModeScope: normalizeWorkbenchModeScope(state?.preferences.workbenchModeScope),
-            compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
-            currentApprovalPolicy,
-            bootstrapIncludeLessonDisciplineRule:
-              state?.preferences.bootstrapIncludeLessonDisciplineRule !== false,
-            bootstrapIncludeGlobalLessons:
-              state?.preferences.bootstrapIncludeGlobalLessons !== false,
-            outFilter,
-            feedback: feedback ? [feedback.activityLine, feedback.nextActionHint] : null,
-            compactionText,
-            platform: cp?.platform ?? currentPlatform,
-            canFailover: Boolean(controller.failoverPlatform),
-            canUpdateFilter: Boolean(controller.updateOutputFilter),
-          }),
-        );
-      }
+      const currentMcpWorkspaceId =
+        cp?.binding.workspaceId ??
+        state?.preferences.selectedWorkspaceId ??
+        state?.workspaces[0]?.workspaceId ??
+        null;
+      const rightBodySignature = computeRightInspectorSignature({
+        rightTab,
+        checkpoint: cp,
+        reversedLogs,
+        subagents,
+        bgJobs,
+        selectedSubagentId,
+        selectedLogIdx,
+        maxConcurrentWorkers: state?.preferences.maxConcurrentWorkers ?? null,
+        aiTimeoutMs: state?.preferences.aiTimeoutMs ?? null,
+        aiTimeoutMaxRetries: state?.preferences.aiTimeoutMaxRetries ?? null,
+        fleetCapabilities: [
+          Boolean(controller.stopSubagent),
+          Boolean(controller.steerSubagent),
+          Boolean(controller.applySubagentWorktree),
+          Boolean(controller.discardSubagentWorktree),
+          Boolean(controller.stopBackgroundJob),
+          Boolean(controller.switchConversation),
+        ],
+        mcpHub: state?.mcpHub ?? null,
+        mcpImportCandidates: state?.mcpImportCandidates ?? [],
+        workspaceId: currentMcpWorkspaceId,
+        showMcpAddForm,
+        expandedMcpServers,
+        followUpBehavior,
+        workbenchModeScope: state?.preferences.workbenchModeScope,
+        compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
+        currentApprovalPolicy,
+        bootstrapIncludeLessonDisciplineRule:
+          state?.preferences.bootstrapIncludeLessonDisciplineRule !== false,
+        bootstrapIncludeGlobalLessons:
+          state?.preferences.bootstrapIncludeGlobalLessons !== false,
+        outFilter,
+        feedback,
+        compactionText,
+        platform: cp?.platform ?? currentPlatform,
+        canFailover: Boolean(controller.failoverPlatform),
+        canUpdateFilter: Boolean(controller.updateOutputFilter),
+      });
 
       const viewKeyChanged =
         lastRightBodyViewKey !== null && lastRightBodyViewKey !== rightBodyViewKey;
@@ -9891,411 +6824,128 @@ export function mountWorkbenchApp(
         const nextBodyTarget = el('div');
 
         if (rightTab === 'diff') {
-          const diffLogs = reversedLogs.filter((l) => Boolean(l.diff));
-          const headRow = el('div', 'wb-row');
-          headRow.appendChild(el('strong', undefined, `已修改文件 (${cp?.modifiedFiles.length ?? 0})`));
-          if (cp && cp.modifiedFiles.length > 0) {
-            const undoBtn = el('button', 'wb-btn wb-btn-danger', '回滚最近修改');
-            undoBtn.dataset.testid = 'wb-btn-rollback';
-            undoBtn.addEventListener('click', () => {
-              void controller
-                .restoreLatestCheckpoint()
-                .then((files) => showToast(`已安全回滚 ${files.length} 个文件至修改前快照。`))
-                .catch((err) => showToast(`回滚失败：${err instanceof Error ? err.message : String(err)}`));
-            });
-            headRow.appendChild(undoBtn);
-          }
-          nextBodyTarget.appendChild(headRow);
-
-          if (diffLogs.length === 0) {
-            nextBodyTarget.appendChild(el('div', 'wb-muted', '当前会话尚未产生代码变更 Diff。'));
-          } else {
-            for (const dl of diffLogs) {
-              const prefix = dl.subagentId ? `@${dl.subagentId} · ` : '';
-              nextBodyTarget.appendChild(
-                el('div', 'wb-muted', `${prefix}R${dl.round} · ${dl.targetPaths?.join(', ') || dl.summary}`),
-              );
-              renderDiffLines(nextBodyTarget, dl.diff!);
-            }
-          }
+          renderDiffInspectorPane(nextBodyTarget, {
+            modifiedFiles: cp?.modifiedFiles ?? [],
+            hasCheckpoint: Boolean(cp),
+            reversedLogs,
+            restoreLatestCheckpoint: () => controller.restoreLatestCheckpoint(),
+            showToast,
+          });
         } else if (rightTab === 'fleet') {
-          renderFleetInspector(nextBodyTarget, subagents, bgJobs);
+          renderFleetInspectorPane(nextBodyTarget, {
+            subagents,
+            bgJobs,
+            workerPoolStatus: cp?.workerPoolStatus,
+            maxConcurrentWorkers: state?.preferences.maxConcurrentWorkers,
+            selectedSubagentId,
+            subagentSteerDraft,
+            highlightedFleetKey,
+            onSelectSubagent: (nextId, shouldRender) => {
+              selectedSubagentId = nextId;
+              if (shouldRender) render();
+            },
+            onSteerDraftChange: (draft) => {
+              subagentSteerDraft = draft;
+            },
+            onSubmitSubagentSteer: (subId) => handleSubmitSubagentSteer(subId),
+            onUpdateMaxConcurrentWorkers: (limit) =>
+              controller.updatePreferences({ maxConcurrentWorkers: limit }),
+            stopSubagent: controller.stopSubagent
+              ? (subId) => controller.stopSubagent!(subId)
+              : undefined,
+            discardSubagentWorktree: controller.discardSubagentWorktree
+              ? (subId) => controller.discardSubagentWorktree!(subId)
+              : undefined,
+            applySubagentWorktree: controller.applySubagentWorktree
+              ? (subId) => controller.applySubagentWorktree!(subId)
+              : undefined,
+            stopBackgroundJob: controller.stopBackgroundJob
+              ? (jobId) => controller.stopBackgroundJob!(jobId)
+              : undefined,
+            showToast,
+          });
         } else if (rightTab === 'mcp') {
-          renderMcpInspector(nextBodyTarget);
+          renderMcpInspectorPane(nextBodyTarget, {
+            mcpHub: state?.mcpHub,
+            mcpImportCandidates: state?.mcpImportCandidates,
+            currentWorkspaceId: currentMcpWorkspaceId,
+            showMcpAddForm,
+            mcpJsonDraft,
+            expandedMcpServers,
+            onToggleAddForm: () => {
+              showMcpAddForm = !showMcpAddForm;
+              render();
+            },
+            onMcpJsonDraftChange: (draft) => {
+              mcpJsonDraft = draft;
+            },
+            onMcpJsonImported: () => {
+              showMcpAddForm = false;
+              mcpJsonDraft = '';
+            },
+            onToggleExpandServer: (serverId) => {
+              if (expandedMcpServers.has(serverId)) expandedMcpServers.delete(serverId);
+              else expandedMcpServers.add(serverId);
+              render();
+            },
+            scanMcpImports: controller.scanMcpImports
+              ? () => controller.scanMcpImports!()
+              : undefined,
+            refreshMcpHub: controller.refreshMcpHub
+              ? () => controller.refreshMcpHub!()
+              : undefined,
+            setProjectMcpTrust: controller.setProjectMcpTrust
+              ? (wsId, trusted) => controller.setProjectMcpTrust!(wsId, trusted)
+              : undefined,
+            importMcpJson: controller.importMcpJson
+              ? (jsonText) => controller.importMcpJson!(jsonText)
+              : undefined,
+            toggleMcpServer: controller.toggleMcpServer
+              ? (serverId, enabled) => controller.toggleMcpServer!(serverId, enabled)
+              : undefined,
+            removeMcpServer: controller.removeMcpServer
+              ? (serverId) => controller.removeMcpServer!(serverId)
+              : undefined,
+            updateMcpToolPolicy: controller.updateMcpToolPolicy
+              ? (params) => controller.updateMcpToolPolicy!(params)
+              : undefined,
+            showToast,
+          });
         } else if (rightTab === 'terminal') {
-          const toolLogs = reversedLogs.filter((l) => l.toolName || l.kind === 'tool' || l.kind === 'error');
-          if (toolLogs.length === 0) {
-            nextBodyTarget.appendChild(el('div', 'wb-muted', '暂无工具与命令调用输出。'));
-          } else {
-            const activeLog = toolLogs[selectedLogIdx ?? 0] ?? toolLogs[0]!;
-            const termHead = el('div', 'wb-row');
-            termHead.appendChild(
-              el(
-                'span',
-                undefined,
-                `R${activeLog.round} · ${activeLog.toolName ?? activeLog.kind.toUpperCase()} (${formatDurationMs(activeLog.durationMs)})`,
-              ),
-            );
-            if (activeLog.compactionLabel) {
-              termHead.appendChild(el('span', 'wb-role-tag', `AI 回传已降噪 · ${activeLog.compactionLabel}`));
-            }
-            nextBodyTarget.appendChild(termHead);
-            if (activeLog.commandLine) {
-              nextBodyTarget.appendChild(el('pre', 'wb-pre', `$ ${activeLog.commandLine}`));
-            }
-            if (activeLog.stdout) {
-              nextBodyTarget.append(
-                el('div', 'wb-muted', 'STDOUT（本地完整缓冲）'),
-                el('pre', 'wb-pre', activeLog.stdout),
-              );
-            }
-            if (activeLog.stderr) {
-              nextBodyTarget.append(
-                el('div', 'wb-muted', 'STDERR（本地完整缓冲）'),
-                el('pre', 'wb-pre', activeLog.stderr),
-              );
-            }
-            if (!activeLog.stdout && !activeLog.stderr && activeLog.rawOutputJson) {
-              nextBodyTarget.append(el('div', 'wb-muted', '返回结果'), el('pre', 'wb-pre', activeLog.rawOutputJson));
-            }
-          }
+          renderTerminalInspectorPane(nextBodyTarget, {
+            reversedLogs,
+            selectedLogIdx,
+          });
         } else {
-          // Codex-style Composer & Approval Behavior Preferences Card
-          const composerPrefCard = el('div', 'wb-fleet-card');
-          composerPrefCard.dataset.testid = 'wb-composer-settings-card';
-          composerPrefCard.appendChild(el('strong', undefined, '对话与显示习惯'));
-
-          const followRow = el('div', 'wb-pref-row');
-          const followInfo = el('div', 'wb-pref-info');
-          followInfo.append(
-            el('div', 'wb-pref-title', 'AI 正在干活时发新消息'),
-            el(
-              'div',
-              'wb-muted',
-              '默认先排队等它做完，还是直接插队补充要求。按 Ctrl+↵ 可临时使用另一种方式。',
-            ),
-          );
-          const followSeg = el('div', 'wb-mode-seg');
-          for (const opt of [
-            { id: 'queue', label: '排队' },
-            { id: 'steer', label: '插队' },
-          ] as const) {
-            const fb = el(
-              'button',
-              `wb-mode-btn ${followUpBehavior === opt.id ? 'active' : ''}`.trim(),
-              opt.label,
-            ) as HTMLButtonElement;
-            fb.type = 'button';
-            fb.dataset.testid = `wb-pref-followup-${opt.id}`;
-            fb.addEventListener('click', () => {
-              void controller.updatePreferences({ followUpBehavior: opt.id });
-            });
-            followSeg.appendChild(fb);
-          }
-          followRow.append(followInfo, followSeg);
-          composerPrefCard.appendChild(followRow);
-
-          const policyRow = el('div', 'wb-pref-row');
-          const policyInfo = el('div', 'wb-pref-info');
-          policyInfo.append(
-            el('div', 'wb-pref-title', '操作前确认方式'),
-            el('div', 'wb-muted', getApprovalPolicyMeta(currentApprovalPolicy).description),
-          );
-          const policySeg = el('div', 'wb-mode-seg');
-          for (const opt of APPROVAL_POLICY_OPTIONS) {
-            const pb = el(
-              'button',
-              `wb-mode-btn ${currentApprovalPolicy === opt.id ? 'active' : ''} ${opt.danger ? 'is-danger' : ''}`.trim(),
-              opt.shortLabel,
-            ) as HTMLButtonElement;
-            pb.type = 'button';
-            pb.dataset.testid = `wb-pref-approval-${opt.id}`;
-            pb.addEventListener('click', () => selectApprovalPolicy(opt.id));
-            policySeg.appendChild(pb);
-          }
-          policyRow.append(policyInfo, policySeg);
-          composerPrefCard.appendChild(policyRow);
-
-          const workbenchModeScope = normalizeWorkbenchModeScope(
-            state?.preferences.workbenchModeScope,
-          );
-          const wbScopeRow = el('div', 'wb-pref-row');
-          const wbScopeInfo = el('div', 'wb-pref-info');
-          wbScopeInfo.append(
-            el('div', 'wb-pref-title', '工作台布局记忆（全屏 / 分屏 / 收起）'),
-            el(
-              'div',
-              'wb-muted',
-              workbenchModeScope === 'shared'
-                ? '所有对话共用同一套布局，改一次其余对话同步生效。'
-                : '每个对话各自记住展开、分屏或收起状态，互不影响。',
-            ),
-          );
-          const wbScopeSeg = el('div', 'wb-mode-seg');
-          for (const opt of [
-            { id: 'per_conversation', label: '每个单独记住' },
-            { id: 'shared', label: '全部保持一致' },
-          ] as const) {
-            const sb = el(
-              'button',
-              `wb-mode-btn ${workbenchModeScope === opt.id ? 'active' : ''}`.trim(),
-              opt.label,
-            ) as HTMLButtonElement;
-            sb.type = 'button';
-            sb.dataset.testid = `wb-pref-workbench-scope-${opt.id}`;
-            sb.addEventListener('click', () => {
-              void controller
-                .updatePreferences({ workbenchModeScope: opt.id })
-                .then(() =>
-                  showToast(
-                    opt.id === 'shared'
-                      ? '工作台布局已切换为：所有对话保持一致。'
-                      : '工作台布局已切换为：每个对话单独记住。',
-                  ),
-                )
-                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-            });
-            wbScopeSeg.appendChild(sb);
-          }
-          wbScopeRow.append(wbScopeInfo, wbScopeSeg);
-          composerPrefCard.appendChild(wbScopeRow);
-
-          const compactNativePageHistory = state?.preferences.compactNativePageHistory !== false;
-          const nativeDisplayRow = el('div', 'wb-pref-row');
-          const nativeDisplayInfo = el('div', 'wb-pref-info');
-          nativeDisplayInfo.append(
-            el('div', 'wb-pref-title', `${currentPlatformShort} 原生页面显示`),
-            el(
-              'div',
-              'wb-muted',
-              compactNativePageHistory
-                ? '已开启精简折叠：自动把历史工具记录折叠成小标签，页面更清爽。'
-                : `已关闭折叠：保持 ${currentPlatformShort} 原始页面显示效果，不做折叠处理。`,
-            ),
-          );
-          const nativeDisplaySeg = el('div', 'wb-mode-seg');
-          for (const opt of [
-            { enabled: true, id: 'on', label: '精简折叠' },
-            { enabled: false, id: 'off', label: '保持原样' },
-          ] as const) {
-            const nb = el(
-              'button',
-              `wb-mode-btn ${compactNativePageHistory === opt.enabled ? 'active' : ''}`.trim(),
-              opt.label,
-            ) as HTMLButtonElement;
-            nb.type = 'button';
-            nb.dataset.testid = `wb-pref-native-compact-${opt.id}`;
-            nb.addEventListener('click', () => {
-              void controller
-                .updatePreferences({ compactNativePageHistory: opt.enabled })
-                .then(() =>
-                  showToast(
-                    opt.enabled
-                      ? `已开启 ${currentPlatformShort} 原生页面精简折叠。`
-                      : `已关闭折叠，恢复 ${currentPlatformShort} 原始页面显示效果。`,
-                  ),
-                )
-                .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-            });
-            nativeDisplaySeg.appendChild(nb);
-          }
-          nativeDisplayRow.append(nativeDisplayInfo, nativeDisplaySeg);
-          composerPrefCard.appendChild(nativeDisplayRow);
-          nextBodyTarget.appendChild(composerPrefCard);
-
-          // Agent Lessons & Protocol Discipline Rule Card
-          const lessonPrefCard = el('div', 'wb-fleet-card');
-          lessonPrefCard.dataset.testid = 'wb-lessons-settings-card';
-          lessonPrefCard.appendChild(el('strong', undefined, '自动记录排错经验'));
-
-          const lessonRuleEnabled =
-            state?.preferences.bootstrapIncludeLessonDisciplineRule !== false;
-          const globalLessonsPreloadEnabled =
-            state?.preferences.bootstrapIncludeGlobalLessons !== false;
-
-          const lessonRuleLabel = el('label', 'wb-subagent-row-title-wrap');
-          lessonRuleLabel.style.cursor = 'pointer';
-          const lessonRuleChk = document.createElement('input');
-          lessonRuleChk.type = 'checkbox';
-          lessonRuleChk.dataset.testid = 'wb-toggle-lesson-discipline';
-          lessonRuleChk.checked = lessonRuleEnabled;
-          lessonRuleChk.addEventListener('change', () => {
-            void controller
-              .updatePreferences({ bootstrapIncludeLessonDisciplineRule: lessonRuleChk.checked })
-              .then(() =>
-                showToast(
-                  lessonRuleChk.checked
-                    ? '已开启：排错后提醒 AI 记录经验（新对话生效）。'
-                    : '已关闭排错经验提醒。',
-                ),
-              )
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+          renderProgressSettingsInspectorPane(nextBodyTarget, {
+            followUpBehavior,
+            currentApprovalPolicy,
+            workbenchModeScope: state?.preferences.workbenchModeScope,
+            compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
+            currentPlatformShort,
+            activeSessionPlatform: cp?.platform ?? currentPlatform,
+            bootstrapIncludeLessonDisciplineRule:
+              state?.preferences.bootstrapIncludeLessonDisciplineRule !== false,
+            bootstrapIncludeGlobalLessons:
+              state?.preferences.bootstrapIncludeGlobalLessons !== false,
+            outFilter,
+            feedback,
+            compactionText,
+            updatePreferences: (patch) => controller.updatePreferences(patch),
+            updateOutputFilter: controller.updateOutputFilter
+              ? (patch) => controller.updateOutputFilter!(patch)
+              : undefined,
+            onSelectApprovalPolicy: (policy) => selectApprovalPolicy(policy),
+            onRequestCompact: () => {
+              draftText = '/compact';
+              void handleSubmitComposer();
+            },
+            canFailover: Boolean(controller.failoverPlatform),
+            onFailoverTo: (targetPlatform) => handleFailoverTo(targetPlatform),
+            openSetupPage: () => controller.openSetupPage(),
+            openActivityPage: () => controller.openActivityPage(),
+            showToast,
           });
-          lessonRuleLabel.append(
-            lessonRuleChk,
-            el(
-              'span',
-              undefined,
-              '解决报错后提醒 AI 记录经验（下次遇到同类问题自动避坑）',
-            ),
-          );
-          lessonPrefCard.appendChild(lessonRuleLabel);
-
-          const globalLessonsLabel = el('label', 'wb-subagent-row-title-wrap');
-          globalLessonsLabel.style.cursor = 'pointer';
-          const globalLessonsChk = document.createElement('input');
-          globalLessonsChk.type = 'checkbox';
-          globalLessonsChk.dataset.testid = 'wb-toggle-global-lessons';
-          globalLessonsChk.checked = globalLessonsPreloadEnabled;
-          globalLessonsChk.addEventListener('change', () => {
-            void controller
-              .updatePreferences({ bootstrapIncludeGlobalLessons: globalLessonsChk.checked })
-              .then(() =>
-                showToast(
-                  globalLessonsChk.checked
-                    ? '已开启：新对话自动带上个人经验库。'
-                    : '已关闭自动带上个人经验库。',
-                ),
-              )
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-          });
-          globalLessonsLabel.append(
-            globalLessonsChk,
-            el('span', undefined, '新对话自动带上个人经验库（~/.gcb/lessons/AGENTS.md）'),
-          );
-          lessonPrefCard.appendChild(globalLessonsLabel);
-
-          lessonPrefCard.appendChild(
-            el(
-              'div',
-              'wb-muted',
-              '开启后，即使你还没建过经验笔记，AI 也会在帮你修好棘手问题后主动建议记下来。',
-            ),
-          );
-          nextBodyTarget.appendChild(lessonPrefCard);
-
-          // V5 Output Compaction & RTK Governance Card
-          const filterCard = el('div', 'wb-fleet-card');
-          filterCard.dataset.testid = 'wb-output-filter-card';
-          filterCard.appendChild(el('strong', undefined, '自动精简冗长日志（省流量、防卡顿）'));
-
-          const builtinEnabled = outFilter?.enableBuiltinCompactor ?? true;
-          const rtkEnabled = outFilter?.enableRtk ?? true;
-          const rtkAvailable = outFilter?.rtk.available ?? false;
-
-          const builtinLabel = el('label', 'wb-subagent-row-title-wrap');
-          builtinLabel.style.cursor = 'pointer';
-          const builtinChk = document.createElement('input');
-          builtinChk.type = 'checkbox';
-          builtinChk.dataset.testid = 'wb-toggle-builtin-compactor';
-          builtinChk.checked = builtinEnabled;
-          builtinChk.disabled = !controller.updateOutputFilter;
-          builtinChk.addEventListener('change', () => {
-            void controller
-              .updateOutputFilter?.({ enableBuiltinCompactor: builtinChk.checked })
-              .then(() =>
-                showToast(
-                  builtinChk.checked ? '已开启日志自动精简。' : '已关闭日志自动精简。',
-                ),
-              )
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-          });
-          builtinLabel.append(
-            builtinChk,
-            el('span', undefined, '自动折叠刷屏日志（清理乱码和重复成功提示，完整日志仍保留在本地 .gcb/logs）'),
-          );
-          filterCard.appendChild(builtinLabel);
-
-          const rtkLabel = el('label', 'wb-subagent-row-title-wrap');
-          rtkLabel.style.cursor = 'pointer';
-          const rtkChk = document.createElement('input');
-          rtkChk.type = 'checkbox';
-          rtkChk.dataset.testid = 'wb-toggle-rtk';
-          rtkChk.checked = rtkEnabled;
-          rtkChk.disabled = !controller.updateOutputFilter;
-          rtkChk.addEventListener('change', () => {
-            void controller
-              .updateOutputFilter?.({ enableRtk: rtkChk.checked })
-              .then(() =>
-                showToast(rtkChk.checked ? '已开启本机 RTK 输出压缩。' : '已关闭本机 RTK 输出压缩。'),
-              )
-              .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
-          });
-          rtkLabel.append(rtkChk, el('span', undefined, '使用本机 RTK 工具进一步压缩命令输出（仅限安全的查看和测试命令）'));
-          filterCard.appendChild(rtkLabel);
-
-          filterCard.appendChild(
-            el(
-              'div',
-              'wb-muted',
-              rtkAvailable
-                ? `● 已检测到本机 RTK (${outFilter?.rtk.version || outFilter?.rtk.binaryPath || 'rtk'})`
-                : '○ 未安装本机 RTK（不用担心，内置日志精简已自动生效）',
-            ),
-          );
-          nextBodyTarget.appendChild(filterCard);
-
-          // Session Progress & Dual-Platform Hot-Standby Handoff Card
-          const handoffCard = el('div', 'wb-fleet-card');
-          handoffCard.appendChild(el('strong', undefined, '当前进度与切换平台'));
-          if (feedback) {
-            handoffCard.appendChild(el('div', 'wb-muted', feedback.activityLine));
-            handoffCard.appendChild(el('div', 'wb-muted', feedback.nextActionHint));
-          }
-
-          const handoffActions = el('div', 'wb-composer-left');
-          handoffActions.style.flexWrap = 'wrap';
-          const compactBtn = el('button', 'wb-btn wb-btn-primary', '整理当前进度，方便新开对话继续');
-          compactBtn.type = 'button';
-          compactBtn.addEventListener('click', () => {
-            draftText = '/compact';
-            void handleSubmitComposer();
-          });
-          handoffActions.appendChild(compactBtn);
-
-          if (controller.failoverPlatform) {
-            const curPlat = cp?.platform ?? currentPlatform ?? DEFAULT_WEB_MODEL_PLATFORM;
-            const altDesc = listPlatformDescriptors().find((d) => d.id !== curPlat) ?? null;
-            if (altDesc) {
-              const migrateBtn = el('button', 'wb-btn', `带着进度切换到 ${altDesc.displayName} →`);
-              migrateBtn.type = 'button';
-              migrateBtn.dataset.testid = 'wb-progress-failover-btn';
-              migrateBtn.addEventListener('click', () => {
-                void handleFailoverTo(altDesc.id);
-              });
-              handoffActions.appendChild(migrateBtn);
-            }
-          }
-
-          handoffCard.appendChild(handoffActions);
-          if (compactionText) {
-            handoffCard.appendChild(el('pre', 'wb-pre', compactionText));
-          }
-          nextBodyTarget.appendChild(handoffCard);
-
-          // System Setup & Activity Audit Console Card (moved out of left sidebar footer for a cleaner workbench)
-          const toolsCard = el('div', 'wb-fleet-card');
-          toolsCard.dataset.testid = 'wb-system-tools-card';
-          toolsCard.appendChild(el('strong', undefined, '更多设置与操作记录'));
-          toolsCard.appendChild(
-            el(
-              'div',
-              'wb-muted',
-              '打开完整设置页管理本地助手和代码文件夹，或查看历史操作与代码修改记录。',
-            ),
-          );
-          const toolsActions = el('div', 'wb-row');
-          const setupNavBtn = el('button', 'wb-btn', '完整设置');
-          setupNavBtn.type = 'button';
-          setupNavBtn.dataset.testid = 'wb-btn-open-setup';
-          setupNavBtn.addEventListener('click', () => void controller.openSetupPage());
-          const actNavBtn = el('button', 'wb-btn', '操作记录 ↗');
-          actNavBtn.type = 'button';
-          actNavBtn.dataset.testid = 'wb-btn-open-activity';
-          actNavBtn.addEventListener('click', () => void controller.openActivityPage());
-          toolsActions.append(setupNavBtn, actNavBtn);
-          toolsCard.appendChild(toolsActions);
-          nextBodyTarget.appendChild(toolsCard);
         }
 
         while (nextBodyTarget.firstChild) {
@@ -10439,31 +7089,7 @@ export function mountWorkbenchApp(
         closeQueueMoreMenu();
       }
     }
-    if (openSidebarMenu !== null) {
-      let anchor: HTMLButtonElement | null = null;
-      if (openSidebarMenu.kind === 'filter') {
-        anchor = root.querySelector<HTMLButtonElement>('[data-testid="wb-sidebar-filter-btn"]');
-      } else if (openSidebarMenu.kind === 'project') {
-        const pk = openSidebarMenu.projectKey;
-        anchor =
-          Array.from(
-            root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-sidebar-project-more"]'),
-          ).find((b) => b.dataset.projectKey === pk) ?? null;
-      } else {
-        const sk = openSidebarMenu.compositeKey;
-        anchor =
-          Array.from(
-            root.querySelectorAll<HTMLButtonElement>('[data-testid="wb-sidebar-item-more"]'),
-          ).find((b) => b.dataset.sessionKey === sk) ?? null;
-      }
-      if (anchor) {
-        if (shouldRebuildLeftPane || !sidebarMenuPopoverEl || !sidebarMenuPopoverEl.isConnected) {
-          renderSidebarMenuPopover(anchor);
-        }
-      } else {
-        closeSidebarMenu();
-      }
-    }
+    reanchorOpenSidebarMenu(sidebarStore, sidebarDeps, shouldRebuildLeftPane);
 
     activeStreamEl = stream;
     activeScrollBtnEl = scrollBtn;
@@ -10527,26 +7153,7 @@ export function mountWorkbenchApp(
       if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
     }
     if (persistedUi.rightTab) rightTab = persistedUi.rightTab;
-    if (persistedUi.collapsedProjects) collapsedProjects = new Set(persistedUi.collapsedProjects);
-    if (persistedUi.expandedMoreProjects) {
-      expandedMoreProjects = new Set(persistedUi.expandedMoreProjects);
-    }
-    if (persistedUi.pinnedProjects) pinnedProjects = new Set(persistedUi.pinnedProjects);
-    if (persistedUi.pinnedOverrides) pinnedOverrides = { ...persistedUi.pinnedOverrides };
-    if (persistedUi.unreadOverrides) unreadOverrides = { ...persistedUi.unreadOverrides };
-    if (persistedUi.archivedSessions) archivedSessions = new Set(persistedUi.archivedSessions);
-    if (persistedUi.customTitles) customTitles = { ...persistedUi.customTitles };
-    if (typeof persistedUi.showArchivedSessions === 'boolean') {
-      showArchivedSessions = persistedUi.showArchivedSessions;
-    }
-    if (persistedUi.sidebarOrganize) sidebarOrganize = persistedUi.sidebarOrganize;
-    if (persistedUi.sidebarSort) sidebarSort = persistedUi.sidebarSort;
-    if (persistedUi.projectOrder) projectOrder = [...persistedUi.projectOrder];
-    if (persistedUi.sessionOrder) sessionOrder = [...persistedUi.sessionOrder];
-    if (persistedUi.projectSections) projectSections = [...persistedUi.projectSections];
-    if (persistedUi.projectSectionMap) {
-      projectSectionMap = { ...persistedUi.projectSectionMap };
-    }
+    hydrateLeftSidebarStore(sidebarStore, persistedUi);
     if (typeof persistedUi.composerIntroPlaceholderUsed === 'boolean') {
       composerIntroPlaceholderUsed = persistedUi.composerIntroPlaceholderUsed;
     }
@@ -10573,44 +7180,9 @@ export function mountWorkbenchApp(
       const nextRaw = changes[WORKBENCH_UI_STATE_STORAGE_KEY]?.newValue;
       if (!nextRaw) return;
       const parsed = parsePersistedWorkbenchUiState(nextRaw);
-      let changed = false;
-      if (parsed.customTitles) {
-        const prevSig = JSON.stringify(customTitles);
-        const nextSig = JSON.stringify(parsed.customTitles);
-        if (prevSig !== nextSig) {
-          customTitles = { ...parsed.customTitles };
-          persistedUi = { ...persistedUi, customTitles: { ...customTitles } };
-          changed = true;
-        }
-      }
-      if (parsed.pinnedOverrides) {
-        const prevSig = JSON.stringify(pinnedOverrides);
-        const nextSig = JSON.stringify(parsed.pinnedOverrides);
-        if (prevSig !== nextSig) {
-          pinnedOverrides = { ...parsed.pinnedOverrides };
-          persistedUi = { ...persistedUi, pinnedOverrides: { ...pinnedOverrides } };
-          changed = true;
-        }
-      }
-      if (parsed.unreadOverrides) {
-        const prevSig = JSON.stringify(unreadOverrides);
-        const nextSig = JSON.stringify(parsed.unreadOverrides);
-        if (prevSig !== nextSig) {
-          unreadOverrides = { ...parsed.unreadOverrides };
-          persistedUi = { ...persistedUi, unreadOverrides: { ...unreadOverrides } };
-          changed = true;
-        }
-      }
-      if (parsed.archivedSessions) {
-        const prevArr = Array.from(archivedSessions).sort();
-        const nextArr = [...parsed.archivedSessions].sort();
-        if (JSON.stringify(prevArr) !== JSON.stringify(nextArr)) {
-          archivedSessions = new Set(parsed.archivedSessions);
-          persistedUi = { ...persistedUi, archivedSessions: [...parsed.archivedSessions] };
-          changed = true;
-        }
-      }
+      const { changed, persistedPatch } = syncLeftSidebarFromStorageChange(sidebarStore, parsed);
       if (changed) {
+        persistedUi = { ...persistedUi, ...persistedPatch };
         render();
       }
     };
