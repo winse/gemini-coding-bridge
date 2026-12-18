@@ -1,8 +1,8 @@
 # GCB Dock（`gcb-dock`）外部 Agent 协同与反向调度使用指南
 
-`gcb-dock` 将浏览器中已登录的 **Gemini 网页版（`gemini.google.com`）**、**Google AI Studio（`aistudio.google.com`）** 以及（在编译 `chatgpt` / `all` 扩展模式时）**ChatGPT 网页版（`chatgpt.com`）** 封装为标准的本地 MCP 子代理服务，供 **Antigravity、Cursor、Codex CLI、Claude Code** 等主力 IDE / CLI Agent 随时派发独立开发、补测、架构审查或联网调研任务。
+`gcb-dock` 是 Gemini Coding Bridge 最核心的跨生态能力：它将浏览器中已登录的 **Google AI Studio（`aistudio.google.com`）**、**Gemini 网页版（`gemini.google.com`）** 以及（在编译 `chatgpt` / `all` 扩展模式时）**ChatGPT 网页版（`chatgpt.com`）** 封装为标准的本地 MCP 多模型子代理算力池，供 **Cursor、Claude Code、Codex CLI、Antigravity** 等主力 IDE / CLI Agent 随时并发派发独立开发、补写单测、异构模型交叉审查（Second Opinion）或实时联网调研任务。
 
-相比纯 API 子代理或单平台脚本，`gcb-dock` 直接复用现有网页端会员/免费额度，具备**浏览器离线自动唤醒、多账号 Chrome 数据目录隔离、未授权目录按需弹窗加入、会话级路径强锁死、可选 Git Worktree 零冲突并发，以及工作台可视化旁观与人工一键接管**的完整工程闭环。
+与单平台官方客户端自带的本地目录功能（只能在自家界面手动发起对话、无法被外部 IDE 调遣）不同，`gcb-dock` 直接把网页端现有会员与免费实验额度变成你主力编码环境的后台 Worker——具备**严格按需唤醒浏览器（纯本地检索/编辑离线直跑）、多账号 Chrome 数据目录隔离、未授权目录原生弹窗加入、会话级路径强锁死、Git Worktree 零冲突并发，以及工作台可视化旁观与人工一键接管**的完整工程闭环。
 
 ## 1. 一分钟开箱接入（零前置负担）
 
@@ -31,7 +31,7 @@ gcb-setup install-agent codex --dry-run
 | **Claude Code** | `~/.claude.json` | `~/.agents/skills/gcb-dock/SKILL.md` |
 
 > **为什么不再需要“提前开着 Chrome”和“提前命令行 `authorize-dir`”？**
-> 1. **离线静默注册 + 调用按需拉起**：Chrome 未打开时，`gcb-host mcp-stdio` 会在本地直接完成 MCP `initialize` 与 `tools/list` 握手（不会在 IDE 启动时无故乱弹浏览器）；只有当宿主真正发起 `gcb_dispatch` 等工具调用且本地端口未在线时，才会自动拉起 Chrome 打开 Gemini / AI Studio 页面并等待扩展连接后无缝续跑。
+> 1. **离线静默直跑 + 仅 `gcb_dispatch` 按需唤醒浏览器**：Chrome 未打开时，`gcb-host mcp-stdio` 不仅在本地静默完成 MCP `initialize` 与 `tools/list` 握手，所有纯本地工作区检索/编辑工具（`project_info`、`list_files`、`search`、`read_files`、`edit_files`、`write_file`）与全局经验库工具（`lesson_search`、`lesson_record`）均由 Rust 原生直接离线执行（含跨进程文件锁与 `SnapshotStore` 回滚检查点），绝不在 IDE 启动或常规查改代码时乱弹浏览器；**唯有真正调用 `gcb_dispatch` 派发网页后台任务且本地守护未在线时**，才会按需拉起目标浏览器页面并无缝续跑。
 > 2. **未授权目录按需原生弹窗**：首次向某个新项目目录派活时，`gcb-host` 检测到该路径尚未授权，会自动弹出操作系统原生置顶确认框（展示调用方 Agent 名称与目录完整路径），点击 **确认 / 授权并加入** 即自动写入授权列表（默认开启子目录收窄派发）并直接继续执行当次任务。
 
 ## 2. 多账号与独立 Chrome 实例配置（`user-data-dir`）
@@ -132,7 +132,14 @@ gcb-setup install-agent all \
 用 gcb-dock 派发给 aistudio（mode: read_only）：全量审查 host/src/ 下的路径解析、软链接校验与子进程工作目录隔离逻辑，排查是否存在越界读写风险并输出审计报告。
 ```
 
-### 场景 4：基于 `conv_id` 原地多轮追问（`gcb_followup`）
+### 场景 4：异构模型交叉审查（Second Opinion，`target: "chatgpt"` 或 `"aistudio"`）
+在 Claude Code 或 Cursor 完成复杂重构后，把改动交给不同模型家族（需 `chatgpt` 或 `all` 编译模式扩展，或切至 `aistudio`）做独立盲审，打破单一模型思维盲区：
+
+```text
+用 gcb-dock 派发给 chatgpt（mode: read_only）：对当前仓库最近一次提交涉及的并发锁与超时回收改动做独立 Code Review，重点检查死锁、竞态与错误恢复路径，只列出高置信度缺陷。
+```
+
+### 场景 5：基于 `conv_id` 原地多轮追问（`gcb_followup`）
 首轮 `gcb_dispatch` 返回 `conv_id` 后，后台标签页会保持驻留（`parked`）；即使标签页被意外关闭，追问时也会自动按保存的会话 URL 重新打开恢复上下文：
 
 ```text
@@ -141,7 +148,12 @@ gcb-setup install-agent all \
 
 ## 4. MCP 工具接口速查
 
-`gcb-host mcp-stdio` 同时暴露 **4 个 V8 Dock 反向编排工具** 与 **6 个 V7 本地极速检索/编辑工具**。其中 Dock 编排工具参数如下：
+`gcb-host mcp-stdio` 共暴露 **12 个标准 MCP 工具**：
+- **4 个 Dock 网页后台编排工具**：`gcb_dispatch`、`gcb_followup`、`gcb_status`、`gcb_cancel`（仅 `gcb_dispatch` 在离线态下按需唤醒浏览器）；
+- **6 个本地极速索引与安全编辑工具（离线直跑）**：`project_info`、`list_files`、`search`、`read_files`、`edit_files`、`write_file`（内置跨进程文件锁与 `SnapshotStore` 回滚快照）；
+- **2 个跨项目全局经验库工具（离线直跑）**：`lesson_search`、`lesson_record`（读写 `~/.gcb/lessons/`）。
+
+其中核心 Dock 编排工具参数如下：
 
 ### 4.1 `gcb_dispatch` — 派发新任务
 

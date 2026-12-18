@@ -28,9 +28,9 @@
 
 ## ADR-05：Chrome Native Messaging + 有界自定义 JSON-RPC
 
-- **状态**：已采纳（2026-12-07）
-- **决策**：通过 Chrome `connectNative` 建立长连接，采用 32 位本机小端长度前缀 + UTF-8 JSON 帧通信，不监听任何本地或公网 TCP/HTTP 端口，无需自签证书或代理服务。
-- **边界约束**：双向单帧严格限制为 `256 KiB`，校验 UTF-8 合法性、JSON 嵌套深度（上限 32 层）与协议版本号 `v: 1`；`stdout` 专用于 RPC 帧输出，日志统一写入本地文件或 `stderr`。
+- **状态**：已采纳（2026-12-07；V7/v0.2.6 单帧上限扩展至 `768 KiB`，V8 按 ADR-13 新增受随机 Bearer Token 保护的 `127.0.0.1` 按需 Loopback `/mcp` 端点供外部 IDE 接入）
+- **决策**：扩展与本地 Host 之间始终通过 Chrome `connectNative` 建立长连接，采用 32 位本机小端长度前缀 + UTF-8 JSON 帧双向多路复用通信（`RpcResponse` + `HostCommandFrame`），不开任何公网端口，无需自签证书或第三方代理服务。
+- **边界约束**：双向单帧严格限制为 `768 KiB`（早期 v0.1 基线为 `256 KiB`），校验 UTF-8 合法性、JSON 嵌套深度（上限 32 层）与协议版本号 `v: 1`；`stdout` 专用于 RPC 帧输出，日志统一写入本地文件或 `stderr`。
 
 ## ADR-06：Windows 优先受控命令执行模型
 
@@ -88,3 +88,14 @@
   2. **编译期三模式按需构建与 Tree-Shaking**：通过 `extension/src/platform/build-config.ts`、`extension/wxt.config.ts` 与 `extension/scripts/build-flavor.mjs` 提供三种打包模式——`google`（Gemini + AI Studio，默认）、`chatgpt`（仅 ChatGPT）与 `all`（三平台全量）。Vite 编译期常量 `__GCB_ENABLE_GOOGLE__` / `__GCB_ENABLE_CHATGPT__` 与懒加载 `PlatformDomDriver` 配合，在编译期彻底裁剪未启用平台的代码与 `host_permissions`。
   3. **单入口内容脚本与专用 TS Adapter**：所有已编译平台共用单一内容脚本 `content-scripts/page.js` 与零依赖 `keepalive.js`，每个平台均由专属 TypeScript Adapter（`src/adapter/{gemini,aistudio,chatgpt}/`）实现完整状态机与 DOM 容错；后台 Service Worker 通过 `model-picker-labels.ts` 与 `dom-turn-classifier.ts` 彻底解耦 DOM 适配器与 Zod，三套产物解压体积均控制在 `1.50–1.60 MiB`（ZIP `444–469 KiB`）。
 - **影响**：既守住 ADR-02 最小权限与小包体红线，又保证每个受支持网页模型都拥有一等公民级别的稳定度与可维护性。
+
+## ADR-13：V8–V10 & v0.2.6+ 架构演进——`gcb-dock` 反向算力网关、跨项目全局经验库与安全/并发/工作台模块化加固
+
+- **状态**：已采纳并落地（2026-12-18，详见 `docs/DOCK_GUIDE.md`、`docs/plans/V8_EXTERNAL_AGENT_DOCK_AND_WORKSPACE_DISPATCH_PLAN.md` 与 `docs/plans/GLOBAL_AGENT_LESSONS_PLAN.md`）
+- **背景**：随着单平台官方应用陆续补齐基础的“前台对话连接本地目录”能力，纯单平台基础文件读写已不再是稀缺壁垒；真正的工程深水区在于**跨生态多模型协同（AI Studio + ChatGPT + Gemini）**、**让外部主力 IDE/CLI（Cursor / Claude Code / Codex / Antigravity）反向并发调度网页端算力**，以及长会话下的并发锁安全与大型工作台前端的可维护性。
+- **决策**：
+  1. **外部 Agent 反向调度（`gcb-dock`）与严格离线分流**：`gcb-host` 提供仅绑定 `127.0.0.1`、强制校验随机 Bearer Token 并受 64 并发信号量与 15s 读超时保护的 Loopback `/mcp` 服务，配合 `gcb-host mcp-stdio` 代理暴露 12 个工具。严格限定仅 `gcb_dispatch` 允许在离线态按需唤醒浏览器，而本地索引检索、文件编辑（含跨进程文件锁 `CrossProcessFileLock` 与 `SnapshotStore` 回滚检查点）及全局经验库工具均在 Rust 侧离线直跑，杜绝无故弹窗。支持父目录授权自动收窄至子项目作用域（`scoped_child`）、`.gcb-task/` 信箱协议与可选 `use_worktree: true` 零冲突并发。
+  2. **跨项目全局经验库（`~/.gcb/lessons/`）与两振熔断**：基于 `CommandFailureTracker` 在连续两次命令失败时注入经验检索/沉淀提醒，将高频环境陷阱（如特定系统工具链别名、测试并发上限）持久化在本地 `~/.gcb/lessons/`，跨项目、跨网页模型共享。
+  3. **本地安全加固与 Native 断连自愈**：本地状态与凭据启用宿主用户专属权限（Windows DACL / Unix `0700`・`0600`），后台作业采用有界环形缓冲区（`BoundedRingBuffer`）与 TTL 自动回收；扩展端 Native Messaging 支持端口闪断只读 RPC 自动重连重试与 `session.bind` 透明重放自愈。
+  4. **工作台四大子系统模块化拆分**：将 `entrypoints/workbench/ui.ts` 拆解为右侧上下文检视器（`src/workbench/inspector/`）、左侧项目会话树（`src/workbench/sidebar/`）、中栏审批与文件锁决策卡（`src/workbench/decision-cards/`）及顶栏/输入框浮动弹出层（`src/workbench/popovers/`）四个独立视图子系统，单体体积缩减超过 50% 并配套独立组件单测。
+- **影响**：确立了 GCB 区别于单平台官方本地目录的长期技术护城河——既是多模型统一本地编码工作台，又是主力 IDE 零 API 成本、高隔离度的后台算力底座。
