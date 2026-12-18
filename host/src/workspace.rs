@@ -496,9 +496,6 @@ fn restrict_file_permissions(path: &Path) {
     crate::filesystem::restrict_owner_only_file(path);
 }
 
-#[cfg(not(unix))]
-fn restrict_file_permissions(_path: &Path) {}
-
 #[cfg(windows)]
 mod windows_picker {
     use crate::error::{HostError, HostResult};

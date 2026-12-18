@@ -217,7 +217,7 @@ fn apply_windows_owner_only_dacl(path: &Path, is_dir: bool) -> bool {
         SetFileSecurityW(
             wide.as_ptr(),
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            &sd as *const _ as *const _,
+            &mut sd as *mut _ as *mut _,
         ) != 0
     }
 }
