@@ -120,7 +120,7 @@ export class NativeTransport {
         // Ignore
       }
     }
-    this.rejectAllPending('Native port closed by extension');
+    this.rejectAllPending('Native port closed by extension', false);
   }
 
   async request(
@@ -233,13 +233,13 @@ export class NativeTransport {
 
   private handlePortDisconnect(reason: string): void {
     this.port = null;
-    this.rejectAllPending(reason);
+    this.rejectAllPending(reason, true);
     for (const cb of this.disconnectListeners) {
       cb(reason);
     }
   }
 
-  private rejectAllPending(reason: string): void {
+  private rejectAllPending(reason: string, retryable: boolean): void {
     for (const [id, pending] of this.pending.entries()) {
       clearTimeout(pending.timer);
       this.pending.delete(id);
@@ -247,7 +247,7 @@ export class NativeTransport {
         new NativeRpcError({
           code: 'HOST_UNAVAILABLE',
           message: `Native Host disconnected while awaiting response: ${reason}`,
-          retryable: false,
+          retryable,
         }),
       );
     }

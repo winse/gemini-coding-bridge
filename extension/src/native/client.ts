@@ -1,10 +1,41 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
-import { PROTOCOL_VERSION, ToolName } from '../protocol/schemas';
+import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
 import type { TaskCheckpoint } from '../storage/indexeddb';
-import { HostCommandEnvelope, NativeTransport } from './transport';
+import { HostCommandEnvelope, NativeRpcError, NativeTransport } from './transport';
 
-/** Code points per `history.put` / `history.get` chunk (must stay below the 256 KiB frame cap). */
+/** Code points per `history.put` / `history.get` chunk (must stay below the 768 KiB frame cap). */
 export const HISTORY_CHUNK_CHARS = 32_000;
+
+export interface BindSessionParams {
+  sessionId: string;
+  parentSessionId?: string;
+  workspaceId: string;
+  mode: PermissionMode;
+  scopePaths?: string[];
+  agentAllowedCommands?: string[];
+  includeBootstrap?: boolean;
+}
+
+const IDEMPOTENT_READ_METHODS: ReadonlySet<string> = new Set([
+  'hello',
+  'health',
+  'output.get_config',
+  'workspace.list',
+  'setup.dock_status',
+  'projects.get',
+  'history.accounts',
+  'history.list',
+  'history.get',
+  'workspace.list_checkpoints',
+  'workspace.suggest_files',
+  'workspace.resolve_mentions',
+  'workspace.read_file_chunk',
+  'mcp.list_servers',
+  'mcp.import_candidates',
+  'lease.list',
+  'operation.status',
+  'logs.export',
+]);
 
 export type PermissionMode = 'ask' | 'edit' | 'agent';
 
@@ -427,7 +458,91 @@ export interface ToolClient {
 }
 
 export class NativeHostClient implements ToolClient {
-  constructor(private readonly transport: NativeTransport) {}
+  private readonly boundSessions = new Map<string, BindSessionParams>();
+  private readonly sessionsNeedingRebind = new Set<string>();
+  private readonly inFlightRebinds = new Map<string, Promise<void>>();
+
+  constructor(private readonly transport: NativeTransport) {
+    this.transport.onDisconnect(() => {
+      for (const sid of this.boundSessions.keys()) {
+        this.sessionsNeedingRebind.add(sid);
+      }
+    });
+  }
+
+  private async requestReadOnly(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 30_000,
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await this.transport.request(method, params, timeoutMs);
+    } catch (err) {
+      if (
+        err instanceof NativeRpcError &&
+        err.code === 'HOST_UNAVAILABLE' &&
+        err.retryable &&
+        IDEMPOTENT_READ_METHODS.has(method)
+      ) {
+        return await this.transport.request(method, params, timeoutMs);
+      }
+      throw err;
+    }
+  }
+
+  private async replaySessionBindOnce(sessionId: string): Promise<boolean> {
+    const saved = this.boundSessions.get(sessionId);
+    if (!saved) return false;
+    const existing = this.inFlightRebinds.get(sessionId);
+    if (existing) {
+      await existing;
+      return true;
+    }
+    const task = (async () => {
+      try {
+        await this.transport.request(
+          'session.bind',
+          { ...saved, includeBootstrap: false },
+          10_000,
+        );
+        this.sessionsNeedingRebind.delete(sessionId);
+      } finally {
+        this.inFlightRebinds.delete(sessionId);
+      }
+    })();
+    this.inFlightRebinds.set(sessionId, task);
+    await task;
+    return true;
+  }
+
+  private async requestSessionScoped(
+    sessionId: string,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    isIdempotentOnDisconnect = false,
+  ): Promise<Record<string, unknown>> {
+    if (this.sessionsNeedingRebind.has(sessionId)) {
+      await this.replaySessionBindOnce(sessionId);
+    }
+    try {
+      return await this.transport.request(method, params, timeoutMs);
+    } catch (err) {
+      if (err instanceof NativeRpcError && this.boundSessions.has(sessionId)) {
+        const isUnboundSession =
+          err.code === 'SESSION_MISMATCH' && /is not bound/i.test(err.message);
+        const isRetryableDisconnect =
+          isIdempotentOnDisconnect && err.code === 'HOST_UNAVAILABLE' && err.retryable;
+        if (isUnboundSession || isRetryableDisconnect) {
+          const rebound = await this.replaySessionBindOnce(sessionId);
+          if (rebound) {
+            return await this.transport.request(method, params, timeoutMs);
+          }
+        }
+      }
+      throw err;
+    }
+  }
 
   onDisconnect(cb: (reason: string) => void): () => void {
     return this.transport.onDisconnect(cb);
@@ -472,7 +587,7 @@ export class NativeHostClient implements ToolClient {
   }
 
   async hello(): Promise<HostHelloInfo> {
-    const res = (await this.transport.request(
+    const res = (await this.requestReadOnly(
       'hello',
       { protocolVersion: PROTOCOL_VERSION },
       10_000,
@@ -481,7 +596,7 @@ export class NativeHostClient implements ToolClient {
   }
 
   async health(): Promise<Record<string, unknown>> {
-    return this.transport.request('health', {}, 5_000);
+    return this.requestReadOnly('health', {}, 5_000);
   }
 
   async pickWorkspace(
@@ -510,7 +625,7 @@ export class NativeHostClient implements ToolClient {
   }
 
   async getDockAgentStatus(): Promise<DockAgentConfigSnapshot> {
-    return (await this.transport.request(
+    return (await this.requestReadOnly(
       'setup.dock_status',
       {},
       10_000,
@@ -532,13 +647,13 @@ export class NativeHostClient implements ToolClient {
   }
 
   async listWorkspaces(): Promise<WorkspaceSummary[]> {
-    const res = await this.transport.request('workspace.list', {}, 10_000);
+    const res = await this.requestReadOnly('workspace.list', {}, 10_000);
     return (res.workspaces as WorkspaceSummary[]) ?? [];
   }
 
   /** Reads host-persisted shared projects (cross-browser). `exists=false` when never written. */
   async getProjects(): Promise<{ exists: boolean; projects: unknown[] }> {
-    const res = await this.transport.request('projects.get', {}, 10_000);
+    const res = await this.requestReadOnly('projects.get', {}, 10_000);
     return {
       exists: res.exists === true,
       projects: Array.isArray(res.projects) ? (res.projects as unknown[]) : [],
@@ -551,7 +666,7 @@ export class NativeHostClient implements ToolClient {
 
   // ---------------------------------------------------------------------------------------------
   // Durable per-Google-account conversation history (host `accounts/<accountKey>/` database).
-  // Native Messaging frames are capped at 256 KiB, so documents travel in ordered chunks.
+  // Native Messaging frames are capped at 768 KiB, so documents travel in 32k-character chunks.
   // ---------------------------------------------------------------------------------------------
 
   async listHistoryAccounts(): Promise<
@@ -563,7 +678,7 @@ export class NativeHostClient implements ToolClient {
       latestUpdatedAtMs: number;
     }>
   > {
-    const res = await this.transport.request('history.accounts', {}, 10_000);
+    const res = await this.requestReadOnly('history.accounts', {}, 10_000);
     return Array.isArray(res.accounts)
       ? (res.accounts as Array<{
           accountKey: string;
@@ -594,7 +709,7 @@ export class NativeHostClient implements ToolClient {
     total: number;
     truncated: boolean;
   }> {
-    const res = await this.transport.request('history.list', { accountKey }, 15_000);
+    const res = await this.requestReadOnly('history.list', { accountKey }, 15_000);
     return {
       exists: res.exists === true,
       ...(typeof res.label === 'string' && res.label ? { label: res.label } : {}),
@@ -616,7 +731,7 @@ export class NativeHostClient implements ToolClient {
       let text = '';
       let changed = false;
       for (;;) {
-        const res = await this.transport.request(
+        const res = await this.requestReadOnly(
           'history.get',
           { accountKey, sessionId, offset },
           20_000,
@@ -677,16 +792,23 @@ export class NativeHostClient implements ToolClient {
     await this.transport.request('workspace.revoke', { workspaceId }, 10_000);
   }
 
-  async bindSession(params: {
-    sessionId: string;
-    parentSessionId?: string;
-    workspaceId: string;
-    mode: PermissionMode;
-    scopePaths?: string[];
-    agentAllowedCommands?: string[];
-    includeBootstrap?: boolean;
-  }): Promise<{ projectName: string; bootstrap?: WorkspaceBootstrapSnapshot }> {
-    const res = await this.transport.request('session.bind', params, 10_000);
+  async bindSession(
+    params: BindSessionParams,
+  ): Promise<{ projectName: string; bootstrap?: WorkspaceBootstrapSnapshot }> {
+    const res = await this.transport.request(
+      'session.bind',
+      params as unknown as Record<string, unknown>,
+      10_000,
+    );
+    this.boundSessions.set(params.sessionId, {
+      ...params,
+      ...(params.scopePaths ? { scopePaths: [...params.scopePaths] } : {}),
+      ...(params.agentAllowedCommands
+        ? { agentAllowedCommands: [...params.agentAllowedCommands] }
+        : {}),
+      includeBootstrap: false,
+    });
+    this.sessionsNeedingRebind.delete(params.sessionId);
     const bootstrap =
       res.bootstrap && typeof res.bootstrap === 'object'
         ? (res.bootstrap as WorkspaceBootstrapSnapshot)
@@ -698,11 +820,14 @@ export class NativeHostClient implements ToolClient {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.boundSessions.delete(sessionId);
+    this.sessionsNeedingRebind.delete(sessionId);
+    this.inFlightRebinds.delete(sessionId);
     await this.transport.request('session.close', { sessionId }, 10_000);
   }
 
   async listLeases(workspaceId: string): Promise<PathLeaseInfo[]> {
-    const res = await this.transport.request('lease.list', { workspaceId }, 10_000);
+    const res = await this.requestReadOnly('lease.list', { workspaceId }, 10_000);
     return Array.isArray(res.leases) ? (res.leases as PathLeaseInfo[]) : [];
   }
 
@@ -725,7 +850,13 @@ export class NativeHostClient implements ToolClient {
     name: ToolName;
     args: Record<string, unknown>;
   }): Promise<ToolPreviewInfo> {
-    const res = await this.transport.request('tool.preview', params, 20_000);
+    const res = await this.requestSessionScoped(
+      params.sessionId,
+      'tool.preview',
+      params,
+      20_000,
+      true,
+    );
     return res as unknown as ToolPreviewInfo;
   }
 
@@ -737,7 +868,13 @@ export class NativeHostClient implements ToolClient {
     args: Record<string, unknown>;
     decision: 'allow_once' | 'reject';
   }): Promise<{ approvalId: string; expiresAtMs: number }> {
-    const res = await this.transport.request('tool.approve', params, 15_000);
+    const res = await this.requestSessionScoped(
+      params.sessionId,
+      'tool.approve',
+      params,
+      15_000,
+      false,
+    );
     return res as unknown as { approvalId: string; expiresAtMs: number };
   }
 
@@ -749,7 +886,14 @@ export class NativeHostClient implements ToolClient {
     args: Record<string, unknown>;
     approvalId?: string;
   }): Promise<Record<string, unknown>> {
-    return this.transport.request('tool.call', params, 65_000);
+    const isReadOnlyTool = READ_ONLY_TOOLS.has(params.name);
+    return this.requestSessionScoped(
+      params.sessionId,
+      'tool.call',
+      params,
+      65_000,
+      isReadOnlyTool,
+    );
   }
 
   async pollJob(params: {
@@ -760,7 +904,7 @@ export class NativeHostClient implements ToolClient {
     stderrCursor: number;
     waitMs?: number;
   }): Promise<Record<string, unknown>> {
-    return this.transport.request('job.poll', params, 20_000);
+    return this.requestSessionScoped(params.sessionId, 'job.poll', params, 20_000, true);
   }
 
   async stopJob(params: {
@@ -768,16 +912,16 @@ export class NativeHostClient implements ToolClient {
     workspaceId: string;
     jobId: string;
   }): Promise<Record<string, unknown>> {
-    return this.transport.request('job.stop', params, 15_000);
+    return this.requestSessionScoped(params.sessionId, 'job.stop', params, 15_000, false);
   }
 
   async operationStatus(operationId: string): Promise<OperationStatusInfo> {
-    const res = await this.transport.request('operation.status', { operationId }, 10_000);
+    const res = await this.requestReadOnly('operation.status', { operationId }, 10_000);
     return res as unknown as OperationStatusInfo;
   }
 
   async exportLogs(sessionId?: string): Promise<SessionExportInfo> {
-    const res = await this.transport.request(
+    const res = await this.requestReadOnly(
       'logs.export',
       sessionId ? { sessionId } : {},
       15_000,
@@ -788,7 +932,7 @@ export class NativeHostClient implements ToolClient {
   async listCheckpoints(
     sessionId: string,
   ): Promise<Array<{ checkpointId: string; createdAtMs: number; files: Array<{ relPath: string }> }>> {
-    const res = (await this.transport.request('workspace.list_checkpoints', { sessionId })) as {
+    const res = (await this.requestReadOnly('workspace.list_checkpoints', { sessionId })) as {
       checkpoints?: Array<{ checkpointId: string; createdAtMs: number; files: Array<{ relPath: string }> }>;
     };
     return res.checkpoints ?? [];
@@ -897,7 +1041,7 @@ export class NativeHostClient implements ToolClient {
   }
 
   async listMcpImportCandidates(): Promise<McpImportCandidate[]> {
-    const res = (await this.transport.request('mcp.import_candidates', {}, 15_000)) as {
+    const res = (await this.requestReadOnly('mcp.import_candidates', {}, 15_000)) as {
       candidates?: McpImportCandidate[];
     };
     return res.candidates ?? [];
@@ -912,7 +1056,7 @@ export class NativeHostClient implements ToolClient {
   }
 
   async getOutputFilterConfig(): Promise<OutputFilterSnapshot> {
-    return (await this.transport.request('output.get_config', {}, 10_000)) as unknown as OutputFilterSnapshot;
+    return (await this.requestReadOnly('output.get_config', {}, 10_000)) as unknown as OutputFilterSnapshot;
   }
 
   async setOutputFilterConfig(patch: {
@@ -928,7 +1072,7 @@ export class NativeHostClient implements ToolClient {
     limit?: number;
     includeDirs?: boolean;
   }): Promise<WorkspaceSuggestFilesResult> {
-    return (await this.transport.request(
+    return (await this.requestReadOnly(
       'workspace.suggest_files',
       params,
       8_000,
@@ -941,7 +1085,7 @@ export class NativeHostClient implements ToolClient {
     maxFullFileBytes?: number;
     maxTotalInlineBytes?: number;
   }): Promise<WorkspaceResolveMentionsResult> {
-    return (await this.transport.request(
+    return (await this.requestReadOnly(
       'workspace.resolve_mentions',
       params,
       15_000,
@@ -954,7 +1098,7 @@ export class NativeHostClient implements ToolClient {
     offsetBytes: number;
     maxBytes?: number;
   }): Promise<WorkspaceFileChunkResult> {
-    return (await this.transport.request(
+    return (await this.requestReadOnly(
       'workspace.read_file_chunk',
       params,
       15_000,
