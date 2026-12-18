@@ -69,6 +69,8 @@ fn should_skip_generated_dir(rel: &Path) -> bool {
 }
 
 fn collect_git_active_paths(canonical_root: &Path) -> HashSet<String> {
+    const MAX_PORCELAIN_BYTES: usize = 512 * 1024;
+
     let mut active = HashSet::new();
     if !canonical_root.join(".git").exists() {
         return active;
@@ -83,30 +85,33 @@ fn collect_git_active_paths(canonical_root: &Path) -> HashSet<String> {
     else {
         return active;
     };
+
+    // Drain stdout concurrently on a helper thread so large dirty worktrees (>64 KiB porcelain output)
+    // never fill the OS anonymous pipe buffer and deadlock `child.try_wait()`.
+    let stdout_handle = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = stdout.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let remaining = MAX_PORCELAIN_BYTES.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = remaining.min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            buf
+        })
+    });
+
     let deadline = Instant::now() + Duration::from_millis(250);
+    let mut succeeded = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if status.success() {
-                    let mut out = String::new();
-                    if let Some(mut stdout) = child.stdout.take() {
-                        let _ = stdout.read_to_string(&mut out);
-                    }
-                    for line in out.lines() {
-                        if line.len() >= 4 {
-                            let raw_p = line[3..].trim();
-                            let target = raw_p
-                                .rsplit_once(" -> ")
-                                .map(|(_, rhs)| rhs)
-                                .unwrap_or(raw_p)
-                                .trim_matches('"')
-                                .replace('\\', "/");
-                            if !target.is_empty() {
-                                active.insert(target);
-                            }
-                        }
-                    }
-                }
+                succeeded = status.success();
                 break;
             }
             Ok(None) => {
@@ -119,7 +124,30 @@ fn collect_git_active_paths(canonical_root: &Path) -> HashSet<String> {
             }
             Err(_) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 break;
+            }
+        }
+    }
+
+    if let Some(reader) = stdout_handle {
+        if let Ok(raw_bytes) = reader.join() {
+            if succeeded {
+                let out = String::from_utf8_lossy(&raw_bytes);
+                for line in out.lines() {
+                    if line.len() >= 4 {
+                        let raw_p = line[3..].trim();
+                        let target = raw_p
+                            .rsplit_once(" -> ")
+                            .map(|(_, rhs)| rhs)
+                            .unwrap_or(raw_p)
+                            .trim_matches('"')
+                            .replace('\\', "/");
+                        if !target.is_empty() {
+                            active.insert(target);
+                        }
+                    }
+                }
             }
         }
     }

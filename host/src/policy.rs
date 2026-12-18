@@ -11,6 +11,10 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 pub const DEFAULT_APPROVAL_TTL_MS: u64 = 5 * 60 * 1000; // 5 minutes per SPEC 11.1
+/// Grace window after expiry before an approval record is garbage-collected, preserving clear
+/// "expired" / "already consumed" diagnostics for immediate retries while bounding memory.
+const APPROVAL_GC_GRACE_MS: u64 = 60 * 1000;
+const APPROVAL_GC_THRESHOLD: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -70,7 +74,7 @@ pub struct PolicyEngine {
     approvals: HashMap<String, ApprovalGrant>,
     /// Exact command signatures pre-approved for Agent mode in a bound session: session_id -> set of signatures
     agent_allowed_commands: HashMap<String, HashSet<String>>,
-    /// V8 Dock sessions opted into `autoApproveSafeEdits`: auto-approves risk-free commands, blocks/prompts risky ones.
+    /// V8 Dock sessions opted into `autoApproveSafeEdits`: auto-approves risk-free non-interpreter commands, prompts risky ones.
     dock_safe_command_sessions: HashSet<String>,
 }
 
@@ -108,6 +112,17 @@ impl PolicyEngine {
         self.approvals.retain(|_, g| g.session_id != session_id);
     }
 
+    pub fn prune_stale_approvals(&mut self, current_ms: u64) -> usize {
+        let before = self.approvals.len();
+        self.approvals
+            .retain(|_, g| current_ms <= g.expires_at_ms.saturating_add(APPROVAL_GC_GRACE_MS));
+        before.saturating_sub(self.approvals.len())
+    }
+
+    pub fn approval_count(&self) -> usize {
+        self.approvals.len()
+    }
+
     pub fn issue_approval(
         &mut self,
         workspace_id: &str,
@@ -118,6 +133,10 @@ impl PolicyEngine {
         expected_hashes: Vec<String>,
         ttl_ms: Option<u64>,
     ) -> ApprovalGrant {
+        let now = now_ms();
+        if self.approvals.len() >= APPROVAL_GC_THRESHOLD {
+            self.prune_stale_approvals(now);
+        }
         let approval_id = format!("apr-{}", &Uuid::new_v4().simple().to_string()[..16]);
         let args_digest = compute_json_digest(args);
         let grant = ApprovalGrant {
@@ -128,7 +147,7 @@ impl PolicyEngine {
             tool_name: tool_name.to_string(),
             args_digest,
             expected_hashes,
-            expires_at_ms: now_ms() + ttl_ms.unwrap_or(DEFAULT_APPROVAL_TTL_MS),
+            expires_at_ms: now + ttl_ms.unwrap_or(DEFAULT_APPROVAL_TTL_MS),
             consumed: false,
         };
         self.approvals.insert(approval_id, grant.clone());
@@ -216,7 +235,10 @@ impl PolicyEngine {
                 ),
                 PermissionMode::Agent => {
                     let risks = assess_command_risks(args);
-                    if risks.is_empty() && self.dock_safe_command_sessions.contains(session_id) {
+                    if risks.is_empty()
+                        && is_dock_safe_auto_approvable_command(args)
+                        && self.dock_safe_command_sessions.contains(session_id)
+                    {
                         return Ok(());
                     }
                     // Agent mode ONLY auto-allows exact pre-approved program+args signatures without high-risk flags.
@@ -326,6 +348,19 @@ fn canonicalize_json(value: &Value) -> Value {
     }
 }
 
+fn format_signature_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
 pub fn extract_exact_command_signature(args: &Value) -> Option<String> {
     if args.get("shell").is_some() || args.get("script").is_some() {
         return None;
@@ -334,11 +369,16 @@ pub fn extract_exact_command_signature(args: &Value) -> Option<String> {
     if program.is_empty() {
         return None;
     }
-    let argv: Vec<&str> = args
-        .get("args")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
-        .unwrap_or_default();
+    let argv: Vec<String> = if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item.as_str()?;
+            out.push(format_signature_arg(s));
+        }
+        out
+    } else {
+        Vec::new()
+    };
     if argv.is_empty() {
         Some(program.to_string())
     } else {
@@ -346,42 +386,239 @@ pub fn extract_exact_command_signature(args: &Value) -> Option<String> {
     }
 }
 
+fn normalize_executable_stem(raw_program: &str) -> String {
+    let trimmed = raw_program.trim().trim_matches('"');
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
+        if let Some(stripped) = leaf.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    leaf
+}
+
+/// Returns true only for structured `program` invocations targeting standard build/test/dev tools
+/// (rejecting arbitrary shell/script interpreters or LOLBins from Dock auto-approval).
+fn is_dock_safe_auto_approvable_command(args: &Value) -> bool {
+    if args.get("shell").is_some() || args.get("script").is_some() {
+        return false;
+    }
+    let Some(program) = args.get("program").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let stem = normalize_executable_stem(program);
+    if stem.is_empty() {
+        return false;
+    }
+    const DISALLOWED_INTERPRETERS_AND_LOLBINS: &[&str] = &[
+        "cmd",
+        "powershell",
+        "pwsh",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "wsl",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "cscript",
+        "wscript",
+        "certutil",
+        "bitsadmin",
+        "msiexec",
+    ];
+    if DISALLOWED_INTERPRETERS_AND_LOLBINS.contains(&stem.as_str()) {
+        return false;
+    }
+    true
+}
+
+fn find_git_subcommand<'a>(argv: &'a [String]) -> Option<(&'a str, &'a [String])> {
+    let mut i = 0;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if matches!(
+            tok,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((tok, &argv[i + 1..]));
+    }
+    None
+}
+
 pub fn assess_command_risks(args: &Value) -> Vec<String> {
     let mut risks = Vec::new();
+    let mut has_delete_risk = false;
+    let mut has_network_risk = false;
+    let mut has_install_risk = false;
+
     if let Some(shell) = args.get("shell").and_then(|v| v.as_str()) {
         risks.push(format!("使用脚本解释器 ({shell}) 执行任意脚本"));
     }
+
+    let raw_program = args.get("program").and_then(|v| v.as_str()).unwrap_or("");
+    let stem = normalize_executable_stem(raw_program);
+    let argv_lower: Vec<String> = args
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str())
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if matches!(
+        stem.as_str(),
+        "rm" | "del"
+            | "erase"
+            | "rmdir"
+            | "rd"
+            | "remove-item"
+            | "ri"
+            | "shred"
+            | "sdelete"
+            | "format"
+            | "cipher"
+    ) {
+        has_delete_risk = true;
+    }
+
+    if matches!(
+        stem.as_str(),
+        "curl"
+            | "wget"
+            | "invoke-webrequest"
+            | "iwr"
+            | "invoke-restmethod"
+            | "irm"
+            | "scp"
+            | "sftp"
+            | "ftp"
+            | "ssh"
+            | "nc"
+            | "ncat"
+            | "certutil"
+            | "bitsadmin"
+    ) {
+        has_network_risk = true;
+    }
+
+    if matches!(
+        stem.as_str(),
+        "cmd" | "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "wsl"
+    ) && args.get("shell").is_none()
+        && !raw_program.trim().is_empty()
+    {
+        risks.push(format!("直接调用脚本解释器 ({stem}) 执行命令"));
+    }
+
+    if stem == "git" {
+        if let Some((sub, rest)) = find_git_subcommand(&argv_lower) {
+            match sub {
+                "clean" => has_delete_risk = true,
+                "reset" if rest.iter().any(|a| a == "--hard") => has_delete_risk = true,
+                "checkout" if rest.iter().any(|a| a == "-f" || a == "--force") => {
+                    has_delete_risk = true;
+                }
+                "push" => has_network_risk = true,
+                _ => {}
+            }
+        }
+    }
+
+    if matches!(
+        stem.as_str(),
+        "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "cargo"
+    ) {
+        if argv_lower.iter().any(|a| a == "publish") {
+            has_network_risk = true;
+        }
+        if argv_lower
+            .iter()
+            .any(|a| matches!(a.as_str(), "install" | "i" | "add"))
+        {
+            has_install_risk = true;
+        }
+    }
+
     let combined = format!(
         "{} {} {}",
-        args.get("program").and_then(|v| v.as_str()).unwrap_or(""),
-        args.get("args")
-            .and_then(|v| v.as_array())
-            .map(|a| a
-                .iter()
-                .filter_map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(" "))
-            .unwrap_or_default(),
+        raw_program,
+        argv_lower.join(" "),
         args.get("script").and_then(|v| v.as_str()).unwrap_or("")
     )
     .to_lowercase();
 
-    if ["rm ", "rm\t", "del ", "erase ", "remove-item", "rmdir", "git clean", "git reset --hard"]
-        .iter()
-        .any(|kw| combined.contains(kw))
+    if [
+        "rm ",
+        "rm\t",
+        "rm.exe",
+        "del ",
+        "erase ",
+        "remove-item",
+        "rmdir",
+        "git clean",
+        "git reset --hard",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
     {
+        has_delete_risk = true;
+    }
+    if [
+        "curl ",
+        "curl.exe",
+        "wget ",
+        "wget.exe",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "iwr ",
+        "irm ",
+        "git push",
+        "npm publish",
+        "cargo publish",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+    {
+        has_network_risk = true;
+    }
+    if [
+        "npm install",
+        "npm i ",
+        "pnpm add",
+        "pnpm install",
+        "yarn add",
+        "pip install",
+        "cargo install",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
+    {
+        has_install_risk = true;
+    }
+
+    if has_delete_risk {
         risks.push("包含文件删除或不可逆重置操作".to_string());
     }
-    if ["curl ", "wget ", "invoke-webrequest", "invoke-restmethod", "git push", "npm publish", "cargo publish"]
-        .iter()
-        .any(|kw| combined.contains(kw))
-    {
+    if has_network_risk {
         risks.push("包含外部网络传输或代码发布操作".to_string());
     }
-    if ["npm install", "npm i ", "pnpm add", "yarn add", "pip install", "cargo install"]
-        .iter()
-        .any(|kw| combined.contains(kw))
-    {
+    if has_install_risk {
         risks.push("安装外部依赖包（可能触发安装钩子脚本）".to_string());
     }
     risks
@@ -390,7 +627,16 @@ pub fn assess_command_risks(args: &Value) -> Vec<String> {
 /// Hard sensitive file policy per SPEC 7.1 & 11.2 (cannot be bypassed by .gitignore/.gcbignore).
 pub fn is_sensitive_relative_path(rel_path: &Path) -> bool {
     let normalized = rel_path.to_string_lossy().replace('\\', "/").to_lowercase();
-    if normalized == ".git/config" || normalized.starts_with(".git/credentials") || normalized.contains("/.git/config") {
+    if normalized == ".git/config"
+        || normalized.starts_with(".git/credentials")
+        || normalized.contains("/.git/config")
+        || normalized == ".kube/config"
+        || normalized.ends_with("/.kube/config")
+        || normalized == ".docker/config.json"
+        || normalized.ends_with("/.docker/config.json")
+        || normalized.ends_with("/gh/hosts.yml")
+        || normalized == "gh/hosts.yml"
+    {
         return true;
     }
 
@@ -402,20 +648,29 @@ pub fn is_sensitive_relative_path(rel_path: &Path) -> bool {
 
     if file_name == ".env"
         || file_name.starts_with(".env.")
+        || file_name == ".envrc"
         || file_name == ".npmrc"
         || file_name == ".pypirc"
         || file_name == ".netrc"
+        || file_name == "kubeconfig"
         || file_name == "id_rsa"
         || file_name == "id_ed25519"
         || file_name == "id_ecdsa"
         || file_name == "credentials"
         || file_name == "credentials.json"
         || file_name == "client_secret.json"
+        || file_name == "terraform.tfvars"
+        || file_name.ends_with(".tfvars")
+        || file_name.ends_with(".tfstate")
+        || file_name.ends_with(".tfstate.backup")
         || file_name.ends_with(".pem")
         || file_name.ends_with(".key")
         || file_name.ends_with(".pfx")
         || file_name.ends_with(".p12")
+        || file_name.ends_with(".jks")
+        || file_name.ends_with(".keystore")
         || file_name.ends_with(".kdbx")
+        || file_name.ends_with(".ovpn")
     {
         return true;
     }

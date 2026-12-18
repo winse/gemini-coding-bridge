@@ -20,6 +20,8 @@ pub const SHELL_RETURN_BUDGET_BYTES: usize = 32 * 1024; // 32 KiB inline command
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 120_000; // 120s per SPEC 8.2
 pub const DEFAULT_UI_WAIT_THRESHOLD_MS: u64 = 25_000; // V6 P0.3: 25s default sync wait before background promotion
 pub const MAX_CONCURRENT_JOBS_PER_WORKSPACE: usize = 4; // V3 parallel subagents + background job cap
+pub const MAX_COMPLETED_JOBS_RETAINED: usize = 32; // Cap retained finished jobs to bound memory
+pub const COMPLETED_JOB_RETENTION_TTL: Duration = Duration::from_secs(15 * 60); // 15 min TTL for finished jobs
 
 const ALLOWED_ENV_KEYS: &[&str] = &[
     "PATH",
@@ -88,14 +90,28 @@ impl BoundedRingBuffer {
     }
 
     fn push_bytes(&mut self, chunk: &[u8]) {
-        for &b in chunk {
-            if self.buf.len() == self.max_bytes {
-                self.buf.pop_front();
-                self.base_offset += 1;
-            }
-            self.buf.push_back(b);
-            self.total_written += 1;
+        if chunk.is_empty() || self.max_bytes == 0 {
+            return;
         }
+        self.total_written += chunk.len();
+        if chunk.len() >= self.max_bytes {
+            let tail = &chunk[chunk.len() - self.max_bytes..];
+            self.buf.clear();
+            self.buf.extend(tail.iter().copied());
+            self.base_offset = self.total_written - self.max_bytes;
+            return;
+        }
+        let new_len = self.buf.len() + chunk.len();
+        if new_len > self.max_bytes {
+            let overflow = new_len - self.max_bytes;
+            self.buf.drain(..overflow);
+            self.base_offset += overflow;
+        }
+        self.buf.extend(chunk.iter().copied());
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.buf.shrink_to_fit();
     }
 
     fn read_from_cursor(&self, cursor: usize, max_len: usize) -> (Vec<u8>, usize, bool) {
@@ -224,6 +240,10 @@ pub fn parse_and_validate_command_with_policy(
         .unwrap_or(default_wait_ms)
         .clamp(100, 60_000);
 
+    let enforce_bg_timeout = args
+        .get("enforceBackgroundTimeout")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let timeout_ms = match timeout_policy {
         CommandTimeoutPolicy::UnlimitedBackground => None,
         CommandTimeoutPolicy::SyncOptionalUnlimitedBackground => {
@@ -231,10 +251,10 @@ pub fn parse_and_validate_command_with_policy(
                 None | Some(0) => None,
                 Some(raw) => {
                     let clamped = raw.max(500);
-                    // Only enforce an explicit timeout within the synchronous wait window.
-                    // Once a command runs past `waitMs` and promotes to a background job,
-                    // background jobs are never killed by a timeout.
-                    if clamped <= raw_wait_ms {
+                    // Default behavior: enforce explicit timeout within the synchronous `waitMs` window
+                    // so background-promoted long tasks are not unexpectedly killed unless the caller
+                    // explicitly opts into `enforceBackgroundTimeout: true`.
+                    if clamped <= raw_wait_ms || enforce_bg_timeout {
                         Some(clamped)
                     } else {
                         None
@@ -368,6 +388,57 @@ impl JobManager {
         })
     }
 
+    pub fn prune_completed_jobs(&self, ttl: Duration, max_completed: usize) -> usize {
+        let candidates: Vec<(String, ManagedJob)> = {
+            let guard = self.jobs.read().unwrap();
+            guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let now = Instant::now();
+        let mut completed: Vec<(String, Instant)> = Vec::new();
+        let mut expired_ids: Vec<String> = Vec::new();
+        for (id, job) in candidates {
+            if let Ok(st) = job.state.try_lock() {
+                if st.status != JobStatus::Running {
+                    let fin = st.finished_at.unwrap_or(st.started_at);
+                    if now.saturating_duration_since(fin) >= ttl {
+                        expired_ids.push(id);
+                    } else {
+                        completed.push((id, fin));
+                    }
+                }
+            }
+        }
+        if completed.len() > max_completed {
+            completed.sort_by_key(|(_, fin)| *fin);
+            let overflow = completed.len() - max_completed;
+            for (id, _) in completed.into_iter().take(overflow) {
+                expired_ids.push(id);
+            }
+        }
+        if expired_ids.is_empty() {
+            return 0;
+        }
+        let mut guard = self.jobs.write().unwrap();
+        let mut removed = 0usize;
+        for id in expired_ids {
+            if let Some(job) = guard.get(&id) {
+                let still_finished = job
+                    .state
+                    .try_lock()
+                    .map(|st| st.status != JobStatus::Running)
+                    .unwrap_or(false);
+                if still_finished && guard.remove(&id).is_some() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn job_count(&self) -> usize {
+        self.jobs.read().unwrap().len()
+    }
+
     pub async fn launch_job(
         &self,
         session_id: &str,
@@ -377,6 +448,8 @@ impl JobManager {
         wait_for_completion: bool,
         filter_opts: JobFilterOptions,
     ) -> HostResult<Value> {
+        self.prune_completed_jobs(COMPLETED_JOB_RETENTION_TTL, MAX_COMPLETED_JOBS_RETAINED);
+
         let existing_in_ws: Vec<ManagedJob> = {
             let guard = self.jobs.read().unwrap();
             guard
@@ -860,6 +933,8 @@ fn ensure_final_processed(job: &ManagedJob, st: &mut JobSharedState) -> Processe
     }
     let (raw_out, _) = st.stdout_ring.snapshot_all();
     let (raw_err, _) = st.stderr_ring.snapshot_all();
+    st.stdout_ring.shrink_to_fit();
+    st.stderr_ring.shrink_to_fit();
     let out_full = String::from_utf8_lossy(&raw_out);
     let err_full = String::from_utf8_lossy(&raw_err);
 

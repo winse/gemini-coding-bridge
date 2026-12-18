@@ -79,6 +79,18 @@ fn read_disk_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
 }
 
 impl WorkspaceRegistry {
+    fn lock_file_path(&self) -> PathBuf {
+        self.state_file.with_extension("json.lock")
+    }
+
+    fn acquire_state_lock(&self) -> Option<crate::filesystem::CrossProcessFileLock> {
+        crate::filesystem::CrossProcessFileLock::acquire(
+            &self.lock_file_path(),
+            std::time::Duration::from_secs(5),
+        )
+        .ok()
+    }
+
     pub fn load(data_dir: &Path) -> HostResult<Self> {
         fs::create_dir_all(data_dir)
             .map_err(|e| HostError::permission_denied(format!("Cannot create host data dir: {e}")))?;
@@ -170,6 +182,7 @@ impl WorkspaceRegistry {
         allow_send_to_gemini: bool,
         allow_subdirectory_dispatch: bool,
     ) -> HostResult<WorkspacePublicSummary> {
+        let _lock_guard = self.acquire_state_lock();
         let _ = self.reload_from_disk();
         let canonical = fs::canonicalize(selected_dir).map_err(|e| {
             HostError::invalid_path(format!("Selected directory does not exist or is inaccessible: {e}"))
@@ -378,6 +391,7 @@ impl WorkspaceRegistry {
         workspace_id: &str,
         allow_subdirectory_dispatch: Option<bool>,
     ) -> HostResult<WorkspacePublicSummary> {
+        let _lock_guard = self.acquire_state_lock();
         let _ = self.reload_from_disk();
         let rec = self.records.get_mut(workspace_id).ok_or_else(|| {
             HostError::permission_denied(format!("Unknown workspaceId '{workspace_id}'"))
@@ -399,6 +413,7 @@ impl WorkspaceRegistry {
     }
 
     pub fn revoke(&mut self, workspace_id: &str) -> HostResult<bool> {
+        let _lock_guard = self.acquire_state_lock();
         let _ = self.reload_from_disk();
         if let Some(rec) = self.records.get_mut(workspace_id) {
             rec.revoked = true;
@@ -473,19 +488,12 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[cfg(unix)]
 fn restrict_dir_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    crate::filesystem::restrict_owner_only_dir(path);
 }
 
-#[cfg(not(unix))]
-fn restrict_dir_permissions(_path: &Path) {}
-
-#[cfg(unix)]
 fn restrict_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    crate::filesystem::restrict_owner_only_file(path);
 }
 
 #[cfg(not(unix))]

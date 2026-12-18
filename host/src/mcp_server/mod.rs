@@ -13,16 +13,21 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use uuid::Uuid;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const DEFAULT_LOOPBACK_MCP_PORT: u16 = 17890;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 128;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT_LOOPBACK_CONNS: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 pub struct LoopbackClientContext {
@@ -200,6 +205,7 @@ impl LoopbackMcpManager {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let server_token = token.clone();
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_LOOPBACK_CONNS));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -209,9 +215,21 @@ impl LoopbackMcpManager {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
+                                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                    let mut rejected = stream;
+                                    let _ = write_http_response(
+                                        &mut rejected,
+                                        503,
+                                        "Service Unavailable",
+                                        "application/json",
+                                        br#"{"error":"Too many concurrent local MCP connections"}"#,
+                                    ).await;
+                                    continue;
+                                };
                                 let h = host.clone();
                                 let tok = server_token.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let _ = handle_connection(stream, h, tok).await;
                                 });
                             }
@@ -390,38 +408,66 @@ async fn write_http_response(
     stream.flush().await
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
-    host: HostServer,
-    expected_token: String,
-) -> std::io::Result<()> {
-    let mut reader = BufReader::new(&mut stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 {
-        return Ok(());
+enum ParsedHttpOutcome {
+    Eof,
+    BadRequest(&'static [u8]),
+    HeaderTooLarge,
+    PayloadTooLarge,
+    Request {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body_buf: Vec<u8>,
+    },
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<&mut TcpStream>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let read = reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if read == 0 {
+        return Ok(Some(String::new()));
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+async fn read_incoming_http_request(stream: &mut TcpStream) -> std::io::Result<ParsedHttpOutcome> {
+    let mut reader = BufReader::new(stream);
+    let Some(request_line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await? else {
+        return Ok(ParsedHttpOutcome::HeaderTooLarge);
+    };
+    if request_line.is_empty() {
+        return Ok(ParsedHttpOutcome::Eof);
     }
     let parts: Vec<&str> = request_line.trim_end().split_whitespace().collect();
     if parts.len() < 2 {
-        drop(reader);
-        return write_http_response(
-            &mut stream,
-            400,
-            "Bad Request",
-            "application/json",
+        return Ok(ParsedHttpOutcome::BadRequest(
             br#"{"error":"Malformed HTTP request line"}"#,
-        )
-        .await;
+        ));
     }
     let method = parts[0].to_string();
     let target = parts[1].to_string();
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut total_header_bytes = request_line.len();
     for _ in 0..MAX_HEADER_LINES {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
+        let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES).await? else {
+            return Ok(ParsedHttpOutcome::HeaderTooLarge);
+        };
+        if line.is_empty() {
             break;
+        }
+        total_header_bytes += line.len();
+        if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Ok(ParsedHttpOutcome::HeaderTooLarge);
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
@@ -437,22 +483,73 @@ async fn handle_connection(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     if content_length > MAX_HTTP_BODY_BYTES {
-        drop(reader);
-        return write_http_response(
-            &mut stream,
-            413,
-            "Payload Too Large",
-            "application/json",
-            br#"{"error":"Request body exceeds 4 MiB limit"}"#,
-        )
-        .await;
+        return Ok(ParsedHttpOutcome::PayloadTooLarge);
     }
 
     let mut body_buf = vec![0u8; content_length];
     if content_length > 0 {
         reader.read_exact(&mut body_buf).await?;
     }
-    drop(reader);
+    Ok(ParsedHttpOutcome::Request {
+        method,
+        target,
+        headers,
+        body_buf,
+    })
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    host: HostServer,
+    expected_token: String,
+) -> std::io::Result<()> {
+    let parsed = match tokio::time::timeout(HTTP_READ_TIMEOUT, read_incoming_http_request(&mut stream)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(io_err)) => return Err(io_err),
+        Err(_) => {
+            return write_http_response(
+                &mut stream,
+                408,
+                "Request Timeout",
+                "application/json",
+                br#"{"error":"HTTP request read timed out"}"#,
+            )
+            .await;
+        }
+    };
+
+    let (method, target, headers, body_buf) = match parsed {
+        ParsedHttpOutcome::Eof => return Ok(()),
+        ParsedHttpOutcome::BadRequest(msg) => {
+            return write_http_response(&mut stream, 400, "Bad Request", "application/json", msg).await;
+        }
+        ParsedHttpOutcome::HeaderTooLarge => {
+            return write_http_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "application/json",
+                br#"{"error":"HTTP request headers exceed limit"}"#,
+            )
+            .await;
+        }
+        ParsedHttpOutcome::PayloadTooLarge => {
+            return write_http_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                "application/json",
+                br#"{"error":"Request body exceeds 4 MiB limit"}"#,
+            )
+            .await;
+        }
+        ParsedHttpOutcome::Request {
+            method,
+            target,
+            headers,
+            body_buf,
+        } => (method, target, headers, body_buf),
+    };
 
     // 1. Strict Origin check (blocks DNS rebinding / cross-site browser requests)
     let origin = headers.get("origin").map(String::as_str);
@@ -663,8 +760,10 @@ pub fn exposed_mcp_tools() -> Value {
                     "folder": { "type": "string" },
                     "workspace_dir": { "type": "string" },
                     "path": { "type": "string" },
-                    "glob": { "type": "string" },
-                    "maxEntries": { "type": "integer" }
+                    "depth": { "type": "integer" },
+                    "limit": { "type": "integer" },
+                    "maxEntries": { "type": "integer" },
+                    "cursor": { "type": "string" }
                 }
             }
         },
@@ -677,46 +776,83 @@ pub fn exposed_mcp_tools() -> Value {
                     "folder": { "type": "string" },
                     "workspace_dir": { "type": "string" },
                     "query": { "type": "string" },
+                    "queries": { "type": "array", "items": { "type": "string" } },
+                    "mode": { "type": "string", "enum": ["literal", "regex", "name"] },
                     "isRegex": { "type": "boolean" },
+                    "caseSensitive": { "type": "boolean" },
                     "path": { "type": "string" },
                     "glob": { "type": "string" },
-                    "maxMatches": { "type": "integer" }
+                    "contextLines": { "type": "integer" },
+                    "limit": { "type": "integer" },
+                    "maxMatches": { "type": "integer" },
+                    "cursor": { "type": "string" }
                 },
                 "required": ["query"]
             }
         },
         {
             "name": "read_files",
-            "description": "Read files with line numbers, hashes, or structural outlineOnly mode.",
+            "description": "Read files with line numbers, hashes, or structural outlineOnly mode. Accepts either `files` (per-file ranges) or `paths` (string array).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
                     "workspace_dir": { "type": "string" },
+                    "files": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "startLine": { "type": "integer" },
+                                "endLine": { "type": "integer" },
+                                "outlineOnly": { "type": "boolean" }
+                            },
+                            "required": ["path"]
+                        }
+                    },
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "outlineOnly": { "type": "boolean" },
                     "startLine": { "type": "integer" },
                     "endLine": { "type": "integer" }
-                },
-                "required": ["paths"]
+                }
             }
         },
         {
             "name": "edit_files",
-            "description": "Atomic multi-file patch with indentation-adaptive matching and PathLeaseRegistry conflict guard.",
+            "description": "Atomic multi-file patch with indentation-adaptive matching, snapshot backup, and PathLeaseRegistry conflict guard.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "folder": { "type": "string" },
                     "workspace_dir": { "type": "string" },
-                    "edits": { "type": "array", "items": { "type": "object" } }
+                    "edits": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Workspace-relative target file path." },
+                                "oldText": { "type": "string", "description": "Exact or indentation-equivalent snippet to replace." },
+                                "newText": { "type": "string", "description": "Replacement snippet." },
+                                "expectedHash": { "type": "string", "description": "Optional sha256:<hex> from read_files to detect concurrent edits (required for pure line-range mode)." },
+                                "replaceAll": { "type": "boolean", "description": "Replace all matching occurrences in the file (default false)." },
+                                "occurrence": { "type": "integer", "description": "1-based occurrence index when oldText appears multiple times." },
+                                "startLine": { "type": "integer", "description": "Optional 1-based start line for line-range replacement (requires expectedHash)." },
+                                "endLine": { "type": "integer", "description": "Optional 1-based inclusive end line for line-range replacement." },
+                                "renameTo": { "type": "string", "description": "Optional workspace-relative destination path to rename/move the file." }
+                            },
+                            "required": ["path"]
+                        }
+                    }
                 },
                 "required": ["edits"]
             }
         },
         {
             "name": "write_file",
-            "description": "Atomic file write protected by PathLeaseRegistry write leases.",
+            "description": "Atomic file write protected by PathLeaseRegistry write leases and snapshot backup.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -724,7 +860,8 @@ pub fn exposed_mcp_tools() -> Value {
                     "workspace_dir": { "type": "string" },
                     "path": { "type": "string" },
                     "content": { "type": "string" },
-                    "overwrite": { "type": "boolean" }
+                    "expectedHash": { "type": "string", "description": "Optional sha256:<hex> of existing file for CAS overwrite." },
+                    "overwrite": { "type": "boolean", "description": "Allow overwriting an existing file when expectedHash is omitted." }
                 },
                 "required": ["path", "content"]
             }

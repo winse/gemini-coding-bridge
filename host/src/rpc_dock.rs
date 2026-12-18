@@ -198,29 +198,88 @@ impl HostServer {
                 .map_err(|e| HostError::unknown_outcome(format!("Blocking task panicked: {e}")))?
             }
             "edit_files" | "write_file" => {
-                let (prepared, _preview) = if tool_name == "edit_files" {
-                    prepare_edit_files(&root, args)?
-                } else {
-                    let (single, prev) = prepare_write_file(&root, args)?;
-                    (vec![single], prev)
-                };
-                let rel_paths: Vec<String> = prepared.iter().map(|e| e.relative_path.clone()).collect();
-                // Enforce mutual exclusion against active web Agent sessions holding file leases
-                self.inner.leases.lock().unwrap().check_can_acquire(
-                    workspace_id,
-                    "mcp-loopback",
-                    &rel_paths,
-                    None,
-                )?;
-                let committed = commit_prepared_edits(&root, &prepared).map_err(|(e, _)| e)?;
-                for p in &rel_paths {
-                    self.inner.search_index.record_access(&root, p, 2.0, true);
-                }
-                Ok(json!({
-                    "applied": true,
-                    "workspaceId": workspace_id,
-                    "files": committed
-                }))
+                let srv = self.clone();
+                let ws_id_owned = workspace_id.to_string();
+                let tool_owned = tool_name.to_string();
+                let args_owned = args.clone();
+                tokio::task::spawn_blocking(move || {
+                    let lock_path = srv
+                        .inner
+                        .data_dir
+                        .join("locks")
+                        .join(format!("{ws_id_owned}.edit.lock"));
+                    let _ws_edit_lock = crate::filesystem::CrossProcessFileLock::acquire(
+                        &lock_path,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .map_err(|e| {
+                        HostError::patch_conflict(format!(
+                            "Workspace '{ws_id_owned}' is currently locked by another active edit process: {e}"
+                        ))
+                    })?;
+
+                    let (prepared, _preview) = if tool_owned == "edit_files" {
+                        prepare_edit_files(&root, &args_owned)?
+                    } else {
+                        let (single, prev) = prepare_write_file(&root, &args_owned)?;
+                        (vec![single], prev)
+                    };
+                    let mut rel_paths: Vec<String> = Vec::with_capacity(prepared.len());
+                    for e in &prepared {
+                        if !rel_paths.contains(&e.relative_path) {
+                            rel_paths.push(e.relative_path.clone());
+                        }
+                        if let Some(ref dest) = e.rename_to {
+                            if !rel_paths.contains(dest) {
+                                rel_paths.push(dest.clone());
+                            }
+                        }
+                    }
+                    // Enforce mutual exclusion against active web Agent sessions holding file leases
+                    srv.inner.leases.lock().unwrap().check_can_acquire(
+                        &ws_id_owned,
+                        "mcp-loopback",
+                        &rel_paths,
+                        None,
+                    )?;
+                    let checkpoint_id = srv
+                        .inner
+                        .snapshots
+                        .capture_before_edit(
+                            "mcp-loopback",
+                            &ws_id_owned,
+                            &format!("loopback-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                            &root,
+                            &rel_paths,
+                        )
+                        .ok()
+                        .map(|cp| cp.checkpoint_id);
+                    let (committed, _) =
+                        commit_prepared_edits(&root, &prepared).map_err(|(e, _)| e)?;
+                    for pe in &prepared {
+                        if let Some(ref dest) = pe.rename_to {
+                            if dest != &pe.relative_path {
+                                srv.inner.search_index.remove_path(&root, &pe.relative_path);
+                            }
+                            srv.inner.search_index.record_access(&root, dest, 2.0, true);
+                        } else {
+                            srv.inner
+                                .search_index
+                                .record_access(&root, &pe.relative_path, 2.0, true);
+                        }
+                    }
+                    let mut out = json!({
+                        "applied": true,
+                        "workspaceId": ws_id_owned,
+                        "files": committed.get("files").cloned().unwrap_or(committed)
+                    });
+                    if let Some(cp_id) = checkpoint_id {
+                        out["checkpointId"] = Value::String(cp_id);
+                    }
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| HostError::unknown_outcome(format!("Blocking edit task panicked: {e}")))?
             }
             other => Err(HostError::tool_not_found(format!(
                 "Tool '{other}' is not exposed on loopback /mcp endpoint"

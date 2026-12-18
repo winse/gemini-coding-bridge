@@ -1,0 +1,20 @@
+# Enforce consistent LF line endings across platforms to prevent patch/hash drift
+* text=auto eol=lf
+
+# Windows batch, command, and PowerShell scripts require CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.dll binary
+*.exe binary

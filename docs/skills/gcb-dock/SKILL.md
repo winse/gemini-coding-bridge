@@ -8,7 +8,7 @@ description: Dispatch independent coding, testing, web-grounded research, or lon
 Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gcb_cancel`) to offload self-contained engineering or research tasks to a Chrome background tab running **Gemini Web**, **Google AI Studio**, or (when built with the `chatgpt` / `all` extension flavor) **ChatGPT Web** connected to **Gemini Coding Bridge (`gcb-host`)**.
 
 > **Zero Pre-Launch / Pre-Authorization Burden**:
-> - If Chrome or `gcb-host` is not open yet, `gcb-host mcp-stdio` automatically launches Chrome on `https://gemini.google.com/app` (or AI Studio, honoring `GCB_CHROME_USER_DATA_DIR` / `GCB_CHROME_PROFILE_DIRECTORY` for multi-account setups) and waits for the Loopback daemon to connect.
+> - If Chrome or `gcb-host` is not open yet, `gcb-host mcp-stdio` stays quiet during startup/handshakes and non-browser calls, and ONLY launches Chrome on demand when `gcb_dispatch` actually requests a background page on `https://gemini.google.com/app` / AI Studio / ChatGPT (honoring `GCB_CHROME_USER_DATA_DIR` / `GCB_CHROME_PROFILE_DIRECTORY` for multi-account setups) and waits for the Loopback daemon to connect.
 > - If `workspace_dir` has not been authorized yet, `gcb-host` automatically pops up a native OS confirmation dialog so the user can approve and add the project folder on the spot.
 
 > **Anti-Recursion Guard**: This skill MUST reside in `~/.agents/skills/gcb-dock/SKILL.md` (never in `~/.gemini/config/skills/`). If you are already running inside a GCB browser worker tab executing a `.gcb-task/<task_id>/brief.md` mailbox task, do **NOT** call `gcb_dispatch` recursively—execute the brief directly with your local GCB tools and finish `result.md` with `DONE`.

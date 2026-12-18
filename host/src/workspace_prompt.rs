@@ -18,6 +18,34 @@ fn prompt_disabled_by_env() -> bool {
         .unwrap_or(false)
 }
 
+/// Synchronous variant of [`prompt_authorize_workspace_on_demand`] for blocking callers
+/// such as offline `gcb-host mcp-stdio` local filesystem tool execution.
+pub fn prompt_authorize_workspace_on_demand_sync(
+    requested_dir: &Path,
+    caller_agent: Option<&str>,
+) -> HostResult<bool> {
+    if let Ok(decision) = env::var("GCB_TEST_AUTO_AUTHORIZE_DECISION") {
+        let norm = decision.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "allow" | "yes" | "1" | "true") {
+            return Ok(true);
+        }
+        if matches!(norm.as_str(), "deny" | "no" | "0" | "false" | "cancel") {
+            return Ok(false);
+        }
+    }
+
+    if prompt_disabled_by_env() {
+        return Ok(false);
+    }
+
+    let caller_label = caller_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("External Agent");
+    let _guard = AUTH_DIALOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    show_os_authorization_dialog(requested_dir, caller_label)
+}
+
 /// Prompts the desktop user interactively when an external Agent (or loopback `/mcp` caller)
 /// accesses a project directory that is not yet in `WorkspaceRegistry`.
 ///

@@ -451,7 +451,7 @@ mod win_gui {
                 if snap.dock_status.extension_connected { "是" } else { "否" }
             )
         } else {
-            "当前休眠（外部 Agent 调用时将自动唤醒 Chrome 打开 Gemini / AI Studio）".to_string()
+            "当前休眠（仅在实际发起后台页面任务 gcb_dispatch 时按需唤醒 Chrome）".to_string()
         };
         lines.push(format!("    Loopback 守护进程: {daemon_line}"));
         lines.push(format!(

@@ -490,6 +490,7 @@ pub fn execute_list_files_with_index(
         .clamp(1, 12) as usize;
     let limit = args
         .get("limit")
+        .or_else(|| args.get("maxEntries"))
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_LIST_LIMIT as u64)
         .clamp(1, MAX_LIST_LIMIT as u64) as usize;
@@ -690,7 +691,13 @@ pub fn execute_search_with_index(
     let is_multi_query = args.get("queries").is_some();
     let primary_query = queries[0].as_str();
 
-    let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("literal");
+    let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or_else(|| {
+        if args.get("isRegex").and_then(|v| v.as_bool()) == Some(true) {
+            "regex"
+        } else {
+            "literal"
+        }
+    });
     if !matches!(mode, "literal" | "regex" | "name") {
         return Err(HostError::invalid_args(
             "search 'mode' must be 'literal', 'regex', or 'name'",
@@ -710,6 +717,7 @@ pub fn execute_search_with_index(
 
     let limit = args
         .get("limit")
+        .or_else(|| args.get("maxMatches"))
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_SEARCH_LIMIT as u64)
         .clamp(1, MAX_SEARCH_LIMIT as u64) as usize;
@@ -1371,10 +1379,39 @@ enum PreparedReadEntry {
 }
 
 pub fn execute_read_files(canonical_root: &Path, args: &Value) -> HostResult<Value> {
-    let files_arr = args
-        .get("files")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| HostError::invalid_args("read_files requires 'files' array"))?;
+    let synthesized_files: Option<Vec<Value>> = if args.get("files").is_none() {
+        args.get("paths").and_then(|v| v.as_array()).map(|paths| {
+            let start_line = args.get("startLine").cloned();
+            let end_line = args.get("endLine").cloned();
+            let outline_only = args.get("outlineOnly").cloned();
+            paths
+                .iter()
+                .map(|p| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("path".to_string(), p.clone());
+                    if let Some(ref s) = start_line {
+                        obj.insert("startLine".to_string(), s.clone());
+                    }
+                    if let Some(ref e) = end_line {
+                        obj.insert("endLine".to_string(), e.clone());
+                    }
+                    if let Some(ref o) = outline_only {
+                        obj.insert("outlineOnly".to_string(), o.clone());
+                    }
+                    Value::Object(obj)
+                })
+                .collect()
+        })
+    } else {
+        None
+    };
+    let files_arr = if let Some(ref syn) = synthesized_files {
+        syn
+    } else {
+        args.get("files")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| HostError::invalid_args("read_files requires 'files' (or 'paths') array"))?
+    };
 
     if files_arr.is_empty() || files_arr.len() > MAX_READ_FILES_BATCH {
         return Err(HostError::invalid_args(format!(

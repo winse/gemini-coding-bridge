@@ -79,7 +79,7 @@ pub fn daemon_json_path_in(state_dir: &Path) -> PathBuf {
     state_dir.join("daemon.json")
 }
 
-/// Atomically writes `daemon.json` with restrictive owner-only permissions (`0600` on Unix).
+/// Atomically writes `daemon.json` with restrictive owner-only permissions (`0600` on Unix, owner SID DACL on Windows).
 /// Cleans up any stale record belonging to a dead PID before persisting.
 pub fn write_daemon_record(record: &DaemonRecord) -> io::Result<PathBuf> {
     let target = daemon_json_path()?;
@@ -110,20 +110,12 @@ pub fn write_daemon_record_at(target: &Path, record: &DaemonRecord) -> io::Resul
     tmp.write_all(&payload)?;
     let _ = tmp.as_file().sync_data();
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
-    }
+    crate::filesystem::restrict_owner_only_file(tmp.path());
 
     crate::filesystem::persist_temp_file_atomic(tmp, target)
         .map_err(|e| io::Error::new(e.error.kind(), e.error))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
-    }
+    crate::filesystem::restrict_owner_only_file(target);
 
     Ok(())
 }
@@ -210,11 +202,7 @@ fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
     if !dir.exists() {
         fs::create_dir_all(dir)?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
+    crate::filesystem::restrict_owner_only_dir(dir);
     Ok(())
 }
 

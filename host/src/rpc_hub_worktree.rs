@@ -399,6 +399,7 @@ impl HostServer {
     }
 
     pub(super) fn handle_projects_set(&self, params: &Value) -> HostResult<Value> {
+        use std::io::Write;
         let projects = params
             .get("projects")
             .filter(|v| v.is_array())
@@ -406,13 +407,27 @@ impl HostServer {
         let serialized = serde_json::to_string_pretty(projects)
             .map_err(|e| HostError::invalid_args(format!("serialize projects: {e}")))?;
         let path = self.projects_file();
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serialized).map_err(|e| {
+        let lock_path = path.with_extension("json.lock");
+        let _lock = crate::filesystem::CrossProcessFileLock::acquire(
+            &lock_path,
+            std::time::Duration::from_secs(5),
+        )
+        .ok();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+            HostError::invalid_args(format!("create temp projects file failed: {e}"))
+        })?;
+        tmp.write_all(serialized.as_bytes()).map_err(|e| {
             HostError::invalid_args(format!("write projects file failed: {e}"))
         })?;
-        fs::rename(&tmp, &path).map_err(|e| {
-            HostError::invalid_args(format!("commit projects file failed: {e}"))
+        let _ = tmp.as_file().sync_data();
+        crate::filesystem::persist_temp_file_atomic(tmp, &path).map_err(|e| {
+            HostError::invalid_args(format!("commit projects file failed: {}", e.error))
         })?;
+        crate::filesystem::restrict_owner_only_file(&path);
         Ok(json!({ "ok": true }))
     }
 

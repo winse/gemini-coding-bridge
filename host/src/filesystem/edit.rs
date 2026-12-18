@@ -701,22 +701,27 @@ pub fn prepare_write_file(
         .get("expectedHash")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
+    let allow_overwrite = args
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let resolved = resolve_workspace_path(canonical_root, raw_path, false, true, true)?;
     let exists = resolved.absolute.exists();
 
     let (has_bom, uses_crlf, old_norm, current_hash_opt, before_bytes_opt) = if exists {
         let loaded = load_existing_utf8_file(canonical_root, &resolved.absolute, &resolved.relative)?;
-        let Some(exp) = expected_hash else {
+        if let Some(exp) = expected_hash {
+            if loaded.hash != exp {
+                return Err(HostError::file_changed(format!(
+                    "File '{}' hash mismatch (expected {}, current {})",
+                    resolved.relative, exp, loaded.hash
+                )));
+            }
+        } else if !allow_overwrite {
             return Err(HostError::patch_conflict(format!(
                 "File '{}' already exists; provide 'expectedHash' to overwrite safely",
                 resolved.relative
-            )));
-        };
-        if loaded.hash != exp {
-            return Err(HostError::file_changed(format!(
-                "File '{}' hash mismatch (expected {}, current {})",
-                resolved.relative, exp, loaded.hash
             )));
         }
         (

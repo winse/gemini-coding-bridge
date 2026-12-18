@@ -213,15 +213,67 @@ impl HostServer {
             "workspace.update_options" => self.handle_workspace_update_options(params),
             "setup.dock_status" => self.handle_setup_dock_status(),
             "setup.install_agent" => self.handle_setup_install_agent(params),
-            "projects.get" => self.handle_projects_get(),
-            "projects.set" => self.handle_projects_set(params),
-            "history.put" => self.inner.history.put_chunk(params),
-            "history.get" => self.inner.history.get_chunk(params),
-            "history.list" => self.inner.history.list(params),
-            "history.delete" => self.inner.history.delete(params),
-            "history.accounts" => self.inner.history.list_accounts(),
-            "workspace.list_checkpoints" => self.handle_list_checkpoints(params),
-            "workspace.restore_checkpoint" => self.handle_restore_checkpoint(params),
+            "projects.get" => {
+                let srv = self.clone();
+                tokio::task::spawn_blocking(move || srv.handle_projects_get())
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("projects.get panicked: {e}")))?
+            }
+            "projects.set" => {
+                let srv = self.clone();
+                let p = params.clone();
+                tokio::task::spawn_blocking(move || srv.handle_projects_set(&p))
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("projects.set panicked: {e}")))?
+            }
+            "history.put" => {
+                let srv = self.clone();
+                let p = params.clone();
+                tokio::task::spawn_blocking(move || srv.inner.history.put_chunk(&p))
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("history.put panicked: {e}")))?
+            }
+            "history.get" => {
+                let srv = self.clone();
+                let p = params.clone();
+                tokio::task::spawn_blocking(move || srv.inner.history.get_chunk(&p))
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("history.get panicked: {e}")))?
+            }
+            "history.list" => {
+                let srv = self.clone();
+                let p = params.clone();
+                tokio::task::spawn_blocking(move || srv.inner.history.list(&p))
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("history.list panicked: {e}")))?
+            }
+            "history.delete" => {
+                let srv = self.clone();
+                let p = params.clone();
+                tokio::task::spawn_blocking(move || srv.inner.history.delete(&p))
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("history.delete panicked: {e}")))?
+            }
+            "history.accounts" => {
+                let srv = self.clone();
+                tokio::task::spawn_blocking(move || srv.inner.history.list_accounts())
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("history.accounts panicked: {e}")))?
+            }
+            "workspace.list_checkpoints" => {
+                let srv = self.clone();
+                let p = params.clone();
+                tokio::task::spawn_blocking(move || srv.handle_list_checkpoints(&p))
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("list_checkpoints panicked: {e}")))?
+            }
+            "workspace.restore_checkpoint" => {
+                let srv = self.clone();
+                let p = params.clone();
+                tokio::task::spawn_blocking(move || srv.handle_restore_checkpoint(&p))
+                    .await
+                    .map_err(|e| HostError::unknown_outcome(format!("restore_checkpoint panicked: {e}")))?
+            }
             "workspace.suggest_files" => self.handle_workspace_suggest_files(params).await,
             "workspace.resolve_mentions" => self.handle_workspace_resolve_mentions(params).await,
             "workspace.read_file_chunk" => self.handle_workspace_read_file_chunk(params).await,
