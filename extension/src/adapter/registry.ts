@@ -70,6 +70,8 @@ export interface PlatformSidebarDomSpec {
   readonly navRootSelector: string;
   readonly rowSelector: string;
   readonly headerTitleSelector: string;
+  readonly toggleButtonSelector?: string;
+  readonly collapsedDrawerSelector?: string;
   resolveFallbackRowKey?(item: HTMLElement): { conversationKey: string; route?: string } | null;
 }
 
@@ -199,6 +201,9 @@ function createGeminiDomDriver(): PlatformDomDriver {
       ].join(', '),
       headerTitleSelector:
         'header [data-test-id="conversation-title"], .conversation-title-container .conversation-title, top-bar-actions .conversation-title',
+      toggleButtonSelector:
+        'button[data-test-id="side-nav-menu-button"], button[aria-label*="Main menu" i], button[aria-label*="主菜单"]',
+      collapsedDrawerSelector: 'mat-drawer:not(.mat-drawer-opened), bard-sidenav[aria-hidden="true"]',
       resolveFallbackRowKey(item) {
         const dataId =
           item.getAttribute('data-conversation-id') ??
@@ -304,6 +309,9 @@ function createAIStudioDomDriver(): PlatformDomDriver {
         ', ',
       ),
       headerTitleSelector: 'ms-prompt-header .title, [data-test-id="prompt-title"]',
+      toggleButtonSelector:
+        'button[aria-label*="Toggle navigation" i], button[aria-label*="Main menu" i]',
+      collapsedDrawerSelector: 'mat-drawer:not(.mat-drawer-opened), ms-sidenav[aria-hidden="true"]',
     },
     modelPicker: {
       findTrigger: (doc, opts) => findGeminiOrAIStudioModelPickerTrigger(doc, 'aistudio', opts),
@@ -390,6 +398,8 @@ function createChatGptDomDriver(): PlatformDomDriver {
         'aside a[href*="/c/"]',
       ].join(', '),
       headerTitleSelector: 'header [data-testid="conversation-title"], header h1',
+      toggleButtonSelector:
+        'button[data-testid="open-sidebar-button"], button[aria-label*="Open sidebar" i], button[aria-label*="打开边栏"]',
     },
     modelPicker: {
       findTrigger: (doc, opts) => findChatGptModelPickerTrigger(doc, opts),

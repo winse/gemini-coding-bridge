@@ -104,7 +104,7 @@ export interface LeftSidebarControllerCallbacks {
     conversationKey: string;
     titleHint?: string;
     deleteNative?: boolean;
-  }): Promise<{ syncedNative: boolean } | void>;
+  }): Promise<{ syncedNative: boolean; reason?: string } | void>;
   nativeSidebarAction?(params: {
     platform: WebModelPlatform;
     conversationKey: string;

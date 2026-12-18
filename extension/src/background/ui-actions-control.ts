@@ -455,29 +455,60 @@ export async function handleConversationControlUiAction(
                 refreshToolbarBadge();
 
                 let syncedNative = false;
+                let reason: string | undefined;
+                let nativeTargetTabId: number | null = null;
                 if (msg.deleteNative) {
                   const target =
                     senderHostTab && senderHostTab.platform === msg.platform
                       ? senderHostTab
                       : await findExistingPlatformTab(msg.platform);
                   if (target) {
+                    nativeTargetTabId = target.tabId;
                     const actResp = await sendTopFrameContentCmd<{
                       ok: boolean;
                       syncedNative?: boolean;
+                      reason?: string;
                     }>(target.tabId, {
                       channel: 'gcb:content-cmd',
                       cmd: 'sidebarAction',
                       conversationKey: msg.conversationKey,
                       action: 'delete',
                       titleHint: msg.titleHint,
-                    }).catch(() => null);
+                    }).catch((err) => ({
+                      ok: false,
+                      syncedNative: false,
+                      reason: err instanceof Error ? err.message : String(err),
+                    }));
                     syncedNative = Boolean(actResp?.ok && actResp.syncedNative);
+                    reason = actResp?.reason;
                     env.invalidateSidebarCache?.(target.tabId);
+                  } else {
+                    reason = '当前未找到已打开的对应网页标签页';
                   }
                 }
                 const nextState = await stateFor();
                 await broadcastDashboardState();
-                sendResponse({ ok: true, syncedNative, state: nextState });
+                if (
+                  msg.deleteNative &&
+                  syncedNative &&
+                  nativeTargetTabId !== null &&
+                  nextState.sidebarConversations?.some(
+                    (c) =>
+                      c.platform === msg.platform && c.conversationKey === msg.conversationKey,
+                  )
+                ) {
+                  const tabIdToRefresh = nativeTargetTabId;
+                  setTimeout(() => {
+                    env.invalidateSidebarCache?.(tabIdToRefresh);
+                    void broadcastDashboardState().catch(() => undefined);
+                  }, 1500);
+                }
+                sendResponse({
+                  ok: true,
+                  syncedNative,
+                  ...(reason ? { reason } : {}),
+                  state: nextState,
+                });
                 return true;
               }
               case 'nativeSidebarAction': {
@@ -499,14 +530,25 @@ export async function handleConversationControlUiAction(
                     action: msg.sidebarAction,
                     titleHint: msg.titleHint,
                     newTitle: msg.newTitle,
-                  }).catch(() => null);
+                  }).catch((err) => ({
+                    ok: false,
+                    syncedNative: false,
+                    reason: err instanceof Error ? err.message : String(err),
+                  }));
                   syncedNative = Boolean(actResp?.ok && actResp.syncedNative);
                   reason = actResp?.reason;
                   env.invalidateSidebarCache?.(target.tabId);
+                } else {
+                  reason = '当前未找到已打开的对应网页标签页';
                 }
                 const nextState = await stateFor();
                 await broadcastDashboardState();
-                sendResponse({ ok: true, syncedNative, reason, state: nextState });
+                sendResponse({
+                  ok: true,
+                  syncedNative,
+                  ...(reason ? { reason } : {}),
+                  state: nextState,
+                });
                 return true;
               }
               case 'confirmSend': {

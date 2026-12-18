@@ -284,11 +284,24 @@ export function performDeleteSession(
         deleteNative,
       })
       .then((res) => {
-        deps.showToast(
-          deleteNative && res?.syncedNative
-            ? `已删除「${item.title}」（含原网页会话）。`
-            : `已移除「${item.title}」的本地记录。`,
-        );
+        if (deleteNative) {
+          if (res?.syncedNative) {
+            deps.showToast(
+              item.hasLocalCheckpoint
+                ? `已删除「${item.title}」（含原网页会话）。`
+                : `已在原网页删除「${item.title}」。`,
+            );
+          } else {
+            const detail = res?.reason ? `：${res.reason}` : '';
+            deps.showToast(
+              item.hasLocalCheckpoint
+                ? `已移除「${item.title}」的本地记录，但未同步删除原网页会话${detail}。`
+                : `未能在原网页删除「${item.title}」${detail}。`,
+            );
+          }
+        } else {
+          deps.showToast(`已移除「${item.title}」的本地记录。`);
+        }
       })
       .catch((err) => deps.showToast(err instanceof Error ? err.message : String(err)));
   } else if (deleteNative && deps.controller.nativeSidebarAction) {
@@ -299,7 +312,13 @@ export function performDeleteSession(
         action: 'delete',
         titleHint: item.title,
       })
-      .then(() => deps.showToast(`已请求删除「${item.title}」。`))
+      .then((res) =>
+        deps.showToast(
+          res?.syncedNative
+            ? `已在原网页删除「${item.title}」。`
+            : `未能在原网页删除「${item.title}」${res?.reason ? `：${res.reason}` : ''}。`,
+        ),
+      )
       .catch((err) => deps.showToast(err instanceof Error ? err.message : String(err)));
   } else {
     store.archivedSessions.add(item.compositeKey);

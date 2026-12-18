@@ -445,6 +445,7 @@ function bootstrapWorkbench(): void {
       const r = await sendScopedAction<{
         ok: boolean;
         syncedNative?: boolean;
+        reason?: string;
         state?: BridgeDashboardState;
       }>({
         channel: 'gcb:ui-action',
@@ -455,7 +456,10 @@ function bootstrapWorkbench(): void {
         deleteNative: params.deleteNative,
       });
       if (r.state) applyState(r.state);
-      return { syncedNative: Boolean(r.syncedNative) };
+      return {
+        syncedNative: Boolean(r.syncedNative),
+        ...(r.reason ? { reason: r.reason } : {}),
+      };
     },
     async nativeSidebarAction(params: {
       platform: WebModelPlatform;

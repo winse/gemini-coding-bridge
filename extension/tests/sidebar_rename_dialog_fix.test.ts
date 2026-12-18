@@ -597,6 +597,247 @@ describe('Native sidebar rename dialog automation & workbench inline rename fixe
     expect(document.querySelector('mat-dialog-container')).toBeNull();
   });
 
+  it('ignores the still-closing Angular Material menu .cdk-overlay-pane and clicks real message-dialog confirm-button for delete', async () => {
+    let menuDeleteClicks = 0;
+    let confirmClicks = 0;
+
+    setupGeminiSidebar({
+      conversationId: 'asyncdel555',
+      initialTitle: 'Gemini Coding Bridge v0.2.7',
+      onMenuOpen(overlay) {
+        // Real Gemini Web wraps the dropdown menu inside `.cdk-overlay-pane` with `data-test-id="delete-button"`.
+        overlay.innerHTML = `
+          <div id="cdk-overlay-0" class="cdk-overlay-pane">
+            <div class="mat-mdc-menu-panel" role="menu">
+              <button data-test-id="pin-button" role="menuitem"><mat-icon>keep</mat-icon><span>置顶</span></button>
+              <button data-test-id="rename-button" role="menuitem"><mat-icon>edit</mat-icon><span>重命名</span></button>
+              <button id="menu-delete" data-test-id="delete-button" role="menuitem">
+                <mat-icon>delete_outline</mat-icon>
+                <span class="mat-mdc-menu-item-text">删除</span>
+              </button>
+            </div>
+          </div>
+        `;
+        const menuPane = document.getElementById('cdk-overlay-0')!;
+        document.getElementById('menu-delete')!.addEventListener('click', () => {
+          menuDeleteClicks += 1;
+          if (menuDeleteClicks > 1) return;
+          // Simulate real Angular Material: menu overlay stays in DOM during async exit transition (45ms),
+          // while the real `<mat-dialog-container><message-dialog>` mounts in a NEW `.cdk-overlay-pane` at 55ms.
+          setTimeout(() => {
+            menuPane.remove();
+          }, 45);
+          setTimeout(() => {
+            const dlgPane = document.createElement('div');
+            dlgPane.id = 'cdk-overlay-1';
+            dlgPane.className = 'cdk-overlay-pane';
+            dlgPane.innerHTML = `
+              <mat-dialog-container role="dialog" aria-modal="true">
+                <message-dialog>
+                  <h2>删除对话？</h2>
+                  <div class="mat-mdc-dialog-actions">
+                    <button id="dlg-cancel" data-test-id="cancel-button" type="button">取消</button>
+                    <button id="dlg-confirm" data-test-id="confirm-button" type="button">删除</button>
+                  </div>
+                </message-dialog>
+              </mat-dialog-container>
+            `;
+            overlay.appendChild(dlgPane);
+            document.getElementById('dlg-confirm')!.addEventListener('click', () => {
+              confirmClicks += 1;
+              dlgPane.remove();
+              setTimeout(() => {
+                document.querySelector('.conversation-items-container')?.remove();
+              }, 60);
+            });
+          }, 55);
+        });
+      },
+    });
+
+    const res = await performNativeSidebarAction(
+      document,
+      'gemini',
+      'https://gemini.google.com/app/asyncdel555',
+      {
+        conversationKey: 'conv:asyncdel555',
+        action: 'delete',
+        titleHint: 'Gemini Coding Bridge v0.2.7',
+      },
+    );
+
+    expect(res).toEqual({ syncedNative: true });
+    expect(menuDeleteClicks).toBe(1);
+    expect(confirmClicks).toBe(1);
+    expect(document.querySelector('mat-dialog-container')).toBeNull();
+    expect(document.querySelector('[data-test-id="conversation"]')).toBeNull();
+  });
+
+  it('strips mat-icon ligature noise on button menu items without data-test-id and supports locale-agnostic delete confirm fallback', async () => {
+    let confirmed = false;
+
+    setupGeminiSidebar({
+      conversationId: 'ligature666',
+      initialTitle: 'Icon Ligature Chat',
+      onMenuOpen(overlay) {
+        overlay.innerHTML = `
+          <div class="cdk-overlay-pane">
+            <div class="mat-mdc-menu-panel" role="menu">
+              <button id="menu-delete-no-tid" class="mat-mdc-menu-item" role="menuitem">
+                <mat-icon>delete_outline</mat-icon>
+                <span class="mat-mdc-menu-item-text">删除</span>
+              </button>
+            </div>
+          </div>
+        `;
+        document.getElementById('menu-delete-no-tid')!.addEventListener('click', () => {
+          setTimeout(() => {
+            overlay.innerHTML = `
+              <div class="cdk-overlay-pane">
+                <mat-dialog-container role="dialog">
+                  <div class="mat-mdc-dialog-actions">
+                    <button id="cancel-jp" type="button" data-test-id="cancel-button">キャンセル</button>
+                    <button id="confirm-jp" type="button">削除する</button>
+                  </div>
+                </mat-dialog-container>
+              </div>
+            `;
+            document.getElementById('confirm-jp')!.addEventListener('click', () => {
+              confirmed = true;
+              overlay.innerHTML = '';
+              document.querySelector('.conversation-items-container')?.remove();
+            });
+          }, 30);
+        });
+      },
+    });
+
+    const res = await performNativeSidebarAction(
+      document,
+      'gemini',
+      'https://gemini.google.com/app/ligature666',
+      {
+        conversationKey: 'conv:ligature666',
+        action: 'delete',
+      },
+    );
+
+    expect(res).toEqual({ syncedNative: true });
+    expect(confirmed).toBe(true);
+    expect(document.querySelector('[data-test-id="conversation"]')).toBeNull();
+  });
+
+  it('temporarily expands a collapsed Gemini native sidebar to delete a conversation and collapses it back', async () => {
+    let sidebarOpen = false;
+    let confirmClicks = 0;
+
+    document.body.innerHTML = `
+      <header>
+        <button id="sidenav-toggle" data-test-id="side-nav-menu-button" aria-expanded="false">menu</button>
+      </header>
+      <bard-sidenav id="sidenav"></bard-sidenav>
+      <div class="cdk-overlay-container"></div>
+    `;
+    const toggleBtn = document.getElementById('sidenav-toggle') as HTMLButtonElement;
+    const sidenav = document.getElementById('sidenav')!;
+    const overlay = document.querySelector<HTMLElement>('.cdk-overlay-container')!;
+
+    toggleBtn.addEventListener('click', () => {
+      sidebarOpen = !sidebarOpen;
+      toggleBtn.setAttribute('aria-expanded', String(sidebarOpen));
+      if (sidebarOpen) {
+        sidenav.innerHTML = `
+          <div class="conversation-items-container">
+            <a data-test-id="conversation" href="/app/collapsed777">
+              <span class="conversation-title">Collapsed Row</span>
+            </a>
+            <div class="conversation-actions-container">
+              <button id="row-menu-btn" data-test-id="actions-menu-button" aria-haspopup="menu">more_vert</button>
+            </div>
+          </div>
+        `;
+        document.getElementById('row-menu-btn')!.addEventListener('click', () => {
+          overlay.innerHTML = `
+            <div class="cdk-overlay-pane">
+              <div class="mat-mdc-menu-panel" role="menu">
+                <button id="menu-delete" data-test-id="delete-button" role="menuitem">Delete</button>
+              </div>
+            </div>
+          `;
+          document.getElementById('menu-delete')!.addEventListener('click', () => {
+            setTimeout(() => {
+              overlay.innerHTML = `
+                <div class="cdk-overlay-pane">
+                  <mat-dialog-container role="dialog">
+                    <button data-test-id="cancel-button" type="button">Cancel</button>
+                    <button id="dlg-confirm" data-test-id="confirm-button" type="button">Delete</button>
+                  </mat-dialog-container>
+                </div>
+              `;
+              document.getElementById('dlg-confirm')!.addEventListener('click', () => {
+                confirmClicks += 1;
+                overlay.innerHTML = '';
+                sidenav.innerHTML = '';
+              });
+            }, 25);
+          });
+        });
+      } else {
+        sidenav.innerHTML = '';
+      }
+    });
+
+    const res = await performNativeSidebarAction(
+      document,
+      'gemini',
+      'https://gemini.google.com/app/collapsed777',
+      {
+        conversationKey: 'conv:collapsed777',
+        action: 'delete',
+      },
+    );
+
+    expect(res).toEqual({ syncedNative: true });
+    expect(confirmClicks).toBe(1);
+    expect(sidebarOpen).toBe(false);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('surfaces web-sync failure reason in toast when 同步删网页 fails to delete on host page', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const deleteSession = vi.fn(async () => ({
+      syncedNative: false,
+      reason: '未在左侧原生侧边栏找到该会话条目',
+    }));
+    const controller = makeController({ deleteSession });
+    const ui = mountWorkbenchApp(root, controller);
+    ui.updateState(makeDashboardState());
+
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="wb-sidebar-item-more"][data-session-key="gemini::conv:docs1234"]',
+      )!
+      .click();
+    document.querySelector<HTMLButtonElement>('[data-testid="wb-sidebar-menu-delete"]')!.click();
+    const syncNativeBtn = document.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-sidebar-confirm-delete-native"]',
+    )!;
+    expect(syncNativeBtn.textContent).toBe('同步删网页');
+    syncNativeBtn.click();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(deleteSession).toHaveBeenCalledWith({
+      platform: 'gemini',
+      conversationKey: 'conv:docs1234',
+      titleHint: 'docs目录整理一下',
+      deleteNative: true,
+    });
+    expect(root.textContent).toContain('未同步删除原网页会话');
+    expect(root.textContent).toContain('未在左侧原生侧边栏找到该会话条目');
+    root.remove();
+  });
+
   it('preserves active inline rename input during background state updates, guards IME Enter, and syncs customTitles across views', async () => {
     const storageListeners: Array<
       (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => void

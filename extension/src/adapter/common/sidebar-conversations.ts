@@ -28,7 +28,12 @@ const SIDEBAR_ICON_LIGATURE_NOISE = new Set([
   'chat_bubble',
   'chat_bubble_outline',
   'delete',
+  'delete_outline',
+  'delete_forever',
+  'trash',
   'edit',
+  'edit_note',
+  'drive_file_rename_outline',
   'share',
   'mark_chat_unread',
   'mark_chat_read',
@@ -36,6 +41,8 @@ const SIDEBAR_ICON_LIGATURE_NOISE = new Set([
   'folder',
   'chevron_right',
   'expand_more',
+  'close',
+  'check',
 ]);
 
 const GENERIC_DOC_TITLE_RE =
@@ -45,18 +52,24 @@ const ACTION_MENU_BUTTON_SELECTORS = [
   'button[data-test-id="actions-menu-button"]',
   'button.conversation-actions-menu-button',
   '.conversation-actions-container button',
+  'button[data-testid$="-options"]',
   'button[aria-haspopup="menu"]',
   'button[aria-label*="More options" i]',
   'button[aria-label*="Open menu" i]',
+  'button[aria-label*="conversation options" i]',
   'button[aria-label*="更多选项"]',
   'button[aria-label*="更多操作"]',
+  'button[aria-label*="对话选项"]',
 ].join(', ');
 
-const MENU_PANEL_SELECTORS = [
+const EXPLICIT_MENU_PANEL_SELECTORS = [
   '.cdk-overlay-container .mat-mdc-menu-panel',
   '.cdk-overlay-container [role="menu"]',
-  '.cdk-overlay-container .cdk-overlay-pane',
+  '[role="menu"]',
+  '[data-radix-menu-content]',
 ].join(', ');
+
+const FALLBACK_MENU_PANEL_SELECTORS = '.cdk-overlay-container .cdk-overlay-pane';
 
 const MENU_ITEM_SELECTORS = [
   'button.mat-mdc-menu-item',
@@ -67,12 +80,25 @@ const MENU_ITEM_SELECTORS = [
 ].join(', ');
 
 const ACTION_LABEL_PATTERNS: Record<NativeSidebarActionKind, RegExp> = {
-  pin: /^(?:(?:pin|unpin)\b|置顶|取消置顶|固定|取消固定)/i,
-  rename: /^(?:rename\b|重命名|改名)/i,
-  mark_unread: /^(?:mark as unread|mark unread|mark as read|mark read|标为未读|标记为未读|标为已读|标记为已读)/i,
-  share: /^(?:share conversation|share chat|share|分享对话|分享会话|分享)/i,
-  add_to_notebook: /^(?:add to notebook|添加到\s*notebook|添加到笔记本)/i,
-  delete: /^(?:delete\b|删除)/i,
+  pin: /^(?:(?:pin|unpin)\b|置顶|取消置顶|置頂|取消置頂|固定|取消固定)/i,
+  rename: /^(?:rename\b|重命名|改名|重新命名)/i,
+  mark_unread:
+    /^(?:mark as unread|mark unread|mark as read|mark read|标为未读|标记为未读|標為未讀|标为已读|标记为已读|標為已讀)/i,
+  share: /^(?:share conversation|share chat|share|分享对话|分享会话|分享對話|分享)/i,
+  add_to_notebook: /^(?:add to notebook|添加到\s*notebook|添加到笔记本|添加到筆記本)/i,
+  delete: /^(?:delete\b|remove\b|删除|刪除)/i,
+};
+
+const ACTION_TEST_ID_PATTERNS: Record<NativeSidebarActionKind, RegExp> = {
+  pin: /^(?:un)?pin(?:[-_](?:chat|conversation))?[-_]?(?:button|menu[-_]?item|option)?$/i,
+  rename:
+    /^(?:rename|edit[-_]?title)(?:[-_](?:chat|conversation|prompt))?[-_]?(?:button|menu[-_]?item|option)?$/i,
+  mark_unread:
+    /^mark[-_]?(?:as[-_]?)?(?:un)?read(?:[-_](?:chat|conversation))?[-_]?(?:button|menu[-_]?item|option)?$/i,
+  share: /^share(?:[-_](?:chat|conversation))?[-_]?(?:button|menu[-_]?item|option)?$/i,
+  add_to_notebook: /^add[-_]?to[-_]?notebook[-_]?(?:button|menu[-_]?item|option)?$/i,
+  delete:
+    /^(?:delete|remove)(?:[-_](?:chat|conversation|prompt))?[-_]?(?:button|menu[-_]?item|option)?$/i,
 };
 
 const STEALTH_STYLE_ID = 'gcb-stealth-sidebar-overlay-style';
@@ -106,13 +132,13 @@ function extractCleanTitle(el: Element): string {
     if (
       tag === 'mat-icon' ||
       tag === 'svg' ||
-      tag === 'button' ||
+      (elem !== target && tag === 'button') ||
       elem.getAttribute('aria-hidden') === 'true' ||
       elem.classList.contains('cdk-visually-hidden') ||
       elem.classList.contains('sr-only') ||
       elem.classList.contains('conversation-actions-container') ||
       elem.classList.contains('conversation-actions-menu-button') ||
-      elem.matches('[data-test-id="actions-menu-button"]')
+      (elem !== target && elem.matches('[data-test-id="actions-menu-button"]'))
     ) {
       return;
     }
@@ -173,21 +199,38 @@ function resolveItemKeyAndRoute(
 }
 
 const CONVERSATION_ITEM_UNIT_SELECTOR =
-  '[data-test-id="conversation"], conversation-list-item, ms-prompt-history-item';
+  '[data-test-id="conversation"], conversation-list-item, ms-prompt-history-item, a[data-sidebar-item="true"]';
 
 const DIALOG_ROOT_SELECTOR =
-  'mat-dialog-container, [role="dialog"], [role="alertdialog"], dialog[open]';
+  'mat-dialog-container, [role="dialog"], [role="alertdialog"], dialog[open], message-dialog';
+
+const NON_DIALOG_OVERLAY_SELECTOR = [
+  '[role="menu"]',
+  '.mat-mdc-menu-panel',
+  'mat-menu',
+  '[data-radix-menu-content]',
+  '[role="listbox"]',
+  '[role="tooltip"]',
+  '.mat-mdc-tooltip-panel',
+  '.mat-mdc-snack-bar-container',
+].join(', ');
+
+const MENU_ITEM_ROLE_SELECTOR =
+  '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+
+const MENU_CONTAINER_SELECTOR =
+  '[role="menu"], .mat-mdc-menu-panel, mat-menu, [data-radix-menu-content]';
 
 const DIALOG_INPUT_SELECTOR =
   'input[type="text"], input:not([type]), input[type="search"], textarea';
 
 const RENAME_CONFIRM_LABEL_RE =
-  /^(?:rename|save|save changes|confirm|ok|done|apply|update|重命名|保存|保存更改|确定|确认|完成)$/i;
+  /^(?:rename|save|save changes|confirm|ok|done|apply|update|重命名|重新命名|保存|保存更改|确定|確定|确认|確認|完成)$/i;
 
 const DELETE_CONFIRM_LABEL_RE =
-  /^(?:delete|confirm|confirm delete|remove|ok|删除|确认删除|确定|确认)$/i;
+  /^(?:delete(?:\s+(?:chat|conversation|prompt|permanently|forever))?|confirm(?:\s+delete)?|yes,?\s*delete|remove|ok|删除(?:此)?(?:对话|会话|聊天|提示)?|刪除(?:此)?(?:對話|會話|聊天|提示)?|确认删除|確認刪除|永久删除|永久刪除|确定|確定|确认|確認)$/i;
 
-const CANCEL_DIALOG_LABEL_RE = /^(?:cancel|close|dismiss|no|取消|关闭)$/i;
+const CANCEL_DIALOG_LABEL_RE = /^(?:cancel|close|dismiss|no|never\s*mind|取消|关闭|關閉)$/i;
 
 const activeStealthCountByDoc = new WeakMap<Document, number>();
 
@@ -511,33 +554,99 @@ function activateElement(doc: Document, el: HTMLElement): void {
   void doc;
 }
 
+function isElementHiddenByStyle(doc: Document, el: HTMLElement): boolean {
+  if (!el.isConnected) return true;
+  const view = doc.defaultView;
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== doc.body && cur !== doc.documentElement) {
+    if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') {
+      return true;
+    }
+    if (view && typeof view.getComputedStyle === 'function') {
+      try {
+        const style = view.getComputedStyle(cur);
+        if (
+          style.display === 'none' ||
+          style.visibility === 'hidden' ||
+          style.visibility === 'collapse'
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore detached node lookup errors
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 function findMenuItemForAction(
   doc: Document,
   action: NativeSidebarActionKind,
-): HTMLButtonElement | null {
+): HTMLElement | null {
   const re = ACTION_LABEL_PATTERNS[action];
-  const panels = Array.from(doc.querySelectorAll<HTMLElement>(MENU_PANEL_SELECTORS));
-  const scopes: ParentNode[] = panels.length > 0 ? panels : [doc];
+  const testIdRe = ACTION_TEST_ID_PATTERNS[action];
+  const explicitPanels = Array.from(
+    doc.querySelectorAll<HTMLElement>(EXPLICIT_MENU_PANEL_SELECTORS),
+  )
+    .filter((p) => !isInsideGcbUi(p) && !isElementHiddenByStyle(doc, p))
+    .reverse();
+  const fallbackPanels = Array.from(
+    doc.querySelectorAll<HTMLElement>(FALLBACK_MENU_PANEL_SELECTORS),
+  )
+    .filter(
+      (p) =>
+        !isInsideGcbUi(p) &&
+        !isElementHiddenByStyle(doc, p) &&
+        !p.matches(DIALOG_ROOT_SELECTOR) &&
+        !p.querySelector(DIALOG_ROOT_SELECTOR),
+    )
+    .reverse();
+  const scopes: ParentNode[] = [];
+  const seenScopes = new Set<ParentNode>();
+  for (const p of [...explicitPanels, ...fallbackPanels]) {
+    if (!seenScopes.has(p)) {
+      seenScopes.add(p);
+      scopes.push(p);
+    }
+  }
+  if (scopes.length === 0) {
+    scopes.push(doc);
+  }
+
+  let labelFallback: HTMLElement | null = null;
   for (const scope of scopes) {
-    const items = Array.from(scope.querySelectorAll<HTMLButtonElement>(MENU_ITEM_SELECTORS));
+    const items = Array.from(scope.querySelectorAll<HTMLElement>(MENU_ITEM_SELECTORS));
     for (const btn of items) {
       if (isInsideGcbUi(btn)) continue;
       if (isElementDisabled(btn)) continue;
-      const text = extractCleanTitle(btn);
-      if (text && re.test(text)) {
+      if (isElementHiddenByStyle(doc, btn)) continue;
+      if (btn.closest(DIALOG_ROOT_SELECTOR)) continue;
+      const testIds = collectElementTestIds(btn);
+      if (testIds.some((id) => testIdRe.test(id))) {
         return btn;
       }
-      const rawText = (btn.textContent ?? '').replace(/\s+/g, ' ').trim();
-      if (rawText && re.test(rawText)) {
-        return btn;
-      }
-      const aria = (btn.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
-      if (aria && re.test(aria)) {
-        return btn;
+      if (!labelFallback) {
+        const text = extractCleanTitle(btn);
+        if (text && re.test(text)) {
+          labelFallback = btn;
+          continue;
+        }
+        const rawText = (btn.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (rawText && re.test(rawText)) {
+          labelFallback = btn;
+          continue;
+        }
+        const aria = (btn.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
+        if (aria && re.test(aria)) {
+          labelFallback = btn;
+        }
       }
     }
+    if (labelFallback) return labelFallback;
   }
-  return null;
+  return labelFallback;
 }
 
 function findRowActionButton(row: MatchedSidebarRow): HTMLButtonElement | null {
@@ -621,13 +730,34 @@ function collectElementTestIds(el: HTMLElement): string[] {
   return out;
 }
 
-function collectDialogButtons(root: ParentNode): DialogButtonCandidate[] {
+function collectDialogButtons(
+  root: ParentNode,
+  opts: { excludeButtons?: ReadonlySet<HTMLElement> } = {},
+): DialogButtonCandidate[] {
   const results: DialogButtonCandidate[] = [];
   const seenEls = new Set<HTMLElement>();
+  const ownerDoc =
+    root instanceof Document ? root : (root as Node).ownerDocument ?? null;
 
   const addCandidate = (el: HTMLElement, host: HTMLElement) => {
     if (seenEls.has(el) || isInsideGcbUi(el) || isInsideGcbUi(host)) return;
+    if (opts.excludeButtons?.has(el) || opts.excludeButtons?.has(host)) return;
     if (el.hasAttribute('hidden') || host.hasAttribute('hidden')) return;
+    if (el.getAttribute('aria-hidden') === 'true' || host.getAttribute('aria-hidden') === 'true') {
+      return;
+    }
+    // Never mistake a dropdown menu item (e.g. closing mat-menu delete button) for a dialog button.
+    if (
+      el.matches(MENU_ITEM_ROLE_SELECTOR) ||
+      host.matches(MENU_ITEM_ROLE_SELECTOR) ||
+      Boolean(el.closest(MENU_CONTAINER_SELECTOR)) ||
+      Boolean(host.closest(MENU_CONTAINER_SELECTOR))
+    ) {
+      return;
+    }
+    if (ownerDoc && (isElementHiddenByStyle(ownerDoc, el) || isElementHiddenByStyle(ownerDoc, host))) {
+      return;
+    }
     seenEls.add(el);
     const labels = [...collectElementLabels(el)];
     if (host !== el) {
@@ -695,9 +825,13 @@ function isCancelButtonCandidate(cand: DialogButtonCandidate): boolean {
 function findDialogConfirmButton(
   dlgRoot: ParentNode,
   kind: 'rename' | 'delete',
-  opts: { includeDisabled?: boolean } = {},
+  opts: {
+    includeDisabled?: boolean;
+    excludeButtons?: ReadonlySet<HTMLElement>;
+    allowStructuralFallback?: boolean;
+  } = {},
 ): DialogButtonCandidate | null {
-  const all = collectDialogButtons(dlgRoot);
+  const all = collectDialogButtons(dlgRoot, { excludeButtons: opts.excludeButtons });
   const candidates = all.filter(
     (c) => !isCancelButtonCandidate(c) && (opts.includeDisabled || !c.isDisabled),
   );
@@ -706,7 +840,7 @@ function findDialogConfirmButton(
   const confirmTestIdRe =
     kind === 'rename'
       ? /^(?:save|confirm|rename|ok|submit|edit-title-confirm)[-_]?button$|(?:save|confirm|rename)[-_]?button$/i
-      : /^(?:delete|confirm|confirm-delete|delete-confirm|remove)[-_]?button$/i;
+      : /(?:^|[-_])(?:delete|confirm|confirm[-_]?delete|delete[-_]?confirm|remove)[-_]?button$/i;
   const byTestId = candidates.find((c) => c.testIds.some((id) => confirmTestIdRe.test(id)));
   if (byTestId) return byTestId;
 
@@ -717,7 +851,10 @@ function findDialogConfirmButton(
   if (kind === 'rename') {
     const bySubmit = candidates.find((c) => c.isSubmit);
     if (bySubmit) return bySubmit;
+  }
 
+  const allowStructural = opts.allowStructuralFallback ?? kind === 'rename';
+  if (allowStructural) {
     // Locale-agnostic structural fallback: if the dialog clearly has a Cancel button and
     // exactly one other action button inside the dialog actions area, treat it as Confirm.
     const hasCancel = all.some((c) => isCancelButtonCandidate(c));
@@ -728,13 +865,16 @@ function findDialogConfirmButton(
               'mat-dialog-actions, .mat-mdc-dialog-actions, .mdc-dialog__actions, footer',
             )
           : null;
-      const scoped = actionArea
-        ? collectDialogButtons(actionArea).filter(
-            (c) => !isCancelButtonCandidate(c) && (opts.includeDisabled || !c.isDisabled),
-          )
-        : candidates;
-      if (scoped.length === 1) {
-        return scoped[0] ?? null;
+      const scopedAll = (
+        actionArea
+          ? collectDialogButtons(actionArea, { excludeButtons: opts.excludeButtons })
+          : all
+      ).filter((c) => !isCancelButtonCandidate(c));
+      if (scopedAll.length === 1) {
+        const only = scopedAll[0];
+        if (only && (opts.includeDisabled || !only.isDisabled)) {
+          return only;
+        }
       }
     }
   }
@@ -785,21 +925,70 @@ function findDialogInputInScope(scope: ParentNode, depth = 0): HTMLInputElement 
   return null;
 }
 
-function findActiveDialogContainers(doc: Document): HTMLElement[] {
-  const containers = Array.from(
-    doc.querySelectorAll<HTMLElement>(`${DIALOG_ROOT_SELECTOR}, .cdk-overlay-pane`),
-  ).filter((el) => {
-    if (isInsideGcbUi(el)) return false;
-    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
-    if (el.classList.contains('cdk-overlay-pane') && el.childElementCount === 0) return false;
-    return true;
-  });
-  // Prefer the newest/topmost overlay container first
-  return containers.reverse();
+interface FindDialogOptions {
+  excludePanes?: ReadonlySet<HTMLElement>;
+  excludeDialogs?: ReadonlySet<HTMLElement>;
 }
 
-function findDialogInput(doc: Document): HTMLInputElement | HTMLTextAreaElement | null {
-  for (const container of findActiveDialogContainers(doc)) {
+function normalizeDialogRoot(el: HTMLElement): HTMLElement {
+  const outer = el.closest<HTMLElement>(
+    'mat-dialog-container, [role="dialog"], [role="alertdialog"], dialog[open]',
+  );
+  return outer && !isInsideGcbUi(outer) ? outer : el;
+}
+
+function findActiveDialogContainers(
+  doc: Document,
+  opts: FindDialogOptions = {},
+): HTMLElement[] {
+  const ordered: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
+
+  // 1. Prefer genuine dialog roots (newest/topmost first) over generic overlay panes.
+  const realDialogs = Array.from(doc.querySelectorAll<HTMLElement>(DIALOG_ROOT_SELECTOR)).reverse();
+  for (const raw of realDialogs) {
+    if (isInsideGcbUi(raw)) continue;
+    const el = normalizeDialogRoot(raw);
+    if (seen.has(el)) continue;
+    if (opts.excludeDialogs?.has(el) || opts.excludeDialogs?.has(raw)) continue;
+    if (isElementHiddenByStyle(doc, el)) continue;
+    if (el.matches(NON_DIALOG_OVERLAY_SELECTOR)) continue;
+    seen.add(el);
+    ordered.push(el);
+  }
+
+  // 2. Fallback to newly-mounted generic .cdk-overlay-pane wrappers that do NOT host menus/tooltips/snackbars.
+  const panes = Array.from(doc.querySelectorAll<HTMLElement>('.cdk-overlay-pane')).reverse();
+  for (const pane of panes) {
+    if (seen.has(pane) || isInsideGcbUi(pane)) continue;
+    if (opts.excludePanes?.has(pane)) continue;
+    if (pane.childElementCount === 0) continue;
+    if (isElementHiddenByStyle(doc, pane)) continue;
+    if (
+      pane.matches(NON_DIALOG_OVERLAY_SELECTOR) ||
+      Boolean(pane.querySelector(NON_DIALOG_OVERLAY_SELECTOR))
+    ) {
+      continue;
+    }
+    const innerDialog = pane.querySelector<HTMLElement>(DIALOG_ROOT_SELECTOR);
+    if (innerDialog) {
+      const normalized = normalizeDialogRoot(innerDialog);
+      if (seen.has(normalized) || opts.excludeDialogs?.has(normalized)) {
+        continue;
+      }
+    }
+    seen.add(pane);
+    ordered.push(pane);
+  }
+
+  return ordered;
+}
+
+function findDialogInput(
+  doc: Document,
+  opts: FindDialogOptions = {},
+): HTMLInputElement | HTMLTextAreaElement | null {
+  for (const container of findActiveDialogContainers(doc, opts)) {
     const input = findDialogInputInScope(container);
     if (input) return input;
   }
@@ -1001,8 +1190,80 @@ async function dismissDialog(
   return !isDialogStillOpen(doc, dlgRoot, inputEl);
 }
 
+function findTargetSidebarRow(
+  doc: Document,
+  platform: WebModelPlatform,
+  currentHref: string,
+  conversationKey: string,
+  titleHint?: string,
+): { rows: MatchedSidebarRow[]; targetRow: MatchedSidebarRow | null } {
+  const rows = collectSidebarRows(doc, platform, currentHref, 200);
+  let targetRow = rows.find((r) => r.info.conversationKey === conversationKey) ?? null;
+  if (!targetRow && titleHint) {
+    const normHint = titleHint.replace(/\s+/g, ' ').trim().toLowerCase();
+    const matches = rows.filter(
+      (r) => r.info.title.replace(/\s+/g, ' ').trim().toLowerCase() === normHint,
+    );
+    if (matches.length === 1) {
+      targetRow = matches[0] ?? null;
+    }
+  }
+  return { rows, targetRow };
+}
+
+function isTargetRowStillInSidebar(
+  doc: Document,
+  platform: WebModelPlatform,
+  currentHref: string,
+  targetRow: MatchedSidebarRow,
+): boolean {
+  const currentRows = collectSidebarRows(doc, platform, currentHref, 200);
+  return currentRows.some(
+    (r) =>
+      r.info.conversationKey === targetRow.info.conversationKey ||
+      (targetRow.itemEl.isConnected && r.itemEl === targetRow.itemEl),
+  );
+}
+
+function findCollapsedSidebarToggle(
+  doc: Document,
+  platform: WebModelPlatform,
+): HTMLElement | null {
+  const sidebarSpec = getPlatformDomDriver(platform).sidebar;
+  const selector = sidebarSpec.toggleButtonSelector;
+  if (!selector) return null;
+  const candidates = Array.from(doc.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => !isInsideGcbUi(el) && !isElementDisabled(el) && !isElementHiddenByStyle(doc, el),
+  );
+  if (candidates.length === 0) return null;
+  const explicit = candidates.find(
+    (el) =>
+      el.getAttribute('aria-expanded') === 'false' ||
+      el.matches('button[data-testid="open-sidebar-button"]'),
+  );
+  if (explicit) return explicit;
+  if (
+    sidebarSpec.collapsedDrawerSelector &&
+    doc.querySelector(sidebarSpec.collapsedDrawerSelector)
+  ) {
+    return candidates[0] ?? null;
+  }
+  return null;
+}
+
+function dispatchHoverEvents(el: HTMLElement): void {
+  if (typeof PointerEvent === 'function') {
+    el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    el.dispatchEvent(new PointerEvent('pointerenter', { bubbles: false, pointerType: 'mouse' }));
+  } else {
+    el.dispatchEvent(new MouseEvent('pointerenter', { bubbles: true }));
+  }
+  el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+  el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
+}
+
 /**
- * Triggers a native sidebar conversation `⋮` menu action on Gemini Web / AI Studio
+ * Triggers a native sidebar conversation `⋮` menu action on Gemini Web / AI Studio / ChatGPT
  * (Pin, Rename, Mark as unread, Share, Add to notebook, Delete).
  * Returns `{ syncedNative: false }` safely when the row or menu item is not currently rendered.
  */
@@ -1021,245 +1282,364 @@ export async function performNativeSidebarAction(
     return { syncedNative: false, reason: '新的会话标题不能为空' };
   }
 
-  const rows = collectSidebarRows(doc, platform, currentHref, 80);
-  let targetRow = rows.find((r) => r.info.conversationKey === params.conversationKey);
-  if (!targetRow && params.titleHint) {
-    const normHint = params.titleHint.replace(/\s+/g, ' ').trim().toLowerCase();
-    const matches = rows.filter(
-      (r) => r.info.title.replace(/\s+/g, ' ').trim().toLowerCase() === normHint,
-    );
-    if (matches.length === 1) {
-      targetRow = matches[0];
-    }
-  }
+  let expandedSidebarToggle: HTMLElement | null = null;
+  let { rows, targetRow } = findTargetSidebarRow(
+    doc,
+    platform,
+    currentHref,
+    params.conversationKey,
+    params.titleHint,
+  );
 
-  if (!targetRow) {
-    return { syncedNative: false, reason: '未在左侧原生侧边栏找到该会话条目' };
-  }
-
-  // Reveal hover-only `⋮` menu button
-  for (const evName of ['pointerenter', 'mouseenter', 'mouseover'] as const) {
-    targetRow.containerEl.dispatchEvent(new MouseEvent(evName, { bubbles: true }));
-    targetRow.itemEl.dispatchEvent(new MouseEvent(evName, { bubbles: true }));
-  }
-  await waitMs(40);
-
-  const menuBtn = findRowActionButton(targetRow);
-  if (!menuBtn) {
-    return { syncedNative: false, reason: '未找到该会话的原生操作菜单按钮' };
-  }
-
-  const interactiveDialog = params.action === 'share' || params.action === 'add_to_notebook';
-
-  return withStealthOverlay(doc, !interactiveDialog, async () => {
-    activateElement(doc, menuBtn);
-
-    let actionBtn: HTMLButtonElement | null = null;
-    const deadline = Date.now() + 650;
-    while (Date.now() < deadline) {
-      actionBtn = findMenuItemForAction(doc, params.action);
-      if (actionBtn) break;
-      await waitMs(35);
-    }
-
-    if (!actionBtn) {
-      dismissOverlayMenu(doc);
-      return { syncedNative: false, reason: '原生菜单中未找到对应操作项' };
-    }
-
-    activateElement(doc, actionBtn);
-
-    if (params.action === 'rename') {
-      const nextName = params.newTitle!.trim();
-      const dlgDeadline = Date.now() + 1200;
-      let inputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
-      while (Date.now() < dlgDeadline) {
-        inputEl = findDialogInput(doc);
-        if (inputEl) break;
-        await waitMs(35);
-      }
-      if (!inputEl) {
-        dismissOverlayMenu(doc);
-        return { syncedNative: false, reason: '未检测到原生重命名输入框' };
-      }
-
-      const dialogInput = inputEl;
-      const dlgRoot = resolveDialogRoot(doc, dialogInput);
-      let initialValue = dialogInput.value.replace(/\s+/g, ' ').trim();
-
-      applyDialogInputValue(doc, dialogInput, nextName);
-
-      // Wait for Angular/Material reactive validation to enable the confirm button
-      // (checking both `disabled` and `aria-disabled="true"` / `.mat-mdc-button-disabled`).
-      const enableStart = Date.now();
-      const enableDeadline = enableStart + 1200;
-      let confirmBtn: DialogButtonCandidate | null = null;
-      let nudgedInput = false;
-
-      while (Date.now() < enableDeadline) {
-        if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) {
-          break;
-        }
-        if (dialogInput.value !== nextName) {
-          const observedVal = dialogInput.value.replace(/\s+/g, ' ').trim();
-          if (!initialValue && observedVal && observedVal !== nextName) {
-            initialValue = observedVal;
-          }
-          applyDialogInputValue(doc, dialogInput, nextName);
-        }
-
-        confirmBtn = findDialogConfirmButton(dlgRoot, 'rename');
-        if (confirmBtn) break;
-
-        const anyConfirmBtn = findDialogConfirmButton(dlgRoot, 'rename', { includeDisabled: true });
-        const elapsed = Date.now() - enableStart;
-
-        // If Gemini already holds this exact title, its Rename button remains disabled forever.
-        if (anyConfirmBtn && initialValue && initialValue === nextName && elapsed >= 140) {
-          await dismissDialog(doc, dlgRoot, dialogInput);
-          return { syncedNative: true };
-        }
-
-        // If there is no confirm button in the dialog DOM at all, fall back to Enter/form submit.
-        if (!anyConfirmBtn && elapsed >= 250) {
-          break;
-        }
-
-        // Nudge form dirty/validation state once if button stays disabled past initial frames.
-        if (anyConfirmBtn && !nudgedInput && elapsed >= 220) {
-          nudgedInput = true;
-          applyDialogInputValue(doc, dialogInput, nextName, { tryExecCommand: true });
-          dialogInput.dispatchEvent(
-            new KeyboardEvent('keyup', { key: 'Unidentified', bubbles: true, composed: true }),
-          );
-        }
-
-        await waitMs(35);
-      }
-
-      if (isDialogStillOpen(doc, dlgRoot, dialogInput)) {
-        if (confirmBtn) {
-          activateElement(doc, confirmBtn.el);
-        } else {
-          submitInputByEnter(dialogInput);
-        }
-
-        // Verify the dialog actually closes; retry click and Enter/form submit if Angular ignored an early click.
-        const closeStart = Date.now();
-        const closeDeadline = closeStart + 1200;
-        let retry1Done = false;
-        let retry2Done = false;
-        let retry3Done = false;
-
-        while (Date.now() < closeDeadline) {
-          if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) break;
-          await waitMs(40);
-          if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) break;
-
-          const elapsed = Date.now() - closeStart;
-          if (!retry1Done && elapsed >= 280) {
-            retry1Done = true;
-            if (dialogInput.value !== nextName) {
-              applyDialogInputValue(doc, dialogInput, nextName);
-            }
-            const retryBtn = findDialogConfirmButton(dlgRoot, 'rename');
-            if (retryBtn) {
-              activateElement(doc, retryBtn.el);
-            }
-          } else if (!retry2Done && elapsed >= 560) {
-            retry2Done = true;
-            const currentConfirm = findDialogConfirmButton(dlgRoot, 'rename');
-            submitInputByEnter(dialogInput, currentConfirm?.el);
-          } else if (!retry3Done && elapsed >= 840) {
-            retry3Done = true;
-            const retryBtn = findDialogConfirmButton(dlgRoot, 'rename');
-            if (retryBtn) {
-              activateElement(doc, retryBtn.el);
-            }
-          }
-        }
-      }
-
-      if (isDialogStillOpen(doc, dlgRoot, dialogInput)) {
-        // Safety net: never leave an orphaned Rename modal stuck open on the host page.
-        await dismissDialog(doc, dlgRoot, dialogInput);
-        return { syncedNative: false, reason: '原生重命名对话框未能自动提交，已自动关闭' };
-      }
-
-      // Give Gemini's sidebar a short beat to optimistically reflect the new title before background re-reads it.
-      const reflectDeadline = Date.now() + 220;
-      const normalizedTarget = nextName.replace(/\s+/g, ' ').trim().toLowerCase();
-      while (Date.now() < reflectDeadline) {
-        const refreshed = collectSidebarRows(doc, platform, currentHref, 80);
-        const updated = refreshed.find((r) => r.info.conversationKey === params.conversationKey);
-        if (
-          updated &&
-          updated.info.title.replace(/\s+/g, ' ').trim().toLowerCase() === normalizedTarget
-        ) {
-          break;
-        }
+  // If the native sidebar is currently collapsed (unmounted or hidden), temporarily expand it
+  // so the row & its `⋮` action button can be interacted with, then collapse it back in `finally`.
+  if (
+    (!targetRow && rows.length === 0) ||
+    (targetRow && isElementHiddenByStyle(doc, targetRow.itemEl))
+  ) {
+    const toggleBtn = findCollapsedSidebarToggle(doc, platform);
+    if (toggleBtn) {
+      activateElement(doc, toggleBtn);
+      expandedSidebarToggle = toggleBtn;
+      const expandDeadline = Date.now() + 500;
+      while (Date.now() < expandDeadline) {
         await waitMs(40);
+        const next = findTargetSidebarRow(
+          doc,
+          platform,
+          currentHref,
+          params.conversationKey,
+          params.titleHint,
+        );
+        rows = next.rows;
+        targetRow = next.targetRow;
+        if (targetRow && !isElementHiddenByStyle(doc, targetRow.itemEl)) {
+          break;
+        }
       }
+    }
+  }
 
-      return { syncedNative: true };
+  try {
+    if (!targetRow) {
+      return { syncedNative: false, reason: '未在左侧原生侧边栏找到该会话条目' };
     }
 
-    if (params.action === 'delete') {
-      const dlgDeadline = Date.now() + 1200;
-      let dlg: HTMLElement | null = null;
-      let confirmBtn: DialogButtonCandidate | null = null;
-      while (Date.now() < dlgDeadline) {
-        for (const container of findActiveDialogContainers(doc)) {
-          const matched = findDialogConfirmButton(container, 'delete');
-          if (matched) {
-            dlg = container;
-            confirmBtn = matched;
+    // Reveal hover-only `⋮` menu button and poll briefly for async hover mount
+    dispatchHoverEvents(targetRow.containerEl);
+    if (targetRow.itemEl !== targetRow.containerEl) {
+      dispatchHoverEvents(targetRow.itemEl);
+    }
+    await waitMs(40);
+
+    let menuBtn = findRowActionButton(targetRow);
+    if (!menuBtn) {
+      const hoverDeadline = Date.now() + 240;
+      while (Date.now() < hoverDeadline) {
+        dispatchHoverEvents(targetRow.containerEl);
+        if (targetRow.itemEl !== targetRow.containerEl) {
+          dispatchHoverEvents(targetRow.itemEl);
+        }
+        await waitMs(35);
+        menuBtn = findRowActionButton(targetRow);
+        if (menuBtn) break;
+      }
+    }
+    if (!menuBtn) {
+      return { syncedNative: false, reason: '未找到该会话的原生操作菜单按钮' };
+    }
+
+    const interactiveDialog = params.action === 'share' || params.action === 'add_to_notebook';
+    const resolvedTargetRow = targetRow;
+    const resolvedMenuBtn = menuBtn;
+
+    return await withStealthOverlay(doc, !interactiveDialog, async () => {
+      activateElement(doc, resolvedMenuBtn);
+
+      let actionBtn: HTMLElement | null = null;
+      const deadline = Date.now() + 900;
+      while (Date.now() < deadline) {
+        actionBtn = findMenuItemForAction(doc, params.action);
+        if (actionBtn) break;
+        await waitMs(35);
+      }
+
+      if (!actionBtn) {
+        dismissOverlayMenu(doc);
+        return { syncedNative: false, reason: '原生菜单中未找到对应操作项' };
+      }
+
+      // Snapshot the currently open menu overlay and any pre-existing visible dialogs BEFORE
+      // clicking the menu item so the closing menu pane/item can never be mistaken for a
+      // confirmation dialog (e.g. Gemini's closing `mat-menu` `button[data-test-id="delete-button"]`).
+      const menuPane = actionBtn.closest<HTMLElement>(
+        '.cdk-overlay-pane, .mat-mdc-menu-panel, [role="menu"], [data-radix-menu-content]',
+      );
+      const preActionPanes = new Set(
+        Array.from(doc.querySelectorAll<HTMLElement>('.cdk-overlay-pane')).filter(
+          (el) => !isInsideGcbUi(el) && !isElementHiddenByStyle(doc, el),
+        ),
+      );
+      if (menuPane) preActionPanes.add(menuPane);
+      const preActionDialogs = new Set(
+        Array.from(doc.querySelectorAll<HTMLElement>(DIALOG_ROOT_SELECTOR))
+          .filter((el) => !isInsideGcbUi(el) && !isElementHiddenByStyle(doc, el))
+          .map((el) => normalizeDialogRoot(el)),
+      );
+      const excludedButtons = new Set<HTMLElement>([actionBtn]);
+      const dialogSearchOpts: FindDialogOptions = {
+        excludePanes: preActionPanes,
+        excludeDialogs: preActionDialogs,
+      };
+
+      activateElement(doc, actionBtn);
+
+      if (params.action === 'rename') {
+        const nextName = params.newTitle!.trim();
+        const dlgDeadline = Date.now() + 1200;
+        let inputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
+        while (Date.now() < dlgDeadline) {
+          inputEl = findDialogInput(doc, dialogSearchOpts);
+          if (inputEl) break;
+          await waitMs(35);
+        }
+        if (!inputEl) {
+          dismissOverlayMenu(doc);
+          return { syncedNative: false, reason: '未检测到原生重命名输入框' };
+        }
+
+        const dialogInput = inputEl;
+        const dlgRoot = resolveDialogRoot(doc, dialogInput);
+        let initialValue = dialogInput.value.replace(/\s+/g, ' ').trim();
+
+        applyDialogInputValue(doc, dialogInput, nextName);
+
+        // Wait for Angular/Material reactive validation to enable the confirm button
+        // (checking both `disabled` and `aria-disabled="true"` / `.mat-mdc-button-disabled`).
+        const enableStart = Date.now();
+        const enableDeadline = enableStart + 1200;
+        let confirmBtn: DialogButtonCandidate | null = null;
+        let nudgedInput = false;
+
+        while (Date.now() < enableDeadline) {
+          if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) {
             break;
           }
-          if (!dlg && container.matches(DIALOG_ROOT_SELECTOR)) {
-            dlg = container;
+          if (dialogInput.value !== nextName) {
+            const observedVal = dialogInput.value.replace(/\s+/g, ' ').trim();
+            if (!initialValue && observedVal && observedVal !== nextName) {
+              initialValue = observedVal;
+            }
+            applyDialogInputValue(doc, dialogInput, nextName);
+          }
+
+          confirmBtn = findDialogConfirmButton(dlgRoot, 'rename', {
+            excludeButtons: excludedButtons,
+          });
+          if (confirmBtn) break;
+
+          const anyConfirmBtn = findDialogConfirmButton(dlgRoot, 'rename', {
+            includeDisabled: true,
+            excludeButtons: excludedButtons,
+          });
+          const elapsed = Date.now() - enableStart;
+
+          // If Gemini already holds this exact title, its Rename button remains disabled forever.
+          if (anyConfirmBtn && initialValue && initialValue === nextName && elapsed >= 140) {
+            await dismissDialog(doc, dlgRoot, dialogInput);
+            return { syncedNative: true };
+          }
+
+          // If there is no confirm button in the dialog DOM at all, fall back to Enter/form submit.
+          if (!anyConfirmBtn && elapsed >= 250) {
+            break;
+          }
+
+          // Nudge form dirty/validation state once if button stays disabled past initial frames.
+          if (anyConfirmBtn && !nudgedInput && elapsed >= 220) {
+            nudgedInput = true;
+            applyDialogInputValue(doc, dialogInput, nextName, { tryExecCommand: true });
+            dialogInput.dispatchEvent(
+              new KeyboardEvent('keyup', { key: 'Unidentified', bubbles: true, composed: true }),
+            );
+          }
+
+          await waitMs(35);
+        }
+
+        if (isDialogStillOpen(doc, dlgRoot, dialogInput)) {
+          if (confirmBtn) {
+            activateElement(doc, confirmBtn.el);
+          } else {
+            submitInputByEnter(dialogInput);
+          }
+
+          // Verify the dialog actually closes; retry click and Enter/form submit if Angular ignored an early click.
+          const closeStart = Date.now();
+          const closeDeadline = closeStart + 1200;
+          let retry1Done = false;
+          let retry2Done = false;
+          let retry3Done = false;
+
+          while (Date.now() < closeDeadline) {
+            if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) break;
+            await waitMs(40);
+            if (!isDialogStillOpen(doc, dlgRoot, dialogInput)) break;
+
+            const elapsed = Date.now() - closeStart;
+            if (!retry1Done && elapsed >= 280) {
+              retry1Done = true;
+              if (dialogInput.value !== nextName) {
+                applyDialogInputValue(doc, dialogInput, nextName);
+              }
+              const retryBtn = findDialogConfirmButton(dlgRoot, 'rename', {
+                excludeButtons: excludedButtons,
+              });
+              if (retryBtn) {
+                activateElement(doc, retryBtn.el);
+              }
+            } else if (!retry2Done && elapsed >= 560) {
+              retry2Done = true;
+              const currentConfirm = findDialogConfirmButton(dlgRoot, 'rename', {
+                excludeButtons: excludedButtons,
+              });
+              submitInputByEnter(dialogInput, currentConfirm?.el);
+            } else if (!retry3Done && elapsed >= 840) {
+              retry3Done = true;
+              const retryBtn = findDialogConfirmButton(dlgRoot, 'rename', {
+                excludeButtons: excludedButtons,
+              });
+              if (retryBtn) {
+                activateElement(doc, retryBtn.el);
+              }
+            }
           }
         }
-        if (confirmBtn) break;
-        await waitMs(35);
+
+        if (isDialogStillOpen(doc, dlgRoot, dialogInput)) {
+          // Safety net: never leave an orphaned Rename modal stuck open on the host page.
+          await dismissDialog(doc, dlgRoot, dialogInput);
+          return { syncedNative: false, reason: '原生重命名对话框未能自动提交，已自动关闭' };
+        }
+
+        // Give Gemini's sidebar a short beat to optimistically reflect the new title before background re-reads it.
+        const reflectDeadline = Date.now() + 220;
+        const normalizedTarget = nextName.replace(/\s+/g, ' ').trim().toLowerCase();
+        while (Date.now() < reflectDeadline) {
+          const refreshed = collectSidebarRows(doc, platform, currentHref, 200);
+          const updated = refreshed.find((r) => r.info.conversationKey === params.conversationKey);
+          if (
+            updated &&
+            updated.info.title.replace(/\s+/g, ' ').trim().toLowerCase() === normalizedTarget
+          ) {
+            break;
+          }
+          await waitMs(40);
+        }
+
+        return { syncedNative: true };
       }
 
-      if (!dlg || !confirmBtn) {
-        if (dlg) {
+      if (params.action === 'delete') {
+        const dlgWaitStart = Date.now();
+        const dlgDeadline = dlgWaitStart + 1800;
+        let dlg: HTMLElement | null = null;
+        let confirmBtn: DialogButtonCandidate | null = null;
+        while (Date.now() < dlgDeadline) {
+          for (const container of findActiveDialogContainers(doc, dialogSearchOpts)) {
+            const isRealDialog = container.matches(DIALOG_ROOT_SELECTOR);
+            const matched = findDialogConfirmButton(container, 'delete', {
+              excludeButtons: excludedButtons,
+              allowStructuralFallback: isRealDialog,
+            });
+            if (matched) {
+              dlg = container;
+              confirmBtn = matched;
+              break;
+            }
+            if (!dlg && isRealDialog) {
+              dlg = container;
+            }
+          }
+          if (confirmBtn) break;
+
+          // Support platforms/versions that delete immediately without a confirmation dialog.
+          if (
+            (!dlg || !isDialogStillOpen(doc, dlg)) &&
+            Date.now() - dlgWaitStart >= 250 &&
+            (!actionBtn.isConnected || (menuPane ? isElementHiddenByStyle(doc, menuPane) : true)) &&
+            !isTargetRowStillInSidebar(doc, platform, currentHref, resolvedTargetRow)
+          ) {
+            return { syncedNative: true };
+          }
+
+          await waitMs(35);
+        }
+
+        if (!dlg || !confirmBtn) {
+          if (dlg && isDialogStillOpen(doc, dlg)) {
+            await dismissDialog(doc, dlg);
+          } else {
+            dismissOverlayMenu(doc);
+          }
+          return { syncedNative: false, reason: '未检测到原生删除确认按钮，已自动取消' };
+        }
+
+        const allowFallback = dlg.matches(DIALOG_ROOT_SELECTOR);
+        activateElement(doc, confirmBtn.el);
+        const closeStart = Date.now();
+        const closeDeadline = closeStart + 1500;
+        let retry1Done = false;
+        let retry2Done = false;
+        while (Date.now() < closeDeadline) {
+          if (!isDialogStillOpen(doc, dlg)) break;
+          await waitMs(40);
+          if (!isDialogStillOpen(doc, dlg)) break;
+          const elapsed = Date.now() - closeStart;
+          if (!retry1Done && elapsed >= 300) {
+            retry1Done = true;
+            const retryBtn = findDialogConfirmButton(dlg, 'delete', {
+              excludeButtons: excludedButtons,
+              allowStructuralFallback: allowFallback,
+            });
+            if (retryBtn) {
+              activateElement(doc, retryBtn.el);
+            }
+          } else if (!retry2Done && elapsed >= 750) {
+            retry2Done = true;
+            const retryBtn = findDialogConfirmButton(dlg, 'delete', {
+              excludeButtons: excludedButtons,
+              allowStructuralFallback: allowFallback,
+            });
+            if (retryBtn) {
+              activateElement(doc, retryBtn.el);
+            }
+          }
+        }
+
+        if (isDialogStillOpen(doc, dlg)) {
           await dismissDialog(doc, dlg);
-        } else {
-          dismissOverlayMenu(doc);
+          return { syncedNative: false, reason: '原生删除确认对话框未能自动提交，已自动关闭' };
         }
-        return { syncedNative: false, reason: '未检测到原生删除确认按钮，已自动取消' };
-      }
 
-      activateElement(doc, confirmBtn.el);
-      const closeStart = Date.now();
-      const closeDeadline = closeStart + 1200;
-      let retried = false;
-      while (Date.now() < closeDeadline) {
-        if (!isDialogStillOpen(doc, dlg)) break;
-        await waitMs(40);
-        if (!isDialogStillOpen(doc, dlg)) break;
-        if (!retried && Date.now() - closeStart >= 300) {
-          retried = true;
-          const retryBtn = findDialogConfirmButton(dlg, 'delete');
-          if (retryBtn) {
-            activateElement(doc, retryBtn.el);
+        // Wait briefly for the native sidebar row to disappear so background refreshes a clean list.
+        const removeDeadline = Date.now() + 800;
+        while (Date.now() < removeDeadline) {
+          if (!isTargetRowStillInSidebar(doc, platform, currentHref, resolvedTargetRow)) {
+            break;
           }
+          await waitMs(45);
         }
+
+        return { syncedNative: true };
       }
 
-      if (isDialogStillOpen(doc, dlg)) {
-        await dismissDialog(doc, dlg);
-        return { syncedNative: false, reason: '原生删除确认对话框未能自动提交，已自动关闭' };
-      }
-
-      await waitMs(40);
+      await waitMs(30);
       return { syncedNative: true };
+    });
+  } finally {
+    if (expandedSidebarToggle?.isConnected) {
+      activateElement(doc, expandedSidebarToggle);
     }
-
-    await waitMs(30);
-    return { syncedNative: true };
-  });
+  }
 }
