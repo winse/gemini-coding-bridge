@@ -62,6 +62,7 @@ export const GEMINI_SELECTORS = {
   ],
   cloudConnectorBusyIndicators: [
     'tool-call-step[data-status="running"]',
+    'mcp-tool-call[data-status="running"]',
     'extension-processing',
     'mat-progress-spinner',
     'mat-spinner',
@@ -70,7 +71,10 @@ export const GEMINI_SELECTORS = {
   nativeConnectorConfirmCards: [
     'action-confirmation-card',
     'tool-confirmation-card',
+    'mcp-confirmation-card',
+    'extension-confirmation-card',
     '[data-test-id*="confirmation-card"]',
+    '[class*="confirmation-card" i]',
     '[data-gcb-role="native-connector-confirm"]',
   ],
   gcbCodeBlocks: [

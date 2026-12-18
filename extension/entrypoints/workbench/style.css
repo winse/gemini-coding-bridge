@@ -699,68 +699,6 @@ body,
   overflow: hidden;
 }
 
-.wb-user-bubble .md-p,
-.wb-user-bubble .md-list,
-.wb-user-bubble .md-h {
-  color: var(--text-user-bubble);
-  font-size: 13.5px;
-  line-height: 1.62;
-}
-
-.wb-user-bubble strong {
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.wb-user-bubble .md-link {
-  color: #93c5fd;
-  border-bottom-color: rgba(147, 197, 253, 0.45);
-}
-
-.wb-user-bubble .md-inline-code,
-.wb-user-bubble .md-file-mention {
-  background: rgba(255, 255, 255, 0.15);
-  color: #ffffff;
-  border: none;
-}
-
-.wb-user-bubble .md-quote {
-  background: rgba(255, 255, 255, 0.08);
-  border-left-color: rgba(255, 255, 255, 0.35);
-  color: rgba(255, 255, 255, 0.88);
-}
-
-.wb-user-bubble .md-code-wrap {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.16);
-}
-
-.wb-user-bubble .md-code-head {
-  background: rgba(255, 255, 255, 0.06);
-  border-bottom-color: rgba(255, 255, 255, 0.12);
-}
-
-.wb-user-bubble .md-code-pre,
-.wb-user-bubble .md-code-lang,
-.wb-user-bubble .md-code-meta {
-  color: #f4f4f5;
-}
-
-.wb-user-bubble .md-code-wrap.is-collapsed .md-code-body::after {
-  background: linear-gradient(180deg, rgba(24, 24, 27, 0) 0%, rgba(24, 24, 27, 0.92) 100%);
-}
-
-.wb-user-bubble .md-code-toggle {
-  border-top-color: rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.05);
-  color: rgba(255, 255, 255, 0.84);
-}
-
-.wb-user-bubble .md-code-toggle:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
-}
-
 .wb-user-bubble-toggle {
   margin-top: 8px;
   margin-left: -4px;
@@ -1438,6 +1376,116 @@ ul.md-list-nested ul.md-list-nested {
 
 .md-code-toggle-chevron.rotated {
   transform: rotate(180deg);
+}
+
+/* Dark user bubble markdown overrides (placed after base .md-* rules for cascade + specificity safety) */
+.wb-user-bubble .md-p,
+.wb-user-bubble .md-list,
+.wb-user-bubble .md-h {
+  color: var(--text-user-bubble);
+  font-size: 13.5px;
+  line-height: 1.62;
+}
+
+.wb-user-bubble strong,
+.wb-user-bubble .md-p strong,
+.wb-user-bubble .md-list strong,
+.wb-user-bubble .md-h strong {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.wb-user-bubble ol.md-list > li::marker,
+.wb-user-bubble ul.md-list > li::marker {
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.wb-user-bubble .md-del {
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.wb-user-bubble .md-hr {
+  border-top-color: rgba(255, 255, 255, 0.16);
+}
+
+.wb-user-bubble .md-link {
+  color: #93c5fd;
+  border-bottom-color: rgba(147, 197, 253, 0.45);
+}
+
+.wb-user-bubble .md-inline-code,
+.wb-user-bubble .md-file-mention {
+  background: rgba(255, 255, 255, 0.15);
+  color: #ffffff;
+  border: none;
+}
+
+.wb-user-bubble .md-quote {
+  background: rgba(255, 255, 255, 0.08);
+  border-left-color: rgba(255, 255, 255, 0.35);
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.wb-user-bubble .md-quote .md-p,
+.wb-user-bubble .md-quote .md-list {
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.wb-user-bubble .md-copy-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.wb-user-bubble .md-table-wrap {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.wb-user-bubble .md-table th {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  border-bottom-color: rgba(255, 255, 255, 0.16);
+}
+
+.wb-user-bubble .md-table td {
+  color: var(--text-user-bubble);
+  border-bottom-color: rgba(255, 255, 255, 0.12);
+}
+
+.wb-user-bubble .md-table tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.wb-user-bubble .md-code-wrap {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.wb-user-bubble .md-code-head {
+  background: rgba(255, 255, 255, 0.06);
+  border-bottom-color: rgba(255, 255, 255, 0.12);
+}
+
+.wb-user-bubble .md-code-pre,
+.wb-user-bubble .md-code-lang,
+.wb-user-bubble .md-code-meta {
+  color: #f4f4f5;
+}
+
+.wb-user-bubble .md-code-wrap.is-collapsed .md-code-body::after {
+  background: linear-gradient(180deg, rgba(24, 24, 27, 0) 0%, rgba(24, 24, 27, 0.92) 100%);
+}
+
+.wb-user-bubble .md-code-toggle {
+  border-top-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.84);
+}
+
+.wb-user-bubble .md-code-toggle:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
 }
 
 /* TURN DISCLOSURE & FLAT NARRATIVE PROCESS STREAM (Codex style) */

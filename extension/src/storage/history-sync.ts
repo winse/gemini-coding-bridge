@@ -180,7 +180,7 @@ function summarizeSynthesizedToolCall(name: string, args: Record<string, unknown
       id: 'dom',
       name: name as ToolName,
       args,
-    }).replace(/^正在/, '');
+    }).replace(/^(\[[^\]]+\]\s*)?正在/, '$1');
   } catch {
     return `执行 ${name}`;
   }

@@ -1447,4 +1447,71 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
       });
     }
   });
+
+  it('strips duplicated tool verbs in activity rows and keeps bold markdown legible inside dark user bubbles', async () => {
+    const readSingle = formatActivityGroupSummary([
+      {
+        id: 'c1',
+        toolName: 'read_files',
+        summary: '读取文件 extension/package.json',
+        targetPaths: ['extension/package.json'],
+        status: 'ok',
+      },
+    ]);
+    expect(readSingle.label).toBe('已读取');
+    expect(readSingle.detail).toBe('extension/package.json');
+
+    const readMultiFolder = formatActivityGroupSummary([
+      {
+        id: 'c2',
+        toolName: 'read_files',
+        summary: '[image_splice] 正在读取文件 src/main.ts',
+        targetPaths: ['src/main.ts'],
+        status: 'ok',
+      },
+    ]);
+    expect(readMultiFolder.label).toBe('已读取');
+    expect(readMultiFolder.detail).toBe('[image_splice] src/main.ts');
+
+    const listDir = formatActivityGroupSummary([
+      {
+        id: 'c3',
+        toolName: 'list_files',
+        summary: '列出目录：extension/src',
+        status: 'ok',
+      },
+    ]);
+    expect(listDir.label).toBe('已列出目录');
+    expect(listDir.detail).toBe('extension/src');
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const styleCss = readFileSync(
+      resolve(__dirname, '../entrypoints/workbench/style.css'),
+      'utf-8',
+    );
+    const styleEl = document.createElement('style');
+    styleEl.textContent = styleCss;
+    document.head.appendChild(styleEl);
+
+    const host = document.createElement('div');
+    host.innerHTML = `
+      <div class="wb-user-bubble">
+        <div class="wb-user-bubble-content md-body">
+          <ul class="md-list"><li><strong>提交全部 30 个修改文件</strong>：已完成</li></ul>
+          <p class="md-p"><strong>重点说明</strong></p>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(host);
+    try {
+      const listStrong = host.querySelector<HTMLElement>('.md-list strong')!;
+      const pStrong = host.querySelector<HTMLElement>('.md-p strong')!;
+      expect(window.getComputedStyle(listStrong).color).toBe('rgb(255, 255, 255)');
+      expect(window.getComputedStyle(pStrong).color).toBe('rgb(255, 255, 255)');
+    } finally {
+      host.remove();
+      styleEl.remove();
+    }
+  });
 });

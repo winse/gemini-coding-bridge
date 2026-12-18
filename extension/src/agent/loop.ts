@@ -6174,7 +6174,7 @@ export class AgentRuntime {
       const card: ToolCallCardItem = {
         id: c.id,
         toolName: c.name,
-        summary: describeToolCallActivity(c).replace(/^正在/, ''),
+        summary: describeToolCallActivity(c).replace(/^(\[[^\]]+\]\s*)?正在/, '$1'),
         status: !r?.ok || (exitCode !== null && exitCode !== 0) ? 'error' : 'ok',
         durationMs: typeof data?.durationMs === 'number' ? data.durationMs : undefined,
         exitCode,

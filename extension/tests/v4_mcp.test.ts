@@ -293,4 +293,18 @@ describe('V4 External MCP Catalog, Dual-Channel Coexistence & Self-Healing', () 
     await runtime.enqueueSteering('@GitHub also check issue #9');
     expect(runtime.getCheckpoint()?.steeringQueue).toContain('@GitHub also check issue #9');
   });
+
+  it('instructs Gemini to keep repo git/gh/release operations on local GCB tools unless user explicitly invokes @GitHub / cloud connectors', () => {
+    const prompt = buildInitialTaskPrompt({
+      session: 's-rel',
+      request: 'r1',
+      round: 1,
+      projectName: 'gemini-coding-bridge',
+      os: 'windows',
+      userTask: '推送 tag 并创建 v0.2.7 Release',
+    });
+
+    expect(prompt).toContain('切勿擅自调用云端 GitHub MCP Server');
+    expect(prompt).toContain('Customize → Connectors');
+  });
 });

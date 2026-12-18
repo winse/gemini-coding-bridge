@@ -569,4 +569,37 @@ describe('Live intermediate thinking status extraction (Gemini Web & AI Studio)'
 
     unsub();
   });
+
+  it('preserves spaces across inline connector status spans/icons (e.g. Connecting to GitHub MCP Server) and keeps tool-call-step out of displayProse', () => {
+    window.history.replaceState({}, '', '/app/ab451e75');
+    document.body.innerHTML = `
+      <div class="conversation-container">
+        <user-query><p>检查发布状态</p></user-query>
+        <model-response id="resp-mcp-1">
+          <tool-call-step data-status="running">
+            <span>Connecting to</span><mat-icon>extension</mat-icon><span>GitHub MCP Server</span>
+          </tool-call-step>
+        </model-response>
+      </div>
+      <button class="send-button stop" aria-label="Stop response">Stop</button>
+    `;
+
+    const snap1 = readDomSnapshot(document, window.location.href, 'doc-mcp-1');
+    expect(snap1.generating).toBe(true);
+    expect(snap1.cloudToolBusy).toBe(true);
+    expect(snap1.displayProse).toBe('');
+    expect(snap1.thinkingStatus).toBe('Connecting to GitHub MCP Server');
+
+    // Also covers flex sibling spans without an icon in between and glued template text
+    const resp = document.getElementById('resp-mcp-1')!;
+    resp.innerHTML = `
+      <div class="thinking-status">
+        <span>Connecting to</span><span>GitHub MCP Server</span>
+      </div>
+    `;
+    expect(extractAssistantThinkingStatus(resp)).toBe('Connecting to GitHub MCP Server');
+
+    resp.innerHTML = `<div class="thinking-status">Connecting toGitHub MCP Server</div>`;
+    expect(extractAssistantThinkingStatus(resp)).toBe('Connecting to GitHub MCP Server');
+  });
 });

@@ -270,7 +270,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     '[工作方式] 本会话已接入用户本机运行的授权扩展（Gemini Coding Bridge）：凡需读写本地项目文件、执行本机命令、派发子任务或调用 local_mcp__* 本机/内网工具，只需在同一条可见回复末尾输出唯一 1 个完整闭合的 GCB/1 ```gcb JSON 代码块并回显本轮标识，扩展将在本地代为执行并把结果回传到下一条消息（扩展仅解析最终可见回复末尾的 ```gcb 块，不会读取思考过程 Thoughts 中的内容）。',
     ...(ctx.supportsCloudConnectors !== false
       ? [
-          '[云端工具边界] 若当前会话开启了 Gemini 云端原生工具或 Customize → Connectors（如网页搜索、Workspace、云端 GitHub 连接器等），请直接用云端原生能力访问公网与云端数据，切勿将云端原生工具写进 gcb 代码块（可同轮先查云端再输出 gcb 块）。',
+          '[云端工具边界] 当前项目仓库的 Git / GitHub CLI（gh）、构建发布与本地工程操作一律通过 gcb 代码块调用本机工具（如 run_command）执行，除非用户明确点名 @GitHub 等云端连接器，切勿擅自调用云端 GitHub MCP Server；仅当用户明确点名 Customize → Connectors 云端连接器或需检索外部公网网页/Workspace 云端数据时才使用云端原生能力，且切勿将云端原生工具写进 gcb 代码块（可同轮先查云端再输出 gcb 块）。',
         ]
       : []),
     ...disciplineLines,

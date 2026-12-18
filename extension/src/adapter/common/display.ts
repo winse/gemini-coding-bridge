@@ -38,6 +38,17 @@ const ASSISTANT_CHROME_SELECTOR = [
   '.generation-time',
   'tts-control',
   'bard-avatar',
+  'tool-call-step',
+  'mcp-tool-call',
+  'extension-processing',
+  'action-confirmation-card',
+  'tool-confirmation-card',
+  'mcp-confirmation-card',
+  'extension-confirmation-card',
+  '[data-test-id*="confirmation-card"]',
+  '[class*="confirmation-card" i]',
+  '[data-gcb-role="native-connector-confirm"]',
+  '[data-gcb-role="cloud-connector-busy"]',
   'mat-progress-spinner',
   'mat-spinner',
   'mat-icon',
@@ -75,6 +86,68 @@ const BLOCK_TAG_NAMES = new Set([
   'PRE',
   'HR',
 ]);
+
+const INLINE_FORMATTING_TAGS = new Set([
+  'STRONG',
+  'B',
+  'EM',
+  'I',
+  'U',
+  'S',
+  'DEL',
+  'SUB',
+  'SUP',
+  'MARK',
+  'CODE',
+  'KBD',
+  'SAMP',
+  'SMALL',
+]);
+
+const INLINE_ICON_OR_SPINNER_SELECTOR =
+  'svg, img, mat-icon, .material-icons, .material-symbols-outlined, .google-symbols, mat-progress-spinner, mat-spinner';
+
+function shouldInsertInlineElementSpace(
+  prevChunk: string,
+  nextChunk: string,
+  nextEl: HTMLElement,
+): boolean {
+  if (!prevChunk || !nextChunk || /\s$/.test(prevChunk) || /^\s/.test(nextChunk)) {
+    return false;
+  }
+  const prevLast = prevChunk[prevChunk.length - 1]!;
+  const nextFirst = nextChunk[0]!;
+  if (
+    /[\s([{"'“‘—–/-]$/.test(prevLast) ||
+    /^[\s)\]}.,;:!?，。；：！？'"”’/-]/.test(nextFirst)
+  ) {
+    return false;
+  }
+  const cls = typeof nextEl.className === 'string' ? nextEl.className : '';
+  if (
+    nextEl.tagName.includes('-') ||
+    /\b(?:chip|badge|pill|server|connector|tool-name|ext-name)\b/i.test(cls)
+  ) {
+    return true;
+  }
+  if (/[a-z0-9:]/.test(prevLast) && /[A-Z]/.test(nextFirst)) {
+    return true;
+  }
+  if (
+    /\s/.test(prevChunk.trim()) &&
+    /[A-Za-z0-9:]/.test(prevLast) &&
+    /[A-Za-z0-9\u4e00-\u9fff]/.test(nextFirst)
+  ) {
+    return true;
+  }
+  if (
+    (/[\u4e00-\u9fff]/.test(prevLast) && /[A-Za-z0-9]/.test(nextFirst)) ||
+    (/[A-Za-z0-9]/.test(prevLast) && /[\u4e00-\u9fff]/.test(nextFirst))
+  ) {
+    return true;
+  }
+  return false;
+}
 
 type CalloutKind = 'NOTE' | 'TIP' | 'IMPORTANT' | 'WARNING' | 'CAUTION';
 
@@ -122,7 +195,10 @@ function normalizeMetadataProbeLine(line: string): string {
  * `Analyzing files Analyzing files`).
  */
 export function collapseRepeatedStatusText(raw: string): string {
-  const s = raw.replace(/\s+/g, ' ').trim();
+  const s = raw
+    .replace(/\s+/g, ' ')
+    .replace(/\b(Connecting|Connected)\s+to(?=[A-Z\u4e00-\u9fff])/g, '$1 to ')
+    .trim();
   if (s.length < 4) return s;
 
   const spacedMatch = s.match(/^(.{2,}?)(?:\s+\1)+$/);
@@ -764,6 +840,12 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
   if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') {
     return;
   }
+  if (tag === 'IMG') {
+    if (out.length > 0 && !/\s$/.test(out[out.length - 1]!)) {
+      out.push(' ');
+    }
+    return;
+  }
   if (el.style?.display === 'none' || el.style?.visibility === 'hidden') {
     return;
   }
@@ -887,8 +969,34 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
 
   const isBlock = BLOCK_TAG_NAMES.has(tag);
   if (isBlock) out.push('\n');
+  let prevChildWasElement = false;
+  let prevElementChunk = '';
   for (const child of Array.from(el.childNodes)) {
-    serializeCleanDomText(child, out, listDepth);
+    if (child.nodeType === 3) {
+      const val = child.nodeValue ?? '';
+      if (val) {
+        out.push(val);
+        prevChildWasElement = false;
+        prevElementChunk = '';
+      }
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const childEl = child as HTMLElement;
+    const startIdx = out.length;
+    serializeCleanDomText(childEl, out, listDepth);
+    const childText = out.slice(startIdx).join('');
+    if (!childText) continue;
+    const isFmt = INLINE_FORMATTING_TAGS.has(childEl.tagName);
+    if (
+      prevChildWasElement &&
+      !isFmt &&
+      shouldInsertInlineElementSpace(prevElementChunk, childText, childEl)
+    ) {
+      out.splice(startIdx, 0, ' ');
+    }
+    prevChildWasElement = !isFmt && !BLOCK_TAG_NAMES.has(childEl.tagName);
+    prevElementChunk = childText;
   }
   if (tag === 'P') {
     out.push('\n\n');
@@ -916,7 +1024,15 @@ export function extractAssistantDisplay(
 
   // Strip hidden/accessibility/action chrome and <model-thoughts>
   for (const node of Array.from(clone.querySelectorAll(ASSISTANT_CHROME_SELECTOR))) {
-    node.remove();
+    if (
+      node.matches(INLINE_ICON_OR_SPINNER_SELECTOR) &&
+      node.previousSibling &&
+      node.nextSibling
+    ) {
+      node.replaceWith(clone.ownerDocument.createTextNode(' '));
+    } else {
+      node.remove();
+    }
   }
   // Remove any element hidden via computed CSS on the live DOM that lacks inline display:none
   const liveHiddenCheck = Array.from(el.querySelectorAll<HTMLElement>('mat-progress-spinner, .hidden-el'));
@@ -1356,6 +1472,9 @@ const THOUGHT_STATUS_HEADER_SELECTOR = [
   'thinking-indicator',
   'processing-state',
   'response-processing-state',
+  'tool-call-step',
+  'mcp-tool-call',
+  'extension-processing',
   'model-thoughts button',
   'thoughts-container button',
   'thinking-process button',
@@ -1449,6 +1568,7 @@ export function cleanThinkingStatusCandidate(raw: string): string | null {
     .replace(/^[\s•·.…\-–—*⚡✨💭🧠]+/, '')
     .trim();
   cleaned = collapseRepeatedStatusText(cleaned);
+  cleaned = cleaned.replace(/\b(Connecting|Connected)\s+to(?=[A-Z\u4e00-\u9fff])/g, '$1 to ');
   if (!cleaned) return null;
 
   // Must contain at least 2 alphanumeric or CJK characters
@@ -1489,7 +1609,11 @@ function collectCleanTextLinesFromNode(
 ): string[] {
   const clone = el.cloneNode(true) as HTMLElement;
   for (const noise of Array.from(clone.querySelectorAll(THOUGHT_STATUS_NOISE_SELECTOR))) {
-    noise.remove();
+    if (noise.matches(INLINE_ICON_OR_SPINNER_SELECTOR)) {
+      noise.replaceWith(clone.ownerDocument.createTextNode(' '));
+    } else {
+      noise.remove();
+    }
   }
   if (opts.stripHidden) {
     const hiddenSel = opts.stripAriaHidden === false ? '[hidden]' : '[hidden], [aria-hidden="true"]';
@@ -1522,14 +1646,44 @@ function collectCleanTextLinesFromNode(
     if (opts.stripHidden && (h.style?.display === 'none' || h.style?.visibility === 'hidden')) {
       return;
     }
+    if (tag === 'IMG') {
+      out.push(' ');
+      return;
+    }
     if (tag === 'BR') {
       out.push('\n');
       return;
     }
     const isBreak = THOUGHT_LINE_BREAK_TAGS.has(tag);
     if (isBreak) out.push('\n');
+    let prevChildWasElement = false;
+    let prevElementChunk = '';
     for (const child of Array.from(h.childNodes)) {
-      walk(child);
+      if (child.nodeType === 3) {
+        const val = child.nodeValue ?? '';
+        if (val) {
+          out.push(val);
+          prevChildWasElement = false;
+          prevElementChunk = '';
+        }
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      const childEl = child as HTMLElement;
+      const startIdx = out.length;
+      walk(childEl);
+      const childText = out.slice(startIdx).join('');
+      if (!childText) continue;
+      const isFmt = INLINE_FORMATTING_TAGS.has(childEl.tagName);
+      if (
+        prevChildWasElement &&
+        !isFmt &&
+        shouldInsertInlineElementSpace(prevElementChunk, childText, childEl)
+      ) {
+        out.splice(startIdx, 0, ' ');
+      }
+      prevChildWasElement = !isFmt && !THOUGHT_LINE_BREAK_TAGS.has(childEl.tagName);
+      prevElementChunk = childText;
     }
     if (isBreak) out.push('\n');
   };
