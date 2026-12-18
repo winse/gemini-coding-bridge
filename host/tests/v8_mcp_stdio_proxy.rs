@@ -441,7 +441,7 @@ async fn stdio_proxy_never_launches_browser_on_startup_or_non_dispatch_calls_and
                         protocol_version: "2025-03-26".to_string(),
                         started_at: "2026-12-18T00:50:00Z".to_string(),
                         started_at_ms: 1,
-                        version: "0.2.6".to_string(),
+                        version: "0.2.7".to_string(),
                         extension_connected: true,
                     },
                 )

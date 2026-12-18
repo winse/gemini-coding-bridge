@@ -74,7 +74,7 @@ function makeBaseState(overrides: Partial<BridgeDashboardState> = {}): BridgeDas
     hostError: null,
     hostInfo: {
       hostName: 'gcb-host',
-      hostVersion: '0.2.6',
+      hostVersion: '0.2.7',
       protocolVersion: 1,
       os: 'windows',
       arch: 'x64',

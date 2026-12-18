@@ -16,11 +16,11 @@ Usage:
   node scripts/bump-version.mjs --check
 
 Examples:
-  node scripts/bump-version.mjs patch            # 0.2.1 -> 0.2.2
-  node scripts/bump-version.mjs minor            # 0.2.1 -> 0.3.0
-  node scripts/bump-version.mjs major            # 0.2.1 -> 1.0.0
+  node scripts/bump-version.mjs patch            # 0.2.6 -> 0.2.7
+  node scripts/bump-version.mjs minor            # 0.2.6 -> 0.3.0
+  node scripts/bump-version.mjs major            # 0.2.6 -> 1.0.0
   node scripts/bump-version.mjs 0.3.0 --dry-run  # preview changes
-  node scripts/bump-version.mjs --check          # verify all 7 version locations match
+  node scripts/bump-version.mjs --check          # verify all 9 version locations match
 `.trim());
 }
 
@@ -104,6 +104,34 @@ const TARGETS = [
     },
   },
   {
+    path: 'extension/src/workbench/sidebar/left-pane.ts',
+    read(text) {
+      return text.match(/(state\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVersion\s*\?\?\s*')([^']+)(')/)?.[2] ?? null;
+    },
+    update(text, nextVersion) {
+      return replaceExactlyOnce(
+        text,
+        /(state\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVersion\s*\?\?\s*')([^']+)(')/,
+        `$1${nextVersion}$3`,
+        'extension/src/workbench/sidebar/left-pane.ts',
+      );
+    },
+  },
+  {
+    path: 'extension/src/workbench/composer-capabilities-ui.ts',
+    read(text) {
+      return text.match(/(latestState\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVer\s*\?\?\s*')([^']+)(')/)?.[2] ?? null;
+    },
+    update(text, nextVersion) {
+      return replaceExactlyOnce(
+        text,
+        /(latestState\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVer\s*\?\?\s*')([^']+)(')/,
+        `$1${nextVersion}$3`,
+        'extension/src/workbench/composer-capabilities-ui.ts',
+      );
+    },
+  },
+  {
     path: 'host/Cargo.toml',
     read(text) {
       return text.match(/(\[package\]\r?\nname = "gcb-host"\r?\nversion = ")([^"]+)(")/)?.[2] ?? null;
@@ -148,12 +176,12 @@ const TARGETS = [
   {
     path: 'tests/e2e/setup.spec.ts',
     read(text) {
-      return text.match(/(本地 Host 握手成功 · v)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/)?.[2] ?? null;
+      return text.match(/(本地助手已连接 · v)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/)?.[2] ?? null;
     },
     update(text, nextVersion) {
       return replaceExactlyOnce(
         text,
-        /(本地 Host 握手成功 · v)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/,
+        /(本地助手已连接 · v)([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)/,
         `$1${nextVersion}`,
         'tests/e2e/setup.spec.ts',
       );

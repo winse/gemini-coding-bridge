@@ -286,7 +286,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
 
     // Click "检测连接" on the same page -> verify all 3 header pills turn green!
     await page.getByTestId('btn-verify-handshake').click();
-    await expect(page.getByTestId('verify-status-box')).toContainText('本地助手已连接 · v0.2.6');
+    await expect(page.getByTestId('verify-status-box')).toContainText('本地助手已连接 · v0.2.7');
     await expect(page.getByTestId('card-live-verify')).toContainText('order-service');
     await expect(page.locator('.setup-steps')).toContainText('✓ 1. 复制扩展 ID');
     await expect(page.locator('.setup-steps')).toContainText('✓ 2. 连接本地助手');

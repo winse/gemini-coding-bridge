@@ -32,7 +32,7 @@ function makeRichConversationState() {
     hostError: null,
     hostInfo: {
       hostName: 'com.geminicoding.bridge',
-      hostVersion: '0.2.6',
+      hostVersion: '0.2.7',
       protocolVersion: 1,
       os: 'windows',
       arch: 'x86_64',
