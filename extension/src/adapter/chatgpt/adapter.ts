@@ -57,12 +57,14 @@ export class DomChatGptAdapter implements PlatformAdapter {
   private readonly emptyReplyGraceMs: number;
 
   private activeSubmissionCycle = false;
+  private sendingInFlight = false;
   private sawLiveGenerationSinceBaseline = false;
   private baselineAssistantText = '';
   private baselineAssistantCount = 0;
   private baselineAssistantKey: string | null = null;
   private deliveredTurnContentSignatures = new Set<string>();
   private lastKnownConversationKey: string;
+  private onSendArmed: (() => void) | null = null;
 
   constructor(opts: DomChatGptAdapterOptions = {}) {
     this.doc = opts.doc ?? document;
@@ -162,20 +164,27 @@ export class DomChatGptAdapter implements PlatformAdapter {
     expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
     options?: SendMessageOptions,
   ): Promise<SendReceipt> {
-    const { receipt, baseline } = await sendMessageToChatGpt(this.doc, text, expected, {
-      documentId: this.documentId,
-      getHref: () => this.win.location.href,
-      replaceDraft: options?.replaceDraft,
-      attachment: options?.attachment,
-      attachmentSettleTimeoutMs: options?.attachmentSettleTimeoutMs,
-    });
-    if (receipt.ok && baseline) {
-      this.recordMountedTurnsAsHistorical(baseline);
-      this.baselineAssistantText = baseline.text;
-      this.activeSubmissionCycle = true;
-      this.sawLiveGenerationSinceBaseline = false;
+    this.sendingInFlight = true;
+    try {
+      const { receipt, baseline } = await sendMessageToChatGpt(this.doc, text, expected, {
+        documentId: this.documentId,
+        getHref: () => this.win.location.href,
+        replaceDraft: options?.replaceDraft,
+        attachment: options?.attachment,
+        attachmentSettleTimeoutMs: options?.attachmentSettleTimeoutMs,
+      });
+      if (receipt.ok && baseline) {
+        this.recordMountedTurnsAsHistorical(baseline);
+        this.baselineAssistantText = baseline.text;
+        this.activeSubmissionCycle = true;
+        this.sawLiveGenerationSinceBaseline = false;
+        this.sendingInFlight = false;
+        this.onSendArmed?.();
+      }
+      return receipt;
+    } finally {
+      this.sendingInFlight = false;
     }
-    return receipt;
   }
 
   async stopGeneration(): Promise<void> {
@@ -269,6 +278,8 @@ export class DomChatGptAdapter implements PlatformAdapter {
     let maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
     let stabilityTimer: ReturnType<typeof setTimeout> | null = null;
     let candidateText: string | null = null;
+    let skippedWhileSending = false;
+    let disposed = false;
     const maxDebounceWaitMs =
       this.debounceMs < 60
         ? Math.max(this.debounceMs * 2, 20)
@@ -327,7 +338,11 @@ export class DomChatGptAdapter implements PlatformAdapter {
         this.activeSubmissionCycle || this.sawLiveGenerationSinceBaseline;
 
       if (!hasPositiveProvenance) {
-        this.recordMountedTurnsAsHistorical(snap);
+        if (!this.sendingInFlight) {
+          this.recordMountedTurnsAsHistorical(snap);
+        } else {
+          skippedWhileSending = true;
+        }
         return;
       }
 
@@ -534,10 +549,29 @@ export class DomChatGptAdapter implements PlatformAdapter {
       });
     }
 
+    const handleSendArmed = () => {
+      if (disposed) return;
+      if (skippedWhileSending) {
+        skippedWhileSending = false;
+        Promise.resolve().then(() => {
+          if (!disposed) {
+            flushEvaluateDom();
+          }
+        });
+      } else if (!debounceTimer && !stabilityTimer) {
+        scheduleCheck();
+      }
+    };
+    this.onSendArmed = handleSendArmed;
+
     this.win.addEventListener('popstate', scheduleCheck);
     this.win.addEventListener('hashchange', scheduleCheck);
 
     return () => {
+      disposed = true;
+      if (this.onSendArmed === handleSendArmed) {
+        this.onSendArmed = null;
+      }
       observer.disconnect();
       this.win.removeEventListener('popstate', scheduleCheck);
       this.win.removeEventListener('hashchange', scheduleCheck);

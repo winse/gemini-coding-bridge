@@ -25,13 +25,10 @@ export const PLATFORM_BLOCK_KEYWORDS = [
   '无法处理你的请求',
 ] as const;
 
-const CAPTCHA_DOM_SELECTOR = [
-  'iframe[src*="recaptcha" i]',
-  'iframe[src*="challenges.cloudflare.com" i]',
-  'iframe[src*="turnstile" i]',
-  'iframe[src*="hcaptcha" i]',
-  'iframe[src*="arkoselabs" i]',
-  'iframe[src*="funcaptcha" i]',
+const CAPTCHA_IFRAME_SRC_RE =
+  /recaptcha|challenges\.cloudflare\.com|turnstile|hcaptcha|arkoselabs|funcaptcha/i;
+
+const CAPTCHA_NON_IFRAME_SELECTOR = [
   '#cf-challenge-running',
   '#challenge-running',
   '#challenge-stage',
@@ -69,9 +66,21 @@ export function detectPlatformHumanIntervention(
   opts: { existingError?: string | null; existingBlocked?: boolean; composerReady?: boolean } = {},
 ): PlatformHumanInterventionResult {
   // 1. Explicit Captcha / Turnstile challenge widgets or Cloudflare interstitial title
-  const captchaNode = Array.from(doc.querySelectorAll<Element>(CAPTCHA_DOM_SELECTOR)).find(
-    (el) => !isInsideGcbUi(el) && isElementVisible(el),
-  );
+  let captchaNode: Element | undefined;
+  const iframes = doc.getElementsByTagName('iframe');
+  for (let i = 0; i < iframes.length; i += 1) {
+    const frame = iframes[i]!;
+    const src = frame.getAttribute('src') ?? '';
+    if (src && CAPTCHA_IFRAME_SRC_RE.test(src) && !isInsideGcbUi(frame) && isElementVisible(frame)) {
+      captchaNode = frame;
+      break;
+    }
+  }
+  if (!captchaNode) {
+    captchaNode = Array.from(doc.querySelectorAll<Element>(CAPTCHA_NON_IFRAME_SELECTOR)).find(
+      (el) => !isInsideGcbUi(el) && isElementVisible(el),
+    );
+  }
   if (captchaNode) {
     const snippet = (captchaNode.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 140);
     return {

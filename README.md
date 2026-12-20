@@ -36,38 +36,38 @@ Start with the three highest-leverage workflows in [`docs/recipes/`](./docs/reci
 
 ## Quick Start (2 Minutes)
 
-### Step 1: Install the Chrome Extension & Rust Native Host
+### Step 1: Install the Chrome Extension & Rust Native Host (Zero-Copy Binding)
 
-Download the latest extension zip from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** (choose one flavor: `google` default / `chatgpt` / `all`), unzip it, and load it at `chrome://extensions/` (**Developer mode -> Load unpacked**). Copy the 32-char **Extension ID** from the extension's Settings panel.
+Download the latest extension zip from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** (choose one flavor: `google` default / `chatgpt` / `all`), unzip it, and load it at `chrome://extensions/` (**Developer mode -> Load unpacked**). All 3 official flavors ship with deterministic fixed extension IDs — **no manual 32-char ID copying required**.
 
-Then install and bind `gcb-host` + `gcb-setup` (automatically verifies `SHA256SUMS.txt`):
+Then install and auto-bind `gcb-host` + `gcb-setup` (automatically verifies `SHA256SUMS.txt` and registers all 3 built-in flavor IDs):
 
 **macOS (ARM64) / Linux (x64):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh \
-  | bash -s -- --extension-id <32-CHAR-EXTENSION-ID> --agent all
+  | bash -s -- --agent auto
 ```
 
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
-# Or run GeminiCodingBridge-Host-Setup-v*.exe (no admin required) from GitHub Releases
+# Or run GeminiCodingBridge-Host-Setup-v*.exe (no admin required) — leave Extension ID blank to auto-bind all 3 flavors
 ```
 
-> Want to run step by step? Install first without flags, then run `gcb-host register --extension-id <ID>` and `gcb-host doctor`.
+> Using a custom-built or Chrome Web Store extension ID? Pass `--extension-id <32-CHAR-ID>` (it will be placed alongside the 3 built-in IDs). Any setup drift can be auto-repaired anytime via `gcb-host doctor --fix --connect-agents`.
 
 ### Step 2: Connect Your Main IDE / CLI (`gcb-dock`)
 
-If you didn't pass `--agent all` above, connect Cursor, Claude Code, Codex, or Antigravity with one command:
+If you didn't pass `--agent auto` above, auto-detect installed IDEs (Cursor, Claude Code, Codex, Antigravity) and connect them with one command:
 
 ```bash
-# Targets: antigravity | cursor | codex | claude | all
-gcb-setup install-agent all
+# Auto-detect installed agents (or target specific ones: antigravity | cursor | codex | claude | all)
+gcb-setup install-agent auto
 ```
 
 * Pure local workspace & lesson tools (`search`, `read_files`, `edit_files`, `lesson_search`, etc.) run **offline in Rust** — GCB never pops up a browser window on IDE startup.
 * Chrome is launched on demand **only** when `gcb_dispatch` delegates a task to a web model and no live browser session is connected.
-* First access to an unauthorized folder triggers an OS-native confirmation dialog. For dedicated/isolated Chrome profiles (`--chrome-user-data-dir`) and anti-throttling setup, see the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)**.
+* Want a separate secondary Chrome account for background workers? Run `gcb-setup init-profile` to initialize `~/.gcb/chrome-profile` with a dedicated anti-throttling launcher. See the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)** for full details.
 
 ---
 
@@ -92,7 +92,9 @@ Open Google AI Studio, ChatGPT, or Gemini Web and toggle the split/fullscreen 3-
 * **Workspace Guardrails**: Only explicitly authorized project folders are accessible. `.env`, private keys, and certificates are hard-blocked by default. Local state uses owner-only permissions (Windows DACL / Unix `0700` & `0600`).
 * **Transparent Data Flow**: File edits, shell commands, and local MCP credentials never leave your machine. Only queried code snippets and denoised command summaries are sent to the web model you are already logged into.
 
-> **Account Hygiene Note**: GCB automates your browser session on web models you already subscribe to. For heavy `gcb-dock` delegation, we recommend using a dedicated Chrome profile (`--chrome-user-data-dir`) and keeping background concurrency conservative.
+* **Account Safety & DOM Resilience**: `gcb-dock` enforces conservative defaults (`max_concurrent_per_platform = 1`, jittered dispatch cooldown, and a 30/hour soft warning), pauses gracefully as `paused_needs_human` with a Workbench takeover banner if a platform triggers Captcha/re-auth/rate-limit, and supports 30-second hot-patching of upstream DOM changes via `~/.gcb/selector-overrides.json`.
+
+> **Account Hygiene Note**: GCB automates your browser session on web models you already subscribe to. For heavy `gcb-dock` delegation, run `gcb-setup init-profile` to spin up an isolated secondary Chrome profile (`~/.gcb/chrome-profile`).
 
 ---
 
@@ -119,15 +121,18 @@ npm run build:chatgpt    # or npm run zip:chatgpt
 # All 3 platforms
 npm run build:all        # or npm run zip:all
 
-# Build / zip all 3 isolated flavors at once
+# Build / zip all 3 isolated flavors at once (includes deterministic manifest.key for zero-copy binding)
 npm run build:flavors    # or npm run zip:flavors
+
+# Chrome Web Store keyless package (google minimal-permission flavor)
+npm run zip:store:google
 ```
 
-| Flavor | Platforms Included | `host_permissions` | Notes |
+| Flavor | Platforms Included | `host_permissions` | Fixed Extension ID |
 | :--- | :--- | :--- | :--- |
-| `google` (default) | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | Zero ChatGPT code or permissions |
-| `chatgpt` | ChatGPT Web | `chatgpt.com/*` | Zero Google adapter code or permissions |
-| `all` | Gemini + AI Studio + ChatGPT | All 3 origins | Full dedicated TypeScript adapters |
+| `google` (default) | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | `ffhibmpikdoknekccejhjabgkmjmaplm` |
+| `chatgpt` | ChatGPT Web | `chatgpt.com/*` | `ajjkajddpkkbfknjndjgilnjgdgodlia` |
+| `all` | Gemini + AI Studio + ChatGPT | All 3 origins | `iggckbceopfedelaaghgppeejbdfdolc` |
 
 </details>
 

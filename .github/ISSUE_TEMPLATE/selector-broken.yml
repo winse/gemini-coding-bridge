@@ -34,7 +34,7 @@ body:
     id: version
     attributes:
       label: GCB Version & Browser
-      placeholder: "e.g., v0.2.7 / Chrome 135 on Windows 11"
+      placeholder: "e.g., v0.3.0 / Chrome 135 on Windows 11"
     validations:
       required: true
 

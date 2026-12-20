@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$ExtensionId,
+    [Parameter(Mandatory = $false)]
+    [string]$ExtensionId = "",
 
     [Parameter(Mandatory = $false)]
     [string]$HostExePath = "",
@@ -13,10 +13,28 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Validate strict 32-char Chrome Extension ID (a-p lowercase); forbid wildcards
-if ($ExtensionId -notmatch '^[a-p]{32}$') {
-    throw "Invalid Chrome Extension ID '$ExtensionId'. Expected exact 32 lowercase characters [a-p] (wildcards are forbidden)."
+$BuiltinExtensionIds = @(
+    "ffhibmpikdoknekccejhjabgkmjmaplm", # google
+    "ajjkajddpkkbfknjndjgilnjgdgodlia", # chatgpt
+    "iggckbceopfedelaaghgppeejbdfdolc"  # all
+)
+
+$TrimmedExtId = if ($null -eq $ExtensionId) { "" } else { $ExtensionId.Trim() }
+# Validate strict 32-char Chrome Extension ID (a-p lowercase) when provided; forbid wildcards
+if (-not [string]::IsNullOrEmpty($TrimmedExtId) -and ($TrimmedExtId -notmatch '^[a-p]{32}$')) {
+    throw "Invalid Chrome Extension ID '$TrimmedExtId'. Expected exact 32 lowercase characters [a-p] (wildcards are forbidden), or omit -ExtensionId to bind all 3 built-in flavors."
 }
+
+$AllowedIds = [System.Collections.Generic.List[string]]::new()
+if (-not [string]::IsNullOrEmpty($TrimmedExtId)) {
+    $AllowedIds.Add($TrimmedExtId)
+}
+foreach ($id in $BuiltinExtensionIds) {
+    if (-not $AllowedIds.Contains($id)) {
+        $AllowedIds.Add($id)
+    }
+}
+$AllowedOrigins = @($AllowedIds | ForEach-Object { "chrome-extension://$_/" })
 
 if ([string]::IsNullOrWhiteSpace($HostExePath)) {
     $HostExePath = Join-Path $InstallDir "gcb-host.exe"
@@ -35,9 +53,7 @@ $ManifestObject = [ordered]@{
     description     = "Gemini Coding Bridge local host"
     path            = $ResolvedExe
     type            = "stdio"
-    allowed_origins = @(
-        "chrome-extension://$ExtensionId/"
-    )
+    allowed_origins = $AllowedOrigins
 }
 
 $JsonUtf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -56,4 +72,4 @@ Set-ItemProperty -LiteralPath $RegistryKeyPath -Name "(Default)" -Value $Manifes
 Write-Host "[OK] Registered com.geminicoding.bridge in HKCU"
 Write-Host "     Manifest : $ManifestPath"
 Write-Host "     Host EXE : $ResolvedExe"
-Write-Host "     Origin   : chrome-extension://$ExtensionId/"
+Write-Host "     Origins  : $($AllowedOrigins -join ', ')"

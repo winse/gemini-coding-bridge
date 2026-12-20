@@ -9,8 +9,11 @@
 完成基础扩展安装与 Native Host 绑定（参考 [快速上手](../README.md#快速上手) 或 [Windows 安装指南](./INSTALL_WINDOWS.md)）后，你可以直接在 **Rust 桌面控制中心（`gcb-setup.exe` 右侧卡片 2）** 或 **浏览器扩展初始化配置页（`setup.html` 卡片 4）** 勾选宿主并填写多账号 Chrome 目录后点击 **「一键写入外部 Agent Dock 配置」**，也可以运行**一条命令**完成接入：
 
 ```bash
-# 一次性自动写入 Antigravity / Cursor / Codex / Claude Code 的 MCP 配置，
-# 并投放防套娃技能文档到 ~/.agents/skills/gcb-dock/SKILL.md
+# 推荐：自动探测本机已安装的 Antigravity / Cursor / Codex / Claude Code 并写入 MCP 配置，
+# 同时投放防套娃技能文档到 ~/.agents/skills/gcb-dock/SKILL.md
+gcb-setup install-agent auto
+
+# 或一次性写入全部四大宿主
 gcb-setup install-agent all
 ```
 
@@ -38,7 +41,18 @@ gcb-setup install-agent codex --dry-run
 
 如果你有多个 Google / Gemini Advanced / AI Studio 账号，或者希望把「自动化跑代码的后台 Chrome」与「日常浏览网页的主 Chrome」彻底分开，可以通过环境变量或 CLI 参数指定专属的 Chrome 数据目录与 Profile。
 
-### 方式 A：安装宿主配置时一键固化（推荐）
+### 方式 0：一键初始化独立隔离小号目录（最省心，V12 新增）
+
+不想手动拼装 Chrome 启动参数？直接运行 `init-profile`（或在 Windows `gcb-setup.exe` 中点击 **「一键初始化独立 Chrome Profile」**）：
+
+```bash
+# 创建 ~/.gcb/chrome-profile、生成带防休眠参数的跨平台启动脚本，并自动绑定到已安装的 IDE
+gcb-setup init-profile --bind-agent auto --desktop-shortcut
+```
+
+执行后会生成 `~/.gcb/launch-gcb-chrome.cmd`（Windows）或 `~/.gcb/launch-gcb-chrome.sh`（macOS / Linux）；首次用该脚本打开独立 Chrome、加载官方扩展并登录目标账号后，即可长期与日常浏览器彻底隔离运行（因官方扩展已内置固定 `manifest.key`，无需为新 Profile 重复复制扩展 ID）。
+
+### 方式 A：安装宿主配置时一键固化（自定义路径）
 
 ```bash
 # Windows 示例：绑定独立 Chrome 数据目录与 Profile
@@ -54,7 +68,7 @@ gcb-setup install-agent all \
 
 执行后，`gcb-setup` 会自动在对应宿主的 `mcpServers.gcb-dock.env`（或 Codex 的 `[mcp_servers.gcb-dock.env]`）中写入环境变量。
 
-> **首次使用新的 `--chrome-user-data-dir` 注意事项**：全新的 Chrome 数据目录是一个干净的浏览器环境。首次使用前，请在该 Chrome 实例里加载一次 Gemini Coding Bridge 扩展、运行一次 `gcb-setup` 绑定该实例的 32 位扩展 ID，并登录对应的 Google 账号；之后每次离线派活都会自动拉起并复用这个独立实例。
+> **首次使用新的 `--chrome-user-data-dir` 注意事项**：全新的 Chrome 数据目录是一个干净的浏览器环境。首次使用前，请在该 Chrome 实例里加载一次 Gemini Coding Bridge 官方扩展并登录对应账号即可（官方三风味构建已内置固定 `manifest.key`，`gcb-host register` 默认已绑定全部 3 个固定 ID，无需重新复制绑定；仅使用未固定公钥的自建包时才需额外绑定 ID）。
 
 ### 方式 B：通过环境变量或 `mcp-stdio` 参数灵活覆盖
 
@@ -69,6 +83,10 @@ gcb-setup install-agent all \
 | `GCB_AUTO_LAUNCH_TIMEOUT_SEC` | `--auto-launch-timeout-sec <sec>` | `25`（范围 `1..=120`） | 自动拉起浏览器后等待扩展与 Loopback 端口上线的超时秒数 |
 | `GCB_AUTO_LAUNCH_BROWSER` | `--no-auto-launch` | `1`（默认开启） | 设为 `0` / `false` 可关闭自动拉起浏览器（离线时直接返回 `GCB_BROWSER_OFFLINE`） |
 | `GCB_AUTO_PROMPT_AUTHORIZE` | — | `1`（默认开启） | 设为 `0` / `false` 可关闭未授权目录弹窗（未授权时直接返回 `WORKSPACE_NOT_AUTHORIZED`） |
+| `GCB_DOCK_MAX_CONCURRENT_PER_PLATFORM` | — | `1`（范围 `1..=8`） | 单个网页平台默认并发上限（V12 风控护栏），按需显式调高 |
+| `GCB_DOCK_DISPATCH_COOLDOWN_MS` | — | `1500`（上限 `60000`） | 同平台两次派发之间的基础冷却毫秒数 |
+| `GCB_DOCK_DISPATCH_JITTER_MS` | — | `1500`（上限 `60000`） | 同平台派发冷却叠加的随机抖动区间（毫秒），避免机械高频节奏 |
+| `GCB_DOCK_HOURLY_SOFT_LIMIT` | — | `30`（`0` 关闭） | 过去 60 分钟派发总数软告警阈值，触发后在 MCP 结果与 `gcb_status` 中附带提醒 |
 
 自定义 MCP JSON 配置示例（例如在 Cursor 中同时挂载两个不同 Google 账号的 Dock）：
 
@@ -197,18 +215,26 @@ gcb-setup install-agent all \
    - 打开任意 GCB 工作台，左侧会话栏与任务列表会实时显示带有来源徽章（如 `Cursor`、`Antigravity`、`Codex`、`Claude Code`）的外部任务进度；遇到需要人工确认的命令锁或想手动介入微调时，点击 **接管** 即可立即暂停自动循环并跳转到对应后台标签页。
    - 在工作台 **设置 -> 外部 Agent 协同（GCB Dock）** 中，可随时开关外部调度、调整默认平台（随当前扩展编译模式展示可用平台）、设置最大并发后台标签页数或切换安全编辑自动放行策略。
 
+4. **风控护栏与 Captcha / 登录过期优雅暂停（`paused_needs_human`）**：
+   - `gcb-dock` 默认以单平台 `max_concurrent_per_platform = 1` + 抖动冷却（`1.5s–3.0s`）+ 每小时 `30` 次软告警节奏派发，防止外部 Agent 死循环误伤主力账号。
+   - 若后台标签页命中人机验证（Captcha / Cloudflare Turnstile）、登录态过期或站点限流提示，适配器不会盲目重试或干等超时，而是将任务平滑置为 `paused_needs_human`、保持原标签页驻留，并立即向 MCP 调用方返回结构化状态（含 `reason_kind` 与 `recovery_hint`），同时在工作台顶部弹出 **「需人工验证/登录」** 接管横幅；在浏览器手动完成验证后，点击 **恢复执行**（或调用 `dock.resume`）即可原地续跑。
+
 ## 6. 诊断与常用 CLI 命令（无头 / 批量环境）
 
 虽然日常桌面使用已支持自动拉起 Chrome 与弹窗授权，在脚本化预配或排查连接问题时仍可使用以下 CLI 命令（`gcb-setup` 与 `gcb-host` 均支持）：
 
 ```bash
-# 1. 全链路体检：检查 Native Host 注册表/清单、~/.gcb/daemon.json、127.0.0.1 Loopback 端口、防套娃 Skill 及四大宿主配置
-gcb-setup doctor-agent
+# 1. 全链路体检与一键自愈修复（自动修补损坏的 Native Host 清单/路径、清理禁用防套娃目录、补齐 SKILL.md，并可按需接入已检测 IDE）
+gcb-host doctor --fix --connect-agents
+gcb-setup doctor-agent --fix
 
-# 2. 预检某个目录的归一化路径、Git 根目录探测结果及当前授权归属作用域（exact / scoped_child）
+# 2. 初始化独立隔离 Chrome 小号目录与防休眠启动脚本
+gcb-setup init-profile --bind-agent auto
+
+# 3. 预检某个目录的归一化路径、Git 根目录探测结果及当前授权归属作用域（exact / scoped_child）
 gcb-setup resolve-workspace --dir "E:\winsegit\gemini-coding-bridge"
 
-# 3. 命令行静默预授权顶层代码目录或单个仓库（无需等待首次弹窗）
+# 4. 命令行静默预授权顶层代码目录或单个仓库（无需等待首次弹窗）
 gcb-setup authorize-dir "E:\winsegit" --allow-subdirectories
 ```
 

@@ -335,10 +335,9 @@ describe('Compile-Time 3-Flavor Platform Architecture & Dedicated ChatGPT TS Ada
     expect(receipt.ok).toBe(true);
     expect(voiceClicked).toBe(false);
 
-    await new Promise((r) => setTimeout(r, 180));
+    await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 1200, interval: 20 });
     stopObs();
 
-    expect(completed).toHaveLength(1);
     expect(JSON.parse(completed[0]![0]!)).toMatchObject({ v: 1, type: 'done', summary: 'All good' });
 
     const snap = await adapter.snapshot();
@@ -443,10 +442,9 @@ describe('Compile-Time 3-Flavor Platform Architecture & Dedicated ChatGPT TS Ada
       <button type="button" aria-label="复制">Copy</button>
     `;
 
-    await new Promise((r) => setTimeout(r, 200));
+    await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 1200, interval: 20 });
     stopObs();
 
-    expect(completed).toHaveLength(1);
     expect(JSON.parse(completed[0]![0]!)).toMatchObject({ v: 1, type: 'done', round: 2 });
     const finalSnap = await adapter.snapshot();
     expect(finalSnap.generating).toBe(false);
@@ -2230,11 +2228,16 @@ describe('Compile-Time 3-Flavor Platform Architecture & Dedicated ChatGPT TS Ada
     stateBox.appendChild(footer);
     actionBtn.setAttribute('aria-label', '开始语音');
 
-    await new Promise((r) => setTimeout(r, 220));
-    const completed = events.find((e) => e.type === 'turn_completed');
-    expect(completed).toBeDefined();
-    expect(completed?.displayProse).toBe('官方结论：Branch 隔离的是模型结构，权限控制位于资源层级。');
-    expect(completed?.displayProse).not.toContain('查询 Foundry 本体分支权限配置');
+    const completed = await vi.waitFor(
+      () => {
+        const hit = events.find((e) => e.type === 'turn_completed');
+        expect(hit).toBeDefined();
+        return hit!;
+      },
+      { timeout: 1200, interval: 20 },
+    );
+    expect(completed.displayProse).toBe('官方结论：Branch 隔离的是模型结构，权限控制位于资源层级。');
+    expect(completed.displayProse).not.toContain('查询 Foundry 本体分支权限配置');
 
     unsubscribe();
   });

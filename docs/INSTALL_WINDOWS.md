@@ -9,16 +9,17 @@
 ```powershell
 cd extension
 npm install
-# 可选：注入固定 RSA 公钥以获得恒定 32 位 Chrome 扩展 ID
-# $env:GCB_EXTENSION_PUBLIC_KEY = "<Base64PublicKey>"
+# 官方三风味已内置固定 RSA 公钥与确定性 32 位扩展 ID（免手抄绑定）；
+# 仅需自定义私钥/公钥时才需设置 $env:GCB_EXTENSION_PUBLIC_KEY = "<Base64PublicKey>"
 
 # 按需选择一种编译模式（输出到 extension/.output/chrome-mv3/）：
-npm run build            # 默认 google 模式：Gemini Web + Google AI Studio
-# npm run build:chatgpt  # 仅 ChatGPT Web（仅申请 chatgpt.com 权限）
-# npm run build:all      # 三平台全量：Gemini Web + Google AI Studio + ChatGPT Web
+npm run build            # 默认 google 模式：Gemini Web + Google AI Studio (ffhibmpikdoknekccejhjabgkmjmaplm)
+# npm run build:chatgpt  # 仅 ChatGPT Web (ajjkajddpkkbfknjndjgilnjgdgodlia)
+# npm run build:all      # 三平台全量 (iggckbceopfedelaaghgppeejbdfdolc)
 
 # 或一键同时产出三套独立目录与 ZIP：
 # npm run zip:flavors    # -> .output/{google,chatgpt,all}/chrome-mv3 及对应 ZIP
+# npm run zip:store:google # Chrome Web Store 上架用无 key 包
 ```
 
 构建完成后，单模式扩展目录位于 `extension/.output/chrome-mv3/`（三模式批量构建位于 `extension/.output/{google,chatgpt,all}/chrome-mv3/`），包含工作台 `workbench.html`、侧边栏 `sidepanel.html` 与一站式初始化注册页 `setup.html`。
@@ -38,11 +39,10 @@ cargo build --release --bin gcb-host --bin gcb-setup
 
 无需拷贝或执行任何 PowerShell / CLI 命令，两步即可完成全部初始化：
 
-1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，加载 `extension/.output/chrome-mv3`。
-2. 打开扩展侧边栏右上角 **设置** 管理面板（或首次安装自动弹出的绑定页），在 **Chrome 扩展固定 ID** 栏点击 **复制 ID**。
-3. 双击运行 `host\target\release\gcb-setup.exe`（或 `installer\windows\Launch-Setup.cmd`），在桌面控制中心一站式完成：
-   - **卡片 1 · Native Host 与 Chrome 扩展绑定**：点击 **粘贴剪贴板** 填入 32 位扩展 ID，点击 **一键绑定并初始化 Host**，自动完成二进制同步部署、写入 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
-   - **卡片 2 · GCB Dock 外部 Agent 协同与多账号 Chrome**：勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），可选填入多账号专属 Chrome 数据目录（`--user-data-dir`）与 Profile 子目录名，点击 **一键写入 / 更新外部 Agent Dock 配置**。
+1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，加载 `extension/.output/chrome-mv3`（或解压后的官方三风味扩展目录）。
+2. 双击运行 `host\target\release\gcb-setup.exe`（或 `installer\windows\Launch-Setup.cmd` / `GeminiCodingBridge-Host-Setup-v*.exe`），在桌面控制中心一站式完成：
+   - **卡片 1 · Native Host 与 Chrome 扩展零拷贝绑定**：官方三风味扩展可直接**留空扩展 ID**（或按需粘贴自定义/商店版 32 位 ID），点击 **一键绑定并初始化 Host**，自动完成二进制同步部署、写入包含全部三风味固定 ID 的 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
+   - **卡片 2 · GCB Dock 外部 Agent 协同与独立小号 Chrome**：可点击 **一键初始化独立 Chrome Profile**（生成 `~/.gcb/chrome-profile` 与防休眠启动脚本），勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），点击 **一键写入 / 更新外部 Agent Dock 配置**。
    - **卡片 3 · 已授权本地项目目录管理**：可视化查看所有已授权目录、添加工程或顶层父目录、一键切换「子目录自动收窄派发」或撤销授权（未提前添加的目录在首次派活时也会自动弹窗确认加入）。
    - **卡片 4 · 浏览器后台常驻与防休眠节流**：一键复制 `chrome://settings/performance` 或 `edge://settings/system` 与当前编译模式对应域名（`gemini.google.com` / `aistudio.google.com` / `chatgpt.com`）加入白名单，关闭节能/效率模式，防止切后台时流式生成被浏览器冻结。
 4. 回到浏览器扩展 **初始化与配置页（`setup.html`）** 或侧边栏 **设置**，还可按需微调 **第一次会话（Round 1）启动注入内容**（技术栈/2层目录树、Git 分支状态、`AGENTS.md`/`GEMINI.md`/`CLAUDE.md` 项目规范、本地 MCP 工具摘要）、默认执行权限档位以及 Dock 后台并发标签页数。
@@ -52,13 +52,16 @@ cargo build --release --bin gcb-host --bin gcb-setup
 `gcb-host.exe` 原生内置免脚本自注册与健康检查命令：
 
 ```powershell
-# 一行命令完成清单写入、HKCU 注册表登记与初始工作区授权
-.\host\target\release\gcb-host.exe register `
-  --extension-id "<你的32位扩展ID>" `
-  --workspace "D:\workspace\my-project"
+# 一行命令零拷贝自动绑定全部三风味固定 ID、登记 HKCU 注册表并可选授权初始工作区
+.\host\target\release\gcb-host.exe register --workspace "D:\workspace\my-project"
 
-# 检查清单合法性、可执行文件与 HKCU 注册表状态
-.\host\target\release\gcb-host.exe doctor
+# 如需额外绑定自定义/商店版 32 位扩展 ID，可追加 --extension-id "<32位ID>"
+
+# 检查清单合法性、可执行文件、HKCU 注册表并一键自愈修复（可加 --connect-agents 自动接入已检测 IDE）
+.\host\target\release\gcb-host.exe doctor --fix
+
+# 一键初始化独立小号 Chrome 隔离配置目录与防休眠启动脚本
+.\host\target\release\gcb-setup.exe init-profile --bind-agent auto
 ```
 
 发行版安装包可通过 Inno Setup 6 编译 `ISCC.exe .\installer\windows\installer.iss` 生成普通用户权限安装程序。

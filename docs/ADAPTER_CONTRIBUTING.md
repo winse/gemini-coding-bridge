@@ -13,11 +13,34 @@ extension/src/adapter/
 ├── gemini/      # gemini.google.com (selectors.ts, sender.ts, reader.ts, model-picker.ts, composer-*)
 ├── aistudio/    # aistudio.google.com
 ├── chatgpt/     # chatgpt.com
-├── common/      # shared helpers
+├── common/      # shared helpers (dom.ts, selector-health.ts 3-tier chain & health probe)
 └── registry.ts  # compile-time flavor registration
 ```
 
-> **Compile-time isolation rule (ADR-12)**: Never import ChatGPT-specific symbols inside `gemini/` or `aistudio/`, and vice versa. CI enforces that the `google` flavor bundle contains zero ChatGPT code or `chatgpt.com` strings.
+> **Compile-time isolation rule (ADR-12)**: Never import ChatGPT-specific symbols inside `gemini/` or `aistudio/`, and vice versa. Keep `/*#__PURE__*/ createLiveSelectorTable(...)` annotations intact in `selectors.ts` — CI enforces that the `google` flavor bundle contains zero ChatGPT code or `chatgpt.com` strings.
+
+---
+
+## 1.5 30-Second Local Hot-Patch (`~/.gcb/selector-overrides.json`)
+
+Need an immediate workaround while waiting for a new release? `gcb-host` automatically loads `~/.gcb/selector-overrides.json` (or `GCB_SELECTOR_OVERRIDES_PATH`) on startup and pushes sanitized overrides to the extension on Native Messaging handshake:
+
+```json
+{
+  "gemini": {
+    "input": ["div.new-composer[contenteditable='true']"],
+    "sendButton": {
+      "primary": ["button[data-testid='new-send-btn']"],
+      "fallback": ["button[aria-label*='Send']"],
+      "mode": "prepend"
+    }
+  }
+}
+```
+
+* Supported platform keys: `gemini`, `aistudio`, `chatgpt`.
+* Each anchor accepts either a string/array (prepended to `primary`) or `{ primary?, fallback?, semantic?, mode?: "prepend" | "replace" }`.
+* When the Workbench DOM Health Probe detects degraded or broken anchors, a top banner shows the exact failed anchor names along with **Copy sanitized DOM diagnostic summary** (strips all private text/emails/IDs automatically) and **Reload overrides** buttons.
 
 ---
 
@@ -32,7 +55,7 @@ extension/src/adapter/
 3. Prefer **stable semantic attributes** over obfuscated utility classes:
    * Best: `data-testid`, `data-turn-key`, `role`, `aria-label`, custom element tag names (e.g. `rich-textarea`).
    * Avoid: hashed CSS class names (e.g. `.css-1a2b3c` or Tailwind layout classes) unless scoped inside a stable parent.
-4. Add the new selector as a **primary or fallback candidate** in `extension/src/adapter/<platform>/selectors.ts` rather than deleting a recently working selector immediately (sites often A/B-test rollouts across accounts).
+4. Add the new selector into the appropriate tier (`primary`, `fallback`, or `semantic`) inside `extension/src/adapter/<platform>/selectors.ts` (backed by `createLiveSelectorTable`) rather than deleting a recently working selector immediately (sites often A/B-test rollouts across accounts).
 
 ---
 
@@ -44,12 +67,13 @@ npm ci
 npm run typecheck
 npm test
 npm run zip:flavors
+npm run zip:store:google
 ```
 
 Confirm all checks pass:
 * `npm run typecheck` — zero TypeScript errors.
 * `npm test` — all Vitest adapter & workbench regression tests pass (add a small DOM fixture test for the new selector!).
-* `npm run zip:flavors` — verifies `google`, `chatgpt`, and `all` bundles build cleanly without cross-flavor leakage.
+* `npm run zip:flavors` & `npm run zip:store:google` — verifies `google`, `chatgpt`, `all`, and keyless Chrome Web Store bundles build cleanly with deterministic IDs and zero cross-flavor leakage.
 
 ---
 

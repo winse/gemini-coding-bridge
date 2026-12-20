@@ -39,34 +39,34 @@
 
 ## 快速上手
 
-### 1. 安装扩展与本地助手
+### 1. 安装扩展与本地助手（零拷贝自动绑定）
 
 前往 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载最新版本的扩展压缩包（按需选择 `google` 默认 / `chatgpt` / `all`）：
 
-1. **安装 Chrome 扩展**：解压扩展压缩包，打开 `chrome://extensions/` 开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 选择解压目录；打开扩展右侧面板的 **设置**，复制 32 位 **扩展固定 ID**。
-2. **一行命令安装并绑定本地助手（Rust Native Host，自动校验 `SHA256SUMS.txt`）**：
+1. **安装 Chrome 扩展**：解压扩展压缩包，打开 `chrome://extensions/` 开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 选择解压目录。官方三风味扩展均已内置固定 `manifest.key`，**无需手动复制 32 位扩展 ID**。
+2. **一行命令安装并自动绑定本地助手（Rust Native Host，自动校验 `SHA256SUMS.txt` 并默认绑定全部三风味 ID）**：
    - **macOS (ARM64) / Linux (x64)**：
      ```bash
      curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh \
-       | bash -s -- --extension-id 你的32位扩展ID --agent all
+       | bash -s -- --agent auto
      ```
    - **Windows（PowerShell 一行脚本或图形安装包）**：
      ```powershell
      irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
      ```
-     也可直接下载运行 `GeminiCodingBridge-Host-Setup-v*.exe`（免管理员权限），按向导粘贴 32 位扩展 ID 完成一键绑定。
-3. **添加项目目录**：回到扩展 **设置** 确认显示 **本地已连接**，添加要操作的本地项目目录，打开对应模型网页（AI Studio / ChatGPT / Gemini）呼出工作台即可使用。
+     也可直接下载运行 `GeminiCodingBridge-Host-Setup-v*.exe`（免管理员权限），**留空扩展 ID** 直接下一步即可一键绑定三风味固定 ID。
+3. **添加项目目录**：打开任意支持的模型网页（AI Studio / ChatGPT / Gemini）或扩展设置页确认显示 **本地已连接**，添加要操作的本地项目目录即可使用；若环境出现异常，随时运行 `gcb-host doctor --fix --connect-agents` 一键自愈修复。
 
-### 2. 接入 Cursor / Claude Code / Codex / Antigravity（推荐）
+### 2. 自动探测并接入 Cursor / Claude Code / Codex / Antigravity（推荐）
 
-如果安装时未顺带执行 `--agent all`，随时运行一条命令即可无损写入 MCP 配置与防套娃技能说明：
+如果安装时未顺带执行 `--agent auto`，随时运行一条命令自动探测本机已安装的 IDE / CLI 并无损写入 MCP 配置与防套娃技能说明：
 
 ```bash
-# 可选目标：antigravity | cursor | codex | claude | all
-gcb-setup install-agent all
+# 自动探测本机已安装的宿主（也可显式指定：antigravity | cursor | codex | claude | all）
+gcb-setup install-agent auto
 ```
 
-只有真正派发网页后台任务（`gcb_dispatch`）且浏览器未在线时才会按需拉起 Chrome；首次访问未授权目录会弹出原生确认框。多账号 Chrome 隔离、后台防休眠配置与场景示例见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)。
+只有真正派发网页后台任务（`gcb_dispatch`）且浏览器未在线时才会按需拉起 Chrome；首次访问未授权目录会弹出原生确认框。想把后台 Worker 与日常浏览账号隔离开，可运行 `gcb-setup init-profile` 一键初始化 `~/.gcb/chrome-profile` 独立小号启动器；更多细节见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)。
 
 ## 常用指令
 
@@ -84,7 +84,8 @@ gcb-setup install-agent all
 - **最小权限与编译期隔离**：扩展仅申请 `nativeMessaging`、`storage`、`sidePanel` 以及当前编译模式对应平台的精确 `host_permissions`（无 `<all_urls>`、无动态远程代码加载、无多余域名权限）。
 - **目录锁死与敏感拦截**：仅能访问手动授权的项目目录（支持父目录自动收窄至子项目作用域），本地状态文件启用宿主账户专属 ACL/权限保护，默认拦截 `.env`、私钥与证书文件；提供 **Ask（只读）/ Edit（默认）/ Agent** 三档运行模式（支持会话级记忆）。
 - **数据流向透明**：文件读写、命令执行与本地 MCP 环境变量密钥均留在你的电脑上；仅工具读取的代码片段与降噪后的命令输出摘要会发送到你当前登录的目标网页模型。
-- **账号使用建议**：高频使用 `gcb-dock` 后台派发时，建议通过 `--chrome-user-data-dir` 绑定独立 Chrome 配置目录并保持保守并发度，避免触发目标站点风控或人机校验。
+- **风控护栏与 DOM 抗改版自救**：`gcb-dock` 默认启用每平台 `1` 并发、随机抖动冷却与每小时 `30` 次派发软告警；遇到人机验证（Captcha）、登录过期或站点限流时自动置为 `paused_needs_human` 并在工作台弹出人工接管恢复横幅；若上游网页 DOM 改版，可通过 `~/.gcb/selector-overrides.json` 在 30 秒内热覆写选择器应急自救。
+- **账号使用建议**：高频使用 `gcb-dock` 后台派发时，建议运行 `gcb-setup init-profile` 初始化独立 Chrome 隔离目录（`~/.gcb/chrome-profile`）并绑定小号使用。
 
 ## 从源码构建
 
@@ -108,18 +109,21 @@ npm run build:chatgpt    # 或 npm run zip:chatgpt
 # 方式 C：Gemini Web + Google AI Studio + ChatGPT Web 三平台全量
 npm run build:all        # 或 npm run zip:all
 
-# 一键同时构建 / 打包全部三套独立产物：
+# 一键同时构建 / 打包全部三套独立产物（均内置固定 manifest.key，免手抄 ID）：
 # 解压目录：.output/{google,chatgpt,all}/chrome-mv3
 # ZIP 包：  .output/gemini-coding-bridge-<version>-{google,chatgpt,all}-chrome.zip
 npm run build:flavors    # 或 npm run zip:flavors
+
+# Chrome Web Store 上架专用无 key 包（google 最小权限版）：
+npm run zip:store:google
 ```
 
-| 打包模式 | 包含平台 | `host_permissions` | 说明 |
+| 打包模式 | 包含平台 | `host_permissions` | 内置固定扩展 ID |
 | :--- | :--- | :--- | :--- |
-| `google`（默认） | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | 零 ChatGPT 代码与权限 |
-| `chatgpt` | ChatGPT Web | `chatgpt.com/*` | 零 Gemini / AI Studio 适配器与权限 |
-| `all` | Gemini + AI Studio + ChatGPT | 全部 3 个站点 | 三平台专用 TS Adapter 全量内置 |
+| `google`（默认） | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | `ffhibmpikdoknekccejhjabgkmjmaplm` |
+| `chatgpt` | ChatGPT Web | `chatgpt.com/*` | `ajjkajddpkkbfknjndjgilnjgdgodlia` |
+| `all` | Gemini + AI Studio + ChatGPT | 全部 3 个站点 | `iggckbceopfedelaaghgppeejbdfdolc` |
 
-在 `chrome://extensions/` 加载对应 `chrome-mv3` 目录，并用 `gcb-setup` 绑定 32 位扩展 ID 即可使用。
+在 `chrome://extensions/` 加载对应 `chrome-mv3` 目录，并运行 `gcb-host register`（零参数自动绑定全部三风味固定 ID）即可使用。
 
 更多文档：[文档导航](./docs/README.md) · [GCB Dock 协同指南](./docs/DOCK_GUIDE.md) · [实战配方集](./docs/recipes/README.md) · [Windows 安装指南](./docs/INSTALL_WINDOWS.md) · [适配器贡献指南](./docs/ADAPTER_CONTRIBUTING.md) · [架构决策（ADR）](./docs/ADR.md) · [技术规范基线（SPEC）](./docs/SPEC.md)

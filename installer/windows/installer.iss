@@ -4,7 +4,7 @@
 
 #define MyAppName "Gemini Coding Bridge Host"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.7"
+  #define MyAppVersion "0.3.0"
 #endif
 #define MyAppPublisher "Gemini Coding Bridge Contributors"
 #define MyHostName "com.geminicoding.bridge"
@@ -65,11 +65,11 @@ procedure InitializeWizard;
 begin
   ExtensionIdPage := CreateInputQueryPage(
     wpSelectDir,
-    '绑定 Chrome 扩展 ID',
-    '请输入已安装的 Gemini Coding Bridge 固定 Chrome 扩展 ID（32 位小写字母 a-p，禁止通配符）',
-    '可在 chrome://extensions 开启开发者模式后复制 32 位扩展 ID：'
+    '绑定 Chrome 扩展 ID（留空自动零拷贝绑定）',
+    '留空将自动绑定官方全部三风味固定扩展 ID（google / chatgpt / all）；仅需额外绑定自建或商店版 ID 时填写。',
+    '可选：输入自定义 32 位小写 Chrome 扩展 ID（仅限字符 a-p，禁止通配符 *；默认留空直接点下一步）：'
   );
-  ExtensionIdPage.Add('Chrome Extension ID:', False);
+  ExtensionIdPage.Add('Chrome Extension ID (可选，留空自动绑定三风味):', False);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -80,9 +80,9 @@ begin
   if CurPageID = ExtensionIdPage.ID then
   begin
     ExtId := Trim(ExtensionIdPage.Values[0]);
-    if not IsValidChromeExtensionId(ExtId) then
+    if (ExtId <> '') and (not IsValidChromeExtensionId(ExtId)) then
     begin
-      MsgBox('请输入合法的 32 位小写 Chrome 扩展 ID（仅限字符 a-p，不允许使用通配符 *）。', mbError, MB_OK);
+      MsgBox('请输入合法的 32 位小写 Chrome 扩展 ID（仅限字符 a-p，不允许使用通配符 *），或留空以自动绑定官方三风味固定 ID。', mbError, MB_OK);
       Result := False;
     end;
   end;
@@ -90,7 +90,10 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ManifestPath, EscapedExePath, ExtId, JsonContent: String;
+  ManifestPath, EscapedExePath, ExtId, OriginsJson, JsonContent: String;
+  BuiltinIds: array[0..2] of String;
+  I: Integer;
+  FirstOrigin: Boolean;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -99,6 +102,28 @@ begin
     StringChangeEx(EscapedExePath, '\', '\\', True);
     ManifestPath := ExpandConstant('{app}\{#MyHostName}.json');
 
+    BuiltinIds[0] := 'ffhibmpikdoknekccejhjabgkmjmaplm';
+    BuiltinIds[1] := 'ajjkajddpkkbfknjndjgilnjgdgodlia';
+    BuiltinIds[2] := 'iggckbceopfedelaaghgppeejbdfdolc';
+
+    OriginsJson := '';
+    FirstOrigin := True;
+    if ExtId <> '' then
+    begin
+      OriginsJson := '    "chrome-extension://' + ExtId + '/"';
+      FirstOrigin := False;
+    end;
+    for I := 0 to 2 do
+    begin
+      if BuiltinIds[I] <> ExtId then
+      begin
+        if not FirstOrigin then
+          OriginsJson := OriginsJson + ',' + #13#10;
+        OriginsJson := OriginsJson + '    "chrome-extension://' + BuiltinIds[I] + '/"';
+        FirstOrigin := False;
+      end;
+    end;
+
     JsonContent :=
       '{' + #13#10 +
       '  "name": "{#MyHostName}",' + #13#10 +
@@ -106,7 +131,7 @@ begin
       '  "path": "' + EscapedExePath + '",' + #13#10 +
       '  "type": "stdio",' + #13#10 +
       '  "allowed_origins": [' + #13#10 +
-      '    "chrome-extension://' + ExtId + '/"' + #13#10 +
+      OriginsJson + #13#10 +
       '  ]' + #13#10 +
       '}' + #13#10;
 
