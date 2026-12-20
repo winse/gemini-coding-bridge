@@ -18,6 +18,8 @@ export interface DockUiController {
   }): Promise<void>;
   stopDockTask?(taskId: string): Promise<void>;
   takeOverDockTask?(taskId: string): Promise<number | null | void>;
+  resumeDockTask?(taskId: string): Promise<void>;
+  reloadSelectorOverrides?(): Promise<void>;
 }
 
 interface DockSessionMeta {
@@ -65,6 +67,7 @@ export function enhanceWorkbenchWithDockUi<T extends StateUpdatableApp>(
   app: T,
 ): T {
   let latestState: BridgeDashboardState | null = null;
+  let dismissedDomHealthSig: string | null = null;
   const dockByCompositeKey = new Map<string, DockSessionMeta>();
 
   function rebuildDockIndex(state: BridgeDashboardState | null): void {
@@ -318,9 +321,188 @@ export function enhanceWorkbenchWithDockUi<T extends StateUpdatableApp>(
     }
   }
 
+  function syncNeedsHumanBanner(): void {
+    const centerPane = root.querySelector<HTMLElement>('.wb-center-pane') ?? root;
+    const pausedTasks = (latestState?.activeTasks ?? []).filter(
+      (t) => t.dockPausedNeedsHuman && t.dockTaskId,
+    );
+    const existing = root.querySelector<HTMLElement>('[data-testid="wb-dock-needs-human-banner"]');
+    if (pausedTasks.length === 0) {
+      existing?.remove();
+      return;
+    }
+
+    const first = pausedTasks[0]!;
+    const kindLabel =
+      first.dockNeedsHumanKind === 'captcha'
+        ? '人机验证 (Captcha)'
+        : first.dockNeedsHumanKind === 'auth_expired'
+          ? '登录已过期'
+          : first.dockNeedsHumanKind === 'rate_limit'
+            ? '平台限流/配额提示'
+            : '需人工处理';
+    const sig = `${first.dockTaskId}:${first.dockNeedsHumanKind ?? ''}:${first.dockNeedsHumanReason ?? ''}:${pausedTasks.length}`;
+    if (existing && existing.dataset.sig === sig) {
+      return;
+    }
+
+    const banner = el('div', 'wb-health-banner wb-health-banner-warn');
+    banner.dataset.testid = 'wb-dock-needs-human-banner';
+    banner.dataset.sig = sig;
+    banner.setAttribute('role', 'alert');
+
+    const textWrap = el('div', 'wb-health-banner-text');
+    const caller = first.dockCallerAgent ?? 'Dock';
+    const extraCount = pausedTasks.length > 1 ? `（另有 ${pausedTasks.length - 1} 个任务等待人工处理）` : '';
+    textWrap.append(
+      el('strong', undefined, `⚠ [${caller}] 后台任务已暂停（${kindLabel}）${extraCount}`),
+      el(
+        'span',
+        'wb-muted',
+        first.dockNeedsHumanReason ?? '请切至对应浏览器标签页完成验证/登录后继续执行。',
+      ),
+    );
+
+    const actions = el('div', 'wb-health-banner-actions');
+    const taskId = first.dockTaskId!;
+    if (controller.takeOverDockTask) {
+      const takeBtn = el('button', 'wb-btn wb-btn-attention', '切至标签页处理 →') as HTMLButtonElement;
+      takeBtn.type = 'button';
+      takeBtn.dataset.testid = 'wb-btn-dock-needs-human-takeover';
+      takeBtn.addEventListener('click', () => {
+        void controller.takeOverDockTask!(taskId);
+      });
+      actions.appendChild(takeBtn);
+    }
+    if (controller.resumeDockTask) {
+      const resumeBtn = el('button', 'wb-btn wb-btn-primary', '已处理，继续执行') as HTMLButtonElement;
+      resumeBtn.type = 'button';
+      resumeBtn.dataset.testid = 'wb-btn-dock-needs-human-resume';
+      resumeBtn.addEventListener('click', () => {
+        void controller.resumeDockTask!(taskId);
+      });
+      actions.appendChild(resumeBtn);
+    }
+    if (controller.stopDockTask) {
+      const stopBtn = el('button', 'wb-btn wb-btn-danger', '中止') as HTMLButtonElement;
+      stopBtn.type = 'button';
+      stopBtn.dataset.testid = 'wb-btn-dock-needs-human-stop';
+      stopBtn.addEventListener('click', () => {
+        void controller.stopDockTask!(taskId);
+      });
+      actions.appendChild(stopBtn);
+    }
+
+    banner.append(textWrap, actions);
+    if (existing) {
+      existing.replaceWith(banner);
+    } else if (centerPane.firstChild) {
+      centerPane.insertBefore(banner, centerPane.firstChild);
+    } else {
+      centerPane.appendChild(banner);
+    }
+  }
+
+  function syncDomHealthBanner(): void {
+    const centerPane = root.querySelector<HTMLElement>('.wb-center-pane') ?? root;
+    const health = latestState?.activeTabGemini?.domHealth ?? null;
+    const existing = root.querySelector<HTMLElement>('[data-testid="wb-dom-health-banner"]');
+    if (!health || health.status === 'healthy') {
+      existing?.remove();
+      return;
+    }
+
+    const sig = `${health.platform}:${health.status}:${health.failedAnchors.join(',')}:${health.degradedAnchors.join(',')}:${health.overridesApplied ? 1 : 0}`;
+    if (dismissedDomHealthSig === sig) {
+      existing?.remove();
+      return;
+    }
+    if (existing && existing.dataset.sig === sig) {
+      return;
+    }
+
+    const isBroken = health.status === 'broken';
+    const banner = el(
+      'div',
+      `wb-health-banner ${isBroken ? 'wb-health-banner-err' : 'wb-health-banner-warn'}`,
+    );
+    banner.dataset.testid = 'wb-dom-health-banner';
+    banner.dataset.sig = sig;
+    banner.setAttribute('role', 'status');
+
+    const textWrap = el('div', 'wb-health-banner-text');
+    const detailParts: string[] = [];
+    if (health.failedAnchors.length > 0) {
+      detailParts.push(`失效锚点：${health.failedAnchors.join(', ')}`);
+    }
+    if (health.degradedAnchors.length > 0) {
+      detailParts.push(`已降级锚点：${health.degradedAnchors.join(', ')}`);
+    }
+    textWrap.append(
+      el(
+        'strong',
+        undefined,
+        isBroken
+          ? `⚠ 页面 DOM 锚点失效 (${health.platform}) · 上游网页可能已改版`
+          : `⚠ 页面选择器已触发降级匹配 (${health.platform})`,
+      ),
+      el(
+        'span',
+        'wb-muted',
+        `${detailParts.join(' · ')}（支持通过 ~/.gcb/selector-overrides.json 30 秒本地热覆写）`,
+      ),
+    );
+
+    const actions = el('div', 'wb-health-banner-actions');
+    const copyBtn = el('button', 'wb-btn wb-btn-primary', '复制脱敏 DOM 诊断摘要') as HTMLButtonElement;
+    copyBtn.type = 'button';
+    copyBtn.dataset.testid = 'wb-btn-copy-dom-diagnostic';
+    copyBtn.addEventListener('click', () => {
+      void Promise.resolve(navigator.clipboard?.writeText(health.sanitizedSummary))
+        .then(() => {
+          copyBtn.textContent = '已复制脱敏摘要 ✓';
+        })
+        .catch(() => {
+          copyBtn.textContent = '复制失败，请手动重试';
+        });
+    });
+    actions.appendChild(copyBtn);
+
+    if (controller.reloadSelectorOverrides) {
+      const reloadBtn = el('button', 'wb-btn', '重载本地热覆写') as HTMLButtonElement;
+      reloadBtn.type = 'button';
+      reloadBtn.dataset.testid = 'wb-btn-reload-selector-overrides';
+      reloadBtn.addEventListener('click', () => {
+        void controller.reloadSelectorOverrides!();
+      });
+      actions.appendChild(reloadBtn);
+    }
+
+    const dismissBtn = el('button', 'wb-btn', '×') as HTMLButtonElement;
+    dismissBtn.type = 'button';
+    dismissBtn.dataset.testid = 'wb-btn-dismiss-dom-health';
+    dismissBtn.setAttribute('aria-label', '暂时忽略 DOM 健康提示');
+    dismissBtn.addEventListener('click', () => {
+      dismissedDomHealthSig = sig;
+      banner.remove();
+    });
+    actions.appendChild(dismissBtn);
+
+    banner.append(textWrap, actions);
+    if (existing) {
+      existing.replaceWith(banner);
+    } else if (centerPane.firstChild) {
+      centerPane.insertBefore(banner, centerPane.firstChild);
+    } else {
+      centerPane.appendChild(banner);
+    }
+  }
+
   function syncAllDockDecorations(): void {
     syncSidebarDockBadges();
     syncDockSettingsCard();
+    syncNeedsHumanBanner();
+    syncDomHealthBanner();
   }
 
   root.addEventListener('click', () => {

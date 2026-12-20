@@ -15,7 +15,7 @@ import {
   findAIStudioComposer,
   readAIStudioTranscript,
 } from './aistudio/reader';
-import { AISTUDIO_SELECTORS } from './aistudio/selectors';
+import { AISTUDIO_SELECTORS, probeAIStudioDomHealth } from './aistudio/selectors';
 import { DomChatGptAdapter, DomChatGptAdapterOptions } from './chatgpt/adapter';
 import {
   ensureChatGptModelSelectionApplied,
@@ -31,7 +31,7 @@ import {
   isChatGptStopIndicatorPresent,
   readChatGptTranscript,
 } from './chatgpt/reader';
-import { CHATGPT_SELECTORS } from './chatgpt/selectors';
+import { CHATGPT_SELECTORS, probeChatGptDomHealth } from './chatgpt/selectors';
 import { writeChatGptInput } from './chatgpt/sender';
 import { extractAssistantText } from './common/display';
 import {
@@ -43,6 +43,7 @@ import {
   queryFirstVisible,
 } from './common/dom';
 import { populateComposer } from './common/payload';
+import { DomHealthReport } from './common/selector-health';
 import {
   ConversationSnapshot,
   ConversationTranscript,
@@ -58,7 +59,7 @@ import {
   selectModelPickerOption as selectGeminiOrAIStudioModelPickerOption,
 } from './gemini/model-picker';
 import { computeStableMessageKey, readConversationTranscript } from './gemini/reader';
-import { GEMINI_SELECTORS } from './gemini/selectors';
+import { GEMINI_SELECTORS, probeGeminiDomHealth } from './gemini/selectors';
 
 export interface PlatformNavigationDomSpec {
   readonly newChatSelectors: string;
@@ -121,6 +122,7 @@ export interface PlatformDomDriver {
   computeTurnKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string;
   findOuterTurnContainer(el: HTMLElement): HTMLElement;
   isGenerating(doc: Document): boolean;
+  probeDomHealth(doc: Document, locationHref: string): DomHealthReport;
   applyPostNativeEditBaseline(
     adapter: PlatformAdapter,
     snapshot: ConversationSnapshot,
@@ -268,6 +270,7 @@ function createGeminiDomDriver(): PlatformDomDriver {
       }
       return false;
     },
+    probeDomHealth: (doc, href) => probeGeminiDomHealth(doc, href),
     applyPostNativeEditBaseline(adapter, snap, result) {
       const baselineSnap: ConversationSnapshot = {
         ...snap,
@@ -353,6 +356,7 @@ function createAIStudioDomDriver(): PlatformDomDriver {
         ),
       );
     },
+    probeDomHealth: (doc, href) => probeAIStudioDomHealth(doc, href),
     applyPostNativeEditBaseline(adapter, snap, result) {
       const baselineSnap: ConversationSnapshot = {
         ...snap,
@@ -437,6 +441,7 @@ function createChatGptDomDriver(): PlatformDomDriver {
         'article[data-testid^="conversation-turn-"], [data-testid^="conversation-turn-"], article[data-turn], [data-chatgpt-assistant-response], [data-transcript-key^="user-message-"], [data-turn-key]',
       ) ?? el,
     isGenerating: (doc) => isChatGptStopIndicatorPresent(doc),
+    probeDomHealth: (doc, href) => probeChatGptDomHealth(doc, href),
     applyPostNativeEditBaseline(adapter, snap, result) {
       const baselineSnap: ConversationSnapshot = {
         ...snap,

@@ -231,6 +231,7 @@ export function buildPausedDecisionCardDescriptor(
       consecutiveCapabilityRefusals: cp.consecutiveCapabilityRefusals ?? 0,
       timeoutPaused: Boolean(cp.timeoutPaused),
       platformBlockedPaused: Boolean(cp.platformBlockedPaused),
+      platformBlockKind: cp.platformBlockKind ?? null,
       aiTimeoutRetryCount: cp.aiTimeoutRetryCount ?? 0,
       aiTimeoutMaxRetries: cp.aiTimeoutMaxRetries ?? 6,
       hasUnsentDraft: Boolean(state?.activeTabGemini?.hasUnsentCurrentRoundDraft),
@@ -282,7 +283,11 @@ export function buildPausedDecisionCardDescriptor(
             ? `当前正在查看子代理 @${ctx.viewingSubagent.subagentId} 会话 · 主任务已隔离暂停`
             : '当前不在绑定会话 · 主任务已隔离暂停'
           : cp.platformBlockedPaused
-            ? '⚠ 当前模型通道触发限流或异常 · 可一键热备切换续跑'
+            ? cp.platformBlockKind === 'captcha'
+              ? '⚠ 检测到人机验证（Captcha）· 请在网页完成验证后点击继续'
+              : cp.platformBlockKind === 'auth_expired'
+                ? '⚠ 登录状态已过期 · 请在网页重新登录后点击继续'
+                : '⚠ 当前模型通道触发限流或异常 · 可一键热备切换续跑'
             : cp.timeoutPaused
               ? timeoutRetryMax > 0
                 ? `⚠ 模型回复连续超时（已自动重试 ${timeoutRetryCount}/${timeoutRetryMax} 次）· 请你确认`

@@ -1,17 +1,23 @@
 import { defineConfig } from 'wxt';
-import { getBuildFlavorSpec, parseBuildPlatformFlavor } from './src/platform/build-config';
+import {
+  getBuildFlavorSpec,
+  parseBuildPlatformFlavor,
+  resolveManifestKeyForBuild,
+} from './src/platform/build-config';
 
-// Fixed optional public key for deterministic Chrome extension ID during local development.
+// Fixed per-flavor RSA public key for deterministic Chrome extension ID across machines (V12 P0.2).
+// Set `GCB_STORE_BUILD=1` (or `GCB_OMIT_MANIFEST_KEY=1`) when packaging for Chrome Web Store upload,
+// or `GCB_EXTENSION_PUBLIC_KEY=<base64>` to override with a custom key.
 // Never uses wildcard allowed_origins in Native Host manifest (SPEC 4.2).
 // Adheres strictly to minimal MV3 host_permissions: ONLY the platforms enabled in the
 // chosen compile-time flavor (`google` = Gemini + AI Studio, `chatgpt` = ChatGPT Web,
 // `all` = Gemini + AI Studio + ChatGPT Web) are compiled and requested in manifest.json.
-const devExtensionKey = process.env.GCB_EXTENSION_PUBLIC_KEY?.trim();
 const buildFlavor = parseBuildPlatformFlavor(
   process.env.GCB_PLATFORMS ?? process.env.GCB_FLAVOR,
   'google',
 );
 const flavorSpec = getBuildFlavorSpec(buildFlavor);
+const resolvedManifestKey = resolveManifestKeyForBuild(buildFlavor, process.env);
 const outDir = process.env.GCB_OUT_DIR?.trim() || '.output';
 
 export default defineConfig({
@@ -42,6 +48,6 @@ export default defineConfig({
     side_panel: {
       default_path: 'sidepanel.html',
     },
-    ...(devExtensionKey ? { key: devExtensionKey } : {}),
+    ...(resolvedManifestKey ? { key: resolvedManifestKey } : {}),
   },
 });

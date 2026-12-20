@@ -11,6 +11,48 @@ export interface BuildFlavorSpec {
   readonly extensionName: string;
   readonly description: string;
   readonly matchPatterns: readonly string[];
+  /** Deterministic 32-char Chrome Extension ID derived from `manifestPublicKey` (non-store builds). */
+  readonly fixedExtensionId: string;
+  /** Base64 DER-encoded RSA-2048 SubjectPublicKeyInfo injected into `manifest.key` for zero-copy host binding. */
+  readonly manifestPublicKey: string;
+}
+
+export const GOOGLE_FIXED_EXTENSION_ID = 'ffhibmpikdoknekccejhjabgkmjmaplm';
+export const CHATGPT_FIXED_EXTENSION_ID = 'ajjkajddpkkbfknjndjgilnjgdgodlia';
+export const ALL_FIXED_EXTENSION_ID = 'iggckbceopfedelaaghgppeejbdfdolc';
+
+export const GOOGLE_MANIFEST_PUBLIC_KEY =
+  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxyh+7ywkSVwyxg8YGUMtWgD67NV1Bsew+htnMFAXZw5DbF8mxjMpcOjGP3cHU3/gmVw7HYNWgRHbohTzTfR9CAvgb6YSv0pe7qnaamR+znyD9lv/ApyiCzjApvTa2kC8PhUEOkmhKr2pFp+f9LbJa4xuXMhWN+jeodzddQDf2/7pTyMtSmncmbtF1Bz4lOXnmRNmjbS30raKHOWN4UFonSH+mwSEMhhfHnpc6pOwPkxOf36UuGasF5V9lc1Czk4Pr2sI06YBZK7/XMM0I4RVIR6lE+NdJOCrJunUrhQ6QtH+IpGk983LyyYdIVRqM5if7fl93bj8mmP0Wu0ncAXzcwIDAQAB';
+export const CHATGPT_MANIFEST_PUBLIC_KEY =
+  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApXH+wMSjsgV4148/BqB6zCaGN0ETxwftwaHXjDrd+9+WnMij5FNe7kiFbLcno66/IeOsOuD0zwzyQObKGJvM/lTR32yzjaIdLRnrk5s4kO8CzCvYOs6go3qhaWLNDKI7B3maE/f3YWvPhSUK40+5cl7FczDRriMFfXFDhK1Sq067yKSAdAg1RXip6KHK7bswwIEhRs/fd7wp5A/ntNgj4P5DA7PFy/fYuNN656wFr/2aeMFnYPisxR0vmGBcg6Ww5lqskPJiZddaMhD7an0mKpTO6JDC+J4id5KOcTE3gy/cu5Oi7ehqKyv19IIvHHv9bz35kJuuPikAHi40Xt5nbQIDAQAB';
+export const ALL_MANIFEST_PUBLIC_KEY =
+  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyFbhaPz4nkN4JNCid9TRGy2kQgj/fibFpSzsj6MEsLUMSSNqv/YbuhVIlaVyCnn/XomTkYoWWuimuD9kq23UQlMh8UHEZhT8nov5nZuL4MtrtuTWAEtSCPrqyGTUDNhaJpA4CsZ/bQ0J+KLEteu42MWCXxXyKExHoCp8Fd1BWAObAeaCx64DmSjiCnH/sPIf9lnMf3dzkqJJYVVx6s118mK+l70UI5Zv3KPfMsyGjGI7bdcGizpF+RY3n1zHXy/hASg9aoNICOaoa8I0uavV298e9ruaZb419JulyO2wLnNGHz4LNuO++ZPddMNJAb0/PL1tAGfIggd7308q7XciPQIDAQAB';
+
+export const BUILTIN_FLAVOR_EXTENSION_IDS: Readonly<Record<BuildPlatformFlavor, string>> = {
+  google: GOOGLE_FIXED_EXTENSION_ID,
+  chatgpt: CHATGPT_FIXED_EXTENSION_ID,
+  all: ALL_FIXED_EXTENSION_ID,
+};
+
+export const BUILTIN_FLAVOR_PUBLIC_KEYS: Readonly<Record<BuildPlatformFlavor, string>> = {
+  google: GOOGLE_MANIFEST_PUBLIC_KEY,
+  chatgpt: CHATGPT_MANIFEST_PUBLIC_KEY,
+  all: ALL_MANIFEST_PUBLIC_KEY,
+};
+
+export function resolveManifestKeyForBuild(
+  flavor: BuildPlatformFlavor,
+  env: Record<string, string | undefined> = {},
+): string | undefined {
+  const omitFlag = (env.GCB_STORE_BUILD ?? env.GCB_OMIT_MANIFEST_KEY ?? '').trim().toLowerCase();
+  if (omitFlag === '1' || omitFlag === 'true' || omitFlag === 'yes') {
+    return undefined;
+  }
+  const explicitKey = env.GCB_EXTENSION_PUBLIC_KEY?.trim();
+  if (explicitKey) {
+    return explicitKey;
+  }
+  return BUILTIN_FLAVOR_PUBLIC_KEYS[flavor];
 }
 
 export const GOOGLE_MATCH_PATTERNS: readonly string[] = [
@@ -59,6 +101,8 @@ export function getBuildFlavorSpec(flavor: BuildPlatformFlavor): BuildFlavorSpec
         extensionName: 'Gemini Coding Bridge (ChatGPT)',
         description: 'Local coding workbench for ChatGPT Web via Rust Native Host',
         matchPatterns: CHATGPT_MATCH_PATTERNS,
+        fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.chatgpt,
+        manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.chatgpt,
       };
     case 'all':
       return {
@@ -71,6 +115,8 @@ export function getBuildFlavorSpec(flavor: BuildPlatformFlavor): BuildFlavorSpec
         description:
           'Local coding workbench for Gemini Web, Google AI Studio & ChatGPT Web via Rust Native Host',
         matchPatterns: [...GOOGLE_MATCH_PATTERNS, ...CHATGPT_MATCH_PATTERNS],
+        fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.all,
+        manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.all,
       };
     case 'google':
     default:
@@ -84,6 +130,8 @@ export function getBuildFlavorSpec(flavor: BuildPlatformFlavor): BuildFlavorSpec
         description:
           'Local coding workbench for Gemini Web & Google AI Studio via Rust Native Host',
         matchPatterns: GOOGLE_MATCH_PATTERNS,
+        fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.google,
+        manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.google,
       };
   }
 }
@@ -131,6 +179,8 @@ export function getActiveBuildFlavorSpec(): BuildFlavorSpec {
       description:
         'Local coding workbench for Gemini Web, Google AI Studio & ChatGPT Web via Rust Native Host',
       matchPatterns: [...GOOGLE_MATCH_PATTERNS, ...CHATGPT_MATCH_PATTERNS],
+      fixedExtensionId: ALL_FIXED_EXTENSION_ID,
+      manifestPublicKey: ALL_MANIFEST_PUBLIC_KEY,
     };
   }
   if (COMPILE_ENABLE_CHATGPT && !COMPILE_ENABLE_GOOGLE) {
@@ -143,6 +193,8 @@ export function getActiveBuildFlavorSpec(): BuildFlavorSpec {
       extensionName: 'Gemini Coding Bridge (ChatGPT)',
       description: 'Local coding workbench for ChatGPT Web via Rust Native Host',
       matchPatterns: CHATGPT_MATCH_PATTERNS,
+      fixedExtensionId: CHATGPT_FIXED_EXTENSION_ID,
+      manifestPublicKey: CHATGPT_MANIFEST_PUBLIC_KEY,
     };
   }
   return {
@@ -155,6 +207,8 @@ export function getActiveBuildFlavorSpec(): BuildFlavorSpec {
     description:
       'Local coding workbench for Gemini Web & Google AI Studio via Rust Native Host',
     matchPatterns: GOOGLE_MATCH_PATTERNS,
+    fixedExtensionId: GOOGLE_FIXED_EXTENSION_ID,
+    manifestPublicKey: GOOGLE_MANIFEST_PUBLIC_KEY,
   };
 }
 

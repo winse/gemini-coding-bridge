@@ -111,31 +111,54 @@ jobs:
       - name: Build & zip all 3 extension flavors (google / chatgpt / all)
         run: npm run zip:flavors
 
-      - name: Verify 3-flavor manifests & tree-shaking isolation
+      - name: Verify 3-flavor manifests, fixed IDs & tree-shaking isolation
         run: |
           node -e "
           const fs = require('fs');
+          const crypto = require('crypto');
+          function deriveId(b64) {
+            const hash = crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest();
+            let id = '';
+            for (let i = 0; i < 16; i++) {
+              const b = hash[i];
+              id += String.fromCharCode(97 + ((b >> 4) & 0x0f));
+              id += String.fromCharCode(97 + (b & 0x0f));
+            }
+            return id;
+          }
           const checks = {
-            google: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
-            chatgpt: ['https://chatgpt.com/*'],
-            all: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
+            google: {
+              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+              expectedId: 'ffhibmpikdoknekccejhjabgkmjmaplm',
+            },
+            chatgpt: {
+              hosts: ['https://chatgpt.com/*'],
+              expectedId: 'ajjkajddpkkbfknjndjgilnjgdgodlia',
+            },
+            all: {
+              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
+              expectedId: 'iggckbceopfedelaaghgppeejbdfdolc',
+            },
           };
-          for (const [flavor, expectedHosts] of Object.entries(checks)) {
+          for (const [flavor, spec] of Object.entries(checks)) {
             const m = JSON.parse(fs.readFileSync('.output/' + flavor + '/chrome-mv3/manifest.json', 'utf8'));
             const actual = [...(m.host_permissions || [])].sort();
-            const want = [...expectedHosts].sort();
+            const want = [...spec.hosts].sort();
             if (JSON.stringify(actual) !== JSON.stringify(want)) {
               throw new Error(flavor + ' host_permissions mismatch: ' + JSON.stringify(actual));
             }
             if (m.optional_host_permissions) {
               throw new Error(flavor + ' must not declare optional_host_permissions');
             }
+            if (!m.key || deriveId(m.key) !== spec.expectedId) {
+              throw new Error(flavor + ' manifest.key derived ID mismatch: ' + (m.key ? deriveId(m.key) : 'missing'));
+            }
           }
           const googlePage = fs.readFileSync('.output/google/chrome-mv3/content-scripts/page.js', 'utf8');
           if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
             throw new Error('google flavor leaked ChatGPT code into page.js');
           }
-          console.log('All 3 extension flavors verified cleanly.');
+          console.log('All 3 extension flavors (permissions, fixed manifest.key IDs, tree-shaking) verified cleanly.');
           "
 
       - name: Upload unpacked extensions (all 3 flavors)

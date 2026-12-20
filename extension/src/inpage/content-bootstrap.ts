@@ -5,6 +5,10 @@ import {
   removeMixedFilesFromPageComposer,
 } from '../adapter/common/composer-attachments';
 import { isInsideGcbUi } from '../adapter/common/dom';
+import {
+  applySelectorOverrides,
+  SELECTOR_OVERRIDES_STORAGE_KEY,
+} from '../adapter/common/selector-health';
 import { inspectAttachedImagesInPageComposer } from '../adapter/common/image-uploader';
 import {
   ensureModelSelectionApplied,
@@ -29,6 +33,7 @@ import {
   BackgroundToContentMessage,
   ContentToBackgroundMessage,
   ConversationOwnershipCheckResponse,
+  DomHealthReportMessage,
   InPageWorkbenchMode,
   ModelPickerChangedMessage,
   NavGuardConfirmedMessage,
@@ -221,6 +226,59 @@ export function bootstrapPlatformContentScript(
     })
     .catch(() => {});
 
+  // V12 P3.2: Hydrate hot selector overrides pushed from `gcb-host` (`~/.gcb/selector-overrides.json`)
+  // and run a lightweight post-init DOM health probe reporting exact degraded/broken anchor names.
+  let lastDomHealthSig = '';
+  let domHealthTimer: ReturnType<typeof setTimeout> | null = null;
+  const emitDomHealthProbe = (force = false) => {
+    if (!contextGuard.isValid() || !inPageWorkbench.isPageSupported()) return;
+    const report = driver.probeDomHealth(doc, win.location.href);
+    const sig = `${report.status}:${report.failedAnchors.join(',')}:${report.degradedAnchors.join(',')}:${report.overridesApplied ? 1 : 0}`;
+    if (!force && sig === lastDomHealthSig) return;
+    lastDomHealthSig = sig;
+    const healthMsg: DomHealthReportMessage = {
+      channel: 'gcb:dom-health-report',
+      report,
+    };
+    void contextGuard.sendMessage(healthMsg);
+  };
+  const scheduleDomHealthProbe = (delayMs = 1500, force = false) => {
+    if (domHealthTimer !== null) {
+      clearTimeout(domHealthTimer);
+    }
+    domHealthTimer = setTimeout(() => {
+      domHealthTimer = null;
+      emitDomHealthProbe(force);
+    }, delayMs);
+  };
+  contextGuard.onInvalidated(() => {
+    if (domHealthTimer !== null) {
+      clearTimeout(domHealthTimer);
+      domHealthTimer = null;
+    }
+  });
+
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+    void Promise.resolve(chrome.storage.local.get(SELECTOR_OVERRIDES_STORAGE_KEY))
+      .then((res) => {
+        if (!contextGuard.isValid()) return;
+        const stored = res?.[SELECTOR_OVERRIDES_STORAGE_KEY];
+        if (stored && typeof stored === 'object') {
+          applySelectorOverrides(stored);
+        }
+        if (inPageWorkbench.isPageSupported()) {
+          scheduleDomHealthProbe(1500, true);
+        }
+      })
+      .catch(() => {
+        if (inPageWorkbench.isPageSupported()) {
+          scheduleDomHealthProbe(1500, true);
+        }
+      });
+  } else if (initialPageSupported) {
+    scheduleDomHealthProbe(1500, true);
+  }
+
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     const onStorageChanged = (
       changes: Record<string, chrome.storage.StorageChange>,
@@ -228,6 +286,10 @@ export function bootstrapPlatformContentScript(
     ) => {
       if (!contextGuard.isValid()) return;
       inPageWorkbench.handleStorageChanged(changes, area);
+      if (area === 'local' && SELECTOR_OVERRIDES_STORAGE_KEY in changes) {
+        applySelectorOverrides(changes[SELECTOR_OVERRIDES_STORAGE_KEY]?.newValue ?? {});
+        scheduleDomHealthProbe(150, true);
+      }
       if (area !== 'local' || !(PREFERENCES_STORAGE_KEY in changes)) return;
       prefSyncSeq += 1;
       const rawNext = changes[PREFERENCES_STORAGE_KEY]?.newValue;
@@ -332,6 +394,7 @@ export function bootstrapPlatformContentScript(
         navGuard.updateState({ active: false });
       } else {
         emitModelPickerIfChanged();
+        scheduleDomHealthProbe(1200, true);
         void adapter
           .snapshot()
           .then((snapshot) => {
@@ -697,6 +760,14 @@ export function bootstrapPlatformContentScript(
             driver.applyPostNativeEditBaseline(adapter, snap, result);
           }
           sendResponse({ ok: true, ...result });
+        } else if (msg.cmd === 'applySelectorOverrides') {
+          applySelectorOverrides(msg.overrides ?? {});
+          const domHealth = driver.probeDomHealth(doc, win.location.href);
+          lastDomHealthSig = `${domHealth.status}:${domHealth.failedAnchors.join(',')}:${domHealth.degradedAnchors.join(',')}:${domHealth.overridesApplied ? 1 : 0}`;
+          sendResponse({ ok: true, domHealth });
+        } else if (msg.cmd === 'getDomHealth') {
+          const domHealth = driver.probeDomHealth(doc, win.location.href);
+          sendResponse({ ok: true, domHealth });
         } else if (options.onExtraCommand) {
           const handled = await options.onExtraCommand({
             msg,

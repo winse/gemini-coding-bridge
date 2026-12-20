@@ -1135,6 +1135,7 @@ export class AgentRuntime {
     cp.refusalPaused = false;
     cp.consecutiveCapabilityRefusals = 0;
     cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
     cp.aiQuestion = null;
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextReq;
@@ -1313,6 +1314,7 @@ export class AgentRuntime {
     cp.driftPaused = false;
     cp.refusalPaused = false;
     cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
     cp.aiQuestion = null;
     cp.pendingApproval = null;
     cp.pendingFileLock = null;
@@ -1906,6 +1908,7 @@ export class AgentRuntime {
       cp.refusalPaused = false;
       cp.consecutiveCapabilityRefusals = 0;
       cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
       cp.nativeConfirmationPending = null;
       this.clearStreamingPreview(cp);
       cp.waitBaselineCount = snap.assistantTurnCount;
@@ -2111,6 +2114,7 @@ export class AgentRuntime {
     cp.refusalPaused = false;
     cp.consecutiveCapabilityRefusals = 0;
     cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
     cp.nativeConfirmationPending = null;
     this.clearStreamingPreview(cp);
     cp.waitBaselineCount = editResult.baselineAssistantCount ?? 0;
@@ -2567,6 +2571,7 @@ export class AgentRuntime {
         cp.driftPaused = false;
         cp.refusalPaused = false;
         cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
         cp.aiQuestion = null;
         this.resetAiRetryState(cp);
         this.clearStreamingPreview(cp);
@@ -2785,6 +2790,7 @@ export class AgentRuntime {
       cp.driftPaused = false;
       cp.refusalPaused = false;
       cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
       cp.aiQuestion = null;
       cp.pendingFileLock = null;
       this.resetAiRetryState(cp);
@@ -2869,6 +2875,7 @@ export class AgentRuntime {
     cp.refusalPaused = false;
     cp.routeMismatchPaused = false;
     cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
     cp.aiQuestion = null;
     cp.pendingFileLock = null;
     this.pendingFileLockBatch = null;
@@ -3475,6 +3482,7 @@ export class AgentRuntime {
       cp.driftPaused = false;
       cp.refusalPaused = false;
       cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
       cp.aiQuestion = null;
       cp.sendingOutbound = false;
       cp.pauseReason = null;
@@ -3569,6 +3577,7 @@ export class AgentRuntime {
     cp.driftPaused = false;
     cp.refusalPaused = false;
     cp.platformBlockedPaused = false;
+    cp.platformBlockKind = null;
     this.resetAiRetryState(cp);
 
     if (this.approvalResolver || cp.pendingApproval) {
@@ -4440,6 +4449,8 @@ export class AgentRuntime {
         return;
       }
       cp.platformBlockedPaused = true;
+      cp.platformBlockKind =
+        event.blockKind ?? event.snapshot.platformBlockKind ?? 'platform_blocked';
       this.subagentContext?.onPlatformBlocked?.();
       await this.transitionToPaused(
         errDecision?.reason ?? `平台限制 [PLATFORM_BLOCKED]：${event.reason}`,

@@ -1,17 +1,52 @@
 use gcb_host::mcp_server::stdio_proxy::{parse_mcp_stdio_cli_args, run_mcp_stdio_proxy};
 use gcb_host::rpc::HostServer;
 use gcb_host::setup::{
-    run_setup_doctor, run_setup_register, run_setup_unregister, try_handle_v8_agent_cli,
-    RegisterOptions,
+    detect_installed_agents, run_setup_doctor_with_options, run_setup_register,
+    run_setup_unregister, try_handle_v8_agent_cli, DoctorOptions, RegisterOptions,
 };
 use gcb_host::transport::{
     decode_rpc_request, read_raw_frame, write_outbound_frame, OutboundNativeFrame, RpcResponse,
 };
 use gcb_host::{enforce_log_retention, resolve_default_data_dir};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{error, info};
+
+fn prompt_interactive_agent_connect(home_dir: Option<&std::path::Path>) -> Option<String> {
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    let detected = detect_installed_agents(home_dir);
+    let candidates: Vec<_> = detected
+        .into_iter()
+        .filter(|a| a.detected && !a.configured)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = candidates
+        .iter()
+        .map(|a| format!("{} ({})", a.display_name, a.agent))
+        .collect();
+    eprint!(
+        "Detected unconfigured local coding agents: {}.\nConnect gcb-dock MCP for all of them now? [Y/n] ",
+        names.join(", ")
+    );
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return None;
+    }
+    let ans = line.trim().to_ascii_lowercase();
+    if ans.is_empty() || ans == "y" || ans == "yes" {
+        let targets: Vec<String> = candidates.into_iter().map(|a| a.agent).collect();
+        Some(targets.join(","))
+    } else {
+        None
+    }
+}
 
 fn try_handle_setup_cli(args: &[String]) -> Option<i32> {
     if let Some(v8_code) = try_handle_v8_agent_cli(args) {
@@ -28,9 +63,13 @@ fn try_handle_setup_cli(args: &[String]) -> Option<i32> {
     let mut data_dir = default_dir;
     let mut extension_id = String::new();
     let mut host_exe_path: Option<PathBuf> = None;
+    let mut home_dir: Option<PathBuf> = None;
     let mut initial_workspace: Option<PathBuf> = None;
     let mut allow_send = true;
     let mut purge_data = false;
+    let mut fix = false;
+    let mut interactive = false;
+    let mut connect_agents: Option<String> = None;
 
     let mut i = 2;
     while i < args.len() {
@@ -51,9 +90,29 @@ fn try_handle_setup_cli(args: &[String]) -> Option<i32> {
                 host_exe_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--home-dir" if i + 1 < args.len() => {
+                home_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--workspace" if i + 1 < args.len() => {
                 initial_workspace = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--agent" | "--connect-agent" if i + 1 < args.len() => {
+                connect_agents = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--connect-agents" => {
+                connect_agents = Some("auto".to_string());
+                i += 1;
+            }
+            "--fix" => {
+                fix = true;
+                i += 1;
+            }
+            "--interactive" | "-i" => {
+                interactive = true;
+                i += 1;
             }
             "--no-cloud-consent" => {
                 allow_send = false;
@@ -98,9 +157,21 @@ fn try_handle_setup_cli(args: &[String]) -> Option<i32> {
             }
         },
         "doctor" => {
-            let report = run_setup_doctor(&install_dir, &data_dir);
+            if interactive && connect_agents.is_none() {
+                connect_agents = prompt_interactive_agent_connect(home_dir.as_deref());
+            }
+            let report = run_setup_doctor_with_options(DoctorOptions {
+                install_dir,
+                data_dir,
+                home_override: home_dir,
+                host_exe_path,
+                extension_id,
+                fix,
+                connect_agents,
+            });
+            let healthy = report.doctor.healthy;
             println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
-            Some(if report.healthy { 0 } else { 2 })
+            Some(if healthy { 0 } else { 2 })
         }
         _ => None,
     }
@@ -161,6 +232,19 @@ async fn run_native_messaging_host() {
     // Start local 127.0.0.1 loopback /mcp + ~/.gcb/daemon.json unless explicitly disabled via GCB_DISABLE_AUTO_DOCK_DAEMON=1
     if std::env::var("GCB_DISABLE_AUTO_DOCK_DAEMON").as_deref() != Ok("1") {
         server.ensure_loopback_mcp_started().await;
+    }
+
+    let sel_ovr = gcb_host::selector_overrides::load_selector_overrides_snapshot(None);
+    if sel_ovr.exists {
+        if sel_ovr.valid {
+            info!("Loaded local selector overrides from {}", sel_ovr.path);
+        } else {
+            error!(
+                "Ignoring malformed selector overrides at {}: {}",
+                sel_ovr.path,
+                sel_ovr.error.as_deref().unwrap_or("unknown error")
+            );
+        }
     }
 
     info!("gcb-host started (V8 bidirectional stdio native messaging + loopback Dock daemon)");

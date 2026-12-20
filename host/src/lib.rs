@@ -11,6 +11,7 @@ pub mod mcp_server;
 pub mod output_filter;
 pub mod policy;
 pub mod rpc;
+pub mod selector_overrides;
 pub mod setup;
 pub mod snapshots;
 pub mod transport;

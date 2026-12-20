@@ -27,7 +27,7 @@ fn main() {
         std::process::exit(code);
     }
     eprintln!(
-        "gcb-setup CLI subcommands: `install-agent [antigravity|cursor|codex|claude|all] [--chrome-user-data-dir <dir>] [--chrome-profile <name>] [--dry-run]`, `authorize-dir <path> [--allow-subdirectories|--no-subdirectories]`, `resolve-workspace --dir <path>`, `doctor-agent`.\n(Windows GUI mode runs on Windows; for Native Host binding on Unix/macOS use `gcb-host register --extension-id <32-char-id>`.)"
+        "gcb-setup CLI subcommands:\n  install-agent [antigravity|cursor|codex|claude|auto|all] [--chrome-user-data-dir <dir>] [--chrome-profile <name>] [--dry-run]\n  init-profile [--profile-dir <dir>] [--bind-agent <auto|all|...>] [--desktop-shortcut]\n  authorize-dir <path> [--allow-subdirectories|--no-subdirectories]\n  resolve-workspace --dir <path>\n  doctor-agent [--fix] [--connect-agents]\n(Windows GUI mode runs on Windows; for zero-copy Native Host binding on Unix/macOS run `gcb-host register`.)"
     );
     std::process::exit(1);
 }
@@ -42,9 +42,9 @@ mod win_gui {
     use gcb_host::resolve_default_data_dir;
     use gcb_host::setup::{
         discover_host_executable, inspect_setup_snapshot, run_authorize_dir,
-        run_install_agent_with_chrome_opts, run_setup_bind, run_setup_unregister,
-        validate_extension_id, AgentChromeEnvOptions, BindOptions, LocalWorkspaceDetail,
-        SetupSnapshot,
+        run_init_chrome_profile, run_install_agent_with_chrome_opts, run_setup_bind,
+        run_setup_unregister, validate_extension_id, AgentChromeEnvOptions, BindOptions,
+        InitProfileOptions, LocalWorkspaceDetail, SetupSnapshot,
     };
     use gcb_host::workspace::WorkspaceRegistry;
     use std::ffi::{c_void, OsStr, OsString};
@@ -120,6 +120,7 @@ mod win_gui {
     const ID_EDIT_CHROME_PROFILE: i32 = 207;
     const ID_BTN_INSTALL_DOCK: i32 = 208;
     const ID_LBL_DOCK_STATUS: i32 = 209;
+    const ID_BTN_INIT_PROFILE: i32 = 210;
 
     // Card 3: Authorized Project Directories
     const ID_LIST_WORKSPACES: i32 = 301;
@@ -470,11 +471,11 @@ mod win_gui {
     fn refresh_ext_id_status(hwnd: HWND, state: &mut AppState) {
         let raw = get_text(state.edit_ext_id);
         let trimmed = raw.trim();
-        state.ext_valid = validate_extension_id(trimmed).is_ok();
-        let msg = if state.ext_valid {
-            "✓ 32 位合法扩展 ID"
-        } else if trimmed.is_empty() {
-            "请从 Chrome 扩展初始化页或侧边栏「设置」复制 32 位固定 ID"
+        state.ext_valid = trimmed.is_empty() || validate_extension_id(trimmed).is_ok();
+        let msg = if trimmed.is_empty() {
+            "✓ 留空即可自动绑定官方三风味固定扩展 ID（也可粘贴自定义 32 位 ID）"
+        } else if state.ext_valid {
+            "✓ 32 位合法自定义扩展 ID（同时保留内置三风味固定 ID）"
         } else {
             "格式错误：须为 32 位小写字母 (a-p)，禁止空格或通配符 *"
         };
@@ -602,15 +603,17 @@ mod win_gui {
             return;
         }
         let ext_id = get_text(state.edit_ext_id).trim().to_string();
-        if let Err(err) = validate_extension_id(&ext_id) {
-            set_text(state.edit_log, &format!("[校验失败] {err}"));
-            show_msg(
-                hwnd,
-                "扩展 ID 格式不正确",
-                "请输入合法的 32 位小写 Chrome 扩展 ID（仅限字母 a-p，可在扩展初始化页或「设置」面板一键复制）。",
-                MB_OK | MB_ICONWARNING,
-            );
-            return;
+        if !ext_id.is_empty() {
+            if let Err(err) = validate_extension_id(&ext_id) {
+                set_text(state.edit_log, &format!("[校验失败] {err}"));
+                show_msg(
+                    hwnd,
+                    "扩展 ID 格式不正确",
+                    "留空可自动绑定官方三风味固定扩展 ID；如需绑定自定义 ID，请输入合法的 32 位小写字母 (a-p)。",
+                    MB_OK | MB_ICONWARNING,
+                );
+                return;
+            }
         }
 
         let host_exe_text = get_text(state.edit_host_exe).trim().to_string();
@@ -745,6 +748,57 @@ mod win_gui {
                 show_msg(
                     hwnd,
                     "Dock 配置写入失败",
+                    &err.to_string(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    }
+
+    fn handle_init_profile(hwnd: HWND, state: &mut AppState) {
+        let custom_dir = get_text(state.edit_chrome_data_dir).trim().to_string();
+        let profile_dir = if custom_dir.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(custom_dir))
+        };
+        let host_exe_raw = get_text(state.edit_host_exe).trim().to_string();
+        let explicit_exe = if !host_exe_raw.is_empty() && PathBuf::from(&host_exe_raw).is_file() {
+            Some(PathBuf::from(host_exe_raw))
+        } else {
+            None
+        };
+
+        match run_init_chrome_profile(InitProfileOptions {
+            profile_dir,
+            home_override: None,
+            install_dir: state.install_dir.clone(),
+            host_exe_path: explicit_exe,
+            chrome_bin: None,
+            start_url: None,
+            bind_agent_target: None,
+            create_desktop_shortcut: false,
+            dry_run: false,
+        }) {
+            Ok(report) => {
+                set_text(state.edit_chrome_data_dir, &report.profile_dir);
+                let msg = format!(
+                    "✓ 独立小号浏览器目录已初始化！\r\n  隔离目录: {}\r\n  启动脚本: {}\r\n  后续步骤:\r\n  1) 双击上述启动脚本打开独立 Chrome 并登录小号、加载 GCB 扩展\r\n  2) 点击左侧「一键写入外部 Agent Dock 配置」即可自动绑定该隔离目录",
+                    report.profile_dir, report.launcher_script_path
+                );
+                set_text(state.edit_log, &msg);
+                show_msg(
+                    hwnd,
+                    "独立小号 Chrome 目录已就绪",
+                    &msg.replace("\r\n", "\n"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            Err(err) => {
+                set_text(state.edit_log, &format!("[初始化隔离目录失败] {err}"));
+                show_msg(
+                    hwnd,
+                    "初始化隔离目录失败",
                     &err.to_string(),
                     MB_OK | MB_ICONERROR,
                 );
@@ -1350,16 +1404,31 @@ mod win_gui {
             hwnd,
             hinst,
             "BUTTON",
-            "一键写入 / 更新外部 Agent Dock 配置",
+            "一键写入外部 Agent Dock 配置",
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             0,
             s(490),
             s(354),
-            s(416),
+            s(236),
             s(32),
             ID_BTN_INSTALL_DOCK,
         );
         set_font(btn_install_dock, state.font_bold);
+
+        let btn_init_profile = create_child(
+            hwnd,
+            hinst,
+            "BUTTON",
+            "初始化独立小号目录",
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            s(734),
+            s(354),
+            s(172),
+            s(32),
+            ID_BTN_INIT_PROFILE,
+        );
+        set_font(btn_init_profile, state.font_regular);
 
         // =========================================================================
         // Middle Full-Width Card (x=20..920, y=408..598): 3. 授权项目目录管理
@@ -1867,6 +1936,9 @@ mod win_gui {
                         }
                         (ID_BTN_INSTALL_DOCK, BN_CLICKED) => {
                             handle_install_dock(hwnd, state);
+                        }
+                        (ID_BTN_INIT_PROFILE, BN_CLICKED) => {
+                            handle_init_profile(hwnd, state);
                         }
                         (ID_BTN_BROWSE_WS, BN_CLICKED) => {
                             if let Some(path) =

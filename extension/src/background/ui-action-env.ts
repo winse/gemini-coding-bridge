@@ -120,6 +120,7 @@ export interface BackgroundActionEnv {
     },
   ): Promise<TaskCheckpoint | null>;
   refreshHostConnection(): Promise<void>;
+  reloadSelectorOverrides?(): Promise<void>;
   buildDashboardState(
     preferredTarget?: ModelTabRef | null,
     opts?: BuildDashboardStateOptions,

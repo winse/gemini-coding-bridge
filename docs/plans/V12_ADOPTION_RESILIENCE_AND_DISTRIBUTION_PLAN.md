@@ -1,6 +1,6 @@
 # V12 采纳增长、抗改版韧性与跨平台分发优化计划（Adoption, Resilience & Distribution Plan）
 
-* **状态**：Phase A 已完成并提交 PR；Phase B（Rust + Extension 核心代码改造）待本地编译测试闭环实施（基于 `v0.2.7` / `79912c7` 基线制定）
+* **状态**：Phase A 与 Phase B 已全部完成并通过本地编译测试闭环（基于 `v0.2.7` / `79912c7` 基线推进）
 * **日期**：2026-12-20
 * **落库路径**：`docs/plans/V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md`
 * **关联基线**：`ADR-01` ~ `ADR-13`、`DOCK_GUIDE.md`、`V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md`
@@ -112,8 +112,8 @@
   - [x] 英文优先 `README.md` + 完整中文 `README.zh-CN.md`
   - [x] `docs/recipes/` 3 套高频 `gcb-dock` 实战配方 + `docs/DEMO_SCRIPT.md`
   - [x] `docs/ADAPTER_CONTRIBUTING.md` + `.github/ISSUE_TEMPLATE/selector-broken.yml`
-- [ ] **Phase B（Rust Host & Extension 核心代码迭代 — 需本地 `cargo test` + `npm test` 实测闭环）**：
-  - [ ] P0.2 三风味固定 `manifest.key` 与 `host/src/setup.rs` 免手填 ID 自动注册
-  - [ ] P0.3 `gcb-host doctor --fix` 与 IDE 自动探测批量接入
-  - [ ] P2.1–P2.3 `gcb-dock` 安全限流护栏、`gcb-setup init-profile` 与 Captcha `paused_needs_human` 续跑
-  - [ ] P3.2 选择器三级降级链、DOM 健康探针与 `~/.gcb/selector-overrides.json` 热覆写
+- [x] **Phase B（Rust Host & Extension 核心代码迭代 — 本地 `cargo test` + `npm test` + 三风味构建验证闭环）**：
+  - [x] P0.2 三风味固定 `manifest.key`（`extension/src/platform/build-config.ts`、`extension/wxt.config.ts`）与 `host/src/setup.rs` 免手填 ID 自动注册 + `zip:store:google` Chrome Web Store 无 `key` 打包
+  - [x] P0.3 `gcb-host doctor --fix` / `gcb-setup doctor-agent --fix` 自愈修复、本地 IDE 自动探测批量接入（`install-agent auto` / `--connect-agents`）与 `.github/workflows/release.yml` Homebrew Formula 生成及 Tap 自动更新
+  - [x] P2.1–P2.3 `gcb-dock` 安全限流护栏（`max_concurrent_per_platform=1`、同平台抖动冷却、每小时频次软告警）、`gcb-setup init-profile` 独立小号目录引导与三平台 Captcha/登录过期/限流 `paused_needs_human` 断点续跑及工作台人工接管提示
+  - [x] P3.2 三平台选择器三级降级链（`Primary -> Fallback -> Semantic/ARIA`）、页面初始化 DOM 健康探针、工作台顶部告警 + 复制脱敏 DOM 诊断摘要按钮与 `~/.gcb/selector-overrides.json` 启动/握手热覆写下发

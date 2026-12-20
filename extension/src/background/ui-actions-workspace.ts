@@ -434,6 +434,15 @@ export async function handleWorkspaceAndSystemUiAction(
                 sendResponse({ ok: true, tabId: focusedTabId, state });
                 return true;
               }
+              case 'resumeDockTask': {
+                const resumed = await dockDispatcher.resumeDockTaskFromUi(msg.taskId);
+                env.recentSessionsDirty = true;
+                refreshToolbarBadge();
+                const state = await stateFor();
+                await broadcastDashboardState();
+                sendResponse({ ok: true, resumed, state });
+                return true;
+              }
               case 'stopBackgroundJob': {
                 const resolved = await resolveControlSlot(sender, msg.targetTabId);
                 if (resolved) {
@@ -469,6 +478,11 @@ export async function handleWorkspaceAndSystemUiAction(
               }
               case 'checkConnection': {
                 await refreshHostConnection();
+                sendResponse({ ok: true, state: await stateFor() });
+                return true;
+              }
+              case 'reloadSelectorOverrides': {
+                await env.reloadSelectorOverrides?.();
                 sendResponse({ ok: true, state: await stateFor() });
                 return true;
               }

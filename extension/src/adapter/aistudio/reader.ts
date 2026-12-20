@@ -12,6 +12,7 @@ import {
   normalizeCodeBlockText,
 } from '../common/display';
 import {
+  detectPlatformHumanIntervention,
   isElementVisible,
   isHiddenWithinTurn,
   isInsideGcbUi,
@@ -556,6 +557,18 @@ export function readAIStudioSnapshot(
       ? Math.max(measuredThoughtsLength, thinkingStatus.length)
       : measuredThoughtsLength;
 
+  const intervention = detectPlatformHumanIntervention(doc, locationHref, {
+    existingError: error,
+    existingBlocked: platformBlocked,
+    composerReady,
+  });
+  if (intervention.blocked) {
+    platformBlocked = true;
+    if (!error && intervention.reason) {
+      error = intervention.reason;
+    }
+  }
+
   return {
     route,
     conversationKey,
@@ -577,6 +590,7 @@ export function readAIStudioSnapshot(
     lastUserText,
     error,
     platformBlocked,
+    ...(intervention.kind ? { platformBlockKind: intervention.kind } : {}),
     documentId,
     lastTurnRole,
   };

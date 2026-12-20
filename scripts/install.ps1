@@ -15,10 +15,11 @@ param(
     [string]$Version = "",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "GeminiCodingBridge"),
     [string]$ExtensionId = "",
-    [ValidateSet("", "antigravity", "cursor", "codex", "claude", "all")]
+    [ValidateSet("", "antigravity", "cursor", "codex", "claude", "auto", "all")]
     [string]$Agent = "",
     [switch]$SkipVerify,
     [switch]$SkipPathUpdate,
+    [switch]$SkipRegister,
     [switch]$LaunchSetup
 )
 
@@ -118,9 +119,14 @@ try {
     $HostExe = Join-Path $InstallDir "gcb-host.exe"
     $SetupExe = Join-Path $InstallDir "gcb-setup.exe"
 
-    if (-not [string]::IsNullOrWhiteSpace($ExtensionId)) {
-        Write-Host "Registering Native Messaging Host for Extension ID $ExtensionId..."
-        & $HostExe register --extension-id $ExtensionId
+    if (-not $SkipRegister) {
+        if (-not [string]::IsNullOrWhiteSpace($ExtensionId)) {
+            Write-Host "Registering Native Messaging Host (custom ID $ExtensionId + built-in 3-flavor IDs)..."
+            & $HostExe register --extension-id $ExtensionId
+        } else {
+            Write-Host "Auto-registering Native Messaging Host for all 3 built-in extension flavors (zero-copy bind)..."
+            & $HostExe register
+        }
         & $HostExe doctor
     }
 
@@ -134,14 +140,13 @@ try {
     Write-Host "Next steps:"
     Write-Host "  1. Download and load your Chrome extension zip from:"
     Write-Host "     https://github.com/$Repo/releases/tag/$Tag"
-    if ([string]::IsNullOrWhiteSpace($ExtensionId)) {
-        Write-Host "  2. Launch '$SetupExe' (GUI) or run:"
-        Write-Host "     gcb-host register --extension-id <32-CHAR-EXTENSION-ID>"
-    }
+    Write-Host "     (All 3 official flavor zips auto-bind with zero manual ID copying!)"
     if ([string]::IsNullOrWhiteSpace($Agent)) {
-        Write-Host "  3. Connect Cursor / Claude Code / Codex / Antigravity (optional, recommended):"
-        Write-Host "     gcb-setup install-agent all"
+        Write-Host "  2. Auto-detect and connect Cursor / Claude Code / Codex / Antigravity:"
+        Write-Host "     gcb-setup install-agent auto"
     }
+    Write-Host "  3. (Optional) Initialize an isolated Chrome profile for secondary accounts:"
+    Write-Host "     gcb-setup init-profile"
 
     if ($LaunchSetup -and (Test-Path $SetupExe)) {
         Start-Process -FilePath $SetupExe

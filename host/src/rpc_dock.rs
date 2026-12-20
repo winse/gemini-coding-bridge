@@ -587,6 +587,15 @@ impl HostServer {
         )
         .map_err(|e| HostError::permission_denied(format!("Failed creating .gcb-task mailbox: {e}")))?;
 
+        // V12 P2.1: Enforce per-platform concurrency limit (`max_concurrent_per_platform`, default 1),
+        // jittered same-platform dispatch cooldown, and hourly dispatch soft-limit alerting.
+        let guard_lease = self
+            .inner
+            .dock
+            .acquire_platform_dispatch_guard(&target)
+            .await?;
+        let rate_limit_warning = guard_lease.reservation.soft_warning.clone();
+
         let (notify, _cmd_id) = self.inner.dock.register_and_dispatch(RegisterDockTaskInput {
             task_id: task_id.clone(),
             conv_id: conv_id.clone(),
@@ -603,11 +612,15 @@ impl HostServer {
             auto_approve_safe_edits,
             timeout_sec,
             workspace_outside_client_roots: outside_roots,
+            rate_limit_warning,
             mailbox,
         })?;
 
-        self.await_dock_task_with_snapshots(&task_id, notify, timeout_sec)
-            .await
+        let outcome = self
+            .await_dock_task_with_snapshots(&task_id, notify, timeout_sec)
+            .await;
+        drop(guard_lease);
+        outcome
     }
 
     async fn handle_mcp_gcb_followup(
@@ -719,6 +732,91 @@ impl HostServer {
     pub(super) fn handle_setup_dock_status(&self) -> HostResult<Value> {
         let status = crate::setup::inspect_dock_agent_status(None);
         Ok(serde_json::to_value(status).unwrap_or_else(|_| json!({})))
+    }
+
+    pub(super) fn handle_setup_init_profile(&self, params: &Value) -> HostResult<Value> {
+        let profile_dir = params
+            .get("profileDir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let bind_agent_target = params
+            .get("bindAgent")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let desktop_shortcut = params
+            .get("desktopShortcut")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let report = crate::setup::run_init_chrome_profile(crate::setup::InitProfileOptions {
+            profile_dir,
+            home_override: None,
+            install_dir: self.inner.data_dir.clone(),
+            host_exe_path: None,
+            chrome_bin: None,
+            start_url: params
+                .get("startUrl")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            bind_agent_target,
+            create_desktop_shortcut: desktop_shortcut,
+            dry_run: params
+                .get("dryRun")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })?;
+        Ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+    }
+
+    pub fn set_dock_rate_limit_policy(
+        &self,
+        policy: crate::policy::DockRateLimitPolicy,
+    ) -> crate::policy::DockRateLimitPolicy {
+        self.inner.dock.set_rate_limit_policy(policy)
+    }
+
+    pub(super) fn handle_dock_set_rate_limit_policy(&self, params: &Value) -> HostResult<Value> {
+        let mut policy = self.inner.dock.rate_limit_policy();
+        if let Some(v) = params
+            .get("maxConcurrentPerPlatform")
+            .and_then(|v| v.as_u64())
+        {
+            policy.max_concurrent_per_platform = v as usize;
+        }
+        if let Some(v) = params.get("dispatchCooldownMs").and_then(|v| v.as_u64()) {
+            policy.dispatch_cooldown_ms = v;
+        }
+        if let Some(v) = params.get("dispatchJitterMs").and_then(|v| v.as_u64()) {
+            policy.dispatch_jitter_ms = v;
+        }
+        if let Some(v) = params
+            .get("hourlyDispatchSoftLimit")
+            .and_then(|v| v.as_u64())
+        {
+            policy.hourly_dispatch_soft_limit = v as usize;
+        }
+        let updated = self.inner.dock.set_rate_limit_policy(policy);
+        Ok(serde_json::to_value(updated).unwrap_or_else(|_| json!({})))
+    }
+
+    pub(super) fn handle_dock_resume(&self, params: &Value) -> HostResult<Value> {
+        let key = params
+            .get("taskId")
+            .or_else(|| params.get("convId"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HostError::invalid_args("dock.resume requires 'taskId' or 'convId'"))?;
+        let (task_id, conv_id, session_id) = self.inner.dock.resume_paused_task(key)?;
+        Ok(json!({
+            "resumed": true,
+            "taskId": task_id,
+            "convId": conv_id,
+            "sessionId": session_id
+        }))
     }
 
     pub(super) fn handle_setup_install_agent(&self, params: &Value) -> HostResult<Value> {

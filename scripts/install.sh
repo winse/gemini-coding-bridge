@@ -7,6 +7,7 @@ INSTALL_DIR="${GCB_INSTALL_DIR:-$HOME/.local/bin}"
 EXTENSION_ID=""
 AGENT_TARGET=""
 VERIFY_SHA256="1"
+SKIP_REGISTER="0"
 
 usage() {
   cat <<'EOF'
@@ -18,15 +19,16 @@ Usage:
 Options:
   --version <vX.Y.Z>       Install a specific release tag (default: latest)
   --install-dir <dir>      Target bin directory (default: ~/.local/bin)
-  --extension-id <id>      Run `gcb-host register --extension-id <id>` after install
+  --extension-id <id>      Optional custom 32-char Chrome Extension ID (default: auto-binds all 3 built-in flavor IDs)
   --agent <target>         Run `gcb-setup install-agent <target>` after install
-                           (antigravity | cursor | codex | claude | all)
+                           (antigravity | cursor | codex | claude | auto | all)
+  --skip-register          Skip automatic `gcb-host register` after install
   --no-verify              Skip SHA256SUMS.txt verification (not recommended)
   -h, --help               Show this help message
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash -s -- --extension-id <32-char-id> --agent all
+  curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash -s -- --agent auto
 EOF
 }
 
@@ -50,6 +52,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-verify)
       VERIFY_SHA256="0"
+      shift
+      ;;
+    --skip-register)
+      SKIP_REGISTER="1"
       shift
       ;;
     -h|--help)
@@ -193,9 +199,14 @@ if [[ -n "$SETUP_BIN" ]]; then
   echo "[OK] Installed ${INSTALL_DIR}/gcb-setup"
 fi
 
-if [[ -n "$EXTENSION_ID" ]]; then
-  echo "Registering Chrome Native Messaging Host for extension ID ${EXTENSION_ID}..."
-  "${INSTALL_DIR}/gcb-host" register --extension-id "$EXTENSION_ID"
+if [[ "$SKIP_REGISTER" != "1" ]]; then
+  if [[ -n "$EXTENSION_ID" ]]; then
+    echo "Registering Chrome Native Messaging Host (custom ID ${EXTENSION_ID} + built-in 3-flavor IDs)..."
+    "${INSTALL_DIR}/gcb-host" register --extension-id "$EXTENSION_ID"
+  else
+    echo "Auto-registering Chrome Native Messaging Host for all 3 built-in extension flavors (zero-copy bind)..."
+    "${INSTALL_DIR}/gcb-host" register
+  fi
   "${INSTALL_DIR}/gcb-host" doctor || true
 fi
 
@@ -218,14 +229,12 @@ fi
 
 echo ""
 echo "Next steps:"
-if [[ -z "$EXTENSION_ID" ]]; then
-  echo "  1. Download and load your preferred Chrome extension zip from:"
-  echo "     https://github.com/${REPO}/releases/tag/${VERSION}"
-  echo "  2. Copy the 32-char Extension ID from the extension Settings panel and run:"
-  echo "     ${INSTALL_DIR}/gcb-host register --extension-id <32-CHAR-EXTENSION-ID>"
-  echo "     ${INSTALL_DIR}/gcb-host doctor"
-fi
+echo "  1. Download and load your preferred Chrome extension zip from:"
+echo "     https://github.com/${REPO}/releases/tag/${VERSION}"
+echo "     (All 3 official flavor zips auto-bind with zero manual ID copying!)"
 if [[ -z "$AGENT_TARGET" ]]; then
-  echo "  3. Connect Cursor / Claude Code / Codex / Antigravity (optional, recommended):"
-  echo "     ${INSTALL_DIR}/gcb-setup install-agent all"
+  echo "  2. Auto-detect and connect Cursor / Claude Code / Codex / Antigravity:"
+  echo "     ${INSTALL_DIR}/gcb-setup install-agent auto"
 fi
+echo "  3. (Optional) Create an isolated Chrome profile for secondary accounts:"
+echo "     ${INSTALL_DIR}/gcb-setup init-profile"

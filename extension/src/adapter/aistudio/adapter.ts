@@ -289,6 +289,7 @@ export class DomAIStudioAdapter implements PlatformAdapter {
         listener({
           type: 'platform_blocked',
           reason: snap.error ?? 'AI Studio blocked or quota exceeded',
+          ...(snap.platformBlockKind ? { blockKind: snap.platformBlockKind } : {}),
           snapshot: snap,
         });
         return;
@@ -408,6 +409,7 @@ export class DomAIStudioAdapter implements PlatformAdapter {
           listener({
             type: 'platform_blocked',
             reason: recheck.error ?? 'AI Studio blocked or quota exceeded',
+            ...(recheck.platformBlockKind ? { blockKind: recheck.platformBlockKind } : {}),
             snapshot: recheck,
           });
           return;

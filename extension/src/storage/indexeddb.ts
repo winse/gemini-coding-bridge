@@ -259,6 +259,8 @@ export interface TaskCheckpoint {
   /** Consecutive capability-refusal/disclaimer turns observed without a valid GCB envelope. */
   consecutiveCapabilityRefusals?: number;
   platformBlockedPaused?: boolean;
+  /** V12 P2.3: Specific human-intervention category when `platformBlockedPaused` is true. */
+  platformBlockKind?: 'captcha' | 'auth_expired' | 'rate_limit' | 'platform_blocked' | null;
   /** True when `PAUSED` specifically because model reply timed out after exhausting all automatic retries and requires user confirmation. */
   timeoutPaused?: boolean;
   /** Number of automatic model-reply timeout/stream retries consumed in the current round (`0..aiTimeoutMaxRetries`). */

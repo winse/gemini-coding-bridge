@@ -24,10 +24,21 @@ export interface DockSlot {
   effectiveRoot: string;
   callerAgent: string;
   platform: WebModelPlatform;
-  state: 'queued' | 'booting_tab' | 'thinking' | 'running_tools' | 'writing_result' | 'parked' | 'cancelled' | 'failed';
+  state:
+    | 'queued'
+    | 'booting_tab'
+    | 'thinking'
+    | 'running_tools'
+    | 'writing_result'
+    | 'paused_needs_human'
+    | 'parked'
+    | 'cancelled'
+    | 'failed';
   turnsUsed: number;
   lastActiveAtMs: number;
   conversationUrl?: string | null;
+  needsHumanKind?: 'captcha' | 'auth_expired' | 'rate_limit' | 'platform_blocked' | null;
+  needsHumanReason?: string | null;
 }
 
 class MemoryDockCheckpointStore implements CheckpointStore {
@@ -161,6 +172,7 @@ export class DockDispatcher {
         continue;
       }
       const cp = run.latestCheckpoint;
+      const isNeedsHuman = run.slot.state === 'paused_needs_human';
       const isSlotActive =
         run.slot.state === 'queued' ||
         run.slot.state === 'booting_tab' ||
@@ -169,15 +181,16 @@ export class DockDispatcher {
         run.slot.state === 'writing_result';
       const isRunning = isSlotActive || (cp ? isActiveAgentState(cp.state) : false);
 
-      if (!isRunning && !cp?.pendingApproval && !cp?.pendingFileLock) {
+      if (!isRunning && !isNeedsHuman && !cp?.pendingApproval && !cp?.pendingFileLock) {
         continue;
       }
       seenSessionIds.add(run.sessionId);
 
       const folderName =
         run.effectiveRoot.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'workspace';
-      const effectiveState =
-        cp && (isActiveAgentState(cp.state) || cp.pendingApproval || cp.pendingFileLock)
+      const effectiveState = isNeedsHuman
+        ? 'PAUSED'
+        : cp && (isActiveAgentState(cp.state) || cp.pendingApproval || cp.pendingFileLock)
           ? cp.state
           : run.slot.state === 'queued'
             ? 'BINDING'
@@ -201,6 +214,7 @@ export class DockDispatcher {
         state: effectiveState,
         round: cp?.round ?? 1,
         currentActivity:
+          (isNeedsHuman ? run.slot.needsHumanReason : null) ??
           cp?.currentActivity ??
           (run.slot.state === 'queued'
             ? '排队等待后台 Dock 槽位...'
@@ -209,11 +223,20 @@ export class DockDispatcher {
         hasPendingFileLock: pendingFileLock,
         hasPendingOutbound: pendingOutbound,
         ...(autoSending ? { isAutoSending: true } : {}),
-        needsAttention: pendingApproval || pendingFileLock || pendingOutbound,
+        needsAttention: isNeedsHuman || pendingApproval || pendingFileLock || pendingOutbound,
         dockCallerAgent: run.callerAgent,
         dockWorkspaceRoot: run.effectiveRoot,
         dockTaskId: run.taskId,
         dockConvId: run.convId,
+        ...(isNeedsHuman
+          ? {
+              dockPausedNeedsHuman: true,
+              ...(run.slot.needsHumanKind ? { dockNeedsHumanKind: run.slot.needsHumanKind } : {}),
+              ...(run.slot.needsHumanReason
+                ? { dockNeedsHumanReason: run.slot.needsHumanReason }
+                : {}),
+            }
+          : {}),
         startedAtMs: cp ? resolveCheckpointStartedAtMs(cp) : run.startedAtMs,
         updatedAtMs: cp?.updatedAtMs ?? run.slot.lastActiveAtMs,
       });
@@ -233,6 +256,9 @@ export class DockDispatcher {
       case 'dock.cancel':
         await this.handleCancel(params);
         break;
+      case 'dock.resume':
+        await this.handleResume(params);
+        break;
       default:
         break;
     }
@@ -249,7 +275,7 @@ export class DockDispatcher {
     const run = this.lookupRun(taskIdOrConvId);
     if (!run) return null;
     run.takenOver = true;
-    if (run.runtime) {
+    if (run.runtime && run.slot.state !== 'paused_needs_human') {
       await run.runtime.pause('人工已在工作台接管此外部派发会话').catch(() => undefined);
     }
     if (run.slot.tabId > 0 && this.opts.focusBrowserTab) {
@@ -257,6 +283,86 @@ export class DockDispatcher {
     }
     this.opts.onStateChanged?.();
     return run.slot.tabId > 0 ? run.slot.tabId : null;
+  }
+
+  /**
+   * V12 P2.3: Resumes a `paused_needs_human` Dock task after the user completes Captcha / re-login
+   * on the background worker tab without losing task context or starting over.
+   */
+  async resumeDockTaskFromUi(taskIdOrConvId: string): Promise<boolean> {
+    const run = this.lookupRun(taskIdOrConvId);
+    if (!run || run.cancelled) return false;
+    void this.resumePausedRunInternal(run);
+    return true;
+  }
+
+  private async handleResume(params: Record<string, unknown>): Promise<void> {
+    const key = String(params.taskId ?? params.convId ?? '');
+    if (!key) return;
+    const run = this.lookupRun(key);
+    if (!run || run.cancelled) return;
+    await this.resumePausedRunInternal(run);
+  }
+
+  private async resumePausedRunInternal(run: ManagedDockRun): Promise<void> {
+    if (!run.runtime) return;
+    run.takenOver = false;
+    run.slot.needsHumanKind = null;
+    run.slot.needsHumanReason = null;
+    run.slot.state = 'thinking';
+    run.slot.lastActiveAtMs = Date.now();
+    this.opts.onStateChanged?.();
+
+    let lease: WorkerLease | null = run.lease;
+    let acquiredFresh = false;
+    try {
+      if (!lease && run.parkedSlotId && this.opts.pool.reacquireParked) {
+        lease = await this.opts.pool.reacquireParked(run.parkedSlotId);
+        if (lease) {
+          run.lease = lease;
+          acquiredFresh = true;
+        }
+      }
+      await this.opts.host
+        .dockTaskProgress?.({
+          taskId: run.taskId,
+          convId: run.convId,
+          tabId: run.slot.tabId > 0 ? run.slot.tabId : undefined,
+          stage: 'thinking',
+          thinkingSummary: '人工已完成验证/登录，正在恢复执行...',
+          pool: this.serializePoolForHost(),
+        })
+        .catch(() => undefined);
+
+      const runtime = run.runtime;
+      await this.driveRuntimeTurn(
+        run,
+        runtime,
+        async () => {
+          await runtime.resume();
+        },
+        { allowSameRoundResume: true },
+      );
+    } catch (err) {
+      if (!run.cancelled) {
+        run.slot.state = 'failed';
+        const message = err instanceof Error ? err.message : String(err);
+        await this.reportFinish(run, 'failed', undefined, message);
+      }
+    } finally {
+      if (lease && acquiredFresh) {
+        run.lease = null;
+        const currentState = run.slot.state as DockSlot['state'];
+        const keepParked = !run.cancelled && currentState !== 'failed';
+        if (keepParked && currentState !== 'paused_needs_human') {
+          run.slot.state = 'parked';
+        } else if (!keepParked) {
+          run.parkedSlotId = null;
+        }
+        await lease.release(keepParked).catch(() => undefined);
+      }
+      this.opts.onStateChanged?.();
+    }
   }
 
   async handleWorkerTabClosed(tabId: number): Promise<boolean> {
@@ -484,10 +590,11 @@ export class DockDispatcher {
     } finally {
       if (lease) {
         run.lease = null;
-        const keepParked = !run.cancelled && run.slot.state !== 'failed';
-        if (keepParked) {
+        const currentState = run.slot.state as DockSlot['state'];
+        const keepParked = !run.cancelled && currentState !== 'failed';
+        if (keepParked && currentState !== 'paused_needs_human') {
           run.slot.state = 'parked';
-        } else {
+        } else if (!keepParked) {
           run.parkedSlotId = null;
         }
         await lease.release(keepParked).catch(() => undefined);
@@ -612,10 +719,11 @@ export class DockDispatcher {
     } finally {
       if (lease) {
         run.lease = null;
-        const keepParked = !run.cancelled && run.slot.state !== 'failed';
-        if (keepParked) {
+        const currentState = run.slot.state as DockSlot['state'];
+        const keepParked = !run.cancelled && currentState !== 'failed';
+        if (keepParked && currentState !== 'paused_needs_human') {
           run.slot.state = 'parked';
-        } else {
+        } else if (!keepParked) {
           run.parkedSlotId = null;
         }
         await lease.release(keepParked).catch(() => undefined);
@@ -666,8 +774,9 @@ export class DockDispatcher {
     run: ManagedDockRun,
     runtime: AgentRuntime,
     kickoff: () => Promise<void>,
+    opts: { allowSameRoundResume?: boolean } = {},
   ): Promise<void> {
-    const baselineRound = runtime.getCheckpoint()?.round ?? 0;
+    const baselineRound = opts.allowSameRoundResume ? 0 : (runtime.getCheckpoint()?.round ?? 0);
     let lastProgressKey = '';
 
     await new Promise<void>((resolve, reject) => {
@@ -717,7 +826,8 @@ export class DockDispatcher {
         }
 
         const toolCount = (cp.logs ?? []).filter((l) => l.kind === 'tool').length;
-        const stage = mapCheckpointStateToDockStage(cp);
+        const isNeedsHumanPause = cp.state === 'PAUSED' && Boolean(cp.platformBlockedPaused);
+        const stage = isNeedsHumanPause ? 'paused_needs_human' : mapCheckpointStateToDockStage(cp);
         run.slot.state = stage;
         const thinkingSummary = cp.streamingThought || cp.currentActivity || cp.recentSummary;
         const progressKey = `${stage}:${cp.round}:${toolCount}:${thinkingSummary ?? ''}`;
@@ -744,6 +854,8 @@ export class DockDispatcher {
         }
 
         if (cp.state === 'COMPLETED') {
+          run.slot.needsHumanKind = null;
+          run.slot.needsHumanReason = null;
           const finalReply = extractBestFinalReply(cp);
           void this.reportFinish(run, 'completed', finalReply).finally(() => finish());
         } else if (cp.state === 'FAILED') {
@@ -753,6 +865,19 @@ export class DockDispatcher {
             extractBestFinalReply(cp),
             cp.pauseReason ?? 'AgentRuntime failed',
           ).finally(() => finish());
+        } else if (isNeedsHumanPause) {
+          // V12 P2.3: Captcha / Login Expired / Rate Limit -> pause cleanly & notify MCP caller + Workbench UI
+          const kind = cp.platformBlockKind ?? 'platform_blocked';
+          const reason =
+            cp.pauseReason ??
+            '检测到网页人机验证（Captcha）、登录过期或限流横幅，需人工接管处理后继续';
+          run.slot.state = 'paused_needs_human';
+          run.slot.needsHumanKind = kind;
+          run.slot.needsHumanReason = reason;
+          this.opts.onStateChanged?.();
+          void this.reportFinish(run, 'paused_needs_human', undefined, reason, {
+            blockKind: kind,
+          }).finally(() => finish());
         } else if (
           cp.state === 'PAUSED' &&
           !cp.pendingApproval &&
@@ -772,9 +897,10 @@ export class DockDispatcher {
 
   private async reportFinish(
     run: ManagedDockRun,
-    status: 'completed' | 'failed' | 'cancelled' | 'timeout',
+    status: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'paused_needs_human',
     finalReply?: string,
     error?: string,
+    extra: { blockKind?: string } = {},
   ): Promise<void> {
     await this.opts.host
       .dockTaskFinish?.({
@@ -783,6 +909,9 @@ export class DockDispatcher {
         status,
         ...(finalReply ? { finalReply } : {}),
         ...(error ? { error } : {}),
+        ...(extra.blockKind ? { blockKind: extra.blockKind } : {}),
+        ...(run.slot.tabId > 0 ? { tabId: run.slot.tabId } : {}),
+        platform: run.platform,
         pool: this.serializePoolForHost(),
       })
       .catch(() => undefined);
