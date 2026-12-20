@@ -390,7 +390,6 @@ jobs:
             end
           end
           EOF
-            sed -i 's/^          //' dist/gcb-host.rb
           fi
           ls -lh dist
           cat dist/SHA256SUMS.txt
@@ -433,7 +432,7 @@ jobs:
           files: dist/*
 
       - name: Update Homebrew Tap Formula (optional, requires HOMEBREW_TAP_TOKEN secret)
-        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' && !needs.prepare.outputs.prerelease }}
+        if: needs.prepare.outputs.prerelease != 'true'
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'winse/homebrew-tap' }}
@@ -441,6 +440,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping Homebrew Tap push (dist/gcb-host.rb is attached to the GitHub Release)."
+            exit 0
+          fi
           if [ ! -f dist/gcb-host.rb ]; then
             echo "Formula dist/gcb-host.rb not generated; skipping tap update."
             exit 0
