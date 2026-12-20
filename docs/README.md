@@ -3,7 +3,7 @@
 本目录包含 **Gemini Coding Bridge** 的使用指南、架构决策记录、设计基线规范与阶段演进计划。
 
 项目当前聚焦两大核心定位：
-1. **多网页模型统一本地编码工作台**：将 **Google AI Studio**、**ChatGPT Web** 与 **Gemini Web** 接入完整本机开发环境，提供三栏工作台、`@路径:行号` 毫秒级检索、终端语义降噪、集中 Diff 审阅、快照一键 `/undo` 与 `/compact` 跨平台接力（与单平台官方本地目录的差异对比见 [根 README](../README.md#与单平台官方本地目录的定位差异)）。
+1. **多网页模型统一本地编码工作台**：将 **Google AI Studio**、**ChatGPT Web** 与 **Gemini Web** 接入完整本机开发环境，提供三栏工作台、`@路径:行号` 毫秒级检索、终端语义降噪、集中 Diff 审阅、快照一键 `/undo` 与 `/compact` 跨平台接力（与单平台官方本地目录的差异对比见 [中文 README](../README.zh-CN.md#与单平台官方本地目录的定位差异)）。
 2. **主力 IDE / CLI 的后台多模型算力网关（`gcb-dock`）**：通过标准本地 MCP 接口供 **Cursor / Claude Code / Codex / Antigravity** 并发派发独立开发、补写测试、联网调研与异构模型交叉审查任务，支持多账号 Chrome 实例与 Git Worktree 零冲突隔离。
 
 ## 使用指南
@@ -12,6 +12,9 @@
 | :--- | :--- |
 | [GCB Dock 外部 Agent 协同指南](./DOCK_GUIDE.md) | 接入 Cursor / Claude Code / Codex / Antigravity、多账号 Chrome、异构模型交叉审查与 Worktree 并发 |
 | [Windows 安装指南](./INSTALL_WINDOWS.md) | Windows 11 桌面控制中心（`gcb-setup.exe`）一键绑定、Native Host 注册、后台防休眠配置与卸载 |
+| [Dock 实战配方集（`recipes/`）](./recipes/README.md) | 异构模型交叉盲审、大上下文全仓架构审计与 Worktree 并行补单测的开箱即用 Prompt 配方 |
+| [20 秒核心演示分镜脚本](./DEMO_SCRIPT.md) | 面向 GitHub README 与社区发布的 `gcb-dock` 演示录制剧本 |
+| [适配器排障与贡献指南](./ADAPTER_CONTRIBUTING.md) | 10 分钟定位与修复 Gemini / AI Studio / ChatGPT 上游 DOM 改版贡献手册 |
 | [Dock 任务书模板](./examples/brief-template.md) | `gcb_dispatch` 高信噪比任务书（`brief.md`）编写模板 |
 | [Dock 防套娃 Skill](./skills/gcb-dock/SKILL.md) | 外部宿主 Agent 调用 `gcb-dock` 的行为约束与工作区锁死规范（编译期已内嵌至 `gcb-setup`） |
 
@@ -36,6 +39,7 @@
 | V9 | [V9_GEMINI_COMPOSER_AND_AT_FILE_SUGGEST_PLAN.md](./plans/V9_GEMINI_COMPOSER_AND_AT_FILE_SUGGEST_PLAN.md) | 输入框全能力打通与 `@` 本地文件智能建议 |
 | V10 | [V10_CHATGPT_WEB_SUPPORT_PLAN.md](./plans/V10_CHATGPT_WEB_SUPPORT_PLAN.md) | ChatGPT Web 专用 TS 适配器、ProseMirror 写入与 Radix/Portal 选模设计 |
 | V11 | [V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md](./plans/V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md) | 编译期三模式裁剪（`google` / `chatgpt` / `all`）与平台注册表/驱动分层架构 |
+| V12 | [V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md](./plans/V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md) | 冷启动零摩擦安装、双语定位与 `gcb-dock` 配方、风控护栏与 DOM 抗改版韧性 |
 | 专项 | [GLOBAL_AGENT_LESSONS_PLAN.md](./plans/GLOBAL_AGENT_LESSONS_PLAN.md) | 跨项目全局经验库（`~/.gcb/lessons/`）与两振失败熔断机制 |
 | 专项 | [WORKBENCH_LONG_SCREENSHOT_SHARE_PLAN.md](./plans/WORKBENCH_LONG_SCREENSHOT_SHARE_PLAN.md) | 工作台对话长屏截图采集（滚动增选 / 剪贴板）与 ImageSplice 跨应用联动 |
 
