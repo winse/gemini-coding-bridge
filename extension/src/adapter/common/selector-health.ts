@@ -1,0 +1,438 @@
+import { isElementVisible, isInsideGcbUi } from './dom';
+
+export const SELECTOR_OVERRIDES_STORAGE_KEY = 'gcb_selector_overrides_v1';
+
+export type SelectorTier = 'override' | 'primary' | 'fallback' | 'semantic';
+
+export interface TieredSelectorChain {
+  /** High-precision platform-specific primary selectors (e.g. custom elements / official data-testids). */
+  readonly primary: readonly string[];
+  /** Secondary structural fallback selectors when primary classes/tags drift. */
+  readonly fallback: readonly string[];
+  /** Broad semantic / WAI-ARIA / GCB test-hook selectors as last-resort degradation tier. */
+  readonly semantic: readonly string[];
+}
+
+export interface SelectorAnchorOverride {
+  primary?: readonly string[];
+  fallback?: readonly string[];
+  semantic?: readonly string[];
+  mode?: 'prepend' | 'replace';
+}
+
+export type PlatformSelectorOverridesMap = Record<
+  string,
+  Record<string, SelectorAnchorOverride>
+>;
+
+export type AnchorHealthStatus = 'ok' | 'degraded' | 'broken' | 'inactive';
+
+export interface AnchorHealthEntry {
+  anchor: string;
+  required: boolean;
+  status: AnchorHealthStatus;
+  matchedTier: SelectorTier | null;
+  matchedSelector: string | null;
+  matchCount: number;
+  overrideApplied: boolean;
+}
+
+export interface DomHealthReport {
+  platform: string;
+  status: 'healthy' | 'degraded' | 'broken';
+  checkedAtMs: number;
+  routePath: string;
+  overridesApplied: boolean;
+  failedAnchors: string[];
+  degradedAnchors: string[];
+  anchors: AnchorHealthEntry[];
+  /** Privacy-sanitized structural DOM summary safe to paste into GitHub selector-broken issues. */
+  sanitizedSummary: string;
+}
+
+export interface AnchorProbeSpec {
+  readonly anchor: string;
+  readonly chain: TieredSelectorChain;
+  readonly required: boolean;
+  /** When true, only count visible elements outside GCB UI (default: true). */
+  readonly visibleOnly?: boolean;
+}
+
+let activeOverrides: PlatformSelectorOverridesMap = {};
+let overridesVersion = 0;
+
+function dedupeSelectors(items: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function normalizeOverrideRule(raw: unknown): SelectorAnchorOverride | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed ? { primary: [trimmed], mode: 'prepend' } : null;
+  }
+  if (Array.isArray(raw)) {
+    const list = dedupeSelectors(raw.filter((x): x is string => typeof x === 'string'));
+    return list.length > 0 ? { primary: list, mode: 'prepend' } : null;
+  }
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const rule: SelectorAnchorOverride = {};
+  for (const tier of ['primary', 'fallback', 'semantic'] as const) {
+    const v = rec[tier];
+    if (typeof v === 'string' && v.trim()) {
+      rule[tier] = [v.trim()];
+    } else if (Array.isArray(v)) {
+      const list = dedupeSelectors(v.filter((x): x is string => typeof x === 'string'));
+      if (list.length > 0) {
+        rule[tier] = list;
+      }
+    }
+  }
+  if (!rule.primary && !rule.fallback && !rule.semantic) {
+    return null;
+  }
+  rule.mode = rec.mode === 'replace' ? 'replace' : 'prepend';
+  return rule;
+}
+
+/**
+ * Applies `~/.gcb/selector-overrides.json` payload pushed from `gcb-host` at startup/handshake
+ * or reloaded on-demand, taking effect immediately across all platform selector chains.
+ */
+export function applySelectorOverrides(rawMap: unknown): PlatformSelectorOverridesMap {
+  const next: PlatformSelectorOverridesMap = {};
+  if (rawMap && typeof rawMap === 'object') {
+    const rootObj = rawMap as Record<string, unknown>;
+    const source =
+      rootObj.platforms && typeof rootObj.platforms === 'object'
+        ? (rootObj.platforms as Record<string, unknown>)
+        : rootObj;
+    for (const [platKey, platVal] of Object.entries(source)) {
+      if (!platVal || typeof platVal !== 'object') continue;
+      const normPlat = platKey.trim().toLowerCase();
+      if (!normPlat) continue;
+      const anchors: Record<string, SelectorAnchorOverride> = {};
+      for (const [anchorKey, anchorVal] of Object.entries(platVal as Record<string, unknown>)) {
+        const cleanRule = normalizeOverrideRule(anchorVal);
+        if (cleanRule) {
+          anchors[anchorKey.trim()] = cleanRule;
+        }
+      }
+      if (Object.keys(anchors).length > 0) {
+        next[normPlat] = anchors;
+      }
+    }
+  }
+  activeOverrides = next;
+  overridesVersion += 1;
+  return activeOverrides;
+}
+
+export function clearSelectorOverrides(): void {
+  activeOverrides = {};
+  overridesVersion += 1;
+}
+
+export function getActiveSelectorOverrides(): PlatformSelectorOverridesMap {
+  return activeOverrides;
+}
+
+export interface EffectiveSelectorChain {
+  override: string[];
+  primary: string[];
+  fallback: string[];
+  semantic: string[];
+  overrideApplied: boolean;
+}
+
+export function resolveEffectiveSelectorChain(
+  platform: string,
+  anchorName: string,
+  base: TieredSelectorChain,
+): EffectiveSelectorChain {
+  const rule = activeOverrides[platform.toLowerCase()]?.[anchorName];
+  if (!rule) {
+    return {
+      override: [],
+      primary: [...base.primary],
+      fallback: [...base.fallback],
+      semantic: [...base.semantic],
+      overrideApplied: false,
+    };
+  }
+
+  if (rule.mode === 'replace') {
+    return {
+      override: dedupeSelectors(rule.primary ?? []),
+      primary: rule.primary ? [] : [...base.primary],
+      fallback: rule.fallback ? dedupeSelectors(rule.fallback) : [...base.fallback],
+      semantic: rule.semantic ? dedupeSelectors(rule.semantic) : [...base.semantic],
+      overrideApplied: true,
+    };
+  }
+
+  // Default: prepend user overrides ahead of built-in tiers
+  return {
+    override: dedupeSelectors(rule.primary ?? []),
+    primary: [...base.primary],
+    fallback: dedupeSelectors([...(rule.fallback ?? []), ...base.fallback]),
+    semantic: dedupeSelectors([...(rule.semantic ?? []), ...base.semantic]),
+    overrideApplied: true,
+  };
+}
+
+export function resolveFlattenedSelectors(
+  platform: string,
+  anchorName: string,
+  base: TieredSelectorChain,
+): readonly string[] {
+  const eff = resolveEffectiveSelectorChain(platform, anchorName, base);
+  return dedupeSelectors([...eff.override, ...eff.primary, ...eff.fallback, ...eff.semantic]);
+}
+
+/**
+ * Wraps a platform's `TieredSelectorChain` record into a backwards-compatible flat selector object
+ * whose properties dynamically reflect runtime `~/.gcb/selector-overrides.json` hot-patches.
+ */
+export function createLiveSelectorTable<K extends string>(
+  platform: string,
+  tiered: Record<K, TieredSelectorChain>,
+): Record<K, readonly string[]> {
+  const obj = {} as Record<K, readonly string[]>;
+  for (const key of Object.keys(tiered) as K[]) {
+    let cachedVersion = -1;
+    let cachedValue: readonly string[] = [];
+    Object.defineProperty(obj, key, {
+      enumerable: true,
+      configurable: false,
+      get: () => {
+        if (cachedVersion !== overridesVersion) {
+          cachedValue = resolveFlattenedSelectors(platform, key, tiered[key]);
+          cachedVersion = overridesVersion;
+        }
+        return cachedValue;
+      },
+    });
+  }
+  return obj;
+}
+
+function safeQueryMatches(
+  doc: Document,
+  selector: string,
+  visibleOnly: boolean,
+): Element[] {
+  try {
+    const all = Array.from(doc.querySelectorAll(selector));
+    return all.filter((el) => {
+      if (isInsideGcbUi(el)) return false;
+      return visibleOnly ? isElementVisible(el) : true;
+    });
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeUiAttrValue(raw: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/\s+/g, ' ')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
+    .replace(/\b(?:sk-|ghp_|AIza)[A-Za-z0-9_-]{8,}\b/g, '<token>')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.length > 44 ? `${cleaned.slice(0, 41)}...` : cleaned;
+}
+
+function formatSanitizedElementSkeleton(el: Element): string {
+  const tag = el.tagName.toLowerCase();
+  const attrs: string[] = [];
+  const id = el.getAttribute('id');
+  if (id && id.length <= 48) attrs.push(`id="${id}"`);
+  const role = el.getAttribute('role');
+  if (role) attrs.push(`role="${role}"`);
+  const testId = el.getAttribute('data-testid') ?? el.getAttribute('data-test-id');
+  if (testId) attrs.push(`data-testid="${testId.slice(0, 48)}"`);
+  const ce = el.getAttribute('contenteditable');
+  if (ce) attrs.push(`contenteditable="${ce}"`);
+  const typeAttr = el.getAttribute('type');
+  if (typeAttr) attrs.push(`type="${typeAttr}"`);
+  const aria = sanitizeUiAttrValue(el.getAttribute('aria-label'));
+  if (aria) attrs.push(`aria-label="${aria}"`);
+  const cls = (el.getAttribute('class') ?? '')
+    .trim()
+    .split(/\s+/)
+    .filter((c) => c && c.length <= 36)
+    .slice(0, 4)
+    .join(' ');
+  if (cls) attrs.push(`class="${cls}"`);
+  return `<${tag}${attrs.length > 0 ? ' ' + attrs.join(' ') : ''}>`;
+}
+
+/**
+ * Generates a strictly sanitized, privacy-safe Markdown DOM diagnostic summary.
+ * NEVER extracts conversation text, user drafts, code blocks, query strings, or emails.
+ */
+export function buildSanitizedDomDiagnosticSummary(
+  report: Omit<DomHealthReport, 'sanitizedSummary'>,
+  doc: Document,
+): string {
+  const lines: string[] = [
+    `### GCB DOM Selector Health Diagnostic (Sanitized)`,
+    `- Platform: \`${report.platform}\``,
+    `- Status: \`${report.status}\``,
+    `- Route path: \`${report.routePath}\``,
+    `- Local overrides active: \`${report.overridesApplied ? 'yes' : 'no'}\``,
+    `- Checked at: \`${new Date(report.checkedAtMs).toISOString()}\``,
+  ];
+
+  if (report.failedAnchors.length > 0) {
+    lines.push(`- Broken anchors: ${report.failedAnchors.map((a) => `\`${a}\``).join(', ')}`);
+  }
+  if (report.degradedAnchors.length > 0) {
+    lines.push(`- Degraded anchors: ${report.degradedAnchors.map((a) => `\`${a}\``).join(', ')}`);
+  }
+
+  lines.push('', '#### Anchor Tier Matrix');
+  for (const a of report.anchors) {
+    const tierInfo = a.matchedTier ? `${a.matchedTier} (${a.matchedSelector})` : 'none';
+    lines.push(
+      `- \`${a.anchor}\` [${a.status}${a.required ? ', required' : ''}${a.overrideApplied ? ', override' : ''}]: ${tierInfo}`,
+    );
+  }
+
+  // Include structural-only skeleton of top visible composer/button candidates (NO innerText!)
+  const candidates = Array.from(
+    doc.querySelectorAll(
+      'textarea, [contenteditable="true"], [role="textbox"], form button, footer button, main button[aria-label], [data-testid*="send" i], [data-test-id*="send" i]',
+    ),
+  )
+    .filter((el) => !isInsideGcbUi(el) && isElementVisible(el))
+    .slice(0, 12);
+
+  if (candidates.length > 0) {
+    lines.push('', '#### Sanitized Interactive DOM Skeleton (no message content)');
+    lines.push('```html');
+    for (const node of candidates) {
+      lines.push(formatSanitizedElementSkeleton(node));
+    }
+    lines.push('```');
+  }
+
+  lines.push(
+    '',
+    '> Tip: You can hot-patch broken anchors locally in `~/.gcb/selector-overrides.json` without waiting for a release.',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Runs a lightweight 3-tier DOM health probe (`Override -> Primary -> Fallback -> Semantic/ARIA`)
+ * after page initialization or override reload.
+ */
+export function runDomSelectorHealthProbe(
+  platform: string,
+  doc: Document,
+  locationHref: string,
+  specs: readonly AnchorProbeSpec[],
+): DomHealthReport {
+  let routePath = '/';
+  try {
+    routePath = new URL(locationHref || 'https://example.invalid/').pathname || '/';
+  } catch {
+    routePath = '/';
+  }
+
+  const anchors: AnchorHealthEntry[] = [];
+  const failedAnchors: string[] = [];
+  const degradedAnchors: string[] = [];
+  let overridesApplied = false;
+
+  for (const spec of specs) {
+    const visibleOnly = spec.visibleOnly !== false;
+    const eff = resolveEffectiveSelectorChain(platform, spec.anchor, spec.chain);
+    if (eff.overrideApplied) {
+      overridesApplied = true;
+    }
+
+    let matchedTier: SelectorTier | null = null;
+    let matchedSelector: string | null = null;
+    let matchCount = 0;
+
+    const orderedTiers: Array<[SelectorTier, readonly string[]]> = [
+      ['override', eff.override],
+      ['primary', eff.primary],
+      ['fallback', eff.fallback],
+      ['semantic', eff.semantic],
+    ];
+
+    for (const [tier, selectors] of orderedTiers) {
+      for (const sel of selectors) {
+        const hits = safeQueryMatches(doc, sel, visibleOnly);
+        if (hits.length > 0) {
+          matchedTier = tier;
+          matchedSelector = sel;
+          matchCount = hits.length;
+          break;
+        }
+      }
+      if (matchedTier) break;
+    }
+
+    let status: AnchorHealthStatus;
+    if (matchedTier === 'override' || matchedTier === 'primary') {
+      status = 'ok';
+    } else if (matchedTier === 'fallback' || matchedTier === 'semantic') {
+      status = 'degraded';
+      degradedAnchors.push(spec.anchor);
+    } else if (spec.required) {
+      status = 'broken';
+      failedAnchors.push(spec.anchor);
+    } else {
+      status = 'inactive';
+    }
+
+    anchors.push({
+      anchor: spec.anchor,
+      required: spec.required,
+      status,
+      matchedTier,
+      matchedSelector,
+      matchCount,
+      overrideApplied: eff.overrideApplied,
+    });
+  }
+
+  const overallStatus: DomHealthReport['status'] =
+    failedAnchors.length > 0
+      ? 'broken'
+      : degradedAnchors.length > 0
+        ? 'degraded'
+        : 'healthy';
+
+  const partial = {
+    platform,
+    status: overallStatus,
+    checkedAtMs: Date.now(),
+    routePath,
+    overridesApplied,
+    failedAnchors,
+    degradedAnchors,
+    anchors,
+  };
+
+  return {
+    ...partial,
+    sanitizedSummary: buildSanitizedDomDiagnosticSummary(partial, doc),
+  };
+}

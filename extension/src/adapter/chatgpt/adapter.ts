@@ -311,6 +311,7 @@ export class DomChatGptAdapter implements PlatformAdapter {
         listener({
           type: 'platform_blocked',
           reason: snap.error ?? 'ChatGPT blocked or usage cap exceeded',
+          ...(snap.platformBlockKind ? { blockKind: snap.platformBlockKind } : {}),
           snapshot: snap,
         });
         return;
@@ -440,6 +441,7 @@ export class DomChatGptAdapter implements PlatformAdapter {
           listener({
             type: 'platform_blocked',
             reason: recheck.error ?? 'ChatGPT blocked or usage cap exceeded',
+            ...(recheck.platformBlockKind ? { blockKind: recheck.platformBlockKind } : {}),
             snapshot: recheck,
           });
           return;

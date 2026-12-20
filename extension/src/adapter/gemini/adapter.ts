@@ -243,6 +243,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
         listener({
           type: 'platform_blocked',
           reason: snap.error ?? 'Platform blocked',
+          ...(snap.platformBlockKind ? { blockKind: snap.platformBlockKind } : {}),
           snapshot: snap,
         });
         return;

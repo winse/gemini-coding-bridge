@@ -3,6 +3,7 @@ import {
   NativeSidebarActionResult,
 } from './adapter/common/sidebar-conversations';
 import type { AccountIdentity } from './adapter/common/account';
+import type { DomHealthReport, PlatformSelectorOverridesMap } from './adapter/common/selector-health';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -17,7 +18,15 @@ import {
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import type { FileLockDecisionAction } from './agent/file-lock';
 import type { GeminiComposerToolsSnapshot } from './adapter/gemini/composer-tools';
-import { DockAgentConfigSnapshot, HostHelloInfo, OutputFilterSnapshot, PermissionMode, WorkspaceFileSuggestItem, WorkspaceSummary } from './native/client';
+import {
+  DockAgentConfigSnapshot,
+  HostHelloInfo,
+  OutputFilterSnapshot,
+  PermissionMode,
+  SelectorOverridesSnapshot,
+  WorkspaceFileSuggestItem,
+  WorkspaceSummary,
+} from './native/client';
 import { SessionThreadSummary } from './storage/history-sync';
 import { TaskCheckpoint } from './storage/indexeddb';
 import {
@@ -84,6 +93,11 @@ export interface ModelPickerChangedMessage {
 export interface WorkbenchModeChangedMessage {
   channel: 'gcb:workbench-mode-changed';
   mode: InPageWorkbenchMode;
+}
+
+export interface DomHealthReportMessage {
+  channel: 'gcb:dom-health-report';
+  report: DomHealthReport;
 }
 
 export interface ConversationOwnershipCheckMessage {
@@ -225,7 +239,13 @@ export type BackgroundToContentMessage =
       action: NativeSidebarActionKind;
       titleHint?: string;
       newTitle?: string;
-    };
+    }
+  | {
+      channel: 'gcb:content-cmd';
+      cmd: 'applySelectorOverrides';
+      overrides: PlatformSelectorOverridesMap;
+    }
+  | { channel: 'gcb:content-cmd'; cmd: 'getDomHealth' };
 
 export interface LiveTaskSummary {
   tabId: number;
@@ -254,6 +274,10 @@ export interface LiveTaskSummary {
   dockTaskId?: string;
   /** V8 Dock conversation ID. */
   dockConvId?: string;
+  /** V12 P2.3: True when a Dock task paused awaiting human Captcha / re-login / rate-limit resolution. */
+  dockPausedNeedsHuman?: boolean;
+  dockNeedsHumanKind?: 'captcha' | 'auth_expired' | 'rate_limit' | 'platform_blocked';
+  dockNeedsHumanReason?: string;
   /** Epoch milliseconds when this live task originally started. */
   startedAtMs?: number;
   updatedAtMs: number;
@@ -264,6 +288,8 @@ export interface BridgeDashboardState {
   hostError: string | null;
   hostInfo: HostHelloInfo | null;
   outputFilter?: OutputFilterSnapshot | null;
+  /** V12 P3.2: Hot selector overrides loaded by `gcb-host` from `~/.gcb/selector-overrides.json`. */
+  selectorOverrides?: SelectorOverridesSnapshot | null;
   workspaces: WorkspaceSummary[];
   dockAgentStatus?: DockAgentConfigSnapshot | null;
   /** Multi-folder project definitions reconciled with currently authorized workspaces. */
@@ -287,6 +313,8 @@ export interface BridgeDashboardState {
      * (no Workbench checkpoint). External conversations are never synced or mutated by Workbench.
      */
     isExternalConversation?: boolean;
+    /** V12 P3.2: Latest lightweight DOM selector health probe result for the active model tab. */
+    domHealth?: DomHealthReport | null;
   } | null;
   /** Currently active tab ID in the focused browser window (may be a non-model page). */
   browserActiveTabId?: number | null;
@@ -347,12 +375,14 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'stopSubagent'; subagentId: string }
   | { channel: 'gcb:ui-action'; action: 'stopDockTask'; taskId: string }
   | { channel: 'gcb:ui-action'; action: 'takeOverDockTask'; taskId: string; tabId?: number }
+  | { channel: 'gcb:ui-action'; action: 'resumeDockTask'; taskId: string }
   | { channel: 'gcb:ui-action'; action: 'applySubagentWorktree'; subagentId: string }
   | { channel: 'gcb:ui-action'; action: 'discardSubagentWorktree'; subagentId: string }
   | { channel: 'gcb:ui-action'; action: 'stopBackgroundJob'; jobId: string }
   | { channel: 'gcb:ui-action'; action: 'requestCompaction' }
   | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
+  | { channel: 'gcb:ui-action'; action: 'reloadSelectorOverrides' }
   | { channel: 'gcb:ui-action'; action: 'openUsagePage' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace'; allowSubdirectoryDispatch?: boolean }
   | { channel: 'gcb:ui-action'; action: 'updateWorkspaceOptions'; workspaceId: string; allowSubdirectoryDispatch: boolean }
@@ -569,6 +599,7 @@ export type ContentCommandResponse =
   | { ok: true; conversations: NativeSidebarConversation[]; activeTitle?: string | null }
   | ({ ok: true } & NativeSidebarActionResult)
   | { ok: true; composerTools: GeminiComposerToolsSnapshot }
+  | { ok: true; domHealth: DomHealthReport }
   | { ok: true }
   | { ok: false; error: string };
 

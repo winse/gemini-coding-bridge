@@ -1,0 +1,77 @@
+name: Upstream Selector / DOM Breakage
+description: Report a broken web UI interaction after a Gemini, AI Studio, or ChatGPT frontend update.
+title: "[Adapter]: <platform> - <broken action>"
+labels: ["bug", "adapter"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an upstream DOM change! Please **never paste private prompts, emails, tokens, or conversation text** below — only tag names, `role`, `aria-*`, and `data-*` attributes.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Affected Platform
+      options:
+        - Gemini Web (gemini.google.com)
+        - Google AI Studio (aistudio.google.com)
+        - ChatGPT Web (chatgpt.com)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: flavor
+    attributes:
+      label: Extension Flavor
+      options:
+        - google (default)
+        - chatgpt
+        - all
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: GCB Version & Browser
+      placeholder: "e.g., v0.2.7 / Chrome 135 on Windows 11"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: action
+    attributes:
+      label: Broken Interaction
+      options:
+        - Composer text input / paste
+        - Send button / Stop button
+        - Streaming completion detection (stuck generating)
+        - Model / Thinking / Reasoning picker
+        - Sidebar / New chat / Delete thread sync
+        - Attachment / file upload
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Briefly describe the symptom and any console error from the extension or page DevTools.
+    validations:
+      required: true
+
+  - type: textarea
+    id: dom_snippet
+    attributes:
+      label: Sanitized DOM Snippet (optional but very helpful)
+      description: Outer HTML of the target element with all personal text removed (keep tags, role, aria-*, data-*).
+      render: html
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy Confirmation
+      options:
+        - label: I confirm this report contains no personal data, private source code, tokens, or conversation content.
+          required: true

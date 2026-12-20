@@ -1,4 +1,10 @@
 import { isButtonInteractable, isInsideGcbUi } from '../common/dom';
+import {
+  createLiveSelectorTable,
+  DomHealthReport,
+  runDomSelectorHealthProbe,
+  TieredSelectorChain,
+} from '../common/selector-health';
 
 export const AISTUDIO_RETRY_LABEL_RE =
   /\b(?:retry|try\s+again|rerun|re-run|regenerate|redo)\b|重试|重試|重新运行|重新执行|重新生成|再试一次/i;
@@ -56,61 +62,81 @@ export const AISTUDIO_RESPONSE_ACTIONS_SELECTOR = [
   'response-actions',
 ].join(', ');
 
-export const AISTUDIO_SELECTORS = {
+export const AISTUDIO_TIERED_SELECTORS = {
   // Standard `/prompts/*` Chat + `/apps/*` Build Assistant inputs (Monaco code editor explicitly excluded!)
-  composerInputs: [
-    'ms-code-assistant-chat textarea',
-    'ms-applet-generator-form textarea',
-    'ms-code-assistant-chat [contenteditable="true"][role="textbox"]',
-    'ms-prompt-box textarea',
-    '.prompt-box-container textarea.textarea',
-    'textarea.textarea[aria-label*="Enter a prompt" i]',
-    'textarea.textarea[aria-label*="prompt" i]',
-    'textarea.textarea[placeholder^="Start typing a prompt" i]',
-    'footer textarea',
-    '[data-gcb-role="aistudio-composer"]',
-  ],
-  runButtons: [
-    'ms-code-assistant-chat button[type="submit"]',
-    'ms-code-assistant-chat button[aria-label*="Send" i]',
-    'ms-run-button button',
-    'button.run-button',
-    'button[aria-label="Run" i]',
-    'button[aria-label*="Run prompt" i]',
-    '[data-gcb-role="aistudio-run-button"]',
-  ],
-  stopButtons: [
-    'ms-run-button button.stoppable',
-    'ms-run-button button[aria-label*="Stop" i]',
-    'ms-run-button button[aria-label*="Cancel" i]',
-    'button[aria-label="Stop" i]',
-    'button[aria-label*="Stop generating" i]',
-    'button[aria-label*="Stop response" i]',
-    'button[aria-label*="Stop run" i]',
-    'button[aria-label*="Cancel" i]',
-    'button[aria-label*="停止"]',
-    'button[mattooltip*="Stop" i]',
-    '[data-gcb-role="aistudio-stop-button"]',
-  ],
-  turnContainers: [
-    'ms-chat-turn',
-    '[data-turn-role]',
-  ],
-  gcbCodeBlocks: [
-    'pre code.language-gcb',
-    'code[data-language="gcb"]',
-    'ms-code-block[language="gcb"] pre',
-    'ms-code-block[data-language="gcb"] pre',
-    'ms-code-block code.language-gcb',
-    'pre[data-gcb-fence="true"]',
-  ],
-  alertBanners: [
-    '[role="alert"]',
-    '.error-banner',
-    'ms-error-message',
-    '[data-gcb-role="platform-error"]',
-  ],
-} as const;
+  composerInputs: {
+    primary: [
+      'ms-code-assistant-chat textarea',
+      'ms-applet-generator-form textarea',
+      'ms-code-assistant-chat [contenteditable="true"][role="textbox"]',
+      'ms-prompt-box textarea',
+      '.prompt-box-container textarea.textarea',
+    ],
+    fallback: [
+      'textarea.textarea[aria-label*="Enter a prompt" i]',
+      'textarea.textarea[aria-label*="prompt" i]',
+      'textarea.textarea[placeholder^="Start typing a prompt" i]',
+    ],
+    semantic: ['footer textarea', '[data-gcb-role="aistudio-composer"]'],
+  },
+  runButtons: {
+    primary: [
+      'ms-code-assistant-chat button[type="submit"]',
+      'ms-code-assistant-chat button[aria-label*="Send" i]',
+      'ms-run-button button',
+      'button.run-button',
+    ],
+    fallback: ['button[aria-label="Run" i]', 'button[aria-label*="Run prompt" i]'],
+    semantic: ['[data-gcb-role="aistudio-run-button"]'],
+  },
+  stopButtons: {
+    primary: [
+      'ms-run-button button.stoppable',
+      'ms-run-button button[aria-label*="Stop" i]',
+      'ms-run-button button[aria-label*="Cancel" i]',
+    ],
+    fallback: [
+      'button[aria-label="Stop" i]',
+      'button[aria-label*="Stop generating" i]',
+      'button[aria-label*="Stop response" i]',
+      'button[aria-label*="Stop run" i]',
+      'button[aria-label*="Cancel" i]',
+      'button[aria-label*="停止"]',
+    ],
+    semantic: ['button[mattooltip*="Stop" i]', '[data-gcb-role="aistudio-stop-button"]'],
+  },
+  turnContainers: {
+    primary: ['ms-chat-turn'],
+    fallback: ['[data-turn-role]'],
+    semantic: [],
+  },
+  gcbCodeBlocks: {
+    primary: [
+      'pre code.language-gcb',
+      'code[data-language="gcb"]',
+      'ms-code-block[language="gcb"] pre',
+      'ms-code-block[data-language="gcb"] pre',
+    ],
+    fallback: ['ms-code-block code.language-gcb'],
+    semantic: ['pre[data-gcb-fence="true"]'],
+  },
+  alertBanners: {
+    primary: ['ms-error-message', '.error-banner'],
+    fallback: ['[role="alert"]'],
+    semantic: ['[data-gcb-role="platform-error"]'],
+  },
+} as const satisfies Record<string, TieredSelectorChain>;
+
+export const AISTUDIO_SELECTORS = /*#__PURE__*/ createLiveSelectorTable('aistudio', AISTUDIO_TIERED_SELECTORS);
+
+export function probeAIStudioDomHealth(doc: Document, locationHref: string): DomHealthReport {
+  return runDomSelectorHealthProbe('aistudio', doc, locationHref, [
+    { anchor: 'composerInputs', chain: AISTUDIO_TIERED_SELECTORS.composerInputs, required: true },
+    { anchor: 'runButtons', chain: AISTUDIO_TIERED_SELECTORS.runButtons, required: false },
+    { anchor: 'turnContainers', chain: AISTUDIO_TIERED_SELECTORS.turnContainers, required: false },
+    { anchor: 'stopButtons', chain: AISTUDIO_TIERED_SELECTORS.stopButtons, required: false },
+  ]);
+}
 
 export function isInsideMonacoEditor(el: Element): boolean {
   return Boolean(

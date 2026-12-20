@@ -11,6 +11,18 @@ pub const HOST_NAME: &str = "com.geminicoding.bridge";
 pub const WINDOWS_HKCU_REG_KEY: &str =
     r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.geminicoding.bridge";
 
+/// V12 P0.2 deterministic 3-flavor Chrome Extension IDs (derived from the fixed RSA-2048 SPKI
+/// public keys embedded in `extension/src/platform/build-config.ts`).
+/// Including all 3 fixed IDs in `allowed_origins` by default eliminates manual 32-char ID copying.
+pub const BUILTIN_GOOGLE_EXTENSION_ID: &str = "ffhibmpikdoknekccejhjabgkmjmaplm";
+pub const BUILTIN_CHATGPT_EXTENSION_ID: &str = "ajjkajddpkkbfknjndjgilnjgdgodlia";
+pub const BUILTIN_ALL_EXTENSION_ID: &str = "iggckbceopfedelaaghgppeejbdfdolc";
+pub const BUILTIN_FIXED_EXTENSION_IDS: &[&str] = &[
+    BUILTIN_GOOGLE_EXTENSION_ID,
+    BUILTIN_CHATGPT_EXTENSION_ID,
+    BUILTIN_ALL_EXTENSION_ID,
+];
+
 #[derive(Debug, Clone)]
 pub struct RegisterOptions {
     pub extension_id: String,
@@ -38,6 +50,8 @@ pub struct SetupReport {
     pub ok: bool,
     pub host_name: String,
     pub extension_id: String,
+    #[serde(default)]
+    pub allowed_extension_ids: Vec<String>,
     pub host_exe_path: String,
     pub manifest_path: String,
     pub registry_key: String,
@@ -116,16 +130,42 @@ pub fn validate_extension_id(ext_id: &str) -> HostResult<String> {
     Ok(trimmed.to_string())
 }
 
+/// Resolves the ordered, deduplicated list of allowed Chrome Extension IDs.
+/// - When `raw_extension_id` is blank, returns all 3 built-in deterministic flavor IDs (zero-copy bind).
+/// - When non-empty (single ID or comma-separated IDs), validates EVERY token strictly against
+///   `[a-p]{32}` (forbidding wildcards), places custom IDs first, and appends built-in flavor IDs.
+pub fn resolve_allowed_extension_ids(raw_extension_id: &str) -> HostResult<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
+    let trimmed = raw_extension_id.trim();
+    if !trimmed.is_empty() {
+        for part in trimmed.split(',') {
+            let valid = validate_extension_id(part)?;
+            if !ids.contains(&valid) {
+                ids.push(valid);
+            }
+        }
+    }
+    for builtin in BUILTIN_FIXED_EXTENSION_IDS {
+        let s = (*builtin).to_string();
+        if !ids.contains(&s) {
+            ids.push(s);
+        }
+    }
+    Ok(ids)
+}
+
 pub fn build_native_host_manifest(host_exe_path: &Path, extension_id: &str) -> HostResult<Value> {
-    let valid_id = validate_extension_id(extension_id)?;
+    let allowed_ids = resolve_allowed_extension_ids(extension_id)?;
+    let origins: Vec<String> = allowed_ids
+        .iter()
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
     Ok(json!({
         "name": HOST_NAME,
         "description": "Gemini Coding Bridge local host",
         "path": host_exe_path.to_string_lossy(),
         "type": "stdio",
-        "allowed_origins": [
-            format!("chrome-extension://{valid_id}/")
-        ]
+        "allowed_origins": origins
     }))
 }
 
@@ -312,9 +352,10 @@ pub fn inspect_setup_snapshot(install_dir: &Path, data_dir: &Path) -> SetupSnaps
     }
 }
 
-/// One-click desktop binding flow: optionally deploy `gcb-host`, register manifest + HKCU, authorize optional workspace, and run doctor.
+/// One-click desktop binding flow: optionally deploy `gcb-host`, register manifest + HKCU/Unix browser dirs,
+/// authorize optional workspace, and run doctor. Empty `extension_id` auto-binds all 3 built-in flavor IDs.
 pub fn run_setup_bind(opts: BindOptions) -> HostResult<BindReport> {
-    let _ = validate_extension_id(&opts.extension_id)?;
+    let _ = resolve_allowed_extension_ids(&opts.extension_id)?;
     let (resolved_host_exe, host_copied) = if opts.copy_host_to_install_dir {
         deploy_host_executable(&opts.source_host_exe, &opts.install_dir)?
     } else {
@@ -345,7 +386,11 @@ pub fn run_setup_bind(opts: BindOptions) -> HostResult<BindReport> {
 }
 
 pub fn run_setup_register(opts: RegisterOptions) -> HostResult<SetupReport> {
-    let valid_id = validate_extension_id(&opts.extension_id)?;
+    let allowed_ids = resolve_allowed_extension_ids(&opts.extension_id)?;
+    let primary_id = allowed_ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| BUILTIN_GOOGLE_EXTENSION_ID.to_string());
     fs::create_dir_all(&opts.install_dir).map_err(|e| {
         HostError::permission_denied(format!("Cannot create install directory: {e}"))
     })?;
@@ -360,7 +405,7 @@ pub fn run_setup_register(opts: RegisterOptions) -> HostResult<SetupReport> {
     };
     let resolved_exe = normalize_manifest_exe_path(&current_exe);
 
-    let manifest_val = build_native_host_manifest(&resolved_exe, &valid_id)?;
+    let manifest_val = build_native_host_manifest(&resolved_exe, &opts.extension_id)?;
     let manifest_path = opts.install_dir.join(HOST_MANIFEST_FILENAME);
     let serialized = serde_json::to_string_pretty(&manifest_val)
         .map_err(|e| HostError::invalid_protocol(format!("Serialize manifest failed: {e}")))?;
@@ -387,10 +432,11 @@ pub fn run_setup_register(opts: RegisterOptions) -> HostResult<SetupReport> {
     Ok(SetupReport {
         ok: true,
         host_name: HOST_NAME.to_string(),
-        extension_id: valid_id,
+        extension_id: primary_id,
+        allowed_extension_ids: allowed_ids,
         host_exe_path: resolved_exe.to_string_lossy().to_string(),
         manifest_path: manifest_path.to_string_lossy().to_string(),
-        registry_key: WINDOWS_HKCU_REG_KEY.to_string(),
+        registry_key: native_host_registration_target_label(),
         registry_written,
         initial_workspace_id,
         initial_workspace_name,
@@ -529,9 +575,86 @@ fn write_windows_hkcu_registry(manifest_path: &Path) -> HostResult<bool> {
     Ok(true)
 }
 
+fn native_host_registration_target_label() -> String {
+    #[cfg(windows)]
+    {
+        WINDOWS_HKCU_REG_KEY.to_string()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.geminicoding.bridge.json"
+            .to_string()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "~/.config/google-chrome/NativeMessagingHosts/com.geminicoding.bridge.json".to_string()
+    }
+}
+
 #[cfg(not(windows))]
-fn write_windows_hkcu_registry(_manifest_path: &Path) -> HostResult<bool> {
-    Ok(false)
+fn unix_browser_native_host_dirs(home: &Path) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let app_support = home.join("Library").join("Application Support");
+        let mut dirs = vec![app_support
+            .join("Google")
+            .join("Chrome")
+            .join("NativeMessagingHosts")];
+        for extra in [
+            app_support.join("Chromium"),
+            app_support.join("Microsoft Edge"),
+            app_support.join("BraveSoftware").join("Brave-Browser"),
+        ] {
+            if extra.is_dir() {
+                dirs.push(extra.join("NativeMessagingHosts"));
+            }
+        }
+        dirs
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let cfg = home.join(".config");
+        let mut dirs = vec![cfg.join("google-chrome").join("NativeMessagingHosts")];
+        for extra in [
+            cfg.join("chromium"),
+            cfg.join("microsoft-edge"),
+            cfg.join("BraveSoftware").join("Brave-Browser"),
+        ] {
+            if extra.is_dir() {
+                dirs.push(extra.join("NativeMessagingHosts"));
+            }
+        }
+        dirs
+    }
+}
+
+#[cfg(not(windows))]
+fn write_windows_hkcu_registry(manifest_path: &Path) -> HostResult<bool> {
+    if skip_windows_registry_ops() {
+        return Ok(false);
+    }
+    let home = resolve_user_home_dir(None)?;
+    let content = fs::read_to_string(manifest_path).map_err(|e| {
+        HostError::permission_denied(format!("Failed reading Native Host manifest: {e}"))
+    })?;
+    let mut wrote_any = false;
+    for dir in unix_browser_native_host_dirs(&home) {
+        fs::create_dir_all(&dir).map_err(|e| {
+            HostError::permission_denied(format!(
+                "Failed creating Chrome NativeMessagingHosts dir '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        let dest = dir.join(HOST_MANIFEST_FILENAME);
+        fs::write(&dest, &content).map_err(|e| {
+            HostError::permission_denied(format!(
+                "Failed writing browser Native Host manifest '{}': {e}",
+                dest.display()
+            ))
+        })?;
+        wrote_any = true;
+    }
+    Ok(wrote_any)
 }
 
 #[cfg(windows)]
@@ -551,7 +674,20 @@ fn remove_windows_hkcu_registry() -> HostResult<bool> {
 
 #[cfg(not(windows))]
 fn remove_windows_hkcu_registry() -> HostResult<bool> {
-    Ok(false)
+    if skip_windows_registry_ops() {
+        return Ok(false);
+    }
+    let Ok(home) = resolve_user_home_dir(None) else {
+        return Ok(false);
+    };
+    let mut removed_any = false;
+    for dir in unix_browser_native_host_dirs(&home) {
+        let dest = dir.join(HOST_MANIFEST_FILENAME);
+        if dest.exists() && fs::remove_file(&dest).is_ok() {
+            removed_any = true;
+        }
+    }
+    Ok(removed_any)
 }
 
 #[cfg(windows)]
@@ -578,8 +714,39 @@ fn check_windows_hkcu_registry(expected_manifest: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn check_windows_hkcu_registry(_expected_manifest: &Path) -> bool {
-    skip_windows_registry_ops()
+fn check_windows_hkcu_registry(expected_manifest: &Path) -> bool {
+    if skip_windows_registry_ops() {
+        return true;
+    }
+    let Ok(home) = resolve_user_home_dir(None) else {
+        return false;
+    };
+    let expected_exe = fs::read_to_string(expected_manifest)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string));
+    unix_browser_native_host_dirs(&home).into_iter().any(|dir| {
+        let candidate = dir.join(HOST_MANIFEST_FILENAME);
+        if !candidate.is_file() {
+            return false;
+        }
+        let Ok(raw) = fs::read_to_string(&candidate) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        let name_ok = val.get("name").and_then(Value::as_str) == Some(HOST_NAME);
+        let path_ok = match (&expected_exe, val.get("path").and_then(Value::as_str)) {
+            (Some(exp), Some(act)) => exp == act,
+            _ => val
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|p| Path::new(p).is_file())
+                .unwrap_or(false),
+        };
+        name_ok && path_ok
+    })
 }
 
 
@@ -819,6 +986,23 @@ pub fn run_install_agent_with_chrome_opts(
     let selector = target_selector.trim().to_ascii_lowercase();
     let targets: Vec<&str> = if selector.is_empty() || selector == "all" {
         vec!["antigravity", "cursor", "codex", "claude"]
+    } else if selector == "auto" || selector == "detected" {
+        let detected_list = detect_installed_agents(Some(&home));
+        let mut matched: Vec<&str> = detected_list
+            .iter()
+            .filter(|a| a.detected)
+            .filter_map(|a| match a.agent.as_str() {
+                "antigravity" => Some("antigravity"),
+                "cursor" => Some("cursor"),
+                "codex" => Some("codex"),
+                "claude" => Some("claude"),
+                _ => None,
+            })
+            .collect();
+        if matched.is_empty() {
+            matched = vec!["antigravity", "cursor", "codex", "claude"];
+        }
+        matched
     } else {
         let mut parsed: Vec<&str> = Vec::new();
         for part in selector.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -829,7 +1013,7 @@ pub fn run_install_agent_with_chrome_opts(
                 "claude" | "claude-code" => "claude",
                 other => {
                     return Err(HostError::invalid_args(format!(
-                        "Unknown agent target '{other}'; expected antigravity | cursor | codex | claude | all"
+                        "Unknown agent target '{other}'; expected antigravity | cursor | codex | claude | auto | all"
                     )))
                 }
             };
@@ -1058,13 +1242,315 @@ pub fn inspect_dock_agent_status(home_override: Option<&Path>) -> DockAgentConfi
     }
 }
 
-pub fn run_doctor_agent(
-    install_dir: &Path,
-    data_dir: &Path,
-    home_override: Option<&Path>,
-) -> Value {
-    let base_doctor = run_setup_doctor(install_dir, data_dir);
-    let home = resolve_user_home_dir(home_override).unwrap_or_else(|_| PathBuf::from("."));
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedIdeAgent {
+    pub agent: String,
+    pub display_name: String,
+    pub detected: bool,
+    pub configured: bool,
+    pub config_path: String,
+    pub detection_reason: String,
+}
+
+fn find_binary_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            {
+                for ext in [".exe", ".cmd", ".bat"] {
+                    let c = dir.join(format!("{name}{ext}"));
+                    if c.is_file() {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_json_gcb_dock_configured(p: &Path) -> bool {
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.pointer("/mcpServers/gcb-dock").cloned())
+        .is_some()
+}
+
+/// Detects locally installed coding IDEs/agents (Antigravity / Cursor / Codex / Claude Code)
+/// and reports whether each already has `gcb-dock` MCP configured.
+pub fn detect_installed_agents(home_override: Option<&Path>) -> Vec<DetectedIdeAgent> {
+    let Ok(home) = resolve_user_home_dir(home_override) else {
+        return Vec::new();
+    };
+    let allow_host_probe = home_override.is_none()
+        && std::env::var("GCB_HOME_OVERRIDE")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+
+    // 1. Antigravity
+    let agy_cfg = home.join(".gemini").join("config").join("mcp_config.json");
+    let agy_configured = check_json_gcb_dock_configured(&agy_cfg);
+    let (agy_detected, agy_reason) = if home.join(".gemini").join("antigravity").is_dir() {
+        (true, "Found ~/.gemini/antigravity directory".to_string())
+    } else if home.join(".gemini").join("config").is_dir() {
+        (true, "Found ~/.gemini/config directory".to_string())
+    } else if allow_host_probe && find_binary_on_path(&["agy", "antigravity"]).is_some() {
+        (true, "Found agy CLI on PATH".to_string())
+    } else {
+        (false, "Not detected".to_string())
+    };
+
+    // 2. Cursor
+    let cursor_cfg = home.join(".cursor").join("mcp.json");
+    let cursor_configured = check_json_gcb_dock_configured(&cursor_cfg);
+    let cursor_app_exists = allow_host_probe
+        && ({
+            #[cfg(windows)]
+            {
+                std::env::var("LOCALAPPDATA")
+                    .map(|l| PathBuf::from(l).join("Programs").join("cursor").is_dir())
+                    .unwrap_or(false)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Path::new("/Applications/Cursor.app").is_dir()
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                false
+            }
+        });
+    let (cursor_detected, cursor_reason) = if home.join(".cursor").is_dir() {
+        (true, "Found ~/.cursor directory".to_string())
+    } else if cursor_app_exists {
+        (true, "Found Cursor application installation".to_string())
+    } else if allow_host_probe && find_binary_on_path(&["cursor"]).is_some() {
+        (true, "Found cursor CLI on PATH".to_string())
+    } else {
+        (false, "Not detected".to_string())
+    };
+
+    // 3. Codex
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let codex_configured = fs::read_to_string(&codex_cfg)
+        .map(|s| s.contains("[mcp_servers.gcb-dock]") || s.contains("[mcp_servers.\"gcb-dock\"]"))
+        .unwrap_or(false);
+    let (codex_detected, codex_reason) = if home.join(".codex").is_dir() {
+        (true, "Found ~/.codex directory".to_string())
+    } else if allow_host_probe && find_binary_on_path(&["codex"]).is_some() {
+        (true, "Found codex CLI on PATH".to_string())
+    } else {
+        (false, "Not detected".to_string())
+    };
+
+    // 4. Claude Code
+    let claude_cfg = home.join(".claude.json");
+    let claude_configured = check_json_gcb_dock_configured(&claude_cfg);
+    let (claude_detected, claude_reason) = if home.join(".claude").is_dir() || claude_cfg.is_file() {
+        (true, "Found ~/.claude or ~/.claude.json".to_string())
+    } else if allow_host_probe && find_binary_on_path(&["claude"]).is_some() {
+        (true, "Found claude CLI on PATH".to_string())
+    } else {
+        (false, "Not detected".to_string())
+    };
+
+    vec![
+        DetectedIdeAgent {
+            agent: "antigravity".to_string(),
+            display_name: "Antigravity".to_string(),
+            detected: agy_detected,
+            configured: agy_configured,
+            config_path: agy_cfg.to_string_lossy().into_owned(),
+            detection_reason: agy_reason,
+        },
+        DetectedIdeAgent {
+            agent: "cursor".to_string(),
+            display_name: "Cursor".to_string(),
+            detected: cursor_detected,
+            configured: cursor_configured,
+            config_path: cursor_cfg.to_string_lossy().into_owned(),
+            detection_reason: cursor_reason,
+        },
+        DetectedIdeAgent {
+            agent: "codex".to_string(),
+            display_name: "Codex".to_string(),
+            detected: codex_detected,
+            configured: codex_configured,
+            config_path: codex_cfg.to_string_lossy().into_owned(),
+            detection_reason: codex_reason,
+        },
+        DetectedIdeAgent {
+            agent: "claude".to_string(),
+            display_name: "Claude Code".to_string(),
+            detected: claude_detected,
+            configured: claude_configured,
+            config_path: claude_cfg.to_string_lossy().into_owned(),
+            detection_reason: claude_reason,
+        },
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorOptions {
+    pub install_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub home_override: Option<PathBuf>,
+    pub host_exe_path: Option<PathBuf>,
+    pub extension_id: String,
+    pub fix: bool,
+    pub connect_agents: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedDoctorReport {
+    #[serde(flatten)]
+    pub doctor: DoctorReport,
+    pub fixed: bool,
+    pub repaired_actions: Vec<String>,
+    pub detected_agents: Vec<DetectedIdeAgent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connected_agents: Option<InstallAgentReport>,
+    pub daemon: Value,
+    pub skill: Value,
+    pub agent_configs: Value,
+}
+
+fn read_existing_custom_extension_ids(manifest_path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return out;
+    };
+    let Some(arr) = val.get("allowed_origins").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in arr {
+        if let Some(id) = item
+            .as_str()
+            .and_then(|s| s.strip_prefix("chrome-extension://"))
+            .and_then(|s| s.strip_suffix('/'))
+            .and_then(|id| validate_extension_id(id).ok())
+        {
+            if !BUILTIN_FIXED_EXTENSION_IDS.contains(&id.as_str()) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+fn manifest_missing_builtin_origins(manifest_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return true;
+    };
+    let Some(arr) = val.get("allowed_origins").and_then(Value::as_array) else {
+        return true;
+    };
+    let origins: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+    BUILTIN_FIXED_EXTENSION_IDS.iter().any(|id| {
+        let want = format!("chrome-extension://{id}/");
+        !origins.iter().any(|o| *o == want)
+    })
+}
+
+/// Unified diagnostic & self-healing command (`gcb-host doctor [--fix]` & `gcb-setup doctor-agent [--fix]`).
+/// When `opts.fix` is true:
+/// 1. Repairs missing/corrupt Native Messaging manifest, stale `gcb-host` path, missing built-in 3-flavor
+///    fixed `allowed_origins` (preserving any existing valid custom IDs), and broken HKCU / Unix registration.
+/// 2. Removes forbidden anti-recursion skill path (`~/.gemini/config/skills/gcb-dock`) if present,
+///    and restores `~/.agents/skills/gcb-dock/SKILL.md` when external agents are configured.
+/// 3. Optionally batch-connects detected or specified local IDEs (`connect_agents`).
+pub fn run_setup_doctor_with_options(opts: DoctorOptions) -> UnifiedDoctorReport {
+    let mut repaired_actions: Vec<String> = Vec::new();
+    let mut connected_agents: Option<InstallAgentReport> = None;
+
+    let initial_doctor = run_setup_doctor(&opts.install_dir, &opts.data_dir);
+    let manifest_path = opts.install_dir.join(HOST_MANIFEST_FILENAME);
+    let needs_native_fix = !initial_doctor.healthy || manifest_missing_builtin_origins(&manifest_path);
+
+    if opts.fix && needs_native_fix {
+        let mut combined_ids: Vec<String> = Vec::new();
+        if !opts.extension_id.trim().is_empty() {
+            if let Ok(explicit_ids) = resolve_allowed_extension_ids(&opts.extension_id) {
+                for id in explicit_ids {
+                    if !BUILTIN_FIXED_EXTENSION_IDS.contains(&id.as_str())
+                        && !combined_ids.contains(&id)
+                    {
+                        combined_ids.push(id);
+                    }
+                }
+            }
+        }
+        for existing_custom in read_existing_custom_extension_ids(&manifest_path) {
+            if !combined_ids.contains(&existing_custom) {
+                combined_ids.push(existing_custom);
+            }
+        }
+        let ext_id_arg = combined_ids.join(",");
+        let resolved_host_exe = opts
+            .host_exe_path
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(|| discover_host_executable(&opts.install_dir))
+            .or_else(|| {
+                std::env::current_exe().ok().filter(|p| {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("gcb-host"))
+                        .unwrap_or(false)
+                })
+            });
+
+        if let Some(exe_path) = resolved_host_exe {
+            match run_setup_register(RegisterOptions {
+                extension_id: ext_id_arg,
+                install_dir: opts.install_dir.clone(),
+                data_dir: opts.data_dir.clone(),
+                host_exe_path: Some(exe_path.clone()),
+                initial_workspace: None,
+                allow_send_to_gemini: true,
+            }) {
+                Ok(reg) => {
+                    repaired_actions.push(format!(
+                        "Rebuilt Native Messaging manifest '{}' -> '{}' with {} allowed_origins",
+                        reg.manifest_path,
+                        exe_path.display(),
+                        reg.allowed_extension_ids.len()
+                    ));
+                    if reg.registry_written {
+                        repaired_actions.push(format!(
+                            "Updated platform NativeMessagingHosts registration ({})",
+                            reg.registry_key
+                        ));
+                    }
+                }
+                Err(e) => {
+                    repaired_actions.push(format!("Failed repairing Native Host manifest: {e}"));
+                }
+            }
+        } else {
+            repaired_actions.push(
+                "Skipped manifest path repair: could not locate gcb-host executable (pass --host-exe <path>)"
+                    .to_string(),
+            );
+        }
+    }
+
+    let home = resolve_user_home_dir(opts.home_override.as_deref())
+        .unwrap_or_else(|_| PathBuf::from("."));
     let skill_path = home
         .join(".agents")
         .join("skills")
@@ -1076,7 +1562,109 @@ pub fn run_doctor_agent(
         .join("skills")
         .join("gcb-dock");
 
-    let daemon_status = match crate::mcp_server::daemon_state::read_daemon_record() {
+    if opts.fix {
+        if forbidden_skill_path.exists() {
+            let removed = if forbidden_skill_path.is_dir() {
+                fs::remove_dir_all(&forbidden_skill_path).is_ok()
+            } else {
+                fs::remove_file(&forbidden_skill_path).is_ok()
+            };
+            if removed {
+                repaired_actions.push(format!(
+                    "Removed forbidden anti-recursion skill path '{}'",
+                    forbidden_skill_path.display()
+                ));
+            }
+        }
+
+        let detected_now = detect_installed_agents(opts.home_override.as_deref());
+        let any_agent_configured = detected_now.iter().any(|a| a.configured);
+        if any_agent_configured && !skill_path.is_file() {
+            if backup_and_write_file(&skill_path, GCB_DOCK_SKILL_MARKDOWN, false).is_ok() {
+                repaired_actions.push(format!(
+                    "Restored missing gcb-dock SKILL.md at '{}'",
+                    skill_path.display()
+                ));
+            }
+        }
+    }
+
+    if let Some(ref agent_target) = opts.connect_agents {
+        let selector = if agent_target.trim().is_empty() {
+            "auto"
+        } else {
+            agent_target.trim()
+        };
+        match run_install_agent_with_chrome_opts(
+            selector,
+            &opts.install_dir,
+            opts.host_exe_path.as_deref(),
+            opts.home_override.as_deref(),
+            false,
+            &AgentChromeEnvOptions::default(),
+        ) {
+            Ok(report) => {
+                let names: Vec<String> = report.agents.iter().map(|a| a.agent.clone()).collect();
+                repaired_actions.push(format!(
+                    "Connected gcb-dock MCP for local agents: {}",
+                    names.join(", ")
+                ));
+                connected_agents = Some(report);
+            }
+            Err(e) => {
+                repaired_actions.push(format!("Failed connecting agents '{selector}': {e}"));
+            }
+        }
+    }
+
+    let final_doctor = run_setup_doctor(&opts.install_dir, &opts.data_dir);
+    let detected_agents = detect_installed_agents(opts.home_override.as_deref());
+    let daemon = inspect_daemon_health_json();
+
+    let agy_cfg = detected_agents
+        .iter()
+        .find(|a| a.agent == "antigravity")
+        .map(|a| a.configured)
+        .unwrap_or(false);
+    let cursor_cfg = detected_agents
+        .iter()
+        .find(|a| a.agent == "cursor")
+        .map(|a| a.configured)
+        .unwrap_or(false);
+    let codex_cfg = detected_agents
+        .iter()
+        .find(|a| a.agent == "codex")
+        .map(|a| a.configured)
+        .unwrap_or(false);
+    let claude_cfg = detected_agents
+        .iter()
+        .find(|a| a.agent == "claude")
+        .map(|a| a.configured)
+        .unwrap_or(false);
+
+    UnifiedDoctorReport {
+        doctor: final_doctor,
+        fixed: opts.fix && !repaired_actions.is_empty(),
+        repaired_actions,
+        detected_agents,
+        connected_agents,
+        daemon,
+        skill: json!({
+            "path": skill_path.to_string_lossy(),
+            "installed": skill_path.is_file(),
+            "antiRecursionClean": !forbidden_skill_path.exists()
+        }),
+        agent_configs: json!({
+            "antigravity": agy_cfg,
+            "cursor": cursor_cfg,
+            "codex": codex_cfg,
+            "claude": claude_cfg
+        }),
+    }
+}
+
+fn inspect_daemon_health_json() -> Value {
+    match crate::mcp_server::daemon_state::read_daemon_record() {
         Ok(rec) => {
             let addr_ok = format!("127.0.0.1:{}", rec.port)
                 .parse::<std::net::SocketAddr>()
@@ -1103,43 +1691,248 @@ pub fn run_doctor_agent(
             "extensionConnected": false,
             "detail": e.to_string()
         }),
-    };
+    }
+}
 
-    let check_json_cfg = |p: PathBuf| -> bool {
-        fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.pointer("/mcpServers/gcb-dock").cloned())
-            .is_some()
-    };
-    let codex_configured = fs::read_to_string(home.join(".codex").join("config.toml"))
-        .map(|s| s.contains("[mcp_servers.gcb-dock]") || s.contains("[mcp_servers.\"gcb-dock\"]"))
-        .unwrap_or(false);
-
+pub fn run_doctor_agent(
+    install_dir: &Path,
+    data_dir: &Path,
+    home_override: Option<&Path>,
+) -> Value {
+    let unified = run_setup_doctor_with_options(DoctorOptions {
+        install_dir: install_dir.to_path_buf(),
+        data_dir: data_dir.to_path_buf(),
+        home_override: home_override.map(Path::to_path_buf),
+        host_exe_path: None,
+        extension_id: String::new(),
+        fix: false,
+        connect_agents: None,
+    });
     json!({
-        "nativeHost": base_doctor,
-        "daemon": daemon_status,
-        "skill": {
-            "path": skill_path.to_string_lossy(),
-            "installed": skill_path.is_file(),
-            "antiRecursionClean": !forbidden_skill_path.exists()
-        },
-        "agentConfigs": {
-            "antigravity": check_json_cfg(home.join(".gemini").join("config").join("mcp_config.json")),
-            "cursor": check_json_cfg(home.join(".cursor").join("mcp.json")),
-            "codex": codex_configured,
-            "claude": check_json_cfg(home.join(".claude.json"))
-        }
+        "nativeHost": unified.doctor,
+        "daemon": unified.daemon,
+        "skill": unified.skill,
+        "agentConfigs": unified.agent_configs,
+        "detectedAgents": unified.detected_agents
     })
 }
 
-/// Shared CLI dispatcher for V8 setup subcommands (`install-agent`, `resolve-workspace`, `authorize-dir`, `doctor-agent`),
-/// callable from both `gcb-setup` and `gcb-host`.
+/// V12 P2.2: One-click isolated Chrome profile initializer (`gcb-setup init-profile`).
+#[derive(Debug, Clone)]
+pub struct InitProfileOptions {
+    pub profile_dir: Option<PathBuf>,
+    pub home_override: Option<PathBuf>,
+    pub install_dir: PathBuf,
+    pub host_exe_path: Option<PathBuf>,
+    pub chrome_bin: Option<PathBuf>,
+    pub start_url: Option<String>,
+    pub bind_agent_target: Option<String>,
+    pub create_desktop_shortcut: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitProfileReport {
+    pub ok: bool,
+    pub profile_dir: String,
+    pub created: bool,
+    pub launcher_script_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_shortcut_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chrome_bin: Option<String>,
+    pub start_url: String,
+    pub install_agent_command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_binding: Option<InstallAgentReport>,
+    pub next_steps: Vec<String>,
+}
+
+pub fn default_isolated_chrome_profile_dir(home_override: Option<&Path>) -> HostResult<PathBuf> {
+    let home = resolve_user_home_dir(home_override)?;
+    Ok(home.join(".gcb").join("chrome-profile"))
+}
+
+pub fn run_init_chrome_profile(opts: InitProfileOptions) -> HostResult<InitProfileReport> {
+    let home = resolve_user_home_dir(opts.home_override.as_deref())?;
+    let profile_dir = match opts.profile_dir {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => home.join(".gcb").join("chrome-profile"),
+    };
+    let gcb_dir = home.join(".gcb");
+    let start_url = opts
+        .start_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::mcp_server::browser_launcher::DEFAULT_GEMINI_URL.to_string());
+    let chrome_bin = crate::mcp_server::browser_launcher::discover_chrome_executable(
+        opts.chrome_bin.as_deref(),
+    );
+
+    let existed_before = profile_dir.is_dir();
+    if !opts.dry_run {
+        fs::create_dir_all(&profile_dir).map_err(|e| {
+            HostError::permission_denied(format!(
+                "Failed creating isolated Chrome profile dir '{}': {e}",
+                profile_dir.display()
+            ))
+        })?;
+        fs::create_dir_all(&gcb_dir).map_err(|e| {
+            HostError::permission_denied(format!(
+                "Failed creating ~/.gcb dir '{}': {e}",
+                gcb_dir.display()
+            ))
+        })?;
+        // Chrome skips its first-run import dialog when a `First Run` marker file exists in user-data-dir.
+        let first_run_marker = profile_dir.join("First Run");
+        if !first_run_marker.exists() {
+            let _ = fs::write(&first_run_marker, "");
+        }
+    }
+
+    let profile_str = profile_dir.to_string_lossy().into_owned();
+    let (launcher_path, launcher_body) = build_isolated_chrome_launcher(
+        &gcb_dir,
+        &profile_dir,
+        chrome_bin.as_deref(),
+        &start_url,
+    );
+
+    if !opts.dry_run {
+        fs::write(&launcher_path, &launcher_body).map_err(|e| {
+            HostError::permission_denied(format!(
+                "Failed writing isolated Chrome launcher '{}': {e}",
+                launcher_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let mut desktop_shortcut_path = None;
+    if opts.create_desktop_shortcut {
+        let desktop_dir = home.join("Desktop");
+        if desktop_dir.is_dir() {
+            let shortcut_name = if cfg!(windows) {
+                "GCB-Isolated-Chrome.cmd"
+            } else if cfg!(target_os = "macos") {
+                "GCB-Isolated-Chrome.command"
+            } else {
+                "GCB-Isolated-Chrome.sh"
+            };
+            let shortcut_dest = desktop_dir.join(shortcut_name);
+            if !opts.dry_run && fs::write(&shortcut_dest, &launcher_body).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&shortcut_dest, fs::Permissions::from_mode(0o755));
+                }
+            }
+            desktop_shortcut_path = Some(shortcut_dest.to_string_lossy().into_owned());
+        }
+    }
+
+    let install_agent_command = format!(
+        "gcb-setup install-agent all --chrome-user-data-dir \"{}\"",
+        profile_str
+    );
+
+    let agent_binding = if let Some(ref target) = opts.bind_agent_target {
+        let chrome_opts = AgentChromeEnvOptions {
+            chrome_user_data_dir: Some(profile_str.clone()),
+            chrome_profile_directory: None,
+            chrome_bin: chrome_bin.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        };
+        Some(run_install_agent_with_chrome_opts(
+            target,
+            &opts.install_dir,
+            opts.host_exe_path.as_deref(),
+            opts.home_override.as_deref(),
+            opts.dry_run,
+            &chrome_opts,
+        )?)
+    } else {
+        None
+    };
+
+    let next_steps = vec![
+        format!(
+            "Launch the isolated browser via '{}'",
+            launcher_path.display()
+        ),
+        "Sign in with your dedicated / secondary Gemini, AI Studio, or ChatGPT account and load the GCB Chrome extension."
+            .to_string(),
+        format!(
+            "Bind external IDE agents to this isolated profile: {install_agent_command}"
+        ),
+    ];
+
+    Ok(InitProfileReport {
+        ok: true,
+        profile_dir: profile_str,
+        created: !existed_before,
+        launcher_script_path: launcher_path.to_string_lossy().into_owned(),
+        desktop_shortcut_path,
+        chrome_bin: chrome_bin.map(|p| p.to_string_lossy().into_owned()),
+        start_url,
+        install_agent_command,
+        agent_binding,
+        next_steps,
+    })
+}
+
+fn build_isolated_chrome_launcher(
+    gcb_dir: &Path,
+    profile_dir: &Path,
+    chrome_bin: Option<&Path>,
+    start_url: &str,
+) -> (PathBuf, String) {
+    let profile_str = profile_dir.to_string_lossy();
+    #[cfg(windows)]
+    {
+        let launcher_path = gcb_dir.join("launch-gcb-chrome.cmd");
+        let exe_expr = chrome_bin
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                r"%ProgramFiles%\Google\Chrome\Application\chrome.exe".to_string()
+            });
+        let content = format!(
+            "@echo off\r\nrem Gemini Coding Bridge - Isolated Chrome Profile Launcher (V12 P2.2)\r\nstart \"\" \"{exe_expr}\" --user-data-dir=\"{profile_str}\" --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \"{start_url}\"\r\n"
+        );
+        (launcher_path, content)
+    }
+    #[cfg(not(windows))]
+    {
+        let launcher_path = gcb_dir.join("launch-gcb-chrome.sh");
+        let exe_expr = chrome_bin
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") {
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string()
+                } else {
+                    "google-chrome".to_string()
+                }
+            });
+        let safe_exe = exe_expr.replace('"', "\\\"");
+        let safe_profile = profile_str.replace('"', "\\\"");
+        let safe_url = start_url.replace('"', "\\\"");
+        let content = format!(
+            "#!/usr/bin/env bash\n# Gemini Coding Bridge - Isolated Chrome Profile Launcher (V12 P2.2)\nexec \"{safe_exe}\" \\\n  --user-data-dir=\"{safe_profile}\" \\\n  --disable-background-timer-throttling \\\n  --disable-renderer-backgrounding \\\n  --disable-backgrounding-occluded-windows \\\n  --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \\\n  \"{safe_url}\" \"$@\"\n"
+        );
+        (launcher_path, content)
+    }
+}
+
+/// Shared CLI dispatcher for setup subcommands (`install-agent`, `resolve-workspace`,
+/// `authorize-dir`, `doctor-agent`, `init-profile`), callable from both `gcb-setup` and `gcb-host`.
 pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let sub = args.get(1)?.as_str();
     if !matches!(
         sub,
-        "install-agent" | "resolve-workspace" | "authorize-dir" | "doctor-agent"
+        "install-agent" | "resolve-workspace" | "authorize-dir" | "doctor-agent" | "init-profile"
     ) {
         return None;
     }
@@ -1150,8 +1943,15 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let mut host_exe: Option<PathBuf> = None;
     let mut home_dir: Option<PathBuf> = None;
     let mut dry_run = false;
+    let mut fix = false;
+    let mut connect_agents: Option<String> = None;
+    let mut extension_id = String::new();
     let mut allow_subdirs = false;
     let mut dir_arg: Option<String> = None;
+    let mut profile_dir: Option<PathBuf> = None;
+    let mut start_url: Option<String> = None;
+    let mut bind_agent_target: Option<String> = None;
+    let mut desktop_shortcut = false;
     let mut chrome_opts = AgentChromeEnvOptions::default();
     let mut positional: Vec<String> = Vec::new();
 
@@ -1174,9 +1974,38 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                 home_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--extension-id" if i + 1 < args.len() => {
+                extension_id = args[i + 1].clone();
+                i += 2;
+            }
             "--dir" if i + 1 < args.len() => {
                 dir_arg = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--profile-dir" if i + 1 < args.len() => {
+                profile_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--url" | "--start-url" if i + 1 < args.len() => {
+                start_url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--bind-agent" | "--agent" if i + 1 < args.len() => {
+                bind_agent_target = Some(args[i + 1].clone());
+                connect_agents = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--connect-agents" => {
+                connect_agents = Some("auto".to_string());
+                i += 1;
+            }
+            "--desktop-shortcut" => {
+                desktop_shortcut = true;
+                i += 1;
+            }
+            "--fix" => {
+                fix = true;
+                i += 1;
             }
             "--chrome-user-data-dir" | "--chrome-data-dir" if i + 1 < args.len() => {
                 chrome_opts.chrome_user_data_dir = Some(args[i + 1].clone());
@@ -1244,10 +2073,6 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                 eprintln!("Usage: gcb-setup authorize-dir <path> [--allow-subdirectories]");
                 return Some(1);
             }
-            // Note: when `--allow-subdirectories` is omitted, default to true if flag wasn't negated?
-            // Let's honor explicit `--allow-subdirectories` (or default true unless `--no-subdirectories`? Wait:
-            // CLI spec: `gcb-setup authorize-dir <path> [--allow-subdirectories]`. If `--allow-subdirectories` is passed -> true;
-            // if omitted and not `--no-subdirectories`, let's check if args contained `--no-subdirectories`).
             let allow = if args.iter().any(|a| a == "--no-subdirectories") {
                 false
             } else if allow_subdirs {
@@ -1287,12 +2112,58 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
             }
         }
         "doctor-agent" => {
-            let report = run_doctor_agent(&install_dir, &data_dir, home_dir.as_deref());
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
-            );
-            Some(0)
+            if fix || connect_agents.is_some() {
+                let report = run_setup_doctor_with_options(DoctorOptions {
+                    install_dir,
+                    data_dir,
+                    home_override: home_dir,
+                    host_exe_path: host_exe,
+                    extension_id,
+                    fix,
+                    connect_agents,
+                });
+                let healthy = report.doctor.healthy;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                Some(if healthy { 0 } else { 2 })
+            } else {
+                let report = run_doctor_agent(&install_dir, &data_dir, home_dir.as_deref());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                Some(0)
+            }
+        }
+        "init-profile" => {
+            let resolved_profile = profile_dir
+                .or_else(|| dir_arg.map(PathBuf::from))
+                .or_else(|| positional.into_iter().next().map(PathBuf::from));
+            match run_init_chrome_profile(InitProfileOptions {
+                profile_dir: resolved_profile,
+                home_override: home_dir,
+                install_dir,
+                host_exe_path: host_exe,
+                chrome_bin: chrome_opts.chrome_bin.map(PathBuf::from),
+                start_url,
+                bind_agent_target,
+                create_desktop_shortcut: desktop_shortcut,
+                dry_run,
+            }) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    Some(1)
+                }
+            }
         }
         _ => None,
     }

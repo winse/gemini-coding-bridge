@@ -6,6 +6,11 @@ import {
   fallbackAccountKey,
 } from '../src/adapter/common/account';
 import {
+  DomHealthReport,
+  PlatformSelectorOverridesMap,
+  SELECTOR_OVERRIDES_STORAGE_KEY,
+} from '../src/adapter/common/selector-health';
+import {
   ConversationSnapshot,
   ConversationTranscript,
 } from '../src/adapter/common/types';
@@ -17,6 +22,7 @@ import {
   HostHelloInfo,
   NativeHostClient,
   OutputFilterSnapshot,
+  SelectorOverridesSnapshot,
   WorkspaceSummary,
 } from '../src/native/client';
 import { NativeTransport } from '../src/native/transport';
@@ -62,6 +68,7 @@ import {
   ContentToBackgroundMessage,
   ConversationOwnershipCheckMessage,
   ConversationOwnershipCheckResponse,
+  DomHealthReportMessage,
   InPageWorkbenchMode,
   SIDEPANEL_PORT_NAME,
   ComposerBridgeMessage,
@@ -706,7 +713,50 @@ export default defineBackground({
       return parts.join(';');
     }
     const backfilledTitleCache = new Map<string, string>();
+    const domHealthByTabId = new Map<number, DomHealthReport>();
+    let selectorOverrides: SelectorOverridesSnapshot | null = null;
     const usageService = new GeminiUsageService({ activateTabAndWindow });
+
+    async function pushSelectorOverridesToOpenTabs(
+      snapshot: SelectorOverridesSnapshot | null,
+    ): Promise<void> {
+      const overridesMap: PlatformSelectorOverridesMap =
+        snapshot && snapshot.valid && snapshot.overrides ? snapshot.overrides : {};
+      try {
+        if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
+          await chrome.storage.local.set({ [SELECTOR_OVERRIDES_STORAGE_KEY]: overridesMap });
+        }
+      } catch {
+        // Ignore storage write error
+      }
+      if (typeof chrome === 'undefined' || !chrome.tabs?.query) return;
+      const allTabs = await chrome.tabs.query({}).catch(() => []);
+      await Promise.all(
+        allTabs.map(async (t) => {
+          if (typeof t.id !== 'number' || !t.url || !detectPlatformFromUrl(t.url)) return;
+          const resp = await sendTopFrameContentCmd<{
+            ok: boolean;
+            domHealth?: DomHealthReport;
+          }>(t.id, {
+            channel: 'gcb:content-cmd',
+            cmd: 'applySelectorOverrides',
+            overrides: overridesMap,
+          }).catch(() => null);
+          if (resp?.ok && resp.domHealth) {
+            domHealthByTabId.set(t.id, resp.domHealth);
+          }
+        }),
+      );
+    }
+
+    async function reloadSelectorOverridesFromHost(): Promise<void> {
+      const snap = await hostClient.getSelectorOverrides().catch(() => null);
+      if (snap) {
+        selectorOverrides = snap;
+        await pushSelectorOverridesToOpenTabs(snap);
+        await broadcastDashboardState();
+      }
+    }
 
     function probeReady(tabId: number, platform: WebModelPlatform, timeoutMs = 15_000): Promise<void> {
       const probe = new TabMessagingAdapter();
@@ -1359,6 +1409,10 @@ export default defineBackground({
         outputFilter =
           hostInfo.outputFilter ??
           (await hostClient.getOutputFilterConfig().catch(() => null));
+        if (hostInfo.selectorOverrides) {
+          selectorOverrides = hostInfo.selectorOverrides;
+          void pushSelectorOverridesToOpenTabs(selectorOverrides);
+        }
         workspaces = await hostClient.listWorkspaces();
         dockAgentStatus = await hostClient.getDockAgentStatus().catch(() => null);
         await syncProjectsWithWorkspaces({ pullFromHost: true });
@@ -1509,6 +1563,7 @@ export default defineBackground({
 
     chrome.tabs.onRemoved?.addListener((closedTabId) => {
       externalCheckWithoutHostTabs.delete(closedTabId);
+      domHealthByTabId.delete(closedTabId);
       const wasWorker = workerAdaptersByTabId.delete(closedTabId);
       const ownerTabId = workerOwnerByTabId.get(closedTabId);
       workerOwnerByTabId.delete(closedTabId);
@@ -1788,6 +1843,9 @@ export default defineBackground({
             ),
             nativeConfirmationPending: liveSnapshot.nativeConfirmationPending ?? null,
             boundToCurrentTab: !mirroredFromSibling,
+            ...(domHealthByTabId.get(target.tabId)
+              ? { domHealth: domHealthByTabId.get(target.tabId)! }
+              : {}),
           };
         }
 
@@ -1894,6 +1952,7 @@ export default defineBackground({
         hostError,
         hostInfo,
         outputFilter,
+        selectorOverrides,
         workspaces,
         dockAgentStatus,
         projects,
@@ -2102,6 +2161,21 @@ export default defineBackground({
               refreshToolbarBadge();
               void broadcastDashboardState();
             });
+          }
+        }
+        return false;
+      }
+
+      if (channel === 'gcb:dom-health-report') {
+        const senderPlatform = detectTrustedModelPlatform(sender);
+        if (!senderPlatform || !isTrustedModelTabSender(sender)) {
+          return false;
+        }
+        const msg = raw as DomHealthReportMessage;
+        if (msg.report && typeof sender.tab?.id === 'number') {
+          domHealthByTabId.set(sender.tab.id, msg.report);
+          if (uiPorts.size > 0) {
+            void broadcastDashboardState();
           }
         }
         return false;
@@ -2412,6 +2486,7 @@ export default defineBackground({
           hasPersistedWorkbenchConversation,
           syncTabConversationHistory,
           refreshHostConnection,
+          reloadSelectorOverrides: reloadSelectorOverridesFromHost,
           buildDashboardState,
           broadcastDashboardState,
           upsertCachedCheckpoint: upsertCachedPersistedCheckpoint,

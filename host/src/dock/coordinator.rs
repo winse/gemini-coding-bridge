@@ -1,5 +1,8 @@
 use super::mailbox::{MailboxPollState, TaskMailbox};
 use crate::error::{ErrorCode, HostError, HostResult};
+use crate::policy::{
+    normalize_dock_platform_key, DockGuardrailReservation, DockRateLimitGuard, DockRateLimitPolicy,
+};
 use crate::transport::{HostCommandFrame, OutboundNativeFrame};
 use crate::workspace::now_ms;
 use serde::{Deserialize, Serialize};
@@ -8,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 pub const DEFAULT_DOCK_TIMEOUT_SEC: u64 = 900;
@@ -34,6 +37,7 @@ pub enum DockTaskState {
     Thinking,
     RunningTools,
     WritingResult,
+    PausedNeedsHuman,
     Completed,
     Failed,
     Cancelled,
@@ -55,6 +59,7 @@ impl DockTaskState {
             Self::Thinking => "thinking",
             Self::RunningTools => "running_tools",
             Self::WritingResult => "writing_result",
+            Self::PausedNeedsHuman => "paused_needs_human",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -98,6 +103,12 @@ pub struct DockTaskSnapshot {
     pub final_reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_human_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_human_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit_warning: Option<String>,
     pub changed_files: Vec<String>,
     pub workspace_outside_client_roots: bool,
     pub created_at_ms: u64,
@@ -133,11 +144,18 @@ struct CoordinatorState {
     task_id_by_conv: HashMap<String, String>,
     recent_tasks: VecDeque<DockTaskSnapshot>,
     pool_slots: Vec<DockPoolSlotInfo>,
+    rate_limit: DockRateLimitGuard,
+    platform_semaphores: HashMap<String, Arc<Semaphore>>,
 }
 
 #[derive(Clone)]
 pub struct DockCoordinator {
     state: Arc<Mutex<CoordinatorState>>,
+}
+
+pub struct DockPlatformGuardLease {
+    pub reservation: DockGuardrailReservation,
+    _permit: OwnedSemaphorePermit,
 }
 
 pub struct RegisterDockTaskInput {
@@ -156,6 +174,7 @@ pub struct RegisterDockTaskInput {
     pub auto_approve_safe_edits: Option<bool>,
     pub timeout_sec: u64,
     pub workspace_outside_client_roots: bool,
+    pub rate_limit_warning: Option<String>,
     pub mailbox: TaskMailbox,
 }
 
@@ -168,8 +187,58 @@ impl DockCoordinator {
                 task_id_by_conv: HashMap::new(),
                 recent_tasks: VecDeque::new(),
                 pool_slots: Vec::new(),
+                rate_limit: DockRateLimitGuard::default(),
+                platform_semaphores: HashMap::new(),
             })),
         }
+    }
+
+    pub fn rate_limit_policy(&self) -> DockRateLimitPolicy {
+        self.state.lock().unwrap().rate_limit.policy()
+    }
+
+    pub fn set_rate_limit_policy(&self, policy: DockRateLimitPolicy) -> DockRateLimitPolicy {
+        let mut guard = self.state.lock().unwrap();
+        guard.rate_limit.set_policy(policy);
+        // Reset per-platform semaphores so new dispatches pick up the updated concurrency limit.
+        guard.platform_semaphores.clear();
+        guard.rate_limit.policy()
+    }
+
+    /// Acquires a per-platform concurrency permit (`max_concurrent_per_platform`, default 1) and
+    /// applies jittered same-platform cooldown pacing before dispatching to the browser worker tab.
+    pub async fn acquire_platform_dispatch_guard(
+        &self,
+        raw_target: &str,
+    ) -> HostResult<DockPlatformGuardLease> {
+        let platform_key = normalize_dock_platform_key(raw_target);
+        let semaphore = {
+            let mut guard = self.state.lock().unwrap();
+            let max_conc = guard.rate_limit.policy().max_concurrent_per_platform.max(1);
+            guard
+                .platform_semaphores
+                .entry(platform_key.clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(max_conc)))
+                .clone()
+        };
+
+        let permit = semaphore.acquire_owned().await.map_err(|_| {
+            HostError::unknown_outcome("Dock platform concurrency semaphore closed unexpectedly")
+        })?;
+
+        let reservation = {
+            let mut guard = self.state.lock().unwrap();
+            guard.rate_limit.reserve_dispatch(&platform_key, now_ms())
+        };
+
+        if reservation.cooldown_wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(reservation.cooldown_wait_ms)).await;
+        }
+
+        Ok(DockPlatformGuardLease {
+            reservation,
+            _permit: permit,
+        })
     }
 
     pub fn attach_outbound_sender(&self, tx: mpsc::UnboundedSender<OutboundNativeFrame>) {
@@ -254,6 +323,9 @@ impl DockCoordinator {
             result_path: input.mailbox.result_path.to_string_lossy().into_owned(),
             final_reply: None,
             error_reason: None,
+            needs_human_kind: None,
+            needs_human_hint: None,
+            rate_limit_warning: input.rate_limit_warning,
             changed_files: Vec::new(),
             workspace_outside_client_roots: input.workspace_outside_client_roots,
             created_at_ms: now,
@@ -356,6 +428,8 @@ impl DockCoordinator {
             entry.snapshot.result_path = mailbox.result_path.to_string_lossy().into_owned();
             entry.snapshot.final_reply = None;
             entry.snapshot.error_reason = None;
+            entry.snapshot.needs_human_kind = None;
+            entry.snapshot.needs_human_hint = None;
             entry.snapshot.updated_at_ms = now_ms();
             entry.mailbox = mailbox;
             entry.agent_finished_signal = false;
@@ -429,6 +503,15 @@ impl DockCoordinator {
                         Some(Err(HostError::unknown_outcome(format!(
                             "DOCK_TASK_FAILED: {reason}"
                         ))))
+                    }
+                    DockTaskState::PausedNeedsHuman => {
+                        let out = build_paused_needs_human_payload(
+                            &entry.snapshot,
+                            start.elapsed().as_secs_f64(),
+                        );
+                        let snap_copy = entry.snapshot.clone();
+                        record_recent(&mut guard.recent_tasks, snap_copy);
+                        Some(Ok(out))
                     }
                     DockTaskState::Timeout => Some(Err(HostError::timeout(format!(
                         "Dock task '{task_id}' timed out after {timeout_sec}s"
@@ -581,6 +664,7 @@ impl DockCoordinator {
                         "thinking" => DockTaskState::Thinking,
                         "running_tools" => DockTaskState::RunningTools,
                         "writing_result" => DockTaskState::WritingResult,
+                        "paused_needs_human" => DockTaskState::PausedNeedsHuman,
                         _ => entry.snapshot.state.clone(),
                     };
                 }
@@ -624,6 +708,15 @@ impl DockCoordinator {
             .or_else(|| params.get("reason"))
             .and_then(Value::as_str)
             .map(String::from);
+        let block_kind = params
+            .get("blockKind")
+            .or_else(|| params.get("reasonKind"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let recovery_hint = params
+            .get("recoveryHint")
+            .and_then(Value::as_str)
+            .map(String::from);
 
         let mut guard = self.state.lock().unwrap();
         if let Some(pool) = params.get("pool") {
@@ -633,6 +726,12 @@ impl DockCoordinator {
         }
         let mut recent_to_record: Option<DockTaskSnapshot> = None;
         if let Some(entry) = guard.tasks_by_id.get_mut(&task_id) {
+            if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
+                entry.snapshot.tab_id = Some(tab_id);
+            }
+            if let Some(platform) = params.get("platform").and_then(Value::as_str) {
+                entry.snapshot.platform = Some(platform.to_string());
+            }
             if let Some(reply) = final_reply {
                 entry.snapshot.final_reply = Some(reply);
             }
@@ -642,7 +741,19 @@ impl DockCoordinator {
             entry.snapshot.updated_at_ms = now_ms();
             match status_str {
                 "completed" => {
+                    entry.snapshot.needs_human_kind = None;
+                    entry.snapshot.needs_human_hint = None;
                     entry.agent_finished_signal = true;
+                }
+                "paused_needs_human" => {
+                    let kind = block_kind.unwrap_or_else(|| "platform_blocked".to_string());
+                    let hint = recovery_hint.unwrap_or_else(|| {
+                        default_needs_human_hint(&kind, entry.snapshot.platform.as_deref())
+                    });
+                    entry.snapshot.state = DockTaskState::PausedNeedsHuman;
+                    entry.snapshot.needs_human_kind = Some(kind);
+                    entry.snapshot.needs_human_hint = Some(hint);
+                    recent_to_record = Some(entry.snapshot.clone());
                 }
                 "cancelled" | "stopped" => {
                     entry.snapshot.state = DockTaskState::Cancelled;
@@ -663,6 +774,45 @@ impl DockCoordinator {
             record_recent(&mut guard.recent_tasks, snap_copy);
         }
         Ok(json!({ "ok": true, "taskId": task_id }))
+    }
+
+    pub fn resume_paused_task(&self, task_id_or_conv: &str) -> HostResult<(String, String, String)> {
+        let (task_id, conv_id, session_id) = {
+            let mut guard = self.state.lock().unwrap();
+            let resolved_id = if guard.tasks_by_id.contains_key(task_id_or_conv) {
+                task_id_or_conv.to_string()
+            } else if let Some(tid) = guard.task_id_by_conv.get(task_id_or_conv) {
+                tid.clone()
+            } else {
+                return Err(HostError::invalid_args(format!(
+                    "Unknown Dock task_id or conv_id '{task_id_or_conv}'"
+                )));
+            };
+
+            let entry = guard.tasks_by_id.get_mut(&resolved_id).unwrap();
+            entry.snapshot.state = DockTaskState::Thinking;
+            entry.snapshot.needs_human_kind = None;
+            entry.snapshot.needs_human_hint = None;
+            entry.snapshot.error_reason = None;
+            entry.snapshot.updated_at_ms = now_ms();
+            entry.notify.notify_waiters();
+            (
+                entry.snapshot.task_id.clone(),
+                entry.snapshot.conv_id.clone(),
+                entry.snapshot.session_id.clone(),
+            )
+        };
+
+        let _ = self.send_host_command(
+            "dock.resume",
+            json!({
+                "taskId": task_id,
+                "convId": conv_id,
+                "sessionId": session_id
+            }),
+        )?;
+
+        Ok((task_id, conv_id, session_id))
     }
 
     pub fn cancel_task(
@@ -711,7 +861,8 @@ impl DockCoordinator {
 
     pub fn status_report(&self, filter_task_id: Option<&str>, include_all: bool) -> Value {
         let ext_connected = self.is_extension_connected();
-        let guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        let guardrail_snap = guard.rate_limit.snapshot(now_ms());
 
         if let Some(tid) = filter_task_id.map(str::trim).filter(|s| !s.is_empty()) {
             let matched = guard
@@ -727,6 +878,7 @@ impl DockCoordinator {
             return json!({
                 "daemon_ok": true,
                 "extension_connected": ext_connected,
+                "rate_limit_guardrails": guardrail_snap,
                 "task": matched
             });
         }
@@ -748,6 +900,7 @@ impl DockCoordinator {
         json!({
             "daemon_ok": true,
             "extension_connected": ext_connected,
+            "rate_limit_guardrails": guardrail_snap,
             "pool": guard.pool_slots,
             "active_tasks": active_tasks,
             "recent_tasks": recent_tasks
@@ -795,12 +948,67 @@ fn record_recent(queue: &mut VecDeque<DockTaskSnapshot>, snap: DockTaskSnapshot)
     }
 }
 
+fn default_needs_human_hint(block_kind: &str, platform: Option<&str>) -> String {
+    let plat = platform.unwrap_or("the web model");
+    match block_kind {
+        "captcha" => format!(
+            "Human verification (Captcha / security challenge) detected on {plat}. Complete the challenge in the Chrome tab (use Take Over in GCB Workbench), then click Resume or call gcb_followup with this conv_id."
+        ),
+        "auth_expired" => format!(
+            "Web session login expired on {plat}. Sign in again in the Chrome tab (use Take Over in GCB Workbench), then click Resume or call gcb_followup with this conv_id."
+        ),
+        "rate_limit" => format!(
+            "Rate limit or quota cap detected on {plat}. Wait briefly, switch model/platform, or solve any prompt in the Chrome tab, then resume via Workbench or gcb_followup."
+        ),
+        _ => format!(
+            "Human intervention required on {plat}. Inspect the Chrome tab via GCB Workbench, resolve the prompt, and resume."
+        ),
+    }
+}
+
+fn build_paused_needs_human_payload(snap: &DockTaskSnapshot, elapsed_sec: f64) -> Value {
+    let kind = snap
+        .needs_human_kind
+        .as_deref()
+        .unwrap_or("platform_blocked");
+    let reason = snap
+        .error_reason
+        .as_deref()
+        .unwrap_or("Web platform requires human intervention (Captcha / login / rate limit)");
+    let hint = snap
+        .needs_human_hint
+        .clone()
+        .unwrap_or_else(|| default_needs_human_hint(kind, snap.platform.as_deref()));
+    let mut out = json!({
+        "status": "paused_needs_human",
+        "paused_needs_human": true,
+        "task_id": snap.task_id,
+        "conv_id": snap.conv_id,
+        "session_id": snap.session_id,
+        "workspace_root": snap.workspace_root,
+        "effective_root": snap.effective_root,
+        "worktree_path": snap.worktree_path,
+        "target": snap.platform.as_deref().unwrap_or(&snap.target),
+        "tab_id": snap.tab_id,
+        "reason_kind": kind,
+        "reason": reason,
+        "recovery_hint": hint,
+        "result_path": snap.result_path,
+        "elapsed_sec": (elapsed_sec * 100.0).round() / 100.0
+    });
+    if let Some(ref warn) = snap.rate_limit_warning {
+        out["rate_limit_warning"] = Value::String(warn.clone());
+    }
+    out
+}
+
 fn build_task_completion_payload(
     snap: &DockTaskSnapshot,
     result_text: &str,
     elapsed_sec: f64,
 ) -> Value {
-    json!({
+    let mut out = json!({
+        "status": "completed",
         "task_id": snap.task_id,
         "conv_id": snap.conv_id,
         "session_id": snap.session_id,
@@ -814,5 +1022,9 @@ fn build_task_completion_payload(
         "changed_files": snap.changed_files,
         "workspace_outside_client_roots": snap.workspace_outside_client_roots,
         "elapsed_sec": (elapsed_sec * 100.0).round() / 100.0
-    })
+    });
+    if let Some(ref warn) = snap.rate_limit_warning {
+        out["rate_limit_warning"] = Value::String(warn.clone());
+    }
+    out
 }

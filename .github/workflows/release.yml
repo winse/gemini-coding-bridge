@@ -98,10 +98,11 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Build & zip all 3 extension flavors (google / chatgpt / all)
+      - name: Build & zip all 3 extension flavors (google / chatgpt / all) + Chrome Web Store google package
         run: |
           set -euo pipefail
           npm run zip:flavors
+          npm run zip:store:google
           VER="${{ needs.prepare.outputs.version }}"
           PKG_VER=$(node -p "require('./package.json').version" | tr -d '\r')
           mkdir -p ../release-assets
@@ -113,32 +114,65 @@ jobs:
             fi
             cp "$SRC" "../release-assets/gemini-coding-bridge-extension-v${VER}-${flavor}-chrome.zip"
           done
+          STORE_SRC=".output/gemini-coding-bridge-${PKG_VER}-google-store-chrome.zip"
+          if [ ! -f "$STORE_SRC" ]; then
+            echo "::error::Missing expected Chrome Web Store google zip: $STORE_SRC"
+            exit 1
+          fi
+          cp "$STORE_SRC" "../release-assets/gemini-coding-bridge-extension-v${VER}-google-cws-chrome.zip"
 
-      - name: Verify 3-flavor manifests & tree-shaking isolation
+      - name: Verify 3-flavor manifests, fixed IDs, CWS manifest & tree-shaking isolation
         run: |
           node -e "
           const fs = require('fs');
+          const crypto = require('crypto');
+          function deriveId(b64) {
+            const hash = crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest();
+            let id = '';
+            for (let i = 0; i < 16; i++) {
+              const b = hash[i];
+              id += String.fromCharCode(97 + ((b >> 4) & 0x0f));
+              id += String.fromCharCode(97 + (b & 0x0f));
+            }
+            return id;
+          }
           const checks = {
-            google: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
-            chatgpt: ['https://chatgpt.com/*'],
-            all: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
+            google: {
+              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+              expectedId: 'ffhibmpikdoknekccejhjabgkmjmaplm',
+            },
+            chatgpt: {
+              hosts: ['https://chatgpt.com/*'],
+              expectedId: 'ajjkajddpkkbfknjndjgilnjgdgodlia',
+            },
+            all: {
+              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
+              expectedId: 'iggckbceopfedelaaghgppeejbdfdolc',
+            },
           };
-          for (const [flavor, expectedHosts] of Object.entries(checks)) {
+          for (const [flavor, spec] of Object.entries(checks)) {
             const m = JSON.parse(fs.readFileSync('.output/' + flavor + '/chrome-mv3/manifest.json', 'utf8'));
             const actual = [...(m.host_permissions || [])].sort();
-            const want = [...expectedHosts].sort();
+            const want = [...spec.hosts].sort();
             if (JSON.stringify(actual) !== JSON.stringify(want)) {
               throw new Error(flavor + ' host_permissions mismatch: ' + JSON.stringify(actual));
             }
             if (m.optional_host_permissions) {
               throw new Error(flavor + ' must not declare optional_host_permissions');
             }
+            if (!m.key || deriveId(m.key) !== spec.expectedId) {
+              throw new Error(flavor + ' manifest.key derived ID mismatch: ' + (m.key ? deriveId(m.key) : 'missing'));
+            }
+          }
+          const storeManifest = JSON.parse(fs.readFileSync('.output/google-store/chrome-mv3/manifest.json', 'utf8'));
+          if (storeManifest.key) {
+            throw new Error('google-store CWS build must omit manifest.key');
           }
           const googlePage = fs.readFileSync('.output/google/chrome-mv3/content-scripts/page.js', 'utf8');
           if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
             throw new Error('google flavor leaked ChatGPT code into page.js');
           }
-          console.log('All 3 release extension flavors verified cleanly.');
+          console.log('All 3 release extension flavors + CWS google build verified cleanly.');
           "
 
       - name: Upload extension release asset
@@ -302,12 +336,64 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
-        working-directory: dist
+      - name: Generate SHA256 checksums & Homebrew Formula
+        shell: bash
         run: |
-          sha256sum * > SHA256SUMS.txt
-          ls -lh
-          cat SHA256SUMS.txt
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          MAC_TAR="gemini-coding-bridge-host-v${VER}-macos-arm64.tar.gz"
+          LIN_TAR="gemini-coding-bridge-host-v${VER}-linux-x64.tar.gz"
+          MAC_SHA=$(awk -v f="$MAC_TAR" '$2 == f { print $1; exit }' dist/SHA256SUMS.txt)
+          LIN_SHA=$(awk -v f="$LIN_TAR" '$2 == f { print $1; exit }' dist/SHA256SUMS.txt)
+          if [ -n "$MAC_SHA" ] && [ -n "$LIN_SHA" ]; then
+            cat > dist/gcb-host.rb <<EOF
+          class GcbHost < Formula
+            desc "Local Rust Native Messaging Host & gcb-dock MCP gateway for Gemini Coding Bridge"
+            homepage "https://github.com/${{ github.repository }}"
+            version "${VER}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${{ github.repository }}/releases/download/${TAG}/${MAC_TAR}"
+                sha256 "${MAC_SHA}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/${{ github.repository }}/releases/download/${TAG}/${LIN_TAR}"
+                sha256 "${LIN_SHA}"
+              end
+            end
+
+            def install
+              bin.install "gcb-host"
+              bin.install "gcb-setup"
+            end
+
+            def caveats
+              <<~EOS
+                Run zero-copy Chrome Native Host registration (binds all 3 official extension flavors):
+                  gcb-host register
+                  gcb-host doctor --fix
+
+                Auto-detect and connect local coding agents (Cursor / Claude Code / Codex / Antigravity):
+                  gcb-setup install-agent auto
+              EOS
+            end
+
+            test do
+              system "#{bin}/gcb-host", "doctor", "--install-dir", testpath, "--data-dir", testpath
+            end
+          end
+          EOF
+            sed -i 's/^          //' dist/gcb-host.rb
+          fi
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
 
       - name: Create Release notes
         shell: bash
@@ -316,20 +402,22 @@ jobs:
           cat <<'EOF' | sed "s/__VERSION__/${VER}/g" > release-notes.md
           ## 下载与快速安装 (v__VERSION__)
 
-          ### 1. 安装 Chrome MV3 扩展（按需三选一）
+          ### 1. 安装 Chrome MV3 扩展（按需三选一，内置固定 ID 免手抄）
           1. 按需要下载并解压对应的扩展压缩包：
              - `gemini-coding-bridge-extension-v__VERSION__-google-chrome.zip`（**默认推荐**：Gemini Web + Google AI Studio，最小权限）
              - `gemini-coding-bridge-extension-v__VERSION__-chatgpt-chrome.zip`（仅 ChatGPT Web，最小权限）
              - `gemini-coding-bridge-extension-v__VERSION__-all-chrome.zip`（三平台全量：Gemini Web + Google AI Studio + ChatGPT Web）
+             - `gemini-coding-bridge-extension-v__VERSION__-google-cws-chrome.zip`（Chrome Web Store 上架专用包，不含 `manifest.key`）
           2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
-          3. 打开扩展侧边栏右上角 **设置** 面板，复制 32 位 **Chrome 扩展固定 ID**。
 
-          ### 2. 安装并绑定本地助手（Rust Native Host）
-          - **Windows（推荐安装包）**：下载并运行 `GeminiCodingBridge-Host-Setup-v__VERSION__.exe`（免管理员权限），按向导粘贴 32 位扩展 ID 完成安装。
-          - **Windows（绿色便携版）**：下载并解压 `gemini-coding-bridge-host-v__VERSION__-windows-x64.zip`，双击 `gcb-setup.exe` 粘贴 32 位扩展 ID 一键绑定。
-          - **Linux / macOS**：下载对应平台 `.tar.gz` 解压后执行 `./gcb-host register --extension-id <32位扩展ID>`。
+          ### 2. 一键安装并零拷贝绑定本地助手（Rust Native Host）
+          - **macOS / Linux 一行安装**：`curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash`
+          - **Windows PowerShell 一行安装**：`irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex`
+          - **Windows 图形向导**：下载并运行 `GeminiCodingBridge-Host-Setup-v__VERSION__.exe`（免管理员权限），留空扩展 ID 即可直接一键绑定全部三风味固定 ID。
+          - **自动检测并接入本地 IDE / Coding Agent**：安装后运行 `gcb-setup install-agent auto` 或 `gcb-host doctor --fix --connect-agents`。
+          - **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 并生成隔离启动脚本。
 
-          > 所有发布产物均附带 `SHA256SUMS.txt` 校验文件。
+          > 所有发布产物均附带 `SHA256SUMS.txt` 校验文件及 Homebrew Formula (`gcb-host.rb`)。
           EOF
           sed -i 's/^          //' release-notes.md
 
@@ -343,3 +431,30 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.prerelease }}
           fail_on_unmatched_files: true
           files: dist/*
+
+      - name: Update Homebrew Tap Formula (optional, requires HOMEBREW_TAP_TOKEN secret)
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' && !needs.prepare.outputs.prerelease }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'winse/homebrew-tap' }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f dist/gcb-host.rb ]; then
+            echo "Formula dist/gcb-host.rb not generated; skipping tap update."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" homebrew-tap
+          mkdir -p homebrew-tap/Formula
+          cp dist/gcb-host.rb homebrew-tap/Formula/gcb-host.rb
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/gcb-host.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(formula): bump gcb-host to ${TAG}"
+            git push origin HEAD
+          else
+            echo "Homebrew Formula already up to date."
+          fi

@@ -5,10 +5,213 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::OnceLock;
 use uuid::Uuid;
+
+/// V12 P2.1 default `gcb-dock` account risk-control guardrails.
+/// Users can explicitly raise concurrency or adjust pacing via env vars or `dock.set_rate_limit_policy`.
+pub const DEFAULT_DOCK_MAX_CONCURRENT_PER_PLATFORM: usize = 1;
+pub const DEFAULT_DOCK_DISPATCH_COOLDOWN_MS: u64 = 1_500;
+pub const DEFAULT_DOCK_DISPATCH_JITTER_MS: u64 = 1_500;
+pub const DEFAULT_DOCK_HOURLY_SOFT_LIMIT: usize = 30;
+const DOCK_HOURLY_WINDOW_MS: u64 = 3_600_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DockRateLimitPolicy {
+    pub max_concurrent_per_platform: usize,
+    pub dispatch_cooldown_ms: u64,
+    pub dispatch_jitter_ms: u64,
+    pub hourly_dispatch_soft_limit: usize,
+}
+
+impl Default for DockRateLimitPolicy {
+    fn default() -> Self {
+        Self {
+            max_concurrent_per_platform: DEFAULT_DOCK_MAX_CONCURRENT_PER_PLATFORM,
+            dispatch_cooldown_ms: DEFAULT_DOCK_DISPATCH_COOLDOWN_MS,
+            dispatch_jitter_ms: DEFAULT_DOCK_DISPATCH_JITTER_MS,
+            hourly_dispatch_soft_limit: DEFAULT_DOCK_HOURLY_SOFT_LIMIT,
+        }
+    }
+}
+
+impl DockRateLimitPolicy {
+    pub fn from_env() -> Self {
+        let mut p = Self::default();
+        if let Ok(v) = std::env::var("GCB_DOCK_MAX_CONCURRENT_PER_PLATFORM") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                p.max_concurrent_per_platform = n.clamp(1, 8);
+            }
+        }
+        if let Ok(v) = std::env::var("GCB_DOCK_DISPATCH_COOLDOWN_MS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                p.dispatch_cooldown_ms = n.min(60_000);
+            }
+        }
+        if let Ok(v) = std::env::var("GCB_DOCK_DISPATCH_JITTER_MS") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                p.dispatch_jitter_ms = n.min(60_000);
+            }
+        }
+        if let Ok(v) = std::env::var("GCB_DOCK_HOURLY_SOFT_LIMIT") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                p.hourly_dispatch_soft_limit = n;
+            }
+        }
+        p
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockGuardrailReservation {
+    pub platform_key: String,
+    pub cooldown_wait_ms: u64,
+    pub dispatches_last_hour: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockGuardrailSnapshot {
+    pub max_concurrent_per_platform: usize,
+    pub dispatch_cooldown_ms: u64,
+    pub dispatch_jitter_ms: u64,
+    pub hourly_dispatch_soft_limit: usize,
+    pub dispatches_last_hour: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_warning: Option<String>,
+}
+
+pub fn normalize_dock_platform_key(raw_target: &str) -> String {
+    match raw_target.trim().to_ascii_lowercase().as_str() {
+        "gemini" | "gemini-web" => "gemini".to_string(),
+        "aistudio" | "ai-studio" | "google-ai-studio" => "aistudio".to_string(),
+        "chatgpt" | "chatgpt-web" | "openai" => "chatgpt".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+fn sample_jitter_ms(max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let bytes = Uuid::new_v4().into_bytes();
+    let sample = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    sample % (max_jitter_ms + 1)
+}
+
+#[derive(Debug)]
+pub struct DockRateLimitGuard {
+    policy: DockRateLimitPolicy,
+    last_dispatch_by_platform: HashMap<String, u64>,
+    hourly_dispatches: VecDeque<u64>,
+}
+
+impl Default for DockRateLimitGuard {
+    fn default() -> Self {
+        Self::new(DockRateLimitPolicy::from_env())
+    }
+}
+
+impl DockRateLimitGuard {
+    pub fn new(policy: DockRateLimitPolicy) -> Self {
+        Self {
+            policy,
+            last_dispatch_by_platform: HashMap::new(),
+            hourly_dispatches: VecDeque::new(),
+        }
+    }
+
+    pub fn policy(&self) -> DockRateLimitPolicy {
+        self.policy.clone()
+    }
+
+    pub fn set_policy(&mut self, mut policy: DockRateLimitPolicy) {
+        policy.max_concurrent_per_platform = policy.max_concurrent_per_platform.clamp(1, 8);
+        policy.dispatch_cooldown_ms = policy.dispatch_cooldown_ms.min(60_000);
+        policy.dispatch_jitter_ms = policy.dispatch_jitter_ms.min(60_000);
+        self.policy = policy;
+    }
+
+    fn prune_hourly(&mut self, current_ms: u64) {
+        let cutoff = current_ms.saturating_sub(DOCK_HOURLY_WINDOW_MS);
+        while let Some(&front) = self.hourly_dispatches.front() {
+            if front < cutoff {
+                self.hourly_dispatches.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn build_soft_warning(&self, count: usize) -> Option<String> {
+        let limit = self.policy.hourly_dispatch_soft_limit;
+        if limit > 0 && count >= limit {
+            Some(format!(
+                "GCB Dock hourly dispatch soft warning: {count}/{limit} dispatches in the past 60 minutes. Avoid runaway agent loops or use an isolated secondary Chrome profile (`gcb-setup init-profile`)."
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Reserves a paced dispatch slot for `raw_target`, computing any required jittered cooldown
+    /// delay and recording the dispatch in the 60-minute sliding window for soft-limit alerting.
+    pub fn reserve_dispatch(&mut self, raw_target: &str, current_ms: u64) -> DockGuardrailReservation {
+        let platform_key = normalize_dock_platform_key(raw_target);
+        self.prune_hourly(current_ms);
+
+        let cooldown_wait_ms = if self.policy.dispatch_cooldown_ms > 0
+            || self.policy.dispatch_jitter_ms > 0
+        {
+            if let Some(&last_ts) = self.last_dispatch_by_platform.get(&platform_key) {
+                let jitter = sample_jitter_ms(self.policy.dispatch_jitter_ms);
+                let target_gap = self.policy.dispatch_cooldown_ms.saturating_add(jitter);
+                let earliest = last_ts.saturating_add(target_gap);
+                earliest.saturating_sub(current_ms)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let effective_ts = current_ms.saturating_add(cooldown_wait_ms);
+        self.last_dispatch_by_platform
+            .insert(platform_key.clone(), effective_ts);
+        self.hourly_dispatches.push_back(effective_ts);
+
+        let dispatches_last_hour = self.hourly_dispatches.len();
+        let soft_warning = self.build_soft_warning(dispatches_last_hour);
+        DockGuardrailReservation {
+            platform_key,
+            cooldown_wait_ms,
+            dispatches_last_hour,
+            soft_warning,
+        }
+    }
+
+    pub fn snapshot(&mut self, current_ms: u64) -> DockGuardrailSnapshot {
+        self.prune_hourly(current_ms);
+        let count = self.hourly_dispatches.len();
+        let soft_warning = self.build_soft_warning(count);
+        DockGuardrailSnapshot {
+            max_concurrent_per_platform: self.policy.max_concurrent_per_platform,
+            dispatch_cooldown_ms: self.policy.dispatch_cooldown_ms,
+            dispatch_jitter_ms: self.policy.dispatch_jitter_ms,
+            hourly_dispatch_soft_limit: self.policy.hourly_dispatch_soft_limit,
+            dispatches_last_hour: count,
+            soft_warning,
+        }
+    }
+}
 
 pub const DEFAULT_APPROVAL_TTL_MS: u64 = 5 * 60 * 1000; // 5 minutes per SPEC 11.1
 /// Grace window after expiry before an approval record is garbage-collected, preserving clear

@@ -1,6 +1,8 @@
 import type { ComposerImageAttachment } from '../../runtime-messages';
 import type { PersistedModelSelection } from '../../storage/preferences';
 
+export type PlatformBlockKind = 'captcha' | 'auth_expired' | 'rate_limit' | 'platform_blocked';
+
 export interface ConversationSnapshot {
   route: string;
   conversationKey: string;
@@ -43,6 +45,8 @@ export interface ConversationSnapshot {
   lastUserText?: string;
   error: string | null;
   platformBlocked: boolean;
+  /** Structured category when `platformBlocked` is true (V12 P2.3). */
+  platformBlockKind?: PlatformBlockKind | null;
   documentId: string;
 }
 
@@ -107,7 +111,7 @@ export type AdapterEvent =
   | { type: 'turn_streaming'; snapshot: ConversationSnapshot }
   | { type: 'turn_completed'; snapshot: ConversationSnapshot }
   | { type: 'route_changed'; previousKey: string; currentKey: string; snapshot: ConversationSnapshot }
-  | { type: 'platform_blocked'; reason: string; snapshot: ConversationSnapshot }
+  | { type: 'platform_blocked'; reason: string; blockKind?: PlatformBlockKind; snapshot: ConversationSnapshot }
   | { type: 'native_confirmation_pending'; summary: string; snapshot: ConversationSnapshot };
 
 export interface SendMessageOptions {

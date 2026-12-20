@@ -213,6 +213,11 @@ impl HostServer {
             "workspace.update_options" => self.handle_workspace_update_options(params),
             "setup.dock_status" => self.handle_setup_dock_status(),
             "setup.install_agent" => self.handle_setup_install_agent(params),
+            "setup.init_profile" => self.handle_setup_init_profile(params),
+            "selectors.get_overrides" => {
+                let snap = crate::selector_overrides::load_selector_overrides_snapshot(None);
+                Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+            }
             "projects.get" => {
                 let srv = self.clone();
                 tokio::task::spawn_blocking(move || srv.handle_projects_get())
@@ -320,6 +325,8 @@ impl HostServer {
                     .unwrap_or("");
                 self.cancel_dock_task_and_resources(target).await
             }
+            "dock.resume" => self.handle_dock_resume(params),
+            "dock.set_rate_limit_policy" => self.handle_dock_set_rate_limit_policy(params),
             other => Err(HostError::invalid_protocol(format!(
                 "Unknown RPC method '{other}'"
             ))),
@@ -334,6 +341,7 @@ impl HostServer {
                 )));
             }
         }
+        let selector_overrides = crate::selector_overrides::load_selector_overrides_snapshot(None);
         Ok(json!({
             "hostName": "com.geminicoding.bridge",
             "hostVersion": HOST_VERSION,
@@ -343,11 +351,15 @@ impl HostServer {
             "maxFrameBytes": MAX_FRAME_BYTES,
             "privilegeNotice": "以当前用户权限运行（无系统级容器隔离）",
             "outputFilter": self.inner.output_filter.snapshot(),
+            "selectorOverrides": selector_overrides,
             "capabilities": [
                 "workspace.nativePicker",
                 "filesystem.safeRead",
                 "filesystem.atomicEdit",
                 "filesystem.pathLeases",
+                "selectors.hotOverrides",
+                "dock.rateLimitGuardrails",
+                "dock.pausedNeedsHuman",
                 "filesystem.pathLeaseControl",
                 "worktree.gitIsolation",
                 "mcp.nativeClientHub",

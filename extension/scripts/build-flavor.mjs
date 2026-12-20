@@ -34,10 +34,14 @@ function normalizeFlavor(raw) {
   process.exit(1);
 }
 
-function renameFlavorZip(outDir, flavor) {
+function renameFlavorZip(outDir, flavor, suffix = '') {
   const absOut = path.resolve(EXT_ROOT, outDir);
   const defaultZip = path.join(absOut, `${PKG.name}-${VERSION}-chrome.zip`);
-  const flavorZip = path.join(EXT_ROOT, '.output', `gemini-coding-bridge-${VERSION}-${flavor}-chrome.zip`);
+  const flavorZip = path.join(
+    EXT_ROOT,
+    '.output',
+    `gemini-coding-bridge-${VERSION}-${flavor}${suffix}-chrome.zip`,
+  );
   fs.mkdirSync(path.dirname(flavorZip), { recursive: true });
   if (fs.existsSync(defaultZip)) {
     fs.copyFileSync(defaultZip, flavorZip);
@@ -62,6 +66,12 @@ if (action === 'dev') {
   console.log(`[build-flavor] Building & zipping flavor="${flavor}"`);
   runWxt(['zip'], { GCB_PLATFORMS: flavor, GCB_OUT_DIR: '.output' });
   renameFlavorZip('.output', flavor);
+} else if (action === 'zip-store') {
+  const flavor = normalizeFlavor(flavorArg);
+  const outDir = `.output/${flavor}-store`;
+  console.log(`[build-flavor] Building & zipping Chrome Web Store flavor="${flavor}" (manifest.key omitted)`);
+  runWxt(['zip'], { GCB_PLATFORMS: flavor, GCB_OUT_DIR: outDir, GCB_STORE_BUILD: '1' });
+  renameFlavorZip(outDir, flavor, '-store');
 } else if (action === 'build-flavors' || action === 'zip-flavors') {
   const wxtCmd = action === 'zip-flavors' ? 'zip' : 'build';
   for (const flavor of ALL_FLAVORS) {
@@ -74,7 +84,7 @@ if (action === 'dev') {
   }
 } else {
   console.error(
-    `[build-flavor] Unknown action "${action}". Expected: dev | build | zip | build-flavors | zip-flavors`,
+    `[build-flavor] Unknown action "${action}". Expected: dev | build | zip | zip-store | build-flavors | zip-flavors`,
   );
   process.exit(1);
 }

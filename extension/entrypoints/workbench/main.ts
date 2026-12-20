@@ -616,6 +616,21 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
       return r.tabId ?? null;
     },
+    async resumeDockTask(taskId) {
+      const r = await sendScopedAction({
+        channel: 'gcb:ui-action',
+        action: 'resumeDockTask',
+        taskId,
+      });
+      if (r.state) applyState(r.state);
+    },
+    async reloadSelectorOverrides() {
+      const r = await sendScopedAction({
+        channel: 'gcb:ui-action',
+        action: 'reloadSelectorOverrides',
+      });
+      if (r.state) applyState(r.state);
+    },
     async applySubagentWorktree(subagentId) {
       const r = await sendScopedAction<{
         ok: boolean;

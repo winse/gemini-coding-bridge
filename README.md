@@ -1,106 +1,141 @@
 # Gemini Coding Bridge
 
-把 **Google AI Studio**（`aistudio.google.com`）、**ChatGPT 网页版**（`chatgpt.com`）与 **Gemini 网页版**（`gemini.google.com`）统一变成你的**多平台本地三栏编码工作台**，并作为**零 API 成本的后台算力网关（`gcb-dock`）**接入 **Cursor / Claude Code / Codex / Antigravity**。
+**English** | [简体中文](./README.zh-CN.md)
 
-直接复用现有网页端订阅与免费实验模型额度，无需额外购买 API Key，即可在完整本机工具链环境下查代码、改文件、跑构建测试、审阅集中 Diff、一键 `/undo` 快照回滚，或把独立开发、补测与异构模型交叉审查并发派给浏览器后台标签页处理。
+**Turn your existing Google AI Studio, ChatGPT Web, and Gemini Web subscriptions into a zero-API-cost background worker (`gcb-dock`) for Cursor, Claude Code, Codex, and Antigravity — plus a unified local 3-pane coding workbench.**
 
-![Gemini Coding Bridge 工作台预览](./docs/assets/workbench-preview.png)
+No API keys. No public ports. Powered by a minimal **Chrome MV3 extension** + native **Rust host (`gcb-host`)** over official Chrome Native Messaging, with atomic `/undo` snapshots, cross-process file locks, Git Worktree isolation, and compile-time 3-flavor permission isolation.
 
-## 与单平台官方本地目录的定位差异
+![Gemini Coding Bridge Workbench Preview](./docs/assets/workbench-preview.png)
 
-当单平台官方应用（如 Gemini Task 本地目录）已满足临时单会话读写时，可直接用官方原生入口；**Gemini Coding Bridge** 聚焦解决单平台官方客户端**做不到、也不会跨生态提供**的工程场景：
+---
 
-| 维度 | 单平台官方本地目录 | Gemini Coding Bridge | 适用场景差异 |
+## Why GCB? (What Official Single-Platform Apps Don't Do)
+
+Official desktop apps can connect a single chat window to a local folder. **Gemini Coding Bridge** solves the cross-ecosystem engineering workflows they won't build:
+
+| Capability | Single-Platform Native Folder | Gemini Coding Bridge | Why It Matters |
 | :--- | :--- | :--- | :--- |
-| **模型与平台覆盖** | 绑定单一官方应用 | **Google AI Studio + ChatGPT Web + Gemini Web** | 单平台限流或需异构模型交叉验证时，一键 `/compact` 跨平台接力续跑 |
-| **主力 IDE 协同** | 仅限网页前台手动对话 | **`gcb-dock` 本地 MCP 反向算力调度** | 在 Cursor / Claude Code / Codex 中把子任务并发外包给后台浏览器标签页 |
-| **本地执行环境** | 受限沙盒（隔离 `$HOME`，联网命令需逐次审批） | **原生本机进程**（`gcb-host` 完整继承本地开发环境） | 无缝复用本机 `~/.ssh`、私有源凭证、全局工具链缓存与内网服务 |
-| **并发与回滚安全网** | 直接原地改写授权目录 | **`SnapshotStore` 一键 `/undo` + 集中 Diff + Git Worktree 隔离** | 多代理并行改码零写锁冲突，独立 Worktree 验证通过后再审阅合并 |
-| **高频编码信噪比** | 通用聊天框，长日志易撑爆上下文 | **三栏工作台 + `@路径:行号` 毫秒级检索 + 终端输出语义降噪** | 内置压缩器与 `rtk` 自动折叠冗余构建日志，跨项目共享全局经验库（`~/.gcb/lessons/`） |
+| **IDE / CLI Reverse Dispatch** | Foreground manual chat only | **`gcb-dock` local MCP worker pool** | Delegate independent tasks from Cursor / Claude Code / Codex to background browser tabs |
+| **Multi-Model Coverage** | Locked to one vendor | **AI Studio + ChatGPT Web + Gemini Web** | Run heterogeneous **Second Opinion** code reviews or `/compact` handoff when rate-limited |
+| **Local Environment** | Restricted sandbox | **Native Rust host (`gcb-host`)** | Reuses your real `~/.ssh`, private registries, toolchains, and local `stdio`/HTTP MCP servers |
+| **Concurrency & Rollback** | Direct in-place writes | **`SnapshotStore` `/undo` + Diff + Git Worktree** | Parallel agents never stomp on your main working tree; review all diffs before merging |
+| **Signal-to-Noise Ratio** | Raw logs flood context | **`@path:L1-L2` + terminal denoiser + `~/.gcb/lessons/`** | Strips progress bars, preserves stack traces, and shares debugging lessons across projects |
 
-## 核心能力
+---
 
-- **给主力 IDE / CLI 当后台多模型帮手（`gcb-dock`）**：一条命令接入本地 MCP，即可在 Cursor、Claude Code、Codex、Antigravity 中把代码审查（Second Opinion）、联网调研、补写单测等子任务派给浏览器后台标签页并发执行；支持多账号 Chrome 数据目录隔离、离线按需唤醒与 **Git Worktree 物理隔离**。
-- **跨平台三栏工作台与无缝热切**：在模型网页旁呼出分屏或全屏工作台，同步网页端模型与 Thinking 档位；支持 `/compact` 一键打包当前上下文与改动摘要跨平台续跑，内置对话长屏截图采集与 ImageSplice 联动分享。
-- **`@` 秒选代码片段 + 终端降噪 + 全局经验库**：输入框支持 `@文件路径` 与 `@路径:起始行-结束行` 模糊检索及拖拽/粘贴报错截图与文档；终端输出自动剥离进度条噪音并保留报错堆栈；两振失败自动触发全局经验库（`~/.gcb/lessons/`）沉淀跨项目踩坑记忆。
-- **快照级安全护栏与跨进程锁**：所有本地写入均经过跨进程文件锁与 `SnapshotStore` 检查点保护，右侧「Diff」页签集中审阅变更，随时 `/undo` 原子还原；默认硬拦截 `.env`、私钥与证书等敏感路径。
-- **编译期三模式按需裁剪（零多余权限）**：支持按需构建 **`google`（Gemini + AI Studio，默认）**、**`chatgpt`（仅 ChatGPT）** 或 **`all`（三平台全量）** 三套独立扩展产物；未启用平台的适配器代码与域名权限在编译期彻底 Tree-Shaking 移除。
-- **本地 MCP Hub 与离线极速工具**：支持接入本机 `stdio` 与内网 `HTTP` MCP 服务（密钥仅留本地）；`gcb-host mcp-stdio` 内置本地索引检索、文件编辑与经验库工具在离线态下直接由 Rust 原生执行，绝不无故弹窗拉起浏览器。
+## Ready-to-Use `gcb-dock` Recipes
 
-## 快速上手
+Start with the three highest-leverage workflows in [`docs/recipes/`](./docs/recipes/README.md):
 
-### 1. 安装扩展与本地助手
+1. **[Heterogeneous Second-Opinion Code Review](./docs/recipes/heterogeneous-code-review.md)** — Finish a refactor in Claude Code or Cursor, then blind-review the diff with ChatGPT Web or AI Studio in `read_only` mode.
+2. **[Full-Repo Architecture & Security Audit](./docs/recipes/full-repo-architecture-audit.md)** — Leverage AI Studio's massive context window for read-only repository audits without burning API credits.
+3. **[Zero-Conflict Parallel Test Generation (Worktree)](./docs/recipes/worktree-parallel-tests.md)** — Keep coding on your main branch while a background tab writes and verifies unit tests inside an isolated Git Worktree.
 
-前往 **GitHub Releases** 下载最新版本的对应文件（或按下方「从源码构建」自行打包所需平台版本）：
+---
 
-1. **安装 Chrome 扩展**：解压扩展压缩包，打开 `chrome://extensions/` 开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 选择解压目录；打开扩展右侧面板的 **设置**，复制 32 位 **扩展固定 ID**。
-2. **绑定本地助手（Rust Native Host）**：
-   - **Windows**：运行 `GeminiCodingBridge-Host-Setup-v*.exe`（或解压便携版双击 `gcb-setup.exe`），粘贴 32 位扩展 ID 完成一键绑定。
-   - **macOS / Linux**：解压对应 `.tar.gz`，执行 `./gcb-host register --extension-id 你的32位扩展ID`。
-3. **添加项目目录**：回到扩展 **设置** 确认显示 **本地已连接**，添加要操作的本地项目目录，打开对应模型网页（AI Studio / ChatGPT / Gemini）呼出工作台即可使用。
+## Quick Start (2 Minutes)
 
-### 2. 接入 Cursor / Claude Code / Codex / Antigravity（推荐）
+### Step 1: Install the Chrome Extension & Rust Native Host
 
-需要从外部 IDE 或 CLI 调用浏览器后台标签页跑子任务或异构模型审查时，执行一条命令即可无损写入 MCP 配置与防套娃技能说明：
+Download the latest extension zip from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** (choose one flavor: `google` default / `chatgpt` / `all`), unzip it, and load it at `chrome://extensions/` (**Developer mode -> Load unpacked**). Copy the 32-char **Extension ID** from the extension's Settings panel.
+
+Then install and bind `gcb-host` + `gcb-setup` (automatically verifies `SHA256SUMS.txt`):
+
+**macOS (ARM64) / Linux (x64):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh \
+  | bash -s -- --extension-id <32-CHAR-EXTENSION-ID> --agent all
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
+# Or run GeminiCodingBridge-Host-Setup-v*.exe (no admin required) from GitHub Releases
+```
+
+> Want to run step by step? Install first without flags, then run `gcb-host register --extension-id <ID>` and `gcb-host doctor`.
+
+### Step 2: Connect Your Main IDE / CLI (`gcb-dock`)
+
+If you didn't pass `--agent all` above, connect Cursor, Claude Code, Codex, or Antigravity with one command:
 
 ```bash
-# 可选目标：antigravity | cursor | codex | claude | all
+# Targets: antigravity | cursor | codex | claude | all
 gcb-setup install-agent all
 ```
 
-只有真正派发网页后台任务（`gcb_dispatch`）且浏览器未在线时才会按需拉起 Chrome；首次访问未授权目录会弹出原生确认框。多账号 Chrome 隔离、后台防休眠配置与场景示例见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)。
+* Pure local workspace & lesson tools (`search`, `read_files`, `edit_files`, `lesson_search`, etc.) run **offline in Rust** — GCB never pops up a browser window on IDE startup.
+* Chrome is launched on demand **only** when `gcb_dispatch` delegates a task to a web model and no live browser session is connected.
+* First access to an unauthorized folder triggers an OS-native confirmation dialog. For dedicated/isolated Chrome profiles (`--chrome-user-data-dir`) and anti-throttling setup, see the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)**.
 
-## 常用指令
+---
 
-| 指令 | 作用 |
+## Core Workbench Commands
+
+Open Google AI Studio, ChatGPT, or Gemini Web and toggle the split/fullscreen 3-pane workbench:
+
+| Command | Action |
 | :--- | :--- |
-| `@文件路径` / `@路径:行1-行2` | 在工作台输入框模糊搜索并注入本地文件或指定行号片段（`Tab` 展开目录） |
-| `/undo` | 基于本地快照原子回滚最近一次文件修改（行首输入 `/` 可查看全部快捷指令） |
-| `/review` | 切到右侧「Diff」页签集中审阅所有未提交代码改动 |
-| `/mcp` | 切到右侧「MCP」页签，添加或管理本地 `stdio` / 内网 `HTTP` MCP 服务 |
-| `/compact` | 生成当前任务进度与变更摘要，方便开新会话或切到另一网页模型平台接力 |
+| `@path` / `@path:10-80` | Fuzzy-search and attach local files or exact line slices (`Tab` expands directories) |
+| `/undo` | Atomically roll back the latest local file edit via `SnapshotStore` |
+| `/review` | Open the right-hand **Diff** tab to inspect all uncommitted changes |
+| `/mcp` | Manage local `stdio` and intranet `HTTP` MCP servers (secrets stay local) |
+| `/compact` | Summarize current task state and diffs for a clean new chat or cross-platform handoff |
 
-## 安全与隐私
+---
 
-- **纯本机通信**：Chrome 扩展与本地 `gcb-host` 通过浏览器官方 `Native Messaging`（`768 KiB` 有界帧）通信；供外部 IDE 接入的本地 `/mcp` 接口固定仅监听 `127.0.0.1` 并强制校验随机 Bearer Token，不开公网端口、无第三方中转。
-- **最小权限与编译期隔离**：扩展仅申请 `nativeMessaging`、`storage`、`sidePanel` 以及当前编译模式对应平台的精确 `host_permissions`（无 `<all_urls>`、无动态远程代码加载、无多余域名权限）。
-- **目录锁死与敏感拦截**：仅能访问手动授权的项目目录（支持父目录自动收窄至子项目作用域），本地状态文件启用宿主账户专属 ACL/权限保护，默认拦截 `.env`、私钥与证书文件；提供 **Ask（只读）/ Edit（默认）/ Agent** 三档运行模式（支持会话级记忆）。
-- **数据流向透明**：文件读写、命令执行与本地 MCP 环境变量密钥均留在你的电脑上；仅工具读取的代码片段与降噪后的命令输出摘要会发送到你当前登录的目标网页模型。
+## Security & Privacy Model
 
-## 从源码构建
+* **Local-Only Transport**: Extension <-> `gcb-host` communicates strictly via Chrome **Native Messaging** (bounded `768 KiB` frames). The optional `/mcp` endpoint binds strictly to `127.0.0.1` with a random Bearer token and zero public ports.
+* **Compile-Time Permission Isolation**: Each build flavor declares only its exact target domains — zero `<all_urls>`, zero remote code execution, and zero unused adapter code (tree-shaken at build time).
+* **Workspace Guardrails**: Only explicitly authorized project folders are accessible. `.env`, private keys, and certificates are hard-blocked by default. Local state uses owner-only permissions (Windows DACL / Unix `0700` & `0600`).
+* **Transparent Data Flow**: File edits, shell commands, and local MCP credentials never leave your machine. Only queried code snippets and denoised command summaries are sent to the web model you are already logged into.
 
-### 1. 编译本地助手（Rust，同一份二进制兼容全部三种扩展模式）
+> **Account Hygiene Note**: GCB automates your browser session on web models you already subscribe to. For heavy `gcb-dock` delegation, we recommend using a dedicated Chrome profile (`--chrome-user-data-dir`) and keeping background concurrency conservative.
+
+---
+
+<details>
+<summary><strong>Build from Source & 3-Flavor Permission Matrix</strong></summary>
+
+### 1. Build the Rust Native Host (one binary supports all 3 flavors)
 
 ```bash
 cd host && cargo build --release --bin gcb-host --bin gcb-setup
 ```
 
-### 2. 按需构建浏览器扩展（支持三种打包模式）
+### 2. Build the Chrome MV3 Extension
 
 ```bash
 cd extension && npm ci
 
-# 方式 A：Gemini Web + Google AI Studio（默认，输出到 .output/chrome-mv3）
-npm run build            # 或 npm run build:google / npm run zip:google
+# Default: Gemini Web + Google AI Studio
+npm run build            # or npm run build:google / npm run zip:google
 
-# 方式 B：仅 ChatGPT Web（输出到 .output/chrome-mv3，仅含 chatgpt.com 权限）
-npm run build:chatgpt    # 或 npm run zip:chatgpt
+# ChatGPT Web only
+npm run build:chatgpt    # or npm run zip:chatgpt
 
-# 方式 C：Gemini Web + Google AI Studio + ChatGPT Web 三平台全量
-npm run build:all        # 或 npm run zip:all
+# All 3 platforms
+npm run build:all        # or npm run zip:all
 
-# 一键同时构建 / 打包全部三套独立产物：
-# 解压目录：.output/{google,chatgpt,all}/chrome-mv3
-# ZIP 包：  .output/gemini-coding-bridge-<version>-{google,chatgpt,all}-chrome.zip
-npm run build:flavors    # 或 npm run zip:flavors
+# Build / zip all 3 isolated flavors at once
+npm run build:flavors    # or npm run zip:flavors
 ```
 
-| 打包模式 | 包含平台 | `host_permissions` | 说明 |
+| Flavor | Platforms Included | `host_permissions` | Notes |
 | :--- | :--- | :--- | :--- |
-| `google`（默认） | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | 零 ChatGPT 代码与权限 |
-| `chatgpt` | ChatGPT Web | `chatgpt.com/*` | 零 Gemini / AI Studio 适配器与权限 |
-| `all` | Gemini + AI Studio + ChatGPT | 全部 3 个站点 | 三平台专用 TS Adapter 全量内置 |
+| `google` (default) | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | Zero ChatGPT code or permissions |
+| `chatgpt` | ChatGPT Web | `chatgpt.com/*` | Zero Google adapter code or permissions |
+| `all` | Gemini + AI Studio + ChatGPT | All 3 origins | Full dedicated TypeScript adapters |
 
-在 `chrome://extensions/` 加载对应 `chrome-mv3` 目录，并用 `gcb-setup` 绑定 32 位扩展 ID 即可使用。
+</details>
 
-更多文档：[文档导航](./docs/README.md) · [GCB Dock 协同指南](./docs/DOCK_GUIDE.md) · [Windows 安装指南](./docs/INSTALL_WINDOWS.md) · [架构决策（ADR）](./docs/ADR.md) · [技术规范基线（SPEC）](./docs/SPEC.md)
+---
+
+## Documentation & Contributing
+
+* **Docs Hub**: [`docs/README.md`](./docs/README.md) · **[简体中文 README](./README.zh-CN.md)**
+* **Guides**: [GCB Dock Guide](./docs/DOCK_GUIDE.md) · [Recipes](./docs/recipes/README.md) · [Windows Setup](./docs/INSTALL_WINDOWS.md) · [20s Demo Script](./docs/DEMO_SCRIPT.md)
+* **Architecture**: [ADRs (ADR-01 – ADR-13)](./docs/ADR.md) · [Baseline Spec](./docs/SPEC.md) · [V12 Roadmap](./docs/plans/V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md)
+* **Upstream DOM Breakage?** See our 10-minute **[Adapter Contributing Guide](./docs/ADAPTER_CONTRIBUTING.md)** or file a **[Selector Broken Report](https://github.com/winse/gemini-coding-bridge/issues/new?template=selector-broken.yml)**.

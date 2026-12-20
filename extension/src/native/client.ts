@@ -52,6 +52,22 @@ export interface OutputFilterSnapshot {
   rtk: RtkStatusInfo;
 }
 
+export interface SelectorAnchorOverrideRule {
+  primary?: string[];
+  fallback?: string[];
+  semantic?: string[];
+  mode?: 'prepend' | 'replace';
+}
+
+export interface SelectorOverridesSnapshot {
+  path: string;
+  exists: boolean;
+  valid: boolean;
+  error?: string | null;
+  updatedAtMs: number;
+  overrides: Record<string, Record<string, SelectorAnchorOverrideRule>>;
+}
+
 export interface HostHelloInfo {
   hostName: string;
   hostVersion: string;
@@ -61,6 +77,7 @@ export interface HostHelloInfo {
   maxFrameBytes: number;
   privilegeNotice: string;
   outputFilter?: OutputFilterSnapshot;
+  selectorOverrides?: SelectorOverridesSnapshot;
   capabilities: string[];
 }
 
@@ -441,7 +458,13 @@ export interface ToolClient {
     taskId: string;
     convId?: string;
     tabId?: number;
-    stage: 'queued' | 'booting_tab' | 'thinking' | 'running_tools' | 'writing_result';
+    stage:
+      | 'queued'
+      | 'booting_tab'
+      | 'thinking'
+      | 'running_tools'
+      | 'writing_result'
+      | 'paused_needs_human';
     round?: number;
     thinkingSummary?: string;
     toolCallsCount?: number;
@@ -450,11 +473,15 @@ export interface ToolClient {
   dockTaskFinish?(params: {
     taskId: string;
     convId?: string;
-    status: 'completed' | 'failed' | 'cancelled' | 'timeout';
+    status: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'paused_needs_human';
     finalReply?: string;
     error?: string;
+    blockKind?: string;
+    tabId?: number;
+    platform?: string;
     pool?: Array<Record<string, unknown>>;
   }): Promise<void>;
+  getSelectorOverrides?(): Promise<SelectorOverridesSnapshot>;
 }
 
 export class NativeHostClient implements ToolClient {
@@ -566,7 +593,13 @@ export class NativeHostClient implements ToolClient {
     taskId: string;
     convId?: string;
     tabId?: number;
-    stage: 'queued' | 'booting_tab' | 'thinking' | 'running_tools' | 'writing_result';
+    stage:
+      | 'queued'
+      | 'booting_tab'
+      | 'thinking'
+      | 'running_tools'
+      | 'writing_result'
+      | 'paused_needs_human';
     round?: number;
     thinkingSummary?: string;
     toolCallsCount?: number;
@@ -578,12 +611,23 @@ export class NativeHostClient implements ToolClient {
   async dockTaskFinish(params: {
     taskId: string;
     convId?: string;
-    status: 'completed' | 'failed' | 'cancelled' | 'timeout';
+    status: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'paused_needs_human';
     finalReply?: string;
     error?: string;
+    blockKind?: string;
+    tabId?: number;
+    platform?: string;
     pool?: Array<Record<string, unknown>>;
   }): Promise<void> {
     await this.transport.request('dock.task.finish', params, 15_000);
+  }
+
+  async getSelectorOverrides(): Promise<SelectorOverridesSnapshot> {
+    return (await this.requestReadOnly(
+      'selectors.get_overrides',
+      {},
+      10_000,
+    )) as unknown as SelectorOverridesSnapshot;
   }
 
   async hello(): Promise<HostHelloInfo> {

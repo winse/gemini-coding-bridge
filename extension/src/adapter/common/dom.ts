@@ -9,13 +9,167 @@ export const PLATFORM_BLOCK_KEYWORDS = [
   'unusual traffic',
   'captcha',
   'recaptcha',
+  'turnstile',
+  'hcaptcha',
   'verify you are human',
+  'human verification',
+  'security check',
+  'too many requests',
+  'usage cap',
   '额度已用完',
   '达到上限',
   '验证码',
+  '人机验证',
+  '安全验证',
   '异常流量',
   '无法处理你的请求',
 ] as const;
+
+const CAPTCHA_DOM_SELECTOR = [
+  'iframe[src*="recaptcha" i]',
+  'iframe[src*="challenges.cloudflare.com" i]',
+  'iframe[src*="turnstile" i]',
+  'iframe[src*="hcaptcha" i]',
+  'iframe[src*="arkoselabs" i]',
+  'iframe[src*="funcaptcha" i]',
+  '#cf-challenge-running',
+  '#challenge-running',
+  '#challenge-stage',
+  '.cf-turnstile',
+  '[data-testid*="captcha" i]',
+  '[data-gcb-role="captcha-challenge"]',
+].join(', ');
+
+const CAPTCHA_TEXT_RE =
+  /\b(?:captcha|recaptcha|hcaptcha|turnstile|verify\s+you\s+are\s+human|human\s+verification|checking\s+your\s+browser|just\s+a\s+moment|unusual\s+traffic|security\s+check|are\s+you\s+a\s+robot|confirm\s+you(?:'re|\s+are)\s+human)\b|人机(?:身份)?验证|安全验证|验证码|异常流量/i;
+
+const AUTH_EXPIRED_URL_RE =
+  /(?:accounts\.google\.com\/(?:v3\/signin|ServiceLogin|InteractiveLogin)|\/auth\/(?:login|signin|error)\b|\/login(?:\?|$))/i;
+
+const AUTH_EXPIRED_TEXT_RE =
+  /\b(?:session\s+(?:has\s+)?expired|your\s+session\s+timed\s+out|please\s+(?:log|sign)\s+in\s+again|(?:log|sign)\s+in\s+to\s+continue|authentication\s+required|unauthorized\s+session|logged\s+out)\b|登录已过期|会话已过期|请重新登录|登录后继续|登录状态已失效/i;
+
+const RATE_LIMIT_TEXT_RE =
+  /\b(?:rate\s+limit|quota\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|too\s+many\s+requests|usage\s+cap|reached\s+your\s+(?:rate\s+)?limit|hit\s+(?:the\s+|your\s+)?(?:[a-z0-9._+-]+\s+){0,4}limit)\b|额度已用完|配额已用尽|达到(?:速率|频率|配额|使用|消息)?上限|请求过于频繁/i;
+
+export interface PlatformHumanInterventionResult {
+  blocked: boolean;
+  kind: 'captcha' | 'auth_expired' | 'rate_limit' | 'platform_blocked' | null;
+  reason: string | null;
+}
+
+/**
+ * V12 P2.3: Classifies human-intervention conditions (Captcha / Cloudflare Turnstile,
+ * login/session expiration, and rate-limit / quota banners) without scanning chat transcript prose
+ * so user/assistant code discussions never trigger false positives.
+ */
+export function detectPlatformHumanIntervention(
+  doc: Document,
+  locationHref: string,
+  opts: { existingError?: string | null; existingBlocked?: boolean; composerReady?: boolean } = {},
+): PlatformHumanInterventionResult {
+  // 1. Explicit Captcha / Turnstile challenge widgets or Cloudflare interstitial title
+  const captchaNode = Array.from(doc.querySelectorAll<Element>(CAPTCHA_DOM_SELECTOR)).find(
+    (el) => !isInsideGcbUi(el) && isElementVisible(el),
+  );
+  if (captchaNode) {
+    const snippet = (captchaNode.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 140);
+    return {
+      blocked: true,
+      kind: 'captcha',
+      reason: snippet || '检测到人机验证（Captcha / Cloudflare Challenge），请在网页完成验证后继续。',
+    };
+  }
+  const titleText = (doc.title ?? '').trim();
+  if (/^(?:just a moment|attention required|verify you are human)/i.test(titleText)) {
+    return {
+      blocked: true,
+      kind: 'captcha',
+      reason: `网页进入人机安全验证页 (${titleText})，请完成验证后继续。`,
+    };
+  }
+
+  // 2. Auth / Login redirect URLs
+  if (locationHref && AUTH_EXPIRED_URL_RE.test(locationHref)) {
+    return {
+      blocked: true,
+      kind: 'auth_expired',
+      reason: '检测到网页已跳转至登录页面，登录状态已过期，请重新登录后继续。',
+    };
+  }
+
+  // 3. Explicit auth-expired markers or visible login button when composer is absent
+  const authMarker = Array.from(
+    doc.querySelectorAll<Element>('[data-gcb-role="auth-expired"]'),
+  ).find((el) => !isInsideGcbUi(el) && isElementVisible(el));
+  if (authMarker) {
+    const snippet = (authMarker.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    return {
+      blocked: true,
+      kind: 'auth_expired',
+      reason: snippet || '登录状态已过期，请重新登录后继续。',
+    };
+  }
+
+  if (opts.composerReady === false) {
+    const loginBtn = Array.from(
+      doc.querySelectorAll<Element>(
+        'button[data-testid="login-button"], a[href*="accounts.google.com/ServiceLogin"], a[href*="/auth/login"]',
+      ),
+    ).find((el) => !isInsideGcbUi(el) && isElementVisible(el));
+    if (loginBtn) {
+      return {
+        blocked: true,
+        kind: 'auth_expired',
+        reason: '未检测到输入框且页面显示登录入口，请先在浏览器标签页重新登录账号。',
+      };
+    }
+  }
+
+  // 4. Inspect active modals / alerts (outside GCB UI) for Captcha or Auth Expired prompts
+  const modalCandidates = Array.from(
+    doc.querySelectorAll<Element>(
+      '[role="alertdialog"], [role="dialog"], mat-dialog-container, dialog[open], [role="alert"]',
+    ),
+  ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
+  for (const modal of modalCandidates) {
+    const text = (modal.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (!text || text.length > 1200) continue;
+    if (CAPTCHA_TEXT_RE.test(text)) {
+      return { blocked: true, kind: 'captcha', reason: text.slice(0, 180) };
+    }
+    if (AUTH_EXPIRED_TEXT_RE.test(text)) {
+      return { blocked: true, kind: 'auth_expired', reason: text.slice(0, 180) };
+    }
+  }
+
+  // 5. Classify existing platform alert / inline error banner
+  const err = (opts.existingError ?? '').trim();
+  if (err) {
+    if (CAPTCHA_TEXT_RE.test(err)) {
+      return { blocked: true, kind: 'captcha', reason: err };
+    }
+    if (AUTH_EXPIRED_TEXT_RE.test(err)) {
+      return { blocked: true, kind: 'auth_expired', reason: err };
+    }
+    if (RATE_LIMIT_TEXT_RE.test(err)) {
+      return { blocked: true, kind: 'rate_limit', reason: err };
+    }
+    if (opts.existingBlocked) {
+      return { blocked: true, kind: 'platform_blocked', reason: err };
+    }
+  }
+
+  if (opts.existingBlocked) {
+    return {
+      blocked: true,
+      kind: 'platform_blocked',
+      reason: '检测到平台限制或异常横幅，需要人工查看。',
+    };
+  }
+
+  return { blocked: false, kind: null, reason: null };
+}
 
 export function isInsideGcbUi(el: Element | null): boolean {
   return Boolean(el && el.closest(GCB_UI_ROOT_SELECTOR));

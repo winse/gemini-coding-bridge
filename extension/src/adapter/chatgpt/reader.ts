@@ -14,6 +14,7 @@ import {
   stripTurnMetadataTimestampLines,
 } from '../common/display';
 import {
+  detectPlatformHumanIntervention,
   isButtonInteractable,
   isElementVisible,
   isHiddenWithinTurn,
@@ -2048,6 +2049,18 @@ export function readChatGptSnapshot(
       ? Math.max(measuredThoughtsLength, thinkingStatus.length)
       : measuredThoughtsLength;
 
+  const intervention = detectPlatformHumanIntervention(doc, locationHref, {
+    existingError: error,
+    existingBlocked: platformBlocked,
+    composerReady,
+  });
+  if (intervention.blocked) {
+    platformBlocked = true;
+    if (!error && intervention.reason) {
+      error = intervention.reason;
+    }
+  }
+
   return {
     route,
     conversationKey,
@@ -2069,6 +2082,7 @@ export function readChatGptSnapshot(
     lastUserText,
     error,
     platformBlocked,
+    ...(intervention.kind ? { platformBlockKind: intervention.kind } : {}),
     documentId,
     lastTurnRole,
   };
