@@ -1,6 +1,6 @@
 # V12 采纳增长、抗改版韧性与跨平台分发优化计划（Adoption, Resilience & Distribution Plan）
 
-* **状态**：已立项并启动分阶段实施（基于 `v0.2.7` / `79912c7` 基线制定）
+* **状态**：Phase A 已完成并提交 PR；Phase B（Rust + Extension 核心代码改造）待本地编译测试闭环实施（基于 `v0.2.7` / `79912c7` 基线制定）
 * **日期**：2026-12-20
 * **落库路径**：`docs/plans/V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md`
 * **关联基线**：`ADR-01` ~ `ADR-13`、`DOCK_GUIDE.md`、`V11_PLATFORM_PLUGIN_ARCHITECTURE_PLAN.md`
@@ -37,43 +37,42 @@
 
 ### P0｜冷启动零摩擦安装与跨平台分发
 
-#### P0.1 跨平台一行安装脚本（可独立先行落地）
+#### P0.1 跨平台一行安装脚本（Phase A 已落地）
 * **交付物**：`scripts/install.sh`（macOS ARM64 / Linux x64）、`scripts/install.ps1`（Windows x64）
 * **行为规范**：
   * 通过 GitHub Releases API 获取最新（或 `--version` 指定）Release 元数据，自动匹配平台产物（`gemini-coding-bridge-host-v<ver>-{linux-x64,macos-arm64}.tar.gz` / `windows-x64.zip`）。
   * 同步拉取 `SHA256SUMS.txt` 执行强制哈希校验，校验不通过立即中止。
   * Unix 安装 `gcb-host` 与 `gcb-setup` 至 `~/.local/bin`（或 `$GCB_INSTALL_DIR`）；Windows 解压至 `%LOCALAPPDATA%\GeminiCodingBridge` 并安全追加至用户 `PATH`。
-  * 安装完成后自动提示（或按参数执行）`gcb-host register`、`gcb-host doctor` 与 `gcb-setup install-agent`。
+  * 安装完成后支持直接透传 `--extension-id` 与 `--agent` 执行注册、诊断与 IDE 接入。
 
-#### P0.2 固定三风味扩展 ID，消除“手抄 32 位 ID”（Rust + Extension 代码改造）
+#### P0.2 固定三风味扩展 ID，消除“手抄 32 位 ID”（Phase B：Rust + Extension 代码改造）
 * **涉及文件**：`extension/wxt.config.ts`、`extension/src/platform/build-config.ts`、`host/src/setup.rs`、`tests/e2e/setup.spec.ts`
 * **改造方案**：
   * 为 `google`、`chatgpt`、`all` 三种编译风味分别生成固定 RSA 公钥并注入对应 `manifest.key`（仅非商店打包或与商店发布公钥对齐），使解压加载后的扩展 ID 跨机器保持恒定。
   * 在 `host/src/setup.rs` 生成 Native Messaging Manifest 时，默认将 3 个内置固定扩展 ID（及后续 Chrome Web Store 正式 ID）写入 `allowed_origins`；保留 `--extension-id` 用于覆盖/追加自定义 ID。
   * 保持与旧版 `tests/e2e/setup.spec.ts` 兼容并补充零输入自动绑定回归单测。
 
-#### P0.3 统一诊断与 Homebrew / 商店分发
+#### P0.3 统一诊断与 Homebrew / 商店分发（Phase B）
 * 统一并增强现有 `gcb-host doctor` 与 `gcb-setup doctor-agent`，增加 `--fix` 自动修复失效注册表/Manifest 路径、检测本机已安装 IDE（Cursor / Claude Code / Codex / Antigravity）并支持交互式批量接入。
 * 在 `.github/workflows/release.yml` 补充 Homebrew Formula 自动更新，并提交最小权限 `google` 风味包至 Chrome Web Store。
 
 ---
 
-### P1｜双语门面重塑与 `gcb-dock` 实战配方（可独立先行落地）
+### P1｜双语门面重塑与 `gcb-dock` 实战配方（Phase A 已落地）
 
 1. **英文优先根 `README.md` + `README.zh-CN.md` 完整中文镜像**：
-   * 顶部提供清晰的 `English | 简体中文` 导航徽章。
-   * 首屏聚焦一句话价值主张：**把现有 Gemini / Google AI Studio / ChatGPT 网页订阅，变成 Cursor / Claude Code / Codex / Antigravity 的零 API 成本后台多模型工作节点与三栏本地编码工作台**。
-   * 两步极速安装 + 对比表格前置；源码编译细节、三风味权限表与 ADR 索引通过 `<details>` 折叠保持首屏清爽。
+   * 顶部提供清晰的 `English | 简体中文` 导航互链。
+   * 首屏聚焦 `gcb-dock` 反向算力网关与跨平台三栏工作台差异化定位，两步极速安装前置，源码编译与三风味权限表收入折叠区。
 2. **开箱即用实战配方（`docs/recipes/`）**：
    * `heterogeneous-code-review.md`：主力 IDE 改完代码后，派发异构模型（ChatGPT / AI Studio）做独立盲审（Second Opinion）。
    * `full-repo-architecture-audit.md`：借助 AI Studio 大上下文窗口进行只读全仓架构与安全边界审计。
    * `worktree-parallel-tests.md`：开启 `use_worktree: true`，在不打断主工作树开发的前提下后台并行补测并验证通过。
 3. **20 秒核心场景演示分镜（`docs/DEMO_SCRIPT.md`）**：
-   * 标准化录制剧本，覆盖“IDE 发起异构审查 -> 后台浏览器自动执行 -> 返回高置信度问题 -> 工作台 Diff / `/undo` 兜底”全链路，用于 GitHub README、V2EX、Show HN 与技术文章发布。
+   * 标准化录制剧本，覆盖“IDE 发起异构审查 -> 后台浏览器自动执行 -> 返回高置信度问题 -> 工作台 Diff / `/undo` 兜底”全链路。
 
 ---
 
-### P2｜风控护栏与小号隔离一等公民化（Rust + Extension 代码改造）
+### P2｜风控护栏与小号隔离一等公民化（Phase B：Rust + Extension 代码改造）
 
 1. **`gcb-dock` 默认安全限流保护**：
    * 在 `host/src/policy.rs` 与 `host/src/dock/` 增加默认保护参数：`max_concurrent_per_platform = 1`（用户可显式调高）、同平台连续派发随机抖动冷却（`dispatch_cooldown_ms`）与每小时派发频次软告警，避免外部 Agent 死循环高频触发网页端风控。
@@ -86,11 +85,11 @@
 
 ### P3｜DOM 抗改版韧性与社区 10 分钟热修
 
-#### P3.1 社区抢修指南与结构化 Issue 模板（可独立先行落地）
-* 新增 `docs/ADAPTER_CONTRIBUTING.md`：说明 `extension/src/adapter/{gemini,aistudio,chatgpt}/selectors.ts` 的职责边界、如何在 10 分钟内定位失效锚点、运行 `npm run typecheck && npm test` 与验证三风味 Tree-Shaking。
-* 新增 `.github/ISSUE_TEMPLATE/selector-broken.yml`：引导用户按平台、扩展风味、版本号、失效动作（输入框/发送/模型切换/流式结束）提交脱敏 DOM 结构，严禁粘贴私有对话正文。
+#### P3.1 社区抢修指南与结构化 Issue 模板（Phase A 已落地）
+* `docs/ADAPTER_CONTRIBUTING.md`：说明 `extension/src/adapter/{gemini,aistudio,chatgpt}/selectors.ts` 的职责边界、如何在 10 分钟内定位失效锚点、运行 `npm run typecheck && npm test` 与验证三风味 Tree-Shaking。
+* `.github/ISSUE_TEMPLATE/selector-broken.yml`：引导用户按平台、扩展风味、版本号、失效动作提交脱敏 DOM 结构，严禁粘贴私有对话正文。
 
-#### P3.2 选择器降级链与 `~/.gcb/selector-overrides.json` 热覆写（Rust + Extension 代码改造）
+#### P3.2 选择器降级链与 `~/.gcb/selector-overrides.json` 热覆写（Phase B：Rust + Extension 代码改造）
 * 将各平台关键 DOM 锚点统一建模为 `Primary -> Fallback -> Semantic/ARIA` 降级链，并在页面初始化后运行轻量级健康探针；退化或失效时在工作台顶部提示精确的失败锚点名称，提供“复制脱敏 DOM 诊断摘要”按钮。
 * `gcb-host` 启动与握手时读取本地 `~/.gcb/selector-overrides.json` 下发至扩展合并覆盖，允许用户在等待新版发布期间用 10 行 JSON 在 30 秒内完成临时自救。
 
@@ -108,11 +107,11 @@
 ## 05｜实施跟踪清单
 
 - [x] **Plan**：提交 `V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md` 并更新 `docs/README.md` 索引
-- [ ] **Phase A（分发脚本、双语门面、实战配方与社区自救文档 — 可直接落地）**：
-  - [ ] `scripts/install.sh` 与 `scripts/install.ps1`（SHA-256 校验 + 自动落盘 + 引导注册）
-  - [ ] 英文优先 `README.md` + 完整中文 `README.zh-CN.md`
-  - [ ] `docs/recipes/` 3 套高频 `gcb-dock` 实战配方 + `docs/DEMO_SCRIPT.md`
-  - [ ] `docs/ADAPTER_CONTRIBUTING.md` + `.github/ISSUE_TEMPLATE/selector-broken.yml`
+- [x] **Phase A（分发脚本、双语门面、实战配方与社区自救文档）**：
+  - [x] `scripts/install.sh` 与 `scripts/install.ps1`（SHA-256 校验 + 自动落盘 + 引导注册）
+  - [x] 英文优先 `README.md` + 完整中文 `README.zh-CN.md`
+  - [x] `docs/recipes/` 3 套高频 `gcb-dock` 实战配方 + `docs/DEMO_SCRIPT.md`
+  - [x] `docs/ADAPTER_CONTRIBUTING.md` + `.github/ISSUE_TEMPLATE/selector-broken.yml`
 - [ ] **Phase B（Rust Host & Extension 核心代码迭代 — 需本地 `cargo test` + `npm test` 实测闭环）**：
   - [ ] P0.2 三风味固定 `manifest.key` 与 `host/src/setup.rs` 免手填 ID 自动注册
   - [ ] P0.3 `gcb-host doctor --fix` 与 IDE 自动探测批量接入
