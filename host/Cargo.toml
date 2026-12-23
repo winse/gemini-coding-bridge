@@ -1,6 +1,6 @@
 [package]
 name = "gcb-host"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 description = "Gemini Coding Bridge native messaging host"
 license = "MIT"
