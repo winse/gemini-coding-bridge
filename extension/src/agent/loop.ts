@@ -1615,6 +1615,7 @@ export class AgentRuntime {
     const wasActive = isActiveAgentState(cp.state);
     let stoppedGeneration = false;
     if (wasActive) {
+      this.runEpoch += 1;
       this.clearAiTimer();
       this.pauseRequested = true;
       this.activeToolBatch = false;
@@ -1780,6 +1781,36 @@ export class AgentRuntime {
       return clean.length > 0;
     };
 
+    const knownSessionIds = new Set<string>([
+      cp.sessionId,
+      ...(cp.mergedSessionIds ?? []),
+    ]);
+    const extractGcbIdentityFromRaw = (
+      raw: string | undefined | null,
+    ): { sessionId: string; requestId: string; round: number } | null => {
+      if (!raw) return null;
+      const normalized = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ');
+      const markerMatch = normalized.match(
+        /session\s*=\s*"([^"]+)"[\s|,;、]+request\s*=\s*"([^"]+)"[\s|,;、]+(?:整数\s*)?round\s*=\s*(\d+)/,
+      );
+      if (markerMatch) {
+        const r = Number(markerMatch[3]);
+        if (Number.isInteger(r) && r >= 1) {
+          return { sessionId: markerMatch[1]!, requestId: markerMatch[2]!, round: r };
+        }
+      }
+      const jsonMatch = normalized.match(
+        /"session"\s*:\s*"([^"]+)"\s*,\s*"request"\s*:\s*"([^"]+)"\s*,\s*"round"\s*:\s*(\d+)/,
+      );
+      if (jsonMatch) {
+        const r = Number(jsonMatch[3]);
+        if (Number.isInteger(r) && r >= 1) {
+          return { sessionId: jsonMatch[1]!, requestId: jsonMatch[2]!, round: r };
+        }
+      }
+      return null;
+    };
+
     const domTurns = transcript?.turns ?? [];
     const domRealUserTurns = domTurns.filter(isRealDomUserTurn);
     let lastDomAssistantIdx = -1;
@@ -1789,18 +1820,35 @@ export class AgentRuntime {
         break;
       }
     }
-    const domTailRealUserCount = domTurns
+    const domTailAfterLastDomAssistantCount = domTurns
       .slice(lastDomAssistantIdx + 1)
       .filter(isRealDomUserTurn).length;
 
-    const targetMatchedInDomByKey = Boolean(
-      targetMsg.domMessageKey &&
-        domRealUserTurns.some((t) => t.messageKey === targetMsg.domMessageKey),
+    const targetOriginRound =
+      Number.isFinite(targetMsg.originRound) && (targetMsg.originRound ?? 0) >= 1
+        ? targetMsg.originRound!
+        : Number.isFinite(targetMsg.round) && targetMsg.round >= 1
+          ? targetMsg.round
+          : null;
+
+    const targetMatchedInDom = Boolean(
+      (targetMsg.domMessageKey &&
+        domRealUserTurns.some((t) => t.messageKey === targetMsg.domMessageKey)) ||
+        (targetOriginRound !== null &&
+          domRealUserTurns.some((t) => {
+            const id = extractGcbIdentityFromRaw(t.rawText);
+            return Boolean(id && knownSessionIds.has(id.sessionId) && id.round === targetOriginRound);
+          })),
     );
 
-    const hasZeroSentUserTurns =
-      snap.userTurnCount === 0 ||
-      (transcript !== null && domTurns.length > 0 && domRealUserTurns.length === 0);
+    // A conversation only has zero sent user turns when NEITHER the page DOM (including virtualized
+    // internal tool-result turns / assistant turns) NOR the checkpoint holds any prior sent turns.
+    // Never treat a long virtualized chat whose visible DOM window only contains internal GCB
+    // tool-result envelopes (`domTurns.length > 0 && domRealUserTurns.length === 0`) as empty!
+    const hasAnyDomTurn =
+      snap.userTurnCount > 0 || snap.assistantTurnCount > 0 || domTurns.length > 0;
+    const hasAnyAssistantInCheckpoint = messages.some((m) => m.role === 'assistant');
+    const hasZeroSentUserTurns = !hasAnyDomTurn && !hasAnyAssistantInCheckpoint;
 
     let lastAssistantMsgIdx = -1;
     for (let i = targetMsgIdx - 1; i >= 0; i -= 1) {
@@ -1812,16 +1860,67 @@ export class AgentRuntime {
     const tailUserMsgIndices = realUserMsgIndices.filter((idx) => idx > lastAssistantMsgIdx);
     const tailOffset = tailUserMsgIndices.indexOf(targetMsgIdx);
 
+    // Anchor tail counting to the last checkpoint-recorded assistant in DOM so a partial
+    // streaming assistant left behind by `stopGeneration()` doesn't misclassify a sent turn as unsent.
+    let domTailRealUserCountForTarget = domTailAfterLastDomAssistantCount;
+    if (!hasAssistantAfterTarget && transcript !== null) {
+      if (lastAssistantMsgIdx === -1) {
+        domTailRealUserCountForTarget = domRealUserTurns.length;
+      } else {
+        const lastCpAssistant = messages[lastAssistantMsgIdx]!;
+        const candidateKeys = new Set<string>(
+          [lastCpAssistant.domMessageKey, cp.waitBaselineKey].filter(
+            (k): k is string => Boolean(k),
+          ),
+        );
+        const lastCpAssistantRound =
+          Number.isFinite(lastCpAssistant.originRound) && (lastCpAssistant.originRound ?? 0) >= 1
+            ? lastCpAssistant.originRound!
+            : Number.isFinite(lastCpAssistant.round) && lastCpAssistant.round >= 1
+              ? lastCpAssistant.round
+              : null;
+        let matchedCpAssistantDomIdx = -1;
+        for (let i = domTurns.length - 1; i >= 0; i -= 1) {
+          const t = domTurns[i]!;
+          if (t.role !== 'assistant') continue;
+          if (t.messageKey && candidateKeys.has(t.messageKey)) {
+            matchedCpAssistantDomIdx = i;
+            break;
+          }
+          if (lastCpAssistantRound !== null) {
+            const blocks = t.gcbCodeBlocks && t.gcbCodeBlocks.length > 0 ? t.gcbCodeBlocks : [t.rawText];
+            if (
+              blocks.some((blk) => {
+                const id = extractGcbIdentityFromRaw(blk);
+                return Boolean(
+                  id && knownSessionIds.has(id.sessionId) && id.round === lastCpAssistantRound,
+                );
+              })
+            ) {
+              matchedCpAssistantDomIdx = i;
+              break;
+            }
+          }
+        }
+        if (matchedCpAssistantDomIdx !== -1) {
+          domTailRealUserCountForTarget = domTurns
+            .slice(matchedCpAssistantDomIdx + 1)
+            .filter(isRealDomUserTurn).length;
+        }
+      }
+    }
+
     let isUnsent = false;
     let unsentCollapseStartIdx = targetMsgIdx;
     if (hasZeroSentUserTurns) {
       isUnsent = true;
       unsentCollapseStartIdx = 0;
-    } else if (!hasAssistantAfterTarget && !targetMatchedInDomByKey) {
+    } else if (!hasAssistantAfterTarget && !targetMatchedInDom) {
       if (transcript !== null) {
-        if (tailOffset >= domTailRealUserCount) {
+        if (tailOffset >= domTailRealUserCountForTarget) {
           isUnsent = true;
-          unsentCollapseStartIdx = tailUserMsgIndices[domTailRealUserCount] ?? targetMsgIdx;
+          unsentCollapseStartIdx =
+            tailUserMsgIndices[domTailRealUserCountForTarget] ?? targetMsgIdx;
         }
       } else if (
         Boolean(cp.pendingOutboundText) ||
@@ -1832,6 +1931,25 @@ export class AgentRuntime {
         unsentCollapseStartIdx = targetMsgIdx;
       }
     }
+
+    const domMaxGcbRound = hasZeroSentUserTurns
+      ? 0
+      : domTurns.reduce((maxR, t) => {
+          const sources =
+            t.role === 'user'
+              ? [t.rawText]
+              : t.gcbCodeBlocks && t.gcbCodeBlocks.length > 0
+                ? t.gcbCodeBlocks
+                : [t.rawText];
+          let nextMax = maxR;
+          for (const src of sources) {
+            const id = extractGcbIdentityFromRaw(src);
+            if (id && knownSessionIds.has(id.sessionId) && id.round > nextMax) {
+              nextMax = id.round;
+            }
+          }
+          return nextMax;
+        }, 0);
 
     const preservedSteeringParts = targetMsg.parts.filter(
       (p): p is { kind: 'steering'; text: string } => p.kind === 'steering',
@@ -1869,10 +1987,13 @@ export class AgentRuntime {
 
       const keptPrefix = hasZeroSentUserTurns ? [] : messages.slice(0, unsentCollapseStartIdx);
       const prevMaxRound = keptPrefix.reduce(
-        (acc, m) => (Number.isFinite(m.round) && m.round > acc ? m.round : acc),
+        (acc, m) => (m.role !== 'system' && Number.isFinite(m.round) && m.round > acc ? m.round : acc),
         0,
       );
-      const targetRound = hasZeroSentUserTurns ? 1 : Math.max(1, prevMaxRound + 1);
+      const effectivePrevRound = hasZeroSentUserTurns
+        ? 0
+        : Math.max(prevMaxRound, domMaxGcbRound);
+      const targetRound = hasZeroSentUserTurns ? 1 : Math.max(1, effectivePrevRound + 1);
       const targetReq = `r${targetRound}`;
       this.normalizeCheckpointRoundLimit(cp, targetRound);
 
@@ -2022,15 +2143,28 @@ export class AgentRuntime {
       const globalTailUserCount = realUserMsgIndices.filter(
         (idx) => idx > globalLastAssistantIdx,
       ).length;
-      const unsentTailCount = Math.max(0, globalTailUserCount - domTailRealUserCount);
+      const unsentTailCount = Math.max(
+        0,
+        globalTailUserCount - domTailAfterLastDomAssistantCount,
+      );
       const totalSentUserMsgs = Math.max(1, realUserMsgIndices.length - unsentTailCount);
       if (domRealUserTurns.length < totalSentUserMsgs) {
-        domUserTurnIndex = Math.max(
-          0,
-          domRealUserTurns.length - (totalSentUserMsgs - targetUserPos),
-        );
+        // Keep negative shifted indices negative so scrolled-out earlier turns never silently
+        // clamp to index 0 and overwrite an unrelated visible turn.
+        domUserTurnIndex = domRealUserTurns.length - (totalSentUserMsgs - targetUserPos);
       }
     }
+
+    const keptPrefix = messages.slice(0, targetMsgIdx);
+    const prevPrefixMaxRound = keptPrefix.reduce(
+      (acc, m) => (m.role !== 'system' && Number.isFinite(m.round) && m.round > acc ? m.round : acc),
+      0,
+    );
+    const minExpectedRound = prevPrefixMaxRound + 1;
+    const preferredTargetRound = Math.max(
+      minExpectedRound,
+      Number.isFinite(targetMsg.round) && targetMsg.round >= 1 ? targetMsg.round : 1,
+    );
 
     const editResult = await this.adapter.editUserTurn({
       originalText: rawOriginalText,
@@ -2038,6 +2172,10 @@ export class AgentRuntime {
       userTurnIndex: domUserTurnIndex,
       domMessageKey: targetMsg.domMessageKey ?? input.domMessageKey,
       targetSessionId: cp.sessionId,
+      targetRound: preferredTargetRound,
+      targetRequestId: `r${preferredTargetRound}`,
+      expectedGcbSessionId: targetMsg.originSessionId ?? cp.sessionId,
+      ...(targetOriginRound !== null ? { expectedGcbRound: targetOriginRound } : {}),
       ...(input.desiredModel ? { desiredModel: input.desiredModel } : {}),
       ...(input.modelChanged ? { modelChanged: true } : {}),
       ...(input.images ? { images: input.images } : {}),
@@ -2093,20 +2231,14 @@ export class AgentRuntime {
     this.needsHostRebind = false;
     this.boundFolderSessions.clear();
 
-    const keptPrefix = messages.slice(0, targetMsgIdx);
-    const prevAssistantMaxRound = keptPrefix.reduce(
-      (acc, m) => (m.role === 'assistant' && Number.isFinite(m.round) && m.round > acc ? m.round : acc),
-      0,
-    );
-    const derivedRound =
-      editResult.gcbIdentity?.round ??
-      (Number.isFinite(targetMsg.originRound) && (targetMsg.originRound ?? 0) >= 1
-        ? targetMsg.originRound!
-        : Number.isFinite(targetMsg.round) && targetMsg.round >= 1
-          ? targetMsg.round
-          : prevAssistantMaxRound + 1);
-    const targetRound = Math.max(1, derivedRound);
-    const targetReq = editResult.gcbIdentity?.requestId ?? `r${targetRound}`;
+    const targetRound =
+      editResult.gcbIdentity && editResult.gcbIdentity.round >= minExpectedRound
+        ? editResult.gcbIdentity.round
+        : preferredTargetRound;
+    const targetReq =
+      editResult.gcbIdentity && editResult.gcbIdentity.round >= minExpectedRound
+        ? editResult.gcbIdentity.requestId
+        : `r${targetRound}`;
     this.normalizeCheckpointRoundLimit(cp, targetRound);
 
     const editedMsg: ChatMessage = {

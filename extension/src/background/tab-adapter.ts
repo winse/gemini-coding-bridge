@@ -775,6 +775,14 @@ export class TabMessagingAdapter implements PlatformAdapter {
       userTurnIndex: params.userTurnIndex,
       ...(params.domMessageKey ? { domMessageKey: params.domMessageKey } : {}),
       ...(params.targetSessionId ? { targetSessionId: params.targetSessionId } : {}),
+      ...(typeof params.targetRound === 'number' ? { targetRound: params.targetRound } : {}),
+      ...(params.targetRequestId ? { targetRequestId: params.targetRequestId } : {}),
+      ...(params.expectedGcbSessionId
+        ? { expectedGcbSessionId: params.expectedGcbSessionId }
+        : {}),
+      ...(typeof params.expectedGcbRound === 'number'
+        ? { expectedGcbRound: params.expectedGcbRound }
+        : {}),
       ...(hydratedMentionContext ? { hydratedMentionContext } : {}),
       ...(desiredModel ? { desiredModel } : {}),
       ...(params.modelChanged ? { modelChanged: true } : {}),

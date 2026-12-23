@@ -140,6 +140,14 @@ export interface EditUserTurnParams {
   userTurnIndex: number;
   domMessageKey?: string;
   targetSessionId?: string;
+  /** Minimum monotonic Workbench round for this edited turn (upgrades stale merged-session rounds in DOM). */
+  targetRound?: number;
+  /** Corresponding request ID (e.g. `r51`) when upgrading a stale merged-session round in DOM. */
+  targetRequestId?: string;
+  /** Original GCB session ID embedded in the target DOM turn before editing (may differ from `targetSessionId` in merged/forked sessions). */
+  expectedGcbSessionId?: string;
+  /** Original GCB round embedded in the target DOM turn before editing, used to disambiguate virtualized/repeated turns. */
+  expectedGcbRound?: number;
   /** V9: Freshly hydrated [GCB_MENTION_CONTEXT_START]...[GCB_MENTION_CONTEXT_END] block for edited @file mentions. */
   hydratedMentionContext?: string;
   desiredModel?: PersistedModelSelection;

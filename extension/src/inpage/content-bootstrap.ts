@@ -786,6 +786,16 @@ export function bootstrapPlatformContentScript(
                     typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
                   targetSessionId:
                     typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
+                  targetRound:
+                    typeof msg.targetRound === 'number' ? msg.targetRound : undefined,
+                  targetRequestId:
+                    typeof msg.targetRequestId === 'string' ? msg.targetRequestId : undefined,
+                  expectedGcbSessionId:
+                    typeof msg.expectedGcbSessionId === 'string'
+                      ? msg.expectedGcbSessionId
+                      : undefined,
+                  expectedGcbRound:
+                    typeof msg.expectedGcbRound === 'number' ? msg.expectedGcbRound : undefined,
                   hydratedMentionContext:
                     typeof msg.hydratedMentionContext === 'string'
                       ? msg.hydratedMentionContext

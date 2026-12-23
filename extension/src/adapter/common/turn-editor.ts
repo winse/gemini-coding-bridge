@@ -269,16 +269,61 @@ export function parseGcbPromptIdentity(text: string): ParsedGcbPromptIdentity | 
   return undefined;
 }
 
-export function rewriteGcbPromptSession(text: string, targetSessionId: string): string {
-  const trimmedTarget = targetSessionId.trim();
-  if (!trimmedTarget) return text;
+export function rewriteGcbPromptIdentity(
+  text: string,
+  options: { targetSessionId?: string; targetRound?: number; targetRequestId?: string },
+): string {
   const parsed = parseGcbPromptIdentity(text);
-  if (!parsed || parsed.sessionId === trimmedTarget) return text;
-  return text
-    .split(`session="${parsed.sessionId}"`)
-    .join(`session="${trimmedTarget}"`)
-    .split(`"session":"${parsed.sessionId}"`)
-    .join(`"session":"${trimmedTarget}"`);
+  if (!parsed) return text;
+  const nextSession = options.targetSessionId?.trim() || parsed.sessionId;
+  const shouldUpgradeRound =
+    typeof options.targetRound === 'number' &&
+    Number.isInteger(options.targetRound) &&
+    options.targetRound > parsed.round;
+  const nextRound = shouldUpgradeRound ? options.targetRound! : parsed.round;
+  const nextRequest = shouldUpgradeRound
+    ? options.targetRequestId?.trim() || `r${nextRound}`
+    : parsed.requestId;
+
+  if (
+    nextSession === parsed.sessionId &&
+    nextRound === parsed.round &&
+    nextRequest === parsed.requestId
+  ) {
+    return text;
+  }
+
+  let out = text;
+  if (nextSession !== parsed.sessionId) {
+    out = out
+      .split(`session="${parsed.sessionId}"`)
+      .join(`session="${nextSession}"`)
+      .split(`"session":"${parsed.sessionId}"`)
+      .join(`"session":"${nextSession}"`);
+  }
+  if (nextRequest !== parsed.requestId || nextRound !== parsed.round) {
+    const escapedSession = nextSession.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedOldReq = parsed.requestId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(
+      new RegExp(
+        `(session="${escapedSession}"[\\s|,;、]+request=")${escapedOldReq}("[\\s|,;、]+(?:整数\\s*)?round=)${parsed.round}\\b`,
+        'g',
+      ),
+      `$1${nextRequest}$2${nextRound}`,
+    );
+    out = out.replace(
+      new RegExp(
+        `("session"\\s*:\\s*"${escapedSession}"\\s*,\\s*"request"\\s*:\\s*")${escapedOldReq}("\\s*,\\s*"round"\\s*:\\s*)${parsed.round}\\b`,
+        'g',
+      ),
+      `$1${nextRequest}$2${nextRound}`,
+    );
+  }
+  return out;
+}
+
+export function rewriteGcbPromptSession(text: string, targetSessionId: string): string {
+  return rewriteGcbPromptIdentity(text, { targetSessionId });
 }
 
 /**
@@ -573,12 +618,26 @@ export function buildUpdatedPromptText(
   existingEditorText: string,
   _originalText: string,
   newText: string,
-  options?: { targetSessionId?: string; hydratedMentionContext?: string },
+  options?: {
+    targetSessionId?: string;
+    targetRound?: number;
+    targetRequestId?: string;
+    hydratedMentionContext?: string;
+  },
 ): string {
   const existing = stripExistingMentionContext(existingEditorText.replace(/\r\n/g, '\n'));
   const nextBody = stripExistingMentionContext(newText).trim();
   const mentionBlock = (options?.hydratedMentionContext ?? '').trim();
   const trimmedStart = existing.trimStart();
+
+  const applyIdentityRewrite = (text: string): string =>
+    options?.targetSessionId || typeof options?.targetRound === 'number'
+      ? rewriteGcbPromptIdentity(text, {
+          targetSessionId: options.targetSessionId,
+          targetRound: options.targetRound,
+          targetRequestId: options.targetRequestId,
+        })
+      : text;
 
   let updated = mentionBlock ? `${nextBody}\n\n${mentionBlock}` : nextBody;
 
@@ -606,9 +665,7 @@ export function buildUpdatedPromptText(
         ? `${beforeMarker}\n\n${mentionBlock}\n\n${bestMarker}`
         : `${beforeMarker}\n\n${bestMarker}`;
       updated = `${header}\n${nextBody}`;
-      return options?.targetSessionId
-        ? rewriteGcbPromptSession(updated, options.targetSessionId)
-        : updated;
+      return applyIdentityRewrite(updated);
     }
   }
 
@@ -638,15 +695,11 @@ export function buildUpdatedPromptText(
         const mid = mentionBlock ? `${nextBody}\n\n${mentionBlock}` : nextBody;
         updated = `${header}\n${mid}`;
       }
-      return options?.targetSessionId
-        ? rewriteGcbPromptSession(updated, options.targetSessionId)
-        : updated;
+      return applyIdentityRewrite(updated);
     }
   }
 
-  return options?.targetSessionId
-    ? rewriteGcbPromptSession(updated, options.targetSessionId)
-    : updated;
+  return applyIdentityRewrite(updated);
 }
 
 interface RealUserTurnEntry {
@@ -709,18 +762,64 @@ function matchTargetUserTurn(
   }
 
   const targetNorm = normalizeCompare(params.originalText);
+  const expectedRound =
+    typeof params.expectedGcbRound === 'number' && params.expectedGcbRound >= 1
+      ? params.expectedGcbRound
+      : null;
+  const expectedSessionId = params.expectedGcbSessionId?.trim() || params.targetSessionId?.trim() || null;
+
+  const textMatchesTurn = (turn: RealUserTurnEntry): boolean => {
+    if (!targetNorm) return true;
+    const cn = normalizeCompare(turn.cleanPrompt);
+    return (
+      cn === targetNorm ||
+      (targetNorm.length >= 4 &&
+        (cn.includes(targetNorm) || normalizeCompare(turn.rawText).includes(targetNorm)))
+    );
+  };
+
+  if (expectedRound !== null) {
+    const gcbRoundMatches: number[] = [];
+    realTurns.forEach((t, idx) => {
+      const parsed = parseGcbPromptIdentity(t.rawText);
+      if (!parsed || parsed.round !== expectedRound) return;
+      if (expectedSessionId && parsed.sessionId !== expectedSessionId) return;
+      if (!textMatchesTurn(t)) return;
+      gcbRoundMatches.push(idx);
+    });
+    if (gcbRoundMatches.length > 0) {
+      const clampedPref = Math.max(0, Math.min(realTurns.length - 1, params.userTurnIndex));
+      return pickNearestByIndex(realTurns, gcbRoundMatches, clampedPref);
+    }
+  }
+
+  // Negative userTurnIndex signals the target turn lies above the virtualized DOM window:
+  // never overwrite a different visible turn purely because its text repeats (e.g. "继续").
+  if (params.userTurnIndex < 0) {
+    return undefined;
+  }
+
   const hasValidIdx = params.userTurnIndex >= 0 && params.userTurnIndex < realTurns.length;
   const preferredIdx = hasValidIdx
     ? params.userTurnIndex
     : Math.max(0, Math.min(realTurns.length - 1, params.userTurnIndex));
 
+  const conflictsWithExpectedRound = (turn: RealUserTurnEntry): boolean => {
+    if (expectedRound === null || !expectedSessionId) return false;
+    const parsed = parseGcbPromptIdentity(turn.rawText);
+    return Boolean(
+      parsed && parsed.sessionId === expectedSessionId && parsed.round !== expectedRound,
+    );
+  };
+
   if (hasValidIdx && targetNorm) {
     const atIdx = realTurns[params.userTurnIndex]!;
     const atNorm = normalizeCompare(atIdx.cleanPrompt);
     if (
-      atNorm === targetNorm ||
-      (targetNorm.length >= 4 &&
-        (atNorm.includes(targetNorm) || normalizeCompare(atIdx.rawText).includes(targetNorm)))
+      !conflictsWithExpectedRound(atIdx) &&
+      (atNorm === targetNorm ||
+        (targetNorm.length >= 4 &&
+          (atNorm.includes(targetNorm) || normalizeCompare(atIdx.rawText).includes(targetNorm))))
     ) {
       return atIdx;
     }
@@ -729,7 +828,7 @@ function matchTargetUserTurn(
   if (targetNorm) {
     const exactIndices: number[] = [];
     realTurns.forEach((t, idx) => {
-      if (normalizeCompare(t.cleanPrompt) === targetNorm) {
+      if (!conflictsWithExpectedRound(t) && normalizeCompare(t.cleanPrompt) === targetNorm) {
         exactIndices.push(idx);
       }
     });
@@ -739,6 +838,7 @@ function matchTargetUserTurn(
     if (targetNorm.length >= 4) {
       const subIndices: number[] = [];
       realTurns.forEach((t, idx) => {
+        if (conflictsWithExpectedRound(t)) return;
         const cn = normalizeCompare(t.cleanPrompt);
         const rn = normalizeCompare(t.rawText);
         if (cn.includes(targetNorm) || rn.includes(targetNorm) || (cn.length >= 12 && targetNorm.includes(cn))) {
@@ -750,7 +850,9 @@ function matchTargetUserTurn(
     }
   }
 
-  return hasValidIdx ? realTurns[params.userTurnIndex] : undefined;
+  return hasValidIdx && !conflictsWithExpectedRound(realTurns[params.userTurnIndex]!)
+    ? realTurns[params.userTurnIndex]
+    : undefined;
 }
 
 function isEditButtonCandidate(btn: HTMLButtonElement): boolean {
@@ -1019,11 +1121,17 @@ export async function editUserTurnInPage(
   params: EditUserTurnParams,
   locationHref?: string,
 ): Promise<EditUserTurnResult> {
+  const desc = getPlatformDescriptor(platform);
+  const driver = getPlatformDomDriver(platform);
+  const parsedTurns = driver.collectTurns(doc);
   const realTurns = findRealUserTurns(doc, platform);
   if (realTurns.length === 0) {
     return {
       method: 'not-found',
-      reason: '左侧页面当前没有已发送的历史用户消息',
+      reason:
+        parsedTurns.userEls.length > 0 || parsedTurns.assistantEls.length > 0
+          ? '未在左侧页面当前可视区域找到该历史消息（长对话可能已滚动折叠，请先在左侧向上滚动至该消息可见后再编辑重试）'
+          : '左侧页面当前没有已发送的历史用户消息',
     };
   }
 
@@ -1035,11 +1143,8 @@ export async function editUserTurnInPage(
     };
   }
 
-  const desc = getPlatformDescriptor(platform);
-  const driver = getPlatformDomDriver(platform);
   const turnEl = matched.el;
   const closestTurnScope = turnEl.closest(TURN_SCOPE_SELECTOR) as HTMLElement | null;
-  const parsedTurns = driver.collectTurns(doc);
   const allRawTurnEls = [...parsedTurns.userEls, ...parsedTurns.assistantEls];
   const containsOtherUserTurn = (container: HTMLElement | null): boolean => {
     if (!container) return true;
@@ -1151,6 +1256,8 @@ export async function editUserTurnInPage(
       : (editor.textContent ?? '');
   let updatedVal = buildUpdatedPromptText(currentVal, params.originalText, params.newText, {
     targetSessionId: params.targetSessionId,
+    targetRound: params.targetRound,
+    targetRequestId: params.targetRequestId,
     hydratedMentionContext: params.hydratedMentionContext,
   });
 

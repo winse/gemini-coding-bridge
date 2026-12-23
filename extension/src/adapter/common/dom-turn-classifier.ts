@@ -9,6 +9,7 @@ const INTERNAL_ENVELOPE_MARKERS = [
   '以下为本地工具执行结果（GCB/1 附件信封',
   '以下为本地工具执行结果（GCB/1',
   '以下为本地工具执行结果(GCB/1',
+  '以下为本地工具执行结果 (GCB/1',
   '[系统节奏提醒]',
   '[协议自愈提醒',
   '[格式提醒]',
@@ -245,7 +246,7 @@ export function classifyDomUserTurn(rawText: string): ClassifiedDomUserTurn {
 
   // Also guard against internal results envelope with stray leading whitespace/prefix
   if (
-    /以下(?:为|是)本地工具的?执行结果[（(](?:GCB\/1|仅以系统提供)/.test(body) &&
+    /以下(?:为|是)本地工具的?执行结果\s*[（(](?:GCB\/1|仅以系统提供)/.test(body) &&
     (/"type"\s*:\s*"results"/.test(body) || /\[下轮回显标识\]\s*v=1\s*\|/.test(body))
   ) {
     return {

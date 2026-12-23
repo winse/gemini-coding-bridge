@@ -1626,4 +1626,502 @@ describe('edit-and-rerun flow (turn-editor, sender, adapter, runtime, workbench 
     expect(sentRuntime.getCheckpoint()?.messages).toHaveLength(4);
     sentRuntime.dispose();
   });
+
+  it('preserves full history and continues round numbering when editing an unsent tail turn in a long virtualized chat whose visible DOM only holds internal GCB tool envelopes', async () => {
+    const adapter = new FakeEditableAdapter({
+      route: '/app/0359adb2',
+      conversationKey: 'conv:0359adb2',
+      documentId: 'doc-long-78',
+      userTurnCount: 2,
+      assistantTurnCount: 2,
+      assistantMessageKey: 'a:m-78',
+      text: '停止后台查找，定位服务端 JobOutput 扁平化序列化逻辑。',
+    });
+    // Long chat virtualized DOM: ONLY internal GCB tool-result envelopes (r76, r77) & assistants (r77, r78) are mounted -> domRealUserTurns is EMPTY!
+    adapter.transcript = {
+      route: '/app/0359adb2',
+      conversationKey: 'conv:0359adb2',
+      documentId: 'doc-long-78',
+      generating: false,
+      turns: [
+        {
+          role: 'user',
+          index: 0,
+          messageKey: 'u:tool-76',
+          rawText:
+            '以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令):\n```gcb\n{"v":1,"type":"results","session":"s-mxzoeonb-3e3a","request":"r76","round":76,"results":[]}\n```',
+          isInternalGcbEnvelope: true,
+        },
+        {
+          role: 'assistant',
+          index: 0,
+          messageKey: 'a:m-77',
+          rawText: '继续检索 JobOutput',
+          displayProse: '继续检索 JobOutput',
+          gcbCodeBlocks: [
+            '{"v":1,"type":"calls","session":"s-mxzoeonb-3e3a","request":"r77","round":77,"calls":[]}',
+          ],
+        },
+        {
+          role: 'user',
+          index: 1,
+          messageKey: 'u:tool-77',
+          rawText:
+            '以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令):\n```gcb\n{"v":1,"type":"results","session":"s-mxzoeonb-3e3a","request":"r77","round":77,"results":[]}\n```',
+          isInternalGcbEnvelope: true,
+        },
+        {
+          role: 'assistant',
+          index: 1,
+          messageKey: 'a:m-78',
+          rawText: '停止后台查找，定位服务端 JobOutput 扁平化序列化逻辑。',
+          displayProse: '停止后台查找，定位服务端 JobOutput 扁平化序列化逻辑。',
+          gcbCodeBlocks: [
+            '{"v":1,"type":"calls","session":"s-mxzoeonb-3e3a","request":"r78","round":78,"calls":[]}',
+          ],
+        },
+      ],
+    };
+
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-mxzoeonb-3e3a',
+      projectName: 'foundry-client',
+      os: 'windows',
+      platform: 'gemini',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-long-78',
+        conversationKey: 'conv:0359adb2',
+        route: '/app/0359adb2',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      protocolBootstrapped: true,
+      state: 'PAUSED',
+      round: 79,
+      maxRounds: 0,
+      requestId: 'r79',
+      pendingOutboundText:
+        '[用户追问 · 请在当前会话上下文基础上继续]\n继续\n\n[本轮标识] v=1 | session="s-mxzoeonb-3e3a" | request="r79" | round=79',
+      pendingNextRequestId: 'r79',
+      pendingNextRound: 79,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: '发送未确认',
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [
+        { id: 'u1', role: 'user', round: 1, timestampMs: 1, domMessageKey: 'u:0', parts: [{ kind: 'text', text: '修复 JobOutput 序列化' }] },
+        { id: 'a1', role: 'assistant', round: 1, timestampMs: 2, domMessageKey: 'a:m-1', parts: [{ kind: 'text', text: '先查看客户端代码' }] },
+        { id: 'a77', role: 'assistant', round: 77, timestampMs: 77, domMessageKey: 'a:m-77', parts: [{ kind: 'text', text: '继续检索 JobOutput' }] },
+        // Even if r78 assistant wasn't pushed to cp.messages yet, domTurns holds round=78 -> next round must be 79!
+        { id: 'u79', role: 'user', round: 79, timestampMs: 79, parts: [{ kind: 'text', text: '继续' }] },
+      ],
+      updatedAtMs: 80,
+    });
+
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    const res = await runtime.editAndRerunMessage({
+      originalText: '继续',
+      newText: '继续，优先检查服务端 JobOutput 序列化',
+      userTurnIndex: 1,
+      messageId: 'u79',
+    });
+
+    expect(res.method).toBe('composer-draft');
+    expect(res.checkpoint.state).toBe('WAIT_AI');
+    // Must NEVER wipe previous history or reset round to 1!
+    expect(res.checkpoint.messages?.map((m) => m.id)).toEqual(['u1', 'a1', 'a77', 'u79']);
+    expect(res.checkpoint.messages![3]!.round).toBe(79);
+    expect(res.checkpoint.round).toBe(79);
+    expect(res.checkpoint.requestId).toBe('r79');
+    expect(res.checkpoint.currentActivity).toContain('第 79 轮');
+    expect(adapter.sentCalls).toHaveLength(1);
+    // Must send normal follow-up prompt (NOT fresh round-1 bootstrap prompt!)
+    expect(adapter.sentCalls[0]!.text).toContain('[用户追问 ·');
+    expect(adapter.sentCalls[0]!.text).toContain('session="s-mxzoeonb-3e3a" | request="r79" | round=79');
+    expect(adapter.sentCalls[0]!.text).not.toContain('你是当前用户授权本地项目');
+    runtime.dispose();
+  });
+
+  it('never wipes history or resets to round 1 when editing an already-sent historical message that is scrolled out of a virtualized DOM with only internal GCB turns visible', async () => {
+    const adapter = new FakeEditableAdapter({
+      route: '/app/0359adb2',
+      conversationKey: 'conv:0359adb2',
+      documentId: 'doc-virt-hist',
+      userTurnCount: 1,
+      assistantTurnCount: 1,
+      assistantMessageKey: 'a:m-78',
+      text: '停止后台查找',
+    });
+    adapter.transcript = {
+      route: '/app/0359adb2',
+      conversationKey: 'conv:0359adb2',
+      documentId: 'doc-virt-hist',
+      generating: false,
+      turns: [
+        {
+          role: 'user',
+          index: 0,
+          messageKey: 'u:tool-77',
+          rawText:
+            '以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令):\n```gcb\n{"v":1,"type":"results","session":"s-mxzoeonb-3e3a","request":"r77","round":77,"results":[]}\n```',
+          isInternalGcbEnvelope: true,
+        },
+        {
+          role: 'assistant',
+          index: 0,
+          messageKey: 'a:m-78',
+          rawText: '停止后台查找',
+          displayProse: '停止后台查找',
+          gcbCodeBlocks: [
+            '{"v":1,"type":"calls","session":"s-mxzoeonb-3e3a","request":"r78","round":78,"calls":[]}',
+          ],
+        },
+      ],
+    };
+    // Run actual DOM turn-editor against a virtualized page that only mounts internal GCB tool-result turns
+    document.body.innerHTML = `
+      <user-query data-message-id="u-tool-77">以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令): {"v":1,"type":"results","session":"s-mxzoeonb-3e3a","request":"r77","round":77,"results":[]}</user-query>
+      <model-response data-message-id="m-78">停止后台查找</model-response>
+    `;
+    adapter.editHandler = (params) =>
+      editUserTurnInPage(document, 'gemini', params, 'https://gemini.google.com/app/0359adb2');
+
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-mxzoeonb-3e3a',
+      projectName: 'foundry-client',
+      os: 'windows',
+      platform: 'gemini',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-virt-hist',
+        conversationKey: 'conv:0359adb2',
+        route: '/app/0359adb2',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      protocolBootstrapped: true,
+      state: 'PAUSED',
+      round: 78,
+      maxRounds: 0,
+      requestId: 'r78',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: '已暂停',
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [
+        { id: 'u1', role: 'user', round: 1, timestampMs: 1, domMessageKey: 'u:0', parts: [{ kind: 'text', text: '初始需求' }] },
+        { id: 'a49', role: 'assistant', round: 49, timestampMs: 49, domMessageKey: 'a:m-49', parts: [{ kind: 'text', text: '第49轮完成' }] },
+        { id: 'u50', role: 'user', round: 50, timestampMs: 50, domMessageKey: 'u:50', parts: [{ kind: 'text', text: '继续' }] },
+        { id: 'a78', role: 'assistant', round: 78, timestampMs: 78, domMessageKey: 'a:m-78', parts: [{ kind: 'text', text: '停止后台查找' }] },
+      ],
+      updatedAtMs: 79,
+    });
+
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    await expect(
+      runtime.editAndRerunMessage({
+        originalText: '继续',
+        newText: '修改第50轮继续',
+        userTurnIndex: 1,
+        messageId: 'u50',
+      }),
+    ).rejects.toThrow('滚动折叠');
+
+    // History, round, and composer must remain completely intact!
+    expect(adapter.sentCalls).toHaveLength(0);
+    expect(adapter.editCalls).toHaveLength(1);
+    expect(runtime.getCheckpoint()?.messages?.map((m) => m.id)).toEqual(['u1', 'a49', 'u50', 'a78']);
+    expect(runtime.getCheckpoint()?.round).toBe(78);
+    runtime.dispose();
+  });
+
+  it('upgrades stale merged-session round=1 in native-edit so timeline history stays intact and round continues after preceding rounds', async () => {
+    document.body.innerHTML = '';
+    const mergedInitialText = buildInitialTaskPrompt({
+      session: 's-old-part2',
+      request: 'r1',
+      round: 1,
+      projectName: 'demo-app',
+      os: 'windows',
+      userTask: '继续第二阶段',
+    });
+
+    const c0 = document.createElement('div');
+    c0.className = 'conversation-container';
+    const u0 = document.createElement('user-query');
+    u0.setAttribute('data-message-id', 'u-0');
+    u0.textContent = '第一阶段需求';
+    const m0 = document.createElement('model-response');
+    m0.setAttribute('data-message-id', 'm-50');
+    m0.textContent = '第50轮已完成';
+    c0.append(u0, m0);
+
+    const c1 = document.createElement('div');
+    c1.className = 'conversation-container';
+    const u1 = document.createElement('user-query');
+    u1.setAttribute('data-message-id', 'u-51');
+    const u1Text = document.createElement('div');
+    u1Text.textContent = mergedInitialText;
+    const u1EditBtn = document.createElement('button');
+    u1EditBtn.className = 'edit-button';
+    u1EditBtn.setAttribute('aria-label', 'Edit prompt');
+    u1.append(u1Text, u1EditBtn);
+    const m1 = document.createElement('model-response');
+    m1.setAttribute('data-message-id', 'm-51');
+    m1.textContent = '第二阶段旧回复';
+    c1.append(u1, m1);
+    document.body.append(c0, c1);
+
+    let submitted = '';
+    u1EditBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.value = u1Text.textContent ?? '';
+      const updateBtn = document.createElement('button');
+      updateBtn.textContent = 'Update';
+      updateBtn.addEventListener('click', () => {
+        submitted = ta.value;
+        u1Text.textContent = ta.value;
+        ta.remove();
+        updateBtn.remove();
+      });
+      u1.append(ta, updateBtn);
+    });
+
+    const adapter = new FakeEditableAdapter({
+      route: '/app/merged99',
+      conversationKey: 'conv:merged99',
+      documentId: 'doc-merged',
+      userTurnCount: 2,
+      assistantTurnCount: 2,
+      assistantMessageKey: 'a:m-51',
+      text: '第二阶段旧回复',
+    });
+    adapter.transcript = {
+      route: '/app/merged99',
+      conversationKey: 'conv:merged99',
+      documentId: 'doc-merged',
+      generating: false,
+      turns: [
+        { role: 'user', index: 0, messageKey: 'u:u-0', rawText: '第一阶段需求', extractedUserPrompt: '第一阶段需求', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 0, messageKey: 'a:m-50', rawText: '第50轮已完成', displayProse: '第50轮已完成', gcbCodeBlocks: [] },
+        { role: 'user', index: 1, messageKey: 'u:u-51', rawText: mergedInitialText, extractedUserPrompt: '继续第二阶段', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 1, messageKey: 'a:m-51', rawText: '第二阶段旧回复', displayProse: '第二阶段旧回复', gcbCodeBlocks: [] },
+      ],
+    };
+    adapter.editHandler = (params) =>
+      editUserTurnInPage(document, 'gemini', params, 'https://gemini.google.com/app/merged99');
+
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-merged-cur',
+      mergedSessionIds: ['s-old-part1', 's-old-part2'],
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-merged',
+        conversationKey: 'conv:merged99',
+        route: '/app/merged99',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      protocolBootstrapped: true,
+      state: 'COMPLETED',
+      round: 51,
+      maxRounds: 0,
+      requestId: 'r51',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: '第二阶段旧回复',
+      logs: [],
+      messages: [
+        { id: 'u1', role: 'user', round: 1, originSessionId: 's-old-part1', originRound: 1, timestampMs: 1, domMessageKey: 'u:u-0', parts: [{ kind: 'text', text: '第一阶段需求' }] },
+        { id: 'a50', role: 'assistant', round: 50, originSessionId: 's-old-part1', originRound: 50, timestampMs: 50, domMessageKey: 'a:m-50', parts: [{ kind: 'text', text: '第50轮已完成' }] },
+        { id: 'u51', role: 'user', round: 51, originSessionId: 's-old-part2', originRound: 1, timestampMs: 51, domMessageKey: 'u:u-51', parts: [{ kind: 'text', text: '继续第二阶段' }] },
+        { id: 'a51', role: 'assistant', round: 51, originSessionId: 's-old-part2', originRound: 1, timestampMs: 52, domMessageKey: 'a:m-51', parts: [{ kind: 'text', text: '第二阶段旧回复' }] },
+      ],
+      updatedAtMs: 53,
+    });
+
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    const res = await runtime.editAndRerunMessage({
+      originalText: '继续第二阶段',
+      newText: '改用流式接口实现第二阶段',
+      userTurnIndex: 1,
+      messageId: 'u51',
+    });
+
+    expect(res.method).toBe('native-edit');
+    expect(res.checkpoint.messages?.map((m) => m.id)).toEqual(['u1', 'a50', 'u51']);
+    expect(res.checkpoint.round).toBe(51);
+    expect(res.checkpoint.requestId).toBe('r51');
+    expect(res.checkpoint.messages![2]!.round).toBe(51);
+    expect(submitted).toContain('改用流式接口实现第二阶段');
+    expect(submitted).toContain('session="s-merged-cur" | request="r51" | round=51');
+    expect(submitted).toContain('"session":"s-merged-cur","request":"r51","round":51');
+    expect(submitted).not.toContain('s-old-part2');
+    expect(submitted).not.toContain('request="r1" | round=1');
+    runtime.dispose();
+  });
+
+  it('uses native-edit (not duplicate composer send) when editing a sent tail turn whose WAIT_AI generation was stopped with a partial assistant reply in DOM', async () => {
+    const adapter = new FakeEditableAdapter({
+      route: '/app/partial79',
+      conversationKey: 'conv:partial79',
+      documentId: 'doc-p79',
+      userTurnCount: 2,
+      assistantTurnCount: 2,
+      assistantMessageKey: 'a:m-79-partial',
+      generating: true,
+      text: '正在输出一半...',
+    });
+    const sentPromptR79 =
+      '[用户追问 · 请在当前会话上下文基础上继续]\n继续\n\n[本轮标识] v=1 | session="s-p79" | request="r79" | round=79';
+    adapter.transcript = {
+      route: '/app/partial79',
+      conversationKey: 'conv:partial79',
+      documentId: 'doc-p79',
+      generating: false,
+      turns: [
+        { role: 'assistant', index: 0, messageKey: 'a:m-78', rawText: '第78轮完成', displayProse: '第78轮完成', gcbCodeBlocks: [] },
+        { role: 'user', index: 1, messageKey: 'u:79', rawText: sentPromptR79, extractedUserPrompt: '继续', isInternalGcbEnvelope: false },
+        { role: 'assistant', index: 1, messageKey: 'a:m-79-partial', rawText: '正在输出一半...', displayProse: '正在输出一半...', gcbCodeBlocks: [] },
+      ],
+    };
+    adapter.editHandler = async () => ({
+      method: 'native-edit',
+      baselineAssistantCount: 1,
+      baselineAssistantKey: 'a:m-78',
+      editedDomMessageKey: 'u:79-edited',
+      gcbIdentity: { sessionId: 's-p79', requestId: 'r79', round: 79 },
+    });
+
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-p79',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: { tabId: 1, documentId: 'doc-p79', conversationKey: 'conv:partial79', route: '/app/partial79', workspaceId: 'ws-1' },
+      mode: 'agent',
+      autoSend: true,
+      protocolBootstrapped: true,
+      state: 'WAIT_AI',
+      round: 79,
+      maxRounds: 0,
+      requestId: 'r79',
+      waitBaselineCount: 1,
+      waitBaselineKey: 'a:m-78',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [
+        { id: 'u1', role: 'user', round: 1, timestampMs: 1, domMessageKey: 'u:0', parts: [{ kind: 'text', text: '初始需求' }] },
+        { id: 'a78', role: 'assistant', round: 78, timestampMs: 78, domMessageKey: 'a:m-78', parts: [{ kind: 'text', text: '第78轮完成' }] },
+        // u79 has no domMessageKey yet because continueUserConversation just sent it!
+        { id: 'u79', role: 'user', round: 79, timestampMs: 79, parts: [{ kind: 'text', text: '继续' }] },
+      ],
+      updatedAtMs: 80,
+    });
+
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    const res = await runtime.editAndRerunMessage({
+      originalText: '继续',
+      newText: '改成只修改序列化函数',
+      userTurnIndex: 1,
+      messageId: 'u79',
+    });
+
+    expect(res.method).toBe('native-edit');
+    expect(adapter.sentCalls).toHaveLength(0);
+    expect(adapter.editCalls).toHaveLength(1);
+    expect(res.checkpoint.messages?.map((m) => m.id)).toEqual(['u1', 'a78', 'u79']);
+    expect(res.checkpoint.round).toBe(79);
+    expect(res.checkpoint.requestId).toBe('r79');
+    runtime.dispose();
+  });
+
+  it('does not clamp virtualized negative userTurnIndex to 0 or overwrite a later visible turn with identical text', async () => {
+    document.body.innerHTML = '';
+    const cLater = document.createElement('div');
+    cLater.className = 'conversation-container';
+    const uLater = document.createElement('user-query');
+    uLater.setAttribute('data-message-id', 'u-70');
+    uLater.textContent =
+      '[用户追问 · 请在当前会话上下文基础上继续]\n继续\n\n[本轮标识] v=1 | session="s-virt" | request="r70" | round=70';
+    const laterEditBtn = document.createElement('button');
+    laterEditBtn.setAttribute('aria-label', 'Edit prompt');
+    const laterEditClicked = vi.fn();
+    laterEditBtn.addEventListener('click', laterEditClicked);
+    uLater.appendChild(laterEditBtn);
+    cLater.appendChild(uLater);
+    document.body.appendChild(cLater);
+
+    // Caller wants to edit round 10 ("继续") which was scrolled out above the virtualized DOM window
+    const res = await editUserTurnInPage(
+      document,
+      'gemini',
+      {
+        originalText: '继续',
+        newText: '修改第10轮',
+        userTurnIndex: -1,
+        domMessageKey: 'u:u-10',
+        targetSessionId: 's-virt',
+        expectedGcbSessionId: 's-virt',
+        expectedGcbRound: 10,
+      },
+      'https://gemini.google.com/app/virt1',
+    );
+    expect(res.method).toBe('not-found');
+    expect(laterEditClicked).not.toHaveBeenCalled();
+  });
 });
