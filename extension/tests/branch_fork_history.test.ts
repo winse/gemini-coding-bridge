@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { PlatformAdapter } from '../src/adapter/common/types';
+import { AgentRuntime } from '../src/agent/loop';
+import { ToolClient } from '../src/native/client';
 import {
   extractGcbSessionRefs,
   forkCheckpointForBranchedConversation,
 } from '../src/storage/history-sync';
-import { ChatMessage, TaskCheckpoint } from '../src/storage/indexeddb';
+import { ChatMessage, CheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 import {
   canContinueConversationThread,
   isCheckpointMatchingTabConversation,
@@ -152,6 +155,85 @@ describe('native branch conversation fork', () => {
         activeTab,
       }),
     ).toBe(true);
+  });
+
+  it('runtime refuses passive adoption while the source task has live jobs, and takes over on explicit send', async () => {
+    const saved = new Map<string, TaskCheckpoint>();
+    const store: CheckpointStore = {
+      saveCheckpoint: async (cp) => {
+        saved.set(cp.sessionId, structuredClone(cp));
+      },
+      loadLatestCheckpoint: async () => null,
+      loadCheckpoint: async (id) => saved.get(id) ?? null,
+      clearAll: async () => saved.clear(),
+    };
+    const stopJob = vi.fn(async () => ({ stopped: true }));
+    const host = {
+      onDisconnect: () => () => undefined,
+      // Background job never finishes on its own.
+      pollJob: () => new Promise(() => undefined),
+      stopJob,
+    } as unknown as ToolClient;
+    const adapter = {
+      observe: () => () => undefined,
+      snapshot: async () => {
+        throw new Error('page must not be touched');
+      },
+      stopGeneration: vi.fn(async () => undefined),
+      markTurnBaseline: () => undefined,
+    } as unknown as PlatformAdapter;
+    const runtime = new AgentRuntime(adapter, host, store, { jobPollIntervalMs: 10 });
+
+    const source = buildSource(80);
+    source.state = 'PAUSED';
+    source.routeMismatchPaused = true;
+    source.backgroundJobs = [];
+    source.activeJobId = null;
+    const internals = runtime as unknown as {
+      current: TaskCheckpoint | null;
+      jobReactor: { registerStartedJob(i: Record<string, unknown>): unknown; hasRunningJobs(): boolean };
+    };
+    internals.current = source;
+    internals.jobReactor.registerStartedJob({
+      jobId: 'job-live',
+      sessionId: SRC_SESSION,
+      workspaceId: 'ws-1',
+      commandLine: 'cargo test',
+    });
+    expect(internals.jobReactor.hasRunningJobs()).toBe(true);
+
+    const makeFork = () =>
+      forkCheckpointForBranchedConversation(source, {
+        refs: [{ session: SRC_SESSION, round: 78 }],
+        platform: 'gemini',
+        tabId: 11,
+        conversationKey: 'conv:0359adb2',
+        documentId: 'doc-branch',
+      });
+
+    expect(await runtime.adoptForkedCheckpoint(makeFork())).toBe(false);
+    expect(runtime.getCheckpoint()?.sessionId).toBe(SRC_SESSION);
+    expect(stopJob).not.toHaveBeenCalled();
+
+    const fork = makeFork();
+    expect(await runtime.adoptForkedCheckpoint(fork, { stopLiveWork: true })).toBe(true);
+    expect(stopJob).toHaveBeenCalledTimes(1);
+    expect(internals.jobReactor.hasRunningJobs()).toBe(false);
+    expect(adapter.stopGeneration).not.toHaveBeenCalled();
+
+    const live = runtime.getCheckpoint()!;
+    expect(live.sessionId).toBe(fork.sessionId);
+    expect(live.round).toBe(78);
+    expect(live.backgroundJobs).toEqual([]);
+    expect(live.binding.conversationKey).toBe('conv:0359adb2');
+
+    // Source task stays resumable in its own conversation, saved as PAUSED with the job stopped.
+    const savedSource = saved.get(SRC_SESSION)!;
+    expect(savedSource.state).toBe('PAUSED');
+    expect(savedSource.binding.conversationKey).toBe('conv:aaaa1111');
+    expect(savedSource.messages).toHaveLength(160);
+    expect(savedSource.backgroundJobs?.find((j) => j.jobId === 'job-live')?.status).toBe('stopped');
+    expect(saved.get(fork.sessionId)?.round).toBe(78);
   });
 
   it('keeps the full history when the branch point cannot be located', () => {

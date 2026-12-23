@@ -240,10 +240,13 @@ export async function handleTaskLifecycleUiAction(
                 }
                 // Native "branch conversation" of a Workbench thread (possibly still on an un-keyed
                 // new-chat route): inherit the source history/rounds instead of restarting at R1.
-                if (!isSuppressedConv && !alreadySyncedConv && preSnap && env.tryAdoptBranchedConversation) {
+                // An explicit send here hands the tab over to the branch, stopping the previous
+                // task's live background work (it stays saved as PAUSED in its own conversation).
+                if (!isSuppressedConv && !alreadySyncedConv && env.tryAdoptBranchedConversation) {
                   const latestCp = slot.runtime.getCheckpoint();
                   const nowMatches = Boolean(
-                    latestCp &&
+                    preSnap &&
+                      latestCp &&
                       !isExternalNonWorkbenchCheckpoint(latestCp) &&
                       isCheckpointMatchingTabConversation(latestCp, {
                         platform: targetPlatform,
@@ -258,6 +261,7 @@ export async function handleTaskLifecycleUiAction(
                       .tryAdoptBranchedConversation(target, {
                         snapshot: preSnap,
                         accountKey: startAcct?.accountKey ?? null,
+                        stopLiveWork: true,
                       })
                       .catch(() => null);
                   }

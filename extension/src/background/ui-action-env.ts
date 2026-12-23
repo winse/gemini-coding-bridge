@@ -117,6 +117,8 @@ export interface BackgroundActionEnv {
       snapshot?: ConversationSnapshot | null;
       accountKey?: string | null;
       ignoreSuppression?: boolean;
+      /** Stop the previous task's live jobs/subagents/approval first (explicit user send in the branch). */
+      stopLiveWork?: boolean;
     },
   ): Promise<TaskCheckpoint | null>;
   syncTabConversationHistory(

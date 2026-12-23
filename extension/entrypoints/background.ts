@@ -1223,10 +1223,17 @@ export default defineBackground({
         snapshot?: ConversationSnapshot | null;
         accountKey?: string | null;
         ignoreSuppression?: boolean;
+        stopLiveWork?: boolean;
       } = {},
     ): Promise<TaskCheckpoint | null> {
       const pending = branchAdoptInFlight.get(target.tabId);
-      if (pending) return pending;
+      if (pending) {
+        // An explicit send must not be swallowed by a concurrent passive attempt that refused
+        // because the source task still had live work: re-run with `stopLiveWork` afterwards.
+        return opts.stopLiveWork
+          ? pending.then((res) => res ?? tryAdoptBranchedConversation(target, opts))
+          : pending;
+      }
       const run = adoptBranchedConversationOnce(target, opts).finally(() => {
         if (branchAdoptInFlight.get(target.tabId) === run) {
           branchAdoptInFlight.delete(target.tabId);
@@ -1242,6 +1249,7 @@ export default defineBackground({
         snapshot?: ConversationSnapshot | null;
         accountKey?: string | null;
         ignoreSuppression?: boolean;
+        stopLiveWork?: boolean;
       } = {},
     ): Promise<TaskCheckpoint | null> {
       if (workerAdaptersByTabId.has(target.tabId)) return null;
@@ -1320,7 +1328,9 @@ export default defineBackground({
           assistantTurnCount: snap.assistantTurnCount,
           assistantMessageKey: snap.assistantMessageKey,
         });
-        const adopted = await slot.runtime.adoptForkedCheckpoint(fork);
+        const adopted = await slot.runtime.adoptForkedCheckpoint(fork, {
+          stopLiveWork: Boolean(opts.stopLiveWork),
+        });
         if (!adopted) return null;
         slot.suppressedAutoSyncKey = null;
         if (

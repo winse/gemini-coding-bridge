@@ -2287,6 +2287,81 @@ export class AgentRuntime {
     return true;
   }
 
+  private hasLiveWorkForBranchHandoff(cp: TaskCheckpoint): boolean {
+    return Boolean(
+      cp.pendingApproval ||
+        this.approvalResolver ||
+        this.activeToolBatch ||
+        this.activeJobWait ||
+        this.activeSubagentWait ||
+        this.sendInFlight ||
+        this.jobReactor.hasRunningJobs() ||
+        (cp.subagents ?? []).some(
+          (s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval',
+        ),
+    );
+  }
+
+  /**
+   * Stops the source task's live work (background jobs, subagents, pending approval) without
+   * touching the page (the tab already shows the branched conversation), then persists the source
+   * as `PAUSED` under its own session/conversation so it stays resumable there.
+   */
+  private async stopLiveWorkForBranchHandoff(cp: TaskCheckpoint): Promise<void> {
+    this.stopRequested = true;
+    this.pauseRequested = true;
+    this.clearAiTimer();
+    if (this.approvalResolver) {
+      const resolve = this.approvalResolver;
+      this.approvalResolver = null;
+      resolve('reject');
+    }
+    await this.jobReactor.stopAll().catch(() => undefined);
+    if (!this.subagentContext && this.orchestrator) {
+      await this.orchestrator.stopAll().catch(() => undefined);
+    }
+    if (cp.activeJobId) {
+      const jobTarget = this.activeJobTarget;
+      await this.host
+        .stopJob({
+          sessionId: jobTarget?.sessionId ?? cp.sessionId,
+          workspaceId: jobTarget?.workspaceId ?? cp.binding.workspaceId,
+          jobId: cp.activeJobId,
+        })
+        .catch(() => undefined);
+      cp.activeJobId = null;
+      this.activeJobTarget = null;
+    }
+
+    // Let interrupted tool/job/subagent waits observe `stopRequested` and unwind on the source checkpoint.
+    for (let i = 0; i < 25; i += 1) {
+      if (!this.activeToolBatch && !this.activeJobWait && !this.activeSubagentWait && !this.sendInFlight) {
+        break;
+      }
+      await new Promise<void>((r) => setTimeout(r, 40));
+    }
+    if (this.current !== cp) return;
+
+    const reason =
+      '已在原生分支会话中继续：原任务的后台作业 / 子代理 / 待审批操作已停止，可切回原会话后继续';
+    cp.pendingApproval = null;
+    cp.approvalQueueCount = 0;
+    cp.pendingFileLock = null;
+    this.pendingFileLockBatch = null;
+    cp.sendingOutbound = false;
+    cp.routeMismatchPaused = false;
+    cp.streamingText = null;
+    cp.streamingThought = null;
+    cp.streamingInFence = false;
+    cp.streamingPreview = null;
+    cp.state = 'PAUSED';
+    cp.phaseStartedAtMs = Date.now();
+    cp.pauseReason = reason;
+    cp.currentActivity = reason;
+    this.appendLog('info', reason);
+    await this.persistAndEmit().catch(() => this.emit());
+  }
+
   async resetSession(): Promise<void> {
     if (this.current && this.current.state !== 'COMPLETED' && this.current.state !== 'IDLE') {
       await this.stop();
