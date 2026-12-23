@@ -1,3 +1,4 @@
+import { runAllowingProgrammaticComposerWrite } from '../../inpage/composer-send-lock';
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import {
   attachTextFileToPageComposer,
@@ -270,35 +271,37 @@ function writeParagraphNodesFallback(doc: Document, input: HTMLElement, text: st
  */
 export function writeChatGptInput(input: HTMLElement, text: string): ChatGptWriteMethod {
   const doc = input.ownerDocument;
-  return runWithTemporaryHostFocus(doc, () => {
-    input.focus();
-    if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
-      const proto =
-        input instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (setter) {
-        setter.call(input, text);
-      } else {
-        input.value = text;
+  return runWithTemporaryHostFocus(doc, () =>
+    runAllowingProgrammaticComposerWrite(doc, () => {
+      input.focus();
+      if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) {
+        const proto =
+          input instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) {
+          setter.call(input, text);
+        } else {
+          input.value = text;
+        }
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'textarea';
       }
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      return 'textarea';
-    }
 
-    if (tryProseMirrorClipboardPaste(doc, input, text)) {
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      return 'paste';
-    }
-    if (tryExecCommandInsert(doc, input, text)) {
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-      return 'execCommand';
-    }
-    writeParagraphNodesFallback(doc, input, text);
-    return 'fallback-dom';
-  });
+      if (tryProseMirrorClipboardPaste(doc, input, text)) {
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'paste';
+      }
+      if (tryExecCommandInsert(doc, input, text)) {
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'execCommand';
+      }
+      writeParagraphNodesFallback(doc, input, text);
+      return 'fallback-dom';
+    }),
+  );
 }
 
 async function waitForChatGptComposerTextCommit(

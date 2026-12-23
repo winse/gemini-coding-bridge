@@ -44,7 +44,6 @@ const INPUT_LOCK_EVENTS = [
   'keypress',
   'keyup',
   'beforeinput',
-  'input',
   'compositionstart',
   'compositionupdate',
   'compositionend',
@@ -63,6 +62,7 @@ export interface HostComposerSendLockOptions {
 
 interface DocumentLockEntry {
   count: number;
+  programmaticWriteDepth: number;
   findComposer: ((doc: Document) => HTMLElement | null) | undefined;
   lockedContainer: HTMLElement | null;
   lockedInput: HTMLElement | null;
@@ -195,15 +195,15 @@ function ensureSendLockStyle(doc: Document): void {
   const style = doc.createElement('style');
   style.id = HOST_SEND_LOCK_STYLE_ID;
   style.setAttribute('data-gcb-ui', 'true');
-  // Intentionally avoid `pointer-events: none`, `disabled`, or `inert` here:
+  // Intentionally avoid `pointer-events: none`, `disabled`, `inert`, or `user-select: none` here:
   // `isButtonInteractable()` checks `getComputedStyle(btn).pointerEvents !== 'none'`,
-  // and `execCommand('insertText')` requires the composer element to remain programmatically focusable.
+  // and `execCommand('insertText')` / rich-text editors (Quill, Lexical, ProseMirror) require the
+  // composer element to stay programmatically focusable and selectable.
   // Real user interactions (`isTrusted`) are blocked via capture-phase listeners instead.
   style.textContent = [
     `[${HOST_SEND_LOCK_ATTR}="1"], [${HOST_SEND_LOCK_ATTR}="1"] * {`,
     '  cursor: not-allowed !important;',
     '  caret-color: transparent !important;',
-    '  user-select: none !important;',
     '}',
     `[${HOST_SEND_LOCK_ATTR}="1"] {`,
     '  opacity: 0.72 !important;',
@@ -250,6 +250,24 @@ export function isEventInsideLockedHostComposer(doc: Document, event: Event): bo
 }
 
 /**
+ * Runs a synchronous programmatic composer mutation (e.g. `document.execCommand('insertText')` or
+ * `document.execCommand('delete')`) while temporarily allowing browser-generated trusted input
+ * events (`beforeinput` / `input`) to reach the host editor (Angular/Quill, React, ProseMirror).
+ */
+export function runAllowingProgrammaticComposerWrite<T>(doc: Document, fn: () => T): T {
+  const entry = activeLocksByDoc.get(doc);
+  if (!entry) {
+    return fn();
+  }
+  entry.programmaticWriteDepth += 1;
+  try {
+    return fn();
+  } finally {
+    entry.programmaticWriteDepth = Math.max(0, entry.programmaticWriteDepth - 1);
+  }
+}
+
+/**
  * Temporarily locks user interaction (typing, mouse clicks, touch, paste, drop) on the left-side
  * host platform composer while GCB programmatically fills and submits an outbound message.
  * Synthetic/programmatic events (`isTrusted === false`) remain completely unaffected.
@@ -277,6 +295,7 @@ export function acquireHostComposerSendLock(
 
   const entry: DocumentLockEntry = {
     count: 1,
+    programmaticWriteDepth: 0,
     findComposer: opts.findComposer,
     lockedContainer: null,
     lockedInput: null,
@@ -288,6 +307,7 @@ export function acquireHostComposerSendLock(
       event.stopImmediatePropagation();
     },
     onInputEvent: (event: Event) => {
+      if (entry.programmaticWriteDepth > 0) return;
       if (!entry.isTrustedEvent(event)) return;
       const targetEl = resolveEventTargetElement(event.target);
       if (isInsideGcbUi(targetEl)) return;

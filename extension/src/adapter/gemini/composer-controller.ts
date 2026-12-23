@@ -1,3 +1,4 @@
+import { runAllowingProgrammaticComposerWrite } from '../../inpage/composer-send-lock';
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { isInsideGcbUi, queryFirstVisible } from '../common/dom';
 import { CaretViewportRect } from '../../workbench/textarea-caret';
@@ -228,70 +229,75 @@ export function replaceGeminiComposerTokenRange(
     return true;
   }
 
-  return runWithTemporaryHostFocus(doc, () => {
-    const targetRange = buildRangeForTextOffsets(doc, blockEl, startOffset, endOffset);
-    if (!targetRange) {
-      return false;
-    }
-
-    inputEl.focus();
-    const sel = doc.getSelection?.();
-    if (sel) {
-      sel.removeAllRanges();
-      sel.addRange(targetRange);
-    }
-
-    let appliedViaExecCommand = false;
-    if (typeof doc.execCommand === 'function') {
-      try {
-        const expectedBefore = (blockEl.textContent ?? '').slice(0, startOffset);
-        const expectedAfter = (blockEl.textContent ?? '').slice(endOffset);
-        const ok = doc.execCommand('insertText', false, replacement);
-        const actualNow = (blockEl.textContent ?? '').replace(/\u00A0/g, ' ');
-        const expectedNow = `${expectedBefore}${replacement}${expectedAfter}`.replace(/\u00A0/g, ' ');
-        if (ok && actualNow === expectedNow) {
-          appliedViaExecCommand = true;
-        }
-      } catch {
-        appliedViaExecCommand = false;
+  return runWithTemporaryHostFocus(doc, () =>
+    runAllowingProgrammaticComposerWrite(doc, () => {
+      const targetRange = buildRangeForTextOffsets(doc, blockEl, startOffset, endOffset);
+      if (!targetRange) {
+        return false;
       }
-    }
 
-    if (!appliedViaExecCommand) {
-      // Fallback DOM range replacement (e.g. jsdom / environments without contenteditable execCommand)
-      const fallbackRange = buildRangeForTextOffsets(doc, blockEl, startOffset, endOffset);
-      if (!fallbackRange) return false;
-      fallbackRange.deleteContents();
-      const textNode = doc.createTextNode(replacement);
-      fallbackRange.insertNode(textNode);
-      blockEl.normalize();
-
-      const caretPos = startOffset + replacement.length;
-      const postRange = buildRangeForTextOffsets(doc, blockEl, caretPos, caretPos);
-      if (sel && postRange) {
+      inputEl.focus();
+      const sel = doc.getSelection?.();
+      if (sel) {
         sel.removeAllRanges();
-        sel.addRange(postRange);
+        sel.addRange(targetRange);
       }
 
-      const EventCtor =
-        (doc.defaultView as (Window & { InputEvent?: typeof InputEvent }) | null)?.InputEvent ??
-        (typeof InputEvent === 'function' ? InputEvent : Event);
-      try {
-        inputEl.dispatchEvent(
-          new EventCtor('input', {
-            bubbles: true,
-            inputType: 'insertReplacementText',
-            data: replacement,
-          } as InputEventInit),
-        );
-      } catch {
-        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      let appliedViaExecCommand = false;
+      if (typeof doc.execCommand === 'function') {
+        try {
+          const expectedBefore = (blockEl.textContent ?? '').slice(0, startOffset);
+          const expectedAfter = (blockEl.textContent ?? '').slice(endOffset);
+          const ok = doc.execCommand('insertText', false, replacement);
+          const actualNow = (blockEl.textContent ?? '').replace(/\u00A0/g, ' ');
+          const expectedNow = `${expectedBefore}${replacement}${expectedAfter}`.replace(
+            /\u00A0/g,
+            ' ',
+          );
+          if (ok && actualNow === expectedNow) {
+            appliedViaExecCommand = true;
+          }
+        } catch {
+          appliedViaExecCommand = false;
+        }
       }
-    }
 
-    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  });
+      if (!appliedViaExecCommand) {
+        // Fallback DOM range replacement (e.g. jsdom / environments without contenteditable execCommand)
+        const fallbackRange = buildRangeForTextOffsets(doc, blockEl, startOffset, endOffset);
+        if (!fallbackRange) return false;
+        fallbackRange.deleteContents();
+        const textNode = doc.createTextNode(replacement);
+        fallbackRange.insertNode(textNode);
+        blockEl.normalize();
+
+        const caretPos = startOffset + replacement.length;
+        const postRange = buildRangeForTextOffsets(doc, blockEl, caretPos, caretPos);
+        if (sel && postRange) {
+          sel.removeAllRanges();
+          sel.addRange(postRange);
+        }
+
+        const EventCtor =
+          (doc.defaultView as (Window & { InputEvent?: typeof InputEvent }) | null)?.InputEvent ??
+          (typeof InputEvent === 'function' ? InputEvent : Event);
+        try {
+          inputEl.dispatchEvent(
+            new EventCtor('input', {
+              bubbles: true,
+              inputType: 'insertReplacementText',
+              data: replacement,
+            } as InputEventInit),
+          );
+        } catch {
+          inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }),
+  );
 }
 
 export function readGeminiComposerPlainText(doc: Document): string {

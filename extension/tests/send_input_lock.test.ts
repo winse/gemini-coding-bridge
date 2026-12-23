@@ -556,4 +556,124 @@ describe('Bounce-free send focus guard, left composer lock, and workbench send-m
     // No 50ms focus storm (at most initial write + capped repair)
     expect(focusCount).toBeLessThanOrEqual(4);
   });
+
+  it('sendMessageToGemini receives browser-trusted execCommand input/beforeinput events while host composer send lock is active', async () => {
+    window.history.replaceState({}, '', '/app/exec-input-lock');
+    document.body.innerHTML = `
+      <main>
+        <input-area-v2 id="composer-area">
+          <rich-textarea>
+            <div id="ql" class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+          </rich-textarea>
+          <button id="send-btn" class="send-button" aria-label="Send message" disabled>Send</button>
+        </input-area-v2>
+      </main>
+    `;
+
+    const input = document.getElementById('ql')!;
+    const sendBtn = document.getElementById('send-btn') as HTMLButtonElement;
+
+    // Mirror Chromium behavior: document.execCommand('insertText'/'delete') dispatches
+    // browser-generated `input` (and potentially `beforeinput`) events with `isTrusted === true`.
+    const origExecCommand = document.execCommand;
+    document.execCommand = ((commandId: string, _showUI?: boolean, value?: string) => {
+      const target = (document.activeElement as HTMLElement | null) ?? input;
+      if (commandId === 'delete') {
+        const beforeEv = new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'deleteContentBackward',
+        }) as InputEvent & { __testTrusted?: boolean };
+        beforeEv.__testTrusted = true;
+        if (!target.dispatchEvent(beforeEv)) return false;
+        target.textContent = '';
+        const inputEv = new InputEvent('input', {
+          bubbles: true,
+          inputType: 'deleteContentBackward',
+        }) as InputEvent & { __testTrusted?: boolean };
+        inputEv.__testTrusted = true;
+        target.dispatchEvent(inputEv);
+        return true;
+      }
+      if (commandId === 'insertText') {
+        const str = value ?? '';
+        const beforeEv = new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: str,
+        }) as InputEvent & { __testTrusted?: boolean };
+        beforeEv.__testTrusted = true;
+        if (!target.dispatchEvent(beforeEv)) return false;
+        target.textContent = str;
+        const inputEv = new InputEvent('input', {
+          bubbles: true,
+          inputType: 'insertText',
+          data: str,
+        }) as InputEvent & { __testTrusted?: boolean };
+        inputEv.__testTrusted = true;
+        target.dispatchEvent(inputEv);
+        return true;
+      }
+      return true;
+    }) as typeof document.execCommand;
+
+    let receivedInputCount = 0;
+    let submitted = '';
+    input.addEventListener('input', () => {
+      receivedInputCount += 1;
+      const text = readComposerInputText(input);
+      input.classList.toggle('ql-blank', text.length === 0);
+      sendBtn.disabled = text.length === 0;
+    });
+    sendBtn.addEventListener('click', () => {
+      if (sendBtn.disabled) return;
+      submitted = readComposerInputText(input);
+      input.replaceChildren();
+      input.classList.add('ql-blank');
+      sendBtn.disabled = true;
+    });
+
+    const isTrustedTest = (ev: Event) =>
+      ev.isTrusted || Boolean((ev as { __testTrusted?: boolean }).__testTrusted);
+    const release = acquireHostComposerSendLock(document, {
+      isTrustedEvent: isTrustedTest,
+    });
+    try {
+      // Lock style must not force user-select: none on rich-text editors
+      const lockStyle = document.getElementById('gcb-host-composer-send-lock-style');
+      expect(lockStyle?.textContent ?? '').not.toContain('user-select: none');
+
+      // Real user trusted beforeinput outside programmatic write is still blocked
+      const userBeforeInput = new InputEvent('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertText',
+        data: 'x',
+      }) as InputEvent & { __testTrusted?: boolean };
+      userBeforeInput.__testTrusted = true;
+      input.dispatchEvent(userBeforeInput);
+      expect(userBeforeInput.defaultPrevented).toBe(true);
+
+      const receipt = await sendMessageToGemini(
+        document,
+        '继续',
+        { documentId: 'doc-lock-exec', conversationKey: 'conv:exec-input-lock' },
+        {
+          documentId: 'doc-lock-exec',
+          getHref: () => window.location.href,
+          pollIntervalMs: 15,
+          clickConfirmTimeoutMs: 60,
+          sendWaitTimeoutMs: 1500,
+        },
+      );
+
+      expect(receipt.ok).toBe(true);
+      expect(receivedInputCount).toBeGreaterThanOrEqual(1);
+      expect(submitted).toBe('继续');
+    } finally {
+      release();
+      document.execCommand = origExecCommand;
+    }
+  });
 });
