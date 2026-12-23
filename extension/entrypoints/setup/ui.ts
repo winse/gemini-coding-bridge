@@ -43,6 +43,13 @@ export interface SetupPreferencesPatch {
 export interface SetupPageController {
   detectedExtensionId: string;
   checkConnection(): Promise<BridgeDashboardState>;
+  pickHostDir?(): Promise<{
+    directory: string;
+    hasHostExe: boolean;
+    hostExePath: string;
+    state: BridgeDashboardState;
+  }>;
+  setHostDir?(hostDir: string | null): Promise<BridgeDashboardState>;
   pickWorkspace(allowSubdirectoryDispatch?: boolean): Promise<BridgeDashboardState>;
   selectWorkspace?(workspaceId: string): Promise<BridgeDashboardState>;
   updateWorkspaceOptions?(
@@ -76,6 +83,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
   let pendingPrefSaves = 0;
   let prefsInitializedFromState = false;
   let dockEnvInitializedFromState = false;
+  let hostDirInitializedFromState = false;
+  let hostDirBusy = false;
   const dirtyPrefKeys = new Set<keyof typeof form>();
   let cmdSaveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let slotsSaveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -86,6 +95,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
   const form = {
     extensionId: controller.detectedExtensionId.trim(),
+    hostDir: '',
     // Round-1 First Session Bootstrap & Safety Policies
     mode: 'agent' as PermissionMode,
     approvalPolicy: 'smart' as ApprovalPolicy,
@@ -463,11 +473,12 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     const verifyBox = el('div', `verify-box ${hostReady ? 'connected' : ''}`.trim());
     verifyBox.dataset.testid = 'verify-status-box';
     if (hostReady && dashboard?.hostInfo) {
+      const info = dashboard.hostInfo;
       verifyBox.append(
         el(
           'div',
           'badge-ok',
-          `● 本地助手已连接 · v${dashboard.hostInfo.hostVersion} (${dashboard.hostInfo.os}/${dashboard.hostInfo.arch})`,
+          `● 本地助手已连接 · v${info.hostVersion} (${info.os}/${info.arch})`,
         ),
         el(
           'div',
@@ -475,6 +486,15 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           '状态正常 · 文件读写与终端命令将使用当前电脑登录用户的权限运行',
         ),
       );
+      if (info.hostExePath) {
+        const pathLine = el(
+          'div',
+          'host-path-line',
+          `当前程序（${info.usingDefaultHostDir === false ? '自定义目录' : '默认 AppData'}）：${info.hostExePath}`,
+        );
+        pathLine.dataset.testid = 'host-exe-path';
+        verifyBox.appendChild(pathLine);
+      }
     } else {
       verifyBox.append(
         el('div', 'badge-err', '○ 尚未连接到本地助手'),
@@ -492,6 +512,77 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     }
     bindCard.appendChild(verifyBox);
 
+    const defaultHostDirDisplay =
+      dashboard?.hostInfo?.defaultHostDir || '%LOCALAPPDATA%\\GeminiCodingBridge';
+    const hostDirGroup = el('div', 'field-group');
+    const hostDirLabelRow = el('div', 'field-label-row');
+    hostDirLabelRow.append(
+      el('label', 'field-label', '本地助手程序目录（默认 AppData，也可指定自定义路径）'),
+      el(
+        'span',
+        'field-hint',
+        dashboard?.hostInfo?.usingDefaultHostDir === false ? '当前：自定义路径' : '当前：默认 AppData',
+      ),
+    );
+    hostDirGroup.appendChild(hostDirLabelRow);
+
+    const hostDirInputRow = el('div', 'input-row');
+    const hostDirInput = el('input', 'text-input mono') as HTMLInputElement;
+    hostDirInput.type = 'text';
+    hostDirInput.value = form.hostDir;
+    hostDirInput.placeholder = `留空默认：${defaultHostDirDisplay}`;
+    hostDirInput.dataset.testid = 'input-host-dir';
+    hostDirInput.disabled = hostDirBusy;
+    hostDirInput.addEventListener('input', () => {
+      form.hostDir = hostDirInput.value;
+      dirtyPrefKeys.add('hostDir');
+    });
+
+    const pickHostDirBtn = el('button', 'btn', '浏览…');
+    pickHostDirBtn.type = 'button';
+    pickHostDirBtn.dataset.testid = 'btn-pick-host-dir';
+    pickHostDirBtn.disabled = !hostReady || !controller.pickHostDir || hostDirBusy;
+    pickHostDirBtn.addEventListener('click', () => {
+      if (!controller.pickHostDir || hostDirBusy) return;
+      hostDirBusy = true;
+      render();
+      void (async () => {
+        try {
+          const picked = await controller.pickHostDir!();
+          form.hostDir = picked.directory;
+          dirtyPrefKeys.add('hostDir');
+          applyDashboardState(picked.state);
+          hostDirBusy = false;
+          render();
+          if (picked.hasHostExe) {
+            showToast('已选择目录，点击「应用目录并重连」即可生效。', { kind: 'info' });
+          } else {
+            showToast(
+              '所选目录中暂未找到 gcb-host.exe，请先编译或确认目录正确后再应用。',
+              { kind: 'error', durationMs: 5500 },
+            );
+          }
+        } catch (err) {
+          hostDirBusy = false;
+          render();
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/cancel/i.test(msg)) {
+            showToast(msg, { kind: 'error' });
+          }
+        }
+      })();
+    });
+    hostDirInputRow.append(hostDirInput, pickHostDirBtn);
+    hostDirGroup.appendChild(hostDirInputRow);
+    hostDirGroup.appendChild(
+      el(
+        'div',
+        'field-hint',
+        `默认路径：${defaultHostDirDisplay}。留空或点「恢复默认」会切回 AppData；也可填写开发构建目录（如 host\\target\\release），切换后自动重连，授权目录与历史数据不受影响。`,
+      ),
+    );
+    bindCard.appendChild(hostDirGroup);
+
     const bindBtnRow = el('div', 'btn-row');
     const pingBtn = el(
       'button',
@@ -500,7 +591,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     );
     pingBtn.type = 'button';
     pingBtn.dataset.testid = 'btn-verify-handshake';
-    pingBtn.disabled = !idValid;
+    pingBtn.disabled = !idValid || hostDirBusy;
     pingBtn.addEventListener('click', () => {
       void (async () => {
         try {
@@ -520,7 +611,88 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         }
       })();
     });
-    bindBtnRow.appendChild(pingBtn);
+
+    const applyHostDirBtn = el(
+      'button',
+      'btn',
+      hostDirBusy ? '正在切换并重连…' : '应用目录并重连',
+    );
+    applyHostDirBtn.type = 'button';
+    applyHostDirBtn.dataset.testid = 'btn-apply-host-dir';
+    applyHostDirBtn.disabled = !hostReady || !controller.setHostDir || hostDirBusy;
+    applyHostDirBtn.addEventListener('click', () => {
+      if (!controller.setHostDir || hostDirBusy) return;
+      const requestedDir = form.hostDir.trim() || null;
+      hostDirBusy = true;
+      render();
+      void (async () => {
+        try {
+          const next = await controller.setHostDir!(requestedDir);
+          dirtyPrefKeys.delete('hostDir');
+          hostDirInitializedFromState = false;
+          applyDashboardState(next);
+          hostDirBusy = false;
+          render();
+          if (next.hostConnected && next.hostInfo) {
+            showToast(
+              `已切换并重连到本地助手 v${next.hostInfo.hostVersion}（${next.hostInfo.usingDefaultHostDir === false ? '自定义路径' : '默认 AppData'}）`,
+              { kind: 'success', durationMs: 4000 },
+            );
+          } else {
+            showToast(
+              `目录已写入清单，但重连失败：${next.hostError ?? '请检查路径后重试'}`,
+              { kind: 'error', durationMs: 5500 },
+            );
+          }
+        } catch (err) {
+          hostDirBusy = false;
+          render();
+          showToast(err instanceof Error ? err.message : String(err), { kind: 'error' });
+        }
+      })();
+    });
+
+    const resetHostDirBtn = el('button', 'btn', '恢复默认 (AppData)');
+    resetHostDirBtn.type = 'button';
+    resetHostDirBtn.dataset.testid = 'btn-reset-host-dir';
+    resetHostDirBtn.disabled =
+      !hostReady ||
+      !controller.setHostDir ||
+      hostDirBusy ||
+      (dashboard?.hostInfo?.usingDefaultHostDir === true && form.hostDir.trim() === '');
+    resetHostDirBtn.addEventListener('click', () => {
+      if (!controller.setHostDir || hostDirBusy) return;
+      hostDirBusy = true;
+      render();
+      void (async () => {
+        try {
+          const next = await controller.setHostDir!(null);
+          form.hostDir = '';
+          dirtyPrefKeys.delete('hostDir');
+          hostDirInitializedFromState = false;
+          applyDashboardState(next);
+          hostDirBusy = false;
+          render();
+          if (next.hostConnected && next.hostInfo) {
+            showToast(
+              `已恢复默认 AppData 目录并重连（v${next.hostInfo.hostVersion}）`,
+              { kind: 'success', durationMs: 3600 },
+            );
+          } else {
+            showToast(
+              `已写回默认目录，但重连失败：${next.hostError ?? '请确认默认目录中存在 gcb-host.exe'}`,
+              { kind: 'error', durationMs: 5500 },
+            );
+          }
+        } catch (err) {
+          hostDirBusy = false;
+          render();
+          showToast(err instanceof Error ? err.message : String(err), { kind: 'error' });
+        }
+      })();
+    });
+
+    bindBtnRow.append(pingBtn, applyHostDirBtn, resetHostDirBtn);
     bindCard.appendChild(bindBtnRow);
     leftCol.appendChild(bindCard);
 
@@ -1464,6 +1636,23 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       prefsInitializedFromState = true;
       if (applyPreferencesToForm(next.preferences, true)) {
         formChanged = true;
+      }
+    }
+    if (next.hostInfo && !dirtyPrefKeys.has('hostDir')) {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isEditingHostDir = activeEl?.dataset?.testid === 'input-host-dir';
+      if (!isEditingHostDir) {
+        const nextHostDir =
+          next.hostInfo.usingDefaultHostDir === false && next.hostInfo.hostDir
+            ? next.hostInfo.hostDir
+            : '';
+        if (!hostDirInitializedFromState || form.hostDir !== nextHostDir) {
+          hostDirInitializedFromState = true;
+          if (form.hostDir !== nextHostDir) {
+            form.hostDir = nextHostDir;
+            formChanged = true;
+          }
+        }
       }
     }
     if (!dockEnvInitializedFromState && next.dockAgentStatus) {

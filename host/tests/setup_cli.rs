@@ -1,8 +1,11 @@
+use gcb_host::rpc::HostServer;
 use gcb_host::setup::{
-    inspect_setup_snapshot, run_setup_bind, run_setup_doctor, run_setup_register,
-    validate_extension_id, BindOptions, RegisterOptions, HOST_MANIFEST_FILENAME,
+    host_executable_filename, inspect_setup_snapshot, run_setup_bind, run_setup_doctor,
+    run_setup_register, update_native_host_binary_dir, validate_extension_id, BindOptions,
+    RegisterOptions, HOST_MANIFEST_FILENAME,
 };
-use serde_json::Value;
+use gcb_host::transport::RpcRequest;
+use serde_json::{json, Value};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -144,4 +147,132 @@ fn setup_bind_deploys_host_and_skips_identical_recopy() {
     .expect("second bind succeeds");
     assert!(!second.host_copied);
     assert!(second.doctor.healthy);
+}
+
+#[test]
+fn update_native_host_binary_dir_switches_between_custom_dir_and_default_preserving_origins() {
+    std::env::set_var("GCB_SKIP_WIN_REG_CHECK", "1");
+    let exe_name = host_executable_filename();
+    let default_dir = TempDir::new().unwrap();
+    let custom_dir = TempDir::new().unwrap();
+    let empty_dir = TempDir::new().unwrap();
+
+    let default_exe = default_dir.path().join(exe_name);
+    let custom_exe = custom_dir.path().join(exe_name);
+    let wrong_exe = custom_dir.path().join("other-tool.exe");
+    std::fs::write(&default_exe, b"default-bin").unwrap();
+    std::fs::write(&custom_exe, b"custom-bin").unwrap();
+    std::fs::write(&wrong_exe, b"wrong-bin").unwrap();
+
+    let custom_ext_id = "abcdefghijklmnopabcdefghijklmnop";
+    run_setup_register(RegisterOptions {
+        extension_id: custom_ext_id.to_string(),
+        install_dir: default_dir.path().to_path_buf(),
+        data_dir: default_dir.path().to_path_buf(),
+        host_exe_path: Some(default_exe.clone()),
+        initial_workspace: None,
+        allow_send_to_gemini: true,
+    })
+    .expect("initial register");
+
+    // 1. Switch to custom directory (with surrounding quotes + whitespace)
+    let quoted_custom = format!("  \"{}\"  ", custom_dir.path().display());
+    let switched = update_native_host_binary_dir(default_dir.path(), Some(&quoted_custom), None)
+        .expect("switch to custom dir");
+    assert!(switched.ok);
+    assert!(!switched.using_default);
+    assert!(switched.host_exe_path.ends_with(exe_name));
+
+    let manifest_path = default_dir.path().join(HOST_MANIFEST_FILENAME);
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["path"].as_str(), Some(switched.host_exe_path.as_str()));
+    let origins = manifest["allowed_origins"].as_array().unwrap();
+    assert!(
+        origins
+            .iter()
+            .any(|v| v.as_str() == Some(&format!("chrome-extension://{custom_ext_id}/"))),
+        "must preserve existing custom extension ID"
+    );
+
+    // 2. Reject directory missing gcb-host executable
+    let missing_err = update_native_host_binary_dir(
+        default_dir.path(),
+        Some(&empty_dir.path().to_string_lossy()),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(missing_err.code.as_str(), "INVALID_ARGS");
+
+    // 3. Reject pointing to an unrelated executable
+    let wrong_err = update_native_host_binary_dir(
+        default_dir.path(),
+        Some(&wrong_exe.to_string_lossy()),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(wrong_err.code.as_str(), "INVALID_ARGS");
+
+    // 4. Reset back to default (AppData/install_dir) with None / blank string
+    let reset = update_native_host_binary_dir(default_dir.path(), None, None)
+        .expect("reset back to default");
+    assert!(reset.ok);
+    assert!(reset.using_default);
+    let manifest_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(
+        manifest_after["path"].as_str(),
+        Some(reset.host_exe_path.as_str())
+    );
+}
+
+#[tokio::test]
+async fn rpc_hello_and_setup_set_host_dir_roundtrip() {
+    std::env::set_var("GCB_SKIP_WIN_REG_CHECK", "1");
+    let exe_name = host_executable_filename();
+    let data_dir = TempDir::new().unwrap();
+    let custom_dir = TempDir::new().unwrap();
+    std::fs::write(data_dir.path().join(exe_name), b"default-bin").unwrap();
+    std::fs::write(custom_dir.path().join(exe_name), b"custom-bin").unwrap();
+
+    let server = HostServer::new(data_dir.path().to_path_buf()).expect("HostServer::new");
+    let hello_resp = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "1".to_string(),
+            method: "hello".to_string(),
+            params: json!({ "protocolVersion": 1 }),
+        })
+        .await;
+    assert!(hello_resp.ok);
+    let hello_res = hello_resp.result.unwrap();
+    assert!(hello_res["hostExePath"].as_str().is_some());
+    assert!(hello_res["hostDir"].as_str().is_some());
+    assert!(hello_res["defaultHostDir"].as_str().is_some());
+
+    let set_resp = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "2".to_string(),
+            method: "setup.set_host_dir".to_string(),
+            params: json!({
+                "hostDir": custom_dir.path().to_string_lossy(),
+                "extensionId": "abcdefghijklmnopabcdefghijklmnop"
+            }),
+        })
+        .await;
+    assert!(set_resp.ok, "error: {:?}", set_resp.error);
+    let set_res = set_resp.result.unwrap();
+    assert_eq!(set_res["usingDefault"], false);
+
+    let reset_resp = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "3".to_string(),
+            method: "setup.set_host_dir".to_string(),
+            params: json!({ "hostDir": null }),
+        })
+        .await;
+    assert!(reset_resp.ok, "error: {:?}", reset_resp.error);
+    assert_eq!(reset_resp.result.unwrap()["usingDefault"], true);
 }

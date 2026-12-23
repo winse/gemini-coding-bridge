@@ -734,6 +734,31 @@ impl HostServer {
         Ok(serde_json::to_value(status).unwrap_or_else(|_| json!({})))
     }
 
+    pub(super) async fn handle_setup_pick_host_dir(&self) -> HostResult<Value> {
+        let exe_name = crate::setup::host_executable_filename();
+        let prompt = format!("选择包含 {exe_name} 的本地助手目录");
+        let chosen = pick_native_folder(Some(&prompt)).await?;
+        let normalized_dir = crate::setup::normalize_manifest_exe_path(&chosen);
+        let candidate_exe = normalized_dir.join(exe_name);
+        let has_host_exe = candidate_exe.is_file();
+        Ok(json!({
+            "directory": normalized_dir.to_string_lossy().to_string(),
+            "hasHostExe": has_host_exe,
+            "hostExePath": candidate_exe.to_string_lossy().to_string(),
+        }))
+    }
+
+    pub(super) fn handle_setup_set_host_dir(&self, params: &Value) -> HostResult<Value> {
+        let host_dir = params.get("hostDir").and_then(|v| v.as_str());
+        let extension_id = params.get("extensionId").and_then(|v| v.as_str());
+        let report = crate::setup::update_native_host_binary_dir(
+            &self.inner.data_dir,
+            host_dir,
+            extension_id,
+        )?;
+        Ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
+    }
+
     pub(super) fn handle_setup_init_profile(&self, params: &Value) -> HostResult<Value> {
         let profile_dir = params
             .get("profileDir")

@@ -76,9 +76,30 @@ export interface HostHelloInfo {
   arch: string;
   maxFrameBytes: number;
   privilegeNotice: string;
+  hostExePath?: string;
+  hostDir?: string;
+  defaultHostDir?: string;
+  manifestPath?: string;
+  usingDefaultHostDir?: boolean;
   outputFilter?: OutputFilterSnapshot;
   selectorOverrides?: SelectorOverridesSnapshot;
   capabilities: string[];
+}
+
+export interface PickHostDirResult {
+  directory: string;
+  hasHostExe: boolean;
+  hostExePath: string;
+}
+
+export interface HostDirUpdateReport {
+  ok: boolean;
+  hostDir: string;
+  hostExePath: string;
+  defaultHostDir: string;
+  usingDefault: boolean;
+  manifestPath: string;
+  registryWritten: boolean;
 }
 
 export interface WorkspaceBootstrapSnapshot {
@@ -320,6 +341,12 @@ export interface WorkspaceFileChunkResult {
 export interface ToolClient {
   hello(): Promise<HostHelloInfo>;
   health(): Promise<Record<string, unknown>>;
+  disconnect?(): void;
+  pickHostDir?(): Promise<PickHostDirResult>;
+  setHostDir?(params: {
+    hostDir?: string | null;
+    extensionId?: string;
+  }): Promise<HostDirUpdateReport>;
   pickWorkspace(
     allowSendToGemini: boolean,
     opts?: { allowSubdirectoryDispatch?: boolean },
@@ -575,6 +602,10 @@ export class NativeHostClient implements ToolClient {
     return this.transport.onDisconnect(cb);
   }
 
+  disconnect(): void {
+    this.transport.disconnect();
+  }
+
   onHostCommand(cb: (cmd: HostCommandEnvelope) => void): () => void {
     return this.transport.onHostCommand(cb);
   }
@@ -674,6 +705,28 @@ export class NativeHostClient implements ToolClient {
       {},
       10_000,
     )) as unknown as DockAgentConfigSnapshot;
+  }
+
+  async pickHostDir(): Promise<PickHostDirResult> {
+    return (await this.transport.request(
+      'setup.pick_host_dir',
+      {},
+      120_000,
+    )) as unknown as PickHostDirResult;
+  }
+
+  async setHostDir(params: {
+    hostDir?: string | null;
+    extensionId?: string;
+  }): Promise<HostDirUpdateReport> {
+    return (await this.transport.request(
+      'setup.set_host_dir',
+      {
+        hostDir: params.hostDir ?? null,
+        ...(params.extensionId ? { extensionId: params.extensionId } : {}),
+      },
+      15_000,
+    )) as unknown as HostDirUpdateReport;
   }
 
   async installDockAgent(params: {

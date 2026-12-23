@@ -839,4 +839,106 @@ describe('SidePanel Settings Management Panel (Migrated Metadata)', () => {
 
     root.remove();
   });
+
+  it('Setup Card 1 displays connected host exe path and supports picking, switching to custom dir, and resetting to default AppData', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const defaultDir = 'C:\\Users\\demo\\AppData\\Local\\GeminiCodingBridge';
+    const customDir = 'E:\\winsegit\\gemini-coding-bridge\\host\\target\\release';
+
+    let currentState = makeDashboardState({
+      hostInfo: {
+        hostName: NATIVE_HOST_ID,
+        hostVersion: '0.3.3',
+        protocolVersion: 1,
+        os: 'windows',
+        arch: 'x86_64',
+        maxFrameBytes: 972800,
+        capabilities: ['fs', 'setup.hostDirSwitch'],
+        privilegeNotice: 'Commands execute with current OS user privileges',
+        hostExePath: `${defaultDir}\\gcb-host.exe`,
+        hostDir: defaultDir,
+        defaultHostDir: defaultDir,
+        usingDefaultHostDir: true,
+      },
+    });
+
+    const pickHostDir = vi.fn(async () => ({
+      directory: customDir,
+      hasHostExe: true,
+      hostExePath: `${customDir}\\gcb-host.exe`,
+      state: currentState,
+    }));
+    const setHostDir = vi.fn(async (hostDir: string | null) => {
+      const usingDefault = !hostDir;
+      const effectiveDir = hostDir ?? defaultDir;
+      currentState = makeDashboardState({
+        ...currentState,
+        hostInfo: {
+          ...currentState.hostInfo!,
+          hostVersion: usingDefault ? '0.3.3' : '0.3.4',
+          hostDir: effectiveDir,
+          hostExePath: `${effectiveDir}\\gcb-host.exe`,
+          usingDefaultHostDir: usingDefault,
+        },
+      });
+      return currentState;
+    });
+
+    const app = mountSetupPageApp(root, {
+      detectedExtensionId: VALID_EXT_ID,
+      checkConnection: vi.fn(async () => currentState),
+      pickHostDir,
+      setHostDir,
+      pickWorkspace: vi.fn(async () => currentState),
+      savePreferences: vi.fn(async () => currentState),
+      openGeminiWeb: vi.fn(async () => undefined),
+    });
+
+    app.updateDashboard(currentState);
+
+    // Displays connected default AppData path and leaves input empty with default placeholder
+    expect(root.querySelector('[data-testid="host-exe-path"]')?.textContent).toContain(
+      `${defaultDir}\\gcb-host.exe`,
+    );
+    const dirInput = () => root.querySelector<HTMLInputElement>('[data-testid="input-host-dir"]')!;
+    expect(dirInput().value).toBe('');
+    expect(dirInput().placeholder).toContain(defaultDir);
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-reset-host-dir"]')!.disabled,
+    ).toBe(true);
+
+    // Browse fills custom directory
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-pick-host-dir"]')!.click();
+    await vi.waitFor(() => {
+      expect(pickHostDir).toHaveBeenCalledTimes(1);
+      expect(dirInput().value).toBe(customDir);
+    });
+
+    // Apply switches and reconnects to custom directory
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-apply-host-dir"]')!.click();
+    await vi.waitFor(() => {
+      expect(setHostDir).toHaveBeenCalledWith(customDir);
+      expect(root.querySelector('[data-testid="host-exe-path"]')?.textContent).toContain(
+        `${customDir}\\gcb-host.exe`,
+      );
+      expect(root.querySelector('[data-testid="verify-status-box"]')?.textContent).toContain('v0.3.4');
+    });
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-testid="btn-reset-host-dir"]')!.disabled,
+    ).toBe(false);
+
+    // Reset restores default AppData directory
+    root.querySelector<HTMLButtonElement>('[data-testid="btn-reset-host-dir"]')!.click();
+    await vi.waitFor(() => {
+      expect(setHostDir).toHaveBeenCalledWith(null);
+      expect(root.querySelector('[data-testid="host-exe-path"]')?.textContent).toContain(
+        `${defaultDir}\\gcb-host.exe`,
+      );
+    });
+    expect(dirInput().value).toBe('');
+
+    root.remove();
+  });
 });

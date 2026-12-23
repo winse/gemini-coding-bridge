@@ -481,6 +481,64 @@ export async function handleWorkspaceAndSystemUiAction(
                 sendResponse({ ok: true, state: await stateFor() });
                 return true;
               }
+              case 'pickHostDir': {
+                if (!hostClient.pickHostDir) {
+                  throw new Error('当前环境不支持选择本地助手目录');
+                }
+                let picked;
+                try {
+                  picked = await hostClient.pickHostDir();
+                } catch (err) {
+                  const raw = err instanceof Error ? err.message : String(err);
+                  if (/Unknown RPC method/i.test(raw)) {
+                    throw new Error(
+                      '当前连接的本地助手版本较旧，不支持在线浏览目录；请先同步新版 gcb-host.exe 后重试',
+                    );
+                  }
+                  throw err;
+                }
+                sendResponse({
+                  ok: true,
+                  directory: picked.directory,
+                  hasHostExe: picked.hasHostExe,
+                  hostExePath: picked.hostExePath,
+                  state: await stateFor(),
+                });
+                return true;
+              }
+              case 'setHostDir': {
+                if (!hostClient.setHostDir) {
+                  throw new Error('当前环境不支持修改本地助手目录');
+                }
+                let report;
+                try {
+                  report = await hostClient.setHostDir({
+                    hostDir: msg.hostDir ?? null,
+                    extensionId:
+                      msg.extensionId ??
+                      (typeof chrome !== 'undefined' ? chrome.runtime?.id : undefined),
+                  });
+                } catch (err) {
+                  const raw = err instanceof Error ? err.message : String(err);
+                  if (/Unknown RPC method/i.test(raw)) {
+                    throw new Error(
+                      '当前连接的本地助手版本较旧，不支持在线切换目录；请先更新安装目录中的 gcb-host.exe 后重试',
+                    );
+                  }
+                  throw err;
+                }
+                // Force-close the current Native Messaging Host process so Chrome immediately
+                // spawns the executable at the newly configured path on reconnect.
+                hostClient.disconnect?.();
+                await new Promise<void>((r) => setTimeout(r, 120));
+                await refreshHostConnection();
+                sendResponse({
+                  ok: true,
+                  report,
+                  state: await stateFor(),
+                });
+                return true;
+              }
               case 'reloadSelectorOverrides': {
                 await env.reloadSelectorOverrides?.();
                 sendResponse({ ok: true, state: await stateFor() });

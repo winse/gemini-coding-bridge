@@ -382,6 +382,8 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'requestCompaction' }
   | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
   | { channel: 'gcb:ui-action'; action: 'checkConnection' }
+  | { channel: 'gcb:ui-action'; action: 'pickHostDir' }
+  | { channel: 'gcb:ui-action'; action: 'setHostDir'; hostDir?: string | null; extensionId?: string }
   | { channel: 'gcb:ui-action'; action: 'reloadSelectorOverrides' }
   | { channel: 'gcb:ui-action'; action: 'openUsagePage' }
   | { channel: 'gcb:ui-action'; action: 'pickWorkspace'; allowSubdirectoryDispatch?: boolean }

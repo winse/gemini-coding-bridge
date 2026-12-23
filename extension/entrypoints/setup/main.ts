@@ -10,16 +10,23 @@ import {
 } from '../../src/storage/preferences';
 import { mountSetupPageApp } from './ui';
 
-async function sendAction(msg: SidePanelActionMessage): Promise<BridgeDashboardState> {
-  const resp = (await chrome.runtime.sendMessage(msg)) as {
-    ok: boolean;
-    state?: BridgeDashboardState;
-    error?: string;
-  };
+async function sendActionRaw<T extends { ok: boolean; state?: BridgeDashboardState; error?: string }>(
+  msg: SidePanelActionMessage,
+): Promise<T> {
+  const resp = (await chrome.runtime.sendMessage(msg)) as T;
   if (!resp?.ok || !resp.state) {
     throw new Error(resp?.error ?? '保存设置失败，请重试');
   }
-  return resp.state;
+  return resp;
+}
+
+async function sendAction(msg: SidePanelActionMessage): Promise<BridgeDashboardState> {
+  const resp = await sendActionRaw<{
+    ok: boolean;
+    state?: BridgeDashboardState;
+    error?: string;
+  }>(msg);
+  return resp.state!;
 }
 
 export function bootstrapSetup(): ReturnType<typeof mountSetupPageApp> | null {
@@ -34,6 +41,30 @@ export function bootstrapSetup(): ReturnType<typeof mountSetupPageApp> | null {
     detectedExtensionId,
     async checkConnection() {
       return sendAction({ channel: 'gcb:ui-action', action: 'checkConnection' });
+    },
+    async pickHostDir() {
+      const resp = await sendActionRaw<{
+        ok: boolean;
+        directory: string;
+        hasHostExe: boolean;
+        hostExePath: string;
+        state?: BridgeDashboardState;
+        error?: string;
+      }>({ channel: 'gcb:ui-action', action: 'pickHostDir' });
+      return {
+        directory: resp.directory,
+        hasHostExe: resp.hasHostExe,
+        hostExePath: resp.hostExePath,
+        state: resp.state!,
+      };
+    },
+    async setHostDir(hostDir) {
+      return sendAction({
+        channel: 'gcb:ui-action',
+        action: 'setHostDir',
+        hostDir,
+        extensionId: detectedExtensionId,
+      });
     },
     async pickWorkspace(allowSubdirectoryDispatch = true) {
       return sendAction({

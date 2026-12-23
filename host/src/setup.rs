@@ -80,6 +80,18 @@ pub struct BindReport {
     pub host_copied: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDirUpdateReport {
+    pub ok: bool,
+    pub host_dir: String,
+    pub host_exe_path: String,
+    pub default_host_dir: String,
+    pub using_default: bool,
+    pub manifest_path: String,
+    pub registry_written: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalWorkspaceDetail {
@@ -170,7 +182,7 @@ pub fn build_native_host_manifest(host_exe_path: &Path, extension_id: &str) -> H
 }
 
 /// Strips Windows extended-length path prefix (`\\?\`) so Chrome Native Messaging manifest paths remain clean.
-fn normalize_manifest_exe_path(path: &Path) -> PathBuf {
+pub fn normalize_manifest_exe_path(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {
@@ -192,7 +204,7 @@ fn sha256_file(path: &Path) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub fn same_filesystem_path(a: &Path, b: &Path) -> bool {
     let na = normalize_manifest_exe_path(a);
     let nb = normalize_manifest_exe_path(b);
     #[cfg(windows)]
@@ -204,6 +216,171 @@ fn same_path(a: &Path, b: &Path) -> bool {
     {
         na == nb
     }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    same_filesystem_path(a, b)
+}
+
+pub fn host_executable_filename() -> &'static str {
+    if cfg!(windows) {
+        "gcb-host.exe"
+    } else {
+        "gcb-host"
+    }
+}
+
+fn read_manifest_allowed_extension_ids(manifest_path: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("allowed_origins").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            continue;
+        };
+        if let Some(id) = s
+            .strip_prefix("chrome-extension://")
+            .and_then(|rest| rest.strip_suffix('/'))
+            .and_then(|raw_id| validate_extension_id(raw_id).ok())
+        {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn matches_expected_host_exe_name(path: &Path) -> bool {
+    let expected = host_executable_filename();
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        name.eq_ignore_ascii_case(expected)
+    }
+    #[cfg(not(windows))]
+    {
+        name == expected
+    }
+}
+
+/// Switches Chrome Native Messaging Host manifest `"path"` to a custom directory (or back to the
+/// default `install_dir`, e.g. `%LOCALAPPDATA%\GeminiCodingBridge` when `custom_dir_or_exe` is
+/// `None` / blank). Preserves all existing valid `allowed_origins` plus built-in fixed IDs.
+pub fn update_native_host_binary_dir(
+    install_dir: &Path,
+    custom_dir_or_exe: Option<&str>,
+    fallback_extension_id: Option<&str>,
+) -> HostResult<HostDirUpdateReport> {
+    let exe_name = host_executable_filename();
+    let default_dir = normalize_manifest_exe_path(install_dir);
+    let cleaned = custom_dir_or_exe
+        .map(str::trim)
+        .map(|s| {
+            if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+                || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+            {
+                s[1..s.len() - 1].trim()
+            } else {
+                s
+            }
+        })
+        .filter(|s| !s.is_empty());
+
+    let (target_exe, requested_default) = match cleaned {
+        None => (default_dir.join(exe_name), true),
+        Some(raw) => {
+            let input_path = PathBuf::from(raw);
+            if input_path.is_dir() {
+                (input_path.join(exe_name), false)
+            } else if input_path.is_file() {
+                if !matches_expected_host_exe_name(&input_path) {
+                    return Err(HostError::invalid_args(format!(
+                        "仅支持选择目录或 {exe_name} 文件，不能指向其他可执行文件：'{}'",
+                        input_path.display()
+                    )));
+                }
+                (input_path, false)
+            } else if matches_expected_host_exe_name(&input_path) {
+                return Err(HostError::invalid_args(format!(
+                    "指定路径下未找到 {exe_name}：'{}'",
+                    input_path.display()
+                )));
+            } else {
+                return Err(HostError::invalid_args(format!(
+                    "指定目录不存在：'{}'",
+                    input_path.display()
+                )));
+            }
+        }
+    };
+
+    if !target_exe.is_file() {
+        return Err(HostError::invalid_args(if requested_default {
+            format!(
+                "默认目录中未找到 {exe_name}：'{}'（请先同步或安装到默认目录，或指定自定义目录）",
+                target_exe.display()
+            )
+        } else {
+            format!(
+                "指定目录中未找到 {exe_name}：'{}'",
+                target_exe.display()
+            )
+        }));
+    }
+
+    let resolved_exe = normalize_manifest_exe_path(&target_exe);
+    let resolved_dir = resolved_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_dir.clone());
+
+    fs::create_dir_all(install_dir).map_err(|e| {
+        HostError::permission_denied(format!("Cannot create install directory: {e}"))
+    })?;
+    let manifest_path = install_dir.join(HOST_MANIFEST_FILENAME);
+    let mut preserved_ids = read_manifest_allowed_extension_ids(&manifest_path);
+    if let Some(ext_id) = fallback_extension_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(valid) = validate_extension_id(ext_id) {
+            if !preserved_ids.contains(&valid) {
+                preserved_ids.insert(0, valid);
+            }
+        }
+    }
+    let joined_ids = preserved_ids.join(",");
+    let manifest_val = build_native_host_manifest(&resolved_exe, &joined_ids)?;
+    let serialized = serde_json::to_string_pretty(&manifest_val)
+        .map_err(|e| HostError::invalid_protocol(format!("Serialize manifest failed: {e}")))?;
+    fs::write(&manifest_path, format!("{serialized}\n")).map_err(|e| {
+        HostError::permission_denied(format!("Failed writing Native Host manifest: {e}"))
+    })?;
+
+    let registry_written = write_windows_hkcu_registry(&manifest_path)?;
+    let using_default = same_filesystem_path(&resolved_dir, &default_dir);
+
+    Ok(HostDirUpdateReport {
+        ok: true,
+        host_dir: resolved_dir.to_string_lossy().into_owned(),
+        host_exe_path: resolved_exe.to_string_lossy().into_owned(),
+        default_host_dir: default_dir.to_string_lossy().into_owned(),
+        using_default,
+        manifest_path: normalize_manifest_exe_path(&manifest_path)
+            .to_string_lossy()
+            .into_owned(),
+        registry_written,
+    })
 }
 
 /// Copies `source_exe` into `install_dir/gcb-host(.exe)` when requested.
@@ -356,16 +533,21 @@ pub fn inspect_setup_snapshot(install_dir: &Path, data_dir: &Path) -> SetupSnaps
 /// authorize optional workspace, and run doctor. Empty `extension_id` auto-binds all 3 built-in flavor IDs.
 pub fn run_setup_bind(opts: BindOptions) -> HostResult<BindReport> {
     let _ = resolve_allowed_extension_ids(&opts.extension_id)?;
-    let (resolved_host_exe, host_copied) = if opts.copy_host_to_install_dir {
-        deploy_host_executable(&opts.source_host_exe, &opts.install_dir)?
+    let source_host_exe = if opts.source_host_exe.is_dir() {
+        opts.source_host_exe.join(host_executable_filename())
     } else {
-        if !opts.source_host_exe.is_file() {
+        opts.source_host_exe.clone()
+    };
+    let (resolved_host_exe, host_copied) = if opts.copy_host_to_install_dir {
+        deploy_host_executable(&source_host_exe, &opts.install_dir)?
+    } else {
+        if !source_host_exe.is_file() {
             return Err(HostError::invalid_args(format!(
                 "找不到本地 Host 可执行文件：'{}'",
-                opts.source_host_exe.display()
+                source_host_exe.display()
             )));
         }
-        (normalize_manifest_exe_path(&opts.source_host_exe), false)
+        (normalize_manifest_exe_path(&source_host_exe), false)
     };
 
     let setup = run_setup_register(RegisterOptions {

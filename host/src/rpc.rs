@@ -214,6 +214,8 @@ impl HostServer {
             "setup.dock_status" => self.handle_setup_dock_status(),
             "setup.install_agent" => self.handle_setup_install_agent(params),
             "setup.init_profile" => self.handle_setup_init_profile(params),
+            "setup.pick_host_dir" => self.handle_setup_pick_host_dir().await,
+            "setup.set_host_dir" => self.handle_setup_set_host_dir(params),
             "selectors.get_overrides" => {
                 let snap = crate::selector_overrides::load_selector_overrides_snapshot(None);
                 Ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
@@ -342,6 +344,19 @@ impl HostServer {
             }
         }
         let selector_overrides = crate::selector_overrides::load_selector_overrides_snapshot(None);
+        let current_exe = std::env::current_exe()
+            .ok()
+            .map(|p| crate::setup::normalize_manifest_exe_path(&p));
+        let host_dir = current_exe
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let default_host_dir = crate::setup::normalize_manifest_exe_path(&self.inner.data_dir);
+        let manifest_path = default_host_dir.join(crate::setup::HOST_MANIFEST_FILENAME);
+        let using_default_host_dir = host_dir
+            .as_deref()
+            .map(|d| crate::setup::same_filesystem_path(d, &default_host_dir))
+            .unwrap_or(true);
         Ok(json!({
             "hostName": "com.geminicoding.bridge",
             "hostVersion": HOST_VERSION,
@@ -350,10 +365,16 @@ impl HostServer {
             "arch": std::env::consts::ARCH,
             "maxFrameBytes": MAX_FRAME_BYTES,
             "privilegeNotice": "以当前用户权限运行（无系统级容器隔离）",
+            "hostExePath": current_exe.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "hostDir": host_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "defaultHostDir": default_host_dir.to_string_lossy().to_string(),
+            "manifestPath": manifest_path.to_string_lossy().to_string(),
+            "usingDefaultHostDir": using_default_host_dir,
             "outputFilter": self.inner.output_filter.snapshot(),
             "selectorOverrides": selector_overrides,
             "capabilities": [
                 "workspace.nativePicker",
+                "setup.hostDirSwitch",
                 "filesystem.safeRead",
                 "filesystem.atomicEdit",
                 "filesystem.pathLeases",
