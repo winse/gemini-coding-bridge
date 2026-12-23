@@ -166,11 +166,15 @@ function isSubmissionConfirmed(
   check: ConversationSnapshot,
   baseline: ConversationSnapshot,
   targetText: string,
+  emptyDraftSignalsSubmit = true,
 ): boolean {
   if (check.documentId !== baseline.documentId) {
     return false;
   }
-  if (check.composerReady !== false && check.draft.length === 0) {
+  // An empty composer only proves submission if our payload was actually observed in it first;
+  // otherwise a write that silently never landed (focus lost, editor re-mounted, input swallowed)
+  // would be misreported as "sent" while nothing appears on the page.
+  if (emptyDraftSignalsSubmit && check.composerReady !== false && check.draft.length === 0) {
     return true;
   }
   if (check.generating && !isSamePayloadText(check.draft, targetText)) {
@@ -462,6 +466,20 @@ export async function sendMessageToGemini(
   let repopulateAttempts = 0;
   let preClickDraftRepairs = 0;
   let nudgedForDisabledButton = false;
+  let sawOwnDraft = alreadyPopulated;
+  const noteDraftObserved = (draft: string): void => {
+    if (sawOwnDraft || draft.length === 0) return;
+    if (
+      isSamePayloadText(draft, text) ||
+      before.draft.length === 0 ||
+      !isSamePayloadText(draft, before.draft)
+    ) {
+      sawOwnDraft = true;
+    }
+  };
+  noteDraftObserved(readComposerInputText(inputEl));
+  const confirmed = (check: ConversationSnapshot): boolean =>
+    isSubmissionConfirmed(check, baseline, text, sawOwnDraft);
   const startedLoopAt = Date.now();
   const deadline = startedLoopAt + sendWaitTimeoutMs;
 
@@ -479,7 +497,7 @@ export async function sendMessageToGemini(
     const immediate = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const immGuard = validatePreconditions(immediate, expected);
     if (immGuard) return { aborted: immGuard };
-    if (isSubmissionConfirmed(immediate, baseline, text)) {
+    if (confirmed(immediate)) {
       return { confirmed: immediate };
     }
 
@@ -493,7 +511,7 @@ export async function sendMessageToGemini(
       const check = readDomSnapshot(doc, opts.getHref(), opts.documentId);
       const guard = validatePreconditions(check, expected);
       if (guard) return { aborted: guard };
-      if (isSubmissionConfirmed(check, baseline, text)) {
+      if (confirmed(check)) {
         return { confirmed: check };
       }
     }
@@ -505,7 +523,7 @@ export async function sendMessageToGemini(
     const guard = validatePreconditions(cur, expected);
     if (guard) return guard;
 
-    if (clickAttempts > 0 && isSubmissionConfirmed(cur, baseline, text)) {
+    if (clickAttempts > 0 && confirmed(cur)) {
       return buildSuccess(cur);
     }
 
@@ -535,6 +553,7 @@ export async function sendMessageToGemini(
       repopulateAttempts += 1;
       populateComposer(doc, activeInput, text);
       await Promise.resolve();
+      noteDraftObserved(readComposerInputText(activeInput));
     }
 
     let sendBtn = findEnabledSendButton(doc, activeInput);
@@ -548,7 +567,7 @@ export async function sendMessageToGemini(
         const postNudge = readDomSnapshot(doc, opts.getHref(), opts.documentId);
         const postNudgeGuard = validatePreconditions(postNudge, expected);
         if (postNudgeGuard) return postNudgeGuard;
-        if (isSubmissionConfirmed(postNudge, baseline, text)) {
+        if (confirmed(postNudge)) {
           return buildSuccess(postNudge);
         }
         if (!postNudge.generating && postNudge.assistantTurnCount > baseline.assistantTurnCount) {
@@ -560,6 +579,7 @@ export async function sendMessageToGemini(
       if (sendBtn) {
         if (activeInput) {
           const liveDraft = readComposerInputText(activeInput);
+          noteDraftObserved(liveDraft);
           if (
             liveDraft.length > 0 &&
             !isSamePayloadText(liveDraft, text) &&
@@ -620,7 +640,7 @@ export async function sendMessageToGemini(
     const preFallback = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const preGuard = validatePreconditions(preFallback, expected);
     if (preGuard) return preGuard;
-    if (clickAttempts > 0 && isSubmissionConfirmed(preFallback, baseline, text)) {
+    if (clickAttempts > 0 && confirmed(preFallback)) {
       return buildSuccess(preFallback);
     }
     if (!preFallback.generating && preFallback.assistantTurnCount > baseline.assistantTurnCount) {
@@ -637,6 +657,7 @@ export async function sendMessageToGemini(
       populateComposer(doc, fallbackInput, text);
       await Promise.resolve();
     }
+    noteDraftObserved(readComposerInputText(fallbackInput));
 
     runWithTemporaryHostFocus(doc, () => {
       fallbackInput.focus();

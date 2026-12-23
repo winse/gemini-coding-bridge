@@ -427,6 +427,14 @@ export class AgentRuntime {
   private lastAiActivityAtMs = 0;
   private lastAiActivityFingerprint: string | null = null;
   private sendInFlight = false;
+  /**
+   * Monotonic run generation bumped by every explicit `stop()`. In-flight async work (outbound
+   * send retries, local tool batches, background job waits) captures it at start and bails out once
+   * it changes, so a stale pre-stop operation can never block, overwrite, or hijack a fresh
+   * follow-up started right after Stop (where `stopRequested` has already been reset to false).
+   */
+  private runEpoch = 0;
+  private sendInFlightEpoch = -1;
   private largePayloadAsAttachment = true;
   private attachmentThresholdBytes = ATTACHMENT_THRESHOLD_BYTES;
   private attachmentTransportDisabled = false;
@@ -2224,16 +2232,25 @@ export class AgentRuntime {
   /**
    * Adopts a checkpoint forked from a native "branch conversation" action (the branched page already
    * holds the source history), so the Workbench keeps the inherited timeline and round numbering
-   * instead of restarting at round 1. Refuses while this runtime still owns live work.
+   * instead of restarting at round 1.
+   *
+   * While the previous (source) task in this runtime still owns live work (background jobs, subagents,
+   * a pending approval or an in-flight tool batch), passive adoption is refused. When the user
+   * explicitly sends in the branch (`stopLiveWork: true`), that live work is stopped first and the
+   * source task is persisted as `PAUSED` under its own session so it can be resumed from its own
+   * conversation later.
    */
-  async adoptForkedCheckpoint(fork: TaskCheckpoint): Promise<boolean> {
+  async adoptForkedCheckpoint(
+    fork: TaskCheckpoint,
+    opts?: { stopLiveWork?: boolean },
+  ): Promise<boolean> {
     if (this.subagentContext) return false;
     const cur = this.current;
     if (cur && (isActiveAgentState(cur.state) || cur.state === 'STOPPING')) return false;
-    if (cur?.pendingApproval || this.approvalResolver) return false;
-    if (this.jobReactor.hasRunningJobs()) return false;
-    if ((cur?.subagents ?? []).some((s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval')) {
-      return false;
+    if (cur && this.hasLiveWorkForBranchHandoff(cur)) {
+      if (!opts?.stopLiveWork) return false;
+      await this.stopLiveWorkForBranchHandoff(cur);
+      if (this.current !== cur || this.hasLiveWorkForBranchHandoff(cur)) return false;
     }
 
     this.clearAiTimer();
@@ -2568,7 +2585,8 @@ export class AgentRuntime {
     /** Optional freshly-captured page snapshot to skip a redundant pre-send snapshot IPC. */
     initialSnapshot?: ConversationSnapshot;
   }): Promise<void> {
-    if (this.sendInFlight) {
+    // A send left hanging from before an explicit Stop (older run epoch) must never block new sends.
+    if (this.isSendActive()) {
       return;
     }
     const cp = this.current;
@@ -2577,7 +2595,10 @@ export class AgentRuntime {
       return;
     }
 
+    const sendEpoch = this.runEpoch;
+    const isSendStale = () => this.runEpoch !== sendEpoch || this.current !== cp;
     this.sendInFlight = true;
+    this.sendInFlightEpoch = sendEpoch;
     try {
       if (typeof options?.tabId === 'number') {
         cp.binding.tabId = options.tabId;
@@ -2602,6 +2623,7 @@ export class AgentRuntime {
       if (!(await this.ensureHostSessionBound(cp))) {
         return;
       }
+      if (isSendStale()) return;
 
       const preSnap =
         !options?.allowDocumentRebind &&
@@ -2609,6 +2631,7 @@ export class AgentRuntime {
         options.initialSnapshot.documentId === cp.binding.documentId
           ? options.initialSnapshot
           : await this.adapter.snapshot().catch(() => null);
+      if (isSendStale()) return;
       if (preSnap && options?.allowDocumentRebind) {
         if (
           cp.binding.conversationKey === 'conv:new' &&
@@ -2743,7 +2766,7 @@ export class AgentRuntime {
       const maxSendAttempts = this.sendMaxRetries;
 
       for (let attempt = 0; attempt <= maxSendAttempts; attempt += 1) {
-        if (this.pauseRequested || this.stopRequested || this.current !== cp) {
+        if (this.pauseRequested || this.stopRequested || isSendStale()) {
           this.awaitingInitialRouteUpgrade = false;
           return;
         }
@@ -2768,6 +2791,10 @@ export class AgentRuntime {
             },
             Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
           );
+          if (isSendStale()) {
+            this.awaitingInitialRouteUpgrade = false;
+            return;
+          }
           if (receipt.attachmentFallbackUsed) {
             this.attachmentTransportDisabled = true;
             this.appendLog(
@@ -2780,6 +2807,7 @@ export class AgentRuntime {
           }
         } catch (err) {
           this.awaitingInitialRouteUpgrade = false;
+          if (isSendStale()) return;
           const retryNote =
             sendRetriesUsed > 0 ? `（已自动重试 ${sendRetriesUsed}/${maxSendAttempts} 次）` : '';
           await this.transitionToPaused(
@@ -2826,7 +2854,7 @@ export class AgentRuntime {
         if (waitMs > 0) {
           await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
         }
-        if (this.pauseRequested || this.stopRequested || this.current !== cp) {
+        if (this.pauseRequested || this.stopRequested || isSendStale()) {
           this.awaitingInitialRouteUpgrade = false;
           return;
         }
@@ -2834,6 +2862,7 @@ export class AgentRuntime {
         // Before re-clicking send, verify the prior attempt did not actually land in the DOM!
         if (!options?.forceResend) {
           const checkSnap = await this.adapter.snapshot().catch(() => null);
+          if (isSendStale()) return;
           if (
             checkSnap &&
             checkSnap.documentId === cp.binding.documentId &&
@@ -2876,6 +2905,7 @@ export class AgentRuntime {
       this.ignoredPreEditSignatures.clear();
 
       const postSendSnap = alreadySubmittedSnap ?? (await this.adapter.snapshot());
+      if (isSendStale()) return;
       if (wasNewConversation && postSendSnap.conversationKey !== 'conv:new') {
         cp.binding.conversationKey = postSendSnap.conversationKey;
         cp.binding.route = postSendSnap.route;
@@ -2924,8 +2954,15 @@ export class AgentRuntime {
       }
       this.armAiTimeout(postSendSnap);
     } finally {
-      this.sendInFlight = false;
-      if (this.current === cp && cp.state === 'SEND_RESULT' && cp.sendingOutbound) {
+      if (this.sendInFlightEpoch === sendEpoch) {
+        this.sendInFlight = false;
+      }
+      if (
+        !isSendStale() &&
+        this.current === cp &&
+        cp.state === 'SEND_RESULT' &&
+        cp.sendingOutbound
+      ) {
         cp.sendingOutbound = false;
         this.emit();
       }
@@ -3356,7 +3393,7 @@ export class AgentRuntime {
       this.activeToolBatch ||
         this.activeJobWait ||
         this.activeSubagentWait ||
-        this.sendInFlight ||
+        this.isSendActive() ||
         this.approvalResolver ||
         cp.pendingApproval ||
         cp.pendingFileLock ||
@@ -3903,7 +3940,13 @@ export class AgentRuntime {
     this.armAiTimeout(snap);
   }
 
+  /** True only while an outbound send belonging to the current (post-stop) run is in flight. */
+  private isSendActive(): boolean {
+    return this.sendInFlight && this.sendInFlightEpoch === this.runEpoch;
+  }
+
   async stop(): Promise<void> {
+    this.runEpoch += 1;
     this.stopRequested = true;
     this.stoppedByUser = true;
     this.pauseRequested = true;
@@ -4156,7 +4199,7 @@ export class AgentRuntime {
 
     // When actively waiting for model reply, interrupt generation (only if actually generating)
     // and dispatch the steering/continuation turn immediately.
-    if (cp.state === 'WAIT_AI' && !this.sendInFlight && !this.timeoutHandlingInFlight) {
+    if (cp.state === 'WAIT_AI' && !this.isSendActive() && !this.timeoutHandlingInFlight) {
       this.clearAiTimer();
       const beforeStop = await this.adapter.snapshot().catch(() => null);
       const wasActivelyGenerating = Boolean(
@@ -4992,13 +5035,14 @@ export class AgentRuntime {
         this.appendLog('info', '进入 WAIT_JOBS 零轮询挂起态，等待后台作业退出自动唤醒');
         await this.persistAndEmit();
 
+        const jobWaitEpoch = this.runEpoch;
         this.activeJobWait = true;
         try {
           await this.jobReactor.waitForJobOrActivity();
         } finally {
           this.activeJobWait = false;
         }
-        if (this.stopRequested || this.current !== cp) return;
+        if (this.stopRequested || this.runEpoch !== jobWaitEpoch || this.current !== cp) return;
 
         const nextRound = cp.round + 1;
         const nextReq = `r${nextRound}`;
@@ -5478,6 +5522,9 @@ export class AgentRuntime {
     const nextPendingSeq = sequentialCalls.find((c) => !resultsById.has(c.id));
 
     const isPureReadBatch = readCalls.length > 0 && sequentialCalls.length === 0;
+    const batchEpoch = this.runEpoch;
+    const isBatchAborted = () =>
+      this.stopRequested || this.runEpoch !== batchEpoch || this.current !== cp;
     cp.state = 'EXECUTE';
     cp.phaseStartedAtMs = Date.now();
     cp.currentActivity = readCalls[0]
@@ -5493,7 +5540,7 @@ export class AgentRuntime {
 
     // 1. Run read-only calls with bounded concurrency (up to READ_ONLY_CONCURRENCY=8 in parallel)
     for (let i = 0; i < readCalls.length; i += READ_ONLY_CONCURRENCY) {
-      if (this.stopRequested) return;
+      if (isBatchAborted()) return;
       const chunk = readCalls.slice(i, i + READ_ONLY_CONCURRENCY);
       await Promise.all(
         chunk.map(async (call) => {
@@ -5538,7 +5585,7 @@ export class AgentRuntime {
     for (let seqIdx = 0; seqIdx < sequentialCalls.length; seqIdx++) {
       const call = sequentialCalls[seqIdx]!;
       if (resultsById.has(call.id)) continue;
-      if (this.stopRequested) return;
+      if (isBatchAborted()) return;
 
       // V6 P1.3: Post-mutation dependent read-only calls run in declared sequential order
       if (isReadOnlyCall(call)) {
@@ -5620,7 +5667,7 @@ export class AgentRuntime {
         } finally {
           this.activeSubagentWait = false;
         }
-        if (this.stopRequested || this.current !== cp) return;
+        if (isBatchAborted()) return;
         if (cp.state === 'WAIT_SUBAGENTS') {
           cp.state = 'EXECUTE';
         }
@@ -5827,7 +5874,7 @@ export class AgentRuntime {
             this.pendingApprovalAutoPolicy = null;
             cp.pendingApproval = this.orchestrator?.hasPendingSubagentApproval() ?? null;
 
-            if (this.stopRequested || this.current !== cp) return;
+            if (isBatchAborted()) return;
 
             if (decision === 'reject') {
               await this.host
@@ -5899,7 +5946,7 @@ export class AgentRuntime {
         } finally {
           this.activeJobWait = false;
         }
-        if (this.stopRequested || this.current !== cp) return;
+        if (isBatchAborted()) return;
         const snapJob = waited.job ?? this.jobReactor.getJob(reactorTargetJob.jobId) ?? reactorTargetJob;
         if (cp.state === 'WAIT_JOBS') {
           cp.state = 'EXECUTE';
@@ -5927,7 +5974,7 @@ export class AgentRuntime {
           previewDiff,
         );
       }
-      if (this.stopRequested) return;
+      if (isBatchAborted()) return;
 
       tracked.status = resultItem.ok
         ? 'SUCCEEDED'
@@ -6073,6 +6120,7 @@ export class AgentRuntime {
       await this.persistAndEmit();
     }
 
+    if (isBatchAborted()) return;
     await this.finalizeToolBatchOutcome(cp, {
       calls,
       resultsById,

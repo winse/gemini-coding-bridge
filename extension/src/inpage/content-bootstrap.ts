@@ -72,6 +72,9 @@ import {
 } from './navigation-guard';
 import { mountInPageWorkbenchHost } from './workbench-host';
 
+/** Upper bound for best-effort model-picker sync right before an outbound send. */
+const SEND_MODEL_SYNC_TIMEOUT_MS = 8_000;
+
 export interface PlatformContentScriptExtrasContext {
   readonly doc: Document;
   readonly win: Window;
@@ -536,12 +539,20 @@ export function bootstrapPlatformContentScript(
                   reportModelPickerSnapshot(readModelPickerSnapshot(doc, platform));
                 } else if (msg.desiredModel) {
                   try {
-                    const appliedPicker = await ensureModelSelectionApplied(
-                      doc,
-                      platform,
-                      msg.desiredModel,
-                    );
-                    reportModelPickerSnapshot(appliedPicker);
+                    // Best-effort and time-bounded: a stuck model menu must never hang the send
+                    // (which would leave the runtime "sending" forever, even across Stop/continue).
+                    let pickerTimer: ReturnType<typeof setTimeout> | null = null;
+                    const appliedPicker = await Promise.race([
+                      ensureModelSelectionApplied(doc, platform, msg.desiredModel),
+                      new Promise<null>((resolve) => {
+                        pickerTimer = setTimeout(() => resolve(null), SEND_MODEL_SYNC_TIMEOUT_MS);
+                      }),
+                    ]).finally(() => {
+                      if (pickerTimer !== null) clearTimeout(pickerTimer);
+                    });
+                    if (appliedPicker) {
+                      reportModelPickerSnapshot(appliedPicker);
+                    }
                   } catch {
                     // Best-effort model sync before sending; never block outgoing turn
                   }
