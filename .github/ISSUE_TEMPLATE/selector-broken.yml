@@ -15,7 +15,7 @@ body:
       options:
         - Gemini Web (gemini.google.com)
         - Google AI Studio (aistudio.google.com)
-        - ChatGPT Web (chatgpt.com)
+        - ChatGPT Web (chatgpt.com, local dev only)
     validations:
       required: true
 
@@ -24,9 +24,9 @@ body:
     attributes:
       label: Extension Flavor
       options:
-        - google (default)
-        - chatgpt
-        - all
+        - google (official release)
+        - chatgpt (local dev only)
+        - all (local dev only)
     validations:
       required: true
 
@@ -34,7 +34,7 @@ body:
     id: version
     attributes:
       label: GCB Version & Browser
-      placeholder: "e.g., v0.3.0 / Chrome 135 on Windows 11"
+      placeholder: "e.g., v0.3.1 / Chrome 135 on Windows 11"
     validations:
       required: true
 

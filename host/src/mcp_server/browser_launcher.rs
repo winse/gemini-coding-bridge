@@ -65,7 +65,7 @@ pub fn mcp_dispatch_target_enum_values() -> Vec<String> {
 }
 
 pub fn mcp_dispatch_target_description() -> String {
-    "Target web model platform ('gemini-web' for live Google Search grounding, 'aistudio' for ultra-long context, 'chatgpt' for ChatGPT Web, default 'auto').".to_string()
+    "Target web model platform ('gemini-web' for live Google Search grounding, 'aistudio' for ultra-long context, default 'auto'; 'chatgpt' is for local chatgpt/all dev builds only and is not included in release extension packages).".to_string()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -496,5 +496,6 @@ mod tests {
             vec!["gemini-web", "aistudio", "chatgpt", "auto"]
         );
         assert!(mcp_dispatch_target_description().contains("'chatgpt'"));
+        assert!(mcp_dispatch_target_description().contains("dev builds only"));
     }
 }

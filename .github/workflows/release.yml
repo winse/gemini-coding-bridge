@@ -98,22 +98,20 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Build & zip all 3 extension flavors (google / chatgpt / all) + Chrome Web Store google package
+      - name: Build & zip google Chrome MV3 extension + Chrome Web Store google package
         run: |
           set -euo pipefail
-          npm run zip:flavors
+          npm run zip:google
           npm run zip:store:google
           VER="${{ needs.prepare.outputs.version }}"
           PKG_VER=$(node -p "require('./package.json').version" | tr -d '\r')
           mkdir -p ../release-assets
-          for flavor in google chatgpt all; do
-            SRC=".output/gemini-coding-bridge-${PKG_VER}-${flavor}-chrome.zip"
-            if [ ! -f "$SRC" ]; then
-              echo "::error::Missing expected flavor zip: $SRC"
-              exit 1
-            fi
-            cp "$SRC" "../release-assets/gemini-coding-bridge-extension-v${VER}-${flavor}-chrome.zip"
-          done
+          SRC=".output/gemini-coding-bridge-${PKG_VER}-google-chrome.zip"
+          if [ ! -f "$SRC" ]; then
+            echo "::error::Missing expected google zip: $SRC"
+            exit 1
+          fi
+          cp "$SRC" "../release-assets/gemini-coding-bridge-extension-v${VER}-google-chrome.zip"
           STORE_SRC=".output/gemini-coding-bridge-${PKG_VER}-google-store-chrome.zip"
           if [ ! -f "$STORE_SRC" ]; then
             echo "::error::Missing expected Chrome Web Store google zip: $STORE_SRC"
@@ -121,7 +119,7 @@ jobs:
           fi
           cp "$STORE_SRC" "../release-assets/gemini-coding-bridge-extension-v${VER}-google-cws-chrome.zip"
 
-      - name: Verify 3-flavor manifests, fixed IDs, CWS manifest & tree-shaking isolation
+      - name: Verify google release & CWS manifests, fixed ID & tree-shaking isolation
         run: |
           node -e "
           const fs = require('fs');
@@ -136,43 +134,43 @@ jobs:
             }
             return id;
           }
-          const checks = {
-            google: {
-              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
-              expectedId: 'ffhibmpikdoknekccejhjabgkmjmaplm',
-            },
-            chatgpt: {
-              hosts: ['https://chatgpt.com/*'],
-              expectedId: 'ajjkajddpkkbfknjndjgilnjgdgodlia',
-            },
-            all: {
-              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
-              expectedId: 'iggckbceopfedelaaghgppeejbdfdolc',
-            },
-          };
-          for (const [flavor, spec] of Object.entries(checks)) {
-            const m = JSON.parse(fs.readFileSync('.output/' + flavor + '/chrome-mv3/manifest.json', 'utf8'));
-            const actual = [...(m.host_permissions || [])].sort();
-            const want = [...spec.hosts].sort();
-            if (JSON.stringify(actual) !== JSON.stringify(want)) {
-              throw new Error(flavor + ' host_permissions mismatch: ' + JSON.stringify(actual));
-            }
-            if (m.optional_host_permissions) {
-              throw new Error(flavor + ' must not declare optional_host_permissions');
-            }
-            if (!m.key || deriveId(m.key) !== spec.expectedId) {
-              throw new Error(flavor + ' manifest.key derived ID mismatch: ' + (m.key ? deriveId(m.key) : 'missing'));
-            }
+          const expectedHosts = ['https://aistudio.google.com/*', 'https://gemini.google.com/*'];
+          const expectedGoogleId = 'ffhibmpikdoknekccejhjabgkmjmaplm';
+
+          const googleManifest = JSON.parse(fs.readFileSync('.output/chrome-mv3/manifest.json', 'utf8'));
+          const actualHosts = [...(googleManifest.host_permissions || [])].sort();
+          if (JSON.stringify(actualHosts) !== JSON.stringify(expectedHosts)) {
+            throw new Error('google host_permissions mismatch: ' + JSON.stringify(actualHosts));
           }
+          if (googleManifest.optional_host_permissions) {
+            throw new Error('google must not declare optional_host_permissions');
+          }
+          if (!googleManifest.key || deriveId(googleManifest.key) !== expectedGoogleId) {
+            throw new Error('google manifest.key derived ID mismatch: ' + (googleManifest.key ? deriveId(googleManifest.key) : 'missing'));
+          }
+
           const storeManifest = JSON.parse(fs.readFileSync('.output/google-store/chrome-mv3/manifest.json', 'utf8'));
+          const storeHosts = [...(storeManifest.host_permissions || [])].sort();
+          if (JSON.stringify(storeHosts) !== JSON.stringify(expectedHosts)) {
+            throw new Error('google-store host_permissions mismatch: ' + JSON.stringify(storeHosts));
+          }
+          if (storeManifest.optional_host_permissions) {
+            throw new Error('google-store must not declare optional_host_permissions');
+          }
           if (storeManifest.key) {
             throw new Error('google-store CWS build must omit manifest.key');
           }
-          const googlePage = fs.readFileSync('.output/google/chrome-mv3/content-scripts/page.js', 'utf8');
-          if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
-            throw new Error('google flavor leaked ChatGPT code into page.js');
+
+          for (const pagePath of [
+            '.output/chrome-mv3/content-scripts/page.js',
+            '.output/google-store/chrome-mv3/content-scripts/page.js',
+          ]) {
+            const googlePage = fs.readFileSync(pagePath, 'utf8');
+            if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
+              throw new Error(pagePath + ' leaked ChatGPT code');
+            }
           }
-          console.log('All 3 release extension flavors + CWS google build verified cleanly.');
+          console.log('Google release build + CWS google build verified cleanly (zero ChatGPT leakage).');
           "
 
       - name: Upload extension release asset
@@ -376,7 +374,7 @@ jobs:
 
             def caveats
               <<~EOS
-                Run zero-copy Chrome Native Host registration (binds all 3 official extension flavors):
+                Run zero-copy Chrome Native Host registration (auto-binds official extension ID):
                   gcb-host register
                   gcb-host doctor --fix
 
@@ -401,22 +399,20 @@ jobs:
           cat <<'EOF' | sed "s/__VERSION__/${VER}/g" > release-notes.md
           ## 下载与快速安装 (v__VERSION__)
 
-          ### 1. 安装 Chrome MV3 扩展（按需三选一，内置固定 ID 免手抄）
-          1. 按需要下载并解压对应的扩展压缩包：
-             - `gemini-coding-bridge-extension-v__VERSION__-google-chrome.zip`（**默认推荐**：Gemini Web + Google AI Studio，最小权限）
-             - `gemini-coding-bridge-extension-v__VERSION__-chatgpt-chrome.zip`（仅 ChatGPT Web，最小权限）
-             - `gemini-coding-bridge-extension-v__VERSION__-all-chrome.zip`（三平台全量：Gemini Web + Google AI Studio + ChatGPT Web）
+          ### 1. 安装 Chrome MV3 扩展（内置固定 ID 免手抄）
+          1. 下载并解压官方扩展压缩包：
+             - `gemini-coding-bridge-extension-v__VERSION__-google-chrome.zip`（**官方默认**：Gemini Web + Google AI Studio，最小权限、内置固定 ID 免手抄）
              - `gemini-coding-bridge-extension-v__VERSION__-google-cws-chrome.zip`（Chrome Web Store 上架专用包，不含 `manifest.key`）
           2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
 
           ### 2. 一键安装并零拷贝绑定本地助手（Rust Native Host）
           - **macOS / Linux 一行安装**：`curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash`
           - **Windows PowerShell 一行安装**：`irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex`
-          - **Windows 图形向导**：下载并运行 `GeminiCodingBridge-Host-Setup-v__VERSION__.exe`（免管理员权限），留空扩展 ID 即可直接一键绑定全部三风味固定 ID。
+          - **Windows 图形向导**：下载并运行 `GeminiCodingBridge-Host-Setup-v__VERSION__.exe`（免管理员权限），留空扩展 ID 即可直接一键绑定官方固定 ID。
           - **自动检测并接入本地 IDE / Coding Agent**：安装后运行 `gcb-setup install-agent auto` 或 `gcb-host doctor --fix --connect-agents`。
           - **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 并生成隔离启动脚本。
 
-          > 所有发布产物均附带 `SHA256SUMS.txt` 校验文件及 Homebrew Formula (`gcb-host.rb`)。
+          > 所有发布产物均附带 `SHA256SUMS.txt` 校验文件及 Homebrew Formula (`gcb-host.rb`)。`chatgpt` / `all` 模式仅保留用于从源码本地开发运行，不再包含于 Release 发布包中。
           EOF
           sed -i 's/^          //' release-notes.md
 

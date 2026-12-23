@@ -585,4 +585,39 @@ describe('buildActivityLogsFromHostJournal', () => {
     });
     expect(modifiedFiles).toEqual(['extension/entrypoints/background.ts']);
   });
+
+  it('restores dual-track uiDiff, uiStdout, and uiStderr from Host journal cachedResult', () => {
+    const { logs } = buildActivityLogsFromHostJournal({
+      operations: [
+        {
+          operationId: 's-ui:r3:a:idx-1:c1',
+          toolName: 'edit_files',
+          state: 'SUCCEEDED',
+          updatedAtMs: 1000,
+          afterHashes: { 'src/app.ts': 'sha256:def' },
+          cachedResult: {
+            files: [{ path: 'src/app.ts', status: 'applied' }],
+            uiDiff: '--- a/src/app.ts\n+++ b/src/app.ts\n-old\n+new',
+          },
+        },
+        {
+          operationId: 's-ui:r4:a:idx-2:c1',
+          toolName: 'run_command',
+          state: 'SUCCEEDED',
+          updatedAtMs: 2000,
+          cachedResult: {
+            exitCode: 0,
+            stdout: 'compacted',
+            uiStdout: 'full local stdout',
+            stderr: '',
+            uiStderr: 'full local stderr',
+          },
+        },
+      ],
+    });
+
+    expect(logs[0]?.diff).toContain('+new');
+    expect(logs[1]?.stdout).toBe('full local stdout');
+    expect(logs[1]?.stderr).toBe('full local stderr');
+  });
 });

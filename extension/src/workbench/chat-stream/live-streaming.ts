@@ -4,6 +4,7 @@ import {
   extractStreamingGcbPreview,
   filterStreamingGcbFence,
 } from '../../protocol/streaming-filter';
+import { formatElapsedDuration } from '../../sidepanel/feedback-model';
 import {
   BackgroundJobRecord,
   SubagentSummaryRecord,
@@ -149,6 +150,123 @@ export function resolveLiveStatusTaskTarget(
   return null;
 }
 
+function extractLatestBackgroundJobLogLine(job: BackgroundJobRecord): string | null {
+  const merged = [job.stdout, job.stderr].filter(Boolean).join('\n');
+  if (!merged.trim()) return null;
+  const lines = merged.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const cleaned = lines[i]!.replace(/\s+/g, ' ').trim();
+    if (cleaned) {
+      return cleaned.length > 110 ? `${cleaned.slice(0, 107)}…` : cleaned;
+    }
+  }
+  return null;
+}
+
+interface LiveJobProgressInfo {
+  elapsedStartMs: number | null;
+  elapsedText: string | null;
+  detailLine: string | null;
+  /** Structural signature only (excludes changing log text & elapsed seconds so DOM patches in-place without replaying enter animations). */
+  sigPart: string;
+}
+
+function buildLiveJobProgressInfo(
+  target: FleetJumpTarget | null,
+  bgJobs: readonly BackgroundJobRecord[],
+  cp: TaskCheckpoint | null,
+): LiveJobProgressInfo {
+  if (target?.kind === 'job') {
+    const job = bgJobs.find((j) => j.jobId === target.jobId);
+    if (job) {
+      const isRunning = job.status === 'running';
+      const liveDurMs = isRunning
+        ? Math.max(job.durationMs, Math.max(0, Date.now() - job.startedAtMs))
+        : job.durationMs;
+      const lastLine = extractLatestBackgroundJobLogLine(job);
+      let detailLine: string;
+      if (job.statusMessage) {
+        detailLine = job.statusMessage;
+      } else if (lastLine) {
+        detailLine = lastLine;
+      } else if (isRunning) {
+        const polls = job.pollCount ?? 0;
+        detailLine =
+          polls > 0
+            ? '进程运行中（心跳正常），暂未输出日志 · 点击查看右侧详情'
+            : '后台命令运行中，正在等待实时日志输出 · 点击查看右侧详情';
+      } else {
+        detailLine = `后台命令已结束 (exit ${job.exitCode ?? -1})`;
+      }
+      return {
+        elapsedStartMs: isRunning ? job.startedAtMs : null,
+        elapsedText: `已耗时 ${formatElapsedDuration(liveDurMs)}`,
+        detailLine,
+        sigPart: `job:${job.jobId}|${job.status}|1|1`,
+      };
+    }
+  }
+
+  if (
+    cp &&
+    (cp.state === 'EXECUTE' || cp.state === 'WAIT_JOBS' || cp.state === 'WAIT_SUBAGENTS') &&
+    typeof cp.phaseStartedAtMs === 'number' &&
+    cp.phaseStartedAtMs > 0
+  ) {
+    const elapsedMs = Math.max(0, Date.now() - cp.phaseStartedAtMs);
+    return {
+      elapsedStartMs: cp.phaseStartedAtMs,
+      elapsedText: `已耗时 ${formatElapsedDuration(elapsedMs)}`,
+      detailLine: null,
+      sigPart: `phase:${cp.state}|0|1`,
+    };
+  }
+
+  return {
+    elapsedStartMs: null,
+    elapsedText: null,
+    detailLine: null,
+    sigPart: '',
+  };
+}
+
+function patchLiveStatusRowInPlace(
+  rootEl: HTMLElement,
+  progress: LiveJobProgressInfo,
+): boolean {
+  let mutated = false;
+  if (progress.detailLine !== null) {
+    const detailEl = rootEl.querySelector<HTMLElement>('[data-testid="wb-live-status-detail"]');
+    if (detailEl && detailEl.textContent !== progress.detailLine) {
+      detailEl.textContent = progress.detailLine;
+      mutated = true;
+    }
+  }
+  if (progress.elapsedText !== null) {
+    const elapsedEl = rootEl.querySelector<HTMLElement>('[data-testid="wb-live-status-elapsed"]');
+    if (elapsedEl) {
+      if (typeof progress.elapsedStartMs === 'number' && progress.elapsedStartMs > 0) {
+        const prevStart = Number(elapsedEl.dataset.liveElapsedStart ?? 0);
+        if (!prevStart || Math.abs(prevStart - progress.elapsedStartMs) > 2_000) {
+          elapsedEl.dataset.liveElapsedStart = String(progress.elapsedStartMs);
+        }
+        elapsedEl.dataset.liveElapsedPrefix = '已耗时 ';
+        const effectiveStart = Number(elapsedEl.dataset.liveElapsedStart || progress.elapsedStartMs);
+        const nextText = `已耗时 ${formatElapsedDuration(Math.max(0, Date.now() - effectiveStart))}`;
+        if (elapsedEl.textContent !== nextText) {
+          elapsedEl.textContent = nextText;
+          mutated = true;
+        }
+      } else if (elapsedEl.textContent !== progress.elapsedText) {
+        delete elapsedEl.dataset.liveElapsedStart;
+        elapsedEl.textContent = progress.elapsedText;
+        mutated = true;
+      }
+    }
+  }
+  return mutated;
+}
+
 export function createLiveStatusRow(
   opts: {
     testid: string;
@@ -156,12 +274,40 @@ export function createLiveStatusRow(
     loaderClass?: string;
     label: string;
     target: FleetJumpTarget | null;
+    elapsedStartMs?: number | null;
+    elapsedText?: string | null;
+    detailLine?: string | null;
   },
   onJumpToFleetTask: (target: FleetJumpTarget) => void,
 ): HTMLElement {
+  const hasDetail = Boolean(opts.detailLine);
+  const buildMainLine = (includeArrow: boolean): HTMLElement => {
+    const line = el('span', 'wb-live-status-main');
+    line.append(
+      createGeminiThinkingLoader(opts.loaderClass),
+      el('span', 'wb-gemini-status-text is-shimmer', opts.label),
+    );
+    if (opts.elapsedText) {
+      const elapsedEl = el('span', 'wb-live-status-elapsed', opts.elapsedText);
+      elapsedEl.dataset.testid = 'wb-live-status-elapsed';
+      if (typeof opts.elapsedStartMs === 'number' && opts.elapsedStartMs > 0) {
+        elapsedEl.dataset.liveElapsedStart = String(opts.elapsedStartMs);
+        elapsedEl.dataset.liveElapsedPrefix = '已耗时 ';
+      }
+      line.appendChild(elapsedEl);
+    }
+    if (includeArrow) {
+      line.appendChild(createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-live-status-arrow'));
+    }
+    return line;
+  };
+
   if (opts.target) {
     const target = opts.target;
-    const btn = el('button', `${opts.className} wb-live-status-clickable`);
+    const btn = el(
+      'button',
+      `${opts.className} wb-live-status-clickable ${hasDetail ? 'has-detail' : ''}`.trim(),
+    );
     btn.type = 'button';
     btn.dataset.testid = opts.testid;
     btn.dataset.jumpTarget = fleetJumpTargetKey(target) ?? 'fleet';
@@ -171,23 +317,26 @@ export function createLiveStatusRow(
         : target.kind === 'subagent'
           ? `点击定位到右侧「任务」面板中的子代理 @${target.subagentId}`
           : '点击打开右侧「任务」面板查看运行中任务';
-    btn.append(
-      createGeminiThinkingLoader(opts.loaderClass),
-      el('span', 'wb-gemini-status-text is-shimmer', opts.label),
-      createWorkbenchIcon('chevron-right', 'wb-svg-icon wb-live-status-arrow'),
-    );
+    btn.appendChild(buildMainLine(true));
+    if (opts.detailLine) {
+      const detailEl = el('span', 'wb-live-status-detail', opts.detailLine);
+      detailEl.dataset.testid = 'wb-live-status-detail';
+      btn.appendChild(detailEl);
+    }
     btn.addEventListener('click', () => {
       onJumpToFleetTask(target);
     });
     return btn;
   }
 
-  const row = el('div', opts.className);
+  const row = el('div', `${opts.className} ${hasDetail ? 'has-detail' : ''}`.trim());
   row.dataset.testid = opts.testid;
-  row.append(
-    createGeminiThinkingLoader(opts.loaderClass),
-    el('span', 'wb-gemini-status-text is-shimmer', opts.label),
-  );
+  row.appendChild(buildMainLine(false));
+  if (opts.detailLine) {
+    const detailEl = el('span', 'wb-live-status-detail', opts.detailLine);
+    detailEl.dataset.testid = 'wb-live-status-detail';
+    row.appendChild(detailEl);
+  }
   return row;
 }
 
@@ -260,6 +409,10 @@ export function appendLiveStreamingTailDescriptor(
         ? resolveLiveStatusTaskTarget(cp, tailLabel, bgJobs, subagents)
         : null;
     const tailTaskTargetKey = tailTaskTarget ? (fleetJumpTargetKey(tailTaskTarget) ?? 'fleet') : '';
+    const tailJobProgress =
+      !liveInFence && isActiveRequestPhase && !activeThoughtHeadline
+        ? buildLiveJobProgressInfo(tailTaskTarget, bgJobs, cp)
+        : { elapsedStartMs: null, elapsedText: null, detailLine: null, sigPart: '' };
     const liveTailSig = hashStringFast(
       [
         'streaming',
@@ -269,6 +422,7 @@ export function appendLiveStreamingTailDescriptor(
         cp.state,
         cp.currentActivity ?? '',
         tailTaskTargetKey,
+        tailJobProgress.sigPart,
         livePlatformShort,
         hashStringFast(liveVisibleText),
         hashStringFast(activeThoughtHeadline),
@@ -355,6 +509,9 @@ export function appendLiveStreamingTailDescriptor(
                 loaderClass: 'wb-gemini-loader-sm',
                 label: tailLabel,
                 target: tailTaskTarget,
+                elapsedStartMs: tailJobProgress.elapsedStartMs,
+                elapsedText: tailJobProgress.elapsedText,
+                detailLine: tailJobProgress.detailLine,
               },
               ctx.onJumpToFleetTask,
             ),
@@ -363,6 +520,7 @@ export function appendLiveStreamingTailDescriptor(
         liveWrap.appendChild(liveBody);
         return liveWrap;
       },
+      patchInPlace: (entry) => patchLiveStatusRowInPlace(entry.el, tailJobProgress),
     });
   } else if (isActiveRequestPhase && cp) {
     const label =
@@ -374,9 +532,10 @@ export function appendLiveStreamingTailDescriptor(
           : '正在执行本地操作…');
     const liveTaskTarget = resolveLiveStatusTaskTarget(cp, label, bgJobs, subagents);
     const liveTaskTargetKey = liveTaskTarget ? (fleetJumpTargetKey(liveTaskTarget) ?? 'fleet') : '';
+    const liveJobProgress = buildLiveJobProgressInfo(liveTaskTarget, bgJobs, cp);
     streamDescriptors.push({
       key: '__live_tail__',
-      sig: `status:${label}|${liveTaskTargetKey}`,
+      sig: `status:${label}|${liveTaskTargetKey}|${liveJobProgress.sigPart}`,
       build: () =>
         createLiveStatusRow(
           {
@@ -384,9 +543,13 @@ export function appendLiveStreamingTailDescriptor(
             className: 'wb-live-status-row wb-gemini-status-row',
             label,
             target: liveTaskTarget,
+            elapsedStartMs: liveJobProgress.elapsedStartMs,
+            elapsedText: liveJobProgress.elapsedText,
+            detailLine: liveJobProgress.detailLine,
           },
           ctx.onJumpToFleetTask,
         ),
+      patchInPlace: (entry) => patchLiveStatusRowInPlace(entry.el, liveJobProgress),
     });
   } else if (optimisticPrimaryEntry) {
     const optLabel = optimisticPrimaryEntry.opensNewTab

@@ -97,7 +97,7 @@ export type WorkbenchModeScope = 'per_conversation' | 'shared';
 export interface BridgePreferences {
   mode: PermissionMode;
   /**
-   * Default is `'ask'` so approval cards remain visible unless the user opts into `'smart'` or `'full_access'`.
+   * Default is `'smart'` (auto-approve routine edits/commands and prompt on high-risk actions).
    */
   approvalPolicy?: ApprovalPolicy;
   /**
@@ -111,8 +111,7 @@ export interface BridgePreferences {
    */
   workbenchModeScope?: WorkbenchModeScope;
   /**
-   * Default is strictly `false` (manual confirmation before submitting to web model)
-   * per SPEC 1.2 & 14.2.
+   * Default is `true` (automatically continue turns by sending tool results back to the web model).
    */
   autoSend: boolean;
   selectedWorkspaceId: string | null;
@@ -193,11 +192,11 @@ export const MIN_WORKER_CONCURRENCY = 1;
 export const MAX_WORKER_CONCURRENCY = 16;
 
 export const DEFAULT_PREFERENCES: BridgePreferences = {
-  mode: 'edit',
-  approvalPolicy: 'ask',
+  mode: 'agent',
+  approvalPolicy: 'smart',
   followUpBehavior: 'queue',
   workbenchModeScope: 'per_conversation',
-  autoSend: false,
+  autoSend: true,
   selectedWorkspaceId: null,
   agentAllowedCommands: [],
   maxConcurrentWorkers: 3,
@@ -231,9 +230,12 @@ function normalizePlatform(val: unknown): WebModelPlatform {
   return normalizePlatformId(val, DEFAULT_WEB_MODEL_PLATFORM);
 }
 
-export function normalizeApprovalPolicy(val: unknown): ApprovalPolicy {
-  if (val === 'smart' || val === 'full_access') return val;
-  return 'ask';
+export function normalizeApprovalPolicy(
+  val: unknown,
+  fallback: ApprovalPolicy = 'ask',
+): ApprovalPolicy {
+  if (val === 'ask' || val === 'smart' || val === 'full_access') return val;
+  return fallback;
 }
 
 export function normalizeFollowUpBehavior(val: unknown): FollowUpBehavior {
@@ -252,7 +254,10 @@ export async function loadPreferences(): Promise<BridgePreferences> {
       ...DEFAULT_PREFERENCES,
       ...stored,
     };
-    merged.approvalPolicy = normalizeApprovalPolicy(merged.approvalPolicy);
+    merged.approvalPolicy = normalizeApprovalPolicy(
+      merged.approvalPolicy,
+      DEFAULT_PREFERENCES.approvalPolicy ?? 'smart',
+    );
     merged.followUpBehavior = normalizeFollowUpBehavior(merged.followUpBehavior);
     merged.workbenchModeScope = normalizeWorkbenchModeScope(merged.workbenchModeScope);
     merged.maxConcurrentWorkers = clampConcurrency(merged.maxConcurrentWorkers);
@@ -294,7 +299,11 @@ export async function loadPreferences(): Promise<BridgePreferences> {
   return { ...memoryFallback };
 }
 
-export async function savePreferences(patch: Partial<BridgePreferences>): Promise<BridgePreferences> {
+let savePreferencesQueue: Promise<unknown> = Promise.resolve();
+
+async function savePreferencesInternal(
+  patch: Partial<BridgePreferences>,
+): Promise<BridgePreferences> {
   const current = await loadPreferences();
   const mergedSelectedModels =
     patch.selectedModelByPlatform !== undefined
@@ -307,7 +316,10 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
     ...current,
     ...patch,
   };
-  next.approvalPolicy = normalizeApprovalPolicy(next.approvalPolicy);
+  next.approvalPolicy = normalizeApprovalPolicy(
+    next.approvalPolicy,
+    DEFAULT_PREFERENCES.approvalPolicy ?? 'smart',
+  );
   next.followUpBehavior = normalizeFollowUpBehavior(next.followUpBehavior);
   next.workbenchModeScope = normalizeWorkbenchModeScope(next.workbenchModeScope);
   next.maxConcurrentWorkers = clampConcurrency(next.maxConcurrentWorkers);
@@ -315,16 +327,16 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
   next.aiTimeoutMs = clampPreferenceAiTimeoutMs(next.aiTimeoutMs);
   next.compactNativePageHistory = next.compactNativePageHistory !== false;
   next.largePayloadAsAttachment = next.largePayloadAsAttachment !== false;
-    next.dockEnabled = next.dockEnabled !== false;
-    next.dockDefaultPlatform = normalizePlatform(next.dockDefaultPlatform ?? next.preferredPlatform);
-    next.dockMaxConcurrentSlots = clampConcurrency(next.dockMaxConcurrentSlots ?? next.maxConcurrentWorkers);
-    next.dockAutoApproveSafeEdits = next.dockAutoApproveSafeEdits === true;
-    next.bootstrapIncludeTree = next.bootstrapIncludeTree !== false;
-    next.bootstrapIncludeGitStatus = next.bootstrapIncludeGitStatus !== false;
-    next.bootstrapIncludeProjectInstructions = next.bootstrapIncludeProjectInstructions !== false;
-    next.bootstrapIncludeGlobalLessons = next.bootstrapIncludeGlobalLessons !== false;
-    next.bootstrapIncludeLessonDisciplineRule = next.bootstrapIncludeLessonDisciplineRule !== false;
-    next.bootstrapIncludeMcpTools = next.bootstrapIncludeMcpTools !== false;
+  next.dockEnabled = next.dockEnabled !== false;
+  next.dockDefaultPlatform = normalizePlatform(next.dockDefaultPlatform ?? next.preferredPlatform);
+  next.dockMaxConcurrentSlots = clampConcurrency(next.dockMaxConcurrentSlots ?? next.maxConcurrentWorkers);
+  next.dockAutoApproveSafeEdits = next.dockAutoApproveSafeEdits === true;
+  next.bootstrapIncludeTree = next.bootstrapIncludeTree !== false;
+  next.bootstrapIncludeGitStatus = next.bootstrapIncludeGitStatus !== false;
+  next.bootstrapIncludeProjectInstructions = next.bootstrapIncludeProjectInstructions !== false;
+  next.bootstrapIncludeGlobalLessons = next.bootstrapIncludeGlobalLessons !== false;
+  next.bootstrapIncludeLessonDisciplineRule = next.bootstrapIncludeLessonDisciplineRule !== false;
+  next.bootstrapIncludeMcpTools = next.bootstrapIncludeMcpTools !== false;
   next.aiTimeoutMaxRetries = clampRetryCount(
     next.aiTimeoutMaxRetries,
     DEFAULT_AI_TIMEOUT_MAX_RETRIES,
@@ -350,4 +362,12 @@ export async function savePreferences(patch: Partial<BridgePreferences>): Promis
     includeMcpTools: next.bootstrapIncludeMcpTools,
   });
   return next;
+}
+
+export function savePreferences(
+  patch: Partial<BridgePreferences>,
+): Promise<BridgePreferences> {
+  const nextRun = savePreferencesQueue.then(() => savePreferencesInternal(patch));
+  savePreferencesQueue = nextRun.catch(() => undefined);
+  return nextRun;
 }

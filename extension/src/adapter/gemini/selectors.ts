@@ -11,6 +11,8 @@ export const GEMINI_TIERED_SELECTORS = {
       'rich-textarea [contenteditable="true"][role="textbox"]',
       'rich-textarea .ql-editor[contenteditable="true"]',
       'rich-textarea [contenteditable="true"]',
+      // 2026-12 Gemini redesigned home page (/app, React UI): no <rich-textarea> wrapper.
+      '[data-testid="prompt-input"][contenteditable="true"]',
     ],
     fallback: [
       'div[contenteditable="true"][role="textbox"]',
@@ -29,6 +31,7 @@ export const GEMINI_TIERED_SELECTORS = {
     primary: [
       'button.send-button:not(.stop)',
       'button[data-test-id="send-button"]',
+      'button[data-testid="send-button"]',
       '.send-button-container button:not(.stop)',
     ],
     fallback: [
@@ -47,7 +50,11 @@ export const GEMINI_TIERED_SELECTORS = {
     ],
   },
   stopButtons: {
-    primary: ['button.send-button.stop', 'button[data-test-id="stop-button"]'],
+    primary: [
+      'button.send-button.stop',
+      'button[data-test-id="stop-button"]',
+      'button[data-testid="stop-button"]',
+    ],
     fallback: [
       'button[aria-label*="Stop response" i]',
       'button[aria-label*="Stop generating" i]',

@@ -19,6 +19,7 @@ import {
 } from '../../src/runtime-messages';
 import {
   deriveTurnFeedback,
+  formatElapsedDuration,
   isAutoSendingCheckpoint,
   resolveCheckpointStatusVisual,
   resolveTaskStatusVisual,
@@ -30,6 +31,7 @@ import {
 } from '../../src/storage/indexeddb';
 import {
   ApprovalPolicy,
+  DEFAULT_PREFERENCES,
   FollowUpBehavior,
   WebModelPlatform,
   WorkbenchModeScope,
@@ -82,11 +84,13 @@ import {
 } from '../../src/workbench/chat-stream';
 import {
   buildRightInspectorTabsConfig,
+  computeFleetStructuralSignature,
   computeRightInspectorSignature,
   el,
   findFleetTargetElement,
   fleetJumpTargetKey,
   FleetJumpTarget,
+  patchRunningBackgroundJobsInPlace,
   renderDiffInspectorPane,
   renderFleetInspectorPane,
   renderMcpInspectorPane,
@@ -319,8 +323,8 @@ export function mountWorkbenchApp(
       : (persistedUi.showLeft ?? true);
   let showRight =
     initialInPageBucket === 'split'
-      ? (persistedUi.splitShowRight ?? persistedUi.showRight ?? true)
-      : (persistedUi.showRight ?? true);
+      ? (persistedUi.splitShowRight ?? persistedUi.showRight ?? false)
+      : (persistedUi.showRight ?? false);
   let leftOverlayOpen = false;
   let wasLeftOverlayActive = false;
   let leftOverlayEnterTimer: ReturnType<typeof setTimeout> | null = null;
@@ -343,9 +347,15 @@ export function mountWorkbenchApp(
   let persistentHandoffLampRailEl: HTMLElement | null = null;
   let persistentHandoffLampBtnEl: HTMLButtonElement | null = null;
   let persistentComposerWrapEl: HTMLElement | null = null;
+  let persistentComposerEl: HTMLElement | null = null;
   let persistentTextareaEl: HTMLTextAreaElement | null = null;
+  let persistentComposerPlaceholder = '';
   let persistentComposerActionSync: (() => void) | null = null;
   let persistentComposerResize: (() => void) | null = null;
+  let hostSending = false;
+  let composerSendingLocked = false;
+  let restoreComposerFocusOnUnlock = false;
+  let savedComposerSelectionBeforeLock: { start: number; end: number } | null = null;
   let persistentRightResizerEl: HTMLElement | null = null;
   let persistentRightPaneEl: HTMLElement | null = null;
   let persistentRightHeaderEl: HTMLElement | null = null;
@@ -358,6 +368,7 @@ export function mountWorkbenchApp(
   let lastRightHeaderSignature: string | null = null;
   let lastRightBodySignature: string | null = null;
   let lastRightBodyViewKey: string | null = null;
+  let lastRightFleetStructuralSig: string | null = null;
   let lastAppliedPaneWidthKey: string | null = null;
   const streamNodeCache = new Map<string, KeyedNodeEntry>();
   const pendingUserBubbleChecks: Array<{
@@ -438,8 +449,50 @@ export function mountWorkbenchApp(
   let pinnedPromptOverflowQueued = false;
   let pinnedJumpHighlightEl: HTMLElement | null = null;
   let pinnedJumpHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let liveElapsedTimer: ReturnType<typeof setInterval> | null = null;
   let compactionText: string | null = null;
   const shareCaptureController = createWorkbenchShareCaptureController();
+
+  function refreshLiveElapsedNodes(): void {
+    if (!root.isConnected) {
+      if (liveElapsedTimer !== null) {
+        clearInterval(liveElapsedTimer);
+        liveElapsedTimer = null;
+      }
+      return;
+    }
+    const now = Date.now();
+    const nodes = root.querySelectorAll<HTMLElement>('[data-live-elapsed-start]');
+    if (nodes.length === 0) {
+      if (liveElapsedTimer !== null) {
+        clearInterval(liveElapsedTimer);
+        liveElapsedTimer = null;
+      }
+      return;
+    }
+    for (const node of nodes) {
+      const startMs = Number(node.dataset.liveElapsedStart);
+      if (!Number.isFinite(startMs) || startMs <= 0) continue;
+      const prefix = node.dataset.liveElapsedPrefix ?? '';
+      const nextText = `${prefix}${formatElapsedDuration(Math.max(0, now - startMs))}`;
+      if (node.textContent !== nextText) {
+        node.textContent = nextText;
+      }
+    }
+  }
+
+  function syncLiveElapsedTimer(shouldRun: boolean): void {
+    if (!shouldRun || !root.isConnected) {
+      if (liveElapsedTimer !== null) {
+        clearInterval(liveElapsedTimer);
+        liveElapsedTimer = null;
+      }
+      return;
+    }
+    if (liveElapsedTimer === null) {
+      liveElapsedTimer = setInterval(refreshLiveElapsedNodes, 1000);
+    }
+  }
 
   function clearPinnedJumpHighlight(): void {
     if (pinnedJumpHighlightTimer !== null) {
@@ -787,7 +840,7 @@ export function mountWorkbenchApp(
     return persistedUi.lastInPageMode === 'split' ? 'split' : 'full';
   }
 
-  function persistUiState(opts: { saveVisibility?: boolean } = {}): void {
+  function persistUiState(opts: { saveVisibility?: boolean | 'left' | 'right' } = {}): void {
     hasLocalUiStateMutation = true;
     const bucket = activeLayoutBucket();
     const next: PersistedWorkbenchUiState = {
@@ -799,13 +852,16 @@ export function mountWorkbenchApp(
     if (isEmbedded && (state?.inPageWorkbenchMode === 'full' || state?.inPageWorkbenchMode === 'split')) {
       next.lastInPageMode = state.inPageWorkbenchMode;
     }
-    if (opts.saveVisibility !== false) {
+    const saveVis = opts.saveVisibility;
+    if (saveVis !== false) {
+      const saveLeft = saveVis === undefined || saveVis === true || saveVis === 'left';
+      const saveRight = saveVis === undefined || saveVis === true || saveVis === 'right';
       if (bucket === 'split') {
-        next.splitShowLeft = showLeft;
-        next.splitShowRight = showRight;
+        if (saveLeft) next.splitShowLeft = showLeft;
+        if (saveRight) next.splitShowRight = showRight;
       } else {
-        next.showLeft = showLeft;
-        next.showRight = showRight;
+        if (saveLeft) next.showLeft = showLeft;
+        if (saveRight) next.showRight = showRight;
       }
     }
     persistedUi = next;
@@ -853,7 +909,7 @@ export function mountWorkbenchApp(
     if (opts.showInspector) {
       showRight = true;
     }
-    persistUiState({ saveVisibility: Boolean(opts.showInspector) });
+    persistUiState({ saveVisibility: opts.showInspector ? 'right' : false });
   }
 
 
@@ -1499,24 +1555,150 @@ export function mountWorkbenchApp(
     }
   }
 
+  function resolveSendingPlatformShort(): string {
+    const activePlat: WebModelPlatform =
+      (isEmbedded ? state?.activeTabGemini?.platform : undefined) ??
+      state?.checkpoint?.platform ??
+      state?.preferences.preferredPlatform ??
+      'gemini';
+    return getPlatformDescriptor(activePlat).shortLabel;
+  }
+
+  function computeIsComposerSendingLocked(): boolean {
+    if (hostSending) return true;
+    const cp = state?.checkpoint ?? null;
+    if (!cp || cp.state !== 'SEND_RESULT') return false;
+    const activeConvKey = state?.activeTabGemini?.conversationKey ?? null;
+    const boundConvKey = cp.binding.conversationKey;
+    const isMismatch = Boolean(
+      isEmbedded &&
+        activeConvKey &&
+        boundConvKey &&
+        boundConvKey !== 'conv:new' &&
+        activeConvKey !== boundConvKey,
+    );
+    if (isMismatch) return false;
+    return cp.sendingOutbound === true || isAutoSendingCheckpoint(cp);
+  }
+
+  function applyComposerSendingLockState(
+    platformShortLabel?: string,
+    preRebuildFocus?: {
+      wasComposerFocused?: boolean;
+      selStart?: number | null;
+      selEnd?: number | null;
+    },
+  ): void {
+    const nextLocked = computeIsComposerSendingLocked();
+    const wasLocked = composerSendingLocked;
+    composerSendingLocked = nextLocked;
+
+    const ta = persistentTextareaEl;
+    const comp = persistentComposerEl;
+    if (!ta || !ta.isConnected) return;
+
+    if (nextLocked && !wasLocked) {
+      if (document.activeElement === ta || preRebuildFocus?.wasComposerFocused) {
+        restoreComposerFocusOnUnlock = true;
+        if (
+          typeof preRebuildFocus?.selStart === 'number' &&
+          typeof preRebuildFocus?.selEnd === 'number'
+        ) {
+          savedComposerSelectionBeforeLock = {
+            start: preRebuildFocus.selStart,
+            end: preRebuildFocus.selEnd,
+          };
+        } else {
+          try {
+            savedComposerSelectionBeforeLock = {
+              start: ta.selectionStart ?? ta.value.length,
+              end: ta.selectionEnd ?? ta.value.length,
+            };
+          } catch {
+            savedComposerSelectionBeforeLock = null;
+          }
+        }
+      }
+      draftText = ta.value;
+    }
+
+    ta.disabled = nextLocked;
+    if (nextLocked) {
+      ta.setAttribute('aria-disabled', 'true');
+      const label = platformShortLabel ?? resolveSendingPlatformShort();
+      ta.placeholder = `正在向 ${label} 发送消息，暂禁输入…`;
+      comp?.classList.add('is-sending-locked');
+      if (comp) comp.dataset.sendingLocked = '1';
+    } else {
+      ta.removeAttribute('aria-disabled');
+      if (persistentComposerPlaceholder) {
+        ta.placeholder = persistentComposerPlaceholder;
+      }
+      comp?.classList.remove('is-sending-locked');
+      if (comp) comp.dataset.sendingLocked = '0';
+    }
+
+    persistentComposerActionSync?.();
+
+    if (!nextLocked && wasLocked && restoreComposerFocusOnUnlock) {
+      restoreComposerFocusOnUnlock = false;
+      const savedSel = savedComposerSelectionBeforeLock;
+      savedComposerSelectionBeforeLock = null;
+      const active = document.activeElement;
+      const userMovedElsewhere =
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        active !== ta &&
+        active.dataset.testid !== 'wb-composer-submit';
+      if (!userMovedElsewhere) {
+        if (!document.hasFocus()) {
+          try {
+            window.focus();
+          } catch {
+            // Ignore window focus errors
+          }
+        }
+        try {
+          ta.focus({ preventScroll: true });
+        } catch {
+          try {
+            ta.focus();
+          } catch {
+            // Ignore focus restore errors
+          }
+        }
+        if (savedSel) {
+          try {
+            const maxPos = ta.value.length;
+            ta.setSelectionRange(
+              Math.min(savedSel.start, maxPos),
+              Math.min(savedSel.end, maxPos),
+            );
+          } catch {
+            // Ignore selection restore errors
+          }
+        }
+      }
+    }
+  }
+
   function markComposerIntroPlaceholderUsed(isActiveRun = false): void {
     if (composerIntroPlaceholderUsed) return;
     composerIntroPlaceholderUsed = true;
     persistUiState({ saveVisibility: false });
     if (!isActiveRun) {
+      const nextPlaceholder = `Ask ${resolveSendingPlatformShort()}`;
+      persistentComposerPlaceholder = nextPlaceholder;
       const ta = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
-      if (ta) {
-        const activePlat =
-          (isEmbedded ? state?.activeTabGemini?.platform : undefined) ??
-          state?.checkpoint?.platform ??
-          state?.preferences.preferredPlatform ??
-          'gemini';
-        ta.placeholder = `Ask ${getPlatformDescriptor(activePlat).shortLabel}`;
+      if (ta && !composerSendingLocked) {
+        ta.placeholder = nextPlaceholder;
       }
     }
   }
 
   async function handleSubmitComposer(overrideBehavior?: FollowUpBehavior): Promise<void> {
+    if (composerSendingLocked) return;
     const text = draftText.trim();
     if (!text) return;
 
@@ -2061,6 +2243,7 @@ export function mountWorkbenchApp(
       lastRightHeaderSignature = null;
       lastRightBodySignature = null;
       lastRightBodyViewKey = null;
+      lastRightFleetStructuralSig = null;
       lastAppliedPaneWidthKey = null;
       activeStreamEl = boundStream;
       activeScrollBtnEl = boundScrollBtn;
@@ -2150,7 +2333,7 @@ export function mountWorkbenchApp(
           return;
         }
         showLeft = !showLeft;
-        persistUiState({ saveVisibility: true });
+        persistUiState({ saveVisibility: 'left' });
         render();
       });
       return btn;
@@ -2177,7 +2360,7 @@ export function mountWorkbenchApp(
       btn.addEventListener('click', () => {
         hideTip();
         showRight = !showRight;
-        persistUiState({ saveVisibility: true });
+        persistUiState({ saveVisibility: 'right' });
         render();
       });
       return btn;
@@ -2729,7 +2912,9 @@ export function mountWorkbenchApp(
 
     // Professional IME-Safe Composer + Codex-style Docked Follow-Up Queue Tray
     const followUpBehavior: FollowUpBehavior = state?.preferences.followUpBehavior ?? 'queue';
-    const currentApprovalPolicy: ApprovalPolicy = state?.preferences.approvalPolicy ?? 'ask';
+    const currentApprovalPolicy: ApprovalPolicy =
+      state?.preferences.approvalPolicy ?? DEFAULT_PREFERENCES.approvalPolicy ?? 'smart';
+    const currentAutoSend = state?.preferences.autoSend ?? DEFAULT_PREFERENCES.autoSend;
     const followUpQueue = cp?.followUpQueue ?? [];
     const optimisticFollowUps = optimisticSends.filter((item) => item.kind === 'followup');
     const totalVisibleQueueCount = followUpQueue.length + optimisticFollowUps.length;
@@ -2753,7 +2938,7 @@ export function mountWorkbenchApp(
       modeMenuOpen: popoversStore.modeMenuOpen,
       modePending: popoversStore.modePending,
       approvalMenuOpen: popoversStore.approvalMenuOpen,
-      autoSend: Boolean(state?.preferences.autoSend),
+      autoSend: currentAutoSend,
       hasPendingFileLock: Boolean(cp?.pendingFileLock),
       currentPlatformShort,
       composerIntroPlaceholderUsed,
@@ -2982,7 +3167,7 @@ export function mountWorkbenchApp(
     autoLabel.style.cursor = 'pointer';
     const autoBox = document.createElement('input');
     autoBox.type = 'checkbox';
-    autoBox.checked = Boolean(state?.preferences.autoSend);
+    autoBox.checked = currentAutoSend;
     autoBox.addEventListener('change', () => {
       void controller.updatePreferences({ autoSend: autoBox.checked });
     });
@@ -3045,6 +3230,7 @@ export function mountWorkbenchApp(
         submitBtn.setAttribute('aria-label', idleLabel);
         submitBtn.dataset.composerAction = 'submit';
       }
+      submitBtn.disabled = composerSendingLocked && submitBtn.dataset.composerAction !== 'stop';
     }
     syncComposerActionBtn();
     submitBtn.addEventListener('click', () => {
@@ -3062,7 +3248,9 @@ export function mountWorkbenchApp(
     comp.append(textarea, compBar);
     nextCompChildren.push(comp);
     compWrap.replaceChildren(...nextCompChildren);
+    persistentComposerEl = comp;
     persistentTextareaEl = textarea;
+    persistentComposerPlaceholder = textarea.placeholder;
     persistentComposerActionSync = syncComposerActionBtn;
     persistentComposerResize = resizeComposerTextarea;
     lastComposerSignature = composerSignature;
@@ -3074,6 +3262,11 @@ export function mountWorkbenchApp(
       }
       persistentComposerActionSync?.();
     }
+    applyComposerSendingLockState(currentPlatformShort, {
+      wasComposerFocused: activeTestId === 'wb-composer-input',
+      selStart,
+      selEnd,
+    });
 
     // ================= RIGHT CONTEXT INSPECTOR =================
     const fleetCount = subagents.length + bgJobs.length;
@@ -3156,6 +3349,7 @@ export function mountWorkbenchApp(
       }
       lastRightBodySignature = null;
       lastRightBodyViewKey = rightBodyViewKey;
+      lastRightFleetStructuralSig = null;
     } else {
       const reversedLogs = [...(cp?.logs ?? [])].reverse();
       const currentMcpWorkspaceId =
@@ -3163,6 +3357,14 @@ export function mountWorkbenchApp(
         state?.preferences.selectedWorkspaceId ??
         state?.workspaces[0]?.workspaceId ??
         null;
+      const fleetCapabilities = [
+        Boolean(controller.stopSubagent),
+        Boolean(controller.steerSubagent),
+        Boolean(controller.applySubagentWorktree),
+        Boolean(controller.discardSubagentWorktree),
+        Boolean(controller.stopBackgroundJob),
+        Boolean(controller.switchConversation),
+      ] as const;
       const rightBodySignature = computeRightInspectorSignature({
         rightTab,
         checkpoint: cp,
@@ -3174,14 +3376,7 @@ export function mountWorkbenchApp(
         maxConcurrentWorkers: state?.preferences.maxConcurrentWorkers ?? null,
         aiTimeoutMs: state?.preferences.aiTimeoutMs ?? null,
         aiTimeoutMaxRetries: state?.preferences.aiTimeoutMaxRetries ?? null,
-        fleetCapabilities: [
-          Boolean(controller.stopSubagent),
-          Boolean(controller.steerSubagent),
-          Boolean(controller.applySubagentWorktree),
-          Boolean(controller.discardSubagentWorktree),
-          Boolean(controller.stopBackgroundJob),
-          Boolean(controller.switchConversation),
-        ],
+        fleetCapabilities,
         mcpHub: state?.mcpHub ?? null,
         mcpImportCandidates: state?.mcpImportCandidates ?? [],
         workspaceId: currentMcpWorkspaceId,
@@ -3208,7 +3403,38 @@ export function mountWorkbenchApp(
       const shouldRebuildRightBody =
         layoutFreshlyMounted || viewKeyChanged || rightBodySignature !== lastRightBodySignature;
 
-      if (shouldRebuildRightBody) {
+      const fleetStructuralSig =
+        rightTab === 'fleet'
+          ? computeFleetStructuralSignature({
+              selectedSubagentId,
+              subagents,
+              bgJobs,
+              pool: cp?.workerPoolStatus ?? null,
+              maxWorkers: state?.preferences.maxConcurrentWorkers ?? null,
+              aiTimeoutMs: state?.preferences.aiTimeoutMs ?? null,
+              aiTimeoutMaxRetries: state?.preferences.aiTimeoutMaxRetries ?? null,
+              caps: fleetCapabilities,
+            })
+          : null;
+
+      let patchedFleetInPlace = false;
+      if (
+        shouldRebuildRightBody &&
+        rightTab === 'fleet' &&
+        !layoutFreshlyMounted &&
+        !viewKeyChanged &&
+        selectedSubagentId === null &&
+        fleetStructuralSig !== null &&
+        fleetStructuralSig === lastRightFleetStructuralSig &&
+        bgJobs.some((j) => j.status === 'running')
+      ) {
+        if (patchRunningBackgroundJobsInPlace(rBody, bgJobs)) {
+          patchedFleetInPlace = true;
+          lastRightBodySignature = rightBodySignature;
+        }
+      }
+
+      if (shouldRebuildRightBody && !patchedFleetInPlace) {
         rightBodyRebuilt = true;
         const preserveRightScroll = !viewKeyChanged && lastRightBodyViewKey === rightBodyViewKey;
         const prevRightBodyScrollTop = preserveRightScroll ? rBody.scrollTop : 0;
@@ -3216,7 +3442,12 @@ export function mountWorkbenchApp(
         const prevRightInnerScrolls = preserveRightScroll
           ? Array.from(
               rBody.querySelectorAll<HTMLElement>('.wb-diff-box, .wb-subagent-log-list, .wb-pre'),
-            ).map((node) => ({ top: node.scrollTop, left: node.scrollLeft }))
+            ).map((node) => ({
+              top: node.scrollTop,
+              left: node.scrollLeft,
+              atBottom: node.scrollHeight - node.scrollTop - node.clientHeight <= 24,
+              isRunningJobLog: node.dataset.jobRunning === '1',
+            }))
           : [];
 
         const nextBodyFrag = document.createDocumentFragment();
@@ -3227,6 +3458,7 @@ export function mountWorkbenchApp(
             modifiedFiles: cp?.modifiedFiles ?? [],
             hasCheckpoint: Boolean(cp),
             reversedLogs,
+            subagents,
             restoreLatestCheckpoint: () => controller.restoreLatestCheckpoint(),
             showToast,
           });
@@ -3354,6 +3586,7 @@ export function mountWorkbenchApp(
         rBody.replaceChildren(nextBodyFrag);
         lastRightBodySignature = rightBodySignature;
         lastRightBodyViewKey = rightBodyViewKey;
+        lastRightFleetStructuralSig = fleetStructuralSig;
 
         if (viewKeyChanged) {
           rBody.scrollTop = 0;
@@ -3365,14 +3598,16 @@ export function mountWorkbenchApp(
           if (prevRightBodyScrollLeft > 0) {
             rBody.scrollLeft = prevRightBodyScrollLeft;
           }
-          if (prevRightInnerScrolls.length > 0) {
-            const nextInnerScrolls = Array.from(
-              rBody.querySelectorAll<HTMLElement>('.wb-diff-box, .wb-subagent-log-list, .wb-pre'),
-            );
-            const count = Math.min(prevRightInnerScrolls.length, nextInnerScrolls.length);
-            for (let i = 0; i < count; i += 1) {
-              const saved = prevRightInnerScrolls[i]!;
-              const target = nextInnerScrolls[i]!;
+          const nextInnerScrolls = Array.from(
+            rBody.querySelectorAll<HTMLElement>('.wb-diff-box, .wb-subagent-log-list, .wb-pre'),
+          );
+          for (let i = 0; i < nextInnerScrolls.length; i += 1) {
+            const target = nextInnerScrolls[i]!;
+            const saved = prevRightInnerScrolls[i];
+            const isRunningJobLog = target.dataset.jobRunning === '1';
+            if (isRunningJobLog && (!saved || saved.atBottom)) {
+              target.scrollTop = target.scrollHeight;
+            } else if (saved) {
               if (saved.top > 0) target.scrollTop = saved.top;
               if (saved.left > 0) target.scrollLeft = saved.left;
             }
@@ -3380,6 +3615,10 @@ export function mountWorkbenchApp(
         }
       }
     }
+
+    syncLiveElapsedTimer(
+      isActiveRun || bgJobs.some((j) => j.status === 'running'),
+    );
 
     if (isLeftOverlayActive) {
       if (!persistentLeftBackdropEl) {
@@ -3483,7 +3722,7 @@ export function mountWorkbenchApp(
       const restored = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
         `[data-testid="${activeTestId}"]`,
       );
-      if (restored && document.activeElement !== restored) {
+      if (restored && !restored.disabled && document.activeElement !== restored) {
         restored.focus({ preventScroll: true });
         if (typeof selStart === 'number' && typeof selEnd === 'number') {
           try {
@@ -3603,6 +3842,20 @@ export function mountWorkbenchApp(
         rightTab = 'fleet';
       }
       render();
+    },
+    setHostSending(sending: boolean) {
+      const next = Boolean(sending);
+      if (hostSending === next) return;
+      hostSending = next;
+      applyComposerSendingLockState();
+    },
+    isComposerSendingLocked() {
+      return composerSendingLocked;
+    },
+    deferFocusRestoreUntilUnlocked() {
+      if (composerSendingLocked) {
+        restoreComposerFocusOnUnlock = true;
+      }
     },
   };
 }

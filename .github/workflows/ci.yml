@@ -108,10 +108,10 @@ jobs:
       - name: Run Vitest unit & integration tests
         run: npm test
 
-      - name: Build & zip all 3 extension flavors (google / chatgpt / all)
+      - name: Build & verify google (release) + chatgpt / all (local dev) flavors
         run: npm run zip:flavors
 
-      - name: Verify 3-flavor manifests, fixed IDs & tree-shaking isolation
+      - name: Verify manifests, fixed IDs & tree-shaking isolation (release google + local-dev flavors)
         run: |
           node -e "
           const fs = require('fs');
@@ -161,23 +161,20 @@ jobs:
           console.log('All 3 extension flavors (permissions, fixed manifest.key IDs, tree-shaking) verified cleanly.');
           "
 
-      - name: Upload unpacked extensions (all 3 flavors)
+      - name: Upload unpacked google extension (release flavor)
         uses: actions/upload-artifact@v6
         with:
-          name: gcb-extension-unpacked-flavors
-          path: |
-            extension/.output/google/chrome-mv3
-            extension/.output/chatgpt/chrome-mv3
-            extension/.output/all/chrome-mv3
+          name: gcb-extension-unpacked-google
+          path: extension/.output/google/chrome-mv3
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload extension zips (all 3 flavors)
+      - name: Upload google extension zip (release flavor)
         uses: actions/upload-artifact@v6
         with:
-          name: gcb-extension-zips
-          path: extension/.output/gemini-coding-bridge-*-chrome.zip
+          name: gcb-extension-google-zip
+          path: extension/.output/gemini-coding-bridge-*-google-chrome.zip
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

@@ -1863,7 +1863,7 @@ pub fn run_init_chrome_profile(opts: InitProfileOptions) -> HostResult<InitProfi
             "Launch the isolated browser via '{}'",
             launcher_path.display()
         ),
-        "Sign in with your dedicated / secondary Gemini, AI Studio, or ChatGPT account and load the GCB Chrome extension."
+        "Sign in with your dedicated / secondary Google account (Gemini Web / AI Studio) and load the GCB Chrome extension."
             .to_string(),
         format!(
             "Bind external IDE agents to this isolated profile: {install_agent_command}"

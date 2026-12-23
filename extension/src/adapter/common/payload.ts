@@ -135,16 +135,21 @@ function selectAllInContentEditable(doc: Document, inputEl: HTMLElement): void {
   sel.addRange(range);
 }
 
-function clearContentEditable(doc: Document, inputEl: HTMLElement): void {
+function isFocusWithin(doc: Document, inputEl: HTMLElement): boolean {
+  const active = doc.activeElement;
+  return active === inputEl || (active instanceof Node && inputEl.contains(active));
+}
+
+function clearContentEditable(doc: Document, inputEl: HTMLElement): boolean {
   const currentText = (inputEl.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
   if (!currentText) {
     selectAllInContentEditable(doc, inputEl);
-    return;
+    return false;
   }
   selectAllInContentEditable(doc, inputEl);
   try {
     if (typeof doc.execCommand === 'function') {
-      if (doc.activeElement === inputEl) {
+      if (isFocusWithin(doc, inputEl)) {
         doc.execCommand('selectAll', false);
       }
       doc.execCommand('delete', false);
@@ -153,10 +158,54 @@ function clearContentEditable(doc: Document, inputEl: HTMLElement): void {
     // Fall through to hard DOM clear below
   }
   const remaining = (inputEl.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+  let usedHardClear = false;
   if (remaining.length > 0) {
     inputEl.replaceChildren();
+    usedHardClear = true;
   }
   selectAllInContentEditable(doc, inputEl);
+  return usedHardClear;
+}
+
+export function clearComposer(doc: Document, inputEl: HTMLElement): void {
+  runWithTemporaryHostFocus(doc, () => {
+    inputEl.focus();
+    if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
+      const proto =
+        inputEl instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) {
+        setter.call(inputEl, '');
+      } else {
+        inputEl.value = '';
+      }
+      inputEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          inputType: 'deleteContentBackward',
+          data: null,
+        }),
+      );
+      inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+
+    const hadTextBefore =
+      (inputEl.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').length > 0;
+    const usedHardClear = clearContentEditable(doc, inputEl);
+    if (usedHardClear || (hadTextBefore && typeof doc.execCommand !== 'function')) {
+      inputEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          inputType: 'deleteContentBackward',
+          data: null,
+        }),
+      );
+    }
+    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 }
 
 function insertContentEditableText(doc: Document, inputEl: HTMLElement, text: string): boolean {

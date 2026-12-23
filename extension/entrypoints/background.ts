@@ -479,7 +479,7 @@ export default defineBackground({
           pushRootMailbox: (notification) => {
             runtime.pushMailboxNotification(notification);
           },
-          approvalPolicy: policies.approvalPolicy ?? 'ask',
+          approvalPolicy: policies.approvalPolicy ?? 'smart',
           aiTimeoutMs: policies.aiTimeoutMs,
           aiTimeoutMaxRetries: policies.aiTimeoutMaxRetries,
           mcpCatalog: catalog,

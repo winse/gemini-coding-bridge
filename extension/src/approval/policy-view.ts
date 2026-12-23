@@ -98,7 +98,9 @@ export function shouldAutoApprovePreview(
 
 export function getApprovalPolicyMeta(policy: ApprovalPolicy | undefined): ApprovalPolicyOptionMeta {
   return (
-    APPROVAL_POLICY_OPTIONS.find((item) => item.id === policy) ?? APPROVAL_POLICY_OPTIONS[0]!
+    APPROVAL_POLICY_OPTIONS.find((item) => item.id === policy) ??
+    APPROVAL_POLICY_OPTIONS.find((item) => item.id === 'smart') ??
+    APPROVAL_POLICY_OPTIONS[0]!
   );
 }
 

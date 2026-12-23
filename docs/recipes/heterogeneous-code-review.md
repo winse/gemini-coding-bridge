@@ -2,17 +2,17 @@
 
 ## Why This Works
 
-When the same model writes a complex refactor and also reviews it, it often repeats its own hidden assumptions. Using `gcb-dock`, you can stay inside **Claude Code** or **Cursor** and delegate a strict, read-only blind review to a **different model family** running in a background browser tab (`chatgpt` or `aistudio`) — with zero extra API spend.
+When the same model writes a complex refactor and also reviews it, it often repeats its own hidden assumptions. Using `gcb-dock`, you can stay inside **Claude Code**, **Cursor**, or **Codex** and delegate a strict, read-only blind review to a **different model family** running in a background browser tab (`aistudio` or `gemini-web`) — with zero extra API spend.
 
 ## Prerequisites
 
-* Install the `all` (or `chatgpt` / `google`) extension flavor and stay signed in to your target web model.
-* Ensure `gcb-dock` is registered (`gcb-setup install-agent all`).
+* Install the official Chrome extension (`google` flavor: Gemini Web + Google AI Studio) and stay signed in to your Google account. *(Local source developers running `all` / `chatgpt` dev builds can also target `chatgpt`.)*
+* Ensure `gcb-dock` is registered (`gcb-setup install-agent auto`).
 
 ## Copy-Paste Prompt (in Claude Code / Cursor / Codex)
 
 ```text
-Use gcb-dock to dispatch a read-only task to chatgpt (or aistudio):
+Use gcb-dock to dispatch a read-only task to aistudio (or gemini-web):
 Review the uncommitted changes and latest commit in this workspace focusing on:
 1. Race conditions, deadlocks, and resource leaks
 2. Error recovery and partial-failure rollback paths
@@ -26,7 +26,7 @@ Constraints:
 ## Chinese Prompt Variant（中文提示词模板）
 
 ```text
-用 gcb-dock 派发给 chatgpt（mode: read_only）：
+用 gcb-dock 派发给 aistudio（mode: read_only）：
 对当前仓库未提交改动和最近一次提交做独立盲审，重点检查：
 1. 并发竞态、死锁与资源泄漏
 2. 异常恢复路径与原子回滚边界

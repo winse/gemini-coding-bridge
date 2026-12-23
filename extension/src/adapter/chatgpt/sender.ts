@@ -8,6 +8,7 @@ import {
 import { isButtonInteractable, isInsideGcbUi, isInsideHostModalDialog } from '../common/dom';
 import { countImagePreviews, isImageUploadBusy } from '../common/image-uploader';
 import {
+  clearComposer,
   isSamePayloadText,
   normalizeComparablePayload,
   userTurnMatchesPayload,
@@ -507,22 +508,32 @@ export async function sendMessageToChatGpt(
     };
   }
 
+  const shouldReplaceExistingDraft = Boolean(preSnap.draft.length > 0 && options.replaceDraft);
   const hadInteractableSendBeforeWrite = Boolean(findInteractableChatGptSendButton(doc));
   const hadAttachmentsBeforeWrite = hasChatGptComposerAttachments(doc, composer);
 
+  let activeComposer = composer;
   let writeMethod: ChatGptWriteMethod | 'already-populated' = 'already-populated';
-  if (!alreadyPopulated) {
-    writeMethod = writeChatGptInput(composer, text);
+  if (shouldReplaceExistingDraft) {
+    clearComposer(doc, activeComposer);
+    await Promise.resolve();
+    if (!activeComposer.isConnected) {
+      activeComposer = findChatGptComposer(doc) ?? activeComposer;
+    }
+    writeMethod = writeChatGptInput(activeComposer, text);
+  } else if (!alreadyPopulated) {
+    writeMethod = writeChatGptInput(activeComposer, text);
   } else {
     runWithTemporaryHostFocus(doc, () => {
-      composer.focus();
-      composer.dispatchEvent(new Event('input', { bubbles: true }));
-      composer.dispatchEvent(new Event('change', { bubbles: true }));
+      activeComposer.focus();
+      activeComposer.dispatchEvent(new Event('input', { bubbles: true }));
+      activeComposer.dispatchEvent(new Event('change', { bubbles: true }));
     });
   }
-  await waitForChatGptComposerTextCommit(doc, composer, text, {
+  await waitForChatGptComposerTextCommit(doc, activeComposer, text, {
     writeMethod,
-    hadInteractableSendBeforeWrite,
+    hadInteractableSendBeforeWrite:
+      shouldReplaceExistingDraft || hadInteractableSendBeforeWrite,
     hadAttachmentsBeforeWrite,
   });
 

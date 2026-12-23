@@ -1008,4 +1008,182 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
 
     runtime.dispose();
   });
+
+  it('captures diff logs in Agent mode (uiDiff + preview fallback), strips uiDiff from LLM payload, and avoids duplicate/rejected diffs in Edit mode', async () => {
+    // 1. Agent mode (requiresApproval: false): tests uiDiff dual-track, preview.diff fallback, and rollback suppression
+    const adapter1 = new MockPlatformAdapter();
+    const host1 = new MockHostToolClient();
+    const store1 = new IndexedDbCheckpointStore();
+    await store1.clearAll();
+
+    host1.previewTool = async (params) => ({
+      operationId: params.operationId,
+      tool: params.name,
+      requiresApproval: false,
+      summary: `预览 ${params.name}`,
+      diff:
+        params.name === 'write_file'
+          ? '--- /dev/null\n+++ b/src/NewFile.ts\n+export const created = true;'
+          : '--- a/src/Calc.java\n+++ b/src/Calc.java\n-return a - b;\n+return a + b;',
+      expectedHashes: [],
+      risks: [],
+    });
+
+    host1.callTool = async (params) => {
+      if (params.name === 'edit_files') {
+        const edits = (params.args.edits as Array<{ newText?: string }>) ?? [];
+        if (edits[0]?.newText === 'ROLLBACK_ME') {
+          return {
+            files: [{ path: 'src/RolledBack.java', status: 'applied', newHash: 'sha256:rb' }],
+            rolledBack: true,
+          };
+        }
+        return {
+          files: [{ path: 'src/Calc.java', status: 'applied', newHash: 'sha256:v2' }],
+          uiDiff: '--- a/src/Calc.java\n+++ b/src/Calc.java\n-return a - b;\n+return a + b; // from host uiDiff',
+        };
+      }
+      if (params.name === 'write_file') {
+        // Legacy host response without uiDiff -> must fall back to preview.diff!
+        return {
+          files: [{ path: 'src/NewFile.ts', status: 'applied', newHash: 'sha256:new' }],
+        };
+      }
+      return {};
+    };
+
+    const rt1 = new AgentRuntime(adapter1, host1, store1);
+    const cp0 = await rt1.startTask({
+      tabId: 21,
+      workspaceId: 'ws-java',
+      userTask: '在 Agent 模式下修改文件并新建文件',
+      mode: 'agent',
+      autoSend: true,
+    });
+
+    const waitRound1 = async (target: number) => {
+      for (let i = 0; i < 80; i += 1) {
+        if (rt1.getCheckpoint()?.round === target && rt1.getCheckpoint()?.state === 'WAIT_AI') return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for round ${target}`);
+    };
+
+    adapter1.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: cp0.sessionId,
+      request: 'r1',
+      round: 1,
+      calls: [
+        {
+          id: 'c1',
+          name: 'edit_files',
+          args: { edits: [{ path: 'src/Calc.java', oldText: 'a', newText: 'b' }] },
+        },
+        {
+          id: 'c2',
+          name: 'write_file',
+          args: { path: 'src/NewFile.ts', content: 'export const created = true;' },
+        },
+        {
+          id: 'c3',
+          name: 'edit_files',
+          args: { edits: [{ path: 'src/RolledBack.java', oldText: 'x', newText: 'ROLLBACK_ME' }] },
+        },
+      ],
+    });
+    await waitRound1(2);
+
+    const cpAfterAgent = rt1.getCheckpoint()!;
+    const agentDiffLogs = cpAfterAgent.logs.filter((l) => Boolean(l.diff));
+    expect(agentDiffLogs).toHaveLength(2);
+    expect(agentDiffLogs[0]?.kind).toBe('tool');
+    expect(agentDiffLogs[0]?.diff).toContain('from host uiDiff');
+    expect(agentDiffLogs[1]?.kind).toBe('tool');
+    expect(agentDiffLogs[1]?.diff).toContain('+export const created = true;');
+
+    // Rolled-back file must not be added to modifiedFiles or diff logs
+    expect(cpAfterAgent.modifiedFiles).toEqual(['src/Calc.java', 'src/NewFile.ts']);
+
+    // Dual-track strip check: uiDiff must NEVER leak into the outbound Gemini message
+    const outboundR1 = adapter1.sentMessages[1] ?? '';
+    expect(outboundR1).not.toContain('uiDiff');
+    expect(outboundR1).not.toContain('from host uiDiff');
+
+    rt1.dispose();
+
+    // 2. Edit mode (requiresApproval: true): approved edit logs diff once; rejected edit logs zero diffs
+    const adapter2 = new MockPlatformAdapter();
+    const host2 = new MockHostToolClient();
+    const store2 = new IndexedDbCheckpointStore();
+    await store2.clearAll();
+
+    const rt2 = new AgentRuntime(adapter2, host2, store2);
+    const cpEdit0 = await rt2.startTask({
+      tabId: 22,
+      workspaceId: 'ws-java',
+      userTask: '在 Edit 模式下测试批准与拒绝 Diff',
+      mode: 'edit',
+      autoSend: true,
+    });
+
+    const waitState2 = async (state: string) => {
+      for (let i = 0; i < 80; i += 1) {
+        if (rt2.getCheckpoint()?.state === state) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error(`Timed out waiting for state ${state}`);
+    };
+
+    // Round 1: approved edit -> exactly 1 diff log (on 'tool', not duplicated on 'approval')
+    adapter2.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: cpEdit0.sessionId,
+      request: 'r1',
+      round: 1,
+      calls: [
+        {
+          id: 'e1',
+          name: 'edit_files',
+          args: { edits: [{ path: 'src/Calc.java', oldText: 'return a - b;', newText: 'return a + b;' }] },
+        },
+      ],
+    });
+    await waitState2('APPROVAL');
+    await rt2.decideApproval('allow_once');
+    for (let i = 0; i < 80; i += 1) {
+      if (rt2.getCheckpoint()?.round === 2 && rt2.getCheckpoint()?.state === 'WAIT_AI') break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const approvedDiffLogs = rt2.getCheckpoint()!.logs.filter((l) => Boolean(l.diff));
+    expect(approvedDiffLogs).toHaveLength(1);
+    expect(approvedDiffLogs[0]?.kind).toBe('tool');
+
+    // Round 2: rejected edit -> still only the 1 previously approved diff log!
+    adapter2.emitAssistantGcbReply({
+      v: 1,
+      type: 'calls',
+      session: cpEdit0.sessionId,
+      request: 'r2',
+      round: 2,
+      calls: [
+        {
+          id: 'e2',
+          name: 'edit_files',
+          args: { edits: [{ path: 'src/Calc.java', oldText: 'return a + b;', newText: 'bad' }] },
+        },
+      ],
+    });
+    await waitState2('APPROVAL');
+    await rt2.decideApproval('reject');
+    await waitState2('PAUSED');
+
+    const afterRejectDiffLogs = rt2.getCheckpoint()!.logs.filter((l) => Boolean(l.diff));
+    expect(afterRejectDiffLogs).toHaveLength(1);
+
+    rt2.dispose();
+  });
 });

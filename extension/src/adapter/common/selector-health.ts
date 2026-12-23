@@ -1,8 +1,16 @@
 import { isElementVisible, isInsideGcbUi } from './dom';
 
 export const SELECTOR_OVERRIDES_STORAGE_KEY = 'gcb_selector_overrides_v1';
+/**
+ * Locally learned (last-known-good) selectors per platform/anchor, persisted in `chrome.storage.local`.
+ * Different users may be gray-released into different upstream UI variants, so whichever built-in
+ * selector actually matched last time is tried first on the next lookup.
+ */
+export const SELECTOR_LEARNED_STORAGE_KEY = 'gcb_selector_learned_v1';
+/** Keep a few recent winners per anchor so users bouncing between UI variants (e.g. new home vs. old chat page) stay fast. */
+const MAX_LEARNED_PER_ANCHOR = 3;
 
-export type SelectorTier = 'override' | 'primary' | 'fallback' | 'semantic';
+export type SelectorTier = 'override' | 'learned' | 'primary' | 'fallback' | 'semantic';
 
 export interface TieredSelectorChain {
   /** High-precision platform-specific primary selectors (e.g. custom elements / official data-testids). */
@@ -147,19 +155,101 @@ export function getActiveSelectorOverrides(): PlatformSelectorOverridesMap {
   return activeOverrides;
 }
 
+/** platform -> anchor -> MRU list of last-known-good selectors (most recent first). */
+export type LearnedSelectorsMap = Record<string, Record<string, string[]>>;
+
+let learnedSelectors: LearnedSelectorsMap = {};
+let learnedPersistor: ((map: LearnedSelectorsMap) => void) | null = null;
+
+function cloneLearned(map: LearnedSelectorsMap): LearnedSelectorsMap {
+  const out: LearnedSelectorsMap = {};
+  for (const [plat, anchors] of Object.entries(map)) {
+    out[plat] = {};
+    for (const [anchor, list] of Object.entries(anchors)) {
+      out[plat][anchor] = [...list];
+    }
+  }
+  return out;
+}
+
+/** Hydrates learned selectors from `chrome.storage.local[SELECTOR_LEARNED_STORAGE_KEY]`. */
+export function applyLearnedSelectors(rawMap: unknown): LearnedSelectorsMap {
+  const next: LearnedSelectorsMap = {};
+  if (rawMap && typeof rawMap === 'object') {
+    for (const [platKey, platVal] of Object.entries(rawMap as Record<string, unknown>)) {
+      if (!platVal || typeof platVal !== 'object') continue;
+      const normPlat = platKey.trim().toLowerCase();
+      if (!normPlat) continue;
+      const anchors: Record<string, string[]> = {};
+      for (const [anchorKey, list] of Object.entries(platVal as Record<string, unknown>)) {
+        if (!Array.isArray(list)) continue;
+        const clean = dedupeSelectors(list.filter((x): x is string => typeof x === 'string')).slice(
+          0,
+          MAX_LEARNED_PER_ANCHOR,
+        );
+        if (clean.length > 0) anchors[anchorKey.trim()] = clean;
+      }
+      if (Object.keys(anchors).length > 0) next[normPlat] = anchors;
+    }
+  }
+  learnedSelectors = next;
+  overridesVersion += 1;
+  return learnedSelectors;
+}
+
+export function getLearnedSelectors(): LearnedSelectorsMap {
+  return cloneLearned(learnedSelectors);
+}
+
+export function clearLearnedSelectors(): void {
+  learnedSelectors = {};
+  overridesVersion += 1;
+}
+
+/** Registers a callback (e.g. `chrome.storage.local.set`) invoked whenever the learned map changes. */
+export function setLearnedSelectorsPersistor(fn: ((map: LearnedSelectorsMap) => void) | null): void {
+  learnedPersistor = fn;
+}
+
+/**
+ * Records `selector` as the most recent winner for `platform/anchor`.
+ * Returns true when the stored MRU order actually changed (and the persistor was notified).
+ */
+export function recordLearnedSelector(platform: string, anchor: string, selector: string): boolean {
+  const plat = platform.trim().toLowerCase();
+  const sel = selector.trim();
+  if (!plat || !anchor || !sel) return false;
+  const prev = learnedSelectors[plat]?.[anchor] ?? [];
+  if (prev[0] === sel) return false;
+  const nextList = [sel, ...prev.filter((s) => s !== sel)].slice(0, MAX_LEARNED_PER_ANCHOR);
+  learnedSelectors = {
+    ...learnedSelectors,
+    [plat]: { ...(learnedSelectors[plat] ?? {}), [anchor]: nextList },
+  };
+  overridesVersion += 1;
+  try {
+    learnedPersistor?.(cloneLearned(learnedSelectors));
+  } catch {
+    // Persistence is best-effort; in-memory learning still applies for this page session.
+  }
+  return true;
+}
+
 export interface EffectiveSelectorChain {
   override: string[];
+  /** Last-known-good selectors (subset of the configured chain), tried right after user overrides. */
+  learned: string[];
   primary: string[];
   fallback: string[];
   semantic: string[];
   overrideApplied: boolean;
 }
 
-export function resolveEffectiveSelectorChain(
+function resolveConfiguredSelectorChain(
   platform: string,
   anchorName: string,
   base: TieredSelectorChain,
-): EffectiveSelectorChain {
+): Omit<EffectiveSelectorChain, 'learned'> {
   const rule = activeOverrides[platform.toLowerCase()]?.[anchorName];
   if (!rule) {
     return {
@@ -191,13 +281,39 @@ export function resolveEffectiveSelectorChain(
   };
 }
 
+export function resolveEffectiveSelectorChain(
+  platform: string,
+  anchorName: string,
+  base: TieredSelectorChain,
+): EffectiveSelectorChain {
+  const configured = resolveConfiguredSelectorChain(platform, anchorName, base);
+  // Only trust learned selectors that are still part of the current configured chain, so stale
+  // entries from older extension versions (or removed overrides) can never hijack lookups.
+  const allowed = new Set([
+    ...configured.override,
+    ...configured.primary,
+    ...configured.fallback,
+    ...configured.semantic,
+  ]);
+  const learned = (learnedSelectors[platform.toLowerCase()]?.[anchorName] ?? []).filter((s) =>
+    allowed.has(s),
+  );
+  return { ...configured, learned };
+}
+
 export function resolveFlattenedSelectors(
   platform: string,
   anchorName: string,
   base: TieredSelectorChain,
 ): readonly string[] {
   const eff = resolveEffectiveSelectorChain(platform, anchorName, base);
-  return dedupeSelectors([...eff.override, ...eff.primary, ...eff.fallback, ...eff.semantic]);
+  return dedupeSelectors([
+    ...eff.override,
+    ...eff.learned,
+    ...eff.primary,
+    ...eff.fallback,
+    ...eff.semantic,
+  ]);
 }
 
 /**
@@ -371,6 +487,7 @@ export function runDomSelectorHealthProbe(
 
     const orderedTiers: Array<[SelectorTier, readonly string[]]> = [
       ['override', eff.override],
+      ['learned', eff.learned],
       ['primary', eff.primary],
       ['fallback', eff.fallback],
       ['semantic', eff.semantic],
@@ -389,12 +506,15 @@ export function runDomSelectorHealthProbe(
       if (matchedTier) break;
     }
 
+    // Upstream UIs are gray-released per user, so ANY tier hit (incl. fallback/semantic) is healthy.
+    // The winner is remembered locally and tried first next time; only a total miss is reported.
+    if (matchedTier && matchedTier !== 'override' && matchedSelector) {
+      recordLearnedSelector(platform, spec.anchor, matchedSelector);
+    }
+
     let status: AnchorHealthStatus;
-    if (matchedTier === 'override' || matchedTier === 'primary') {
+    if (matchedTier) {
       status = 'ok';
-    } else if (matchedTier === 'fallback' || matchedTier === 'semantic') {
-      status = 'degraded';
-      degradedAnchors.push(spec.anchor);
     } else if (spec.required) {
       status = 'broken';
       failedAnchors.push(spec.anchor);

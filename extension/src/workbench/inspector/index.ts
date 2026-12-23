@@ -1,5 +1,7 @@
 export {
   buildRightInspectorTabsConfig,
+  collectDiffLogs,
+  computeFleetStructuralSignature,
   computeRightInspectorSignature,
   el,
   findFleetTargetElement,
@@ -17,6 +19,7 @@ export {
 } from './diff-pane';
 export {
   type FleetInspectorPaneContext,
+  patchRunningBackgroundJobsInPlace,
   renderFleetInspectorPane,
 } from './fleet-pane';
 export {

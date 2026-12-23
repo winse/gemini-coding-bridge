@@ -161,7 +161,7 @@ export function selectApprovalPolicy(
 ): void {
   closeApprovalPopover(store, deps.root);
   const state = deps.getState();
-  const curMode = state?.preferences.mode ?? 'edit';
+  const curMode = state?.preferences.mode ?? 'agent';
   const hadPending = Boolean(state?.checkpoint?.pendingApproval);
   void deps.controller
     .updatePreferences({ approvalPolicy: policy })
@@ -195,8 +195,8 @@ export function renderApprovalPopover(
   if (!store.approvalMenuOpen || !anchorBtn.isConnected) return;
 
   const state = deps.getState();
-  const currentPolicy: ApprovalPolicy = state?.preferences.approvalPolicy ?? 'ask';
-  const currentMode: PermissionMode = state?.preferences.mode ?? 'edit';
+  const currentPolicy: ApprovalPolicy = state?.preferences.approvalPolicy ?? 'smart';
+  const currentMode: PermissionMode = state?.preferences.mode ?? 'agent';
 
   const pop = el('div', 'wb-approval-popover') as HTMLDivElement;
   pop.dataset.testid = 'wb-approval-policy-menu';

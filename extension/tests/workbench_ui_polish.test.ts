@@ -14,7 +14,8 @@ import {
   mountInPageWorkbenchHost,
 } from '../src/inpage/workbench-host';
 import { BridgeDashboardState } from '../src/runtime-messages';
-import { TaskCheckpoint } from '../src/storage/indexeddb';
+import { BackgroundJobRecord, TaskCheckpoint } from '../src/storage/indexeddb';
+import { DEFAULT_PREFERENCES, loadPreferences } from '../src/storage/preferences';
 import {
   LocalProjectRecord,
   reconcileProjectsWithWorkspaces,
@@ -197,6 +198,8 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     const ui = mountWorkbenchApp(root, controller);
     ui.updateState(makeState());
 
+    expect(root.querySelector('.wb-layout')?.classList.contains('hide-right')).toBe(true);
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!.click();
     root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-fleet"]')!.click();
     const slider = root.querySelector<HTMLInputElement>('[data-testid="wb-concurrency-slider"]')!;
     const pos = root.querySelector<HTMLElement>('[data-testid="wb-concurrency-pos"]')!;
@@ -1932,6 +1935,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       }),
     );
 
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!.click();
     root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-terminal"]')!.click();
     const rBody = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
     expect(rBody.dataset.rightTab).toBe('terminal');
@@ -2582,6 +2586,154 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     }
   });
 
+  it('always displays live progress, heartbeat, elapsed time, and log output/placeholder for background jobs', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, makeController());
+    const now = Date.now();
+    const jobCmd = 'pwsh.exe -NoProfile -File scripts/start-gateway-worker-docker.ps1';
+
+    const makeWaitCheckpoint = (jobPatch: Partial<BackgroundJobRecord>): TaskCheckpoint => ({
+      sessionId: 's-live-progress',
+      projectName: 'foundry',
+      os: 'windows',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-live',
+        conversationKey: 'conv:live-job',
+        route: '/app/live-job',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      state: 'WAIT_JOBS',
+      round: 11,
+      maxRounds: 20,
+      requestId: 'r11',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      currentActivity: '正在等待后台命令完成 (job-f00edeefa2c3)',
+      recentSummary: '正在等待后台命令完成',
+      operations: [
+        {
+          operationId: 'op-poll-live',
+          callId: 'c1',
+          toolName: 'poll_job',
+          status: 'IN_FLIGHT',
+          summary: '正在等待后台命令完成 (job-f00edeefa2c3)',
+        },
+      ],
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: null,
+      finalSummary: null,
+      aiQuestion: null,
+      logs: [],
+      messages: [],
+      backgroundJobs: [
+        {
+          jobId: 'job-f00edeefa2c3',
+          sessionId: 's-live-progress::folder::ws-sub',
+          workspaceId: 'ws-sub',
+          commandLine: jobCmd,
+          status: 'running',
+          exitCode: null,
+          startedAtMs: now - 28_000,
+          durationMs: 28_000,
+          stdout: '',
+          stderr: '',
+          stdoutCursor: 0,
+          stderrCursor: 0,
+          folderLabel: 'open-foundry',
+          pid: 4242,
+          pollCount: 4,
+          lastPolledAtMs: now - 400,
+          ...jobPatch,
+        },
+      ],
+      subagents: [],
+      streamingText: null,
+      streamingInFence: false,
+      steeringQueue: [],
+      phaseStartedAtMs: now - 28_000,
+      updatedAtMs: now,
+    });
+
+    try {
+      // 1. Even with EMPTY stdout/stderr, both chat stream live status and fleet card show heartbeat, elapsed time, and reassuring log box
+      ui.updateState(makeState({ checkpoint: makeWaitCheckpoint({}) }));
+
+      const liveStatus = root.querySelector<HTMLElement>('[data-testid="wb-live-status"]')!;
+      expect(liveStatus.textContent).toContain('正在等待后台命令完成 (job-f00edeefa2c3)');
+      const liveElapsed = liveStatus.querySelector<HTMLElement>('[data-testid="wb-live-status-elapsed"]')!;
+      expect(liveElapsed).not.toBeNull();
+      expect(liveElapsed.textContent).toMatch(/^已耗时 \d+(?:s|m \d{2}s)$/);
+      const liveDetail = liveStatus.querySelector<HTMLElement>('[data-testid="wb-live-status-detail"]')!;
+      expect(liveDetail).not.toBeNull();
+      expect(liveDetail.textContent).toContain('心跳正常');
+
+      // Clicking the live status row opens the right inspector directly to the fleet job card
+      liveStatus.click();
+
+      const jobCard = root.querySelector<HTMLElement>('[data-testid="wb-bg-job-card-job-f00edeefa2c3"]')!;
+      expect(jobCard.textContent).toContain('open-foundry');
+      expect(jobCard.textContent).toContain('PID 4242');
+      expect(jobCard.textContent).toContain('已耗时');
+      expect(jobCard.textContent).not.toContain('耗时 0 ms');
+
+      const progressBar = jobCard.querySelector<HTMLElement>(
+        '[data-testid="wb-bg-job-progress-job-f00edeefa2c3"]',
+      )!;
+      expect(progressBar).not.toBeNull();
+      expect(progressBar.textContent).toContain('心跳正常');
+
+      const logPre = jobCard.querySelector<HTMLElement>(
+        '[data-testid="wb-bg-job-log-job-f00edeefa2c3"]',
+      )!;
+      expect(logPre).not.toBeNull();
+      expect(logPre.classList.contains('is-empty')).toBe(true);
+      expect(logPre.textContent).toContain('暂未收到 stdout / stderr 输出');
+
+      // 2. Once stdout streams in, BOTH live status row and fleet job card MUST patch in-place
+      // (same DOM nodes -> zero enter-animation replay, zero flicker, zero position shift!)
+      ui.updateState(
+        makeState({
+          checkpoint: makeWaitCheckpoint({
+            stdout: '[postgres] container ready\n[gateway] healthcheck passed on :8443\n',
+            stdoutCursor: 64,
+            totalStdoutBytes: 2273,
+            lastOutputAtMs: now - 200,
+          }),
+        }),
+      );
+
+      expect(root.querySelector('[data-testid="wb-live-status"]')).toBe(liveStatus);
+      const liveDetailUpdated = root.querySelector<HTMLElement>(
+        '[data-testid="wb-live-status-detail"]',
+      )!;
+      expect(liveDetailUpdated).toBe(liveDetail);
+      expect(liveDetailUpdated.textContent).toContain('[gateway] healthcheck passed on :8443');
+
+      const updatedCard = root.querySelector<HTMLElement>(
+        '[data-testid="wb-bg-job-card-job-f00edeefa2c3"]',
+      )!;
+      expect(updatedCard).toBe(jobCard);
+      expect(updatedCard.textContent).toContain('2.2 KB');
+      const updatedLog = updatedCard.querySelector<HTMLElement>(
+        '[data-testid="wb-bg-job-log-job-f00edeefa2c3"]',
+      )!;
+      expect(updatedLog).toBe(logPre);
+      expect(updatedLog.classList.contains('is-empty')).toBe(false);
+      expect(updatedLog.textContent).toContain('[postgres] container ready');
+      expect(updatedLog.textContent).toContain('[gateway] healthcheck passed on :8443');
+    } finally {
+      root.remove();
+    }
+  });
+
   it('highlights the selected sidebar project prominently with accent styling and aria-current', () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
@@ -2668,6 +2820,68 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       'MCP',
       '配置项',
     ]);
+    root.remove();
+  });
+
+  it('defaults to Agent mode, smart approval, auto-continue enabled, and right inspector collapsed', async () => {
+    expect(DEFAULT_PREFERENCES.mode).toBe('agent');
+    expect(DEFAULT_PREFERENCES.approvalPolicy).toBe('smart');
+    expect(DEFAULT_PREFERENCES.autoSend).toBe(true);
+
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn(async () => ({})),
+          set: vi.fn(async () => undefined),
+        },
+      },
+    };
+    try {
+      const loaded = await loadPreferences();
+      expect(loaded.mode).toBe('agent');
+      expect(loaded.approvalPolicy).toBe('smart');
+      expect(loaded.autoSend).toBe(true);
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, makeController());
+
+    // Even before first state push, initial composer & right pane defaults match
+    expect(root.querySelector('.wb-layout')?.classList.contains('hide-right')).toBe(true);
+    expect(root.querySelector('[data-testid="wb-mode-picker-btn"]')?.textContent).toContain('Agent');
+    expect(root.querySelector('[data-testid="wb-approval-policy-btn"]')?.textContent).toContain('智能放行');
+    expect(root.querySelector<HTMLInputElement>('.wb-composer-left input[type="checkbox"]')?.checked).toBe(true);
+
+    ui.updateState(
+      makeState({
+        preferences: {
+          ...DEFAULT_PREFERENCES,
+          selectedWorkspaceId: 'ws-1',
+        },
+      }),
+    );
+
+    const layout = root.querySelector<HTMLElement>('.wb-layout')!;
+    expect(layout.classList.contains('hide-right')).toBe(true);
+    expect(root.querySelector('.wb-topbar-right [data-testid="wb-btn-toggle-right"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="wb-mode-picker-btn"]')?.textContent).toContain('Agent');
+    expect(root.querySelector('[data-testid="wb-approval-policy-btn"]')?.textContent).toContain('智能放行');
+    const autoCheck = root.querySelector<HTMLInputElement>('.wb-composer-left input[type="checkbox"]')!;
+    expect(autoCheck).not.toBeNull();
+    expect(autoCheck.checked).toBe(true);
+
+    // Toggling the left pane must not persist showRight
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-left"]')!.click();
+    const savedAfterLeftToggle = JSON.parse(
+      window.localStorage.getItem(WORKBENCH_UI_STATE_STORAGE_KEY) || '{}',
+    );
+    expect(savedAfterLeftToggle.showLeft).toBe(false);
+    expect(savedAfterLeftToggle.showRight).toBeUndefined();
+
     root.remove();
   });
 });

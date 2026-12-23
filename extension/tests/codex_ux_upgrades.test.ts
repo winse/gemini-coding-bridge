@@ -1346,6 +1346,122 @@ describe('2. Two-tier Hierarchical Gemini Model Picker', () => {
     root.remove();
   });
 
+  it('extracts unversioned and badge-prefixed model names (Neon, Carbon, New · Helium) instead of task descriptions', async () => {
+    const options = [
+      { label: 'Auto', description: 'Adapts to your needs', selected: false },
+      { label: 'Everyday help', description: 'New · Helium', selected: false },
+      { label: 'Deeper analysis', description: 'Neon', selected: true },
+      { label: 'Code & complex work', description: 'Carbon', selected: false },
+      { label: 'Low', description: 'Fast and efficient', submenuParent: 'Thinking level', selected: false },
+      { label: 'Medium', description: 'Balanced depth', submenuParent: 'Thinking level', selected: false },
+      { label: 'High', description: 'Extra thorough', submenuParent: 'Thinking level', selected: true },
+    ];
+
+    expect(extractModelShortNameFromOption({ label: 'Deeper analysis', description: 'Neon' })).toBe('Neon');
+    expect(extractModelShortNameFromOption({ label: 'Code & complex work', description: 'Carbon' })).toBe('Carbon');
+    expect(extractModelShortNameFromOption({ label: 'Everyday help', description: 'New · Helium' })).toBe('Helium');
+    expect(extractModelShortNameFromOption({ label: '日常协助', description: '新 · Helium' })).toBe('Helium');
+    expect(extractModelShortNameFromOption({ label: '深度分析', description: 'Neon' })).toBe('Neon');
+    expect(extractModelShortNameFromOption({ label: 'Auto', description: 'Adapts to your needs' })).toBe('Auto');
+    expect(extractModelShortNameFromOption({ label: 'Fast', description: 'Answers quickly' })).toBe('Fast');
+    expect(extractModelShortNameFromOption({ label: 'Pro', description: '深度推理' })).toBe('Pro');
+    expect(extractModelShortNameFromOption({ label: 'GPT-5', description: 'Recommended' })).toBe('GPT-5');
+    expect(extractModelShortNameFromOption({ label: 'GPT-5.2', description: 'Flagship model' })).toBe('GPT-5.2');
+    expect(extractModelShortNameFromOption({ label: 'Low', description: 'Fast and efficient' })).toBe('Low');
+
+    expect(resolveModelDisplayLabel('Deeper analysis High', options, 'High')).toEqual({
+      modelName: 'Neon',
+      thinkingLevel: 'High',
+    });
+    expect(resolveModelDisplayLabel('Everyday help High', options, 'High')).toEqual({
+      modelName: 'Helium',
+      thinkingLevel: 'High',
+    });
+    expect(resolveModelDisplayLabel('Code & complex work', options, 'High')).toEqual({
+      modelName: 'Carbon',
+      thinkingLevel: 'High',
+    });
+    expect(resolveModelDisplayLabel('Helium High', options, 'High')).toEqual({
+      modelName: 'Helium',
+      thinkingLevel: 'High',
+    });
+
+    document.body.innerHTML = '';
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const wb = mountWorkbenchApp(root, makeUiController());
+    wb.updateState(makeDashboardState());
+
+    const selectModel = vi.fn(async (label: string) => ({
+      currentLabel:
+        label === 'Everyday help'
+          ? 'Everyday help High'
+          : label === 'Code & complex work'
+            ? 'Code & complex work High'
+            : label,
+      options: options.map((o) =>
+        o.submenuParent ? o : { ...o, selected: o.label === label },
+      ),
+      applied: true,
+    }));
+    const onSelectionChanged = vi.fn();
+    const picker = mountWorkbenchModelPicker(
+      root,
+      {
+        fetchModelPicker: vi.fn(async () => ({
+          currentLabel: 'Deeper analysis High',
+          options,
+        })),
+        selectModel,
+        onSelectionChanged,
+      },
+      document,
+      {
+        initialSelection: {
+          currentLabel: 'Deeper analysis High',
+          primaryLabel: 'Deeper analysis',
+          submenuParent: 'Thinking level',
+          submenuLabel: 'High',
+          updatedAtMs: Date.now(),
+        },
+        initialOptions: options,
+      },
+    );
+
+    const btn = root.querySelector<HTMLButtonElement>('[data-testid="wb-composer-model-btn"]')!;
+    expect(btn.querySelector('.wb-composer-model-name')?.textContent).toBe('Neon');
+    expect(btn.querySelector('.wb-composer-model-level')?.textContent).toBe('High');
+    expect(btn.textContent).not.toContain('Deeper analysis');
+    expect(picker.getCurrentDisplayLabel()).toBe('Neon High');
+    expect(picker.getDesiredSelection()?.currentLabel).toBe('Neon High');
+
+    btn.click();
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="wb-composer-model-option"]').length).toBe(4);
+    });
+    const heliumOpt = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('[data-testid="wb-composer-model-option"]'),
+    ).find((el) => el.textContent?.includes('New · Helium'))!;
+    heliumOpt.click();
+
+    await vi.waitFor(() => {
+      expect(btn.querySelector('.wb-composer-model-name')?.textContent).toBe('Helium');
+    });
+    expect(btn.querySelector('.wb-composer-model-level')?.textContent).toBe('High');
+    expect(btn.textContent).not.toContain('Everyday help');
+    expect(onSelectionChanged).toHaveBeenCalledWith(
+      expect.objectContaining({
+        currentLabel: 'Helium High',
+        primaryLabel: 'Everyday help',
+        submenuLabel: 'High',
+      }),
+      'user',
+    );
+
+    picker.dispose();
+    root.remove();
+  });
+
   it('shows dismissible floating notice when model changes during an active task and clears it when task ends or context switches', async () => {
     const options = [
       { label: 'Auto', description: 'Adapts to your needs', selected: false },

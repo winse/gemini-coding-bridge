@@ -6,6 +6,7 @@ import {
   queryFirstVisible,
 } from '../common/dom';
 import {
+  clearComposer,
   isSamePayloadText,
   normalizeComparablePayload,
   nudgeComposerInput,
@@ -46,6 +47,7 @@ const DEFAULT_POLL_INTERVAL_MS = 50;
 const ENTER_FALLBACK_WAIT_MS = 500;
 const MAX_CLICK_ATTEMPTS = 3;
 const MAX_REPOPULATE_ATTEMPTS = 2;
+const MAX_PRE_CLICK_DRAFT_REPAIRS = 1;
 
 const COMPOSER_SCOPE_SELECTOR =
   'input-area-v2, input-container, .input-area-container, .text-input-field, chat-input, .gemini-composer, form, footer';
@@ -53,6 +55,7 @@ const COMPOSER_SCOPE_SELECTOR =
 const PRIMARY_SEND_BUTTON_SELECTORS = [
   'button.send-button:not(.stop)',
   'button[data-test-id="send-button"]',
+  'button[data-testid="send-button"]',
   '[data-gcb-role="send-button"]',
 ] as const;
 
@@ -70,7 +73,11 @@ function isSendButtonCandidate(el: HTMLButtonElement): boolean {
   if (el.getAttribute('data-gcb-role') === 'send-button') {
     return true;
   }
-  if (el.classList.contains('stop') || el.getAttribute('data-test-id') === 'stop-button') {
+  if (
+    el.classList.contains('stop') ||
+    el.getAttribute('data-test-id') === 'stop-button' ||
+    el.getAttribute('data-testid') === 'stop-button'
+  ) {
     return false;
   }
   if (el.closest(DISALLOWED_ANCESTOR_SELECTOR)) {
@@ -133,20 +140,24 @@ function findEnabledSendButton(
   return searchSendButtonInRoot(doc).button;
 }
 
-function dispatchSendButtonClick(btn: HTMLButtonElement, attempt: number): void {
+function dispatchSendButtonClick(doc: Document, btn: HTMLButtonElement, attempt: number): void {
   if (attempt > 0) {
-    btn.focus?.();
-    const init: MouseEventInit = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
-    if (typeof PointerEvent === 'function') {
-      btn.dispatchEvent(new PointerEvent('pointerdown', { ...init, pointerType: 'mouse' }));
-    }
-    btn.dispatchEvent(new MouseEvent('mousedown', init));
-    if (typeof PointerEvent === 'function') {
-      btn.dispatchEvent(
-        new PointerEvent('pointerup', { ...init, buttons: 0, pointerType: 'mouse' }),
-      );
-    }
-    btn.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }));
+    runWithTemporaryHostFocus(doc, () => {
+      btn.focus?.();
+      const init: MouseEventInit = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
+      if (typeof PointerEvent === 'function') {
+        btn.dispatchEvent(new PointerEvent('pointerdown', { ...init, pointerType: 'mouse' }));
+      }
+      btn.dispatchEvent(new MouseEvent('mousedown', init));
+      if (typeof PointerEvent === 'function') {
+        btn.dispatchEvent(
+          new PointerEvent('pointerup', { ...init, buttons: 0, pointerType: 'mouse' }),
+        );
+      }
+      btn.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }));
+      btn.click();
+    });
+    return;
   }
   btn.click();
 }
@@ -336,8 +347,9 @@ export async function sendMessageToGemini(
   }
 
   const alreadyPopulated = before.draft.length > 0 && isSamePayloadText(before.draft, text);
-  // `replaceDraft` is set by the content script only while the full-screen workbench occludes the page;
-  // otherwise a foreign user draft is still protected.
+  // `replaceDraft` is set when the user explicitly confirms sending (clearing any existing input),
+  // performs edit-and-rerun, or when the full-screen workbench occludes the page; otherwise a foreign
+  // user draft is still protected.
   if (before.draft.length > 0 && !alreadyPopulated && !opts.replaceDraft) {
     return {
       ok: false,
@@ -382,11 +394,30 @@ export async function sendMessageToGemini(
     return { ...fallbackReceipt, attachmentFallbackUsed: true };
   }
 
+  const shouldReplaceExistingDraft = Boolean(before.draft.length > 0 && opts.replaceDraft);
   const hadEnabledSendBeforeWrite = Boolean(findEnabledSendButton(doc, inputEl));
   const hadAttachmentsBeforeWrite =
     countImagePreviews(doc) > 0 || countAttachmentPreviewChips(doc) > 0;
 
-  if (!alreadyPopulated) {
+  if (shouldReplaceExistingDraft) {
+    // Explicitly clear existing composer text first and yield a microtask so Quill's
+    // MutationObserver + Angular ControlValueAccessor flush the empty state cleanly
+    // before populating the new payload.
+    clearComposer(doc, inputEl);
+    await Promise.resolve();
+    const refreshedInput =
+      inputEl.isConnected && isElementVisible(inputEl)
+        ? inputEl
+        : queryFirstVisible<HTMLElement>(
+            doc,
+            GEMINI_SELECTORS.composerInputs,
+            (el) => !isInsideHostModalDialog(el),
+          );
+    if (refreshedInput) {
+      inputEl = refreshedInput;
+    }
+    populateComposer(doc, inputEl, text);
+  } else if (!alreadyPopulated) {
     populateComposer(doc, inputEl, text);
   } else {
     const targetInput = inputEl;
@@ -397,10 +428,14 @@ export async function sendMessageToGemini(
 
   await Promise.resolve();
 
-  // When an image or file attachment already pre-enabled Gemini's Send button before text was
-  // written, wait for Quill's MutationObserver + Angular ControlValueAccessor + upload state to
-  // settle before clicking so Gemini never submits an attachment-only turn while leaving text behind.
-  if (!alreadyPopulated && (hadEnabledSendBeforeWrite || hadAttachmentsBeforeWrite)) {
+  // When an existing draft was replaced or an image/file attachment already pre-enabled Gemini's
+  // Send button before text was written, wait for Quill's MutationObserver + Angular
+  // ControlValueAccessor + upload state to settle before clicking so Gemini never submits stale
+  // or attachment-only content.
+  if (
+    (shouldReplaceExistingDraft || !alreadyPopulated) &&
+    (shouldReplaceExistingDraft || hadEnabledSendBeforeWrite || hadAttachmentsBeforeWrite)
+  ) {
     const settleStart = Date.now();
     const minSettleMs = 150;
     const maxSettleMs = Math.min(500, Math.max(minSettleMs, sendWaitTimeoutMs));
@@ -425,6 +460,7 @@ export async function sendMessageToGemini(
   let baseline = before;
   let clickAttempts = 0;
   let repopulateAttempts = 0;
+  let preClickDraftRepairs = 0;
   let nudgedForDisabledButton = false;
   const startedLoopAt = Date.now();
   const deadline = startedLoopAt + sendWaitTimeoutMs;
@@ -524,18 +560,28 @@ export async function sendMessageToGemini(
       if (sendBtn) {
         if (activeInput) {
           const liveDraft = readComposerInputText(activeInput);
-          if (liveDraft.length > 0 && !isSamePayloadText(liveDraft, text)) {
+          if (
+            liveDraft.length > 0 &&
+            !isSamePayloadText(liveDraft, text) &&
+            preClickDraftRepairs < MAX_PRE_CLICK_DRAFT_REPAIRS
+          ) {
+            preClickDraftRepairs += 1;
             populateComposer(doc, activeInput, text);
             await Promise.resolve();
             const repairedDraft = readComposerInputText(activeInput);
-            if (repairedDraft.length > 0 && !isSamePayloadText(repairedDraft, text)) {
+            if (
+              repairedDraft.length > 0 &&
+              !isSamePayloadText(repairedDraft, text) &&
+              before.draft.length > 0 &&
+              isSamePayloadText(repairedDraft, before.draft)
+            ) {
               if (Date.now() >= deadline) break;
               await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
               continue;
             }
           }
         }
-        dispatchSendButtonClick(sendBtn, clickAttempts);
+        dispatchSendButtonClick(doc, sendBtn, clickAttempts);
         clickAttempts += 1;
         await Promise.resolve();
 
@@ -582,7 +628,12 @@ export async function sendMessageToGemini(
     }
 
     const fallbackDraft = readComposerInputText(fallbackInput);
-    if (fallbackDraft.length > 0 && !isSamePayloadText(fallbackDraft, text)) {
+    if (
+      fallbackDraft.length > 0 &&
+      !isSamePayloadText(fallbackDraft, text) &&
+      (preClickDraftRepairs < MAX_PRE_CLICK_DRAFT_REPAIRS ||
+        (before.draft.length > 0 && isSamePayloadText(fallbackDraft, before.draft)))
+    ) {
       populateComposer(doc, fallbackInput, text);
       await Promise.resolve();
     }

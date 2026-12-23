@@ -569,6 +569,7 @@ export async function handleConversationControlUiAction(
                 await resolved.slot.runtime.confirmAndSendPending({
                   allowDocumentRebind: true,
                   tabId: resolved.slot.tabId,
+                  replaceDraft: true,
                 });
                 env.recentSessionsDirty = true;
                 sendResponse({ ok: true, state: await stateFor(senderHostTab ?? resolved.target) });

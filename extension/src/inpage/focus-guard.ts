@@ -1,8 +1,19 @@
+import { isEventInsideLockedHostComposer } from './composer-send-lock';
+
 export const GCB_HOST_FOCUS_CHANNEL = 'gcb:host-focus';
 export const GCB_RESTORE_FOCUS_MESSAGE_TYPE = 'gcb:restore-focus';
+export const GCB_HOST_SEND_STATE_MESSAGE_TYPE = 'gcb:host-send-state';
 
 const DEFAULT_COOLDOWN_MS = 1200;
 const DEFAULT_MAX_BOUNCE_COUNT = 6;
+
+export interface HostFocusGuardRunOptions {
+  /**
+   * Defer restoring workbench focus until the entire `run()` finishes instead of bouncing focus
+   * back after every temporary host focus or intermediate `focusin` event.
+   */
+  deferRestoreUntilComplete?: boolean;
+}
 
 export interface HostFocusGuardTarget {
   isWorkbenchFocused(): boolean;
@@ -25,7 +36,7 @@ export interface HostFocusGuard {
    * Execute a host-page DOM automation task while preserving workbench focus.
    * Zero overhead when idle or when the user is actively interacting with the host page.
    */
-  run<T>(reason: string, fn: () => Promise<T> | T): Promise<T>;
+  run<T>(reason: string, fn: () => Promise<T> | T, options?: HostFocusGuardRunOptions): Promise<T>;
   /**
    * Temporarily allow synchronous host-page focus (e.g. execCommand('insertText'), focused paste,
    * keyboard Enter fallback) and restore workbench focus immediately upon exit.
@@ -88,6 +99,7 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
 
   let activeOps = 0;
   let tempAllowDepth = 0;
+  let deferredRestoreDepth = 0;
   let protectingWorkbench = false;
   let shouldBlurHostOnExit = false;
   let userYielded = false;
@@ -169,7 +181,14 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
     microtaskVerifyPending = true;
     queueMicrotask(() => {
       microtaskVerifyPending = false;
-      if (disposed || !protectingWorkbench || userYielded || tempAllowDepth > 0 || isRestoring) {
+      if (
+        disposed ||
+        !protectingWorkbench ||
+        userYielded ||
+        tempAllowDepth > 0 ||
+        deferredRestoreDepth > 0 ||
+        isRestoring
+      ) {
         return;
       }
       if (!target.isWorkbenchFocused()) {
@@ -181,6 +200,7 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
   const onUserPointerIntent = (event: Event): void => {
     if (!isTrustedEvent(event)) return;
     if (isEventInsideWorkbenchHost(event, target)) return;
+    if (isEventInsideLockedHostComposer(doc, event)) return;
     yieldToUser();
   };
 
@@ -188,6 +208,7 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
     if (!isTrustedEvent(event)) return;
     if (event.key !== 'Tab') return;
     if (isEventInsideWorkbenchHost(event, target)) return;
+    if (isEventInsideLockedHostComposer(doc, event)) return;
     yieldToUser();
   };
 
@@ -199,7 +220,7 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
       return;
     }
     focusWasTouched = true;
-    if (tempAllowDepth > 0) {
+    if (tempAllowDepth > 0 || deferredRestoreDepth > 0) {
       return;
     }
     restoreNow('focusin-intercept', true);
@@ -233,12 +254,20 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
   };
 
   return {
-    async run<T>(reason: string, fn: () => Promise<T> | T): Promise<T> {
+    async run<T>(
+      reason: string,
+      fn: () => Promise<T> | T,
+      runOptions?: HostFocusGuardRunOptions,
+    ): Promise<T> {
       if (disposed) {
         return await fn();
       }
       const wasIdle = activeOps === 0;
+      const deferRestore = Boolean(runOptions?.deferRestoreUntilComplete);
       activeOps += 1;
+      if (deferRestore) {
+        deferredRestoreDepth += 1;
+      }
 
       if (wasIdle) {
         clearCooldownTimer();
@@ -274,6 +303,9 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
       try {
         return await fn();
       } finally {
+        if (deferRestore) {
+          deferredRestoreDepth = Math.max(0, deferredRestoreDepth - 1);
+        }
         activeOps = Math.max(0, activeOps - 1);
         if (activeOps === 0 && !disposed) {
           if (protectingWorkbench && !userYielded) {
@@ -300,7 +332,7 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
       focusWasTouched = true;
       const onExit = (): void => {
         tempAllowDepth = Math.max(0, tempAllowDepth - 1);
-        if (tempAllowDepth === 0 && !disposed) {
+        if (tempAllowDepth === 0 && deferredRestoreDepth === 0 && !disposed) {
           if (protectingWorkbench && !userYielded) {
             restoreNow('temp-host-focus-exit', false);
           } else if (shouldBlurHostOnExit) {
@@ -331,6 +363,7 @@ export function createHostFocusGuard(options: HostFocusGuardOptions): HostFocusG
       disposed = true;
       activeOps = 0;
       tempAllowDepth = 0;
+      deferredRestoreDepth = 0;
       shouldBlurHostOnExit = false;
       stopProtection();
     },

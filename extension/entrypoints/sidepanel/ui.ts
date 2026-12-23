@@ -474,10 +474,10 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       policyRow.appendChild(el('span', 'gcb-muted', '操作前确认方式'));
       const policySelect = el('select', 'gcb-select');
       policySelect.dataset.testid = 'select-approval-policy';
-      const activePolicy: ApprovalPolicy = state.preferences.approvalPolicy ?? 'ask';
+      const activePolicy: ApprovalPolicy = state.preferences.approvalPolicy ?? 'smart';
       for (const opt of [
-        { value: 'ask', label: '每次都询问我（默认）' },
-        { value: 'smart', label: '智能判断（仅高风险操作弹窗确认）' },
+        { value: 'ask', label: '每次都询问我' },
+        { value: 'smart', label: '智能放行（默认，仅高风险操作弹窗确认）' },
         { value: 'full_access', label: '全部自动同意（仅限已授权文件夹内）' },
       ] as const) {
         const o = el('option', undefined, opt.label);

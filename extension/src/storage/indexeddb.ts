@@ -131,6 +131,14 @@ export interface BackgroundJobRecord {
   stdoutCursor: number;
   stderrCursor: number;
   compactionLabel?: string;
+  folderLabel?: string | null;
+  pid?: number | null;
+  totalStdoutBytes?: number;
+  totalStderrBytes?: number;
+  lastPolledAtMs?: number;
+  lastOutputAtMs?: number;
+  pollCount?: number;
+  statusMessage?: string | null;
 }
 
 export type ChatMessagePart =

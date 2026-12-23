@@ -203,9 +203,24 @@ export function buildActivityLogsFromHostJournal(
     }
     const targetPaths = Array.from(targetPathSet);
 
-    const stdout = typeof cached?.stdout === 'string' ? cached.stdout : undefined;
-    const stderr = typeof cached?.stderr === 'string' ? cached.stderr : undefined;
-    const diff = typeof cached?.diff === 'string' ? cached.diff : undefined;
+    const stdout =
+      typeof cached?.uiStdout === 'string' && cached.uiStdout.length > 0
+        ? cached.uiStdout
+        : typeof cached?.stdout === 'string'
+          ? cached.stdout
+          : undefined;
+    const stderr =
+      typeof cached?.uiStderr === 'string' && cached.uiStderr.length > 0
+        ? cached.uiStderr
+        : typeof cached?.stderr === 'string'
+          ? cached.stderr
+          : undefined;
+    const diff =
+      typeof cached?.uiDiff === 'string' && cached.uiDiff.length > 0
+        ? cached.uiDiff
+        : typeof cached?.diff === 'string' && cached.diff.length > 0
+          ? cached.diff
+          : undefined;
     const exitCode = typeof cached?.exitCode === 'number' ? cached.exitCode : undefined;
     const durationMs = typeof cached?.durationMs === 'number' ? cached.durationMs : undefined;
     const commandLine =

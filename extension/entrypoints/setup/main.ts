@@ -5,6 +5,7 @@ import {
 import { BridgeDashboardState, SidePanelActionMessage } from '../../src/runtime-messages';
 import {
   BridgePreferences,
+  loadPreferences,
   PREFERENCES_STORAGE_KEY,
 } from '../../src/storage/preferences';
 import { mountSetupPageApp } from './ui';
@@ -21,9 +22,9 @@ async function sendAction(msg: SidePanelActionMessage): Promise<BridgeDashboardS
   return resp.state;
 }
 
-function bootstrapSetup(): void {
+export function bootstrapSetup(): ReturnType<typeof mountSetupPageApp> | null {
   const root = document.getElementById('setup-app');
-  if (!root) return;
+  if (!root) return null;
 
   const detectedExtensionId =
     (typeof chrome !== 'undefined' && chrome.runtime?.id) || 'abcdefghijklmnopabcdefghijklmnop';
@@ -102,11 +103,49 @@ function bootstrapSetup(): void {
       app.syncExternalPreferences?.(nextPrefs);
     });
   }
+
+  // Hydrate persisted global preferences directly from chrome.storage.local first so
+  // page open/refresh always reflects saved defaults immediately (without being masked
+  // by an unrelated active tab's per-conversation override).
+  const initialPrefsPromise =
+    typeof chrome !== 'undefined' && chrome.storage?.local
+      ? loadPreferences()
+          .then((prefs) => {
+            app.hydrateInitialPreferences?.(prefs);
+            return prefs;
+          })
+          .catch(() => null)
+      : Promise.resolve(null);
+
+  let checkConnectionCompleted = false;
+
+  if (typeof chrome !== 'undefined' && typeof chrome.runtime?.sendMessage === 'function') {
+    void sendAction({ channel: 'gcb:ui-action', action: 'getState' })
+      .then(async (st) => {
+        await initialPrefsPromise;
+        if (!checkConnectionCompleted) {
+          app.updateDashboard(st);
+        }
+      })
+      .catch(() => undefined);
+
+    void sendAction({ channel: 'gcb:ui-action', action: 'checkConnection' })
+      .then(async (st) => {
+        await initialPrefsPromise;
+        checkConnectionCompleted = true;
+        app.updateDashboard(st);
+      })
+      .catch(() => undefined);
+  }
+
+  return app;
 }
 
 if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', bootstrapSetup, { once: true });
+    document.addEventListener('DOMContentLoaded', () => {
+      bootstrapSetup();
+    }, { once: true });
   } else {
     bootstrapSetup();
   }

@@ -88,6 +88,7 @@
   2. **编译期三模式按需构建与 Tree-Shaking**：通过 `extension/src/platform/build-config.ts`、`extension/wxt.config.ts` 与 `extension/scripts/build-flavor.mjs` 提供三种打包模式——`google`（Gemini + AI Studio，默认）、`chatgpt`（仅 ChatGPT）与 `all`（三平台全量）。Vite 编译期常量 `__GCB_ENABLE_GOOGLE__` / `__GCB_ENABLE_CHATGPT__` 与懒加载 `PlatformDomDriver` 配合，在编译期彻底裁剪未启用平台的代码与 `host_permissions`。
   3. **单入口内容脚本与专用 TS Adapter**：所有已编译平台共用单一内容脚本 `content-scripts/page.js` 与零依赖 `keepalive.js`，每个平台均由专属 TypeScript Adapter（`src/adapter/{gemini,aistudio,chatgpt}/`）实现完整状态机与 DOM 容错；后台 Service Worker 通过 `model-picker-labels.ts` 与 `dom-turn-classifier.ts` 彻底解耦 DOM 适配器与 Zod，三套产物解压体积均控制在 `1.50–1.60 MiB`（ZIP `444–469 KiB`）。
 - **影响**：既守住 ADR-02 最小权限与小包体红线，又保证每个受支持网页模型都拥有一等公民级别的稳定度与可维护性。
+- **发布范围演进（2026-12-23）**：随着 ChatGPT 合并 Chat 与 Codex/Work 额度、本地直接调用原生 Codex 工具更具性价比，GitHub Release 收敛为**仅发布 `google` 扩展包（含 CWS 无 key 包）**，聚焦 Gemini Web + Google AI Studio；`chatgpt` 与 `all` 保留于源码与 CI 校验中，仅供本地开发运行（Native Host 继续内置三套固定 ID 以保持本地开发零拷贝直连）。
 
 ## ADR-13：V8–V10 & v0.2.6+ 架构演进——`gcb-dock` 反向算力网关、跨项目全局经验库与安全/并发/工作台模块化加固
 

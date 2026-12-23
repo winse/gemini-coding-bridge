@@ -54,6 +54,7 @@ import {
 import { isCheckpointMatchingTabConversation } from '../../src/workbench/timeline';
 import {
   GCB_HOST_FOCUS_CHANNEL,
+  GCB_HOST_SEND_STATE_MESSAGE_TYPE,
   GCB_RESTORE_FOCUS_MESSAGE_TYPE,
 } from '../../src/inpage/focus-guard';
 import { mountWorkbenchApp, WorkbenchController } from './ui';
@@ -724,15 +725,12 @@ function bootstrapWorkbench(): void {
     },
   };
 
+  const baseWorkbenchApp = mountWorkbenchApp(root, workbenchController, { embedded });
   const app = enhanceUiResponsiveness(
     root,
     enhanceWorkbenchTimelineAndTooltips(
       root,
-      enhanceWorkbenchWithDockUi(
-        root,
-        workbenchController,
-        mountWorkbenchApp(root, workbenchController, { embedded }),
-      ),
+      enhanceWorkbenchWithDockUi(root, workbenchController, baseWorkbenchApp),
     ),
   );
 
@@ -1025,12 +1023,22 @@ function bootstrapWorkbench(): void {
       if (
         !data ||
         typeof data !== 'object' ||
-        (data as { channel?: unknown }).channel !== GCB_HOST_FOCUS_CHANNEL ||
-        (data as { type?: unknown }).type !== GCB_RESTORE_FOCUS_MESSAGE_TYPE
+        (data as { channel?: unknown }).channel !== GCB_HOST_FOCUS_CHANNEL
       ) {
         return;
       }
-      focusWorkbenchEditableTarget();
+      const msgType = (data as { type?: unknown }).type;
+      if (msgType === GCB_HOST_SEND_STATE_MESSAGE_TYPE) {
+        baseWorkbenchApp.setHostSending(Boolean((data as { sending?: unknown }).sending));
+        return;
+      }
+      if (msgType === GCB_RESTORE_FOCUS_MESSAGE_TYPE) {
+        if (baseWorkbenchApp.isComposerSendingLocked()) {
+          baseWorkbenchApp.deferFocusRestoreUntilUnlocked();
+          return;
+        }
+        focusWorkbenchEditableTarget();
+      }
     });
   }
 

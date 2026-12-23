@@ -1380,6 +1380,10 @@ impl HostServer {
                                 }
                             }
                         }
+                        if !rolled_back && !preview.diff.is_empty() {
+                            res_val["uiDiff"] =
+                                json!(truncate_ui_diff(&preview.diff, MAX_UI_DIFF_BYTES));
+                        }
                         self.inner.journal.lock().unwrap().record_succeeded(
                             operation_id,
                             after_hashes,
@@ -1629,6 +1633,21 @@ fn required_str<'a>(obj: &'a Value, key: &str) -> HostResult<&'a str> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| HostError::invalid_args(format!("Missing required string parameter '{key}'")))
+}
+
+const MAX_UI_DIFF_BYTES: usize = 16_384;
+
+fn truncate_ui_diff(diff: &str, max_bytes: usize) -> String {
+    if diff.len() <= max_bytes {
+        return diff.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !diff.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = diff[..cut].to_string();
+    out.push_str("\n... (diff truncated)");
+    out
 }
 
 fn is_test_command_label(label: &str) -> bool {

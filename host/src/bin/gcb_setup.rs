@@ -473,9 +473,9 @@ mod win_gui {
         let trimmed = raw.trim();
         state.ext_valid = trimmed.is_empty() || validate_extension_id(trimmed).is_ok();
         let msg = if trimmed.is_empty() {
-            "✓ 留空即可自动绑定官方三风味固定扩展 ID（也可粘贴自定义 32 位 ID）"
+            "✓ 留空即可自动绑定官方固定扩展 ID（同时兼容本地开发构建，也可粘贴自定义 32 位 ID）"
         } else if state.ext_valid {
-            "✓ 32 位合法自定义扩展 ID（同时保留内置三风味固定 ID）"
+            "✓ 32 位合法自定义扩展 ID（同时保留官方及本地开发内置固定 ID）"
         } else {
             "格式错误：须为 32 位小写字母 (a-p)，禁止空格或通配符 *"
         };
@@ -609,7 +609,7 @@ mod win_gui {
                 show_msg(
                     hwnd,
                     "扩展 ID 格式不正确",
-                    "留空可自动绑定官方三风味固定扩展 ID；如需绑定自定义 ID，请输入合法的 32 位小写字母 (a-p)。",
+                    "留空可自动绑定官方固定扩展 ID；如需绑定自定义 ID，请输入合法的 32 位小写字母 (a-p)。",
                     MB_OK | MB_ICONWARNING,
                 );
                 return;

@@ -46,8 +46,76 @@ const VERSIONED_MODEL_DESC_RE =
 
 const AUTO_MODEL_LABEL_RE = /^(?:auto|自动)$/i;
 
+const MODEL_DESC_BADGE_SEGMENT_RE =
+  /^(?:new|beta|alpha|preview|experimental|updated|latest|recommended|default|legacy|deprecated|limited|coming\s+soon|新|全新|最新|测试|测试版|预览|预览版|实验|实验性|实验版|推荐|默认|限时|升级)$/i;
+
+const LEADING_MODEL_DESC_BADGE_RE =
+  /^(?:(?:new|beta|alpha|preview|experimental|updated|latest)|(?:新|全新|最新|测试版|预览版|实验版))\s+/i;
+
+const STANDALONE_MODEL_NAME_DESC_RE =
+  /^(?:Gemini\s+)?([A-Z][A-Za-z0-9._-]*(?:\s+[A-Z0-9][A-Za-z0-9._-]*)?)$/;
+
+const NON_MODEL_SINGLE_WORD_DESCS = new Set([
+  'new',
+  'beta',
+  'alpha',
+  'preview',
+  'experimental',
+  'updated',
+  'latest',
+  'recommended',
+  'default',
+  'legacy',
+  'deprecated',
+  'popular',
+  'featured',
+  'standard',
+  'basic',
+  'advanced',
+  'classic',
+  'fast',
+  'quick',
+  'instant',
+  'smart',
+  'auto',
+  'free',
+  'plus',
+  'team',
+  'enterprise',
+  'reasoning',
+  'thinking',
+  'flagship',
+  'balanced',
+  'thorough',
+  'efficient',
+  'extra',
+  'light',
+  'low',
+  'medium',
+  'high',
+  'max',
+  'maximum',
+  'off',
+  'minimal',
+  'unlimited',
+  'limited',
+  'upgrade',
+]);
+
+const CONCRETE_MODEL_LABEL_RE =
+  /(?:\d|\b(?:gpt|gemini|claude|llama|mistral|deepseek|qwen|sonnet|opus|haiku|helium|hydrogen|neon|carbon|flash|nano|ultra)\b|^o\d)/i;
+
 export function isAutoModelLabel(label: string | null | undefined): boolean {
   return AUTO_MODEL_LABEL_RE.test((label ?? '').replace(/\s+/g, ' ').trim());
+}
+
+function stripModelDescBadges(rawDesc: string): string {
+  const segments = rawDesc
+    .split(/\s*[·•|]\s*/)
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter((s) => s.length > 0 && !MODEL_DESC_BADGE_SEGMENT_RE.test(s));
+  if (segments.length !== 1) return segments.join(' · ');
+  return segments[0]!.replace(LEADING_MODEL_DESC_BADGE_RE, '').trim();
 }
 
 export function extractModelShortNameFromOption(
@@ -55,20 +123,46 @@ export function extractModelShortNameFromOption(
 ): string {
   const label = (opt.label ?? '').replace(/\s+/g, ' ').trim();
   const desc = (opt.description ?? '').replace(/\s+/g, ' ').trim();
-  if (!desc) return label;
-  const m = desc.match(VERSIONED_MODEL_DESC_RE);
-  if (m?.[1]) {
-    const candidate = m[1].trim();
-    if (candidate) {
-      const labelContainsCandidate = new RegExp(
-        `(?:^|[\\s·•\\-/|()])${escapeRegExp(candidate)}(?:$|[\\s·•\\-/|()])`,
-        'i',
-      ).test(label);
-      if (!labelContainsCandidate) {
-        return candidate;
+  if (!desc || !label) return label;
+  if (isAutoModelLabel(label) || KNOWN_THINKING_LEVEL_LABELS.has(label.toLowerCase())) {
+    return label;
+  }
+
+  const acceptCandidate = (candidate: string): string | null => {
+    const clean = candidate.replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+    const labelContainsCandidate = new RegExp(
+      `(?:^|[\\s·•\\-/|()])${escapeRegExp(clean)}(?:$|[\\s·•\\-/|()])`,
+      'i',
+    ).test(label);
+    return labelContainsCandidate ? null : clean;
+  };
+
+  const cleanedDesc = stripModelDescBadges(desc);
+  if (!cleanedDesc) return label;
+
+  const versionedMatch = cleanedDesc.match(VERSIONED_MODEL_DESC_RE);
+  if (versionedMatch?.[1]) {
+    const accepted = acceptCandidate(versionedMatch[1]);
+    return accepted ?? label;
+  }
+
+  if (!CONCRETE_MODEL_LABEL_RE.test(label)) {
+    const standaloneMatch = cleanedDesc.match(STANDALONE_MODEL_NAME_DESC_RE);
+    if (standaloneMatch?.[1]) {
+      const candidate = standaloneMatch[1].trim();
+      const tokens = candidate.split(/\s+/);
+      const isGenericQualifier =
+        tokens.length === 1
+          ? NON_MODEL_SINGLE_WORD_DESCS.has(tokens[0]!.toLowerCase())
+          : tokens.every((t) => NON_MODEL_SINGLE_WORD_DESCS.has(t.toLowerCase()));
+      if (!isGenericQualifier) {
+        const accepted = acceptCandidate(candidate);
+        if (accepted) return accepted;
       }
     }
   }
+
   return label;
 }
 
@@ -96,9 +190,16 @@ export function resolveModelDisplayLabel(
     if (o.submenuParent) return false;
     const optLabel = o.label.replace(/\s+/g, ' ').trim().toLowerCase();
     const optDesc = (o.description ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const optShort = extractModelShortNameFromOption(o).replace(/\s+/g, ' ').trim().toLowerCase();
     return (
-      (baseLower && (optLabel === baseLower || (optDesc && optDesc === baseLower))) ||
-      (rawLower && (optLabel === rawLower || (optDesc && optDesc === rawLower)))
+      (baseLower &&
+        (optLabel === baseLower ||
+          (optDesc && optDesc === baseLower) ||
+          (optShort && optShort === baseLower))) ||
+      (rawLower &&
+        (optLabel === rawLower ||
+          (optDesc && optDesc === rawLower) ||
+          (optShort && optShort === rawLower)))
     );
   });
   if (!matchedPrimary) {

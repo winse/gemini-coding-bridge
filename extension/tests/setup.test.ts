@@ -1,9 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { isTrustedExtensionUiSender } from '../entrypoints/background';
+import { bootstrapSetup } from '../entrypoints/setup/main';
 import { mountSetupPageApp } from '../entrypoints/setup/ui';
 import { mountSidePanelApp } from '../entrypoints/sidepanel/ui';
 import { buildInitialTaskPrompt } from '../src/protocol/prompt';
-import { BridgeDashboardState } from '../src/runtime-messages';
+import { BridgeDashboardState, SidePanelActionMessage } from '../src/runtime-messages';
+import {
+  BridgePreferences,
+  DEFAULT_PREFERENCES,
+  loadPreferences,
+  PREFERENCES_STORAGE_KEY,
+  savePreferences,
+} from '../src/storage/preferences';
 import {
   buildDirectHostCliCommand,
   buildManifestPreviewJson,
@@ -292,6 +300,7 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     await vi.waitFor(() => {
       expect(savedPatch).toMatchObject({
         mode: 'agent',
+        approvalPolicy: 'smart',
         autoSend: false,
         bootstrapIncludeTree: true,
         bootstrapIncludeGitStatus: false,
@@ -421,6 +430,256 @@ describe('Organized 4-Section Setup Control Center UI', () => {
       expect(btn('btn-save-and-open-gemini').disabled).toBe(false);
     });
     expect(root.textContent).toContain('✓ 3. 授权代码目录');
+
+    root.remove();
+  });
+
+  it('auto-hydrates preferences and host state on bootstrapSetup(), persists all edits, and retains them across refresh', async () => {
+    const storeMap = new Map<string, unknown>();
+    const changeListeners: Array<
+      (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void
+    > = [];
+
+    const mockChrome = {
+      runtime: {
+        id: VALID_EXT_ID,
+        sendMessage: vi.fn(async (msg: SidePanelActionMessage) => {
+          if (msg.action === 'updatePreferences') {
+            const updated = await savePreferences(msg.patch);
+            return {
+              ok: true,
+              state: makeDashboardState({ preferences: updated }),
+            };
+          }
+          if (msg.action === 'getState' || msg.action === 'checkConnection') {
+            const current = await loadPreferences();
+            // Simulate an unrelated paused tab overriding mode/autoSend in dashboard effectivePreferences
+            return {
+              ok: true,
+              state: makeDashboardState({
+                preferences: {
+                  ...current,
+                  mode: 'agent',
+                  autoSend: true,
+                },
+              }),
+            };
+          }
+          return { ok: true, state: makeDashboardState() };
+        }),
+      },
+      storage: {
+        local: {
+          get: vi.fn(async (key: string) => ({ [key]: storeMap.get(key) })),
+          set: vi.fn(async (obj: Record<string, unknown>) => {
+            const changes: Record<string, { oldValue?: unknown; newValue?: unknown }> = {};
+            for (const [k, v] of Object.entries(obj)) {
+              changes[k] = { oldValue: storeMap.get(k), newValue: v };
+              storeMap.set(k, v);
+            }
+            for (const fn of changeListeners) {
+              fn(changes, 'local');
+            }
+          }),
+        },
+        onChanged: {
+          addListener: vi.fn(
+            (
+              fn: (
+                changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+                area: string,
+              ) => void,
+            ) => {
+              changeListeners.push(fn);
+            },
+          ),
+        },
+      },
+    };
+    const prevChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    (globalThis as unknown as { chrome: unknown }).chrome = mockChrome;
+
+    const mountFreshPage = () => {
+      document.getElementById('setup-app')?.remove();
+      const el = document.createElement('div');
+      el.id = 'setup-app';
+      document.body.appendChild(el);
+      bootstrapSetup();
+      return el;
+    };
+
+    try {
+      // 1. First load: automatically hydrates host connection, workspaces, and default preferences
+      const root1 = mountFreshPage();
+      await vi.waitFor(() => {
+        expect(root1.textContent).toContain('✓ 2. 连接本地助手');
+        expect(root1.textContent).toContain('order-service');
+        expect(
+          root1.querySelector<HTMLButtonElement>('[data-testid="btn-install-dock-agents"]')!
+            .disabled,
+        ).toBe(false);
+      });
+
+      // Empty saved agentAllowedCommands must render empty value with placeholder (not hardcoded commands)
+      const cmdBox1 = root1.querySelector<HTMLTextAreaElement>(
+        '[data-testid="input-agent-commands"]',
+      )!;
+      expect(cmdBox1.value).toBe('');
+      expect(cmdBox1.placeholder).toContain('git status --short');
+
+      // 2. Edit every circled preference control in Section 2
+      root1
+        .querySelector<HTMLInputElement>('[data-testid="check-bootstrap-lesson-discipline"]')!
+        .click();
+      root1.querySelector<HTMLInputElement>('[data-testid="check-bootstrap-mcp"]')!.click();
+      root1
+        .querySelector<HTMLButtonElement>('[data-testid="workbench-scope-option-shared"]')!
+        .click();
+      cmdBox1.value = 'npm test\ncargo check';
+      cmdBox1.dispatchEvent(new Event('change'));
+      root1.querySelector<HTMLInputElement>('[data-testid="check-autosend"]')!.click();
+      root1.querySelector<HTMLInputElement>('[data-testid="check-compact-dom"]')!.click();
+      root1
+        .querySelector<HTMLInputElement>('[data-testid="check-large-payload-attachment"]')!
+        .click();
+      root1.querySelector<HTMLButtonElement>('[data-testid="mode-option-edit"]')!.click();
+
+      await vi.waitFor(() => {
+        const stored = storeMap.get(PREFERENCES_STORAGE_KEY) as BridgePreferences | undefined;
+        expect(stored).toMatchObject({
+          mode: 'edit',
+          workbenchModeScope: 'shared',
+          agentAllowedCommands: ['npm test', 'cargo check'],
+          autoSend: false,
+          compactNativePageHistory: false,
+          largePayloadAsAttachment: false,
+          bootstrapIncludeLessonDisciplineRule: false,
+          bootstrapIncludeMcpTools: false,
+        });
+      });
+
+      // 3. Simulate full page refresh (fresh DOM + bootstrapSetup())
+      const root2 = mountFreshPage();
+      await vi.waitFor(() => {
+        expect(root2.textContent).toContain('✓ 2. 连接本地助手');
+        expect(
+          root2
+            .querySelector<HTMLButtonElement>('[data-testid="mode-option-edit"]')!
+            .classList.contains('active'),
+        ).toBe(true);
+        expect(
+          root2
+            .querySelector<HTMLButtonElement>('[data-testid="workbench-scope-option-shared"]')!
+            .classList.contains('active'),
+        ).toBe(true);
+        expect(
+          root2.querySelector<HTMLInputElement>('[data-testid="check-autosend"]')!.checked,
+        ).toBe(false);
+        expect(
+          root2.querySelector<HTMLInputElement>('[data-testid="check-compact-dom"]')!.checked,
+        ).toBe(false);
+        expect(
+          root2.querySelector<HTMLInputElement>('[data-testid="check-large-payload-attachment"]')!
+            .checked,
+        ).toBe(false);
+        expect(
+          root2.querySelector<HTMLInputElement>(
+            '[data-testid="check-bootstrap-lesson-discipline"]',
+          )!.checked,
+        ).toBe(false);
+        expect(
+          root2.querySelector<HTMLInputElement>('[data-testid="check-bootstrap-mcp"]')!.checked,
+        ).toBe(false);
+      });
+
+      // 4. Switch back to Agent mode, clear commands to empty, refresh, and verify empty stays empty
+      root2.querySelector<HTMLButtonElement>('[data-testid="mode-option-agent"]')!.click();
+      const cmdBox2 = root2.querySelector<HTMLTextAreaElement>(
+        '[data-testid="input-agent-commands"]',
+      )!;
+      expect(cmdBox2.value).toBe('npm test\ncargo check');
+      cmdBox2.value = '';
+      cmdBox2.dispatchEvent(new Event('change'));
+      await vi.waitFor(() => {
+        const stored = storeMap.get(PREFERENCES_STORAGE_KEY) as BridgePreferences | undefined;
+        expect(stored?.mode).toBe('agent');
+        expect(stored?.agentAllowedCommands).toEqual([]);
+      });
+
+      const root3 = mountFreshPage();
+      await vi.waitFor(() => {
+        expect(
+          root3.querySelector<HTMLTextAreaElement>('[data-testid="input-agent-commands"]')!.value,
+        ).toBe('');
+      });
+      root3.remove();
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
+
+  it('saves partial preference edits immediately even before dashboard hydration and serializes concurrent writes', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const patches: unknown[] = [];
+    const saveMock = vi.fn(async (patch) => {
+      patches.push(patch);
+      return makeDashboardState({
+        preferences: {
+          ...DEFAULT_PREFERENCES,
+          mode: 'edit',
+          autoSend: false,
+          ...patch,
+        },
+      });
+    });
+
+    mountSetupPageApp(root, {
+      detectedExtensionId: VALID_EXT_ID,
+      checkConnection: vi.fn(async () => makeDashboardState()),
+      pickWorkspace: vi.fn(async () => makeDashboardState()),
+      savePreferences: saveMock,
+      openGeminiWeb: vi.fn(async () => undefined),
+    });
+
+    // Clicking a toggle before updateDashboard() MUST still persist only that field (never dropped)
+    root.querySelector<HTMLInputElement>('[data-testid="check-compact-dom"]')!.click();
+    await vi.waitFor(() => {
+      expect(patches).toEqual([{ compactNativePageHistory: false }]);
+      expect(root.querySelector('[data-testid="setup-toast"]')?.textContent).toContain('已自动保存');
+    });
+
+    // Rapid concurrent savePreferences() calls must not lose earlier writes
+    const storeMap = new Map<string, unknown>();
+    const prevChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      storage: {
+        local: {
+          get: async (key: string) => {
+            await new Promise((r) => setTimeout(r, 10));
+            return { [key]: storeMap.get(key) };
+          },
+          set: async (obj: Record<string, unknown>) => {
+            await new Promise((r) => setTimeout(r, 10));
+            for (const [k, v] of Object.entries(obj)) storeMap.set(k, v);
+          },
+        },
+      },
+    };
+    try {
+      await Promise.all([
+        savePreferences({ bootstrapIncludeMcpTools: false }),
+        savePreferences({ bootstrapIncludeLessonDisciplineRule: false }),
+        savePreferences({ autoSend: false }),
+      ]);
+      const finalPrefs = await loadPreferences();
+      expect(finalPrefs.bootstrapIncludeMcpTools).toBe(false);
+      expect(finalPrefs.bootstrapIncludeLessonDisciplineRule).toBe(false);
+      expect(finalPrefs.autoSend).toBe(false);
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = prevChrome;
+    }
 
     root.remove();
   });

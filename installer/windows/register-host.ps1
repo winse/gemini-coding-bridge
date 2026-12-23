@@ -22,7 +22,7 @@ $BuiltinExtensionIds = @(
 $TrimmedExtId = if ($null -eq $ExtensionId) { "" } else { $ExtensionId.Trim() }
 # Validate strict 32-char Chrome Extension ID (a-p lowercase) when provided; forbid wildcards
 if (-not [string]::IsNullOrEmpty($TrimmedExtId) -and ($TrimmedExtId -notmatch '^[a-p]{32}$')) {
-    throw "Invalid Chrome Extension ID '$TrimmedExtId'. Expected exact 32 lowercase characters [a-p] (wildcards are forbidden), or omit -ExtensionId to bind all 3 built-in flavors."
+    throw "Invalid Chrome Extension ID '$TrimmedExtId'. Expected exact 32 lowercase characters [a-p] (wildcards are forbidden), or omit -ExtensionId to bind built-in extension IDs."
 }
 
 $AllowedIds = [System.Collections.Generic.List[string]]::new()

@@ -9,7 +9,11 @@ import {
 } from '../adapter/common/types';
 import { isSnapshotVisiblyEmpty } from '../adapter/common/display';
 import { detectPlatformFromConversationKey, getPlatformDescriptor } from '../platform/registry';
-import { isSamePayloadText, normalizeComparablePayload } from '../adapter/common/payload';
+import {
+  isSamePayloadText,
+  normalizeComparablePayload,
+  userTurnMatchesPayload,
+} from '../adapter/common/payload';
 import { ProjectFolderRef } from '../storage/projects';
 import { PermissionMode, ToolClient, ToolPreviewInfo } from '../native/client';
 import { extractCommandLineFromArgs, extractTargetPathsFromArgs } from '../activity/model';
@@ -508,7 +512,14 @@ export class AgentRuntime {
       {
         onUpdate: (jobs) => {
           if (this.current) {
-            this.current.backgroundJobs = jobs;
+            const existing = this.current.backgroundJobs ?? [];
+            const liveById = new Map(jobs.map((j) => [j.jobId, j]));
+            const merged = existing.map((j) => liveById.get(j.jobId) ?? j);
+            const seen = new Set(existing.map((j) => j.jobId));
+            for (const j of jobs) {
+              if (!seen.has(j.jobId)) merged.push(j);
+            }
+            this.current.backgroundJobs = merged;
             this.emit();
           }
         },
@@ -663,20 +674,31 @@ export class AgentRuntime {
 
   async stopBackgroundJob(jobId: string): Promise<void> {
     if (!this.current) return;
+    const tracked =
+      this.jobReactor.getJob(jobId) ??
+      this.current.backgroundJobs?.find((j) => j.jobId === jobId);
     await this.host
       .stopJob({
-        sessionId: this.current.sessionId,
-        workspaceId: this.current.binding.workspaceId,
+        sessionId: tracked?.sessionId ?? this.current.sessionId,
+        workspaceId: tracked?.workspaceId ?? this.current.binding.workspaceId,
         jobId,
       })
       .catch(() => undefined);
     this.jobReactor.markStopped(jobId);
+    if (this.current.backgroundJobs) {
+      const rec = this.current.backgroundJobs.find((j) => j.jobId === jobId);
+      if (rec && rec.status === 'running') {
+        rec.status = 'stopped';
+        rec.durationMs = Math.max(rec.durationMs, Date.now() - rec.startedAtMs);
+        rec.statusMessage = '已手动终止';
+      }
+    }
     await this.persistAndEmit();
   }
 
   dispose(): void {
     this.clearAiTimer();
-    void this.jobReactor.stopAll();
+    void this.jobReactor.dispose();
     if (this.unsubscribeAdapter) {
       this.unsubscribeAdapter();
       this.unsubscribeAdapter = null;
@@ -801,6 +823,22 @@ export class AgentRuntime {
       }
     }
 
+    if (this.current.backgroundJobs && this.current.backgroundJobs.length > 0) {
+      const liveJobIds = new Set(
+        this.jobReactor
+          .getJobs()
+          .filter((j) => j.status === 'running')
+          .map((j) => j.jobId),
+      );
+      for (const job of this.current.backgroundJobs) {
+        if (job.status === 'running' && !liveJobIds.has(job.jobId)) {
+          job.status = 'stopped';
+          job.durationMs = Math.max(job.durationMs, Date.now() - job.startedAtMs);
+          job.statusMessage = job.statusMessage ?? '扩展后台已重启，原后台命令已中断';
+        }
+      }
+    }
+
     if (saved.state === 'COMPLETED' || saved.state === 'IDLE') {
       if (repairedMessages.changed) {
         await this.store.saveCheckpoint(this.current).catch(() => undefined);
@@ -849,6 +887,18 @@ export class AgentRuntime {
               retryable: status.error.retryable,
             },
           };
+        } else if (op.toolName === 'poll_job' && !status.found) {
+          op.status = 'FAILED';
+          op.result = {
+            id: op.callId,
+            ok: false,
+            error: {
+              code: 'HOST_UNAVAILABLE',
+              message: '扩展重启或断线前正在等待后台命令完成，原轮询已中断',
+              retryable: true,
+            },
+          };
+          this.appendLog('info', `对账恢复：后台轮询 ${op.summary} 在扩展重启前已中断`);
         } else {
           op.status = 'UNKNOWN';
           foundUnknown = true;
@@ -1572,14 +1622,16 @@ export class AgentRuntime {
         await this.orchestrator.stopAll().catch(() => undefined);
       }
       if (cp.activeJobId) {
+        const jobTarget = this.activeJobTarget;
         await this.host
           .stopJob({
-            sessionId: cp.sessionId,
-            workspaceId: cp.binding.workspaceId,
+            sessionId: jobTarget?.sessionId ?? cp.sessionId,
+            workspaceId: jobTarget?.workspaceId ?? cp.binding.workspaceId,
             jobId: cp.activeJobId,
           })
           .catch(() => undefined);
         cp.activeJobId = null;
+        this.activeJobTarget = null;
       }
       if (cp.state === 'WAIT_AI') {
         stoppedGeneration = true;
@@ -2532,8 +2584,16 @@ export class AgentRuntime {
 
       // If the user already clicked the native Send button on the web page manually,
       // promote straight to WAIT_AI without duplicating the prompt!
+      const pendingAttachmentStub =
+        this.pendingOutboundAttachment &&
+        !this.attachmentTransportDisabled &&
+        this.pendingOutboundAttachment.attachment.fallbackFullText === outboundText
+          ? this.pendingOutboundAttachment.stubText
+          : null;
+      const matchesPendingOutboundPayload = (lastUserText: string | undefined): boolean =>
+        userTurnMatchesPayload(lastUserText, outboundText) ||
+        Boolean(pendingAttachmentStub && userTurnMatchesPayload(lastUserText, pendingAttachmentStub));
       if (
-        !options?.replaceDraft &&
         !options?.forceResend &&
         preSnap &&
         preSnap.documentId === cp.binding.documentId &&
@@ -2544,7 +2604,8 @@ export class AgentRuntime {
           sessionId: cp.sessionId,
           requestId: targetRequestId,
           round: targetRound,
-        })
+        }) &&
+        (!options?.replaceDraft || matchesPendingOutboundPayload(preSnap.lastUserText))
       ) {
         if (cp.binding.conversationKey === 'conv:new' && preSnap.conversationKey !== 'conv:new') {
           cp.binding.conversationKey = preSnap.conversationKey;
@@ -2722,7 +2783,7 @@ export class AgentRuntime {
         }
 
         // Before re-clicking send, verify the prior attempt did not actually land in the DOM!
-        if (!options?.replaceDraft && !options?.forceResend) {
+        if (!options?.forceResend) {
           const checkSnap = await this.adapter.snapshot().catch(() => null);
           if (
             checkSnap &&
@@ -2734,7 +2795,8 @@ export class AgentRuntime {
               sessionId: cp.sessionId,
               requestId: targetRequestId,
               round: targetRound,
-            })
+            }) &&
+            (!options?.replaceDraft || matchesPendingOutboundPayload(checkSnap.lastUserText))
           ) {
             alreadySubmittedSnap = checkSnap;
             this.appendLog(
@@ -5538,6 +5600,7 @@ export class AgentRuntime {
 
       const opId = computeOperationId(cp.sessionId, cp.round, assistantMessageKey, call.id);
       let approvalId: string | undefined;
+      let previewDiff: string | undefined;
 
       if (call.name.startsWith(LOCAL_MCP_PREFIX)) {
         const readOnlyOnly =
@@ -5635,6 +5698,11 @@ export class AgentRuntime {
           continue;
         }
 
+        previewDiff =
+          typeof preview.diff === 'string' && preview.diff.trim().length > 0
+            ? preview.diff
+            : undefined;
+
         if (preview.requiresApproval) {
           const autoApprovedByPolicy = shouldAutoApprovePreview(this.approvalPolicy, preview)
             ? this.approvalPolicy
@@ -5666,7 +5734,6 @@ export class AgentRuntime {
                       .filter(Boolean)
                   : extractTargetPathsFromArgs(call.args),
                 argsJson: JSON.stringify(call.args, null, 2),
-                diff: preview.diff,
                 subagentId: this.subagentContext?.subagentId,
               },
             );
@@ -5697,7 +5764,6 @@ export class AgentRuntime {
                     .filter(Boolean)
                 : extractTargetPathsFromArgs(call.args),
               argsJson: JSON.stringify(call.args, null, 2),
-              diff: preview.diff,
               subagentId: this.subagentContext?.subagentId,
             });
             const decisionPromise = this.subagentContext
@@ -5803,7 +5869,14 @@ export class AgentRuntime {
           },
         };
       } else {
-        resultItem = await this.invokeSingleCall(call, opId, approvalId, resolvedTarget);
+        resultItem = await this.invokeSingleCall(
+          call,
+          opId,
+          approvalId,
+          resolvedTarget,
+          false,
+          previewDiff,
+        );
       }
       if (this.stopRequested) return;
 
@@ -5817,21 +5890,23 @@ export class AgentRuntime {
 
       if (resultItem.ok && resultItem.data) {
         if (call.name === 'edit_files' || call.name === 'write_file') {
-          const appliedFiles = Array.isArray(resultItem.data.files)
-            ? (resultItem.data.files as Array<{ path?: string }>)
-            : [];
-          editCount += Math.max(1, appliedFiles.length);
-          for (const f of appliedFiles) {
-            if (!f.path) continue;
-            const labelPath =
-              resolvedTarget.isSecondary && resolvedTarget.folderLabel
-                ? `${resolvedTarget.folderLabel}/${f.path}`
-                : f.path;
-            if (!cp.modifiedFiles.includes(labelPath)) {
-              cp.modifiedFiles.push(labelPath);
+          if (resultItem.data.rolledBack !== true) {
+            const appliedFiles = Array.isArray(resultItem.data.files)
+              ? (resultItem.data.files as Array<{ path?: string }>)
+              : [];
+            editCount += Math.max(1, appliedFiles.length);
+            for (const f of appliedFiles) {
+              if (!f.path) continue;
+              const labelPath =
+                resolvedTarget.isSecondary && resolvedTarget.folderLabel
+                  ? `${resolvedTarget.folderLabel}/${f.path}`
+                  : f.path;
+              if (!cp.modifiedFiles.includes(labelPath)) {
+                cp.modifiedFiles.push(labelPath);
+              }
             }
+            cp.testStatus = 'pending_retest';
           }
-          cp.testStatus = 'pending_retest';
         } else if (call.name === 'start_job') {
           cmdCount += 1;
           if (typeof resultItem.data.jobId === 'string') {
@@ -5842,8 +5917,22 @@ export class AgentRuntime {
               commandLine:
                 extractCommandLineFromArgs(call.args) ??
                 String(resultItem.data.command ?? resultItem.data.jobId),
+              initialStdout: typeof resultItem.data.stdout === 'string' ? resultItem.data.stdout : '',
+              initialStderr: typeof resultItem.data.stderr === 'string' ? resultItem.data.stderr : '',
               stdoutCursor: Number(resultItem.data.stdoutCursor ?? 0),
               stderrCursor: Number(resultItem.data.stderrCursor ?? 0),
+              initialDurationMs:
+                typeof resultItem.data.durationMs === 'number' ? resultItem.data.durationMs : 0,
+              totalStdoutBytes:
+                typeof resultItem.data.totalStdoutBytes === 'number'
+                  ? resultItem.data.totalStdoutBytes
+                  : undefined,
+              totalStderrBytes:
+                typeof resultItem.data.totalStderrBytes === 'number'
+                  ? resultItem.data.totalStderrBytes
+                  : undefined,
+              pid: typeof resultItem.data.pid === 'number' ? resultItem.data.pid : null,
+              folderLabel: resolvedTarget.folderLabel,
             });
           }
         } else if (call.name === 'stop_job') {
@@ -5860,8 +5949,22 @@ export class AgentRuntime {
               commandLine:
                 extractCommandLineFromArgs(call.args) ??
                 String(resultItem.data.command ?? resultItem.data.jobId),
+              initialStdout: typeof resultItem.data.stdout === 'string' ? resultItem.data.stdout : '',
+              initialStderr: typeof resultItem.data.stderr === 'string' ? resultItem.data.stderr : '',
               stdoutCursor: Number(resultItem.data.stdoutCursor ?? 0),
               stderrCursor: Number(resultItem.data.stderrCursor ?? 0),
+              initialDurationMs:
+                typeof resultItem.data.durationMs === 'number' ? resultItem.data.durationMs : 0,
+              totalStdoutBytes:
+                typeof resultItem.data.totalStdoutBytes === 'number'
+                  ? resultItem.data.totalStdoutBytes
+                  : undefined,
+              totalStderrBytes:
+                typeof resultItem.data.totalStderrBytes === 'number'
+                  ? resultItem.data.totalStderrBytes
+                  : undefined,
+              pid: typeof resultItem.data.pid === 'number' ? resultItem.data.pid : null,
+              folderLabel: resolvedTarget.folderLabel,
             });
             if (!resultItem.data.note) {
               resultItem.data.note =
@@ -6409,13 +6512,15 @@ export class AgentRuntime {
       (call.name === 'poll_job' || call.name === 'stop_job') &&
       typeof call.args.jobId === 'string'
     ) {
-      const trackedJob = this.jobReactor.getJob(call.args.jobId);
+      const trackedJob =
+        this.jobReactor.getJob(call.args.jobId) ??
+        cp.backgroundJobs?.find((j) => j.jobId === call.args.jobId);
       if (trackedJob) {
         return {
           sessionId: trackedJob.sessionId,
           workspaceId: trackedJob.workspaceId,
           forwardedArgs: call.args,
-          folderLabel: null,
+          folderLabel: trackedJob.folderLabel ?? null,
           isSecondary: trackedJob.workspaceId !== cp.binding.workspaceId,
         };
       }
@@ -6518,6 +6623,7 @@ export class AgentRuntime {
       isSecondary: boolean;
     },
     fromPrefetch = false,
+    fallbackDiff?: string,
   ): Promise<ToolResultItem> {
     if (!this.current) {
       return {
@@ -6630,7 +6736,15 @@ export class AgentRuntime {
           : typeof data.stderr === 'string'
             ? data.stderr.slice(0, 8000)
             : undefined;
-      const diff = typeof data.diff === 'string' ? data.diff.slice(0, 8000) : undefined;
+      const rolledBack = data.rolledBack === true;
+      const rawDiff = rolledBack
+        ? undefined
+        : typeof data.uiDiff === 'string' && data.uiDiff.length > 0
+          ? data.uiDiff
+          : typeof data.diff === 'string' && data.diff.length > 0
+            ? data.diff
+            : fallbackDiff;
+      const diff = rawDiff ? rawDiff.slice(0, 16_384) : undefined;
       const compactionLabel = formatCompactionLabel(data.compaction);
       const compSaved = (data.compaction as { savedPercent?: number } | undefined)?.savedPercent;
       if (typeof compSaved === 'number' && compSaved > 0) {
@@ -6638,10 +6752,17 @@ export class AgentRuntime {
       }
 
       // Strip UI-only uncompacted buffers before serializing back into the LLM context window!
-      if ('uiStdout' in data || 'uiStderr' in data || 'finalStdout' in data || 'finalStderr' in data) {
+      if (
+        'uiStdout' in data ||
+        'uiStderr' in data ||
+        'uiDiff' in data ||
+        'finalStdout' in data ||
+        'finalStderr' in data
+      ) {
         const cleaned = { ...data };
         delete cleaned.uiStdout;
         delete cleaned.uiStderr;
+        delete cleaned.uiDiff;
         delete cleaned.finalStdout;
         delete cleaned.finalStderr;
         data = cleaned;

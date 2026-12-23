@@ -564,8 +564,17 @@ export function mountWorkbenchModelPicker(
       if (primaryTarget) {
         const matched =
           o.label.trim().toLowerCase() === primaryTarget ||
-          (o.description ?? '').trim().toLowerCase() === primaryTarget;
-        if (matched || snapshot.options.some((c) => !c.submenuParent && c.label.trim().toLowerCase() === primaryTarget)) {
+          (o.description ?? '').trim().toLowerCase() === primaryTarget ||
+          extractModelShortNameFromOption(o).trim().toLowerCase() === primaryTarget;
+        if (
+          matched ||
+          snapshot.options.some(
+            (c) =>
+              !c.submenuParent &&
+              (c.label.trim().toLowerCase() === primaryTarget ||
+                extractModelShortNameFromOption(c).trim().toLowerCase() === primaryTarget),
+          )
+        ) {
           return { ...o, selected: matched };
         }
       }
@@ -1416,6 +1425,14 @@ export function mountWorkbenchModelPicker(
         ) {
           needsInitialRestore = false;
           mergeSnapshot(next);
+          const refined = deriveSelectionFromSnapshot(snapshot, desiredSelection);
+          if (refined) {
+            const changed = !selectionsRoughlyEqual(refined, desiredSelection);
+            desiredSelection = refined;
+            if (changed) {
+              controller.onSelectionChanged?.(refined, 'restore');
+            }
+          }
         } else if (!next.triggerDisabled) {
           pendingSelection = desiredSelection;
           if (next.options.length > 0) {
@@ -1566,7 +1583,13 @@ export function mountWorkbenchModelPicker(
               needsInitialRestore = false;
               mergeSnapshot(fresh);
               const refined = deriveSelectionFromSnapshot(snapshot, desiredSelection);
-              if (refined) desiredSelection = refined;
+              if (refined) {
+                const changed = !selectionsRoughlyEqual(refined, desiredSelection);
+                desiredSelection = refined;
+                if (changed) {
+                  controller.onSelectionChanged?.(refined, 'restore');
+                }
+              }
             } else {
               mergeSnapshot(fresh, { preserveCurrentLabel: true });
               pendingSelection = desiredSelection;
@@ -1720,7 +1743,12 @@ export function mountWorkbenchModelPicker(
     getDesiredSelection() {
       if (isReadOnly()) return null;
       const base = pendingSelection ?? desiredSelection ?? deriveSelectionFromSnapshot(snapshot, null);
-      return base ? { ...base } : null;
+      if (!base) return null;
+      const cleanLabel = formatCleanModelDisplay(base.currentLabel, base.submenuLabel);
+      return {
+        ...base,
+        ...(cleanLabel ? { currentLabel: cleanLabel } : {}),
+      };
     },
     getCurrentDisplayLabel() {
       if (isReadOnly()) {

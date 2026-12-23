@@ -19,7 +19,7 @@ Usage:
 Options:
   --version <vX.Y.Z>       Install a specific release tag (default: latest)
   --install-dir <dir>      Target bin directory (default: ~/.local/bin)
-  --extension-id <id>      Optional custom 32-char Chrome Extension ID (default: auto-binds all 3 built-in flavor IDs)
+  --extension-id <id>      Optional custom 32-char Chrome Extension ID (default: auto-binds built-in official & local-dev IDs)
   --agent <target>         Run `gcb-setup install-agent <target>` after install
                            (antigravity | cursor | codex | claude | auto | all)
   --skip-register          Skip automatic `gcb-host register` after install
@@ -201,10 +201,10 @@ fi
 
 if [[ "$SKIP_REGISTER" != "1" ]]; then
   if [[ -n "$EXTENSION_ID" ]]; then
-    echo "Registering Chrome Native Messaging Host (custom ID ${EXTENSION_ID} + built-in 3-flavor IDs)..."
+    echo "Registering Chrome Native Messaging Host (custom ID ${EXTENSION_ID} + built-in extension IDs)..."
     "${INSTALL_DIR}/gcb-host" register --extension-id "$EXTENSION_ID"
   else
-    echo "Auto-registering Chrome Native Messaging Host for all 3 built-in extension flavors (zero-copy bind)..."
+    echo "Auto-registering Chrome Native Messaging Host for built-in extension IDs (zero-copy bind)..."
     "${INSTALL_DIR}/gcb-host" register
   fi
   "${INSTALL_DIR}/gcb-host" doctor || true
@@ -229,9 +229,9 @@ fi
 
 echo ""
 echo "Next steps:"
-echo "  1. Download and load your preferred Chrome extension zip from:"
+echo "  1. Download and load the official Chrome extension zip (google) from:"
 echo "     https://github.com/${REPO}/releases/tag/${VERSION}"
-echo "     (All 3 official flavor zips auto-bind with zero manual ID copying!)"
+echo "     (Auto-binds with zero manual ID copying!)"
 if [[ -z "$AGENT_TARGET" ]]; then
   echo "  2. Auto-detect and connect Cursor / Claude Code / Codex / Antigravity:"
   echo "     ${INSTALL_DIR}/gcb-setup install-agent auto"

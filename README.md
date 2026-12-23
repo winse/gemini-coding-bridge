@@ -2,9 +2,9 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**Turn your existing Google AI Studio, ChatGPT Web, and Gemini Web subscriptions into a zero-API-cost background worker (`gcb-dock`) for Cursor, Claude Code, Codex, and Antigravity — plus a unified local 3-pane coding workbench.**
+**Turn your existing Gemini Web and Google AI Studio subscriptions into a zero-API-cost background worker (`gcb-dock`) for Cursor, Claude Code, Codex, and Antigravity — plus a unified local 3-pane coding workbench.**
 
-No API keys. No public ports. Powered by a minimal **Chrome MV3 extension** + native **Rust host (`gcb-host`)** over official Chrome Native Messaging, with atomic `/undo` snapshots, cross-process file locks, Git Worktree isolation, and compile-time 3-flavor permission isolation.
+No API keys. No public ports. Powered by a minimal **Chrome MV3 extension** + native **Rust host (`gcb-host`)** over official Chrome Native Messaging, with atomic `/undo` snapshots, cross-process file locks, Git Worktree isolation, and compile-time minimal permission isolation.
 
 ![Gemini Coding Bridge Workbench Preview](./docs/assets/workbench-preview.png)
 
@@ -17,7 +17,7 @@ Official desktop apps can connect a single chat window to a local folder. **Gemi
 | Capability | Single-Platform Native Folder | Gemini Coding Bridge | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **IDE / CLI Reverse Dispatch** | Foreground manual chat only | **`gcb-dock` local MCP worker pool** | Delegate independent tasks from Cursor / Claude Code / Codex to background browser tabs |
-| **Multi-Model Coverage** | Locked to one vendor | **AI Studio + ChatGPT Web + Gemini Web** | Run heterogeneous **Second Opinion** code reviews or `/compact` handoff when rate-limited |
+| **Multi-Surface Coverage** | Locked to one desktop window | **Gemini Web (Live Search) + Google AI Studio (Huge Context)** | Run heterogeneous **Second Opinion** code reviews from Claude/Codex or `/compact` handoff when rate-limited |
 | **Local Environment** | Restricted sandbox | **Native Rust host (`gcb-host`)** | Reuses your real `~/.ssh`, private registries, toolchains, and local `stdio`/HTTP MCP servers |
 | **Concurrency & Rollback** | Direct in-place writes | **`SnapshotStore` `/undo` + Diff + Git Worktree** | Parallel agents never stomp on your main working tree; review all diffs before merging |
 | **Signal-to-Noise Ratio** | Raw logs flood context | **`@path:L1-L2` + terminal denoiser + `~/.gcb/lessons/`** | Strips progress bars, preserves stack traces, and shares debugging lessons across projects |
@@ -28,7 +28,7 @@ Official desktop apps can connect a single chat window to a local folder. **Gemi
 
 Start with the three highest-leverage workflows in [`docs/recipes/`](./docs/recipes/README.md):
 
-1. **[Heterogeneous Second-Opinion Code Review](./docs/recipes/heterogeneous-code-review.md)** — Finish a refactor in Claude Code or Cursor, then blind-review the diff with ChatGPT Web or AI Studio in `read_only` mode.
+1. **[Heterogeneous Second-Opinion Code Review](./docs/recipes/heterogeneous-code-review.md)** — Finish a refactor in Claude Code, Cursor, or Codex, then blind-review the diff with Google AI Studio or Gemini Web in `read_only` mode.
 2. **[Full-Repo Architecture & Security Audit](./docs/recipes/full-repo-architecture-audit.md)** — Leverage AI Studio's massive context window for read-only repository audits without burning API credits.
 3. **[Zero-Conflict Parallel Test Generation (Worktree)](./docs/recipes/worktree-parallel-tests.md)** — Keep coding on your main branch while a background tab writes and verifies unit tests inside an isolated Git Worktree.
 
@@ -38,9 +38,9 @@ Start with the three highest-leverage workflows in [`docs/recipes/`](./docs/reci
 
 ### Step 1: Install the Chrome Extension & Rust Native Host (Zero-Copy Binding)
 
-Download the latest extension zip from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** (choose one flavor: `google` default / `chatgpt` / `all`), unzip it, and load it at `chrome://extensions/` (**Developer mode -> Load unpacked**). All 3 official flavors ship with deterministic fixed extension IDs — **no manual 32-char ID copying required**.
+Download the latest official extension zip (`gemini-coding-bridge-extension-v*-google-chrome.zip` — Gemini Web + Google AI Studio) from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**, unzip it, and load it at `chrome://extensions/` (**Developer mode -> Load unpacked**). It ships with a deterministic fixed extension ID — **no manual 32-char ID copying required**.
 
-Then install and auto-bind `gcb-host` + `gcb-setup` (automatically verifies `SHA256SUMS.txt` and registers all 3 built-in flavor IDs):
+Then install and auto-bind `gcb-host` + `gcb-setup` (automatically verifies `SHA256SUMS.txt` and registers the built-in extension IDs):
 
 **macOS (ARM64) / Linux (x64):**
 ```bash
@@ -51,10 +51,10 @@ curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scr
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
-# Or run GeminiCodingBridge-Host-Setup-v*.exe (no admin required) — leave Extension ID blank to auto-bind all 3 flavors
+# Or run GeminiCodingBridge-Host-Setup-v*.exe (no admin required) — leave Extension ID blank to auto-bind
 ```
 
-> Using a custom-built or Chrome Web Store extension ID? Pass `--extension-id <32-CHAR-ID>` (it will be placed alongside the 3 built-in IDs). Any setup drift can be auto-repaired anytime via `gcb-host doctor --fix --connect-agents`.
+> Using a custom-built or Chrome Web Store extension ID? Pass `--extension-id <32-CHAR-ID>` (it will be placed alongside the built-in IDs). Any setup drift can be auto-repaired anytime via `gcb-host doctor --fix --connect-agents`.
 
 ### Step 2: Connect Your Main IDE / CLI (`gcb-dock`)
 
@@ -73,7 +73,7 @@ gcb-setup install-agent auto
 
 ## Core Workbench Commands
 
-Open Google AI Studio, ChatGPT, or Gemini Web and toggle the split/fullscreen 3-pane workbench:
+Open Gemini Web or Google AI Studio and toggle the split/fullscreen 3-pane workbench:
 
 | Command | Action |
 | :--- | :--- |
@@ -99,9 +99,9 @@ Open Google AI Studio, ChatGPT, or Gemini Web and toggle the split/fullscreen 3-
 ---
 
 <details>
-<summary><strong>Build from Source & 3-Flavor Permission Matrix</strong></summary>
+<summary><strong>Build from Source & Local Dev Flavors</strong></summary>
 
-### 1. Build the Rust Native Host (one binary supports all 3 flavors)
+### 1. Build the Rust Native Host
 
 ```bash
 cd host && cargo build --release --bin gcb-host --bin gcb-setup
@@ -109,30 +109,28 @@ cd host && cargo build --release --bin gcb-host --bin gcb-setup
 
 ### 2. Build the Chrome MV3 Extension
 
+Official GitHub Releases ship only the minimal-permission **`google`** flavor (Gemini Web + Google AI Studio). The `chatgpt` and `all` flavors remain in the repo strictly for local development and source builds.
+
 ```bash
 cd extension && npm ci
 
-# Default: Gemini Web + Google AI Studio
+# Default / Release flavor: Gemini Web + Google AI Studio
 npm run build            # or npm run build:google / npm run zip:google
-
-# ChatGPT Web only
-npm run build:chatgpt    # or npm run zip:chatgpt
-
-# All 3 platforms
-npm run build:all        # or npm run zip:all
-
-# Build / zip all 3 isolated flavors at once (includes deterministic manifest.key for zero-copy binding)
-npm run build:flavors    # or npm run zip:flavors
 
 # Chrome Web Store keyless package (google minimal-permission flavor)
 npm run zip:store:google
+
+# Local development flavors (not included in Release artifacts)
+npm run dev:all          # or npm run build:all (Gemini + AI Studio + ChatGPT)
+npm run dev:chatgpt      # or npm run build:chatgpt (ChatGPT Web only)
+npm run build:flavors    # CI / local build verification across all flavors
 ```
 
-| Flavor | Platforms Included | `host_permissions` | Fixed Extension ID |
-| :--- | :--- | :--- | :--- |
-| `google` (default) | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | `ffhibmpikdoknekccejhjabgkmjmaplm` |
-| `chatgpt` | ChatGPT Web | `chatgpt.com/*` | `ajjkajddpkkbfknjndjgilnjgdgodlia` |
-| `all` | Gemini + AI Studio + ChatGPT | All 3 origins | `iggckbceopfedelaaghgppeejbdfdolc` |
+| Flavor | Distribution | Platforms Included | `host_permissions` | Fixed Extension ID |
+| :--- | :--- | :--- | :--- | :--- |
+| `google` (default) | **Official Release** | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | `ffhibmpikdoknekccejhjabgkmjmaplm` |
+| `chatgpt` | Local dev only | ChatGPT Web | `chatgpt.com/*` | `ajjkajddpkkbfknjndjgilnjgdgodlia` |
+| `all` | Local dev only | Gemini + AI Studio + ChatGPT | All 3 origins | `iggckbceopfedelaaghgppeejbdfdolc` |
 
 </details>
 

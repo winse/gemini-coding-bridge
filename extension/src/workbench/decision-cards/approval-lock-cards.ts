@@ -63,7 +63,7 @@ export function buildSafetyApprovalCardDescriptor(
   }
 
   const approval = cp.pendingApproval;
-  const approvalPolicy = ctx.state?.preferences.approvalPolicy ?? 'ask';
+  const approvalPolicy = ctx.state?.preferences.approvalPolicy ?? 'smart';
   const approvalSig = hashStringFast(
     JSON.stringify({
       approval,

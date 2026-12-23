@@ -121,10 +121,10 @@ try {
 
     if (-not $SkipRegister) {
         if (-not [string]::IsNullOrWhiteSpace($ExtensionId)) {
-            Write-Host "Registering Native Messaging Host (custom ID $ExtensionId + built-in 3-flavor IDs)..."
+            Write-Host "Registering Native Messaging Host (custom ID $ExtensionId + built-in extension IDs)..."
             & $HostExe register --extension-id $ExtensionId
         } else {
-            Write-Host "Auto-registering Native Messaging Host for all 3 built-in extension flavors (zero-copy bind)..."
+            Write-Host "Auto-registering Native Messaging Host for built-in extension IDs (zero-copy bind)..."
             & $HostExe register
         }
         & $HostExe doctor
@@ -138,9 +138,9 @@ try {
     Write-Host ""
     Write-Host "Installation complete ($Tag, windows-x64)." -ForegroundColor Cyan
     Write-Host "Next steps:"
-    Write-Host "  1. Download and load your Chrome extension zip from:"
+    Write-Host "  1. Download and load the official Chrome extension zip (google) from:"
     Write-Host "     https://github.com/$Repo/releases/tag/$Tag"
-    Write-Host "     (All 3 official flavor zips auto-bind with zero manual ID copying!)"
+    Write-Host "     (Auto-binds with zero manual ID copying!)"
     if ([string]::IsNullOrWhiteSpace($Agent)) {
         Write-Host "  2. Auto-detect and connect Cursor / Claude Code / Codex / Antigravity:"
         Write-Host "     gcb-setup install-agent auto"

@@ -4,25 +4,25 @@
 
 ## 1. 构建产物准备
 
-### 1.1 构建 Chrome MV3 扩展（支持三种编译模式）
+### 1.1 构建 Chrome MV3 扩展
 
 ```powershell
 cd extension
 npm install
-# 官方三风味已内置固定 RSA 公钥与确定性 32 位扩展 ID（免手抄绑定）；
+# 官方扩展已内置固定 RSA 公钥与确定性 32 位扩展 ID（免手抄绑定）；
 # 仅需自定义私钥/公钥时才需设置 $env:GCB_EXTENSION_PUBLIC_KEY = "<Base64PublicKey>"
 
-# 按需选择一种编译模式（输出到 extension/.output/chrome-mv3/）：
-npm run build            # 默认 google 模式：Gemini Web + Google AI Studio (ffhibmpikdoknekccejhjabgkmjmaplm)
+# 官方默认 / Release 模式（输出到 extension/.output/chrome-mv3/）：
+npm run build            # google 模式：Gemini Web + Google AI Studio (ffhibmpikdoknekccejhjabgkmjmaplm)
+# npm run zip:store:google # Chrome Web Store 上架用无 key 包
+
+# --- 以下模式仅用于本地开发运行（不再包含于 Release 发布包）---
 # npm run build:chatgpt  # 仅 ChatGPT Web (ajjkajddpkkbfknjndjgilnjgdgodlia)
 # npm run build:all      # 三平台全量 (iggckbceopfedelaaghgppeejbdfdolc)
-
-# 或一键同时产出三套独立目录与 ZIP：
-# npm run zip:flavors    # -> .output/{google,chatgpt,all}/chrome-mv3 及对应 ZIP
-# npm run zip:store:google # Chrome Web Store 上架用无 key 包
+# npm run zip:flavors    # CI / 本地验证全部三种编译模式
 ```
 
-构建完成后，单模式扩展目录位于 `extension/.output/chrome-mv3/`（三模式批量构建位于 `extension/.output/{google,chatgpt,all}/chrome-mv3/`），包含工作台 `workbench.html`、侧边栏 `sidepanel.html` 与一站式初始化注册页 `setup.html`。
+构建完成后，默认扩展目录位于 `extension/.output/chrome-mv3/`，包含工作台 `workbench.html`、侧边栏 `sidepanel.html` 与一站式初始化注册页 `setup.html`。
 
 ### 1.2 构建 Rust Native Host 与桌面初始化工具
 
@@ -39,12 +39,12 @@ cargo build --release --bin gcb-host --bin gcb-setup
 
 无需拷贝或执行任何 PowerShell / CLI 命令，两步即可完成全部初始化：
 
-1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，加载 `extension/.output/chrome-mv3`（或解压后的官方三风味扩展目录）。
+1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，加载 `extension/.output/chrome-mv3`（或解压后的官方 `google` 扩展目录）。
 2. 双击运行 `host\target\release\gcb-setup.exe`（或 `installer\windows\Launch-Setup.cmd` / `GeminiCodingBridge-Host-Setup-v*.exe`），在桌面控制中心一站式完成：
-   - **卡片 1 · Native Host 与 Chrome 扩展零拷贝绑定**：官方三风味扩展可直接**留空扩展 ID**（或按需粘贴自定义/商店版 32 位 ID），点击 **一键绑定并初始化 Host**，自动完成二进制同步部署、写入包含全部三风味固定 ID 的 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
+   - **卡片 1 · Native Host 与 Chrome 扩展零拷贝绑定**：官方扩展（及本地开发构建）均可直接**留空扩展 ID**（或按需粘贴自定义/商店版 32 位 ID），点击 **一键绑定并初始化 Host**，自动完成二进制同步部署、写入包含内置固定 ID 的 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
    - **卡片 2 · GCB Dock 外部 Agent 协同与独立小号 Chrome**：可点击 **一键初始化独立 Chrome Profile**（生成 `~/.gcb/chrome-profile` 与防休眠启动脚本），勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），点击 **一键写入 / 更新外部 Agent Dock 配置**。
    - **卡片 3 · 已授权本地项目目录管理**：可视化查看所有已授权目录、添加工程或顶层父目录、一键切换「子目录自动收窄派发」或撤销授权（未提前添加的目录在首次派活时也会自动弹窗确认加入）。
-   - **卡片 4 · 浏览器后台常驻与防休眠节流**：一键复制 `chrome://settings/performance` 或 `edge://settings/system` 与当前编译模式对应域名（`gemini.google.com` / `aistudio.google.com` / `chatgpt.com`）加入白名单，关闭节能/效率模式，防止切后台时流式生成被浏览器冻结。
+   - **卡片 4 · 浏览器后台常驻与防休眠节流**：一键复制 `chrome://settings/performance` 或 `edge://settings/system` 与目标域名（`gemini.google.com` / `aistudio.google.com`，本地开发模式可加 `chatgpt.com`）加入白名单，关闭节能/效率模式，防止切后台时流式生成被浏览器冻结。
 4. 回到浏览器扩展 **初始化与配置页（`setup.html`）** 或侧边栏 **设置**，还可按需微调 **第一次会话（Round 1）启动注入内容**（技术栈/2层目录树、Git 分支状态、`AGENTS.md`/`GEMINI.md`/`CLAUDE.md` 项目规范、本地 MCP 工具摘要）、默认执行权限档位以及 Dock 后台并发标签页数。
 
 ## 3. 命令行自注册与诊断（CLI / Inno Setup）
@@ -52,7 +52,7 @@ cargo build --release --bin gcb-host --bin gcb-setup
 `gcb-host.exe` 原生内置免脚本自注册与健康检查命令：
 
 ```powershell
-# 一行命令零拷贝自动绑定全部三风味固定 ID、登记 HKCU 注册表并可选授权初始工作区
+# 一行命令零拷贝自动绑定内置固定 ID、登记 HKCU 注册表并可选授权初始工作区
 .\host\target\release\gcb-host.exe register --workspace "D:\workspace\my-project"
 
 # 如需额外绑定自定义/商店版 32 位扩展 ID，可追加 --extension-id "<32位ID>"

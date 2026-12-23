@@ -233,6 +233,7 @@ async fn p1_2_progressive_edit_without_hash_replace_all_rename_and_verify_rollba
     let vf = verify_fail.result.unwrap();
     assert_eq!(vf["verify"]["passed"], false);
     assert_eq!(vf["rolledBack"], true);
+    assert!(vf.get("uiDiff").is_none(), "rolled-back edit must not emit uiDiff: {vf}");
     let restored = fs::read_to_string(ws_dir.path().join("src/app.ts")).unwrap();
     assert_eq!(restored, after_gamma);
 

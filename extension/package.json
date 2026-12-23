@@ -1,9 +1,9 @@
 {
   "name": "gemini-coding-bridge-extension",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
-  "description": "Minimalist Chrome MV3 extension bridging Gemini Web / AI Studio / ChatGPT Web with local Rust Coding Host",
+  "description": "Minimalist Chrome MV3 extension bridging Gemini Web & Google AI Studio with local Rust Coding Host",
   "scripts": {
     "dev": "wxt",
     "dev:chatgpt": "node scripts/build-flavor.mjs dev chatgpt",

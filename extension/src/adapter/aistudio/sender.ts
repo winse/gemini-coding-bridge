@@ -1,6 +1,6 @@
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { isButtonInteractable } from '../common/dom';
-import { isSamePayloadText, userTurnMatchesPayload } from '../common/payload';
+import { clearComposer, isSamePayloadText, userTurnMatchesPayload } from '../common/payload';
 import {
   attachTextFileToPageComposer,
   countAttachmentPreviewChips,
@@ -125,7 +125,7 @@ export async function sendMessageToAIStudio(
   }
 
   const alreadyPopulated = preSnap.draft.length > 0 && isSamePayloadText(preSnap.draft, text);
-  // `replaceDraft` is set by the content script only while the full-screen workbench occludes the page.
+  // `replaceDraft` is set when the user explicitly confirms sending or when the full-screen workbench occludes the page.
   if (preSnap.draft.length > 0 && !alreadyPopulated && !options.replaceDraft) {
     return {
       receipt: {
@@ -197,24 +197,36 @@ export async function sendMessageToAIStudio(
     };
   }
 
+  const shouldReplaceExistingDraft = Boolean(preSnap.draft.length > 0 && options.replaceDraft);
   const hadInteractableRunBeforeWrite = Boolean(findInteractableAIStudioRunButton(doc));
   const hadAttachmentsBeforeWrite =
     countImagePreviews(doc) > 0 || countAttachmentPreviewChips(doc) > 0;
 
-  if (!alreadyPopulated) {
-    writeAIStudioInput(composer, text);
+  let activeComposer = composer;
+  if (shouldReplaceExistingDraft) {
+    clearComposer(doc, activeComposer);
+    await Promise.resolve();
+    if (!activeComposer.isConnected) {
+      activeComposer = findAIStudioComposer(doc) ?? activeComposer;
+    }
+    writeAIStudioInput(activeComposer, text);
+  } else if (!alreadyPopulated) {
+    writeAIStudioInput(activeComposer, text);
   } else {
     runWithTemporaryHostFocus(doc, () => {
-      composer.focus();
-      composer.dispatchEvent(new Event('input', { bubbles: true }));
-      composer.dispatchEvent(new Event('change', { bubbles: true }));
+      activeComposer.focus();
+      activeComposer.dispatchEvent(new Event('input', { bubbles: true }));
+      activeComposer.dispatchEvent(new Event('change', { bubbles: true }));
     });
   }
   await Promise.resolve();
 
-  // When an image or file attachment already pre-enabled AI Studio's Run button before text was
-  // written, wait briefly for Angular form sync and upload settle before clicking Run.
-  if (!alreadyPopulated && (hadInteractableRunBeforeWrite || hadAttachmentsBeforeWrite)) {
+  // When an existing draft was replaced or an image/file attachment already pre-enabled AI Studio's
+  // Run button before text was written, wait briefly for Angular form sync and upload settle before clicking Run.
+  if (
+    (shouldReplaceExistingDraft || !alreadyPopulated) &&
+    (shouldReplaceExistingDraft || hadInteractableRunBeforeWrite || hadAttachmentsBeforeWrite)
+  ) {
     const settleStart = Date.now();
     const minSettleMs = 150;
     const maxSettleMs = 500;

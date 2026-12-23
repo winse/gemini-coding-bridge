@@ -780,3 +780,178 @@ async fn background_jobs_have_no_timeout_limit_while_sync_and_verify_timeouts_st
     assert_eq!(sync_val["timedOut"], true);
     assert_eq!(sync_val["exitCode"], -1);
 }
+
+#[tokio::test]
+async fn job_poll_exposes_live_telemetry_and_exits_cleanly_despite_inherited_grandchild_pipes() {
+    let data_dir = TempDir::new().unwrap();
+    let ws_dir = TempDir::new().unwrap();
+    std::env::set_var("GCB_ALLOW_EXPLICIT_WORKSPACE_PATH", "1");
+
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    let pick = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "pick-telem".into(),
+            method: "workspace.pick".into(),
+            params: json!({
+                "allowSendToGemini": true,
+                "testDirectoryPath": ws_dir.path().to_string_lossy()
+            }),
+        })
+        .await;
+    let ws_id = pick.result.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "bind-telem".into(),
+            method: "session.bind".into(),
+            params: json!({"sessionId": "s-telem", "workspaceId": ws_id, "mode": "edit"}),
+        })
+        .await;
+
+    // 1. Verify start_job + poll_job expose pid, totalStdoutBytes, totalStderrBytes, lastOutputAgeMs
+    let bg_args = json!({
+        "program": "sh",
+        "args": ["-c", "echo TELEMETRY_LINE_1; sleep 0.6; echo TELEMETRY_LINE_2"]
+    });
+    let app = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "app-telem".into(),
+            method: "tool.approve".into(),
+            params: json!({
+                "sessionId": "s-telem",
+                "workspaceId": ws_id,
+                "operationId": "op-telem",
+                "name": "start_job",
+                "args": bg_args
+            }),
+        })
+        .await;
+    let app_id = app.result.unwrap()["approvalId"].as_str().unwrap().to_string();
+
+    let started = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "start-telem".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "s-telem",
+                "workspaceId": ws_id,
+                "operationId": "op-telem",
+                "name": "start_job",
+                "args": bg_args,
+                "approvalId": app_id
+            }),
+        })
+        .await;
+    assert!(started.ok);
+    let started_val = started.result.unwrap();
+    assert!(started_val["pid"].as_u64().unwrap_or(0) > 0);
+    let job_id = started_val["jobId"].as_str().unwrap().to_string();
+
+    let mut out_cur = 0u64;
+    let mut err_cur = 0u64;
+    let mut saw_bytes = false;
+    let mut final_val = json!({});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut seq = 0usize;
+    while std::time::Instant::now() < deadline {
+        seq += 1;
+        let p = server
+            .handle_request(RpcRequest {
+                v: 1,
+                id: format!("poll-telem-{seq}"),
+                method: "job.poll".into(),
+                params: json!({
+                    "sessionId": "s-telem",
+                    "workspaceId": ws_id,
+                    "jobId": job_id,
+                    "stdoutCursor": out_cur,
+                    "stderrCursor": err_cur,
+                    "waitMs": 200
+                }),
+            })
+            .await;
+        assert!(p.ok);
+        let val = p.result.unwrap();
+        assert!(val["pid"].as_u64().unwrap_or(0) > 0);
+        if val["totalStdoutBytes"].as_u64().unwrap_or(0) > 0 {
+            saw_bytes = true;
+            assert!(val["lastOutputAgeMs"].is_u64());
+        }
+        out_cur = val["stdoutCursor"].as_u64().unwrap_or(out_cur);
+        err_cur = val["stderrCursor"].as_u64().unwrap_or(err_cur);
+        if val["running"] == false {
+            final_val = val;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert!(saw_bytes);
+    assert_eq!(final_val["running"], false);
+    assert_eq!(final_val["exitCode"], 0);
+    assert!(final_val["finalStdout"]
+        .as_str()
+        .unwrap_or("")
+        .contains("TELEMETRY_LINE_2"));
+
+    // 2. Verify a command that spawns a long-sleeping grandchild inheriting stdout/stderr
+    // still exits cleanly within the pipe-drain grace period (no infinite hang!)
+    let leak_args = json!({
+        "program": "sh",
+        "args": ["-c", "echo PARENT_EXITED_OK; (sleep 12) &"],
+        "waitMs": 5000
+    });
+    let app_leak = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "app-leak".into(),
+            method: "tool.approve".into(),
+            params: json!({
+                "sessionId": "s-telem",
+                "workspaceId": ws_id,
+                "operationId": "op-leak",
+                "name": "run_command",
+                "args": leak_args
+            }),
+        })
+        .await;
+    let app_leak_id = app_leak.result.unwrap()["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let t0 = std::time::Instant::now();
+    let leak_res = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "call-leak".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "s-telem",
+                "workspaceId": ws_id,
+                "operationId": "op-leak",
+                "name": "run_command",
+                "args": leak_args,
+                "approvalId": app_leak_id
+            }),
+        })
+        .await;
+    assert!(leak_res.ok);
+    let leak_val = leak_res.result.unwrap();
+    assert_eq!(leak_val["running"], false);
+    assert_eq!(leak_val["exitCode"], 0);
+    assert!(leak_val["stdout"]
+        .as_str()
+        .unwrap_or("")
+        .contains("PARENT_EXITED_OK"));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(7),
+        "Expected parent exit not to hang waiting for 12s grandchild pipe"
+    );
+}

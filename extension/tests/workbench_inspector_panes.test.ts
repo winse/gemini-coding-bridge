@@ -150,6 +150,62 @@ describe('Extracted Right-Hand Inspector View Modules', () => {
     await Promise.resolve();
     expect(restoreLatestCheckpoint).toHaveBeenCalledTimes(1);
     expect(toasts[0]).toContain('已安全回滚 2 个文件');
+
+    // Empty session shows empty-state prompt
+    const emptyDiffPane = document.createElement('div');
+    renderDiffInspectorPane(emptyDiffPane, {
+      modifiedFiles: [],
+      hasCheckpoint: true,
+      reversedLogs: [],
+      restoreLatestCheckpoint,
+      showToast: () => undefined,
+    });
+    expect(emptyDiffPane.textContent).toContain('当前会话尚未产生代码变更 Diff。');
+
+    // Legacy checkpoint with modifiedFiles but no diff logs shows modified file list fallback
+    const fallbackDiffPane = document.createElement('div');
+    renderDiffInspectorPane(fallbackDiffPane, {
+      modifiedFiles: ['docker/docker-compose.runtime.yml', 'scripts/start.ps1'],
+      hasCheckpoint: true,
+      reversedLogs: [],
+      restoreLatestCheckpoint,
+      showToast: () => undefined,
+    });
+    expect(fallbackDiffPane.textContent).toContain('已修改文件 (2)');
+    expect(fallbackDiffPane.textContent).not.toContain('当前会话尚未产生代码变更 Diff。');
+    expect(fallbackDiffPane.textContent).toContain('docker/docker-compose.runtime.yml');
+    expect(fallbackDiffPane.textContent).toContain('scripts/start.ps1');
+
+    // Shared subagent diffs surface in parent Diff pane
+    const sharedSub = makeSubagent({
+      subagentId: 'sub_worker_2',
+      isolation: 'shared',
+      status: 'completed',
+      modifiedFiles: ['src/helper.ts'],
+      logs: [
+        {
+          id: 'sub-d1',
+          timestampMs: 2000,
+          round: 2,
+          kind: 'tool',
+          toolName: 'edit_files',
+          summary: '修改 helper.ts',
+          targetPaths: ['src/helper.ts'],
+          diff: '--- a/src/helper.ts\n+++ b/src/helper.ts\n-old\n+new',
+        },
+      ],
+    });
+    const subDiffPane = document.createElement('div');
+    renderDiffInspectorPane(subDiffPane, {
+      modifiedFiles: ['src/helper.ts'],
+      hasCheckpoint: true,
+      reversedLogs: [],
+      subagents: [sharedSub],
+      restoreLatestCheckpoint,
+      showToast: () => undefined,
+    });
+    expect(subDiffPane.textContent).toContain('@sub_worker_2 · R2 · src/helper.ts');
+    expect(subDiffPane.querySelectorAll('.wb-diff-line.add')).toHaveLength(1);
   });
 
   it('renders full local terminal stdout/stderr buffers and JSON fallback', () => {
@@ -510,6 +566,33 @@ describe('Extracted Right-Hand Inspector View Modules', () => {
     });
     expect(fleetSig1).toBe(fleetSig2);
     expect(fleetSigChanged).not.toBe(fleetSig1);
+    const diffSigEmpty = computeRightInspectorSignature({
+      ...baseSigParams,
+      rightTab: 'diff',
+      subagents: [],
+    });
+    const diffSigWithSharedSub = computeRightInspectorSignature({
+      ...baseSigParams,
+      rightTab: 'diff',
+      subagents: [
+        makeSubagent({
+          subagentId: 'sub_shared_sig',
+          isolation: 'shared',
+          logs: [
+            {
+              id: 'sd1',
+              timestampMs: 1234,
+              round: 1,
+              kind: 'tool',
+              toolName: 'edit_files',
+              summary: 'edit',
+              diff: '-a\n+b',
+            },
+          ],
+        }),
+      ],
+    });
+    expect(diffSigWithSharedSub).not.toBe(diffSigEmpty);
     expect(computeRightInspectorSignature({ ...baseSigParams, rightTab: 'terminal' })).toBe(
       'terminal:empty',
     );

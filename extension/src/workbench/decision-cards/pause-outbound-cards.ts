@@ -104,6 +104,7 @@ export function buildOutboundConfirmCardDescriptor(
       currentActivity: cp.currentActivity ?? null,
       resumeInFlight: store.resumeInFlight,
       autoSend: Boolean(state?.preferences.autoSend),
+      hasDraft: Boolean(state?.activeTabGemini?.hasDraft),
       hasReset: Boolean(controller.resetSession),
     }),
   );
@@ -176,9 +177,18 @@ export function buildOutboundConfirmCardDescriptor(
         );
         const btns = el('div', 'wb-composer-left');
         btns.style.flexWrap = 'wrap';
+        const hasPageDraft = Boolean(
+          state?.activeTabGemini?.hasDraft ||
+            /USER_REJECTED|unsent user draft|未发送草稿/i.test(
+              cp.pauseReason ?? cp.currentActivity ?? '',
+            ),
+        );
         const sendBtn = el('button', 'wb-btn wb-btn-attention', `确认发送到 ${targetName} →`);
         sendBtn.type = 'button';
         sendBtn.dataset.testid = 'wb-btn-confirm-send';
+        if (hasPageDraft) {
+          sendBtn.title = `点击将清空 ${targetName} 输入框中的现有内容并发送本轮消息`;
+        }
         sendBtn.addEventListener('click', () => {
           void controller
             .confirmSend()

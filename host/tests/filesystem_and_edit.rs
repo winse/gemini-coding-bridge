@@ -204,6 +204,34 @@ async fn atomic_edit_preserves_bom_crlf_and_enforces_optimistic_hash_lock() {
     )
     .await;
     assert!(ok_edit.ok);
+    let ok_edit_res = ok_edit.result.unwrap();
+    let ui_diff = ok_edit_res["uiDiff"].as_str().expect("edit_files must return uiDiff");
+    assert!(ui_diff.contains("-return a - b;"), "uiDiff={ui_diff}");
+    assert!(ui_diff.contains("+return a + b;"), "uiDiff={ui_diff}");
+
+    let exported = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "export-diff".to_string(),
+            method: "logs.export".to_string(),
+            params: json!({ "sessionId": "s1" }),
+        })
+        .await;
+    assert!(exported.ok);
+    let ops = exported.result.unwrap()["operations"].as_array().unwrap().clone();
+    let edit_op = ops
+        .iter()
+        .rev()
+        .find(|o| o["operationId"] == "op-e-ok" && o["state"] == "SUCCEEDED")
+        .expect("succeeded op-e-ok in journal");
+    assert!(
+        edit_op["cachedResult"]["uiDiff"]
+            .as_str()
+            .unwrap_or("")
+            .contains("+return a + b;"),
+        "journal cachedResult must retain uiDiff for history restore"
+    );
+
     let updated_bytes = std::fs::read(&target).unwrap();
     assert!(updated_bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "BOM must be preserved");
     let updated_text = std::str::from_utf8(&updated_bytes[3..]).unwrap();

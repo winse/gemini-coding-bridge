@@ -1,6 +1,6 @@
 # Adapter Troubleshooting & Contributing Guide（适配器 10 分钟排障与贡献指南）
 
-Web AI platforms (**Gemini Web**, **Google AI Studio**, and **ChatGPT Web**) ship frontend DOM updates frequently. This guide helps you diagnose and submit a clean fix for a broken selector in under 10 minutes.
+Web AI platforms (**Gemini Web**, **Google AI Studio**, and the local-dev **ChatGPT Web** adapter) ship frontend DOM updates frequently. This guide helps you diagnose and submit a clean fix for a broken selector in under 10 minutes.
 
 ---
 
@@ -12,7 +12,7 @@ Each supported platform has an isolated, dedicated TypeScript adapter under `ext
 extension/src/adapter/
 ├── gemini/      # gemini.google.com (selectors.ts, sender.ts, reader.ts, model-picker.ts, composer-*)
 ├── aistudio/    # aistudio.google.com
-├── chatgpt/     # chatgpt.com
+├── chatgpt/     # chatgpt.com (local dev flavors only; excluded from Release packages)
 ├── common/      # shared helpers (dom.ts, selector-health.ts 3-tier chain & health probe)
 └── registry.ts  # compile-time flavor registration
 ```
@@ -73,7 +73,7 @@ npm run zip:store:google
 Confirm all checks pass:
 * `npm run typecheck` — zero TypeScript errors.
 * `npm test` — all Vitest adapter & workbench regression tests pass (add a small DOM fixture test for the new selector!).
-* `npm run zip:flavors` & `npm run zip:store:google` — verifies `google`, `chatgpt`, `all`, and keyless Chrome Web Store bundles build cleanly with deterministic IDs and zero cross-flavor leakage.
+* `npm run zip:flavors` & `npm run zip:store:google` — verifies `google` (release), `google-store` (keyless CWS), and `chatgpt` / `all` (local dev) bundles build cleanly with deterministic IDs and zero cross-flavor leakage.
 
 ---
 

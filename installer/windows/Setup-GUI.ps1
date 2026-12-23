@@ -77,7 +77,7 @@ $BtnOpenExtFolder.Add_Click({
 $Form.Controls.Add($BtnOpenExtFolder)
 
 # 2. 集中填写表单
-$Form.Controls.Add((New-Label "1. Chrome 扩展固定 ID（选填，留空自动绑定官方三风味固定 ID；自定义/商店版请填 32 位 a-p）：" 22 82))
+$Form.Controls.Add((New-Label "1. Chrome 扩展固定 ID（选填，留空自动绑定官方及本地开发固定 ID；自定义/商店版请填 32 位 a-p）：" 22 82))
 $TxtExtId = New-TextBox "" 22 106 510
 $Form.Controls.Add($TxtExtId)
 
@@ -139,7 +139,7 @@ $TxtLog.Size = New-Object System.Drawing.Size(623, 150)
 $TxtLog.BackColor = [System.Drawing.Color]::FromArgb(9, 11, 17)
 $TxtLog.ForeColor = [System.Drawing.Color]::FromArgb(180, 230, 195)
 $TxtLog.Font = New-Object System.Drawing.Font("Consolas", 9.5)
-$TxtLog.Text = "就绪：官方三风味扩展可直接留空扩展 ID，点击「一键安装、写入 HKCU 注册表并自检」零拷贝绑定。"
+$TxtLog.Text = "就绪：官方扩展可直接留空扩展 ID，点击「一键安装、写入 HKCU 注册表并自检」零拷贝绑定。"
 $Form.Controls.Add($TxtLog)
 
 $BtnRegister.Add_Click({
@@ -149,7 +149,7 @@ $BtnRegister.Add_Click({
         }
         $extId = $TxtExtId.Text.Trim()
         if (-not [string]::IsNullOrEmpty($extId) -and ($extId -notmatch '^[a-p]{32}$')) {
-            throw "扩展 ID 格式不合法：必须为 32 位小写字母 (a-p)，不允许包含空格或通配符 *（官方三风味请直接留空）。"
+            throw "扩展 ID 格式不合法：必须为 32 位小写字母 (a-p)，不允许包含空格或通配符 *（官方扩展请直接留空）。"
         }
         $srcExe = [System.IO.Path]::GetFullPath($TxtHostExe.Text.Trim())
         if (-not (Test-Path -LiteralPath $srcExe -PathType Leaf)) {

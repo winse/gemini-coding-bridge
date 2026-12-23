@@ -7,6 +7,9 @@ import {
 import { isInsideGcbUi } from '../adapter/common/dom';
 import {
   applySelectorOverrides,
+  applyLearnedSelectors,
+  setLearnedSelectorsPersistor,
+  SELECTOR_LEARNED_STORAGE_KEY,
   SELECTOR_OVERRIDES_STORAGE_KEY,
 } from '../adapter/common/selector-health';
 import { inspectAttachedImagesInPageComposer } from '../adapter/common/image-uploader';
@@ -46,6 +49,7 @@ import {
   PREFERENCES_STORAGE_KEY,
 } from '../storage/preferences';
 import { setBackgroundKeepAliveFlag } from './background-keepalive';
+import { acquireHostComposerSendLock } from './composer-send-lock';
 import {
   createInPageConversationOwnershipController,
   isSnapshotRequiringOwnershipCheck,
@@ -259,9 +263,24 @@ export function bootstrapPlatformContentScript(
   });
 
   if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
-    void Promise.resolve(chrome.storage.local.get(SELECTOR_OVERRIDES_STORAGE_KEY))
+    if (chrome.storage.local.set) {
+      setLearnedSelectorsPersistor((map) => {
+        if (!contextGuard.isValid()) return;
+        void Promise.resolve(
+          chrome.storage.local.set({ [SELECTOR_LEARNED_STORAGE_KEY]: map }),
+        ).catch(() => {});
+      });
+      contextGuard.onInvalidated(() => setLearnedSelectorsPersistor(null));
+    }
+    void Promise.resolve(
+      chrome.storage.local.get([SELECTOR_OVERRIDES_STORAGE_KEY, SELECTOR_LEARNED_STORAGE_KEY]),
+    )
       .then((res) => {
         if (!contextGuard.isValid()) return;
+        const learned = res?.[SELECTOR_LEARNED_STORAGE_KEY];
+        if (learned && typeof learned === 'object') {
+          applyLearnedSelectors(learned);
+        }
         const stored = res?.[SELECTOR_OVERRIDES_STORAGE_KEY];
         if (stored && typeof stored === 'object') {
           applySelectorOverrides(stored);
@@ -289,6 +308,10 @@ export function bootstrapPlatformContentScript(
       if (area === 'local' && SELECTOR_OVERRIDES_STORAGE_KEY in changes) {
         applySelectorOverrides(changes[SELECTOR_OVERRIDES_STORAGE_KEY]?.newValue ?? {});
         scheduleDomHealthProbe(150, true);
+      }
+      if (area === 'local' && SELECTOR_LEARNED_STORAGE_KEY in changes) {
+        // Keep sibling tabs in sync with the latest last-known-good selectors (no re-persist -> no ping-pong).
+        applyLearnedSelectors(changes[SELECTOR_LEARNED_STORAGE_KEY]?.newValue ?? {});
       }
       if (area !== 'local' || !(PREFERENCES_STORAGE_KEY in changes)) return;
       prefSyncSeq += 1;
@@ -501,35 +524,48 @@ export function bootstrapPlatformContentScript(
         } else if (msg.cmd === 'send' && typeof msg.text === 'string' && msg.expected) {
           const sendText = msg.text;
           const sendExpected = msg.expected;
-          const receipt = await focusGuard.run('send', async () => {
-            if (!supportsInteractivePicker) {
-              reportModelPickerSnapshot(readModelPickerSnapshot(doc, platform));
-            } else if (msg.desiredModel) {
+          const receipt = await focusGuard.run(
+            'send',
+            async () => {
+              const releaseComposerLock = acquireHostComposerSendLock(doc, {
+                findComposer: (d) => driver.findComposer(d),
+              });
+              inPageWorkbench.setHostSending(true);
               try {
-                const appliedPicker = await ensureModelSelectionApplied(
-                  doc,
-                  platform,
-                  msg.desiredModel,
+                if (!supportsInteractivePicker) {
+                  reportModelPickerSnapshot(readModelPickerSnapshot(doc, platform));
+                } else if (msg.desiredModel) {
+                  try {
+                    const appliedPicker = await ensureModelSelectionApplied(
+                      doc,
+                      platform,
+                      msg.desiredModel,
+                    );
+                    reportModelPickerSnapshot(appliedPicker);
+                  } catch {
+                    // Best-effort model sync before sending; never block outgoing turn
+                  }
+                } else {
+                  reportModelPickerSnapshot(readModelPickerSnapshot(doc, platform));
+                }
+                const sendOpts = {
+                  ...(msg.replaceDraft || inPageWorkbench.getMode() === 'full'
+                    ? { replaceDraft: true }
+                    : {}),
+                  ...(msg.attachment ? { attachment: msg.attachment } : {}),
+                };
+                return await adapter.send(
+                  sendText,
+                  sendExpected,
+                  Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
                 );
-                reportModelPickerSnapshot(appliedPicker);
-              } catch {
-                // Best-effort model sync before sending; never block outgoing turn
+              } finally {
+                releaseComposerLock();
+                inPageWorkbench.setHostSending(false);
               }
-            } else {
-              reportModelPickerSnapshot(readModelPickerSnapshot(doc, platform));
-            }
-            const sendOpts = {
-              ...(msg.replaceDraft || inPageWorkbench.getMode() === 'full'
-                ? { replaceDraft: true }
-                : {}),
-              ...(msg.attachment ? { attachment: msg.attachment } : {}),
-            };
-            return adapter.send(
-              sendText,
-              sendExpected,
-              Object.keys(sendOpts).length > 0 ? sendOpts : undefined,
-            );
-          });
+            },
+            { deferRestoreUntilComplete: true },
+          );
           sendResponse({ ok: true, receipt });
         } else if (msg.cmd === 'stopGeneration') {
           await focusGuard.run('stopGeneration', () => adapter.stopGeneration());
@@ -713,48 +749,52 @@ export function bootstrapPlatformContentScript(
         ) {
           const originalText = msg.originalText;
           const newText = msg.newText;
-          const result = await focusGuard.run('editUserTurn', async () => {
-            if (supportsInteractivePicker && msg.desiredModel) {
-              try {
-                const appliedPicker = await ensureModelSelectionApplied(
-                  doc,
-                  platform,
-                  msg.desiredModel,
-                );
-                reportModelPickerSnapshot(appliedPicker);
-              } catch {
-                // Best-effort model sync before editing; never block rerun
+          const result = await focusGuard.run(
+            'editUserTurn',
+            async () => {
+              if (supportsInteractivePicker && msg.desiredModel) {
+                try {
+                  const appliedPicker = await ensureModelSelectionApplied(
+                    doc,
+                    platform,
+                    msg.desiredModel,
+                  );
+                  reportModelPickerSnapshot(appliedPicker);
+                } catch {
+                  // Best-effort model sync before editing; never block rerun
+                }
               }
-            }
-            return editUserTurnInPage(
-              doc,
-              platform,
-              {
-                originalText,
-                newText,
-                userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
-                domMessageKey:
-                  typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
-                targetSessionId:
-                  typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
-                hydratedMentionContext:
-                  typeof msg.hydratedMentionContext === 'string'
-                    ? msg.hydratedMentionContext
+              return editUserTurnInPage(
+                doc,
+                platform,
+                {
+                  originalText,
+                  newText,
+                  userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
+                  domMessageKey:
+                    typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
+                  targetSessionId:
+                    typeof msg.targetSessionId === 'string' ? msg.targetSessionId : undefined,
+                  hydratedMentionContext:
+                    typeof msg.hydratedMentionContext === 'string'
+                      ? msg.hydratedMentionContext
+                      : undefined,
+                  ...(supportsInteractivePicker && msg.desiredModel
+                    ? { desiredModel: msg.desiredModel }
+                    : {}),
+                  modelChanged: Boolean(msg.modelChanged),
+                  images: Array.isArray(msg.images) ? msg.images : undefined,
+                  addedImages: Array.isArray(msg.addedImages) ? msg.addedImages : undefined,
+                  removedImageNames: Array.isArray(msg.removedImageNames)
+                    ? msg.removedImageNames
                     : undefined,
-                ...(supportsInteractivePicker && msg.desiredModel
-                  ? { desiredModel: msg.desiredModel }
-                  : {}),
-                modelChanged: Boolean(msg.modelChanged),
-                images: Array.isArray(msg.images) ? msg.images : undefined,
-                addedImages: Array.isArray(msg.addedImages) ? msg.addedImages : undefined,
-                removedImageNames: Array.isArray(msg.removedImageNames)
-                  ? msg.removedImageNames
-                  : undefined,
-                imagesModified: Boolean(msg.imagesModified),
-              },
-              win.location.href,
-            );
-          });
+                  imagesModified: Boolean(msg.imagesModified),
+                },
+                win.location.href,
+              );
+            },
+            { deferRestoreUntilComplete: true },
+          );
           if (result.method === 'native-edit') {
             const snap = await adapter.snapshot();
             driver.applyPostNativeEditBaseline(adapter, snap, result);

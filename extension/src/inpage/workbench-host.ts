@@ -17,7 +17,11 @@ import {
   WorkbenchModeScope,
 } from '../storage/preferences';
 import { isExtensionContextValid } from './extension-context';
-import { GCB_HOST_FOCUS_CHANNEL, GCB_RESTORE_FOCUS_MESSAGE_TYPE } from './focus-guard';
+import {
+  GCB_HOST_FOCUS_CHANNEL,
+  GCB_HOST_SEND_STATE_MESSAGE_TYPE,
+  GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+} from './focus-guard';
 
 export const INPAGE_WORKBENCH_HOST_ID = 'gcb-inpage-workbench-host';
 
@@ -85,6 +89,7 @@ export interface InPageWorkbenchHostHandle {
   ): void;
   hasWorkbenchFocus(): boolean;
   restoreWorkbenchFocus(reason?: string): boolean;
+  setHostSending(sending: boolean): void;
   isInsideHost(node: EventTarget | null): boolean;
   scheduleReopenAfterReload(targetConversationKey?: string | null): void;
   setLauncherSuppressed(suppressed: boolean): void;
@@ -862,9 +867,44 @@ export function mountInPageWorkbenchHost(
     frame.tabIndex = 0;
     frame.setAttribute('allow', 'clipboard-read; clipboard-write; microphone');
     frame.src = srcUrl;
+    frame.addEventListener('load', () => {
+      if (!disposed && !contextInvalidated && hostSendingDepth > 0) {
+        postHostSendState(true);
+      }
+    });
     overlay.appendChild(frame);
     iframeEl = frame;
     return true;
+  }
+
+  let hostSendingDepth = 0;
+
+  function postHostSendState(sending: boolean): void {
+    if (disposed || contextInvalidated || !iframeEl || !iframeEl.isConnected) {
+      return;
+    }
+    try {
+      iframeEl.contentWindow?.postMessage?.(
+        {
+          channel: GCB_HOST_FOCUS_CHANNEL,
+          type: GCB_HOST_SEND_STATE_MESSAGE_TYPE,
+          sending,
+        },
+        resolveIframeTargetOrigin(iframeEl),
+      );
+    } catch {
+      // Ignore postMessage errors before frame initialization
+    }
+  }
+
+  function setHostSending(sending: boolean): void {
+    if (disposed || contextInvalidated) return;
+    const prevActive = hostSendingDepth > 0;
+    hostSendingDepth = sending ? hostSendingDepth + 1 : Math.max(0, hostSendingDepth - 1);
+    const nextActive = hostSendingDepth > 0;
+    if (nextActive !== prevActive) {
+      postHostSendState(nextActive);
+    }
   }
 
   function isInsideHost(node: EventTarget | null): boolean {
@@ -1625,6 +1665,7 @@ export function mountInPageWorkbenchHost(
     },
     hasWorkbenchFocus,
     restoreWorkbenchFocus,
+    setHostSending,
     isInsideHost,
     scheduleReopenAfterReload,
     setLauncherSuppressed(suppressed: boolean) {

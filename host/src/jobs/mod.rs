@@ -148,6 +148,7 @@ struct JobSharedState {
     stdout_ring: BoundedRingBuffer,
     stderr_ring: BoundedRingBuffer,
     started_at: Instant,
+    last_output_at: Option<Instant>,
     finished_at: Option<Instant>,
     pid: Option<u32>,
     final_processed: Option<ProcessedCommandOutput>,
@@ -557,6 +558,7 @@ impl JobManager {
             stdout_ring: BoundedRingBuffer::new(JOB_RING_BUFFER_MAX_BYTES),
             stderr_ring: BoundedRingBuffer::new(JOB_RING_BUFFER_MAX_BYTES),
             started_at: Instant::now(),
+            last_output_at: None,
             finished_at: None,
             pid,
             final_processed: None,
@@ -577,6 +579,7 @@ impl JobManager {
                 {
                     let mut st = state_out.lock().await;
                     st.stdout_ring.push_bytes(&chunk[..n]);
+                    st.last_output_at = Some(Instant::now());
                 }
                 notify_out.notify_waiters();
             }
@@ -594,6 +597,7 @@ impl JobManager {
                 {
                     let mut st = state_err.lock().await;
                     st.stderr_ring.push_bytes(&chunk[..n]);
+                    st.last_output_at = Some(Instant::now());
                 }
                 notify_err.notify_waiters();
             }
@@ -614,7 +618,8 @@ impl JobManager {
             };
             match wait_res {
                 Ok(Ok(exit_status)) => {
-                    let _ = tokio::join!(out_reader, err_reader);
+                    drain_pipe_readers_after_exit(out_reader, err_reader, &state_wait, &notify_wait)
+                        .await;
                     let mut st = state_wait.lock().await;
                     st.finished_at = Some(Instant::now());
                     st.exit_code = exit_status
@@ -627,7 +632,8 @@ impl JobManager {
                     };
                 }
                 Ok(Err(_)) => {
-                    let _ = tokio::join!(out_reader, err_reader);
+                    drain_pipe_readers_after_exit(out_reader, err_reader, &state_wait, &notify_wait)
+                        .await;
                     let mut st = state_wait.lock().await;
                     st.finished_at = Some(Instant::now());
                     st.status = JobStatus::Failed;
@@ -640,7 +646,8 @@ impl JobManager {
                     }
                     let _ = child.start_kill();
                     let _ = child.wait().await;
-                    let _ = tokio::join!(out_reader, err_reader);
+                    drain_pipe_readers_after_exit(out_reader, err_reader, &state_wait, &notify_wait)
+                        .await;
                     let mut st = state_wait.lock().await;
                     st.finished_at = Some(Instant::now());
                     st.status = JobStatus::Failed;
@@ -675,8 +682,13 @@ impl JobManager {
                 "running": true,
                 "status": "running",
                 "rtkUsed": rtk_used,
+                "pid": pid,
+                "durationMs": 0,
                 "stdoutCursor": 0,
-                "stderrCursor": 0
+                "stderrCursor": 0,
+                "totalStdoutBytes": 0,
+                "totalStderrBytes": 0,
+                "lastOutputAgeMs": Value::Null
             }));
         }
 
@@ -714,6 +726,9 @@ impl JobManager {
                         redact_secrets(&clean_terminal_hygiene(&String::from_utf8_lossy(&out_bytes)));
                     let (err_clean, err_redacted) =
                         redact_secrets(&clean_terminal_hygiene(&filtered_err));
+                    let last_output_age_ms = st
+                        .last_output_at
+                        .map(|t| t.elapsed().as_millis() as u64);
                     return Ok(json!({
                         "jobId": job_id,
                         "status": "running",
@@ -721,11 +736,15 @@ impl JobManager {
                         "promotedToBackground": true,
                         "timedOut": false,
                         "rtkUsed": rtk_used,
+                        "pid": st.pid,
                         "durationMs": st.started_at.elapsed().as_millis() as u64,
                         "stdout": out_clean,
                         "stderr": err_clean,
                         "stdoutCursor": out_next,
                         "stderrCursor": err_next,
+                        "totalStdoutBytes": st.stdout_ring.total_written,
+                        "totalStderrBytes": st.stderr_ring.total_written,
+                        "lastOutputAgeMs": last_output_age_ms,
                         "redacted": out_redacted || err_redacted
                     }));
                 }
@@ -798,6 +817,9 @@ impl JobManager {
             .unwrap_or_else(Instant::now)
             .duration_since(st.started_at)
             .as_millis() as u64;
+        let last_output_age_ms = st
+            .last_output_at
+            .map(|t| t.elapsed().as_millis() as u64);
 
         let is_running = st.status == JobStatus::Running;
         if !is_running {
@@ -809,6 +831,7 @@ impl JobManager {
                 "running": false,
                 "exitCode": st.exit_code,
                 "timedOut": st.timed_out,
+                "pid": st.pid,
                 "durationMs": duration_ms,
                 "stdout": out_str,
                 "stderr": err_str,
@@ -819,6 +842,9 @@ impl JobManager {
                 "compaction": final_out.metrics,
                 "stdoutCursor": out_next,
                 "stderrCursor": err_next,
+                "totalStdoutBytes": st.stdout_ring.total_written,
+                "totalStderrBytes": st.stderr_ring.total_written,
+                "lastOutputAgeMs": last_output_age_ms,
                 "truncated": out_dropped || err_dropped || final_out.truncated_or_compacted,
                 "redacted": out_redacted || err_redacted || final_out.redacted
             }));
@@ -832,11 +858,15 @@ impl JobManager {
             "exitCode": st.exit_code,
             "timedOut": st.timed_out,
             "rtkUsed": job.rtk_used,
+            "pid": st.pid,
             "durationMs": duration_ms,
             "stdout": out_str,
             "stderr": err_str,
             "stdoutCursor": out_next,
             "stderrCursor": err_next,
+            "totalStdoutBytes": st.stdout_ring.total_written,
+            "totalStderrBytes": st.stderr_ring.total_written,
+            "lastOutputAgeMs": last_output_age_ms,
             "truncated": out_dropped || err_dropped || out_next < st.stdout_ring.total_written || err_next < st.stderr_ring.total_written,
             "redacted": out_redacted || err_redacted
         }))
@@ -924,6 +954,66 @@ impl JobManager {
                 terminate_process_tree(&st);
             }
         }
+    }
+}
+
+/// Drains `out_reader` and `err_reader` after the main child process exits, without hanging
+/// forever when a detached grandchild process inherits stdout/stderr pipe handles.
+async fn drain_pipe_readers_after_exit(
+    mut out_reader: tokio::task::JoinHandle<()>,
+    mut err_reader: tokio::task::JoinHandle<()>,
+    state: &Arc<Mutex<JobSharedState>>,
+    notify: &Arc<Notify>,
+) {
+    const PIPE_DRAIN_IDLE_GRACE: Duration = Duration::from_millis(1_500);
+    const PIPE_DRAIN_MAX_WAIT: Duration = Duration::from_secs(5);
+
+    let exit_at = Instant::now();
+    let hard_deadline = exit_at + PIPE_DRAIN_MAX_WAIT;
+    let mut out_done = out_reader.is_finished();
+    let mut err_done = err_reader.is_finished();
+
+    loop {
+        if out_done && err_done {
+            return;
+        }
+        let now = Instant::now();
+        if now >= hard_deadline {
+            break;
+        }
+        let idle_anchor = {
+            let st = state.lock().await;
+            st.last_output_at
+                .map(|t| t.max(exit_at))
+                .unwrap_or(exit_at)
+        };
+        let idle_deadline = (idle_anchor + PIPE_DRAIN_IDLE_GRACE).min(hard_deadline);
+        if now >= idle_deadline {
+            break;
+        }
+        let remaining = idle_deadline.saturating_duration_since(now);
+        let notified = notify.notified();
+        tokio::select! {
+            _ = &mut out_reader, if !out_done => {
+                out_done = true;
+            }
+            _ = &mut err_reader, if !err_done => {
+                err_done = true;
+            }
+            _ = notified => {
+                // Fresh output arrived; loop recalculates idle deadline up to hard_deadline.
+            }
+            _ = tokio::time::sleep(remaining) => {
+                // Check again at top of loop in case output raced right before timer woke.
+            }
+        }
+    }
+
+    if !out_done {
+        out_reader.abort();
+    }
+    if !err_done {
+        err_reader.abort();
     }
 }
 

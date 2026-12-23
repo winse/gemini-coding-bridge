@@ -1,6 +1,6 @@
 # GCB Dock（`gcb-dock`）外部 Agent 协同与反向调度使用指南
 
-`gcb-dock` 是 Gemini Coding Bridge 最核心的跨生态能力：它将浏览器中已登录的 **Google AI Studio（`aistudio.google.com`）**、**Gemini 网页版（`gemini.google.com`）** 以及（在编译 `chatgpt` / `all` 扩展模式时）**ChatGPT 网页版（`chatgpt.com`）** 封装为标准的本地 MCP 多模型子代理算力池，供 **Cursor、Claude Code、Codex CLI、Antigravity** 等主力 IDE / CLI Agent 随时并发派发独立开发、补写单测、异构模型交叉审查（Second Opinion）或实时联网调研任务。
+`gcb-dock` 是 Gemini Coding Bridge 最核心的跨生态能力：它将浏览器中已登录的 **Google AI Studio（`aistudio.google.com`）** 与 **Gemini 网页版（`gemini.google.com`）**（以及本地源码开发运行 `chatgpt` / `all` 模式时的 **ChatGPT 网页版**）封装为标准的本地 MCP 后台子代理算力池，供 **Cursor、Claude Code、Codex CLI、Antigravity** 等主力 IDE / CLI Agent 随时并发派发独立开发、补写单测、异构模型交叉审查（Second Opinion）或实时联网调研任务。
 
 与单平台官方客户端自带的本地目录功能（只能在自家界面手动发起对话、无法被外部 IDE 调遣）不同，`gcb-dock` 直接把网页端现有会员与免费实验额度变成你主力编码环境的后台 Worker——具备**严格按需唤醒浏览器（纯本地检索/编辑离线直跑）、多账号 Chrome 数据目录隔离、未授权目录原生弹窗加入、会话级路径强锁死、Git Worktree 零冲突并发，以及工作台可视化旁观与人工一键接管**的完整工程闭环。
 
@@ -68,7 +68,7 @@ gcb-setup install-agent all \
 
 执行后，`gcb-setup` 会自动在对应宿主的 `mcpServers.gcb-dock.env`（或 Codex 的 `[mcp_servers.gcb-dock.env]`）中写入环境变量。
 
-> **首次使用新的 `--chrome-user-data-dir` 注意事项**：全新的 Chrome 数据目录是一个干净的浏览器环境。首次使用前，请在该 Chrome 实例里加载一次 Gemini Coding Bridge 官方扩展并登录对应账号即可（官方三风味构建已内置固定 `manifest.key`，`gcb-host register` 默认已绑定全部 3 个固定 ID，无需重新复制绑定；仅使用未固定公钥的自建包时才需额外绑定 ID）。
+> **首次使用新的 `--chrome-user-data-dir` 注意事项**：全新的 Chrome 数据目录是一个干净的浏览器环境。首次使用前，请在该 Chrome 实例里加载一次 Gemini Coding Bridge 官方扩展并登录对应账号即可（官方扩展已内置固定 `manifest.key`，`gcb-host register` 默认已绑定官方及本地开发内置固定 ID，无需重新复制绑定；仅使用未固定公钥的自建包时才需额外绑定 ID）。
 
 ### 方式 B：通过环境变量或 `mcp-stdio` 参数灵活覆盖
 
@@ -79,7 +79,7 @@ gcb-setup install-agent all \
 | `GCB_CHROME_USER_DATA_DIR`（兼容 `GCB_CHROME_DATA_DIR`） | `--chrome-user-data-dir <dir>` | 系统默认 Chrome 配置 | 指定独立的 Chrome `--user-data-dir`，适合多账号并行或专用自动化实例 |
 | `GCB_CHROME_PROFILE_DIRECTORY`（兼容 `GCB_CHROME_PROFILE`） | `--chrome-profile <name>` | 当前上次活动 Profile | 指定同一数据目录下的子账号目录（如 `Default`、`Profile 1`、`Profile 2`） |
 | `GCB_CHROME_BIN` | `--chrome-bin <path>` | 自动探测 Chrome / Chromium / Edge | 显式指定浏览器可执行文件路径（适合便携版 Chrome 或 Canary） |
-| `GCB_CHROME_URL` | `--chrome-url <url>` | 按目标自动匹配（`gemini.google.com/app`、`aistudio.google.com/prompts/new_chat` 或 `chatgpt.com/`） | 自定义自动唤醒时打开的初始页面（例如 `https://gemini.google.com/u/1/app`） |
+| `GCB_CHROME_URL` | `--chrome-url <url>` | 按目标自动匹配（`gemini.google.com/app` 或 `aistudio.google.com/prompts/new_chat`；本地开发模式支持 `chatgpt.com/`） | 自定义自动唤醒时打开的初始页面（例如 `https://gemini.google.com/u/1/app`） |
 | `GCB_AUTO_LAUNCH_TIMEOUT_SEC` | `--auto-launch-timeout-sec <sec>` | `25`（范围 `1..=120`） | 自动拉起浏览器后等待扩展与 Loopback 端口上线的超时秒数 |
 | `GCB_AUTO_LAUNCH_BROWSER` | `--no-auto-launch` | `1`（默认开启） | 设为 `0` / `false` 可关闭自动拉起浏览器（离线时直接返回 `GCB_BROWSER_OFFLINE`） |
 | `GCB_AUTO_PROMPT_AUTHORIZE` | — | `1`（默认开启） | 设为 `0` / `false` 可关闭未授权目录弹窗（未授权时直接返回 `WORKSPACE_NOT_AUTHORIZED`） |
@@ -114,12 +114,12 @@ gcb-setup install-agent all \
 
 ### 方法一：Google Chrome 浏览器
 1. **打开性能设置**：地址栏输入 `chrome://settings/performance` 并回车（或右上角 `⋮ -> 设置 -> 性能`）。
-2. **加入常驻活跃白名单**：在「常规 -> **始终让这些网站保持活跃状态**」点击 **添加**，按所用编译模式添加对应站点（`gemini.google.com`、`aistudio.google.com`、`chatgpt.com`）。
+2. **加入常驻活跃白名单**：在「常规 -> **始终让这些网站保持活跃状态**」点击 **添加**，添加 `gemini.google.com` 与 `aistudio.google.com`（本地开发 `chatgpt`/`all` 模式可一并添加 `chatgpt.com`）。
 3. **关闭节能模式**：向下滚到「电源」区块，关闭 **节能模式（Energy Saver）**（尤其笔记本未插电时会强行限频后台网页 CPU）。
 
 ### 方法二：Microsoft Edge 浏览器
 1. **进入系统和性能**：地址栏输入 `edge://settings/system` 并回车（或右上角 `⋯ -> 设置 -> 系统和性能 -> 优化性能`）。
-2. **排除睡眠标签页**：在「睡眠标签页 -> **从不将这些网站置于睡眠状态**」点击 **添加**，按所用编译模式添加 `gemini.google.com`、`aistudio.google.com` 或 `chatgpt.com` 保存。
+2. **排除睡眠标签页**：在「睡眠标签页 -> **从不将这些网站置于睡眠状态**」点击 **添加**，添加 `gemini.google.com` 与 `aistudio.google.com`（本地开发 `chatgpt`/`all` 模式可一并添加 `chatgpt.com`）保存。
 3. **关闭效率模式**：将页面上方的 **效率模式（Efficiency Mode）** 关闭（右上角绿色叶子图标消失）。
 
 ### 额外实用技巧：独立小窗口防系统遮挡（Window Occlusion）
@@ -150,12 +150,14 @@ gcb-setup install-agent all \
 用 gcb-dock 派发给 aistudio（mode: read_only）：全量审查 host/src/ 下的路径解析、软链接校验与子进程工作目录隔离逻辑，排查是否存在越界读写风险并输出审计报告。
 ```
 
-### 场景 4：异构模型交叉审查（Second Opinion，`target: "chatgpt"` 或 `"aistudio"`）
-在 Claude Code 或 Cursor 完成复杂重构后，把改动交给不同模型家族（需 `chatgpt` 或 `all` 编译模式扩展，或切至 `aistudio`）做独立盲审，打破单一模型思维盲区：
+### 场景 4：异构模型交叉审查（Second Opinion，`target: "aistudio"` 或 `"gemini-web"`）
+在 Claude Code、Cursor 或 Codex 完成复杂重构后，把改动交给 Google 模型家族（`aistudio` 超长上下文或 `gemini-web`）做独立盲审，打破单一模型思维盲区：
 
 ```text
-用 gcb-dock 派发给 chatgpt（mode: read_only）：对当前仓库最近一次提交涉及的并发锁与超时回收改动做独立 Code Review，重点检查死锁、竞态与错误恢复路径，只列出高置信度缺陷。
+用 gcb-dock 派发给 aistudio（mode: read_only）：对当前仓库最近一次提交涉及的并发锁与超时回收改动做独立 Code Review，重点检查死锁、竞态与错误恢复路径，只列出高置信度缺陷。
 ```
+
+> 若从源码本地运行 `chatgpt` 或 `all` 开发模式扩展，也可显式指定 `target: "chatgpt"`。
 
 ### 场景 5：基于 `conv_id` 原地多轮追问（`gcb_followup`）
 首轮 `gcb_dispatch` 返回 `conv_id` 后，后台标签页会保持驻留（`parked`）；即使标签页被意外关闭，追问时也会自动按保存的会话 URL 重新打开恢复上下文：
@@ -179,7 +181,7 @@ gcb-setup install-agent all \
 | :--- | :--- | :--- | :--- | :--- |
 | `brief_text` | `string` | 是 | — | Markdown 格式完整任务书（目标、涉及文件、约束、验收测试命令；模板参考 [`brief-template.md`](./examples/brief-template.md)） |
 | `workspace_dir` | `string` | 强烈建议 | 自动按 MCP `roots/list` 或有效 `cwd` 推断 | 目标项目绝对路径（别名兼容 `dir` / `cwd`）；严禁传 `$HOME` / `/` / `C:\` 等退化根目录 |
-| `target` | `string` | 否 | `"auto"` | 目标网页模型平台：`"gemini-web"` \| `"aistudio"` \| `"chatgpt"` \| `"auto"`（`"chatgpt"` 需安装 `chatgpt` 或 `all` 编译模式的扩展） |
+| `target` | `string` | 否 | `"auto"` | 目标网页模型平台：`"gemini-web"` \| `"aistudio"` \| `"auto"`（`"chatgpt"` 仅限本地开发 `chatgpt`/`all` 构建，Release 扩展包不包含） |
 | `model` | `string` | 否 | 页面当前模型 | 期望在目标网页切换的模型名称（如 `"Gemini 2.5 Pro"`） |
 | `mode` | `string` | 否 | `"edit"` | 权限档位：`"read_only"`（仅检索阅读）或 `"edit"`（允许改文件与跑验证命令） |
 | `use_worktree` | `boolean` | 否 | `false` | 设为 `true` 时自动创建独立 Git Worktree，子代理在隔离副本中改码跑测，绝不触碰主工作树或抢占文件锁 |

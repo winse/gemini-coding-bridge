@@ -20,11 +20,11 @@ import {
 } from '../../src/storage/preferences';
 
 export interface SetupPreferencesPatch {
-  mode: PermissionMode;
+  mode?: PermissionMode;
   approvalPolicy?: ApprovalPolicy;
   workbenchModeScope?: WorkbenchModeScope;
-  autoSend: boolean;
-  agentAllowedCommands: string[];
+  autoSend?: boolean;
+  agentAllowedCommands?: string[];
   selectedWorkspaceId?: string | null;
   compactNativePageHistory?: boolean;
   largePayloadAsAttachment?: boolean;
@@ -76,6 +76,10 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
   let pendingPrefSaves = 0;
   let prefsInitializedFromState = false;
   let dockEnvInitializedFromState = false;
+  const dirtyPrefKeys = new Set<keyof typeof form>();
+  let cmdSaveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let slotsSaveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastQueuedAgentCommandsText: string | null = null;
   let autoPollTimer: ReturnType<typeof setInterval> | null = null;
   let autoPollingActive = false;
   let autoPollAttempts = 0;
@@ -83,11 +87,11 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
   const form = {
     extensionId: controller.detectedExtensionId.trim(),
     // Round-1 First Session Bootstrap & Safety Policies
-    mode: 'edit' as PermissionMode,
-    approvalPolicy: 'ask' as ApprovalPolicy,
+    mode: 'agent' as PermissionMode,
+    approvalPolicy: 'smart' as ApprovalPolicy,
     workbenchModeScope: 'per_conversation' as WorkbenchModeScope,
-    autoSend: false,
-    agentAllowedCommandsText: 'git status --short\nmvn.cmd test',
+    autoSend: true,
+    agentAllowedCommandsText: '',
     compactNativePageHistory: true,
     largePayloadAsAttachment: true,
     bootstrapIncludeTree: true,
@@ -170,10 +174,12 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       void controller
         .checkConnection()
         .then((next) => {
-          dashboard = next;
+          const formChanged = applyDashboardState(next);
           if (next.hostConnected) {
             stopAutoPoll();
             showToast('已自动检测到本地助手连接成功！', { kind: 'success' });
+            render();
+          } else if (formChanged) {
             render();
           }
         })
@@ -248,18 +254,33 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     showToast(text, { kind: isError ? 'error' : 'info' });
   }
 
-  function autoSavePreferences(summaryText: string): void {
-    if (!dashboard) return;
+  function autoSavePreferences(
+    summaryText: string,
+    changedPatch: SetupPreferencesPatch,
+    dirtyKeys: ReadonlyArray<keyof typeof form> = [],
+  ): void {
+    for (const key of dirtyKeys) {
+      dirtyPrefKeys.add(key);
+    }
+    const patch: SetupPreferencesPatch = prefsInitializedFromState
+      ? buildFullPrefsPatch(false)
+      : { ...changedPatch };
     const seq = ++prefAutoSaveSeq;
     pendingPrefSaves += 1;
     void (async () => {
       try {
-        const next = await controller.savePreferences(buildFullPrefsPatch(false));
+        const next = await controller.savePreferences(patch);
         if (seq === prefAutoSaveSeq) {
-          dashboard = next;
+          const formChanged = applyDashboardState(next);
+          if (formChanged) {
+            render();
+          }
           showToast(`✓ ${summaryText}`, { kind: 'success' });
         }
       } catch (err) {
+        if (dirtyKeys.includes('agentAllowedCommandsText')) {
+          lastQueuedAgentCommandsText = null;
+        }
         if (seq === prefAutoSaveSeq) {
           showToast(
             `自动保存失败：${err instanceof Error ? err.message : String(err)}`,
@@ -270,6 +291,50 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         pendingPrefSaves = Math.max(0, pendingPrefSaves - 1);
       }
     })();
+  }
+
+  function flushAgentCommandsSave(force = false): void {
+    if (cmdSaveDebounceTimer !== null) {
+      clearTimeout(cmdSaveDebounceTimer);
+      cmdSaveDebounceTimer = null;
+    }
+    if (!force && lastQueuedAgentCommandsText === form.agentAllowedCommandsText) {
+      return;
+    }
+    lastQueuedAgentCommandsText = form.agentAllowedCommandsText;
+    autoSavePreferences(
+      '已自动保存免确认命令列表',
+      { agentAllowedCommands: parseAllowedCommandSignatures(form.agentAllowedCommandsText) },
+      ['agentAllowedCommandsText'],
+    );
+  }
+
+  function flushDockMaxSlotsSave(): void {
+    if (slotsSaveDebounceTimer !== null) {
+      clearTimeout(slotsSaveDebounceTimer);
+      slotsSaveDebounceTimer = null;
+    }
+    autoSavePreferences(
+      `已自动保存最多同时运行 ${form.dockMaxConcurrentSlots} 个后台标签页`,
+      { dockMaxConcurrentSlots: clampConcurrency(form.dockMaxConcurrentSlots) },
+      ['dockMaxConcurrentSlots'],
+    );
+  }
+
+  if (typeof window !== 'undefined') {
+    const onPageHide = () => {
+      if (!root.isConnected) {
+        window.removeEventListener('pagehide', onPageHide);
+        return;
+      }
+      if (cmdSaveDebounceTimer !== null) {
+        flushAgentCommandsSave(true);
+      }
+      if (slotsSaveDebounceTimer !== null) {
+        flushDockMaxSlotsSave();
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
   }
 
   function render(): void {
@@ -328,7 +393,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       void (async () => {
         try {
           const next = await controller.savePreferences(buildFullPrefsPatch(true));
-          dashboard = next;
+          applyDashboardState(next);
           await controller.openGeminiWeb();
           setFeedback('设置已保存，正在打开 Gemini 网页端。');
         } catch (err) {
@@ -439,13 +504,14 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     pingBtn.addEventListener('click', () => {
       void (async () => {
         try {
-          dashboard = await controller.checkConnection();
-          if (dashboard.hostConnected) {
+          const next = await controller.checkConnection();
+          applyDashboardState(next);
+          if (next.hostConnected) {
             stopAutoPoll();
             setFeedback('连接成功！本地助手已准备就绪。');
           } else {
             setFeedback(
-              `暂未连接成功：${dashboard.hostError ?? '请先在 gcb-setup.exe 中点击「一键绑定并初始化 Host」'}`,
+              `暂未连接成功：${next.hostError ?? '请先在 gcb-setup.exe 中点击「一键绑定并初始化 Host」'}`,
               true,
             );
           }
@@ -508,6 +574,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     // Configurable Bootstrap Toggle Helpers
     const addBootstrapToggle = (opts: {
       testId: string;
+      formKey: keyof typeof form;
+      patchKey: keyof SetupPreferencesPatch;
       checked: boolean;
       title: string;
       desc: string;
@@ -521,7 +589,11 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       chk.dataset.testid = opts.testId;
       chk.addEventListener('change', () => {
         opts.onChange(chk.checked);
-        autoSavePreferences(`已自动保存：${opts.title}（${chk.checked ? '开启' : '关闭'}）`);
+        autoSavePreferences(
+          `已自动保存：${opts.title}（${chk.checked ? '开启' : '关闭'}）`,
+          { [opts.patchKey]: chk.checked },
+          [opts.formKey],
+        );
       });
       const body = el('div', 'bootstrap-item-body');
       body.append(
@@ -534,6 +606,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     addBootstrapToggle({
       testId: 'check-bootstrap-tree',
+      formKey: 'bootstrapIncludeTree',
+      patchKey: 'bootstrapIncludeTree',
       checked: form.bootstrapIncludeTree,
       title: '项目结构与常用脚本',
       desc: '自动整理项目使用的编程语言、前两层目录结构和常用启动/测试脚本，AI 一上来就能快速找到相关文件。',
@@ -544,6 +618,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     addBootstrapToggle({
       testId: 'check-bootstrap-git',
+      formKey: 'bootstrapIncludeGitStatus',
+      patchKey: 'bootstrapIncludeGitStatus',
       checked: form.bootstrapIncludeGitStatus,
       title: 'Git 当前分支与改动列表',
       desc: '自动附上当前分支名和未提交的改动文件，方便 AI 接着你正在写的内容继续处理。',
@@ -554,6 +630,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     addBootstrapToggle({
       testId: 'check-bootstrap-instructions',
+      formKey: 'bootstrapIncludeProjectInstructions',
+      patchKey: 'bootstrapIncludeProjectInstructions',
       checked: form.bootstrapIncludeProjectInstructions,
       title: '项目规范文档（AGENTS / GEMINI / CLAUDE.md）',
       desc: '如果项目根目录有这类说明文档，自动读取主要内容发给 AI，让它按你的代码风格和规范干活。',
@@ -564,6 +642,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     addBootstrapToggle({
       testId: 'check-bootstrap-global-lessons',
+      formKey: 'bootstrapIncludeGlobalLessons',
+      patchKey: 'bootstrapIncludeGlobalLessons',
       checked: form.bootstrapIncludeGlobalLessons,
       title: '跨项目个人经验库',
       desc: '自动读取你积累的通用排错笔记（~/.gcb/lessons/AGENTS.md），遇到老问题时少走弯路。',
@@ -574,6 +654,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     addBootstrapToggle({
       testId: 'check-bootstrap-lesson-discipline',
+      formKey: 'bootstrapIncludeLessonDisciplineRule',
+      patchKey: 'bootstrapIncludeLessonDisciplineRule',
       checked: form.bootstrapIncludeLessonDisciplineRule,
       title: '排错后提醒 AI 记录经验',
       desc: '每当 AI 帮你修好一个棘手报错或踩坑问题后，提醒它主动把解决办法记下来，下次自动避坑。',
@@ -584,6 +666,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     addBootstrapToggle({
       testId: 'check-bootstrap-mcp',
+      formKey: 'bootstrapIncludeMcpTools',
+      patchKey: 'bootstrapIncludeMcpTools',
       checked: form.bootstrapIncludeMcpTools,
       title: '已启用的本地扩展工具（MCP）',
       desc: '告诉 AI 当前项目有哪些额外的本地工具可以调用（相关账号密钥只会留在你电脑本地，不会上传）。',
@@ -599,8 +683,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     const modeCards = el('div', 'mode-cards');
     for (const m of [
       { id: 'ask', title: '仅查看（Ask）', shortName: '仅查看', desc: '只搜索和阅读代码，不会修改文件或运行命令' },
-      { id: 'edit', title: '修改前确认（Edit · 推荐）', shortName: '修改前确认', desc: '改代码或跑命令前先展示改动，等你点同意再执行' },
-      { id: 'agent', title: '自动执行（Agent）', shortName: '自动执行', desc: '授权目录内自动改代码，允许的常用命令也会自动运行' },
+      { id: 'edit', title: '修改前确认（Edit）', shortName: '修改前确认', desc: '改代码或跑命令前先展示改动，等你点同意再执行' },
+      { id: 'agent', title: '自动执行（Agent · 推荐）', shortName: '自动执行', desc: '授权目录内自动改代码，允许的常用命令也会自动运行' },
     ] as const) {
       const card = el(
         'button',
@@ -612,7 +696,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       card.addEventListener('click', () => {
         form.mode = m.id;
         render();
-        autoSavePreferences(`已自动保存默认操作权限：${m.shortName}`);
+        autoSavePreferences(`已自动保存默认操作权限：${m.shortName}`, { mode: m.id }, ['mode']);
       });
       modeCards.appendChild(card);
     }
@@ -646,6 +730,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         render();
         autoSavePreferences(
           `已自动保存布局记忆方式：${s.id === 'shared' ? '所有对话保持一致' : '每个对话单独记住'}`,
+          { workbenchModeScope: s.id },
+          ['workbenchModeScope'],
         );
       });
       wbScopeCards.appendChild(card);
@@ -661,13 +747,21 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       const cmdInput = el('textarea', 'text-input mono') as HTMLTextAreaElement;
       cmdInput.rows = 2;
       cmdInput.value = form.agentAllowedCommandsText;
+      cmdInput.placeholder = 'git status --short\nmvn.cmd test';
       cmdInput.dataset.testid = 'input-agent-commands';
       cmdInput.addEventListener('input', () => {
         form.agentAllowedCommandsText = cmdInput.value;
+        dirtyPrefKeys.add('agentAllowedCommandsText');
+        if (cmdSaveDebounceTimer !== null) {
+          clearTimeout(cmdSaveDebounceTimer);
+        }
+        cmdSaveDebounceTimer = setTimeout(() => {
+          flushAgentCommandsSave();
+        }, 400);
       });
       cmdInput.addEventListener('change', () => {
         form.agentAllowedCommandsText = cmdInput.value;
-        autoSavePreferences('已自动保存免确认命令列表');
+        flushAgentCommandsSave();
       });
       cmdGroup.appendChild(cmdInput);
       prefCard.appendChild(cmdGroup);
@@ -680,7 +774,11 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     autoSendBox.dataset.testid = 'check-autosend';
     autoSendBox.addEventListener('change', () => {
       form.autoSend = autoSendBox.checked;
-      autoSavePreferences(`已自动保存：${form.autoSend ? '开启' : '关闭'}自动发回执行结果`);
+      autoSavePreferences(
+        `已自动保存：${form.autoSend ? '开启' : '关闭'}自动发回执行结果`,
+        { autoSend: form.autoSend },
+        ['autoSend'],
+      );
     });
     autoSendRow.append(
       autoSendBox,
@@ -699,6 +797,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         form.compactNativePageHistory
           ? '已自动保存：开启 Gemini 页面精简折叠'
           : '已自动保存：关闭折叠，保持 Gemini 原始显示',
+        { compactNativePageHistory: form.compactNativePageHistory },
+        ['compactNativePageHistory'],
       );
     });
     compactDomRow.append(
@@ -720,6 +820,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       form.largePayloadAsAttachment = largeAttachBox.checked;
       autoSavePreferences(
         `已自动保存：${form.largePayloadAsAttachment ? '开启' : '关闭'}超长结果改用 .txt 附件发送`,
+        { largePayloadAsAttachment: form.largePayloadAsAttachment },
+        ['largePayloadAsAttachment'],
       );
     });
     largeAttachRow.append(
@@ -791,7 +893,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
             void controller
               .selectWorkspace!(w.workspaceId)
               .then((st) => {
-                dashboard = st;
+                applyDashboardState(st);
                 setFeedback(`已将「${w.name}」设为默认项目。`);
               })
               .catch((err) => setFeedback(err instanceof Error ? err.message : String(err), true));
@@ -813,7 +915,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
             void controller
               .updateWorkspaceOptions!(w.workspaceId, !allowSub)
               .then((st) => {
-                dashboard = st;
+                applyDashboardState(st);
                 setFeedback(
                   `已将「${w.name}」的子项目隔离设为：${!allowSub ? '开启' : '关闭'}。`,
                 );
@@ -831,7 +933,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
             void controller
               .revokeWorkspace!(w.workspaceId)
               .then((st) => {
-                dashboard = st;
+                applyDashboardState(st);
                 setFeedback(`已移除「${w.name}」的访问授权。`);
               })
               .catch((err) => setFeedback(err instanceof Error ? err.message : String(err), true));
@@ -881,7 +983,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     pickWsBtn.addEventListener('click', () => {
       void (async () => {
         try {
-          dashboard = await controller.pickWorkspace(form.newWsAllowSubdirs);
+          applyDashboardState(await controller.pickWorkspace(form.newWsAllowSubdirs));
           setFeedback('已成功授权该文件夹！');
         } catch (err) {
           setFeedback(err instanceof Error ? err.message : String(err), true);
@@ -939,7 +1041,11 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     dockEnableChk.dataset.testid = 'check-dock-enabled';
     dockEnableChk.addEventListener('change', () => {
       form.dockEnabled = dockEnableChk.checked;
-      autoSavePreferences(`已自动保存：${form.dockEnabled ? '允许' : '禁止'}其他 AI 工具派发后台任务`);
+      autoSavePreferences(
+        `已自动保存：${form.dockEnabled ? '允许' : '禁止'}其他 AI 工具派发后台任务`,
+        { dockEnabled: form.dockEnabled },
+        ['dockEnabled'],
+      );
     });
     dockEnableRow.append(
       dockEnableChk,
@@ -956,6 +1062,8 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       form.dockAutoApproveSafeEdits = dockSafeChk.checked;
       autoSavePreferences(
         `已自动保存：${form.dockAutoApproveSafeEdits ? '开启' : '关闭'}后台任务自动同意安全修改`,
+        { dockAutoApproveSafeEdits: form.dockAutoApproveSafeEdits },
+        ['dockAutoApproveSafeEdits'],
       );
     });
     dockSafeRow.append(
@@ -978,7 +1086,11 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       b.addEventListener('click', () => {
         form.dockDefaultPlatform = p.id;
         render();
-        autoSavePreferences(`已自动保存后台默认平台：${p.label}`);
+        autoSavePreferences(
+          `已自动保存后台默认平台：${p.label}`,
+          { dockDefaultPlatform: p.id },
+          ['dockDefaultPlatform'],
+        );
       });
       platSeg.appendChild(b);
     }
@@ -993,10 +1105,24 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     slotsInput.style.width = '68px';
     slotsInput.value = String(form.dockMaxConcurrentSlots);
     slotsInput.dataset.testid = 'input-dock-max-slots';
+    slotsInput.addEventListener('input', () => {
+      const raw = slotsInput.value.trim();
+      if (!raw) return;
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed)) return;
+      form.dockMaxConcurrentSlots = clampConcurrency(parsed);
+      dirtyPrefKeys.add('dockMaxConcurrentSlots');
+      if (slotsSaveDebounceTimer !== null) {
+        clearTimeout(slotsSaveDebounceTimer);
+      }
+      slotsSaveDebounceTimer = setTimeout(() => {
+        flushDockMaxSlotsSave();
+      }, 400);
+    });
     slotsInput.addEventListener('change', () => {
       form.dockMaxConcurrentSlots = clampConcurrency(Number(slotsInput.value));
       slotsInput.value = String(form.dockMaxConcurrentSlots);
-      autoSavePreferences(`已自动保存最多同时运行 ${form.dockMaxConcurrentSlots} 个后台标签页`);
+      flushDockMaxSlotsSave();
     });
     slotsGroup.appendChild(slotsInput);
 
@@ -1086,11 +1212,13 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       void (async () => {
         try {
           await controller.savePreferences(buildFullPrefsPatch(false));
-          dashboard = await controller.installDockAgent!({
-            target: selected.join(','),
-            chromeUserDataDir: form.chromeUserDataDir.trim() || undefined,
-            chromeProfileDirectory: form.chromeProfileDirectory.trim() || undefined,
-          });
+          applyDashboardState(
+            await controller.installDockAgent!({
+              target: selected.join(','),
+              chromeUserDataDir: form.chromeUserDataDir.trim() || undefined,
+              chromeProfileDirectory: form.chromeProfileDirectory.trim() || undefined,
+            }),
+          );
           setFeedback(
             `已成功为 ${selected.join('、')} 写入连接配置！`,
           );
@@ -1257,6 +1385,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
   function applyPreferencesToForm(p: Partial<BridgePreferences>, isInitial = false): boolean {
     let changed = false;
     const setField = <K extends keyof typeof form>(key: K, val: (typeof form)[K]) => {
+      if (isInitial && dirtyPrefKeys.has(key)) return;
       if (form[key] !== val) {
         form[key] = val;
         changed = true;
@@ -1264,7 +1393,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     };
     if (p.mode) setField('mode', p.mode);
     if (p.approvalPolicy !== undefined || isInitial) {
-      setField('approvalPolicy', p.approvalPolicy ?? 'ask');
+      setField('approvalPolicy', p.approvalPolicy ?? 'smart');
     }
     if (p.workbenchModeScope !== undefined || isInitial) {
       setField('workbenchModeScope', normalizeWorkbenchModeScope(p.workbenchModeScope));
@@ -1275,10 +1404,11 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     if (Array.isArray(p.agentAllowedCommands)) {
       const activeEl = document.activeElement as HTMLElement | null;
       const isEditingCommands = activeEl?.dataset?.testid === 'input-agent-commands';
-      if (!isEditingCommands && (p.agentAllowedCommands.length > 0 || !isInitial)) {
+      if (!isEditingCommands) {
         const nextCmdText = p.agentAllowedCommands.join('\n');
-        if (nextCmdText !== form.agentAllowedCommandsText && (p.agentAllowedCommands.length > 0 || !isInitial)) {
-          setField('agentAllowedCommandsText', nextCmdText);
+        setField('agentAllowedCommandsText', nextCmdText);
+        if (!isInitial || !dirtyPrefKeys.has('agentAllowedCommandsText')) {
+          lastQueuedAgentCommandsText = nextCmdText;
         }
       }
     }
@@ -1316,7 +1446,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       );
     }
     if (p.dockMaxConcurrentSlots !== undefined || isInitial) {
-      setField('dockMaxConcurrentSlots', p.dockMaxConcurrentSlots ?? 3);
+      setField('dockMaxConcurrentSlots', clampConcurrency(p.dockMaxConcurrentSlots ?? 3));
     }
     if (p.dockAutoApproveSafeEdits !== undefined || isInitial) {
       setField('dockAutoApproveSafeEdits', p.dockAutoApproveSafeEdits === true);
@@ -1324,33 +1454,60 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     return changed;
   }
 
+  function applyDashboardState(next: BridgeDashboardState): boolean {
+    let formChanged = false;
+    dashboard = next;
+    if (next.hostConnected) {
+      stopAutoPoll();
+    }
+    if (!prefsInitializedFromState) {
+      prefsInitializedFromState = true;
+      if (applyPreferencesToForm(next.preferences, true)) {
+        formChanged = true;
+      }
+    }
+    if (!dockEnvInitializedFromState && next.dockAgentStatus) {
+      dockEnvInitializedFromState = true;
+      if (
+        next.dockAgentStatus.chromeUserDataDir &&
+        next.dockAgentStatus.chromeUserDataDir !== form.chromeUserDataDir
+      ) {
+        form.chromeUserDataDir = next.dockAgentStatus.chromeUserDataDir;
+        formChanged = true;
+      }
+      if (
+        next.dockAgentStatus.chromeProfileDirectory &&
+        next.dockAgentStatus.chromeProfileDirectory !== form.chromeProfileDirectory
+      ) {
+        form.chromeProfileDirectory = next.dockAgentStatus.chromeProfileDirectory;
+        formChanged = true;
+      }
+    }
+    return formChanged;
+  }
+
   render();
 
   return {
+    hydrateInitialPreferences(initialPrefs: Partial<BridgePreferences>) {
+      if (prefsInitializedFromState) return;
+      prefsInitializedFromState = true;
+      if (applyPreferencesToForm(initialPrefs, true)) {
+        render();
+      }
+    },
     updateDashboard(next: BridgeDashboardState) {
-      dashboard = next;
-      if (next.hostConnected) {
-        stopAutoPoll();
-      }
-      if (!prefsInitializedFromState) {
-        prefsInitializedFromState = true;
-        applyPreferencesToForm(next.preferences, true);
-      }
-      if (!dockEnvInitializedFromState && next.dockAgentStatus) {
-        dockEnvInitializedFromState = true;
-        if (next.dockAgentStatus.chromeUserDataDir) {
-          form.chromeUserDataDir = next.dockAgentStatus.chromeUserDataDir;
-        }
-        if (next.dockAgentStatus.chromeProfileDirectory) {
-          form.chromeProfileDirectory = next.dockAgentStatus.chromeProfileDirectory;
-        }
-      }
+      applyDashboardState(next);
       render();
     },
     syncExternalPreferences(nextPrefs: Partial<BridgePreferences>) {
       if (pendingPrefSaves > 0) return;
       prefsInitializedFromState = true;
+      let workspaceSelectionChanged = false;
       if (dashboard) {
+        workspaceSelectionChanged =
+          nextPrefs.selectedWorkspaceId !== undefined &&
+          nextPrefs.selectedWorkspaceId !== dashboard.preferences.selectedWorkspaceId;
         dashboard = {
           ...dashboard,
           preferences: {
@@ -1359,7 +1516,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           },
         };
       }
-      if (applyPreferencesToForm(nextPrefs, false)) {
+      if (applyPreferencesToForm(nextPrefs, false) || workspaceSelectionChanged) {
         render();
       }
     },

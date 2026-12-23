@@ -3,7 +3,7 @@
 本目录包含 **Gemini Coding Bridge** 的使用指南、架构决策记录、设计基线规范与阶段演进计划。
 
 项目当前聚焦两大核心定位：
-1. **多网页模型统一本地编码工作台**：将 **Google AI Studio**、**ChatGPT Web** 与 **Gemini Web** 接入完整本机开发环境，提供三栏工作台、`@路径:行号` 毫秒级检索、终端语义降噪、集中 Diff 审阅、快照一键 `/undo` 与 `/compact` 跨平台接力（与单平台官方本地目录的差异对比见 [中文 README](../README.zh-CN.md#与单平台官方本地目录的定位差异)）。
+1. **Google 双通道本地编码工作台**：将 **Gemini Web** 与 **Google AI Studio** 接入完整本机开发环境（源码亦保留实验性 ChatGPT Web 供本地开发运行），提供三栏工作台、`@路径:行号` 毫秒级检索、终端语义降噪、集中 Diff 审阅、快照一键 `/undo` 与 `/compact` 跨通道接力（与单平台官方本地目录的差异对比见 [中文 README](../README.zh-CN.md#与单平台官方本地目录的定位差异)）。
 2. **主力 IDE / CLI 的后台多模型算力网关（`gcb-dock`）**：通过标准本地 MCP 接口供 **Cursor / Claude Code / Codex / Antigravity** 并发派发独立开发、补写测试、联网调研与异构模型交叉审查任务，支持多账号 Chrome 实例与 Git Worktree 零冲突隔离。
 
 ## 使用指南
@@ -14,7 +14,7 @@
 | [Windows 安装指南](./INSTALL_WINDOWS.md) | Windows 11 桌面控制中心（`gcb-setup.exe`）一键绑定、Native Host 注册、后台防休眠配置与卸载 |
 | [Dock 实战配方集（`recipes/`）](./recipes/README.md) | 异构模型交叉盲审、大上下文全仓架构审计与 Worktree 并行补单测的开箱即用 Prompt 配方 |
 | [20 秒核心演示分镜脚本](./DEMO_SCRIPT.md) | 面向 GitHub README 与社区发布的 `gcb-dock` 演示录制剧本 |
-| [适配器排障与贡献指南](./ADAPTER_CONTRIBUTING.md) | 10 分钟定位与修复 Gemini / AI Studio / ChatGPT 上游 DOM 改版贡献手册 |
+| [适配器排障与贡献指南](./ADAPTER_CONTRIBUTING.md) | 10 分钟定位与修复 Gemini / AI Studio（及本地开发 ChatGPT）上游 DOM 改版贡献手册 |
 | [Dock 任务书模板](./examples/brief-template.md) | `gcb_dispatch` 高信噪比任务书（`brief.md`）编写模板 |
 | [Dock 防套娃 Skill](./skills/gcb-dock/SKILL.md) | 外部宿主 Agent 调用 `gcb-dock` 的行为约束与工作区锁死规范（编译期已内嵌至 `gcb-setup`） |
 

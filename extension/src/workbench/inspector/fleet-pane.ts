@@ -1,4 +1,5 @@
 import { formatDurationMs } from '../../activity/model';
+import { formatElapsedDuration } from '../../sidepanel/feedback-model';
 import {
   BackgroundJobRecord,
   SubagentSummaryRecord,
@@ -34,6 +35,158 @@ export interface FleetInspectorPaneContext {
   applySubagentWorktree?: (subagentId: string) => Promise<string[]>;
   stopBackgroundJob?: (jobId: string) => Promise<void>;
   showToast: (message: string) => void;
+}
+
+function formatJobByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatRelativeAgeShort(ageMs: number): string {
+  const safeMs = Math.max(0, ageMs);
+  if (safeMs < 2_000) return '刚刚';
+  const secs = Math.floor(safeMs / 1000);
+  if (secs < 60) return `${secs}s 前`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s 前`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m 前`;
+}
+
+function formatBackgroundJobLogText(job: BackgroundJobRecord): string {
+  const out = job.stdout.trim();
+  const err = job.stderr.trim();
+  if (out && err) {
+    return `${out}\n\n[STDERR]\n${err}`.slice(-4000);
+  }
+  return (out || err).slice(-4000);
+}
+
+function buildRunningJobProgressCopy(
+  job: BackgroundJobRecord,
+  nowMs: number,
+): {
+  idPrefixText: string;
+  bytesText: string;
+  progressText: string;
+  logStatText: string;
+  logBodyText: string;
+  isEmptyLog: boolean;
+} {
+  const isRunning = job.status === 'running';
+  const totalBytes =
+    Math.max(job.totalStdoutBytes ?? 0, job.stdoutCursor, job.stdout.length) +
+    Math.max(job.totalStderrBytes ?? 0, job.stderrCursor, job.stderr.length);
+  const idParts = [job.jobId];
+  if (typeof job.pid === 'number' && job.pid > 0) {
+    idParts.push(`PID ${job.pid}`);
+  }
+
+  let progressText: string;
+  if (isRunning) {
+    if (job.statusMessage) {
+      progressText = job.statusMessage;
+    } else if (job.lastOutputAtMs) {
+      const silenceMs = Math.max(0, nowMs - job.lastOutputAtMs);
+      progressText =
+        silenceMs >= 15_000
+          ? `最后输出 ${formatRelativeAgeShort(silenceMs)} · 进程仍在运行`
+          : `实时输出中 · 最近更新 ${formatRelativeAgeShort(silenceMs)}`;
+    } else if (job.lastPolledAtMs || (job.pollCount ?? 0) > 0) {
+      const polls = job.pollCount ?? 1;
+      progressText = `心跳正常（已轮询 ${polls} 次）· 暂未收到输出`;
+    } else {
+      progressText = '进程已启动 · 正在建立实时日志流...';
+    }
+  } else {
+    progressText =
+      job.status === 'completed'
+        ? '后台命令已正常退出'
+        : job.status === 'failed'
+          ? job.statusMessage || `后台命令执行失败 (exit ${job.exitCode ?? -1})`
+          : job.statusMessage || '后台命令已终止';
+  }
+
+  const combinedOut = formatBackgroundJobLogText(job);
+  const lineCount = combinedOut ? combinedOut.split('\n').length : 0;
+  const logStatText = combinedOut
+    ? isRunning
+      ? `实时日志 · ${lineCount} 行`
+      : `输出 · ${lineCount} 行`
+    : isRunning
+      ? '等待输出'
+      : '无输出';
+  const logBodyText =
+    combinedOut ||
+    (isRunning
+      ? '暂未收到 stdout / stderr 输出；部分脚本、Docker 或构建工具会缓冲输出，收到新日志后将自动在此实时刷新。'
+      : '（命令已结束，未产生标准输出或错误输出）');
+
+  return {
+    idPrefixText: `${idParts.join(' · ')} · `,
+    bytesText: totalBytes > 0 ? ` · 输出 ${formatJobByteSize(totalBytes)}` : '',
+    progressText,
+    logStatText,
+    logBodyText,
+    isEmptyLog: !combinedOut,
+  };
+}
+
+/**
+ * Patches live text fields (logs, byte counter, heartbeat) of already-mounted running job cards
+ * in-place without destroying the Fleet pane DOM, preserving animations, scroll, and button clicks.
+ * Returns `false` if any running job card is missing so the caller can perform a full rebuild.
+ */
+export function patchRunningBackgroundJobsInPlace(
+  container: HTMLElement,
+  bgJobs: readonly BackgroundJobRecord[],
+): boolean {
+  const nowMs = Date.now();
+  for (const job of bgJobs) {
+    if (job.status !== 'running') continue;
+    const card = container.querySelector<HTMLElement>(
+      `[data-testid="wb-bg-job-card-${job.jobId}"]`,
+    );
+    if (!card) return false;
+
+    const copy = buildRunningJobProgressCopy(job, nowMs);
+
+    const idMetaEl = card.querySelector<HTMLElement>('[data-role="job-id-meta"]');
+    if (idMetaEl && idMetaEl.textContent !== copy.idPrefixText) {
+      idMetaEl.textContent = copy.idPrefixText;
+    }
+
+    const bytesEl = card.querySelector<HTMLElement>('[data-role="job-bytes"]');
+    if (bytesEl && bytesEl.textContent !== copy.bytesText) {
+      bytesEl.textContent = copy.bytesText;
+    }
+
+    const progressTextEl = card.querySelector<HTMLElement>('.wb-bg-job-progress-text');
+    if (progressTextEl && progressTextEl.textContent !== copy.progressText) {
+      progressTextEl.textContent = copy.progressText;
+    }
+
+    const statEl = card.querySelector<HTMLElement>('.wb-bg-job-log-stat');
+    if (statEl && statEl.textContent !== copy.logStatText) {
+      statEl.textContent = copy.logStatText;
+    }
+
+    const logPre = card.querySelector<HTMLElement>(
+      `[data-testid="wb-bg-job-log-${job.jobId}"]`,
+    );
+    if (!logPre) return false;
+    const wasAtBottom = logPre.scrollHeight - logPre.scrollTop - logPre.clientHeight <= 24;
+    logPre.classList.toggle('is-empty', copy.isEmptyLog);
+    if (logPre.textContent !== copy.logBodyText) {
+      logPre.textContent = copy.logBodyText;
+      if (wasAtBottom) {
+        logPre.scrollTop = logPre.scrollHeight;
+      }
+    }
+  }
+  return true;
 }
 
 export function renderFleetInspectorPane(
@@ -429,6 +582,7 @@ export function renderFleetInspectorPane(
       ),
     );
   } else {
+    const nowMs = Date.now();
     for (const job of bgJobs) {
       const jCard = el(
         'div',
@@ -441,6 +595,9 @@ export function renderFleetInspectorPane(
       jTop.appendChild(el('span', 'wb-tool-name wb-bg-job-cmd', `$ ${job.commandLine}`));
 
       const jRight = el('div', 'wb-composer-left');
+      if (job.folderLabel) {
+        jRight.appendChild(el('span', 'wb-role-tag', job.folderLabel));
+      }
       if (job.compactionLabel) {
         jRight.appendChild(el('span', 'wb-role-tag', job.compactionLabel));
       }
@@ -468,14 +625,57 @@ export function renderFleetInspectorPane(
       jTop.appendChild(jRight);
       jCard.appendChild(jTop);
 
-      jCard.appendChild(
-        el('div', 'wb-muted', `${job.jobId} · 耗时 ${formatDurationMs(job.durationMs)}`),
-      );
+      const isRunning = job.status === 'running';
+      const liveDurationMs = isRunning
+        ? Math.max(job.durationMs, Math.max(0, nowMs - job.startedAtMs))
+        : job.durationMs;
+      const copy = buildRunningJobProgressCopy(job, nowMs);
 
-      const combinedOut = [job.stdout, job.stderr].filter(Boolean).join('\n').trim();
-      if (combinedOut) {
-        jCard.appendChild(el('pre', 'wb-pre', combinedOut.slice(-2000)));
+      const metaRow = el('div', 'wb-muted wb-bg-job-meta');
+      const idMetaSpan = el('span', undefined, copy.idPrefixText);
+      idMetaSpan.dataset.role = 'job-id-meta';
+      metaRow.appendChild(idMetaSpan);
+
+      const durSpan = el(
+        'span',
+        'wb-bg-job-elapsed',
+        isRunning
+          ? `已耗时 ${formatElapsedDuration(liveDurationMs)}`
+          : `耗时 ${formatDurationMs(job.durationMs)}`,
+      );
+      if (isRunning) {
+        durSpan.dataset.liveElapsedStart = String(job.startedAtMs);
+        durSpan.dataset.liveElapsedPrefix = '已耗时 ';
       }
+      metaRow.appendChild(durSpan);
+
+      const bytesSpan = el('span', undefined, copy.bytesText);
+      bytesSpan.dataset.role = 'job-bytes';
+      metaRow.appendChild(bytesSpan);
+      jCard.appendChild(metaRow);
+
+      // Always render a live progress / heartbeat strip so the user knows the job is alive
+      const progressRow = el('div', 'wb-bg-job-progress');
+      progressRow.dataset.testid = `wb-bg-job-progress-${job.jobId}`;
+      const progressLeft = el('span', 'wb-bg-job-progress-left');
+      if (isRunning) {
+        progressLeft.appendChild(el('span', 'wb-dot dot-running pulse'));
+      }
+      progressLeft.appendChild(el('span', 'wb-bg-job-progress-text', copy.progressText));
+      progressRow.appendChild(progressLeft);
+      progressRow.appendChild(el('span', 'wb-muted wb-bg-job-log-stat', copy.logStatText));
+      jCard.appendChild(progressRow);
+
+      // Always render the log viewport (never blank!)
+      const logPre = el(
+        'pre',
+        `wb-pre wb-bg-job-pre ${copy.isEmptyLog ? 'is-empty' : ''}`.trim(),
+        copy.logBodyText,
+      );
+      logPre.dataset.testid = `wb-bg-job-log-${job.jobId}`;
+      logPre.dataset.jobRunning = isRunning ? '1' : '0';
+      jCard.appendChild(logPre);
+
       container.appendChild(jCard);
     }
   }

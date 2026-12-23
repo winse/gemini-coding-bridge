@@ -47,7 +47,7 @@ export const COMPOSER_MODE_OPTIONS: readonly ComposerModeOption[] = [
 
 export function getComposerModeOption(mode: PermissionMode): ComposerModeOption {
   return (
-    COMPOSER_MODE_OPTIONS.find((opt) => opt.id === mode) ?? COMPOSER_MODE_OPTIONS[1]!
+    COMPOSER_MODE_OPTIONS.find((opt) => opt.id === mode) ?? COMPOSER_MODE_OPTIONS[0]!
   );
 }
 
@@ -109,7 +109,7 @@ export function getEffectiveComposerMode(
   store: WorkbenchPopoversStore,
   state: BridgeDashboardState | null,
 ): PermissionMode {
-  return store.optimisticMode ?? state?.preferences.mode ?? 'edit';
+  return store.optimisticMode ?? state?.preferences.mode ?? 'agent';
 }
 
 export function syncOptimisticModeOnStateUpdate(

@@ -544,6 +544,8 @@ export function mountWorkbenchComposerImages(
   }
 
   const onPaste = (e: ClipboardEvent) => {
+    const activeComp = root.querySelector<HTMLElement>('.wb-composer');
+    if (activeComp?.dataset.sendingLocked === '1') return;
     const target = e.target as HTMLElement | null;
     const inComposer = Boolean(target?.closest('.wb-composer'));
     if (!inComposer) {
@@ -591,7 +593,7 @@ export function mountWorkbenchComposerImages(
   const onDragOver = (e: DragEvent) => {
     const target = e.target as HTMLElement | null;
     const comp = target?.closest<HTMLElement>('.wb-composer');
-    if (!comp) return;
+    if (!comp || comp.dataset.sendingLocked === '1') return;
     const hasFiles =
       Array.from(e.dataTransfer?.types ?? []).includes('Files') ||
       (e.dataTransfer?.files?.length ?? 0) > 0;
@@ -615,6 +617,7 @@ export function mountWorkbenchComposerImages(
     const comp = target?.closest<HTMLElement>('.wb-composer');
     if (!comp) return;
     comp.classList.remove('gcb-drag-over');
+    if (comp.dataset.sendingLocked === '1') return;
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
     const hasImg = Array.from(files).some(isSupportedComposerFile);

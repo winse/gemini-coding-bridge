@@ -5,8 +5,12 @@ import { AISTUDIO_SELECTORS, probeAIStudioDomHealth } from '../src/adapter/aistu
 import { readChatGptSnapshot } from '../src/adapter/chatgpt/reader';
 import { CHATGPT_SELECTORS, probeChatGptDomHealth } from '../src/adapter/chatgpt/selectors';
 import {
+  applyLearnedSelectors,
   applySelectorOverrides,
+  clearLearnedSelectors,
   clearSelectorOverrides,
+  getLearnedSelectors,
+  setLearnedSelectorsPersistor,
 } from '../src/adapter/common/selector-health';
 import {
   AdapterEvent,
@@ -297,7 +301,8 @@ describe('V12 P2.3: Captcha / Auth Expired / Rate-Limit Detection & paused_needs
 });
 
 describe('V12 P3.2: 3-Tier Selector Chains, DOM Health Probe, Hot Overrides & Workbench Banner', () => {
-  it('classifies healthy (primary), degraded (fallback/semantic), broken, and recovers live via selector-overrides.json', () => {
+  it('treats any tier hit as healthy, learns last-known-good selectors, flags broken, and recovers live via selector-overrides.json', () => {
+    clearLearnedSelectors();
     // 1. Primary hit on Gemini -> healthy
     document.body.innerHTML = `
       <rich-textarea><div contenteditable="true" role="textbox"></div></rich-textarea>
@@ -310,18 +315,57 @@ describe('V12 P3.2: 3-Tier Selector Chains, DOM Health Probe, Hot Overrides & Wo
     expect(healthy.routePath).toBe('/app/abc');
     expect(healthy.sanitizedSummary).not.toContain('secret=1');
 
-    // 2. Primary missing, fallback hit on Gemini -> degraded naming exact anchor
+    // 1b. 2026-12 redesigned Gemini home page (/app, React UI without <rich-textarea>) -> healthy
+    document.body.innerHTML = `
+      <div role="textbox" data-testid="prompt-input" contenteditable="true" aria-label="Ask Gemini"></div>
+      <button type="button" aria-label="Dictate"></button>
+    `;
+    const redesignedHome = probeGeminiDomHealth(document, 'https://gemini.google.com/app');
+    expect(redesignedHome.status).toBe('healthy');
+    expect(redesignedHome.degradedAnchors).toEqual([]);
+    expect(redesignedHome.anchors.find((a) => a.anchor === 'composerInputs')).toMatchObject({
+      matchedTier: 'primary',
+      matchedSelector: '[data-testid="prompt-input"][contenteditable="true"]',
+    });
+
+    // 2. Primary missing, fallback hit on Gemini -> still healthy (gray-released UI variant),
+    //    remembered locally and tried first on the next lookup
     document.body.innerHTML = `
       <div contenteditable="true" role="textbox">TOP SECRET USER PROMPT bob@example.com</div>
       <button aria-label="Send message">Send</button>
     `;
-    const degraded = probeGeminiDomHealth(document, 'https://gemini.google.com/app/abc');
-    expect(degraded.status).toBe('degraded');
-    expect(degraded.degradedAnchors).toContain('composerInputs');
-    expect(degraded.degradedAnchors).toContain('sendButtons');
+    const persisted: unknown[] = [];
+    setLearnedSelectorsPersistor((map) => persisted.push(map));
+    const variant = probeGeminiDomHealth(document, 'https://gemini.google.com/app/abc');
+    expect(variant.status).toBe('healthy');
+    expect(variant.degradedAnchors).toEqual([]);
+    expect(variant.anchors.find((a) => a.anchor === 'composerInputs')).toMatchObject({
+      status: 'ok',
+      matchedTier: 'fallback',
+      matchedSelector: 'div[contenteditable="true"][role="textbox"]',
+    });
+    expect(variant.anchors.find((a) => a.anchor === 'sendButtons')?.status).toBe('ok');
+    expect(getLearnedSelectors().gemini?.composerInputs?.[0]).toBe('div[contenteditable="true"][role="textbox"]');
+    expect(persisted.length).toBeGreaterThan(0);
+    // Runtime lookup tables now try the remembered winner first
+    expect(GEMINI_SELECTORS.composerInputs[0]).toBe('div[contenteditable="true"][role="textbox"]');
     // Strictly sanitized: NEVER leaks private prompt content or emails!
-    expect(degraded.sanitizedSummary).not.toContain('TOP SECRET USER PROMPT');
-    expect(degraded.sanitizedSummary).not.toContain('bob@example.com');
+    expect(variant.sanitizedSummary).not.toContain('TOP SECRET USER PROMPT');
+    expect(variant.sanitizedSummary).not.toContain('bob@example.com');
+
+    // 2b. Next probe hits the learned selector directly without re-learning (no extra persistence writes)
+    const persistCount = persisted.length;
+    const relearned = probeGeminiDomHealth(document, 'https://gemini.google.com/app/abc');
+    expect(relearned.anchors.find((a) => a.anchor === 'composerInputs')?.matchedTier).toBe('learned');
+    expect(persisted.length).toBe(persistCount);
+    setLearnedSelectorsPersistor(null);
+
+    // 2c. Stale learned entries that are no longer part of the configured chain are ignored
+    clearLearnedSelectors();
+    applyLearnedSelectors({ gemini: { composerInputs: ['div.removed-in-older-release'] } });
+    expect(GEMINI_SELECTORS.composerInputs).not.toContain('div.removed-in-older-release');
+    expect(GEMINI_SELECTORS.composerInputs[0]).toBe('rich-textarea [contenteditable="true"][role="textbox"]');
+    clearLearnedSelectors();
 
     // 3. All built-in tiers broken -> broken, then hot-patched via ~/.gcb/selector-overrides.json -> healthy!
     document.body.innerHTML = `
@@ -360,6 +404,7 @@ describe('V12 P3.2: 3-Tier Selector Chains, DOM Health Probe, Hot Overrides & Wo
     );
     document.body.innerHTML = `<div class="chatgpt-hotfix-box"></div>`;
     expect(probeChatGptDomHealth(document, 'https://chatgpt.com/').status).toBe('healthy');
+    clearLearnedSelectors();
   });
 
   it('renders Workbench top DOM health & Dock needs-human banners with copy diagnostic, reload overrides, and resume actions', async () => {

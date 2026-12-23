@@ -191,10 +191,84 @@ export interface RightInspectorSignatureParams {
   canUpdateFilter: boolean;
 }
 
+export function computeFleetStructuralSignature(params: {
+  selectedSubagentId: string | null;
+  subagents: SubagentSummaryRecord[];
+  bgJobs: BackgroundJobRecord[];
+  pool: TaskCheckpoint['workerPoolStatus'] | null | undefined;
+  maxWorkers: number | null;
+  aiTimeoutMs: number | null;
+  aiTimeoutMaxRetries: number | null;
+  caps: readonly boolean[];
+}): string {
+  const structuralBgJobs = params.bgJobs.map((j) =>
+    j.status === 'running'
+      ? {
+          jobId: j.jobId,
+          commandLine: j.commandLine,
+          status: j.status,
+          folderLabel: j.folderLabel ?? null,
+          compactionLabel: j.compactionLabel ?? '',
+        }
+      : j,
+  );
+  return hashStringFast(
+    JSON.stringify({
+      selectedSubagentId: params.selectedSubagentId,
+      subagents: params.subagents,
+      bgJobs: structuralBgJobs,
+      pool: params.pool ?? null,
+      maxWorkers: params.maxWorkers,
+      aiTimeoutMs: params.aiTimeoutMs,
+      aiTimeoutMaxRetries: params.aiTimeoutMaxRetries,
+      caps: params.caps,
+    }),
+  );
+}
+
+export function collectDiffLogs(
+  reversedLogs: readonly ActivityLogEntry[],
+  subagents?: readonly SubagentSummaryRecord[],
+): ActivityLogEntry[] {
+  const collected: ActivityLogEntry[] = [];
+  const seen = new Set<string>();
+  const pushIfDiff = (entry: ActivityLogEntry, fallbackSubagentId?: string): void => {
+    if (!entry.diff) return;
+    const subId = entry.subagentId ?? fallbackSubagentId;
+    const key = `${subId ?? ''}:${entry.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    collected.push(subId && !entry.subagentId ? { ...entry, subagentId: subId } : entry);
+  };
+
+  for (const entry of reversedLogs) {
+    pushIfDiff(entry);
+  }
+
+  let addedSharedSubDiff = false;
+  if (subagents) {
+    for (const sub of subagents) {
+      if (sub.isolation !== 'shared' || !Array.isArray(sub.logs)) continue;
+      for (let i = sub.logs.length - 1; i >= 0; i -= 1) {
+        const before = collected.length;
+        pushIfDiff(sub.logs[i]!, sub.subagentId);
+        if (collected.length > before) {
+          addedSharedSubDiff = true;
+        }
+      }
+    }
+  }
+
+  if (addedSharedSubDiff) {
+    collected.sort((a, b) => b.timestampMs - a.timestampMs);
+  }
+  return collected;
+}
+
 export function computeRightInspectorSignature(params: RightInspectorSignatureParams): string {
   const { rightTab, checkpoint: cp, reversedLogs } = params;
   if (rightTab === 'diff') {
-    const diffLogs = reversedLogs.filter((l) => Boolean(l.diff));
+    const diffLogs = collectDiffLogs(reversedLogs, params.subagents);
     return hashStringFast(
       [
         'diff',
@@ -208,12 +282,35 @@ export function computeRightInspectorSignature(params: RightInspectorSignaturePa
   }
 
   if (rightTab === 'fleet') {
+    const sigBgJobs = params.bgJobs.map((j) =>
+      j.status === 'running'
+        ? {
+            jobId: j.jobId,
+            commandLine: j.commandLine,
+            status: j.status,
+            folderLabel: j.folderLabel ?? null,
+            pid: j.pid ?? null,
+            stdout: j.stdout,
+            stderr: j.stderr,
+            stdoutCursor: j.stdoutCursor,
+            stderrCursor: j.stderrCursor,
+            totalStdoutBytes: j.totalStdoutBytes ?? 0,
+            totalStderrBytes: j.totalStderrBytes ?? 0,
+            compactionLabel: j.compactionLabel ?? '',
+            statusMessage: j.statusMessage ?? null,
+            hasHeartbeat: (j.pollCount ?? 0) > 0 || Boolean(j.lastPolledAtMs),
+            // Refresh silence/heartbeat label coarsely every 5s when output is idle;
+            // elapsed seconds tick smoothly in-place every 1s without DOM replacement.
+            heartbeatBucket: Math.floor(Math.max(0, j.durationMs) / 5_000),
+          }
+        : j,
+    );
     return hashStringFast(
       JSON.stringify({
         tab: 'fleet',
         selectedSubagentId: params.selectedSubagentId,
         subagents: params.subagents,
-        bgJobs: params.bgJobs,
+        bgJobs: sigBgJobs,
         pool: cp?.workerPoolStatus ?? null,
         maxWorkers: params.maxConcurrentWorkers,
         aiTimeoutMs: params.aiTimeoutMs,

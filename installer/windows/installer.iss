@@ -4,7 +4,7 @@
 
 #define MyAppName "Gemini Coding Bridge Host"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.3.1"
 #endif
 #define MyAppPublisher "Gemini Coding Bridge Contributors"
 #define MyHostName "com.geminicoding.bridge"
@@ -66,10 +66,10 @@ begin
   ExtensionIdPage := CreateInputQueryPage(
     wpSelectDir,
     '绑定 Chrome 扩展 ID（留空自动零拷贝绑定）',
-    '留空将自动绑定官方全部三风味固定扩展 ID（google / chatgpt / all）；仅需额外绑定自建或商店版 ID 时填写。',
+    '留空将自动绑定官方固定扩展 ID（同时兼容本地开发构建）；仅需额外绑定自定义或商店版 ID 时填写。',
     '可选：输入自定义 32 位小写 Chrome 扩展 ID（仅限字符 a-p，禁止通配符 *；默认留空直接点下一步）：'
   );
-  ExtensionIdPage.Add('Chrome Extension ID (可选，留空自动绑定三风味):', False);
+  ExtensionIdPage.Add('Chrome Extension ID (可选，留空自动绑定):', False);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -82,7 +82,7 @@ begin
     ExtId := Trim(ExtensionIdPage.Values[0]);
     if (ExtId <> '') and (not IsValidChromeExtensionId(ExtId)) then
     begin
-      MsgBox('请输入合法的 32 位小写 Chrome 扩展 ID（仅限字符 a-p，不允许使用通配符 *），或留空以自动绑定官方三风味固定 ID。', mbError, MB_OK);
+      MsgBox('请输入合法的 32 位小写 Chrome 扩展 ID（仅限字符 a-p，不允许使用通配符 *），或留空以自动绑定官方固定 ID。', mbError, MB_OK);
       Result := False;
     end;
   end;
