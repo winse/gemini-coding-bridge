@@ -110,6 +110,15 @@ export interface BackgroundActionEnv {
     conversationKey: string,
     accountKey?: string | null,
   ): Promise<boolean>;
+  /** Adopts a native "branch conversation" fork of a known Workbench thread on this tab (inherits history/rounds). */
+  tryAdoptBranchedConversation?(
+    target: ModelTabRef,
+    opts?: {
+      snapshot?: ConversationSnapshot | null;
+      accountKey?: string | null;
+      ignoreSuppression?: boolean;
+    },
+  ): Promise<TaskCheckpoint | null>;
   syncTabConversationHistory(
     target: ModelTabRef | null | undefined,
     opts?: {

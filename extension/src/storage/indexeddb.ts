@@ -305,6 +305,10 @@ export interface TaskCheckpoint {
   lastProcessedTurnSignature?: string | null;
   /** Session IDs from earlier split checkpoints already merged into this conversation checkpoint. */
   mergedSessionIds?: string[];
+  /** Source session when this checkpoint was forked from a native "branch conversation" action. */
+  forkedFromSessionId?: string;
+  /** Source conversation key when this checkpoint was forked from a native "branch conversation" action. */
+  forkedFromConversationKey?: string;
   /** False for pure pre-extension DOM-backfilled chats that have not received the GCB/1 tool prompt yet. */
   protocolBootstrapped?: boolean;
   /** True when this checkpoint was synthesized purely from page DOM (no tool logs/modifiedFiles yet). */

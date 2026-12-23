@@ -78,9 +78,13 @@ import { deriveToolbarBadgeState } from '../src/sidepanel/feedback-model';
 import { HostMirroredCheckpointStore } from '../src/storage/host-mirror-store';
 import { IndexedDbCheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 import {
+  extractGcbSessionRefs,
+  forkCheckpointForBranchedConversation,
   isExternalNonWorkbenchCheckpoint,
+  mergeConversationCheckpoints,
   SessionThreadSummary,
 } from '../src/storage/history-sync';
+import { isCheckpointMatchingTabConversation } from '../src/workbench/timeline';
 import { INPAGE_WORKBENCH_LAYOUT_STORAGE_KEY } from '../src/inpage/workbench-host';
 import { resolveConversationWorkbenchMode } from '../src/storage/conversation-workbench-mode';
 import {
@@ -1205,6 +1209,133 @@ export default defineBackground({
       );
     }
 
+    /**
+     * Detects a conversation produced by the platform's native "branch / fork conversation" action
+     * (e.g. Gemini 「分支」): the page is not yet a known Workbench conversation, but its rendered turns
+     * carry GCB/1 identities of a known Workbench session. Adopts a forked checkpoint that inherits
+     * the source history and round numbering so the Workbench never restarts the branch at round 1.
+     */
+    const branchAdoptInFlight = new Map<number, Promise<TaskCheckpoint | null>>();
+
+    function tryAdoptBranchedConversation(
+      target: ModelTabRef,
+      opts: {
+        snapshot?: ConversationSnapshot | null;
+        accountKey?: string | null;
+        ignoreSuppression?: boolean;
+      } = {},
+    ): Promise<TaskCheckpoint | null> {
+      const pending = branchAdoptInFlight.get(target.tabId);
+      if (pending) return pending;
+      const run = adoptBranchedConversationOnce(target, opts).finally(() => {
+        if (branchAdoptInFlight.get(target.tabId) === run) {
+          branchAdoptInFlight.delete(target.tabId);
+        }
+      });
+      branchAdoptInFlight.set(target.tabId, run);
+      return run;
+    }
+
+    async function adoptBranchedConversationOnce(
+      target: ModelTabRef,
+      opts: {
+        snapshot?: ConversationSnapshot | null;
+        accountKey?: string | null;
+        ignoreSuppression?: boolean;
+      } = {},
+    ): Promise<TaskCheckpoint | null> {
+      if (workerAdaptersByTabId.has(target.tabId)) return null;
+      const slot = sessionManager.getOrCreateSlot(target.tabId, target.platform);
+      const cur = slot.runtime.getCheckpoint();
+      if (cur && (isActiveAgentState(cur.state) || cur.state === 'STOPPING')) return null;
+
+      let snap = opts.snapshot ?? null;
+      if (!snap) {
+        const snapResp = await sendTopFrameContentCmd<{
+          ok: boolean;
+          snapshot?: ConversationSnapshot;
+        }>(target.tabId, { channel: 'gcb:content-cmd', cmd: 'snapshot' }).catch(() => null);
+        snap = snapResp?.ok ? (snapResp.snapshot ?? null) : null;
+      }
+      if (!snap) return null;
+      const pageStarted =
+        snap.conversationKey !== 'conv:new' || snap.userTurnCount > 0 || snap.assistantTurnCount > 0;
+      if (!pageStarted) return null;
+      if (
+        !opts.ignoreSuppression &&
+        slot.suppressedAutoSyncKey === `${target.platform}::${snap.conversationKey}`
+      ) {
+        return null;
+      }
+      if (
+        cur &&
+        !isExternalNonWorkbenchCheckpoint(cur) &&
+        isCheckpointMatchingTabConversation(cur, {
+          tabId: target.tabId,
+          platform: target.platform,
+          conversationKey: snap.conversationKey,
+          documentId: snap.documentId,
+        })
+      ) {
+        return null;
+      }
+      // The branch point is the latest rendered turn: its GCB envelope (assistant block) or round
+      // footer (user wrapper) carries the source session identity and round. Cheap check first.
+      const refs = extractGcbSessionRefs([
+        ...(snap.gcbCodeBlocks ?? []),
+        snap.streamingGcbRaw,
+        snap.lastUserText,
+      ]);
+      if (refs.length === 0) return null;
+      if (
+        snap.conversationKey !== 'conv:new' &&
+        (await hasPersistedWorkbenchConversation(target.platform, snap.conversationKey))
+      ) {
+        return null;
+      }
+
+      for (const ref of refs) {
+        const seed = await store.loadCheckpoint(ref.session).catch(() => null);
+        if (!seed || isExternalNonWorkbenchCheckpoint(seed)) continue;
+        if ((seed.platform ?? 'gemini') !== target.platform) continue;
+        if (opts.accountKey && seed.accountKey && seed.accountKey !== opts.accountKey) continue;
+        const srcKey = seed.binding.conversationKey;
+        if (!srcKey || srcKey === 'conv:new' || srcKey === snap.conversationKey) continue;
+        const chain = await store
+          .loadCheckpointsForConversation(target.platform, srcKey)
+          .catch(() => [] as TaskCheckpoint[]);
+        const liveSrc = sessionManager.findSlotByConversation(target.platform, srcKey)?.runtime.getCheckpoint();
+        const pool = chain.filter((c) => !isExternalNonWorkbenchCheckpoint(c) && c.sessionId !== liveSrc?.sessionId);
+        if (liveSrc && !isExternalNonWorkbenchCheckpoint(liveSrc)) pool.push(liveSrc);
+        if (pool.length === 0) pool.push(seed);
+        const source = mergeConversationCheckpoints(pool)?.checkpoint ?? seed;
+        const fork = forkCheckpointForBranchedConversation(source, {
+          refs,
+          platform: target.platform,
+          tabId: target.tabId,
+          conversationKey: snap.conversationKey,
+          documentId: snap.documentId,
+          route: snap.route,
+          ...(opts.accountKey ? { accountKey: opts.accountKey } : {}),
+          assistantTurnCount: snap.assistantTurnCount,
+          assistantMessageKey: snap.assistantMessageKey,
+        });
+        const adopted = await slot.runtime.adoptForkedCheckpoint(fork);
+        if (!adopted) return null;
+        slot.suppressedAutoSyncKey = null;
+        if (
+          fork.binding.workspaceId &&
+          workspaces.some((w) => w.workspaceId === fork.binding.workspaceId)
+        ) {
+          slot.selectedWorkspaceId = fork.binding.workspaceId;
+          if (fork.projectId) slot.selectedProjectId = fork.projectId;
+        }
+        recentSessionsDirty = true;
+        return slot.runtime.getCheckpoint();
+      }
+      return null;
+    }
+
     async function syncTabConversationHistory(
       target: ModelTabRef | null | undefined,
       opts: {
@@ -1284,6 +1415,18 @@ export default defineBackground({
               snap.conversationKey,
               tabAccount?.accountKey,
             )));
+
+        // Native "branch conversation" of a Workbench thread: inherit the source history and rounds.
+        if (!isKnownWorkbenchConv) {
+          const forked = await tryAdoptBranchedConversation(resolved, {
+            snapshot: snap,
+            accountKey: tabAccount?.accountKey ?? null,
+            ignoreSuppression: opts.ignoreSuppression,
+          }).catch(() => null);
+          if (forked) {
+            return forked;
+          }
+        }
 
         // External (non-Workbench) conversation: never read/import its DOM transcript or save a checkpoint.
         // Only detach an idle previous Workbench checkpoint if this tab navigated away to an external chat.
@@ -2288,6 +2431,16 @@ export default defineBackground({
                   acctFilter,
                 );
               }
+              if (!persisted && !sessionManager.isTabRunning(tabId)) {
+                const senderRef: ModelTabRef = { tabId, platform: senderPlatform };
+                const forked = await tryAdoptBranchedConversation(senderRef, {
+                  accountKey: acctFilter ?? null,
+                }).catch(() => null);
+                if (forked) {
+                  persisted = true;
+                  void broadcastDashboardState();
+                }
+              }
               if (persisted) {
                 knownKeys.add(compositeKey);
               }
@@ -2484,6 +2637,7 @@ export default defineBackground({
           resolveSenderTargetTab,
           resolveControlSlot,
           hasPersistedWorkbenchConversation,
+          tryAdoptBranchedConversation,
           syncTabConversationHistory,
           refreshHostConnection,
           reloadSelectorOverrides: reloadSelectorOverridesFromHost,

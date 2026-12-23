@@ -1227,6 +1227,183 @@ export function reconcileCheckpointWithDomTranscript(
   return { checkpoint: cp, changed };
 }
 
+export interface GcbSessionRef {
+  session: string;
+  /** Highest GCB round referenced alongside this session in the scanned evidence (null when absent). */
+  round: number | null;
+}
+
+const GCB_SESSION_REF_RE = /(?:"session"\s*:\s*"|\bsession\s*=\s*")(s-[0-9a-z]{6,12}-[0-9a-z]{2,10})"/gi;
+const GCB_ROUND_REF_RE = /(?:"round"\s*:\s*|\bround\s*=\s*)(\d{1,6})\b/gi;
+
+/**
+ * Extracts GCB/1 session identities (`"session":"s-…"` JSON envelopes or `session="s-…"` round
+ * footers) from rendered page texts, paired with the highest round seen in the same text block.
+ * Sorted by round descending (latest evidence first).
+ */
+export function extractGcbSessionRefs(
+  texts: ReadonlyArray<string | null | undefined>,
+): GcbSessionRef[] {
+  const best = new Map<string, number | null>();
+  for (const text of texts) {
+    if (!text || !text.includes('s-')) continue;
+    const sessions = Array.from(text.matchAll(GCB_SESSION_REF_RE), (m) => m[1]!.toLowerCase());
+    if (sessions.length === 0) continue;
+    let maxRound: number | null = null;
+    for (const m of text.matchAll(GCB_ROUND_REF_RE)) {
+      const r = Number.parseInt(m[1]!, 10);
+      if (Number.isFinite(r) && r > 0 && (maxRound === null || r > maxRound)) maxRound = r;
+    }
+    for (const s of sessions) {
+      const prev = best.has(s) ? best.get(s)! : undefined;
+      if (prev === undefined) {
+        best.set(s, maxRound);
+      } else if (maxRound !== null && (prev === null || maxRound > prev)) {
+        best.set(s, maxRound);
+      }
+    }
+  }
+  return Array.from(best, ([session, round]) => ({ session, round })).sort(
+    (a, b) => (b.round ?? 0) - (a.round ?? 0),
+  );
+}
+
+export interface ForkBranchedConversationInput {
+  refs: readonly GcbSessionRef[];
+  platform: WebModelPlatform;
+  tabId: number;
+  conversationKey: string;
+  documentId: string;
+  route?: string;
+  accountKey?: string;
+  assistantTurnCount?: number;
+  assistantMessageKey?: string | null;
+  newSessionId?: string;
+  nowMs?: number;
+}
+
+function generateForkSessionId(nowMs: number): string {
+  return `s-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/**
+ * Builds a new Workbench checkpoint for a conversation created by the platform's native
+ * "branch / fork conversation" action. The branched chat already contains the source thread's
+ * history up to the branch point, so the fork inherits the source checkpoint's timeline, round
+ * numbering, workspace binding and modified files (truncated at the branch point) instead of
+ * restarting from round 1 with an empty history.
+ */
+export function forkCheckpointForBranchedConversation(
+  source: TaskCheckpoint,
+  input: ForkBranchedConversationInput,
+): TaskCheckpoint {
+  const nowMs = input.nowMs ?? Date.now();
+  const src = structuredClone(source);
+  const sourceIds = new Set<string>([src.sessionId, ...(src.mergedSessionIds ?? [])]);
+  const messages = (src.messages ?? []).map((m) => ({
+    ...m,
+    originSessionId: m.originSessionId ?? src.sessionId,
+    originRound: m.originRound ?? m.round,
+  }));
+
+  // Locate the display round of the branch point from the latest GCB identity rendered in the branch.
+  let cutoff = -1;
+  for (const ref of input.refs) {
+    if (ref.round === null || !sourceIds.has(ref.session)) continue;
+    for (const m of messages) {
+      if (m.originSessionId === ref.session && m.originRound === ref.round && m.round > cutoff) {
+        cutoff = m.round;
+      }
+    }
+  }
+  const maxDisplayRound = messages.reduce(
+    (acc, m) => (Number.isFinite(m.round) && m.round > acc ? m.round : acc),
+    0,
+  );
+  if (cutoff <= 0) {
+    cutoff = Math.max(maxDisplayRound, Number.isFinite(src.round) ? src.round : 0, 1);
+  }
+
+  const keptMessages = messages.filter((m) => !Number.isFinite(m.round) || m.round <= cutoff);
+  const keptLogs = (src.logs ?? []).filter((l) => !Number.isFinite(l.round) || l.round <= cutoff);
+  const sessionId = input.newSessionId ?? generateForkSessionId(nowMs);
+  const shortKey = src.binding.conversationKey.replace(/^conv:/, '').slice(0, 8);
+
+  const fork: TaskCheckpoint = {
+    ...src,
+    sessionId,
+    ...(input.accountKey || src.accountKey
+      ? { accountKey: input.accountKey || src.accountKey }
+      : {}),
+    platform: input.platform,
+    binding: {
+      tabId: input.tabId,
+      documentId: input.documentId,
+      conversationKey: input.conversationKey,
+      ...(input.route ? { route: input.route } : {}),
+      workspaceId: src.binding.workspaceId,
+    },
+    state: 'COMPLETED',
+    round: cutoff,
+    requestId: `r${cutoff}`,
+    pendingOutboundText: null,
+    pendingNextRequestId: null,
+    pendingNextRound: null,
+    sendingOutbound: false,
+    pendingApproval: null,
+    approvalQueueCount: 0,
+    pendingFileLock: null,
+    activeJobId: null,
+    operations: [],
+    currentActivity: `已从原会话 (${shortKey}) 分支继承 ${keptMessages.length} 条历史（截至第 ${cutoff} 轮），可直接继续对话`,
+    phaseStartedAtMs: nowMs,
+    recentSummary: `分支自原会话 ${shortKey} 第 ${cutoff} 轮`,
+    pauseReason: null,
+    routeMismatchPaused: false,
+    driftPaused: false,
+    refusalPaused: false,
+    consecutiveCapabilityRefusals: 0,
+    platformBlockedPaused: false,
+    platformBlockKind: null,
+    timeoutPaused: false,
+    aiTimeoutRetryCount: 0,
+    aiTimeoutNextRetryAtMs: null,
+    lastSubmittedOutboundText: null,
+    aiQuestion: null,
+    finalSummary: null,
+    logs: keptLogs.slice(-500),
+    messages: keptMessages,
+    subagents: (src.subagents ?? []).filter(
+      (s) => s.status !== 'running' && s.status !== 'queued' && s.status !== 'waiting_approval',
+    ),
+    backgroundJobs: (src.backgroundJobs ?? []).filter((j) => j.status !== 'running'),
+    streamingText: null,
+    streamingThought: null,
+    streamingInFence: false,
+    streamingPreview: null,
+    nativeConfirmationPending: null,
+    steeringQueue: [],
+    followUpQueue: [],
+    waitBaselineCount: input.assistantTurnCount ?? src.waitBaselineCount ?? 0,
+    waitBaselineKey: input.assistantMessageKey ?? null,
+    lastProcessedTurnSignature: null,
+    protocolBootstrapped: true,
+    forkedFromSessionId: src.sessionId,
+    forkedFromConversationKey: src.binding.conversationKey,
+    startedAtMs: resolveCheckpointStartedAtMs(src) || nowMs,
+    updatedAtMs: nowMs,
+  };
+  delete fork.mergedSessionIds;
+  delete fork.domSynthesized;
+  delete fork.dockCallerAgent;
+  delete fork.dockWorkspaceRoot;
+  delete fork.dockTaskId;
+  delete fork.dockConvId;
+  delete fork.title;
+  delete fork.workerPoolStatus;
+  return fork;
+}
+
 /**
  * Produces compact sidebar thread summaries grouped uniquely by `(platform, conversationKey)`
  * sorted most-recently-updated first.

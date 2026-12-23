@@ -2221,6 +2221,55 @@ export class AgentRuntime {
     return { checkpoint: this.current!, method: 'native-edit' };
   }
 
+  /**
+   * Adopts a checkpoint forked from a native "branch conversation" action (the branched page already
+   * holds the source history), so the Workbench keeps the inherited timeline and round numbering
+   * instead of restarting at round 1. Refuses while this runtime still owns live work.
+   */
+  async adoptForkedCheckpoint(fork: TaskCheckpoint): Promise<boolean> {
+    if (this.subagentContext) return false;
+    const cur = this.current;
+    if (cur && (isActiveAgentState(cur.state) || cur.state === 'STOPPING')) return false;
+    if (cur?.pendingApproval || this.approvalResolver) return false;
+    if (this.jobReactor.hasRunningJobs()) return false;
+    if ((cur?.subagents ?? []).some((s) => s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval')) {
+      return false;
+    }
+
+    this.clearAiTimer();
+    this.jobReactor.reset();
+    this.pendingSteerImages = [];
+    this.streamRetryTracker.reset();
+    this.awaitingInitialRouteUpgrade = false;
+    this.pollCandidateSig = null;
+    this.pauseRequested = false;
+    this.pausedByRouteSwitch = false;
+    this.pausedByUser = false;
+    this.stoppedByUser = false;
+    this.pausedByUiDisconnect = false;
+    this.lastCompletedTurnMissedEnvelope = false;
+    this.activeToolBatch = false;
+    this.pendingFileLockBatch = null;
+    this.activeSubagentWait = false;
+    this.activeJobWait = false;
+    this.stopRequested = false;
+    this.boundFolderSessions.clear();
+    this.activeJobTarget = null;
+    this.consecutivePollErrors = 0;
+    this.unsentDraftPollHits = 0;
+    this.ignoredPreEditSignatures.clear();
+    this.needsHostRebind = true;
+
+    this.normalizeCheckpointRoundLimit(fork, fork.round);
+    this.current = fork;
+    this.appendLog(
+      'info',
+      `检测到原生分支会话：已继承原会话 ${fork.forkedFromConversationKey ?? ''} 的历史（截至第 ${fork.round} 轮），后续从第 ${fork.round + 1} 轮继续`,
+    );
+    await this.persistAndEmit();
+    return true;
+  }
+
   async resetSession(): Promise<void> {
     if (this.current && this.current.state !== 'COMPLETED' && this.current.state !== 'IDLE') {
       await this.stop();

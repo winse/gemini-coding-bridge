@@ -238,6 +238,30 @@ export async function handleTaskLifecycleUiAction(
                     waitForEmail: false,
                   });
                 }
+                // Native "branch conversation" of a Workbench thread (possibly still on an un-keyed
+                // new-chat route): inherit the source history/rounds instead of restarting at R1.
+                if (!isSuppressedConv && !alreadySyncedConv && preSnap && env.tryAdoptBranchedConversation) {
+                  const latestCp = slot.runtime.getCheckpoint();
+                  const nowMatches = Boolean(
+                    latestCp &&
+                      !isExternalNonWorkbenchCheckpoint(latestCp) &&
+                      isCheckpointMatchingTabConversation(latestCp, {
+                        platform: targetPlatform,
+                        conversationKey: convKey,
+                        tabId: targetTabId,
+                        documentId: preSnap.documentId,
+                      }),
+                  );
+                  if (!nowMatches) {
+                    const startAcct = await resolveTabAccount(targetTabId).catch(() => null);
+                    await env
+                      .tryAdoptBranchedConversation(target, {
+                        snapshot: preSnap,
+                        accountKey: startAcct?.accountKey ?? null,
+                      })
+                      .catch(() => null);
+                  }
+                }
 
                 const fallbackWsId = sessionManager.getEffectiveWorkspaceId(
                   targetTabId,
