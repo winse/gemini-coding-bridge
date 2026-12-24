@@ -1,6 +1,6 @@
 {
   "name": "gemini-coding-bridge-extension",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "private": true,
   "type": "module",
   "description": "Minimalist Chrome MV3 extension bridging Gemini Web & Google AI Studio with local Rust Coding Host",
