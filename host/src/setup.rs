@@ -2108,13 +2108,255 @@ fn build_isolated_chrome_launcher(
     }
 }
 
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowStudioLinkReport {
+    pub ok: bool,
+    pub downloads_flow_path: String,
+    pub drive_flow_path: Option<String>,
+    pub exists: bool,
+    pub is_link_or_junction: bool,
+    pub points_to_drive_target: bool,
+    pub created: bool,
+    pub authorized_in_gcb: bool,
+    pub recommended_command: String,
+    pub note: String,
+}
+
+fn resolve_user_downloads_dir(home_override: Option<&Path>) -> PathBuf {
+    if let Some(h) = home_override {
+        return h.join("Downloads");
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return PathBuf::from(profile).join("Downloads");
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join("Downloads");
+        }
+    }
+    std::env::temp_dir().join("Downloads")
+}
+
+fn is_symlink_or_junction(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspects whether `Downloads/FlowStudio` is linked (via Windows `mklink /J` junction or POSIX symlink)
+/// to the target Google Drive `FlowStudio` directory for zero-copy media delivery.
+pub fn inspect_flow_studio_link(
+    downloads_flow_dir: Option<&Path>,
+    drive_flow_dir: Option<&Path>,
+    home_override: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> FlowStudioLinkReport {
+    let dl_flow = downloads_flow_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_user_downloads_dir(home_override).join("FlowStudio"));
+    let exists = dl_flow.exists() || fs::symlink_metadata(&dl_flow).is_ok();
+    let is_link = is_symlink_or_junction(&dl_flow);
+
+    let points_to_target = match (exists, drive_flow_dir) {
+        (true, Some(target)) if target.exists() => same_filesystem_path(&dl_flow, target),
+        (true, None) => is_link,
+        _ => false,
+    };
+
+    let authorized = data_dir
+        .and_then(|d| WorkspaceRegistry::load(d).ok())
+        .map(|reg| {
+            reg.list_active().iter().any(|s| {
+                reg.get_authorized(&s.workspace_id)
+                    .ok()
+                    .map(|full| {
+                        same_filesystem_path(&full.root_path, &dl_flow)
+                            || drive_flow_dir
+                                .map(|t| same_filesystem_path(&full.root_path, t))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+
+    let sample_drive = drive_flow_dir
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                r"G:\我的云端硬盘\FlowStudio".to_string()
+            } else {
+                "~/Google Drive/My Drive/FlowStudio".to_string()
+            }
+        });
+
+    let recommended_command = if cfg!(windows) {
+        format!(
+            r#"mklink /J "{}" "{}""#,
+            dl_flow.to_string_lossy(),
+            sample_drive
+        )
+    } else {
+        format!(
+            r#"ln -s "{}" "{}""#,
+            sample_drive,
+            dl_flow.to_string_lossy()
+        )
+    };
+
+    let ok = exists && is_link && (drive_flow_dir.is_none() || points_to_target);
+    let note = if ok {
+        "Downloads/FlowStudio directory link is active and ready for zero-copy Google Drive sync.".to_string()
+    } else if exists && !is_link {
+        "Downloads/FlowStudio exists as a regular directory (not a Google Drive junction/symlink). Move existing files to Drive first if you want zero-copy cloud sync.".to_string()
+    } else {
+        "Downloads/FlowStudio link is not configured yet; run `gcb-setup init-flow-studio --drive-dir <path>` or the recommended command.".to_string()
+    };
+
+    FlowStudioLinkReport {
+        ok,
+        downloads_flow_path: dl_flow.to_string_lossy().into_owned(),
+        drive_flow_path: drive_flow_dir.map(|p| p.to_string_lossy().into_owned()),
+        exists,
+        is_link_or_junction: is_link,
+        points_to_drive_target: points_to_target,
+        created: false,
+        authorized_in_gcb: authorized,
+        recommended_command,
+        note,
+    }
+}
+
+/// Creates the Google Drive `FlowStudio/_assets` directory, links `Downloads/FlowStudio` -> `Drive/FlowStudio`
+/// (`mklink /J` on Windows without requiring admin elevation; `symlink` on Unix/macOS), and optionally authorizes it in GCB.
+pub fn setup_flow_studio_link(
+    downloads_flow_dir: Option<&Path>,
+    drive_flow_dir: &Path,
+    home_override: Option<&Path>,
+    data_dir: Option<&Path>,
+    dry_run: bool,
+) -> HostResult<FlowStudioLinkReport> {
+    let dl_flow = downloads_flow_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_user_downloads_dir(home_override).join("FlowStudio"));
+
+    if dry_run {
+        return Ok(inspect_flow_studio_link(
+            Some(&dl_flow),
+            Some(drive_flow_dir),
+            home_override,
+            data_dir,
+        ));
+    }
+
+    fs::create_dir_all(drive_flow_dir.join("_assets")).map_err(|e| {
+        HostError::unknown_outcome(format!(
+            "Failed creating Google Drive FlowStudio directory '{}': {e}",
+            drive_flow_dir.display()
+        ))
+    })?;
+
+    if let Some(dl_parent) = dl_flow.parent() {
+        fs::create_dir_all(dl_parent).map_err(|e| {
+            HostError::unknown_outcome(format!(
+                "Failed creating Downloads parent directory '{}': {e}",
+                dl_parent.display()
+            ))
+        })?;
+    }
+
+    let mut created = false;
+    let already_exists = dl_flow.exists() || fs::symlink_metadata(&dl_flow).is_ok();
+    if already_exists {
+        if !same_filesystem_path(&dl_flow, drive_flow_dir) {
+            return Err(HostError::patch_conflict(format!(
+                "Downloads path '{}' already exists and does not point to '{}'",
+                dl_flow.display(),
+                drive_flow_dir.display()
+            )));
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &dl_flow.to_string_lossy(),
+                    &drive_flow_dir.to_string_lossy(),
+                ])
+                .status()
+                .map_err(|e| {
+                    HostError::unknown_outcome(format!("Failed invoking cmd mklink /J: {e}"))
+                })?;
+            if !status.success() {
+                return Err(HostError::unknown_outcome(format!(
+                    "mklink /J failed linking '{}' -> '{}'",
+                    dl_flow.display(),
+                    drive_flow_dir.display()
+                )));
+            }
+            created = true;
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(drive_flow_dir, &dl_flow).map_err(|e| {
+                HostError::unknown_outcome(format!(
+                    "Failed creating symlink '{}' -> '{}': {e}",
+                    dl_flow.display(),
+                    drive_flow_dir.display()
+                ))
+            })?;
+            created = true;
+        }
+    }
+
+    if let Some(d_dir) = data_dir {
+        let _ = run_authorize_dir(d_dir, drive_flow_dir, true);
+    }
+
+    let mut report = inspect_flow_studio_link(
+        Some(&dl_flow),
+        Some(drive_flow_dir),
+        home_override,
+        data_dir,
+    );
+    report.created = created;
+    Ok(report)
+}
+
 /// Shared CLI dispatcher for setup subcommands (`install-agent`, `resolve-workspace`,
 /// `authorize-dir`, `doctor-agent`, `init-profile`), callable from both `gcb-setup` and `gcb-host`.
 pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let sub = args.get(1)?.as_str();
     if !matches!(
         sub,
-        "install-agent" | "resolve-workspace" | "authorize-dir" | "doctor-agent" | "init-profile"
+        "install-agent"
+            | "resolve-workspace"
+            | "authorize-dir"
+            | "doctor-agent"
+            | "init-profile"
+            | "init-flow-studio"
     ) {
         return None;
     }
@@ -2131,6 +2373,9 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let mut allow_subdirs = false;
     let mut dir_arg: Option<String> = None;
     let mut profile_dir: Option<PathBuf> = None;
+    let mut drive_dir: Option<PathBuf> = None;
+    let mut downloads_dir: Option<PathBuf> = None;
+    let mut check_only = false;
     let mut start_url: Option<String> = None;
     let mut bind_agent_target: Option<String> = None;
     let mut desktop_shortcut = false;
@@ -2163,6 +2408,18 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
             "--dir" if i + 1 < args.len() => {
                 dir_arg = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--drive-dir" if i + 1 < args.len() => {
+                drive_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--downloads-dir" if i + 1 < args.len() => {
+                downloads_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--check" => {
+                check_only = true;
+                i += 1;
             }
             "--profile-dir" if i + 1 < args.len() => {
                 profile_dir = Some(PathBuf::from(&args[i + 1]));
@@ -2334,6 +2591,43 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                 create_desktop_shortcut: desktop_shortcut,
                 dry_run,
             }) {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    Some(1)
+                }
+            }
+        }
+        "init-flow-studio" => {
+            let resolved_drive = drive_dir
+                .or_else(|| dir_arg.map(PathBuf::from))
+                .or_else(|| positional.into_iter().next().map(PathBuf::from));
+            if check_only || resolved_drive.is_none() {
+                let report = inspect_flow_studio_link(
+                    downloads_dir.as_deref(),
+                    resolved_drive.as_deref(),
+                    home_dir.as_deref(),
+                    Some(&data_dir),
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                return Some(if report.ok { 0 } else { 2 });
+            }
+            match setup_flow_studio_link(
+                downloads_dir.as_deref(),
+                resolved_drive.as_deref().unwrap(),
+                home_dir.as_deref(),
+                Some(&data_dir),
+                dry_run,
+            ) {
                 Ok(report) => {
                     println!(
                         "{}",
