@@ -175,7 +175,7 @@ export function renderLeftSidebarPane(
     typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
       ? chrome.runtime.getManifest()?.version
       : undefined;
-  const appVersionLabel = `v${state?.hostInfo?.hostVersion ?? manifestVersion ?? '0.3.6'}`;
+  const appVersionLabel = `v${state?.hostInfo?.hostVersion ?? manifestVersion ?? '0.3.7'}`;
   const brandBar = el('div', 'wb-brand-bar');
   brandBar.append(
     el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
