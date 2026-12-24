@@ -107,6 +107,8 @@ import {
   serializeExplicitProjects,
 } from '../src/storage/projects';
 import { NativeSidebarConversation } from '../src/workbench/sidebar-model';
+import { COMPILE_ENABLE_FLOW } from '../src/platform/build-config';
+import { FlowBackgroundCoordinator } from '../src/background/flow-coordinator';
 import { DockDispatcher } from '../src/subagent/dock-dispatcher';
 import { SubagentOrchestrator } from '../src/subagent/orchestrator';
 import { DEFAULT_WORKER_CONCURRENCY } from '../src/subagent/roles';
@@ -520,6 +522,16 @@ export default defineBackground({
         void broadcastDashboardState();
       },
     });
+
+    const flowCoordinator = COMPILE_ENABLE_FLOW
+      ? new FlowBackgroundCoordinator({
+          host: hostClient,
+          onBatchStatusChanged: () => {
+            void broadcastDashboardState();
+          },
+        })
+      : null;
+    flowCoordinator?.start();
 
     void loadPreferences().then((prefs) => {
       const effectivePoolConcurrency = Math.max(
@@ -2125,6 +2137,9 @@ export default defineBackground({
         activeTasks,
         recentSessions,
         ...(sidebarConversations ? { sidebarConversations } : {}),
+        ...(COMPILE_ENABLE_FLOW && flowCoordinator
+          ? { flowBatchStatus: flowCoordinator.getBatchStatusSnapshot() }
+          : {}),
       };
     }
 
@@ -2337,6 +2352,16 @@ export default defineBackground({
           }
         }
         return false;
+      }
+
+      if (COMPILE_ENABLE_FLOW && flowCoordinator) {
+        if (
+          channel === 'gcb:flow-event' ||
+          channel === 'gcb:flow-fetch-loopback' ||
+          channel === 'gcb:flow-direct-download'
+        ) {
+          return flowCoordinator.handleRuntimeMessage(raw, sender, sendResponse);
+        }
       }
 
       if (channel === 'gcb:workbench-mode-changed') {
@@ -2684,6 +2709,23 @@ export default defineBackground({
         void (async () => {
           try {
             await recoveryReady;
+            if (COMPILE_ENABLE_FLOW && flowCoordinator) {
+              if (msg.action === 'pauseFlowBatch') {
+                await hostClient.pauseFlowBatch({ projectId: msg.projectId });
+                sendResponse({ ok: true, state: await stateFor() });
+                return;
+              }
+              if (msg.action === 'resumeFlowBatch') {
+                await hostClient.resumeFlowBatch({ projectId: msg.projectId });
+                sendResponse({ ok: true, state: await stateFor() });
+                return;
+              }
+              if (msg.action === 'focusFlowTab') {
+                await flowCoordinator.focusManagedFlowTab();
+                sendResponse({ ok: true, state: await stateFor() });
+                return;
+              }
+            }
             if (await handleWorkspaceAndSystemUiAction(actionEnv, invocation)) return;
             if (await handleTaskLifecycleUiAction(actionEnv, invocation)) return;
             await handleConversationControlUiAction(actionEnv, invocation);
