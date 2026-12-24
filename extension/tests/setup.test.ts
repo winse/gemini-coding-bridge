@@ -941,4 +941,78 @@ describe('SidePanel Settings Management Panel (Migrated Metadata)', () => {
 
     root.remove();
   });
+
+  it('surfaces version mismatch hint in SidePanel and Setup when extension manifest version differs from hostVersion', async () => {
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        getManifest: () => ({ version: '0.3.8' }),
+      },
+    };
+    try {
+      const staleHostState = makeDashboardState({
+        hostConnected: true,
+        hostInfo: {
+          hostName: 'com.geminicoding.bridge',
+          hostVersion: '0.3.4',
+          protocolVersion: 1,
+          os: 'windows',
+          arch: 'x86_64',
+          maxFrameBytes: 768 * 1024,
+          privilegeNotice: '以当前用户权限运行',
+          capabilities: [],
+        },
+      });
+
+      const spRoot = document.createElement('div');
+      document.body.appendChild(spRoot);
+      const spApp = mountSidePanelApp(spRoot, {
+        extensionId: VALID_EXT_ID,
+        openSetupPage: vi.fn(async () => undefined),
+        checkConnection: vi.fn(async () => undefined),
+        pickWorkspace: vi.fn(async () => undefined),
+        selectWorkspace: vi.fn(async () => undefined),
+        revokeWorkspace: vi.fn(async () => undefined),
+        updatePreferences: vi.fn(async () => undefined),
+        startTask: vi.fn(async () => undefined),
+        confirmSend: vi.fn(async () => undefined),
+        sendProtocolReminder: vi.fn(async () => undefined),
+        decideApproval: vi.fn(async () => undefined),
+        pause: vi.fn(async () => undefined),
+        resume: vi.fn(async () => undefined),
+        stop: vi.fn(async () => undefined),
+        exportLogs: vi.fn(async () => '[]'),
+        clearLogs: vi.fn(async () => undefined),
+      });
+      spApp.updateState(staleHostState);
+      spRoot.querySelector<HTMLButtonElement>('[data-testid="btn-settings"]')!.click();
+      const spMetaText = spRoot.querySelector('[data-testid="settings-host-meta"]')!.textContent ?? '';
+      expect(spMetaText).toContain('v0.3.4');
+      expect(spMetaText).toContain('版本不一致');
+      expect(spMetaText).toContain('扩展 v0.3.8');
+      spRoot.remove();
+
+      const setupRoot = document.createElement('div');
+      document.body.appendChild(setupRoot);
+      const setupApp = mountSetupPageApp(setupRoot, {
+        detectedExtensionId: VALID_EXT_ID,
+        checkConnection: vi.fn(async () => staleHostState),
+        pickWorkspace: vi.fn(async () => staleHostState),
+        savePreferences: vi.fn(async () => staleHostState),
+        openGeminiWeb: vi.fn(async () => undefined),
+      });
+      setupApp.updateDashboard(staleHostState);
+      const verifyText = setupRoot.querySelector('[data-testid="verify-status-box"]')!.textContent ?? '';
+      expect(verifyText).toContain('v0.3.4');
+      expect(verifyText).toContain('版本不一致');
+      expect(verifyText).toContain('当前扩展为 v0.3.8');
+      setupRoot.remove();
+    } finally {
+      if (prevChrome === undefined) {
+        delete (globalThis as { chrome?: unknown }).chrome;
+      } else {
+        (globalThis as { chrome?: unknown }).chrome = prevChrome;
+      }
+    }
+  });
 });

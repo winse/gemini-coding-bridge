@@ -287,6 +287,55 @@ describe('V9 @mention parser, /slash commands, multi-format attachments, and Wor
     brandBar.appendChild(rebuiltMarker);
     await new Promise((r) => setTimeout(r, 10));
     expect(brandPill.textContent).toMatch(/^v\d+\.\d+\.\d+/);
+    // When extension manifest version is available, brand badge must reflect manifest version
+    // rather than being downgraded by an older running hostVersion.
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        getManifest: () => ({ version: '0.3.8' }),
+      },
+    };
+    try {
+      caps.updateState({
+        hostConnected: true,
+        hostError: null,
+        hostInfo: {
+          hostName: 'com.geminicoding.bridge',
+          hostVersion: '0.3.4',
+          protocolVersion: 1,
+          os: 'windows',
+          arch: 'x86_64',
+          maxFrameBytes: 768 * 1024,
+          privilegeNotice: 'local',
+          capabilities: [],
+        },
+        workspaces: [],
+        preferences: {
+          mode: 'edit',
+          approvalPolicy: 'smart',
+          agentAllowedCommands: [],
+          followUpBehavior: 'queue',
+          autoSend: true,
+          selectedWorkspaceId: null,
+        },
+        activeTabGemini: {
+          tabId: 1,
+          platform: 'gemini',
+          conversationKey: 'conv:1',
+          documentId: 'doc-1',
+          generating: false,
+          hasDraft: false,
+        },
+        checkpoint: null,
+      });
+      expect(brandPill.textContent).toBe('v0.3.8');
+    } finally {
+      if (prevChrome === undefined) {
+        delete (globalThis as { chrome?: unknown }).chrome;
+      } else {
+        (globalThis as { chrome?: unknown }).chrome = prevChrome;
+      }
+    }
     caps.updateState({
       hostConnected: true,
       hostError: null,

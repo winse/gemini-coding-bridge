@@ -329,7 +329,14 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
         `gcb-host-meta ${state.hostConnected ? 'connected' : 'disconnected'}`,
       );
       hostMeta.dataset.testid = 'settings-host-meta';
+      const extVersion =
+        typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+          ? chrome.runtime.getManifest()?.version
+          : undefined;
       if (state.hostConnected && state.hostInfo) {
+        const versionMismatch = Boolean(
+          extVersion && state.hostInfo.hostVersion && extVersion !== state.hostInfo.hostVersion,
+        );
         hostMeta.append(
           el(
             'div',
@@ -339,7 +346,9 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
           el(
             'div',
             'gcb-muted',
-            '状态正常 · 仅限本机直连，不对外开放端口',
+            versionMismatch
+              ? `版本不一致（扩展 v${extVersion} / 本地助手 v${state.hostInfo.hostVersion}）· 请同步新版 gcb-host 后点击「检测连接」`
+              : '状态正常 · 仅限本机直连，不对外开放端口',
           ),
         );
       } else {

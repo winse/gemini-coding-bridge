@@ -1,0 +1,365 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+const EXT_DIR = path.join(REPO_ROOT, 'extension');
+const HOST_DIR = path.join(REPO_ROOT, 'host');
+const HOST_RELEASE_DIR = path.join(HOST_DIR, 'target', 'release');
+const HOST_RELEASE_DEPS_DIR = path.join(HOST_RELEASE_DIR, 'deps');
+const IS_WIN = process.platform === 'win32';
+const EXE_SUFFIX = IS_WIN ? '.exe' : '';
+
+function printUsage() {
+  console.log(`
+Usage:
+  node scripts/build-all.mjs [options]
+
+Options:
+  --check            Verify source versions, built extension manifest, and built/installed host binaries match (no build)
+  --flavor <name>    Extension build flavor: google (default) | chatgpt | all
+  --host-only        Skip extension build; only build & sync Rust host binaries and verify
+  --ext-only         Skip Rust host build; only build extension and verify manifest
+  --no-sync-local    Do not copy built host binaries to %LOCALAPPDATA%\\GeminiCodingBridge on Windows
+  -h, --help         Show this help
+`.trim());
+}
+
+function formatStamp() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return [
+    now.getFullYear(),
+    pad(now.getMonth() + 1),
+    pad(now.getDate()),
+    pad(now.getHours()),
+    pad(now.getMinutes()),
+    pad(now.getSeconds()),
+  ].join('');
+}
+
+function runChecked(cmd, args, opts = {}) {
+  const res = spawnSync(cmd, args, {
+    stdio: 'inherit',
+    shell: opts.shell ?? false,
+    cwd: opts.cwd ?? REPO_ROOT,
+    env: opts.env ?? process.env,
+  });
+  if (res.error) {
+    throw new Error(`Failed executing "${cmd} ${args.join(' ')}": ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(' ')}`);
+  }
+}
+
+function readExpectedVersion() {
+  const cargoToml = fs.readFileSync(path.join(HOST_DIR, 'Cargo.toml'), 'utf8');
+  const m = cargoToml.match(/\[package\]\r?\nname = "gcb-host"\r?\nversion = "([^"]+)"/);
+  if (!m?.[1]) {
+    throw new Error('Could not parse version from host/Cargo.toml');
+  }
+  return m[1];
+}
+
+function isFileLockedWindows(filePath) {
+  if (!IS_WIN || !fs.existsSync(filePath)) return false;
+  try {
+    const fd = fs.openSync(filePath, 'r+');
+    fs.closeSync(fd);
+    return false;
+  } catch (err) {
+    return err?.code === 'EBUSY' || err?.code === 'EPERM' || err?.code === 'EACCES';
+  }
+}
+
+function cleanupUnlockedOldBinaries(dir, prefix) {
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.startsWith(`${prefix}.old`) || (IS_WIN && !name.endsWith('.exe'))) continue;
+    try {
+      fs.unlinkSync(path.join(dir, name));
+    } catch {
+      // Still held open by a running process; leave it for a later build.
+    }
+  }
+}
+
+function parkLockedFile(filePath, baseName) {
+  if (!IS_WIN || !fs.existsSync(filePath)) return null;
+  const dir = path.dirname(filePath);
+  cleanupUnlockedOldBinaries(dir, baseName);
+  if (!isFileLockedWindows(filePath)) return null;
+  const ext = path.extname(filePath);
+  const stem = path.basename(filePath, ext);
+  const parked = path.join(dir, `${stem}.old-${formatStamp()}-${process.pid}${ext}`);
+  fs.renameSync(filePath, parked);
+  return parked;
+}
+
+function parkLockedHostReleaseArtifacts() {
+  if (!IS_WIN) return;
+  for (const binName of ['gcb-host', 'gcb-setup']) {
+    const exePath = path.join(HOST_RELEASE_DIR, `${binName}${EXE_SUFFIX}`);
+    const parked = parkLockedFile(exePath, binName);
+    if (parked) {
+      console.log(`[build-all] Parked running ${binName}.exe -> ${path.basename(parked)}`);
+    }
+  }
+  if (fs.existsSync(HOST_RELEASE_DEPS_DIR)) {
+    for (const entry of fs.readdirSync(HOST_RELEASE_DEPS_DIR)) {
+      if (!/^(gcb_host|gcb_setup)-[0-9a-f]+\.exe$/i.test(entry)) continue;
+      const full = path.join(HOST_RELEASE_DEPS_DIR, entry);
+      const stem = path.basename(entry, '.exe');
+      const parked = parkLockedFile(full, stem);
+      if (parked) {
+        console.log(`[build-all] Parked locked dep binary ${entry} -> ${path.basename(parked)}`);
+      }
+    }
+  }
+}
+
+function copyExecutableSafely(srcPath, destPath, baseName) {
+  const destDir = path.dirname(destPath);
+  fs.mkdirSync(destDir, { recursive: true });
+  cleanupUnlockedOldBinaries(destDir, baseName);
+  const tmpPath = `${destPath}.tmp-${process.pid}`;
+  fs.copyFileSync(srcPath, tmpPath);
+  try {
+    if (fs.existsSync(destPath)) {
+      if (isFileLockedWindows(destPath)) {
+        const parked = parkLockedFile(destPath, baseName);
+        if (parked) {
+          console.log(`[build-all] Parked running ${destPath} -> ${path.basename(parked)}`);
+        }
+      } else {
+        fs.unlinkSync(destPath);
+      }
+    }
+    fs.renameSync(tmpPath, destPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+}
+
+function queryBinaryVersion(exePath, expectedBinName) {
+  if (!fs.existsSync(exePath)) {
+    return { ok: false, version: null, reason: 'missing' };
+  }
+  const res = spawnSync(exePath, ['--version'], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  if (res.error) {
+    return { ok: false, version: null, reason: res.error.message };
+  }
+  if (res.status !== 0) {
+    return { ok: false, version: null, reason: `exit ${res.status}: ${(res.stderr || '').trim()}` };
+  }
+  const out = (res.stdout || '').trim();
+  const re = new RegExp(`^${expectedBinName}\\s+([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$`);
+  const m = out.match(re);
+  if (!m) {
+    return { ok: false, version: null, reason: `unexpected output "${out}"` };
+  }
+  return { ok: true, version: m[1], reason: null };
+}
+
+function resolveDefaultLocalAppDataDir() {
+  if (!IS_WIN) return null;
+  const localAppData = process.env.LOCALAPPDATA;
+  if (!localAppData) return null;
+  return path.join(localAppData, 'GeminiCodingBridge');
+}
+
+function readRegisteredManifestHostPath() {
+  const defaultDir = resolveDefaultLocalAppDataDir();
+  if (!defaultDir) return null;
+  const manifestPath = path.join(defaultDir, 'com.geminicoding.bridge.json');
+  if (!fs.existsSync(manifestPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    return typeof parsed.path === 'string' && parsed.path.trim() ? parsed.path.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function samePath(a, b) {
+  const na = path.resolve(a);
+  const nb = path.resolve(b);
+  return IS_WIN ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+function verifyBuiltArtifacts(expectedVersion, { checkExt = true, checkHost = true } = {}) {
+  const failures = [];
+  console.log(`\n[build-all] Verifying built artifacts against v${expectedVersion}:`);
+
+  if (checkExt) {
+    const manifestPath = path.join(EXT_DIR, '.output', 'chrome-mv3', 'manifest.json');
+    if (!fs.existsSync(manifestPath)) {
+      console.log(`DIFF extension/.output/chrome-mv3/manifest.json: <missing>`);
+      failures.push(`Missing built extension manifest: ${manifestPath}`);
+    } else {
+      const manifestVer = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).version;
+      const ok = manifestVer === expectedVersion;
+      console.log(`${ok ? 'OK  ' : 'DIFF'} extension/.output/chrome-mv3/manifest.json: ${manifestVer}`);
+      if (!ok) {
+        failures.push(`Built extension manifest version ${manifestVer} != ${expectedVersion}`);
+      }
+    }
+  }
+
+  if (checkHost) {
+    const releaseHost = path.join(HOST_RELEASE_DIR, `gcb-host${EXE_SUFFIX}`);
+    const releaseSetup = path.join(HOST_RELEASE_DIR, `gcb-setup${EXE_SUFFIX}`);
+
+    for (const [label, exePath, binName] of [
+      [`host/target/release/gcb-host${EXE_SUFFIX}`, releaseHost, 'gcb-host'],
+      [`host/target/release/gcb-setup${EXE_SUFFIX}`, releaseSetup, 'gcb-setup'],
+    ]) {
+      const probe = queryBinaryVersion(exePath, binName);
+      const ok = probe.ok && probe.version === expectedVersion;
+      console.log(
+        `${ok ? 'OK  ' : 'DIFF'} ${label}: ${probe.version ?? `<${probe.reason}>`}`,
+      );
+      if (!ok) {
+        failures.push(`${label} reports ${probe.version ?? probe.reason}, expected ${expectedVersion}`);
+      }
+    }
+
+    const defaultLocalDir = resolveDefaultLocalAppDataDir();
+    if (defaultLocalDir && fs.existsSync(path.join(defaultLocalDir, 'gcb-host.exe'))) {
+      const localHost = path.join(defaultLocalDir, 'gcb-host.exe');
+      const probe = queryBinaryVersion(localHost, 'gcb-host');
+      const ok = probe.ok && probe.version === expectedVersion;
+      console.log(`${ok ? 'OK  ' : 'DIFF'} ${localHost}: ${probe.version ?? `<${probe.reason}>`}`);
+      if (!ok) {
+        failures.push(`Local AppData gcb-host.exe reports ${probe.version ?? probe.reason}, expected ${expectedVersion}`);
+      }
+    }
+
+    const registeredHost = readRegisteredManifestHostPath();
+    if (registeredHost) {
+      const alreadyChecked =
+        samePath(registeredHost, releaseHost) ||
+        (defaultLocalDir && samePath(registeredHost, path.join(defaultLocalDir, 'gcb-host.exe')));
+      if (!alreadyChecked) {
+        const probe = queryBinaryVersion(registeredHost, 'gcb-host');
+        const ok = probe.ok && probe.version === expectedVersion;
+        console.log(
+          `${ok ? 'OK  ' : 'DIFF'} [registered] ${registeredHost}: ${probe.version ?? `<${probe.reason}>`}`,
+        );
+        if (!ok) {
+          failures.push(
+            `Registered Native Messaging host (${registeredHost}) reports ${probe.version ?? probe.reason}, expected ${expectedVersion}`,
+          );
+        }
+      } else {
+        console.log(`OK   [registered] ${registeredHost} (verified above)`);
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    console.error('\n[build-all] Version verification FAILED:');
+    for (const msg of failures) {
+      console.error(`  - ${msg}`);
+    }
+    process.exit(1);
+  }
+  console.log(`\n[build-all] All checked artifacts are synchronized at v${expectedVersion}.`);
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  if (args.includes('-h') || args.includes('--help')) {
+    printUsage();
+    return;
+  }
+
+  const checkOnly = args.includes('--check');
+  const hostOnly = args.includes('--host-only');
+  const extOnly = args.includes('--ext-only');
+  const noSyncLocal = args.includes('--no-sync-local');
+
+  let flavor = 'google';
+  const flavorIdx = args.indexOf('--flavor');
+  if (flavorIdx !== -1 && args[flavorIdx + 1]) {
+    flavor = args[flavorIdx + 1];
+  }
+
+  if (hostOnly && extOnly) {
+    throw new Error('Cannot combine --host-only and --ext-only');
+  }
+
+  console.log('[build-all] Step 1: Checking source version consistency...');
+  runChecked(process.execPath, [path.join(REPO_ROOT, 'scripts', 'bump-version.mjs'), '--check']);
+  const expectedVersion = readExpectedVersion();
+
+  if (checkOnly) {
+    verifyBuiltArtifacts(expectedVersion, {
+      checkExt: !hostOnly,
+      checkHost: !extOnly,
+    });
+    return;
+  }
+
+  if (!hostOnly) {
+    console.log(`\n[build-all] Step 2: Building extension (flavor=${flavor}, v${expectedVersion})...`);
+    runChecked(
+      process.execPath,
+      [path.join(EXT_DIR, 'scripts', 'build-flavor.mjs'), 'build', flavor],
+      { cwd: EXT_DIR },
+    );
+  }
+
+  if (!extOnly) {
+    console.log(`\n[build-all] Step 3: Building Rust host release binaries (v${expectedVersion})...`);
+    parkLockedHostReleaseArtifacts();
+    runChecked('cargo', ['build', '--release', '--bin', 'gcb-host', '--bin', 'gcb-setup'], {
+      cwd: HOST_DIR,
+    });
+
+    if (!noSyncLocal && IS_WIN) {
+      const defaultLocalDir = resolveDefaultLocalAppDataDir();
+      if (
+        defaultLocalDir &&
+        fs.existsSync(defaultLocalDir) &&
+        (fs.existsSync(path.join(defaultLocalDir, 'gcb-host.exe')) ||
+          fs.existsSync(path.join(defaultLocalDir, 'com.geminicoding.bridge.json')))
+      ) {
+        console.log(`\n[build-all] Step 4: Syncing host binaries to ${defaultLocalDir}...`);
+        for (const binName of ['gcb-host', 'gcb-setup']) {
+          const src = path.join(HOST_RELEASE_DIR, `${binName}.exe`);
+          const dst = path.join(defaultLocalDir, `${binName}.exe`);
+          if (fs.existsSync(src)) {
+            copyExecutableSafely(src, dst, binName);
+            console.log(`[build-all] Synced ${binName}.exe -> ${dst}`);
+          }
+        }
+      }
+    }
+  }
+
+  verifyBuiltArtifacts(expectedVersion, {
+    checkExt: !hostOnly,
+    checkHost: !extOnly,
+  });
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`[build-all] Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}

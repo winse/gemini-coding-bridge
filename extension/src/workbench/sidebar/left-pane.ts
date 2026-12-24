@@ -175,11 +175,17 @@ export function renderLeftSidebarPane(
     typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
       ? chrome.runtime.getManifest()?.version
       : undefined;
-  const appVersionLabel = `v${state?.hostInfo?.hostVersion ?? manifestVersion ?? '0.3.7'}`;
+  const hostVersion = state?.hostInfo?.hostVersion;
+  const appVersionLabel = `v${manifestVersion ?? hostVersion ?? '0.3.7'}`;
+  const versionMismatch = Boolean(manifestVersion && hostVersion && manifestVersion !== hostVersion);
   const brandBar = el('div', 'wb-brand-bar');
+  const brandVersionPill = el('span', 'wb-pill', appVersionLabel);
+  if (versionMismatch) {
+    brandVersionPill.title = `扩展 v${manifestVersion} · 本地助手 v${hostVersion}（版本不一致，请同步更新本地助手后点击「检测连接」）`;
+  }
   brandBar.append(
     el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
-    el('span', 'wb-pill', appVersionLabel),
+    brandVersionPill,
   );
   if (leftEffectivelyOpen) {
     brandBar.appendChild(params.createToggleLeftBtn());
@@ -835,14 +841,15 @@ export function renderLeftSidebarPane(
     hostDot,
     el('span', 'wb-host-status-label', isHostConnected ? 'Rust Host 已连接' : 'Host 未连接'),
   );
-  hostLine.append(
-    hostStatus,
-    el(
-      'span',
-      'wb-muted wb-host-version',
-      state?.hostInfo ? `v${state.hostInfo.hostVersion}` : '',
-    ),
+  const hostVersionEl = el(
+    'span',
+    'wb-muted wb-host-version',
+    state?.hostInfo ? `v${state.hostInfo.hostVersion}` : '',
   );
+  if (versionMismatch) {
+    hostVersionEl.title = `本地助手 v${hostVersion} 与扩展 v${manifestVersion} 版本不一致，请更新本地助手后点击「检测连接」重连`;
+  }
+  hostLine.append(hostStatus, hostVersionEl);
   if (state?.account?.accountKey) {
     const acctLine = el('div', 'wb-account-db-line');
     acctLine.dataset.testid = 'wb-account-db-badge';

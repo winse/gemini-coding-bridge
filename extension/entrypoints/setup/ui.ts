@@ -472,8 +472,15 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     const verifyBox = el('div', `verify-box ${hostReady ? 'connected' : ''}`.trim());
     verifyBox.dataset.testid = 'verify-status-box';
+    const extVersion =
+      typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+        ? chrome.runtime.getManifest()?.version
+        : undefined;
     if (hostReady && dashboard?.hostInfo) {
       const info = dashboard.hostInfo;
+      const versionMismatch = Boolean(
+        extVersion && info.hostVersion && extVersion !== info.hostVersion,
+      );
       verifyBox.append(
         el(
           'div',
@@ -483,7 +490,9 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         el(
           'div',
           'field-hint',
-          '状态正常 · 文件读写与终端命令将使用当前电脑登录用户的权限运行',
+          versionMismatch
+            ? `版本不一致：当前扩展为 v${extVersion}，本地助手为 v${info.hostVersion}；请同步更新本地助手后点击「检测连接」重连`
+            : '状态正常 · 文件读写与终端命令将使用当前电脑登录用户的权限运行',
         ),
       );
       if (info.hostExePath) {

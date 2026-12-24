@@ -13,6 +13,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 {
         attach_parent_console_if_cli();
+        if matches!(
+            args.get(1).map(String::as_str),
+            Some("--version" | "-V" | "version")
+        ) {
+            println!("gcb-setup {}", gcb_host::rpc::HOST_VERSION);
+            return;
+        }
         if let Some(code) = gcb_host::setup::try_handle_v8_agent_cli(&args) {
             std::process::exit(code);
         }
@@ -23,6 +30,13 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        println!("gcb-setup {}", gcb_host::rpc::HOST_VERSION);
+        return;
+    }
     if let Some(code) = gcb_host::setup::try_handle_v8_agent_cli(&args) {
         std::process::exit(code);
     }

@@ -180,6 +180,14 @@ fn try_handle_setup_cli(args: &[String]) -> Option<i32> {
 fn main() {
     let cli_args: Vec<String> = std::env::args().collect();
 
+    if matches!(
+        cli_args.get(1).map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        println!("gcb-host {}", gcb_host::rpc::HOST_VERSION);
+        return;
+    }
+
     // V8 lightweight stdio MCP proxy mode (`gcb-host mcp-stdio [--workspace <dir>] [--default-target gemini-web|aistudio]`)
     if cli_args.get(1).map(String::as_str) == Some("mcp-stdio") {
         let opts = parse_mcp_stdio_cli_args(&cli_args[2..]);

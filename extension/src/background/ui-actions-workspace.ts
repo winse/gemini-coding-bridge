@@ -477,6 +477,24 @@ export async function handleWorkspaceAndSystemUiAction(
                 return true;
               }
               case 'checkConnection': {
+                const manifestVer =
+                  typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
+                    ? chrome.runtime.getManifest()?.version
+                    : undefined;
+                const hasRunningTasks = sessionManager
+                  .getAllSlots()
+                  .some((s) => sessionManager.isTabRunning(s.tabId));
+                if (
+                  manifestVer &&
+                  env.hostInfo?.hostVersion &&
+                  env.hostInfo.hostVersion !== manifestVer &&
+                  !hasRunningTasks
+                ) {
+                  // Force-close the stale Native Host process when idle so Chrome spawns an
+                  // upgraded gcb-host binary on disk immediately upon "检测连接".
+                  hostClient.disconnect?.();
+                  await new Promise<void>((r) => setTimeout(r, 120));
+                }
                 await refreshHostConnection();
                 sendResponse({ ok: true, state: await stateFor() });
                 return true;

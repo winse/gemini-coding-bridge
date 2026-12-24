@@ -276,3 +276,36 @@ async fn rpc_hello_and_setup_set_host_dir_roundtrip() {
     assert!(reset_resp.ok, "error: {:?}", reset_resp.error);
     assert_eq!(reset_resp.result.unwrap()["usingDefault"], true);
 }
+
+#[test]
+fn host_and_setup_binaries_report_cargo_package_version() {
+    let expected_ver = env!("CARGO_PKG_VERSION");
+
+    let host_out = Command::new(env!("CARGO_BIN_EXE_gcb-host"))
+        .arg("--version")
+        .output()
+        .expect("run gcb-host --version");
+    assert!(
+        host_out.status.success(),
+        "gcb-host --version stderr: {}",
+        String::from_utf8_lossy(&host_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&host_out.stdout).trim(),
+        format!("gcb-host {expected_ver}")
+    );
+
+    let setup_out = Command::new(env!("CARGO_BIN_EXE_gcb-setup"))
+        .arg("--version")
+        .output()
+        .expect("run gcb-setup --version");
+    assert!(
+        setup_out.status.success(),
+        "gcb-setup --version stderr: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&setup_out.stdout).trim(),
+        format!("gcb-setup {expected_ver}")
+    );
+}

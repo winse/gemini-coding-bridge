@@ -106,12 +106,12 @@ const TARGETS = [
   {
     path: 'extension/src/workbench/sidebar/left-pane.ts',
     read(text) {
-      return text.match(/(state\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVersion\s*\?\?\s*')([^']+)(')/)?.[2] ?? null;
+      return text.match(/(manifestVersion\s*\?\?\s*hostVersion\s*\?\?\s*')([^']+)(')/)?.[2] ?? null;
     },
     update(text, nextVersion) {
       return replaceExactlyOnce(
         text,
-        /(state\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVersion\s*\?\?\s*')([^']+)(')/,
+        /(manifestVersion\s*\?\?\s*hostVersion\s*\?\?\s*')([^']+)(')/,
         `$1${nextVersion}$3`,
         'extension/src/workbench/sidebar/left-pane.ts',
       );
@@ -120,12 +120,12 @@ const TARGETS = [
   {
     path: 'extension/src/workbench/composer-capabilities-ui.ts',
     read(text) {
-      return text.match(/(latestState\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVer\s*\?\?\s*')([^']+)(')/)?.[2] ?? null;
+      return text.match(/(manifestVer\s*\?\?\s*latestState\?\.hostInfo\?\.hostVersion\s*\?\?\s*')([^']+)(')/)?.[2] ?? null;
     },
     update(text, nextVersion) {
       return replaceExactlyOnce(
         text,
-        /(latestState\?\.hostInfo\?\.hostVersion\s*\?\?\s*manifestVer\s*\?\?\s*')([^']+)(')/,
+        /(manifestVer\s*\?\?\s*latestState\?\.hostInfo\?\.hostVersion\s*\?\?\s*')([^']+)(')/,
         `$1${nextVersion}$3`,
         'extension/src/workbench/composer-capabilities-ui.ts',
       );
