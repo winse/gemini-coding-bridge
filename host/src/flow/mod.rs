@@ -1,0 +1,399 @@
+pub mod asset_server;
+pub mod drive_watcher;
+pub mod manifest;
+pub mod orchestrator;
+pub mod post_prod;
+
+use crate::error::{HostError, HostResult};
+use crate::transport::OutboundNativeFrame;
+use asset_server::FlowAssetServer;
+use drive_watcher::FlowDriveWatcher;
+use manifest::{
+    init_flow_project_on_disk, is_safe_single_segment, load_manifest_from_dir,
+    load_or_init_jobs_ledger, reconcile_ledger_with_disk, write_json_atomic, FlowManifest,
+    ShotStageStatus,
+};
+use orchestrator::{FlowBatchRunRequest, FlowOrchestrator};
+use post_prod::{run_assemble_video, AssembleVideoOptions};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub const DEFAULT_DRIVE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+pub struct FlowSubsystem {
+    pub asset_server: FlowAssetServer,
+    pub orchestrator: FlowOrchestrator,
+    pub drive_watcher: FlowDriveWatcher,
+}
+
+impl Default for FlowSubsystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlowSubsystem {
+    pub fn new() -> Self {
+        let asset_server = FlowAssetServer::default();
+        let orchestrator = FlowOrchestrator::new(asset_server.clone());
+        let drive_watcher = FlowDriveWatcher::new();
+        Self {
+            asset_server,
+            orchestrator,
+            drive_watcher,
+        }
+    }
+
+    pub fn attach_outbound_sender(&self, tx: mpsc::UnboundedSender<OutboundNativeFrame>) {
+        self.orchestrator.attach_outbound_sender(tx);
+        self.drive_watcher
+            .start_background_loop(self.orchestrator.clone(), DEFAULT_DRIVE_POLL_INTERVAL);
+    }
+
+    pub fn detach_outbound_sender(&self) {
+        self.orchestrator.detach_outbound_sender();
+    }
+
+    pub fn shutdown(&self) {
+        self.drive_watcher.shutdown();
+        self.orchestrator.detach_outbound_sender();
+        self.asset_server.shutdown();
+    }
+
+    /// Tool 1: `flow_inspect`
+    pub async fn execute_flow_inspect(&self, args: &Value) -> HostResult<Value> {
+        let ensure_tab_open = args
+            .get("ensureTabOpen")
+            .or_else(|| args.get("ensure_tab_open"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let auto_disable_agent = args
+            .get("autoDisableAgentMode")
+            .or_else(|| args.get("auto_disable_agent_mode"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        self.orchestrator
+            .inspect(ensure_tab_open, auto_disable_agent)
+            .await
+    }
+
+    /// Tool 2: `flow_init_project` (pure offline Rust file setup, zero credits, zero browser popup)
+    pub fn execute_flow_init_project(
+        &self,
+        workspace_root: &Path,
+        args: &Value,
+    ) -> HostResult<Value> {
+        let manifest_val = args
+            .get("manifest")
+            .ok_or_else(|| HostError::invalid_args("flow_init_project requires 'manifest' object"))?;
+        let manifest: FlowManifest = if let Some(s) = manifest_val.as_str() {
+            serde_json::from_str(s).map_err(|e| {
+                HostError::invalid_args(format!("Invalid manifest JSON string: {e}"))
+            })?
+        } else {
+            serde_json::from_value(manifest_val.clone()).map_err(|e| {
+                HostError::invalid_args(format!("Invalid Flow manifest schema: {e}"))
+            })?
+        };
+
+        let project_dir_name = args
+            .get("projectDirName")
+            .or_else(|| args.get("project_dir_name"))
+            .and_then(Value::as_str);
+        let overwrite = args
+            .get("overwriteManifest")
+            .or_else(|| args.get("overwrite_manifest"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let flow_studio_root = resolve_flow_studio_root(workspace_root);
+        let (project_dir, ledger) =
+            init_flow_project_on_disk(&flow_studio_root, project_dir_name, &manifest, overwrite)?;
+
+        let auto_advance = args
+            .get("autoAdvanceVideos")
+            .or_else(|| args.get("auto_advance_videos"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.drive_watcher
+            .watch_project(project_dir.clone(), auto_advance);
+
+        Ok(json!({
+            "ok": true,
+            "projectId": manifest.project_id,
+            "title": manifest.title,
+            "flowStudioRoot": flow_studio_root.to_string_lossy(),
+            "projectDir": project_dir.to_string_lossy(),
+            "shotCount": manifest.shots.len(),
+            "ledger": ledger,
+        }))
+    }
+
+    /// Tool 3: `flow_batch_run`
+    pub async fn execute_flow_batch_run(
+        &self,
+        workspace_root: &Path,
+        args: &Value,
+    ) -> HostResult<Value> {
+        let stage = args
+            .get("stage")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                HostError::invalid_args("flow_batch_run requires 'stage' ('images' | 'videos')")
+            })?
+            .to_string();
+        let project_dir = resolve_target_project_dir(workspace_root, args)?;
+        let shot_ids: Option<Vec<String>> = args
+            .get("shotIds")
+            .or_else(|| args.get("shot_ids"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+        let dry_run = args
+            .get("dryRun")
+            .or_else(|| args.get("dry_run"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let auto_advance_videos = args
+            .get("autoAdvanceVideos")
+            .or_else(|| args.get("auto_advance_videos"))
+            .and_then(Value::as_bool);
+
+        if let Some(auto_adv) = auto_advance_videos {
+            self.drive_watcher
+                .watch_project(project_dir.clone(), auto_adv);
+        } else {
+            self.drive_watcher.watch_project(project_dir.clone(), false);
+        }
+
+        self.orchestrator
+            .run_batch(FlowBatchRunRequest {
+                project_dir,
+                stage,
+                shot_ids,
+                dry_run,
+                force,
+                auto_advance_videos,
+            })
+            .await
+    }
+
+    /// Tool 4: `flow_get_status` (pure offline Rust ledger & disk reconciliation)
+    pub fn execute_flow_get_status(
+        &self,
+        workspace_root: &Path,
+        args: &Value,
+    ) -> HostResult<Value> {
+        let project_dir = resolve_target_project_dir(workspace_root, args)?;
+        let manifest = load_manifest_from_dir(&project_dir)?;
+        let mut ledger = load_or_init_jobs_ledger(&project_dir, &manifest)?;
+        if reconcile_ledger_with_disk(&project_dir, &manifest, &mut ledger) {
+            write_json_atomic(&project_dir.join("jobs.json"), &ledger)?;
+        }
+
+        let total = ledger.shots.len();
+        let images_done = ledger
+            .shots
+            .iter()
+            .filter(|s| s.image_status == ShotStageStatus::Succeeded)
+            .count();
+        let approved_done = ledger
+            .shots
+            .iter()
+            .filter(|s| s.approved_frame_rel_path.is_some())
+            .count();
+        let videos_done = ledger
+            .shots
+            .iter()
+            .filter(|s| s.video_status == ShotStageStatus::Succeeded)
+            .count();
+
+        Ok(json!({
+            "ok": true,
+            "projectId": ledger.project_id,
+            "title": ledger.title,
+            "projectDir": project_dir.to_string_lossy(),
+            "queueState": ledger.queue_state,
+            "activeStage": ledger.active_stage,
+            "pauseReason": ledger.pause_reason,
+            "pauseDetail": ledger.pause_detail,
+            "summary": {
+                "totalShots": total,
+                "imagesSucceeded": images_done,
+                "approvedFramesReady": approved_done,
+                "videosSucceeded": videos_done,
+                "readyForAssemble": total > 0 && videos_done == total,
+                "finalVideoRelPath": ledger.final_video_rel_path,
+            },
+            "ledger": ledger,
+        }))
+    }
+
+    /// Tool 5: `flow_assemble_video`
+    pub async fn execute_flow_assemble_video(
+        &self,
+        workspace_root: &Path,
+        args: &Value,
+    ) -> HostResult<Value> {
+        let project_dir = resolve_target_project_dir(workspace_root, args)?;
+        let opts = AssembleVideoOptions {
+            output_filename: args
+                .get("outputFilename")
+                .or_else(|| args.get("output_filename"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            tts_voice: args
+                .get("ttsVoice")
+                .or_else(|| args.get("tts_voice"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            bgm_duck_db: args
+                .get("bgmDuckDb")
+                .or_else(|| args.get("bgm_duck_db"))
+                .and_then(Value::as_f64),
+            crossfade_sec: args
+                .get("crossfadeSec")
+                .or_else(|| args.get("crossfade_sec"))
+                .and_then(Value::as_f64),
+            dry_run: args
+                .get("dryRun")
+                .or_else(|| args.get("dry_run"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            allow_silent_tts_fallback: args
+                .get("allowSilentTtsFallback")
+                .or_else(|| args.get("allow_silent_tts_fallback"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            script_override: None,
+        };
+        run_assemble_video(&project_dir, opts).await
+    }
+}
+
+/// Resolves the `FlowStudio/` root inside an authorized workspace:
+/// - If `workspace_root` itself is already named `FlowStudio` (or contains `_assets`/`manifest.json`), uses it directly;
+/// - Otherwise uses `workspace_root/FlowStudio`.
+pub fn resolve_flow_studio_root(workspace_root: &Path) -> PathBuf {
+    let dir_name = workspace_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if dir_name.eq_ignore_ascii_case("FlowStudio") {
+        return workspace_root.to_path_buf();
+    }
+    let nested = workspace_root.join("FlowStudio");
+    if nested.is_dir() {
+        return nested;
+    }
+    // If workspace_root itself already contains Flow projects or `_assets`, respect it; otherwise create/use `FlowStudio`
+    if workspace_root.join("_assets").is_dir() {
+        return workspace_root.to_path_buf();
+    }
+    nested
+}
+
+/// Resolves a safe Flow project directory inside the authorized `workspace_root`, preventing path traversal.
+pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostResult<PathBuf> {
+    if workspace_root.join("manifest.json").is_file() {
+        return Ok(workspace_root.to_path_buf());
+    }
+
+    let studio_root = resolve_flow_studio_root(workspace_root);
+    let selector = args
+        .get("projectDir")
+        .or_else(|| args.get("project_dir"))
+        .or_else(|| args.get("projectId"))
+        .or_else(|| args.get("project_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(raw_sel) = selector {
+        // Allow either a single directory name under `FlowStudio/` or `workspace_root/`, or a canonicalized child path
+        if is_safe_single_segment(raw_sel) {
+            let cand_studio = studio_root.join(raw_sel);
+            if cand_studio.join("manifest.json").is_file() {
+                return Ok(cand_studio);
+            }
+            let cand_ws = workspace_root.join(raw_sel);
+            if cand_ws.join("manifest.json").is_file() {
+                return Ok(cand_ws);
+            }
+            // Also scan immediate subdirectories whose `manifest.json` has `project_id == raw_sel`
+            for base in [&studio_root, workspace_root] {
+                if let Ok(entries) = std::fs::read_dir(base) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.join("manifest.json").is_file() {
+                            if let Ok(m) = load_manifest_from_dir(&p) {
+                                if m.project_id == raw_sel {
+                                    return Ok(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(HostError::invalid_path(format!(
+                "Flow project '{raw_sel}' not found under '{}'",
+                studio_root.display()
+            )));
+        }
+
+        let candidate = if Path::new(raw_sel).is_absolute() {
+            PathBuf::from(raw_sel)
+        } else {
+            workspace_root.join(raw_sel)
+        };
+        let canon_ws = std::fs::canonicalize(workspace_root).map_err(|e| {
+            HostError::invalid_path(format!("Cannot canonicalize workspace root: {e}"))
+        })?;
+        let canon_cand = std::fs::canonicalize(&candidate).map_err(|e| {
+            HostError::invalid_path(format!(
+                "Flow project directory '{}' does not exist: {e}",
+                candidate.display()
+            ))
+        })?;
+        if !canon_cand.starts_with(&canon_ws) {
+            return Err(HostError::permission_denied(format!(
+                "Flow project directory '{}' is outside authorized workspace '{}'",
+                canon_cand.display(),
+                canon_ws.display()
+            )));
+        }
+        if !canon_cand.join("manifest.json").is_file() {
+            return Err(HostError::invalid_path(format!(
+                "Directory '{}' does not contain a Flow manifest.json",
+                canon_cand.display()
+            )));
+        }
+        return Ok(canon_cand);
+    }
+
+    // If no project selector was passed and exactly 1 Flow project exists under `studio_root`, select it
+    let mut discovered = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&studio_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("manifest.json").is_file() {
+                discovered.push(p);
+            }
+        }
+    }
+    if discovered.len() == 1 {
+        return Ok(discovered.remove(0));
+    }
+
+    Err(HostError::invalid_args(
+        "Specify 'projectId' or 'projectDir' (multiple or zero Flow projects found in FlowStudio/)",
+    ))
+}
