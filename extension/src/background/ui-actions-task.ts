@@ -257,13 +257,11 @@ export async function handleTaskLifecycleUiAction(
                   );
                   if (!nowMatches) {
                     const startAcct = await resolveTabAccount(targetTabId).catch(() => null);
-                    await env
-                      .tryAdoptBranchedConversation(target, {
-                        snapshot: preSnap,
-                        accountKey: startAcct?.accountKey ?? null,
-                        stopLiveWork: true,
-                      })
-                      .catch(() => null);
+                    await env.tryAdoptBranchedConversation(target, {
+                      snapshot: preSnap,
+                      accountKey: startAcct?.accountKey ?? null,
+                      stopLiveWork: true,
+                    });
                   }
                 }
 

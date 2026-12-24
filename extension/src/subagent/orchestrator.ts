@@ -313,6 +313,44 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
     this.callbacks.onStateChanged();
   }
 
+  // A branch handoff must not discard the source's worktrees or leave parked workers behind.
+  async releaseIdleWorkersForBranchHandoff(stillCurrent: () => boolean): Promise<boolean> {
+    const instances = Array.from(this.instances.values());
+    const isIdle = () => stillCurrent() && this.approvalQueue.length === 0 &&
+      instances.every((inst) => {
+        const cp = inst.runtime?.getCheckpoint();
+        return inst.record.status !== 'running' && inst.record.status !== 'queued' &&
+          inst.record.status !== 'waiting_approval' && !cp?.activeJobId && !cp?.pendingApproval &&
+          !cp?.pendingFileLock && !cp?.sendingOutbound &&
+          !cp?.backgroundJobs?.some((job) => job.status === 'running');
+      });
+    if (!isIdle()) return false;
+    // Terminal records can precede the final diff/release callback. Wait for it so it cannot
+    // publish old state to the new branch. A stuck promise is a reason to refuse handoff.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settled = await Promise.race([
+      Promise.all(instances.map((inst) => inst.activePromise)).then(() => true, () => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 1000); }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (!settled || !isIdle()) return false;
+    for (const inst of instances) {
+      if (!isIdle()) return false;
+      if (inst.lease) {
+        await inst.lease.release(false);
+        inst.lease = null;
+      }
+      if (inst.destroyParkedTab) {
+        await inst.destroyParkedTab();
+        inst.destroyParkedTab = null;
+      }
+      if (!isIdle()) return false;
+      inst.runtime?.dispose();
+      inst.runtime = null;
+    }
+    return isIdle();
+  }
+
   async stopAll(): Promise<void> {
     while (this.approvalQueue.length > 0) {
       const item = this.approvalQueue.shift();

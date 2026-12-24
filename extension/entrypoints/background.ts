@@ -1331,7 +1331,12 @@ export default defineBackground({
         const adopted = await slot.runtime.adoptForkedCheckpoint(fork, {
           stopLiveWork: Boolean(opts.stopLiveWork),
         });
-        if (!adopted) return null;
+        if (!adopted) {
+          if (opts.stopLiveWork) {
+            throw new Error('原会话尚有运行或未确认的任务，请先停止并核对后再继续分支会话');
+          }
+          return null;
+        }
         slot.suppressedAutoSyncKey = null;
         if (
           fork.binding.workspaceId &&

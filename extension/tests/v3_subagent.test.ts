@@ -19,6 +19,7 @@ import {
 import { ToolName } from '../src/protocol/schemas';
 import { CheckpointStore, TaskCheckpoint } from '../src/storage/indexeddb';
 import { SubagentOrchestrator } from '../src/subagent/orchestrator';
+import { forkCheckpointForBranchedConversation } from '../src/storage/history-sync';
 import { ManagedWorkerTabPool } from '../src/subagent/tab-pool';
 
 class MemoryStore implements CheckpointStore {
@@ -329,6 +330,7 @@ describe('V3 Subagent Parallel Orchestration, Chain Pipeline, Permission Ceiling
 
     const rootRuntime = new AgentRuntime(rootAdapter, host, store, { jobPollIntervalMs: 15 });
 
+    let destroyedWorkers = 0;
     let nextWorkerTabId = 100;
     const pool = new ManagedWorkerTabPool(async (_slotId, subId) => {
       const tabId = ++nextWorkerTabId;
@@ -403,7 +405,7 @@ describe('V3 Subagent Parallel Orchestration, Chain Pipeline, Permission Ceiling
       return {
         tabId,
         adapter: workerAdapter,
-        destroy: async () => {},
+        destroy: async () => { destroyedWorkers += 1; },
       };
     }, 2); // maxConcurrency = 2 for 3 parallel tasks!
 
@@ -438,6 +440,16 @@ describe('V3 Subagent Parallel Orchestration, Chain Pipeline, Permission Ceiling
     expect(
       finalCp.messages?.some((m) => m.parts.some((p) => p.kind === 'subagent_group')),
     ).toBe(true);
+    const fork = forkCheckpointForBranchedConversation(finalCp, {
+      refs: [{ session: finalCp.sessionId, round: finalCp.round }],
+      platform: 'gemini', tabId: 1, conversationKey: 'conv:branched', documentId: 'doc-branched',
+      newSessionId: 's-fork-after-workers',
+    });
+    expect(await rootRuntime.adoptForkedCheckpoint(fork)).toBe(true);
+    expect(destroyedWorkers).toBe(3);
+    expect(orchestrator.getSubagents()).toEqual([]);
+    expect(fork.subagents?.every((sub) => sub.status === 'completed')).toBe(true);
+    rootRuntime.dispose();
   });
 
   it('supports non-blocking start_job BackgroundJobReactor, Consolidated Subagent Approval Queue, and followup_subagent recovery', async () => {
