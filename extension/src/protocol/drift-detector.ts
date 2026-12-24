@@ -1324,6 +1324,7 @@ export function buildAutoPlainTextReminderPrompt(params: {
       hintedTools: effectiveHints,
       taskContext: params.taskContext,
       recentProgress: params.priorAssistantProse,
+      attempt,
     });
   }
 

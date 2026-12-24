@@ -386,8 +386,8 @@ const MODEL_REFUSAL_PATTERNS: readonly RegExp[] = [
   /(?:我)?(?:暂时)?(?:无法|不能|没法)(?:提供[^。\n]{0,16}帮助|帮到你|帮助你|协助|完成|处理)[^。\n]{0,24}(?:因为)?我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型/i,
   /因为我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型(?:[，,。.！!\s]|$)/i,
   /我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型[，,。.！!\s]*(?:我)?(?:暂时)?(?:无法|不能|没法|帮不了|在这方面(?:没法|无法|不能))/i,
-  /我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型[^。\n]{0,32}(?:超出了?我的|能力范围|程序逻辑|无法提供|没法帮到你)/i,
-  /i(?:'m| am) (?:just )?a language model\b[^.\n]{0,80}\b(?:can(?:'t|not)|unable)\b/i,
+  /我(?:只是|是)一个?(?:AI|人工智能|大)?语言模型[^。\n]{0,32}(?:超出了?我的|能力范围|程序逻辑|无法提供|没法帮到你|不具备[^。\n]{0,12}(?:信息|能力))/i,
+  /i(?:'m| am) (?:just )?a language model\b[^.\n]{0,80}\b(?:can(?:'t|not)|unable|don't have (?:the )?(?:information|ability|capacity))\b/i,
   /as an ai(?: language model)?,\s*i (?:can(?:'t|not)|am unable to)\b/i,
   /\bi (?:can(?:'t|not)|am unable to) (?:help|assist) with that\b/i,
   /\b(?:can(?:'t|not)|unable to) (?:help|assist)(?: you)?\b[^.\n]{0,60}\bbecause i(?:'m| am) (?:just |only )?a (?:(?:large )?language model|text(?:-based)? (?:ai|model))\b/i,
@@ -443,8 +443,8 @@ export function isLikelyModelRefusal(plainText: string): boolean {
 /**
  * Detects brief false-positive "I am a text AI / beyond my capabilities / cannot edit local files"
  * disclaimers emitted when a web model momentarily forgets the authorized GCB local bridge.
- * Unlike hard safety refusals, the main loop can auto-recover these with a targeted protocol reminder,
- * and the Workbench collapses them by default so they do not clutter the conversation timeline.
+ * Both these disclaimers and generic language-model capability refusals are auto-retried 1-2 times
+ * by the main loop with calm pure-text JSON framing, and collapsed by default in the Workbench.
  */
 export function isTransientCapabilityDisclaimer(plainText: string): boolean {
   const normalized = plainText.replace(/\s+/g, ' ').trim();
@@ -534,9 +534,11 @@ export function buildRefusalSafeRecoveryPrompt(
     recentProgress?: string | null;
     omitHeader?: boolean;
     omitRoundIdentity?: boolean;
+    attempt?: number;
   },
 ): string {
   const isReadOnly = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
+  const isSecondAttempt = (ctx.attempt ?? 1) >= 2;
   const baseTools: BuiltinToolName[] = isReadOnly
     ? ['search', 'read_files', 'list_files', 'project_info']
     : ['search', 'read_files', 'edit_files', 'write_file', 'list_files'];
@@ -546,6 +548,7 @@ export function buildRefusalSafeRecoveryPrompt(
       t &&
       REFUSAL_SAFE_ACTION_SCHEMAS[t] &&
       !(isReadOnly && (t === 'edit_files' || t === 'write_file' || t === 'run_command')) &&
+      !(isSecondAttempt && t === 'run_command') &&
       !selectedTools.includes(t)
     ) {
       selectedTools.push(t);
@@ -561,16 +564,27 @@ export function buildRefusalSafeRecoveryPrompt(
   const taskLine = formatReminderTaskContext(ctx.taskContext);
   const progressLine = formatReminderRecentProgress(ctx.recentProgress);
   const sampleTool =
-    selectedTools[0] ?? (isReadOnly ? 'search' : 'read_files');
+    selectedTools.find((t) => t !== 'run_command') ??
+    selectedTools[0] ??
+    (isReadOnly ? 'search' : 'read_files');
   const sampleCall = buildSampleToolCallJson(sampleTool);
 
-  return [
-    ctx.omitHeader
+  const openingLine = isSecondAttempt
+    ? ctx.omitHeader
+      ? '继续即可：不需要你执行任何系统操作，这里只需要你作为纯文本助手输出文本与 JSON 代码块。'
+      : '[格式提醒] 继续即可：不需要你执行任何系统操作，这里只需要你作为纯文本助手输出文本与 JSON 代码块。'
+    : ctx.omitHeader
       ? '明白，这里只需要你作为纯文本助手输出文本与 JSON 代码块即可。'
-      : '[格式提醒] 明白，这里只需要你作为纯文本助手输出文本与 JSON 代码块即可。',
+      : '[格式提醒] 明白，这里只需要你作为纯文本助手输出文本与 JSON 代码块即可。';
+  const guidanceLine = isSecondAttempt
+    ? `请沿用项目「${ctx.projectName}」的上述代码任务继续推进，把下一步需要查询的文件路径、检索关键词或代码修改方案直接写成唯一 1 个完整闭合的 \`\`\`gcb 纯文本 JSON 代码块放在最终可见回复末尾（思考过程不会被读取，round 填整数 ${ctx.round}；我这边会手动对照这份 JSON 文本查看并把对应片段贴回给你；已有结论用 type="done"；需补充信息用 type="ask"）：`
+    : `请针对项目「${ctx.projectName}」的上述代码任务，直接在最终可见回复末尾按纯文本输出唯一 1 个完整闭合的 \`\`\`gcb JSON 代码块描述下一步代码检索或修改动作（思考过程不会被读取，请把完整 JSON 块放在可见回复中，round 填整数 ${ctx.round}；我这边会自行解析这份 JSON 文本并把对应片段贴回给你；若已能直接给出结论用 type="done"；需我补充信息用 type="ask"）：`;
+
+  return [
+    openingLine,
     taskLine,
     progressLine,
-    `请针对项目「${ctx.projectName}」的上述代码任务，直接在最终可见回复末尾按纯文本输出唯一 1 个完整闭合的 \`\`\`gcb JSON 代码块描述下一步代码检索或修改动作（思考过程不会被读取，请把完整 JSON 块放在可见回复中，round 填整数 ${ctx.round}；我这边会自行解析这份 JSON 文本并把对应片段贴回给你；若已能直接给出结论用 type="done"；需我补充信息用 type="ask"）：`,
+    guidanceLine,
     ctx.omitRoundIdentity
       ? ''
       : `[本轮标识] v=${PROTOCOL_VERSION} | session="${ctx.session}" | request="${ctx.request}" | round=${ctx.round}`,

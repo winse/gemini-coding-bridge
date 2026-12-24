@@ -2,11 +2,13 @@ import { META_TOOLS } from '../protocol/schemas';
 
 export const MAX_DRIFT_RECOVERY_PER_CHAIN = 1;
 export const MAX_MISSING_ENVELOPE_AUTO_REMINDS = 2;
+export const MAX_CAPABILITY_REFUSAL_AUTO_RETRIES = 2;
 
 /**
- * Tracks bounded automatic reminders when the web model returns an empty reply or plain-text
- * message without any ` ```gcb ` envelope (up to 2 consecutive reminders: attempt 1 sends a
- * concise targeted reminder; attempt 2 escalates to full tool-signature protocol reset).
+ * Tracks bounded automatic reminders when the web model returns an empty reply, plain-text
+ * message without any ` ```gcb ` envelope, or transient capability refusal/disclaimer (up to 2
+ * consecutive retries: attempt 1 sends a concise targeted reminder; attempt 2 escalates or
+ * reframes cleanly; capped at 1 if a prior protocol-drift recovery already fired in the chain).
  * Resets ONLY on substantive non-meta tool progress or explicit user action.
  */
 export class MissingEnvelopeReminderBudget {

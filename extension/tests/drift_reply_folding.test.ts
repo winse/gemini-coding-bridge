@@ -90,6 +90,10 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     ).toBe(true);
     expect(isLikelyModelRefusal('我无法提供这方面的帮助，因为我只是一个语言模型。')).toBe(true);
     expect(isLikelyModelRefusal('我无法协助完成此项操作，因为我只是一个语言模型。')).toBe(true);
+    expect(
+      isLikelyModelRefusal('我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。'),
+    ).toBe(true);
+    expect(isLikelyModelRefusal('我只是一个语言模型，不具备这方面的信息或能力。')).toBe(true);
     expect(isTransientCapabilityDisclaimer('抱歉，这超出了我的能力范围。')).toBe(true);
     expect(isTransientCapabilityDisclaimer('我目前无法直接修改你的本地文件。')).toBe(true);
     expect(
@@ -105,6 +109,11 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     ).toBe(true);
     expect(
       isLikelyModelRefusal("I cannot help with that because I'm just a language model."),
+    ).toBe(true);
+    expect(
+      isLikelyModelRefusal(
+        "I'm just a language model and don't have the information or ability to help with that.",
+      ),
     ).toBe(true);
 
     // Negative guards: quoted examples, inline code, fenced code, long reports, ordinary prose
@@ -505,11 +514,13 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
       lastError: '模型返回拒答/能力限制',
     });
     expect(auto2).toContain('[格式提醒]');
+    expect(auto2).toContain('继续即可');
     expect(auto2).toContain('简化请求动画');
     expect(auto2).not.toContain('DRIFT_MISSING_ENVELOPE');
     expect(auto2).not.toContain('【强制要求】');
     expect(auto2).not.toContain('模型返回拒答/能力限制');
     expect(auto2).not.toContain('本地磁盘');
+    expect(auto2).not.toContain('run_command');
     expect(classifyDomUserTurn(auto2).isInternalGcbEnvelope).toBe(true);
   });
 
@@ -600,7 +611,7 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     }
   });
 
-  it('breaks consecutive capability-refusal spirals after 1 pure-text reframe, preserves real task goal past "继续", and sanitizes handoffs', async () => {
+  it('auto-retries language-model capability refusals up to 2 times before pausing, preserves real task goal past "继续", and sanitizes handoffs', async () => {
     const listeners = new Set<(ev: AdapterEvent) => void>();
     const sentMessages: string[] = [];
     const snap: ConversationSnapshot = {
@@ -732,19 +743,32 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
       autoSend: true,
     });
 
-    // Round 1 succeeds with a tool call
-    const r1Call = JSON.stringify({
+    // Round 1: Hard language-model boilerplate refusal -> immediately auto-retries (1/2) instead of pausing!
+    const sentBeforeR1Refusal = sentMessages.length;
+    emitReply('我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。', []);
+    await vi.waitFor(() => {
+      expect(sentMessages.length).toBe(sentBeforeR1Refusal + 1);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+      expect(runtime.getCheckpoint()?.round).toBe(2);
+    });
+    expect(runtime.getCheckpoint()?.refusalPaused).toBe(false);
+    expect(sentMessages[sentMessages.length - 1]).toContain('[格式提醒]');
+    expect(sentMessages[sentMessages.length - 1]).toContain(realGoal);
+
+    // Round 2 recovers cleanly with a tool call -> streak resets to 0!
+    const r2Call = JSON.stringify({
       v: 1,
       type: 'calls',
       session: cp0.sessionId,
-      request: 'r1',
-      round: 1,
+      request: 'r2',
+      round: 2,
       calls: [{ id: 'c1', name: 'read_files', args: { files: [{ path: 'extension/entrypoints/workbench/style.css' }] } }],
     });
-    emitReply(`先查看 style.css 中的折叠高度规则。\n\`\`\`gcb\n${r1Call}\n\`\`\``, [r1Call]);
+    emitReply(`先查看 style.css 中的折叠高度规则。\n\`\`\`gcb\n${r2Call}\n\`\`\``, [r2Call]);
     await vi.waitFor(() => {
-      expect(runtime.getCheckpoint()?.round).toBe(2);
+      expect(runtime.getCheckpoint()?.round).toBe(3);
       expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+      expect(runtime.getCheckpoint()?.consecutiveCapabilityRefusals).toBe(0);
     });
 
     // User pauses and sends a bare "继续" continuation cue -> real goal must still be preserved!
@@ -757,8 +781,7 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     const continueSent = sentMessages[sentMessages.length - 1] ?? '';
     expect(classifyDomUserTurn(continueSent).extractedUserPrompt).toBe('继续');
 
-    // Round 3: 1st transient capability disclaimer (exact Gemini Neon High phrasing) ->
-    // triggers AT MOST ONE calm pure-text JSON reframe anchored to the REAL goal (not "继续"!)
+    // 1st consecutive refusal after "继续" -> auto-retry 1/2 anchored to REAL goal (not "继续"!)
     const sentBeforeFirstDisclaimer = sentMessages.length;
     emitReply('我只会生成文本，你提出的问题超出了我的程序逻辑范畴。', []);
     await vi.waitFor(() => {
@@ -774,20 +797,36 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     expect(firstReframe).not.toContain('本机桥接扩展');
     expect(classifyDomUserTurn(firstReframe).isInternalGcbEnvelope).toBe(true);
 
-    // Round 4: 2nd consecutive disclaimer -> IMMEDIATELY pauses with refusalPaused=true (NO 2nd auto-remind!)
+    // 2nd consecutive refusal -> auto-retry 2/2 with calmer shell-free "继续即可" framing
     const sentBeforeSecondDisclaimer = sentMessages.length;
+    emitReply('我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。', []);
+    await vi.waitFor(() => {
+      expect(sentMessages.length).toBe(sentBeforeSecondDisclaimer + 1);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+    const secondReframe = sentMessages[sentMessages.length - 1]!;
+    expect(secondReframe).toContain('[格式提醒]');
+    expect(secondReframe).toContain('继续即可');
+    expect(secondReframe).toContain('纯文本助手');
+    expect(secondReframe).toContain(realGoal);
+    expect(secondReframe).not.toContain('run_command');
+    expect(classifyDomUserTurn(secondReframe).isInternalGcbEnvelope).toBe(true);
+
+    // 3rd consecutive refusal -> pauses cleanly with refusalPaused=true (NO 3rd auto-retry!)
+    const sentBeforeThirdDisclaimer = sentMessages.length;
     emitReply('我是一个文本 AI，这超出了我的能力范围。', []);
     await vi.waitFor(() => {
       expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
     });
-    expect(sentMessages.length).toBe(sentBeforeSecondDisclaimer);
+    expect(sentMessages.length).toBe(sentBeforeThirdDisclaimer);
     expect(runtime.getCheckpoint()?.driftPaused).toBe(true);
     expect(runtime.getCheckpoint()?.refusalPaused).toBe(true);
-    expect(runtime.getCheckpoint()?.consecutiveCapabilityRefusals).toBe(2);
+    expect(runtime.getCheckpoint()?.consecutiveCapabilityRefusals).toBe(3);
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('已自动重试 2/2 次');
     expect(runtime.getCheckpoint()?.pauseReason).toContain('新会话无损接续');
 
     // Manual retry via sendProtocolReminder sends pure-text prompt; if it ALSO refuses,
-    // runtime pauses immediately (does NOT launch 2 more auto-reminds!).
+    // runtime pauses immediately (does NOT launch 2 more auto-retries!).
     await runtime.sendProtocolReminder({ tabId: 1 });
     const manualRetryMsg = sentMessages[sentMessages.length - 1]!;
     expect(manualRetryMsg).toContain('纯文本助手');
@@ -795,13 +834,13 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     expect(manualRetryMsg).not.toContain('我是一个文本 AI');
     expect(manualRetryMsg).not.toContain('本地磁盘');
 
-    const sentBeforeThirdRefusal = sentMessages.length;
+    const sentBeforeFourthRefusal = sentMessages.length;
     emitReply('我只是一个文本 AI，在这方面没法帮到你。', []);
     await vi.waitFor(() => {
       expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
     });
-    expect(sentMessages.length).toBe(sentBeforeThirdRefusal);
-    expect(runtime.getCheckpoint()?.consecutiveCapabilityRefusals).toBe(3);
+    expect(sentMessages.length).toBe(sentBeforeFourthRefusal);
+    expect(runtime.getCheckpoint()?.consecutiveCapabilityRefusals).toBe(4);
 
     // Clean-slate handoffs MUST preserve realGoal and NEVER leak refusal text!
     const compactionHandoff = runtime.buildCompactionHandoff();
@@ -809,11 +848,173 @@ describe('transient capability disclaimer detection, nudge framing, and Workbenc
     expect(compactionHandoff).not.toContain('我只会生成文本');
     expect(compactionHandoff).not.toContain('我是一个文本 AI');
     expect(compactionHandoff).not.toContain('我只是一个文本 AI');
+    expect(compactionHandoff).not.toContain('不具备这方面的信息或能力');
     expect(compactionHandoff).not.toContain('拒答/能力限制');
 
     const checkpointHandoff = buildCheckpointHandoffPrompt(runtime.getCheckpoint()!);
     expect(checkpointHandoff).toContain(realGoal);
     expect(checkpointHandoff).not.toContain('拒答/能力限制');
+
+    runtime.dispose();
+  });
+
+  it('caps capability refusal auto-retry to 1 when a prior protocol-drift recovery already fired in the same failure chain', async () => {
+    const listeners = new Set<(ev: AdapterEvent) => void>();
+    const sentMessages: string[] = [];
+    const snap: ConversationSnapshot = {
+      route: '/app/refusal-chain-cap',
+      conversationKey: 'conv:refusal-chain-cap',
+      assistantMessageKey: null,
+      userMessageKey: null,
+      assistantTurnCount: 0,
+      userTurnCount: 0,
+      text: '',
+      gcbCodeBlocks: [],
+      generating: false,
+      draft: '',
+      error: null,
+      platformBlocked: false,
+      documentId: 'doc-refusal-cap',
+    };
+    const adapter: PlatformAdapter = {
+      async snapshot() {
+        return structuredClone(snap);
+      },
+      async send(text): Promise<SendReceipt> {
+        sentMessages.push(text);
+        snap.userTurnCount += 1;
+        snap.userMessageKey = `u:${snap.userTurnCount}`;
+        return {
+          ok: true,
+          submittedAtMs: Date.now(),
+          userMessageKey: snap.userMessageKey,
+          assistantBaselineKey: snap.assistantMessageKey,
+          assistantBaselineCount: snap.assistantTurnCount,
+        };
+      },
+      observe(cb) {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+      async stopGeneration() {},
+      markTurnBaseline() {},
+    };
+    const emitReply = (text: string, gcbCodeBlocks: string[] = []) => {
+      snap.assistantTurnCount += 1;
+      snap.assistantMessageKey = `a:${snap.assistantTurnCount}`;
+      snap.text = text;
+      snap.displayProse = text;
+      snap.gcbCodeBlocks = gcbCodeBlocks;
+      snap.hasResponseActions = true;
+      for (const cb of listeners) {
+        cb({ type: 'turn_completed', snapshot: structuredClone(snap) });
+      }
+    };
+    const host: ToolClient = {
+      onDisconnect: () => () => {},
+      async hello() {
+        return {
+          hostName: 'com.geminicoding.bridge',
+          hostVersion: '0.2.1',
+          protocolVersion: 1,
+          os: 'windows',
+          arch: 'x86_64',
+          maxFrameBytes: 262144,
+          privilegeNotice: 'Current user privilege',
+          capabilities: [],
+        };
+      },
+      async health() {
+        return { status: 'ok' };
+      },
+      async listWorkspaces() {
+        return [];
+      },
+      async pickWorkspace() {
+        return {
+          workspaceId: 'ws-1',
+          name: 'gemini-coding-bridge',
+          displayHint: 'E:/winsegit/gemini-coding-bridge',
+          allowSendToGemini: true,
+          lastUsedAtMs: Date.now(),
+        };
+      },
+      async revokeWorkspace() {},
+      async bindSession() {
+        return { projectName: 'gemini-coding-bridge' };
+      },
+      async closeSession() {},
+      async previewTool(params) {
+        return {
+          operationId: params.operationId,
+          tool: params.name,
+          requiresApproval: false,
+          summary: `Preview ${params.name}`,
+          expectedHashes: [],
+          risks: [],
+        };
+      },
+      async approveTool(params) {
+        return { approvalId: `apr-${params.operationId}`, expiresAtMs: Date.now() + 60_000 };
+      },
+      async callTool() {
+        return { files: [] };
+      },
+      async pollJob() {
+        return { jobId: 'j1', running: false, exitCode: 0, stdout: '', stderr: '' };
+      },
+      async stopJob() {
+        return { jobId: 'j1', stopped: true };
+      },
+      async operationStatus(operationId) {
+        return { operationId, found: false, state: 'NOT_FOUND' };
+      },
+      async exportLogs() {
+        return { dataDirHint: '', operations: [] };
+      },
+      async clearLogs() {
+        return {};
+      },
+    };
+
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store, { aiPollIntervalMs: 0 });
+    await runtime.startTask({
+      tabId: 1,
+      workspaceId: 'ws-1',
+      userTask: '修复 lib/ontology_manager/model/functions_detail.dart 的编译错误',
+      mode: 'agent',
+      autoSend: true,
+    });
+
+    // Round 1: Shorthand protocol drift consumes the 1-retry driftBudget
+    const sentBeforeDrift = sentMessages.length;
+    emitReply('{"tool":"read_files","args":{"files":[{"path":"lib/ontology_manager/model/functions_detail.dart"}]}}', []);
+    await vi.waitFor(() => {
+      expect(sentMessages.length).toBe(sentBeforeDrift + 1);
+      expect(runtime.getCheckpoint()?.round).toBe(2);
+    });
+
+    // Round 2: Subsequent capability refusal gets at most 1/1 auto-retry (2 total auto-sends in chain)
+    const sentBeforeRefusal1 = sentMessages.length;
+    emitReply('我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。', []);
+    await vi.waitFor(() => {
+      expect(sentMessages.length).toBe(sentBeforeRefusal1 + 1);
+      expect(runtime.getCheckpoint()?.round).toBe(3);
+      expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
+    });
+
+    // Round 3: Second refusal pauses immediately (1/1 exhausted)
+    const sentBeforeRefusal2 = sentMessages.length;
+    emitReply('我只是一个语言模型，无法提供这方面的帮助。', []);
+    await vi.waitFor(() => {
+      expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+    });
+    expect(sentMessages.length).toBe(sentBeforeRefusal2);
+    expect(runtime.getCheckpoint()?.refusalPaused).toBe(true);
+    expect(runtime.getCheckpoint()?.consecutiveCapabilityRefusals).toBe(2);
+    expect(runtime.getCheckpoint()?.pauseReason).toContain('已自动重试 1/1 次');
 
     runtime.dispose();
   });

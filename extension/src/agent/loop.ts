@@ -43,9 +43,7 @@ import {
   buildSubagentTaskPrompt,
   buildTurnProtocolFooter,
   isAnyModelCapabilityRefusal,
-  isLikelyModelRefusal,
   isRefusalPauseReason,
-  isTransientCapabilityDisclaimer,
 } from '../protocol/prompt';
 import { McpCatalogRegistry } from '../mcp/catalog';
 import {
@@ -129,6 +127,7 @@ import {
 import { BackgroundJobReactor } from './job-reactor';
 import {
   DriftRecoveryBudget,
+  MAX_CAPABILITY_REFUSAL_AUTO_RETRIES,
   MissingEnvelopeReminderBudget,
 } from './recovery-budget';
 import {
@@ -5216,10 +5215,7 @@ export class AgentRuntime {
     if (!env && parsed.kind === 'plain_text') {
       const priorAssistantProse = getLastAssistantProse(cp);
       const trimmedProse = cleanProse.trim();
-      const refusalDetected = isLikelyModelRefusal(trimmedProse);
-      const capabilityDisclaimerDetected =
-        !refusalDetected && isTransientCapabilityDisclaimer(trimmedProse);
-      const anyCapabilityRefusal = refusalDetected || capabilityDisclaimerDetected;
+      const anyCapabilityRefusal = isAnyModelCapabilityRefusal(trimmedProse);
       const questionDetected =
         Boolean(trimmedProse) && !anyCapabilityRefusal && isLikelyPlainTextQuestion(trimmedProse);
       const hasRunningJobs =
@@ -5305,17 +5301,19 @@ export class AgentRuntime {
         const streak = (cp.consecutiveCapabilityRefusals ?? 0) + 1;
         cp.consecutiveCapabilityRefusals = streak;
         const excerpt = trimmedProse.slice(0, 120);
+        const priorDriftConsumed = this.driftBudget.getRemaining() === 0;
+        let hasComposerDraft = false;
 
-        // Allow at most 1 calm, pure-text JSON reframe on the FIRST transient text-AI disclaimer.
-        // Hard language-model refusals or 2+ consecutive disclaimers prove the thread context is
-        // poisoned by prior refusal turns: halt immediately and recommend a clean new-session handoff.
-        if (capabilityDisclaimerDetected && streak === 1) {
+        // Directly auto-retry 1-2 times (bounded by MAX_CAPABILITY_REFUSAL_AUTO_RETRIES and
+        // missingEnvelopeBudget) on ANY capability refusal / language-model boilerplate reply
+        // before pausing, since web models frequently emit transient false-positive refusals
+        // that recover immediately on a calm pure-text JSON re-prompt.
+        if (streak <= MAX_CAPABILITY_REFUSAL_AUTO_RETRIES) {
           const latestSnap = await this.adapter.snapshot().catch(() => null);
-          const hasComposerDraft = Boolean(
+          hasComposerDraft = Boolean(
             latestSnap && !latestSnap.workbenchFull && latestSnap.draft.trim().length > 0,
           );
           const uiAvailable = this.uiPanelConnected || Boolean(this.subagentContext);
-          const priorDriftConsumed = this.driftBudget.getRemaining() === 0;
           if (
             this.missingEnvelopeBudget.canAutoRemind({
               autoSend: cp.autoSend,
@@ -5345,11 +5343,12 @@ export class AgentRuntime {
                 hintedTools: effectiveHints,
                 taskContext: activeTaskGoal,
                 recentProgress: priorAssistantProse,
+                attempt: step.attempt,
               });
               const platformLabel = resolvePlatformStatusLabel(cp.platform);
               this.appendLog(
                 'protocol',
-                `[能力限制单次纯文本自愈 1/1] 检测到瞬时文本限制回复，已改用纯文本 JSON 提示重试`,
+                `[能力限制自动重试 ${step.attempt}/${step.max}] 检测到模型能力限制/拒答回复，已改用纯文本 JSON 提示重试`,
                 trimmedProse.slice(0, 600),
               );
               cp.pendingOutboundText = reminderPrompt;
@@ -5361,7 +5360,7 @@ export class AgentRuntime {
               cp.state = 'SEND_RESULT';
               cp.sendingOutbound = true;
               cp.phaseStartedAtMs = Date.now();
-              cp.currentActivity = `检测到 ${platformLabel} 短暂能力限制提示，正在尝试 1 次纯文本 JSON 提醒恢复...`;
+              cp.currentActivity = `检测到 ${platformLabel} 能力限制回复，正在自动重试 (${step.attempt}/${step.max})...`;
               await this.persistAndEmit();
               await this.confirmAndSendPending();
               return;
@@ -5369,12 +5368,17 @@ export class AgentRuntime {
           }
         }
 
+        const maxAllowed = this.missingEnvelopeBudget.getMax(priorDriftConsumed);
+        const usedRetries = this.missingEnvelopeBudget.getUsed();
+        const retryExhaustedNote =
+          usedRetries > 0 ? `已自动重试 ${usedRetries}/${maxAllowed} 次，` : '';
         cp.driftPaused = true;
         cp.refusalPaused = true;
         this.appendLog('error', `模型返回拒答/能力限制（连续第 ${streak} 次）：${excerpt}`);
-        const pauseMsg =
-          streak >= 2
-            ? `当前会话已连续 ${streak} 次触发模型拒答/能力限制（「${excerpt}」），上下文已被拒答记录污染，继续在本会话内发送提醒通常无法修正；推荐点击「新会话无损接续 →」在干净新会话续跑，或切换至备用通道`
+        const pauseMsg = hasComposerDraft
+          ? `模型返回拒答/能力限制（「${excerpt}」；输入框存在未发送草稿，已停止自动重试），推荐点击「新会话无损接续 →」在干净新会话续跑，或尝试「纯文本格式重试」/ 切换至备用通道`
+          : streak >= 2
+            ? `当前会话已连续 ${streak} 次触发模型拒答/能力限制（${retryExhaustedNote}最新回复：「${excerpt}」），上下文已被拒答记录污染，继续在本会话内发送提醒通常无法修正；推荐点击「新会话无损接续 →」在干净新会话续跑，或切换至备用通道`
             : `模型返回拒答/能力限制（「${excerpt}」），推荐点击「新会话无损接续 →」在干净新会话续跑，或尝试「纯文本格式重试」/ 切换至备用通道`;
         await this.transitionToPaused(pauseMsg);
         return;
