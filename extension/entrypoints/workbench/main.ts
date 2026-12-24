@@ -33,7 +33,9 @@ import {
   loadWorkbenchUiStateSync,
   patchWorkbenchUiState,
 } from '../../src/workbench/workbench-state';
+import { COMPILE_ENABLE_FLOW } from '../../src/platform/build-config';
 import { DockUiController, enhanceWorkbenchWithDockUi } from '../../src/workbench/dock-workbench-ui';
+import { enhanceWorkbenchWithFlowBatchPill, FlowBatchPillController } from '../../src/workbench/flow-batch-pill';
 import { GeminiComposerToolsSnapshot } from '../../src/adapter/gemini/composer-tools';
 import { WORKBENCH_HANDOFF_STORAGE_KEY } from '../../src/background/composer-bridge';
 import { WorkspaceFileSuggestItem } from '../../src/native/client';
@@ -124,7 +126,7 @@ function bootstrapWorkbench(): void {
   const isLatestExternalConversation = (): boolean =>
     Boolean(sessionSync.getLatestState()?.activeTabGemini?.isExternalConversation);
 
-  const workbenchController: WorkbenchController & DockUiController = {
+  const workbenchController: WorkbenchController & DockUiController & FlowBatchPillController = {
       async openSetupPage() {
         await sendScopedAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
       },
@@ -723,6 +725,22 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
       return r.restoredFiles;
     },
+    ...(COMPILE_ENABLE_FLOW
+      ? {
+          async pauseFlowBatch() {
+            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'pauseFlowBatch' });
+            if (r.state) applyState(r.state);
+          },
+          async resumeFlowBatch() {
+            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'resumeFlowBatch' });
+            if (r.state) applyState(r.state);
+          },
+          async focusFlowTab() {
+            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'focusFlowTab' });
+            if (r.state) applyState(r.state);
+          },
+        }
+      : {}),
   };
 
   const baseWorkbenchApp = mountWorkbenchApp(root, workbenchController, { embedded });
@@ -730,7 +748,13 @@ function bootstrapWorkbench(): void {
     root,
     enhanceWorkbenchTimelineAndTooltips(
       root,
-      enhanceWorkbenchWithDockUi(root, workbenchController, baseWorkbenchApp),
+      COMPILE_ENABLE_FLOW
+        ? enhanceWorkbenchWithFlowBatchPill(
+            root,
+            workbenchController,
+            enhanceWorkbenchWithDockUi(root, workbenchController, baseWorkbenchApp),
+          )
+        : enhanceWorkbenchWithDockUi(root, workbenchController, baseWorkbenchApp),
     ),
   );
 
