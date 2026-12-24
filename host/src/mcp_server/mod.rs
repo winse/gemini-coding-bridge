@@ -1003,6 +1003,83 @@ pub fn exposed_mcp_tools() -> Value {
                     "tags": { "type": "array", "items": { "type": "string" } }
                 }
             }
+        },
+        {
+            "name": "flow_inspect",
+            "description": "Zero-credit read-only health probe of Google Flow in the managed browser tab: checks Google authentication, auto-disables Flow Agent conversational mode, reads remaining AI credits & available models, and runs 3-tier DOM selector health inspection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ensure_tab_open": { "type": "boolean", "description": "Open a managed compact Flow window if none is open (default true)." },
+                    "auto_disable_agent_mode": { "type": "boolean", "description": "Automatically switch off Flow Agent conversational mode if active (default true)." }
+                }
+            }
+        },
+        {
+            "name": "flow_init_project",
+            "description": "Initialize a 5-layer Google Flow media project directory (01_candidates..05_final) inside FlowStudio/, validate manifest.json (including pre-verified polyphonic pinyin_tokens), and atomically write manifest.json and initial jobs.json offline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "description": "Optional authorized workspace ID or folder name." },
+                    "workspace_dir": { "type": "string", "description": "Optional authorized FlowStudio or parent workspace root path." },
+                    "project_dir_name": { "type": "string", "description": "Optional directory name under FlowStudio/ (defaults to manifest.project_id)." },
+                    "manifest": { "type": "object", "description": "Flow manifest.json v1.0 object (style_lock, negative_constraints, characters, shots with pinyin_tokens)." },
+                    "overwrite_manifest": { "type": "boolean", "description": "Allow replacing an existing manifest.json (default true)." },
+                    "auto_advance_videos": { "type": "boolean", "description": "Automatically trigger Stage 2 video batch once 02_approved/ has all start frames (default false)." }
+                },
+                "required": ["manifest"]
+            }
+        },
+        {
+            "name": "flow_batch_run",
+            "description": "Submit a batch of shots to Google Flow for Stage 1 ('images' -> 01_candidates/) or Stage 2 ('videos' from 02_approved/ -> 03_clips/) with automatic >4 shot batch splitting, 6-14s random jitter, dry_run support, and paused_needs_human circuit breaker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
+                    "project_id": { "type": "string", "description": "Target Flow project_id or directory name." },
+                    "project_dir": { "type": "string", "description": "Optional relative or authorized path to the Flow project folder." },
+                    "stage": { "type": "string", "enum": ["images", "videos"], "description": "Pipeline generation stage ('images' or 'videos')." },
+                    "shot_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of shot_ids to run." },
+                    "dry_run": { "type": "boolean", "description": "Verify mode switching, asset attachment, and prompt entry without spending Flow credits." },
+                    "force": { "type": "boolean", "description": "Re-run shots even if outputs already exist on disk (default false)." },
+                    "auto_advance_videos": { "type": "boolean", "description": "Arm directory watcher to auto-trigger Stage 2 once 02_approved/ is complete." }
+                },
+                "required": ["stage"]
+            }
+        },
+        {
+            "name": "flow_get_status",
+            "description": "Read and reconcile jobs.json against actual disk files in 01_candidates/, 02_approved/, 03_clips/, and 05_final/ offline (zero credits, no browser popup), returning per-shot progress and any paused_needs_human diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "project_dir": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "flow_assemble_video",
+            "description": "Assemble rendered Veo 3.1 clips in 03_clips/ into the final 1080p MP4 in 05_final/ using assemble_poem.py + FFmpeg (parent/child custom audio priority + Mandarin child-voice TTS fallback, -16dB ambient ducking, smooth duration alignment, and dual-layer tone-marked Pinyin .ass subtitles).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string" },
+                    "workspace_dir": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "project_dir": { "type": "string" },
+                    "output_filename": { "type": "string", "description": "Optional custom MP4 filename inside 05_final/." },
+                    "tts_voice": { "type": "string", "description": "Mandarin TTS voice name when custom audio is absent (default zh-CN-XiaoshuangNeural)." },
+                    "bgm_duck_db": { "type": "number", "description": "Ambient audio baseline attenuation in dB (default -16)." },
+                    "crossfade_sec": { "type": "number", "description": "Crossfade duration between shots in seconds (default 0.35)." },
+                    "dry_run": { "type": "boolean", "description": "Generate dual-layer Pinyin .ass subtitles and alignment plan without invoking FFmpeg encode." }
+                }
+            }
         }
     ])
 }

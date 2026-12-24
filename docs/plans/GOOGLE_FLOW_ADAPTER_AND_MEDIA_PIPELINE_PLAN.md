@@ -1,6 +1,6 @@
 # Google Flow 适配器与自动化音视频制片流水线扩展计划（Google Flow Adapter & Media Pipeline Plan）
 
-* **状态**：计划已立项落库，待启动 Phase 1 实施（基于最新 `v0.3.10` / `88f70f0` 基线制定）
+* **状态**：Phase 1–5 已全部编码落地并通过全量单测与构建校验（基于 `v0.3.10` / `88f70f0` 基线实施完成）
 * **日期**：2026-12-24
 * **目标分支**：`feat/flow-media-adapter`
 * **落库路径**：`docs/plans/GOOGLE_FLOW_ADAPTER_AND_MEDIA_PIPELINE_PLAN.md`
@@ -361,8 +361,8 @@ Google Labs 前端迭代频繁，严禁单一依赖混淆 CSS 类名：
 ### 6.2 实施跟踪清单
 
 - [x] **Plan 落库**：提交 `docs/plans/GOOGLE_FLOW_ADAPTER_AND_MEDIA_PIPELINE_PLAN.md` 并更新 `docs/README.md` 索引
-- [ ] **Phase 1**：`__GCB_ENABLE_FLOW__` 编译期风味隔离 + Flow 真实 DOM/RPC 采样 + `flow_inspect` 只读健康探测
-- [ ] **Phase 2**：`FlowAdapter` 文生图 / `dryRun` 执行器 + `flow-download-router.ts` 白名单落盘至 Google Drive
-- [ ] **Phase 3**：`gcb-host` 本机回环一次性 Token 图片流服务 + Flow Frames / Ingredients 首帧图挂载生视频
-- [ ] **Phase 4**：`jobs.json` 断点账本、超过 4 镜拆批随机抖动节流、`paused_needs_human` 熔断续跑与 Drive 目录监听
-- [ ] **Phase 5**：`assemble_poem.py`（亲子原声/TTS + 环境音闪避 + 双层拼音 `.ass` 字幕 + FFmpeg）与《清平乐·村居》首片验收
+- [x] **Phase 1**：`__GCB_ENABLE_FLOW__` 编译期风味隔离 + Flow 双世界 DOM/RPC 只读观测 + `flow_inspect` 只读健康探测
+- [x] **Phase 2**：`FlowAdapter` 文生图 / `dryRun` 执行器 + `flow-download-router.ts` 白名单落盘至 Google Drive + `gcb-setup init-flow-studio`
+- [x] **Phase 3**：`gcb-host` 本机回环一次性 Token 图片流服务（60s TTL / 读后即焚）+ 同项目卡片直引与 `DataTransfer` 首帧挂载生视频
+- [x] **Phase 4**：`jobs.json` 断点账本、超过 4 镜拆批随机抖动节流、`paused_needs_human` 熔断续跑、标签页自愈与 Drive 目录监听
+- [x] **Phase 5**：`assemble_poem.py`（亲子原声/TTS + 环境音闪避 + 双层拼音 `.ass` 字幕 + FFmpeg）、5 个 MCP/RPC 工具注册与《清平乐·村居》全链路验收
