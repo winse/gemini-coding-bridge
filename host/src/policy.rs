@@ -240,6 +240,8 @@ pub enum ToolCategory {
     ShellCommand,
     JobControl,
     LessonWrite,
+    FlowRead,
+    FlowMutate,
     ExternalMcp,
 }
 
@@ -255,6 +257,10 @@ pub fn classify_tool(name: &str) -> HostResult<ToolCategory> {
         "run_command" | "start_job" => Ok(ToolCategory::ShellCommand),
         "poll_job" | "stop_job" => Ok(ToolCategory::JobControl),
         "lesson_record" => Ok(ToolCategory::LessonWrite),
+        "flow_inspect" | "flow_get_status" => Ok(ToolCategory::FlowRead),
+        "flow_init_project" | "flow_batch_run" | "flow_assemble_video" => {
+            Ok(ToolCategory::FlowMutate)
+        }
         _ => Err(HostError::tool_not_found(format!("Unknown tool '{name}'"))),
     }
 }
@@ -392,12 +398,27 @@ impl PolicyEngine {
     ) -> HostResult<()> {
         let category = classify_tool(tool_name)?;
         match category {
-            ToolCategory::ReadSearch | ToolCategory::JobControl => Ok(()),
+            ToolCategory::ReadSearch | ToolCategory::JobControl | ToolCategory::FlowRead => Ok(()),
             ToolCategory::LessonWrite => match mode {
                 PermissionMode::Ask => Err(HostError::permission_denied(
                     "Tool 'lesson_record' is forbidden in 'Ask' mode",
                 )),
                 PermissionMode::Edit | PermissionMode::Agent => Ok(()),
+            },
+            ToolCategory::FlowMutate => match mode {
+                PermissionMode::Ask => Err(HostError::permission_denied(
+                    format!("Flow media tool '{tool_name}' is forbidden in 'Ask' mode"),
+                )),
+                PermissionMode::Edit => self.verify_and_consume_approval(
+                    approval_id,
+                    workspace_id,
+                    session_id,
+                    operation_id,
+                    tool_name,
+                    args,
+                    &[],
+                ),
+                PermissionMode::Agent => Ok(()),
             },
             ToolCategory::ExternalMcp => self.verify_and_consume_approval(
                 approval_id,

@@ -1,3 +1,4 @@
+import { COMPILE_ENABLE_FLOW, COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import { getActiveRoundOneBootstrapOptions } from './bootstrap-config';
 import { buildProgressiveMcpPromptSection, McpToolDescriptor } from '../mcp/catalog';
 import type { WorkspaceBootstrapSnapshot } from '../native/client';
@@ -17,6 +18,8 @@ export interface PromptContext {
   /** Optional permission mode; when `'ask'`, mutating built-in tools and edit rules are omitted. */
   mode?: PromptPermissionMode;
   enableSubagents?: boolean;
+  /** Optional override to expose Google Flow media pipeline tools in prompt (defaults to `COMPILE_ENABLE_FLOW`). */
+  enableFlowTools?: boolean;
   mcpTools?: McpToolDescriptor[];
   readOnlyMcpOnly?: boolean;
   /** Whether the active platform provides Gemini native cloud connectors (default `true`). */
@@ -48,7 +51,7 @@ export interface SubagentPromptContext {
   readOnlyMcpOnly?: boolean;
 }
 
-export const TOOL_SIGNATURES: Record<BuiltinToolName, string> = {
+export const TOOL_SIGNATURES = ({
   project_info: '- project_info({}) -> 项目语言与顶层摘要（args 须传 {}）',
   list_files: '- list_files({path?, depth?, limit?, cursor?}) -> 默认 depth=3、limit=500（最大 2000）',
   search:
@@ -76,7 +79,21 @@ export const TOOL_SIGNATURES: Record<BuiltinToolName, string> = {
     '- lesson_search({query?, id?, command?, tags?, limit?}) -> 检索全局跨项目经验库 (~/.gcb/lessons) 中的症状指纹、根因与已验证解法',
   lesson_record:
     '- lesson_record({title, fingerprints, rootCause, solution, id?, slug?, commands?, rootCauseConfirmed?, forbiddenAttempts?, verification?, tags?}) -> 排查解决通用问题后查重写入全局经验库（自动递增计数并同步索引；本机有 git 时顺带提交版本，无则忽略）',
-};
+  ...(COMPILE_INCLUDE_FLOW_CODE
+    ? {
+        flow_inspect:
+    '- flow_inspect({ensureTabOpen?, autoDisableAgentMode?}) -> 零积分探测 Google Flow 登录态、积分余额、模型列表与选择器三级健康度（自动关闭 Agent 对话模式）',
+  flow_init_project:
+    '- flow_init_project({manifest, projectDirName?, overwriteManifest?, folder?}) -> 在授权 FlowStudio/ 目录初始化 5 层制片目录并原子落盘 manifest.json 与 jobs.json',
+  flow_batch_run:
+    '- flow_batch_run({stage:"images"|"videos", projectDir?|projectId?, shotIds?, dryRun?, force?, autoAdvanceVideos?}) -> 按阶段批量驱动 Flow 生首帧图或视频（支持 dryRun 空跑、自动拆批抖动与 429/验证码熔断暂停）',
+  flow_get_status:
+    '- flow_get_status({projectDir?|projectId?, folder?}) -> 离线读取并核对 jobs.json 与磁盘候选图/审片图/视频片段进度及暂停诊断',
+        flow_assemble_video:
+          '- flow_assemble_video({projectDir?|projectId?, outputFilename?, ttsVoice?, bgmDuckDb?, crossfadeSec?, dryRun?}) -> 调用本地后制管线合成亲子原声/童声 TTS、环境音闪避与双层带声调拼音 .ass 字幕成片',
+      }
+    : {}),
+}) as Record<BuiltinToolName, string>;
 
 function isWindowsOs(os?: string): boolean {
   if (!os) return true;
@@ -185,6 +202,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
   const incLessonDisciplineRule = effectiveBootstrapOpts.includeLessonDisciplineRule !== false;
   const isReadOnlyMode = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
   const enableSub = ctx.enableSubagents !== false;
+  const enableFlow = COMPILE_INCLUDE_FLOW_CODE && (ctx.enableFlowTools ?? COMPILE_ENABLE_FLOW);
   const builtinToolNames: BuiltinToolName[] = isReadOnlyMode
     ? [
         'project_info',
@@ -200,6 +218,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
               'stop_subagent',
             ] as BuiltinToolName[])
           : []),
+        ...(COMPILE_INCLUDE_FLOW_CODE && enableFlow ? (['flow_inspect', 'flow_get_status'] as BuiltinToolName[]) : []),
       ]
     : [
         'project_info',
@@ -220,6 +239,15 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
               'wait_subagents',
               'followup_subagent',
               'stop_subagent',
+            ] as BuiltinToolName[])
+          : []),
+        ...(COMPILE_INCLUDE_FLOW_CODE && enableFlow
+          ? ([
+              'flow_inspect',
+              'flow_init_project',
+              'flow_batch_run',
+              'flow_get_status',
+              'flow_assemble_video',
             ] as BuiltinToolName[])
           : []),
       ];
