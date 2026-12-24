@@ -51,9 +51,10 @@ import {
 } from '../../src/workbench/timeline';
 import {
   clampResizedPaneWidth,
-  HIDE_LEFT_BREAKPOINT_PX,
+  EffectivePaneWidths,
   loadPaneWidthsAsync,
   loadPaneWidthsSync,
+  MIN_CENTER_PANE_WIDTH_PX,
   MIN_LEFT_PANE_WIDTH_PX,
   MIN_RIGHT_PANE_WIDTH_PX,
   PersistedPaneWidths,
@@ -384,8 +385,17 @@ export function mountWorkbenchApp(
   let userBubbleCheckScheduled = false;
   let streamScrollingTimer: ReturnType<typeof setTimeout> | null = null;
   let latestIsActiveRun = false;
-  let lastLeftAutoCollapsed =
-    (window.innerWidth || document.documentElement?.clientWidth || 1280) <= HIDE_LEFT_BREAKPOINT_PX;
+  let savedPaneWidths: PersistedPaneWidths = loadPaneWidthsSync();
+  const initialViewportWidth =
+    window.innerWidth || document.documentElement?.clientWidth || 1280;
+  const initialEffectivePane = resolveEffectivePaneWidths(savedPaneWidths, {
+    containerWidth: initialViewportWidth,
+    viewportWidth: initialViewportWidth,
+    showLeft,
+    showRight,
+  });
+  let lastLeftAutoCollapsed = !initialEffectivePane.canDockLeft;
+  let lastRightAutoHidden = initialEffectivePane.rightAutoHidden;
 
   function clearLeftOverlayEntering(layoutEl: HTMLElement | null = persistentLayoutEl): void {
     if (leftOverlayEnterTimer !== null) {
@@ -394,7 +404,6 @@ export function mountWorkbenchApp(
     }
     layoutEl?.classList.remove('left-overlay-entering');
   }
-  let savedPaneWidths: PersistedPaneWidths = loadPaneWidthsSync();
   let hasLocalPaneWidthMutation = false;
   let pendingRenderAfterResize = false;
   let wasConnected = root.isConnected;
@@ -1040,13 +1049,33 @@ export function mountWorkbenchApp(
     }
   }
 
-  function applyPaneWidths(layout: HTMLElement): void {
-    const effective = resolveEffectivePaneWidths(savedPaneWidths, {
-      containerWidth: getLayoutContainerWidth(layout),
-      viewportWidth: getViewportWidth(),
+  function computeEffectivePaneWidths(
+    layout: HTMLElement | null = persistentLayoutEl,
+  ): EffectivePaneWidths {
+    const viewportWidth = getViewportWidth();
+    const containerWidth = layout
+      ? getLayoutContainerWidth(layout)
+      : getLayoutContainerWidth(root);
+    return resolveEffectivePaneWidths(savedPaneWidths, {
+      containerWidth,
+      viewportWidth,
       showLeft,
       showRight,
     });
+  }
+
+  function applyPaneWidths(layout: HTMLElement): EffectivePaneWidths {
+    const containerWidth = getLayoutContainerWidth(layout);
+    const viewportWidth = getViewportWidth();
+    const effective = resolveEffectivePaneWidths(savedPaneWidths, {
+      containerWidth,
+      viewportWidth,
+      showLeft,
+      showRight,
+    });
+
+    layout.classList.toggle('auto-hide-left', effective.leftAutoHidden);
+    layout.classList.toggle('auto-hide-right', effective.rightAutoHidden);
 
     setOrRemoveCssVar(
       layout,
@@ -1078,7 +1107,33 @@ export function mountWorkbenchApp(
       rightHandle.setAttribute('aria-valuemax', String(effective.rightMaxPx));
       rightHandle.setAttribute('aria-valuenow', String(effective.rightPx));
     }
-    lastAppliedPaneWidthKey = `${showLeft ? 1 : 0}|${showRight ? 1 : 0}|${savedPaneWidths.leftWidthPx ?? ''}|${savedPaneWidths.rightWidthPx ?? ''}|${getViewportWidth()}`;
+    lastAppliedPaneWidthKey = `${showLeft ? 1 : 0}|${showRight ? 1 : 0}|${savedPaneWidths.leftWidthPx ?? ''}|${savedPaneWidths.rightWidthPx ?? ''}|${Math.round(containerWidth)}|${viewportWidth}`;
+    return effective;
+  }
+
+  function syncAutoHideState(
+    effective: EffectivePaneWidths,
+    opts: { deferRender?: boolean } = {},
+  ): boolean {
+    const nextLeftAutoCollapsed = !effective.canDockLeft;
+    const nextRightAutoHidden = effective.rightAutoHidden;
+    if (
+      nextLeftAutoCollapsed === lastLeftAutoCollapsed &&
+      nextRightAutoHidden === lastRightAutoHidden
+    ) {
+      return false;
+    }
+    lastLeftAutoCollapsed = nextLeftAutoCollapsed;
+    lastRightAutoHidden = nextRightAutoHidden;
+    if (!nextLeftAutoCollapsed && leftOverlayOpen) {
+      leftOverlayOpen = false;
+    }
+    if (opts.deferRender) {
+      pendingRenderAfterResize = true;
+    } else {
+      render();
+    }
+    return true;
   }
 
   const onResizePointerMove = (e: PointerEvent) => {
@@ -1091,11 +1146,15 @@ export function mountWorkbenchApp(
 
     if (!activeResize.moved) {
       activeResize.moved = true;
-      if (activeResize.otherWasShrunk && activeResize.otherVisibleWidthPx > 0) {
-        savedPaneWidths =
-          activeResize.side === 'left'
-            ? { ...savedPaneWidths, rightWidthPx: Math.round(activeResize.otherVisibleWidthPx) }
-            : { ...savedPaneWidths, leftWidthPx: Math.round(activeResize.otherVisibleWidthPx) };
+      if (
+        activeResize.side === 'left' &&
+        activeResize.otherWasShrunk &&
+        activeResize.otherVisibleWidthPx > 0
+      ) {
+        savedPaneWidths = {
+          ...savedPaneWidths,
+          rightWidthPx: Math.round(activeResize.otherVisibleWidthPx),
+        };
       }
     }
 
@@ -1107,7 +1166,7 @@ export function mountWorkbenchApp(
       activeResize.side,
       rawWidth,
       activeResize.containerWidth,
-      activeResize.otherVisibleWidthPx,
+      activeResize.side === 'left' ? activeResize.otherVisibleWidthPx : 0,
     );
 
     hasLocalPaneWidthMutation = true;
@@ -1115,7 +1174,8 @@ export function mountWorkbenchApp(
       activeResize.side === 'left'
         ? { ...savedPaneWidths, leftWidthPx: nextWidth }
         : { ...savedPaneWidths, rightWidthPx: nextWidth };
-    applyPaneWidths(activeResize.layout);
+    const effective = applyPaneWidths(activeResize.layout);
+    syncAutoHideState(effective, { deferRender: true });
   };
 
   function finishPaneResize(pointerId?: number): void {
@@ -1238,7 +1298,8 @@ export function mountWorkbenchApp(
           ? { ...savedPaneWidths, leftWidthPx: null }
           : { ...savedPaneWidths, rightWidthPx: null };
       savePaneWidths(savedPaneWidths);
-      applyPaneWidths(layout);
+      const effective = applyPaneWidths(layout);
+      syncAutoHideState(effective);
     });
 
     handle.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -1267,21 +1328,24 @@ export function mountWorkbenchApp(
             ? effective.leftPx
             : 0;
       const otherShrunk = side === 'left' ? effective.rightWasShrunk : effective.leftWasShrunk;
-      if (otherShrunk && otherWidth > 0) {
-        savedPaneWidths =
-          side === 'left'
-            ? { ...savedPaneWidths, rightWidthPx: otherWidth }
-            : { ...savedPaneWidths, leftWidthPx: otherWidth };
+      if (side === 'left' && otherShrunk && otherWidth > 0) {
+        savedPaneWidths = { ...savedPaneWidths, rightWidthPx: otherWidth };
       }
 
-      const nextWidth = clampResizedPaneWidth(side, currentWidth + delta, containerWidth, otherWidth);
+      const nextWidth = clampResizedPaneWidth(
+        side,
+        currentWidth + delta,
+        containerWidth,
+        side === 'left' ? otherWidth : 0,
+      );
       hasLocalPaneWidthMutation = true;
       savedPaneWidths =
         side === 'left'
           ? { ...savedPaneWidths, leftWidthPx: nextWidth }
           : { ...savedPaneWidths, rightWidthPx: nextWidth };
       savePaneWidths(savedPaneWidths);
-      applyPaneWidths(layout);
+      const nextEffective = applyPaneWidths(layout);
+      syncAutoHideState(nextEffective);
     });
 
     return handle;
@@ -1391,7 +1455,7 @@ export function mountWorkbenchApp(
     if (activeResize) {
       activeResize.containerWidth = getLayoutContainerWidth(layout);
     }
-    applyPaneWidths(layout);
+    const effective = applyPaneWidths(layout);
     const compTa = root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]');
     if (compTa) {
       autoResizeTextarea(compTa, {
@@ -1403,14 +1467,7 @@ export function mountWorkbenchApp(
     if (sidebarStore.openSidebarMenu) {
       closeSidebarMenu();
     }
-    const nextLeftAutoCollapsed = getViewportWidth() <= HIDE_LEFT_BREAKPOINT_PX;
-    if (nextLeftAutoCollapsed !== lastLeftAutoCollapsed) {
-      lastLeftAutoCollapsed = nextLeftAutoCollapsed;
-      if (!nextLeftAutoCollapsed && leftOverlayOpen) {
-        leftOverlayOpen = false;
-      }
-      render();
-    }
+    syncAutoHideState(effective, { deferRender: Boolean(activeResize) });
     scheduleSyncPinnedPrompt();
     if (
       persistentPinnedPromptRailEl &&
@@ -2035,8 +2092,10 @@ export function mountWorkbenchApp(
       ? (subagents.find((s) => s.conversationKey === activeConvKey) ?? null)
       : null;
 
-    const leftAutoCollapsed = getViewportWidth() <= HIDE_LEFT_BREAKPOINT_PX;
+    const effectivePane = computeEffectivePaneWidths(persistentLayoutEl);
+    const leftAutoCollapsed = !effectivePane.canDockLeft;
     lastLeftAutoCollapsed = leftAutoCollapsed;
+    lastRightAutoHidden = effectivePane.rightAutoHidden;
     if (!leftAutoCollapsed && leftOverlayOpen) {
       leftOverlayOpen = false;
     }
@@ -2044,6 +2103,7 @@ export function mountWorkbenchApp(
     const isLeftOverlayEntering = isLeftOverlayActive && !wasLeftOverlayActive;
     wasLeftOverlayActive = isLeftOverlayActive;
     const leftEffectivelyOpen = leftAutoCollapsed ? leftOverlayOpen : showLeft;
+    const rightEffectivelyOpen = effectivePane.rightVisible;
 
     let layout = persistentLayoutEl;
     let leftPane = persistentLeftPaneEl;
@@ -2389,7 +2449,9 @@ export function mountWorkbenchApp(
     }
 
     layout.classList.toggle('hide-left', !showLeft);
+    layout.classList.toggle('auto-hide-left', effectivePane.leftAutoHidden);
     layout.classList.toggle('hide-right', !showRight);
+    layout.classList.toggle('auto-hide-right', effectivePane.rightAutoHidden);
     layout.classList.toggle('left-overlay-open', isLeftOverlayActive);
     if (isLeftOverlayEntering) {
       clearLeftOverlayEntering(layout);
@@ -2418,7 +2480,7 @@ export function mountWorkbenchApp(
       btn.setAttribute('aria-expanded', leftEffectivelyOpen ? 'true' : 'false');
       btn.addEventListener('click', () => {
         hideTip();
-        if (getViewportWidth() <= HIDE_LEFT_BREAKPOINT_PX) {
+        if (!computeEffectivePaneWidths().canDockLeft) {
           leftOverlayOpen = !leftOverlayOpen;
           if (!leftOverlayOpen) {
             closeSidebarMenu();
@@ -2437,23 +2499,32 @@ export function mountWorkbenchApp(
     const createToggleRightBtn = (forEmbeddedTopbar = false): HTMLButtonElement => {
       const btn = toolItem('button', 'wb-btn wb-btn-ghost wb-pane-toggle-btn', {
         icon: createWorkbenchIcon(
-          showRight ? 'bp-double-chevron-left' : 'bp-double-chevron-right',
+          rightEffectivelyOpen ? 'bp-double-chevron-left' : 'bp-double-chevron-right',
           'wb-svg-icon wb-bp-icon',
         ),
         label: forEmbeddedTopbar
-          ? showRight
+          ? rightEffectivelyOpen
             ? '收起右栏'
             : '检查器'
-          : showRight
+          : rightEffectivelyOpen
             ? '收起检查器'
             : '展开检查器',
-        tip: showRight ? '收起右侧检查器' : '展开右侧检查器',
+        tip: rightEffectivelyOpen ? '收起右侧检查器' : '展开右侧检查器',
         testid: 'wb-btn-toggle-right',
         tier: 1,
         iconOnly: true,
       }) as HTMLButtonElement;
       btn.addEventListener('click', () => {
         hideTip();
+        const eff = computeEffectivePaneWidths();
+        if (!eff.canDockRight) {
+          showRight = true;
+          persistUiState({ saveVisibility: 'right' });
+          showToast(
+            `当前宽度不足，至少需要 ${MIN_CENTER_PANE_WIDTH_PX + MIN_RIGHT_PANE_WIDTH_PX}px 才能展开右侧面板`,
+          );
+          return;
+        }
         showRight = !showRight;
         persistUiState({ saveVisibility: 'right' });
         render();
@@ -2511,7 +2582,7 @@ export function mountWorkbenchApp(
     const inPageMode = state?.inPageWorkbenchMode ?? 'full';
     const topbarSignature = JSON.stringify({
       leftEffectivelyOpen,
-      showRight,
+      rightEffectivelyOpen,
       isEmbedded,
       inPageMode,
       hostConnected: Boolean(state?.hostConnected),
@@ -2897,13 +2968,13 @@ export function mountWorkbenchApp(
         void controller.setInPageWorkbenchMode?.('hidden');
       });
 
-      if (showRight) {
+      if (rightEffectivelyOpen) {
         topRight.append(geminiPill, splitBtn, collapseBtn);
       } else {
         topRight.append(geminiPill, createToggleRightBtn(true), splitBtn, collapseBtn);
       }
     } else {
-      if (showRight) {
+      if (rightEffectivelyOpen) {
         topRight.append(platformSeg, geminiPill);
       } else {
         topRight.append(platformSeg, geminiPill, createToggleRightBtn(false));
@@ -3366,7 +3437,7 @@ export function mountWorkbenchApp(
     // ================= RIGHT CONTEXT INSPECTOR =================
     const fleetCount = subagents.length + bgJobs.length;
     const rightHeaderSignature = JSON.stringify({
-      showRight,
+      rightEffectivelyOpen,
       rightTab,
       modifiedCount: cp?.modifiedFiles.length ?? 0,
       fleetCount,
@@ -3380,7 +3451,7 @@ export function mountWorkbenchApp(
     if (shouldRebuildRightHeader) {
       const prevRightTabsScrollLeft = rTabs ? rTabs.scrollLeft : 0;
       const nextHeaderNodes: HTMLElement[] = [];
-      if (showRight) {
+      if (rightEffectivelyOpen) {
         nextHeaderNodes.push(createToggleRightBtn(false));
       }
       const nextTabs = el('div', 'wb-right-tabs');
@@ -3442,7 +3513,7 @@ export function mountWorkbenchApp(
     rBody.dataset.rightViewKey = rightBodyViewKey;
 
     let rightBodyRebuilt = false;
-    if (!showRight && rightTab !== 'progress') {
+    if (!rightEffectivelyOpen && rightTab !== 'progress') {
       // Skip building expensive Diff/Logs/Fleet/MCP DOM while the right inspector is collapsed!
       if (lastRightBodyViewKey !== null && lastRightBodyViewKey !== rightBodyViewKey) {
         rBody.scrollTop = 0;
@@ -3776,10 +3847,9 @@ export function mountWorkbenchApp(
       persistentLeftBackdropEl.remove();
       persistentLeftBackdropEl = null;
     }
-    const paneWidthKey = `${showLeft ? 1 : 0}|${showRight ? 1 : 0}|${savedPaneWidths.leftWidthPx ?? ''}|${savedPaneWidths.rightWidthPx ?? ''}|${getViewportWidth()}`;
+    const paneWidthKey = `${showLeft ? 1 : 0}|${showRight ? 1 : 0}|${savedPaneWidths.leftWidthPx ?? ''}|${savedPaneWidths.rightWidthPx ?? ''}|${Math.round(getLayoutContainerWidth(layout))}|${getViewportWidth()}`;
     if (layoutFreshlyMounted || paneWidthKey !== lastAppliedPaneWidthKey) {
       applyPaneWidths(layout);
-      lastAppliedPaneWidthKey = paneWidthKey;
     }
     if (pendingDiffResetTop) {
       pendingDiffResetTop = false;
@@ -3895,7 +3965,8 @@ export function mountWorkbenchApp(
     savedPaneWidths = loaded;
     const layout = root.querySelector<HTMLElement>('.wb-layout');
     if (layout) {
-      applyPaneWidths(layout);
+      const effective = applyPaneWidths(layout);
+      syncAutoHideState(effective);
       if (stickyBottom) {
         pinStreamToBottom();
       }

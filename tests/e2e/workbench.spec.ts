@@ -258,6 +258,9 @@ test.describe('V2 Primary 3-Pane AI Coding Workbench E2E', () => {
     await expect(page.getByTestId('wb-process-toggle')).toContainText('已耗时 1m 5s');
     await page.getByTestId('wb-process-toggle').click();
     await expect(page.getByTestId('wb-tool-chain')).toContainText('已探索 2 项');
+    if (await page.locator('.wb-layout.hide-right').count()) {
+      await page.getByTestId('wb-btn-toggle-right').click();
+    }
     await expect(page.getByTestId('wb-right-body')).toContainText('+  return a + b;');
     await page.screenshot({ path: join(screenshotDir, 'v2-workbench-02-active-conversation-diff.png') });
 
@@ -296,11 +299,49 @@ test.describe('V2 Primary 3-Pane AI Coding Workbench E2E', () => {
     expect(Math.round((await rightPane.boundingBox())!.width)).toBe(516);
     expect(Math.round((await centerPane.boundingBox())!.width)).toBe(Math.round(initialCenter - 220));
 
-    // Double-click both dividers resets widths back to default
-    await leftResizer.dblclick();
+    // Drag right divider well past the old 760px cap: left navigation auto-hides when remaining space < 160px,
+    // and right pane can grow all the way up to viewportWidth - MIN_CENTER (1380 - 320 = 1060px).
+    const rrBoxWide = (await rightResizer.boundingBox())!;
+    await page.mouse.move(rrBoxWide.x + rrBoxWide.width / 2, rrBoxWide.y + rrBoxWide.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(rrBoxWide.x + rrBoxWide.width / 2 - 460, rrBoxWide.y + rrBoxWide.height / 2, {
+      steps: 6,
+    });
+    await page.mouse.up();
+
+    expect(Math.round((await rightPane.boundingBox())!.width)).toBe(976);
+    expect(Math.round((await leftPane.boundingBox())!.width)).toBe(0);
+    expect(Math.round((await centerPane.boundingBox())!.width)).toBe(404);
+    await expect(page.locator('.wb-layout')).toHaveClass(/auto-hide-left/);
+    await expect(page.locator('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')).toBeVisible();
+
+    // Dragging even further left clamps only at center minimum (320px), giving right 1060px
+    const rrBoxMax = (await rightResizer.boundingBox())!;
+    await page.mouse.move(rrBoxMax.x + rrBoxMax.width / 2, rrBoxMax.y + rrBoxMax.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(40, rrBoxMax.y + rrBoxMax.height / 2, { steps: 6 });
+    await page.mouse.up();
+
+    expect(Math.round((await rightPane.boundingBox())!.width)).toBe(1060);
+    expect(Math.round((await centerPane.boundingBox())!.width)).toBe(320);
+
+    // Double-click right divider resets right width and restores docked left navigation automatically
     await rightResizer.dblclick();
+    await expect(page.locator('.wb-layout')).not.toHaveClass(/auto-hide-left/);
+    expect(Math.round((await leftPane.boundingBox())!.width)).toBe(348);
+    expect(Math.round((await rightPane.boundingBox())!.width)).toBe(396);
+
+    // Double-click left divider resets left width back to default
+    await leftResizer.dblclick();
     expect(Math.round((await leftPane.boundingBox())!.width)).toBe(248);
     expect(Math.round((await rightPane.boundingBox())!.width)).toBe(396);
+
+    // Narrow viewport (700px >= 320 + 240): left hides automatically while right stays usable
+    await page.setViewportSize({ width: 700, height: 860 });
+    await expect(page.locator('.wb-layout')).toHaveClass(/auto-hide-left/);
+    expect(Math.round((await leftPane.boundingBox())!.width)).toBe(0);
+    expect(Math.round((await rightPane.boundingBox())!.width)).toBe(280);
+    expect(Math.round((await centerPane.boundingBox())!.width)).toBe(420);
   });
 
   test('keeps composer and sidebar footer visible inside viewport when chat stream overflows', async ({
@@ -486,5 +527,119 @@ test.describe('V2 Primary 3-Pane AI Coding Workbench E2E', () => {
       resolve(__dirname, '../../extension/test-results/workbench-screenshots');
     mkdirSync(screenshotDir, { recursive: true });
     await page.screenshot({ path: join(screenshotDir, 'v2-workbench-03-overflow-composer-visible.png') });
+  });
+
+  test('allows unlimited right inspector width while auto-hiding left navigation into overlay when space is tight', async ({
+    page,
+  }) => {
+    const repoRoot = resolve(__dirname, '../..');
+    const uxPolishCss = readFileSync(
+      resolve(repoRoot, 'extension/entrypoints/workbench/ux-polish.css'),
+      'utf-8',
+    );
+    await page.setViewportSize({ width: 1380, height: 860 });
+
+    const html = `
+      <!doctype html>
+      <html lang="zh-CN">
+        <head>
+          <meta charset="UTF-8" />
+          <title>Gemini Coding Bridge · Unlimited Right Pane E2E</title>
+          <style>${workbenchCss}\n${uxPolishCss}</style>
+        </head>
+        <body><div id="workbench-app"></div></body>
+      </html>
+    `;
+
+    await page.route('https://gemini.google.com/gcb-workbench-wide-right', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+    });
+
+    await page.goto('https://gemini.google.com/gcb-workbench-wide-right');
+    await page.addScriptTag({ content: bundleJs });
+
+    const now = Date.now();
+    await page.evaluate(
+      (st) => (window as unknown as { __bootWorkbenchE2E: (s: unknown) => void }).__bootWorkbenchE2E(st),
+      {
+        hostConnected: true,
+        hostError: null,
+        hostInfo: null,
+        workspaces: [
+          {
+            workspaceId: 'ws-wide',
+            name: 'gemini-coding-bridge',
+            displayHint: 'E:\\winsegit\\gemini-coding-bridge',
+            allowSendToGemini: true,
+            lastUsedAtMs: now,
+          },
+        ],
+        preferences: {
+          mode: 'agent',
+          autoSend: true,
+          selectedWorkspaceId: 'ws-wide',
+          agentAllowedCommands: [],
+        },
+        activeTabGemini: {
+          tabId: 1,
+          conversationKey: 'conv:wide',
+          documentId: 'd1',
+          generating: false,
+          hasDraft: false,
+        },
+        checkpoint: null,
+      },
+    );
+
+    // Open right inspector
+    await page.getByTestId('wb-btn-toggle-right').click();
+
+    const layout = page.locator('.wb-layout');
+    const leftPane = page.locator('.wb-left');
+    const centerPane = page.locator('.wb-center');
+    const rightPane = page.locator('.wb-right');
+    const rightResizer = page.getByTestId('wb-resizer-right');
+
+    // Drag right pane to 960px (well past old 760px cap): remaining for left = 1380 - 320 - 960 = 100 < 160 -> auto-hide left
+    const rrStart = (await rightResizer.boundingBox())!;
+    await page.mouse.move(rrStart.x + rrStart.width / 2, rrStart.y + rrStart.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(1380 - 960, rrStart.y + rrStart.height / 2, { steps: 8 });
+    await page.mouse.up();
+
+    await expect(layout).toHaveClass(/auto-hide-left/);
+    expect(Math.round((await rightPane.boundingBox())!.width)).toBe(960);
+    expect(Math.round((await leftPane.boundingBox())!.width)).toBe(0);
+    expect(Math.round((await centerPane.boundingBox())!.width)).toBe(420);
+
+    // Topbar left toggle opens left sidebar as a visible floating overlay drawer above the wide right pane
+    const topLeftToggle = page.locator('.wb-topbar-left [data-testid="wb-btn-toggle-left"]');
+    await expect(topLeftToggle).toBeVisible();
+    await topLeftToggle.click();
+    await expect(layout).toHaveClass(/left-overlay-open/);
+    const overlayBox = (await leftPane.boundingBox())!;
+    expect(Math.round(overlayBox.width)).toBeGreaterThanOrEqual(220);
+    await expect(leftPane).toHaveCSS('opacity', '1');
+    await expect(leftPane).toHaveCSS('pointer-events', 'auto');
+    await expect(leftPane).toHaveCSS('position', 'absolute');
+
+    // Clicking backdrop dismisses the overlay drawer
+    await page.getByTestId('wb-left-backdrop').click();
+    await expect(layout).not.toHaveClass(/left-overlay-open/);
+
+    // Dragging right pane all the way left clamps cleanly at 1380 - 320 = 1060px
+    const rrWide = (await rightResizer.boundingBox())!;
+    await page.mouse.move(rrWide.x + rrWide.width / 2, rrWide.y + rrWide.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(20, rrWide.y + rrWide.height / 2, { steps: 6 });
+    await page.mouse.up();
+    expect(Math.round((await rightPane.boundingBox())!.width)).toBe(1060);
+    expect(Math.round((await centerPane.boundingBox())!.width)).toBe(320);
+
+    // Double-click right divider resets right pane and automatically restores docked left navigation
+    await rightResizer.dblclick();
+    await expect(layout).not.toHaveClass(/auto-hide-left/);
+    expect(Math.round((await leftPane.boundingBox())!.width)).toBe(248);
+    expect(Math.round((await rightPane.boundingBox())!.width)).toBe(396);
   });
 });

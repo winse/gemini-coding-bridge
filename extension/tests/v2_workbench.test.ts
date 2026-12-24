@@ -13,9 +13,11 @@ import {
   isLongUserPrompt,
 } from '../src/workbench/timeline';
 import {
-  MAX_LEFT_PANE_WIDTH_PX,
+  clampResizedPaneWidth,
+  MIN_CENTER_PANE_WIDTH_PX,
   MIN_LEFT_PANE_WIDTH_PX,
   MIN_RIGHT_PANE_WIDTH_PX,
+  parsePersistedPaneWidths,
   resolveEffectivePaneWidths,
   WORKBENCH_PANE_WIDTHS_STORAGE_KEY,
 } from '../src/workbench/pane-layout';
@@ -873,9 +875,11 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
       expect(layout.style.getPropertyValue('--wb-left-width')).toBe('340px');
       expect(leftResizer.getAttribute('aria-valuenow')).toBe('340');
 
-      // Clamp to MAX_LEFT_PANE_WIDTH_PX
+      // Left pane has no artificial 480px cap: only bounded by right pane (396) + MIN_CENTER (320)
       window.dispatchEvent(makePointer('pointermove', 900));
-      expect(layout.style.getPropertyValue('--wb-left-width')).toBe(`${MAX_LEFT_PANE_WIDTH_PX}px`);
+      expect(layout.style.getPropertyValue('--wb-left-width')).toBe(
+        `${1400 - 396 - MIN_CENTER_PANE_WIDTH_PX}px`,
+      );
 
       // Drag back to 320px and release -> flushes deferred render and persists
       window.dispatchEvent(makePointer('pointermove', 320));
@@ -892,17 +896,61 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
       window.dispatchEvent(makePointer('pointermove', 900));
       expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe('500px');
 
-      // Clamp right divider to MIN_RIGHT_PANE_WIDTH_PX when dragged far right
+      // Drag right divider well past the old 760px cap:
+      // 1) At right=900 (1400 - 320 - 900 = 180 >= 160), left smoothly shrinks to 180px while staying docked
+      window.dispatchEvent(makePointer('pointermove', 500));
+      expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe('900px');
+      expect(afterFlushLayout.style.getPropertyValue('--wb-left-width')).toBe('180px');
+      expect(afterFlushLayout.classList.contains('auto-hide-left')).toBe(false);
+
+      // 2) At right=960 (1400 - 320 - 960 = 120 < 160), left auto-hides so right can keep growing
+      window.dispatchEvent(makePointer('pointermove', 440));
+      expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe('960px');
+      expect(afterFlushLayout.style.getPropertyValue('--wb-left-width')).toBe('');
+      expect(afterFlushLayout.classList.contains('auto-hide-left')).toBe(true);
+
+      // 3) Dragging even further clamps right only by MIN_CENTER_PANE_WIDTH_PX (1400 - 320 = 1080)
+      window.dispatchEvent(makePointer('pointermove', 100));
+      expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe(
+        `${1400 - MIN_CENTER_PANE_WIDTH_PX}px`,
+      );
+      expect(afterFlushLayout.classList.contains('auto-hide-left')).toBe(true);
+
+      // Clamp right divider to MIN_RIGHT_PANE_WIDTH_PX when dragged far right; left recovers automatically
       window.dispatchEvent(makePointer('pointermove', 1390));
       expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe(
         `${MIN_RIGHT_PANE_WIDTH_PX}px`,
       );
+      expect(afterFlushLayout.classList.contains('auto-hide-left')).toBe(false);
+      expect(afterFlushLayout.style.getPropertyValue('--wb-left-width')).toBe('320px');
 
+      // Release at a wide 960px right pane -> persists > 760px and moves left toggle to topbar for overlay access
+      window.dispatchEvent(makePointer('pointermove', 440));
+      window.dispatchEvent(makePointer('pointerup', 440));
+      expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe('960px');
+      expect(afterFlushLayout.classList.contains('auto-hide-left')).toBe(true);
+      expect(root.querySelector('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')).not.toBeNull();
+
+      // Clicking topbar toggle while left is auto-hidden by wide right opens left as an overlay drawer
+      root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]')!.click();
+      expect(afterFlushLayout.classList.contains('left-overlay-open')).toBe(true);
+      root.querySelector<HTMLElement>('[data-testid="wb-left-backdrop"]')!.click();
+      expect(afterFlushLayout.classList.contains('left-overlay-open')).toBe(false);
+
+      // Drag right back to 480px -> left automatically docks back at its saved 320px
+      const rightResizer3 = root.querySelector<HTMLElement>('[data-testid="wb-resizer-right"]')!;
+      rightResizer3.dispatchEvent(makePointer('pointerdown', 440));
       window.dispatchEvent(makePointer('pointermove', 920));
       window.dispatchEvent(makePointer('pointerup', 920));
       expect(afterFlushLayout.style.getPropertyValue('--wb-right-width')).toBe('480px');
+      expect(afterFlushLayout.classList.contains('auto-hide-left')).toBe(false);
+      expect(afterFlushLayout.style.getPropertyValue('--wb-left-width')).toBe('320px');
 
-      // Persisted values survive remount
+      // Persisted values survive remount (including wide right panes > 760px)
+      expect(parsePersistedPaneWidths({ leftWidthPx: 540, rightWidthPx: 1280 })).toEqual({
+        leftWidthPx: 540,
+        rightWidthPx: 1280,
+      });
       const root2 = document.createElement('div');
       document.body.appendChild(root2);
       mountWorkbenchApp(root2, makeController());
@@ -926,16 +974,76 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
       expect(window.localStorage.getItem(WORKBENCH_PANE_WIDTHS_STORAGE_KEY)).toBeNull();
       root2.remove();
 
-      // Responsive clamping keeps center >= 320px on narrow viewport while keeping min bounds
-      const narrowed = resolveEffectivePaneWidths(
+      // Wide screen: right panel is never artificially capped at 760px
+      const wideScreen = resolveEffectivePaneWidths(
+        { leftWidthPx: null, rightWidthPx: 1250 },
+        { containerWidth: 1920, viewportWidth: 1920, showLeft: true, showRight: true },
+      );
+      expect(wideScreen.leftVisible).toBe(true);
+      expect(wideScreen.rightVisible).toBe(true);
+      expect(wideScreen.leftPx).toBe(248);
+      expect(wideScreen.rightPx).toBe(1250);
+      expect(wideScreen.rightMaxPx).toBe(1920 - MIN_CENTER_PANE_WIDTH_PX);
+
+      // When right leaves >= MIN_LEFT (160), left shrinks smoothly to keep center >= 320px
+      const shrunkLeft = resolveEffectivePaneWidths(
+        { leftWidthPx: 420, rightWidthPx: 480 },
+        { containerWidth: 1000, viewportWidth: 1000, showLeft: true, showRight: true },
+      );
+      expect(shrunkLeft.leftVisible).toBe(true);
+      expect(shrunkLeft.leftPx).toBe(200);
+      expect(shrunkLeft.rightPx).toBe(480);
+      expect(shrunkLeft.leftWasShrunk).toBe(true);
+      expect(shrunkLeft.rightWasShrunk).toBe(false);
+
+      // When remaining space for left drops below MIN_LEFT (160), left auto-hides and right stays intact
+      const autoHiddenLeft = resolveEffectivePaneWidths(
         { leftWidthPx: 420, rightWidthPx: 620 },
         { containerWidth: 1000, viewportWidth: 1000, showLeft: true, showRight: true },
       );
-      expect(narrowed.leftPx).toBeGreaterThanOrEqual(MIN_LEFT_PANE_WIDTH_PX);
-      expect(narrowed.rightPx).toBeGreaterThanOrEqual(MIN_RIGHT_PANE_WIDTH_PX);
-      expect(narrowed.leftPx + narrowed.rightPx).toBeLessThanOrEqual(1000 - 320);
-      expect(narrowed.leftWasShrunk).toBe(true);
-      expect(narrowed.rightWasShrunk).toBe(true);
+      expect(autoHiddenLeft.leftVisible).toBe(false);
+      expect(autoHiddenLeft.leftAutoHidden).toBe(true);
+      expect(autoHiddenLeft.canDockLeft).toBe(false);
+      expect(autoHiddenLeft.leftPx).toBe(0);
+      expect(autoHiddenLeft.rightVisible).toBe(true);
+      expect(autoHiddenLeft.rightPx).toBe(620);
+
+      // Compact width (680px >= 320 + 240): right stays visible, only left auto-hides
+      const compactWithRight = resolveEffectivePaneWidths(
+        { leftWidthPx: null, rightWidthPx: null },
+        { containerWidth: 680, viewportWidth: 680, showLeft: true, showRight: true },
+      );
+      expect(compactWithRight.rightVisible).toBe(true);
+      expect(compactWithRight.rightPx).toBe(280);
+      expect(compactWithRight.leftVisible).toBe(false);
+      expect(compactWithRight.leftAutoHidden).toBe(true);
+
+      // Ultra-narrow width (< 320 + 240 = 560px): right also auto-hides to protect center minimum
+      const ultraNarrow = resolveEffectivePaneWidths(
+        { leftWidthPx: null, rightWidthPx: null },
+        { containerWidth: 520, viewportWidth: 520, showLeft: true, showRight: true },
+      );
+      expect(ultraNarrow.rightVisible).toBe(false);
+      expect(ultraNarrow.rightAutoHidden).toBe(true);
+      expect(ultraNarrow.leftVisible).toBe(false);
+      expect(ultraNarrow.leftAutoHidden).toBe(true);
+
+      // Left-only mode hides left only when width < MIN_LEFT + MIN_CENTER (480px)
+      const leftFitsAt640 = resolveEffectivePaneWidths(
+        { leftWidthPx: null, rightWidthPx: null },
+        { containerWidth: 640, viewportWidth: 640, showLeft: true, showRight: false },
+      );
+      expect(leftFitsAt640.leftVisible).toBe(true);
+      expect(leftFitsAt640.leftAutoHidden).toBe(false);
+
+      const leftTooNarrowAt460 = resolveEffectivePaneWidths(
+        { leftWidthPx: null, rightWidthPx: null },
+        { containerWidth: 460, viewportWidth: 460, showLeft: true, showRight: false },
+      );
+      expect(leftTooNarrowAt460.leftVisible).toBe(false);
+      expect(leftTooNarrowAt460.leftAutoHidden).toBe(true);
+
+      expect(clampResizedPaneWidth('right', 2000, 1920, 248)).toBe(1920 - MIN_CENTER_PANE_WIDTH_PX);
     } finally {
       window.localStorage.removeItem(WORKBENCH_PANE_WIDTHS_STORAGE_KEY);
       Object.defineProperty(window, 'innerWidth', {
@@ -1075,12 +1183,12 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
     }
   });
 
-  it('expands the left sidebar as an overlay drawer when viewport width is <= 960px and closes via backdrop, Escape, session click, or widening', async () => {
+  it('expands the left sidebar as an overlay drawer when width is insufficient for docking and closes via backdrop, Escape, session click, or widening', async () => {
     const prevInnerWidth = window.innerWidth;
     Object.defineProperty(window, 'innerWidth', {
       configurable: true,
       writable: true,
-      value: 820,
+      value: 460,
     });
     const root = document.createElement('div');
     document.body.appendChild(root);
@@ -1153,7 +1261,8 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
         checkpoint: null,
       });
 
-      // 1. At <= 960px, left sidebar is auto-collapsed so toggle button renders in topbar
+      // 1. At 460px (< MIN_LEFT 160 + MIN_CENTER 320), left sidebar is auto-hidden so toggle button renders in topbar
+      expect(root.querySelector('.wb-layout')!.classList.contains('auto-hide-left')).toBe(true);
       expect(root.querySelector('.wb-layout')!.classList.contains('left-overlay-open')).toBe(false);
       const topToggle = root.querySelector<HTMLButtonElement>('.wb-topbar-left [data-testid="wb-btn-toggle-left"]');
       expect(topToggle).not.toBeNull();
@@ -1228,7 +1337,7 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
     Object.defineProperty(window, 'innerWidth', {
       configurable: true,
       writable: true,
-      value: 760,
+      value: 460,
     });
     const root = document.createElement('div');
     document.body.appendChild(root);

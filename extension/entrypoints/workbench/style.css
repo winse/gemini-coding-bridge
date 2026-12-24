@@ -92,7 +92,8 @@ body,
   background: var(--bg-root);
 }
 
-.wb-layout.hide-left {
+.wb-layout.hide-left,
+.wb-layout.auto-hide-left {
   grid-template-columns:
     0px
     0px
@@ -101,7 +102,8 @@ body,
     var(--wb-right-width, var(--wb-right-default));
 }
 
-.wb-layout.hide-right {
+.wb-layout.hide-right,
+.wb-layout.auto-hide-right {
   grid-template-columns:
     var(--wb-left-width, var(--wb-left-default))
     0px
@@ -110,7 +112,10 @@ body,
     0px;
 }
 
-.wb-layout.hide-left.hide-right {
+.wb-layout.hide-left.hide-right,
+.wb-layout.hide-left.auto-hide-right,
+.wb-layout.auto-hide-left.hide-right,
+.wb-layout.auto-hide-left.auto-hide-right {
   grid-template-columns: 0px 0px minmax(0, 1fr) 0px 0px;
 }
 
@@ -171,7 +176,9 @@ body,
 }
 
 .wb-layout.hide-left .wb-resizer-left,
-.wb-layout.hide-right .wb-resizer-right {
+.wb-layout.auto-hide-left .wb-resizer-left,
+.wb-layout.hide-right .wb-resizer-right,
+.wb-layout.auto-hide-right .wb-resizer-right {
   display: none;
 }
 
@@ -190,7 +197,9 @@ body,
 }
 
 .wb-layout.hide-left .wb-left,
-.wb-layout.hide-right .wb-right {
+.wb-layout.auto-hide-left .wb-left,
+.wb-layout.hide-right .wb-right,
+.wb-layout.auto-hide-right .wb-right {
   border: none;
   pointer-events: none;
   opacity: 0;
@@ -3875,7 +3884,8 @@ button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-vi
   color: var(--text-dim);
 }
 
-/* Responsive layout for in-page split docked mode */
+/* Responsive default widths & compact spacing; visibility is driven dynamically
+   by each panel's minimum required space (.auto-hide-left / .auto-hide-right). */
 @media (max-width: 1120px) {
   .wb-layout {
     --wb-left-default: 196px;
@@ -3886,23 +3896,6 @@ button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-vi
 @media (max-width: 960px) {
   .wb-layout {
     --wb-right-default: 280px;
-    grid-template-columns:
-      0px
-      0px
-      minmax(0, 1fr)
-      0px
-      var(--wb-right-width, var(--wb-right-default));
-  }
-  .wb-layout .wb-left {
-    border: none;
-    pointer-events: none;
-    opacity: 0;
-  }
-  .wb-layout .wb-resizer-left {
-    display: none;
-  }
-  .wb-layout.hide-right {
-    grid-template-columns: 0px 0px minmax(0, 1fr) 0px 0px;
   }
   .wb-topbar {
     padding: 0 10px;
@@ -3911,19 +3904,6 @@ button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-vi
 }
 
 @media (max-width: 720px) {
-  .wb-layout,
-  .wb-layout.hide-left,
-  .wb-layout.hide-right {
-    grid-template-columns: 0px 0px minmax(0, 1fr) 0px 0px;
-  }
-  .wb-layout .wb-right {
-    border: none;
-    pointer-events: none;
-    opacity: 0;
-  }
-  .wb-layout .wb-resizer-right {
-    display: none;
-  }
   .wb-pill {
     max-width: 150px;
     padding: 3px 8px;

@@ -15,6 +15,14 @@ export interface PaneWidthContext {
 export interface EffectivePaneWidths {
   leftVisible: boolean;
   rightVisible: boolean;
+  /** True when remaining space after center (and right if visible) can fit MIN_LEFT_PANE_WIDTH_PX. */
+  canDockLeft: boolean;
+  /** True when container width can fit MIN_CENTER_PANE_WIDTH_PX + MIN_RIGHT_PANE_WIDTH_PX. */
+  canDockRight: boolean;
+  /** True when the user wants the left pane visible, but it must hide due to insufficient width. */
+  leftAutoHidden: boolean;
+  /** True when the user wants the right pane visible, but it must hide due to insufficient width. */
+  rightAutoHidden: boolean;
   leftPx: number;
   rightPx: number;
   leftMaxPx: number;
@@ -28,28 +36,25 @@ export interface EffectivePaneWidths {
 export const WORKBENCH_PANE_WIDTHS_STORAGE_KEY = 'gcb_workbench_pane_widths_v1';
 
 export const MIN_LEFT_PANE_WIDTH_PX = 160;
-export const MAX_LEFT_PANE_WIDTH_PX = 480;
 export const MIN_RIGHT_PANE_WIDTH_PX = 240;
-export const MAX_RIGHT_PANE_WIDTH_PX = 760;
 export const MIN_CENTER_PANE_WIDTH_PX = 320;
 
 export const COMPACT_BREAKPOINT_PX = 1120;
-export const HIDE_LEFT_BREAKPOINT_PX = 960;
-export const HIDE_RIGHT_BREAKPOINT_PX = 720;
+const NARROW_RIGHT_DEFAULT_BREAKPOINT_PX = 960;
 
 export function getDefaultLeftPaneWidth(viewportWidth: number): number {
   return viewportWidth <= COMPACT_BREAKPOINT_PX ? 196 : 248;
 }
 
 export function getDefaultRightPaneWidth(viewportWidth: number): number {
-  if (viewportWidth <= HIDE_LEFT_BREAKPOINT_PX) return 280;
+  if (viewportWidth <= NARROW_RIGHT_DEFAULT_BREAKPOINT_PX) return 280;
   if (viewportWidth <= COMPACT_BREAKPOINT_PX) return 310;
   return 396;
 }
 
-function normalizeStoredWidth(value: unknown, min: number, max: number): number | null {
+function normalizeStoredWidth(value: unknown, min: number): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  return Math.max(min, Math.min(max, Math.round(value)));
+  return Math.max(min, Math.round(value));
 }
 
 export function parsePersistedPaneWidths(raw: unknown): PersistedPaneWidths {
@@ -58,16 +63,8 @@ export function parsePersistedPaneWidths(raw: unknown): PersistedPaneWidths {
   }
   const obj = raw as Record<string, unknown>;
   return {
-    leftWidthPx: normalizeStoredWidth(
-      obj.leftWidthPx,
-      MIN_LEFT_PANE_WIDTH_PX,
-      MAX_LEFT_PANE_WIDTH_PX,
-    ),
-    rightWidthPx: normalizeStoredWidth(
-      obj.rightWidthPx,
-      MIN_RIGHT_PANE_WIDTH_PX,
-      MAX_RIGHT_PANE_WIDTH_PX,
-    ),
+    leftWidthPx: normalizeStoredWidth(obj.leftWidthPx, MIN_LEFT_PANE_WIDTH_PX),
+    rightWidthPx: normalizeStoredWidth(obj.rightWidthPx, MIN_RIGHT_PANE_WIDTH_PX),
   };
 }
 
@@ -78,94 +75,56 @@ export function resolveEffectivePaneWidths(
   const viewportWidth = ctx.viewportWidth > 0 ? ctx.viewportWidth : 1280;
   const containerWidth = ctx.containerWidth > 0 ? ctx.containerWidth : viewportWidth;
 
-  const leftVisible = ctx.showLeft && viewportWidth > HIDE_LEFT_BREAKPOINT_PX;
-  const rightVisible = ctx.showRight && viewportWidth > HIDE_RIGHT_BREAKPOINT_PX;
-
   const defaultLeft = getDefaultLeftPaneWidth(viewportWidth);
   const defaultRight = getDefaultRightPaneWidth(viewportWidth);
+  const desiredLeft = Math.max(MIN_LEFT_PANE_WIDTH_PX, Math.round(saved.leftWidthPx ?? defaultLeft));
+  const desiredRight = Math.max(
+    MIN_RIGHT_PANE_WIDTH_PX,
+    Math.round(saved.rightWidthPx ?? defaultRight),
+  );
 
-  let leftPx = leftVisible
-    ? Math.max(
-        MIN_LEFT_PANE_WIDTH_PX,
-        Math.min(MAX_LEFT_PANE_WIDTH_PX, Math.round(saved.leftWidthPx ?? defaultLeft)),
-      )
+  // Total horizontal space available for side panes while guaranteeing center keeps its minimum.
+  const budget = Math.floor(containerWidth - MIN_CENTER_PANE_WIDTH_PX);
+
+  // Right inspector has no artificial upper-bound cap: it may grow up to containerWidth - MIN_CENTER.
+  // It only hides when even MIN_CENTER + MIN_RIGHT cannot fit in the container.
+  const canDockRight = budget >= MIN_RIGHT_PANE_WIDTH_PX;
+  const rightAutoHidden = ctx.showRight && !canDockRight;
+  const rightVisible = ctx.showRight && canDockRight;
+  const rightPx = rightVisible
+    ? Math.max(MIN_RIGHT_PANE_WIDTH_PX, Math.min(desiredRight, budget))
     : 0;
-  let rightPx = rightVisible
-    ? Math.max(
-        MIN_RIGHT_PANE_WIDTH_PX,
-        Math.min(MAX_RIGHT_PANE_WIDTH_PX, Math.round(saved.rightWidthPx ?? defaultRight)),
-      )
+  const rightWasShrunk = rightVisible && rightPx !== desiredRight;
+
+  // Left navigation shrinks down to MIN_LEFT as space tightens, and auto-hides once remaining
+  // space drops below MIN_LEFT (e.g., narrow container or very wide right inspector).
+  const remainingForLeft = budget - rightPx;
+  const canDockLeft = !rightAutoHidden && remainingForLeft >= MIN_LEFT_PANE_WIDTH_PX;
+  const leftAutoHidden = ctx.showLeft && !canDockLeft;
+  const leftVisible = ctx.showLeft && canDockLeft;
+  const leftPx = leftVisible
+    ? Math.max(MIN_LEFT_PANE_WIDTH_PX, Math.min(desiredLeft, remainingForLeft))
     : 0;
+  const leftWasShrunk = leftVisible && leftPx !== desiredLeft;
 
-  const budget = containerWidth - MIN_CENTER_PANE_WIDTH_PX;
-  let leftWasShrunk = false;
-  let rightWasShrunk = false;
-
-  if (leftVisible && rightVisible) {
-    const excess = leftPx + rightPx - budget;
-    if (excess > 0) {
-      const leftSlack = Math.max(0, leftPx - MIN_LEFT_PANE_WIDTH_PX);
-      const rightSlack = Math.max(0, rightPx - MIN_RIGHT_PANE_WIDTH_PX);
-      const totalSlack = leftSlack + rightSlack;
-      if (totalSlack > 0) {
-        const ratio = Math.min(1, excess / totalSlack);
-        const nextLeft = Math.max(MIN_LEFT_PANE_WIDTH_PX, Math.round(leftPx - leftSlack * ratio));
-        const nextRight = Math.max(
-          MIN_RIGHT_PANE_WIDTH_PX,
-          Math.round(rightPx - rightSlack * ratio),
-        );
-        leftWasShrunk = nextLeft !== leftPx;
-        rightWasShrunk = nextRight !== rightPx;
-        leftPx = nextLeft;
-        rightPx = nextRight;
-
-        const residual = leftPx + rightPx - budget;
-        if (residual > 0) {
-          if (rightPx - residual >= MIN_RIGHT_PANE_WIDTH_PX) {
-            rightPx -= residual;
-            rightWasShrunk = true;
-          } else if (leftPx - residual >= MIN_LEFT_PANE_WIDTH_PX) {
-            leftPx -= residual;
-            leftWasShrunk = true;
-          }
-        }
-      }
-    }
-  } else if (leftVisible && leftPx > budget) {
-    const nextLeft = Math.max(MIN_LEFT_PANE_WIDTH_PX, Math.floor(budget));
-    leftWasShrunk = nextLeft !== leftPx;
-    leftPx = nextLeft;
-  } else if (rightVisible && rightPx > budget) {
-    const nextRight = Math.max(MIN_RIGHT_PANE_WIDTH_PX, Math.floor(budget));
-    rightWasShrunk = nextRight !== rightPx;
-    rightPx = nextRight;
-  }
-
-  const leftMaxPx = leftVisible
-    ? Math.max(
-        MIN_LEFT_PANE_WIDTH_PX,
-        Math.min(MAX_LEFT_PANE_WIDTH_PX, Math.floor(budget - (rightVisible ? rightPx : 0))),
-      )
-    : MAX_LEFT_PANE_WIDTH_PX;
-
-  const rightMaxPx = rightVisible
-    ? Math.max(
-        MIN_RIGHT_PANE_WIDTH_PX,
-        Math.min(MAX_RIGHT_PANE_WIDTH_PX, Math.floor(budget - (leftVisible ? leftPx : 0))),
-      )
-    : MAX_RIGHT_PANE_WIDTH_PX;
+  const leftMaxPx = Math.max(MIN_LEFT_PANE_WIDTH_PX, remainingForLeft);
+  const rightMaxPx = Math.max(MIN_RIGHT_PANE_WIDTH_PX, budget);
 
   return {
     leftVisible,
     rightVisible,
+    canDockLeft,
+    canDockRight,
+    leftAutoHidden,
+    rightAutoHidden,
     leftPx,
     rightPx,
     leftMaxPx,
     rightMaxPx,
     leftWasShrunk,
     rightWasShrunk,
-    applyLeftVar: saved.leftWidthPx !== null || leftWasShrunk,
-    applyRightVar: saved.rightWidthPx !== null || rightWasShrunk,
+    applyLeftVar: leftVisible && (saved.leftWidthPx !== null || leftWasShrunk),
+    applyRightVar: rightVisible && (saved.rightWidthPx !== null || rightWasShrunk),
   };
 }
 
@@ -173,16 +132,21 @@ export function clampResizedPaneWidth(
   side: WorkbenchPaneSide,
   rawPx: number,
   containerWidth: number,
-  otherVisiblePaneWidthPx: number,
+  otherVisiblePaneWidthPx = 0,
 ): number {
   const min = side === 'left' ? MIN_LEFT_PANE_WIDTH_PX : MIN_RIGHT_PANE_WIDTH_PX;
-  const max = side === 'left' ? MAX_LEFT_PANE_WIDTH_PX : MAX_RIGHT_PANE_WIDTH_PX;
-  const budget =
-    containerWidth > 0
-      ? Math.floor(containerWidth - otherVisiblePaneWidthPx - MIN_CENTER_PANE_WIDTH_PX)
-      : max;
-  const upper = Math.max(min, Math.min(max, budget));
-  return Math.max(min, Math.min(upper, Math.round(rawPx)));
+  const rounded = Math.round(rawPx);
+  if (containerWidth <= 0) {
+    return Math.max(min, rounded);
+  }
+  // Right panel is never blocked by the left navigation pane: as right widens, left shrinks to
+  // MIN_LEFT_PANE_WIDTH_PX and then auto-hides, so right can expand up to containerWidth - MIN_CENTER.
+  const reservedOtherPx = side === 'left' ? Math.max(0, otherVisiblePaneWidthPx) : 0;
+  const upper = Math.max(
+    min,
+    Math.floor(containerWidth - reservedOtherPx - MIN_CENTER_PANE_WIDTH_PX),
+  );
+  return Math.max(min, Math.min(upper, rounded));
 }
 
 export function loadPaneWidthsSync(): PersistedPaneWidths {
@@ -214,16 +178,8 @@ export function loadPaneWidthsAsync(onLoaded: (widths: PersistedPaneWidths) => v
 
 export function savePaneWidths(widths: PersistedPaneWidths): void {
   const normalized: PersistedPaneWidths = {
-    leftWidthPx: normalizeStoredWidth(
-      widths.leftWidthPx,
-      MIN_LEFT_PANE_WIDTH_PX,
-      MAX_LEFT_PANE_WIDTH_PX,
-    ),
-    rightWidthPx: normalizeStoredWidth(
-      widths.rightWidthPx,
-      MIN_RIGHT_PANE_WIDTH_PX,
-      MAX_RIGHT_PANE_WIDTH_PX,
-    ),
+    leftWidthPx: normalizeStoredWidth(widths.leftWidthPx, MIN_LEFT_PANE_WIDTH_PX),
+    rightWidthPx: normalizeStoredWidth(widths.rightWidthPx, MIN_RIGHT_PANE_WIDTH_PX),
   };
   const isEmpty = normalized.leftWidthPx === null && normalized.rightWidthPx === null;
 
