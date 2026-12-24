@@ -7,6 +7,7 @@ import {
 } from '../storage/preferences';
 
 export type WorkbenchRightTab = 'diff' | 'fleet' | 'mcp' | 'terminal' | 'progress';
+export type WorkbenchDiffViewMode = 'list' | 'single';
 export type SidebarOrganizeMode = 'project' | 'connection' | 'list';
 export type SidebarSortMode = 'recent' | 'manual' | 'title';
 
@@ -19,6 +20,7 @@ export interface PersistedWorkbenchUiState {
   splitShowRight?: boolean;
   lastInPageMode?: 'full' | 'split';
   rightTab?: WorkbenchRightTab;
+  diffViewMode?: WorkbenchDiffViewMode;
   collapsedProjects?: string[];
   expandedMoreProjects?: string[];
   pinnedProjects?: string[];
@@ -155,6 +157,9 @@ export function parsePersistedWorkbenchUiState(raw: unknown): PersistedWorkbench
   }
   if (typeof obj.rightTab === 'string' && VALID_RIGHT_TABS.has(obj.rightTab as WorkbenchRightTab)) {
     out.rightTab = obj.rightTab as WorkbenchRightTab;
+  }
+  if (obj.diffViewMode === 'list' || obj.diffViewMode === 'single') {
+    out.diffViewMode = obj.diffViewMode;
   }
 
   const collapsedProjects = normalizeStringArray(obj.collapsedProjects);

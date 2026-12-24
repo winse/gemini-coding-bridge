@@ -19,6 +19,7 @@ import {
   BackgroundJobRecord,
   ChatMessage,
   ChatMessagePart,
+  compactPersistedLogs,
   SubagentSummaryRecord,
   TaskCheckpoint,
   ToolCallCardItem,
@@ -510,7 +511,7 @@ export function mergeConversationCheckpoints(
 
   const repairedMerged = repairLeakedDomUserMessages(mergedMessages);
   latest.messages = repairedMerged.messages;
-  latest.logs = mergedLogs.slice(-500);
+  latest.logs = compactPersistedLogs(mergedLogs, 500);
   latest.subagents = Array.from(subagentMap.values());
   latest.backgroundJobs = Array.from(jobMap.values());
   latest.modifiedFiles = Array.from(modifiedFileSet);
@@ -1371,7 +1372,7 @@ export function forkCheckpointForBranchedConversation(
     lastSubmittedOutboundText: null,
     aiQuestion: null,
     finalSummary: null,
-    logs: keptLogs.slice(-500),
+    logs: compactPersistedLogs(keptLogs, 500),
     messages: keptMessages,
     subagents: (src.subagents ?? []).filter(
       (s) => s.status !== 'running' && s.status !== 'queued' && s.status !== 'waiting_approval',

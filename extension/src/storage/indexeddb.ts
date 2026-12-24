@@ -379,6 +379,23 @@ function isClosingOrClosedDbError(err: unknown): boolean {
   return /database connection is closing|connection is closed|IDBDatabase.*closing/i.test(message);
 }
 
+export function compactPersistedLogs(
+  logs: readonly ActivityLogEntry[] | undefined,
+  maxLogs = 500,
+  maxPreservedDiffLogs = 120,
+): ActivityLogEntry[] {
+  if (!Array.isArray(logs) || logs.length === 0) return [];
+  if (logs.length <= maxLogs) return [...logs];
+  const cutoff = logs.length - maxLogs;
+  const tail = logs.slice(cutoff);
+  if (maxPreservedDiffLogs <= 0) return tail;
+  const olderDiffs = logs
+    .slice(0, cutoff)
+    .filter((entry) => typeof entry.diff === 'string' && entry.diff.trim().length > 0);
+  if (olderDiffs.length === 0) return tail;
+  return [...olderDiffs.slice(-maxPreservedDiffLogs), ...tail];
+}
+
 export function compactPersistedOperations(
   ops: TrackedOperation[] | undefined,
   maxTerminal = 100,
@@ -490,7 +507,7 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
     const shouldUpdateLatest = options?.updateLatest !== false;
     const bounded: TaskCheckpoint = {
       ...cp,
-      logs: cp.logs.slice(-500),
+      logs: compactPersistedLogs(cp.logs, 500),
       operations: compactPersistedOperations(cp.operations),
       updatedAtMs:
         options?.preserveUpdatedAt && typeof cp.updatedAtMs === 'number' && cp.updatedAtMs > 0

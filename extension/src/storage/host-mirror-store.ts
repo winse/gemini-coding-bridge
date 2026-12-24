@@ -1,6 +1,7 @@
 import { isExternalNonWorkbenchCheckpoint } from './history-sync';
 import {
   CheckpointStore,
+  compactPersistedLogs,
   compactPersistedOperations,
   SaveCheckpointOptions,
   TaskCheckpoint,
@@ -388,7 +389,7 @@ export class HostMirroredCheckpointStore implements CheckpointStore {
         ...entry.cp,
         accountKey: entry.accountKey,
         updatedAtMs: entry.stamp,
-        logs: (entry.cp.logs ?? []).slice(-this.maxHostLogs),
+        logs: compactPersistedLogs(entry.cp.logs, this.maxHostLogs),
         operations: compactPersistedOperations(entry.cp.operations),
         streamingText: null,
         streamingThought: null,

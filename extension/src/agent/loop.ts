@@ -7048,7 +7048,7 @@ export class AgentRuntime {
           : typeof data.diff === 'string' && data.diff.length > 0
             ? data.diff
             : fallbackDiff;
-      const diff = rawDiff ? rawDiff.slice(0, 16_384) : undefined;
+      const diff = rawDiff ? rawDiff.slice(0, 65_536) : undefined;
       const compactionLabel = formatCompactionLabel(data.compaction);
       const compSaved = (data.compaction as { savedPercent?: number } | undefined)?.savedPercent;
       if (typeof compSaved === 'number' && compSaved > 0) {

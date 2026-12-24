@@ -8,6 +8,7 @@ import {
   SubagentRunStatus,
   SubagentSummaryRecord,
   TaskCheckpoint,
+  ToolCallCardItem,
 } from '../../storage/indexeddb';
 import {
   ApprovalPolicy,
@@ -65,20 +66,144 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
-export function renderDiffLines(container: HTMLElement, diffText: string): void {
-  const box = el('div', 'wb-diff-box');
+export type DiffViewMode = 'list' | 'single';
+
+export interface DiffStats {
+  added: number;
+  removed: number;
+  files: string[];
+}
+
+export interface RenderDiffLinesOptions {
+  showLineNumbers?: boolean;
+  noWrap?: boolean;
+}
+
+export function diffLogEntryKey(
+  entry: Pick<ActivityLogEntry, 'id' | 'subagentId' | 'round' | 'timestampMs' | 'targetPaths' | 'diff'>,
+): string {
+  const sub = entry.subagentId ?? '';
+  if (entry.id && entry.id.length > 0) {
+    return `${sub}:${entry.id}`;
+  }
+  const paths = (entry.targetPaths ?? []).join(',');
+  const diffHash = entry.diff ? hashStringFast(entry.diff) : '';
+  return `${sub}:r${entry.round}@${entry.timestampMs}:${paths}:${diffHash}`;
+}
+
+export function computeDiffStats(diffText: string): DiffStats {
+  let added = 0;
+  let removed = 0;
+  const files: string[] = [];
+  const seenFiles = new Set<string>();
+  let pendingOldPath: string | null = null;
+
+  const pushFile = (raw: string): void => {
+    const cleaned = raw.trim().replace(/^[ab]\//, '');
+    if (!cleaned || cleaned === '/dev/null' || seenFiles.has(cleaned)) return;
+    seenFiles.add(cleaned);
+    files.push(cleaned);
+  };
+
   for (const line of diffText.split(/\r?\n/)) {
-    const cls =
-      line.startsWith('+') && !line.startsWith('+++')
-        ? 'add'
-        : line.startsWith('-') && !line.startsWith('---')
-          ? 'del'
-          : line.startsWith('@@')
-            ? 'hunk'
-            : '';
-    box.appendChild(el('div', `wb-diff-line ${cls}`.trim(), line));
+    if (line.startsWith('--- ')) {
+      pendingOldPath = line.slice(4).trim();
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      const nextPath = line.slice(4).trim();
+      if (nextPath && nextPath !== '/dev/null') {
+        pushFile(nextPath);
+      } else if (pendingOldPath) {
+        pushFile(pendingOldPath);
+      }
+      pendingOldPath = null;
+      continue;
+    }
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      added += 1;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      removed += 1;
+    }
+  }
+  return { added, removed, files };
+}
+
+const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/;
+
+export function renderDiffLines(
+  container: HTMLElement,
+  diffText: string,
+  opts?: RenderDiffLinesOptions,
+): HTMLElement {
+  const showLineNumbers = Boolean(opts?.showLineNumbers);
+  const noWrap = Boolean(opts?.noWrap);
+  const boxClasses = ['wb-diff-box'];
+  if (showLineNumbers) boxClasses.push('has-line-numbers');
+  if (noWrap) boxClasses.push('is-nowrap');
+  const box = el('div', boxClasses.join(' '));
+
+  let oldLineNum: number | null = null;
+  let newLineNum: number | null = null;
+
+  for (const line of diffText.split(/\r?\n/)) {
+    const isFileHead =
+      line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('diff --git ');
+    const isAdd = line.startsWith('+') && !line.startsWith('+++');
+    const isDel = line.startsWith('-') && !line.startsWith('---');
+    const isHunk = line.startsWith('@@');
+    const cls = isAdd ? 'add' : isDel ? 'del' : isHunk ? 'hunk' : isFileHead ? 'file-head' : '';
+
+    if (!showLineNumbers) {
+      box.appendChild(el('div', `wb-diff-line ${cls}`.trim(), line));
+      continue;
+    }
+
+    let oldLabel = '';
+    let newLabel = '';
+    if (isHunk) {
+      const m = HUNK_HEADER_RE.exec(line);
+      if (m) {
+        oldLineNum = Number.parseInt(m[1]!, 10);
+        newLineNum = Number.parseInt(m[2]!, 10);
+      } else {
+        oldLineNum = null;
+        newLineNum = null;
+      }
+    } else if (isFileHead) {
+      oldLineNum = null;
+      newLineNum = null;
+    } else if (isAdd) {
+      if (newLineNum !== null) {
+        newLabel = String(newLineNum);
+        newLineNum += 1;
+      }
+    } else if (isDel) {
+      if (oldLineNum !== null) {
+        oldLabel = String(oldLineNum);
+        oldLineNum += 1;
+      }
+    } else if (!line.startsWith('\\') && !line.startsWith('... (')) {
+      if (oldLineNum !== null) {
+        oldLabel = String(oldLineNum);
+        oldLineNum += 1;
+      }
+      if (newLineNum !== null) {
+        newLabel = String(newLineNum);
+        newLineNum += 1;
+      }
+    }
+
+    const row = el('div', `wb-diff-line ${cls}`.trim());
+    row.append(
+      el('span', 'wb-diff-ln wb-diff-ln-old', oldLabel),
+      el('span', 'wb-diff-ln wb-diff-ln-new', newLabel),
+      el('span', 'wb-diff-code', line),
+    );
+    box.appendChild(row);
   }
   container.appendChild(box);
+  return box;
 }
 
 export function fleetJumpTargetKey(target: FleetJumpTarget): string | null {
@@ -168,6 +293,9 @@ export interface RightInspectorSignatureParams {
   bgJobs: BackgroundJobRecord[];
   selectedSubagentId: string | null;
   selectedLogIdx: number | null;
+  diffViewMode?: DiffViewMode;
+  selectedDiffKey?: string | null;
+  collapsedDiffKeys?: ReadonlySet<string>;
   maxConcurrentWorkers: number | null;
   aiTimeoutMs: number | null;
   aiTimeoutMaxRetries: number | null;
@@ -235,43 +363,103 @@ export function collectDiffLogs(
   const pushIfDiff = (entry: ActivityLogEntry, fallbackSubagentId?: string): void => {
     if (!entry.diff) return;
     const subId = entry.subagentId ?? fallbackSubagentId;
-    const key = `${subId ?? ''}:${entry.id}`;
+    const normalized = subId && !entry.subagentId ? { ...entry, subagentId: subId } : entry;
+    const key = diffLogEntryKey(normalized);
     if (seen.has(key)) return;
     seen.add(key);
-    collected.push(subId && !entry.subagentId ? { ...entry, subagentId: subId } : entry);
+    collected.push(normalized);
   };
 
   for (const entry of reversedLogs) {
     pushIfDiff(entry);
   }
 
-  let addedSharedSubDiff = false;
+  let needsSort = false;
   if (subagents) {
     for (const sub of subagents) {
-      if (sub.isolation !== 'shared' || !Array.isArray(sub.logs)) continue;
-      for (let i = sub.logs.length - 1; i >= 0; i -= 1) {
-        const before = collected.length;
-        pushIfDiff(sub.logs[i]!, sub.subagentId);
-        if (collected.length > before) {
-          addedSharedSubDiff = true;
+      if (sub.isolation === 'shared' && Array.isArray(sub.logs)) {
+        for (let i = sub.logs.length - 1; i >= 0; i -= 1) {
+          const before = collected.length;
+          pushIfDiff(sub.logs[i]!, sub.subagentId);
+          if (collected.length > before) {
+            needsSort = true;
+          }
+        }
+      } else if (sub.isolation === 'worktree' && sub.worktreeApplied && sub.worktreeDiff) {
+        const alreadyPresent = collected.some(
+          (entry) => entry.subagentId === sub.subagentId && entry.diff === sub.worktreeDiff,
+        );
+        if (!alreadyPresent) {
+          const before = collected.length;
+          pushIfDiff(
+            {
+              id: `worktree-${sub.subagentId}`,
+              timestampMs: sub.finishedAtMs ?? sub.startedAtMs,
+              round: sub.round,
+              kind: 'tool',
+              toolName: 'edit_files',
+              summary: `已合入 Worktree 变更 (${sub.modifiedFiles.length} 个文件)`,
+              targetPaths: sub.modifiedFiles.length > 0 ? [...sub.modifiedFiles] : undefined,
+              diff: sub.worktreeDiff,
+              subagentId: sub.subagentId,
+            },
+            sub.subagentId,
+          );
+          if (collected.length > before) {
+            needsSort = true;
+          }
         }
       }
     }
   }
 
-  if (addedSharedSubDiff) {
+  if (needsSort) {
     collected.sort((a, b) => b.timestampMs - a.timestampMs);
   }
   return collected;
+}
+
+export function findDiffLogKeyForToolItem(
+  item: Pick<ToolCallCardItem, 'logId' | 'toolName' | 'targetPaths' | 'summary'>,
+  diffLogs: readonly ActivityLogEntry[],
+): string | null {
+  if (diffLogs.length === 0) return null;
+  if (item.logId) {
+    const byId = diffLogs.find((dl) => dl.id === item.logId);
+    if (byId) return diffLogEntryKey(byId);
+  }
+  if (item.targetPaths && item.targetPaths.length > 0) {
+    const firstPath = item.targetPaths[0]!;
+    const byExactPaths = diffLogs.find(
+      (dl) =>
+        dl.targetPaths &&
+        dl.targetPaths.length === item.targetPaths!.length &&
+        item.targetPaths!.every((p) => dl.targetPaths!.includes(p)),
+    );
+    if (byExactPaths) return diffLogEntryKey(byExactPaths);
+    const byFirstPath = diffLogs.find(
+      (dl) => dl.targetPaths?.includes(firstPath) || dl.diff?.includes(firstPath),
+    );
+    if (byFirstPath) return diffLogEntryKey(byFirstPath);
+  }
+  const bySummary = diffLogs.find((dl) => dl.summary === item.summary);
+  if (bySummary) return diffLogEntryKey(bySummary);
+  return diffLogEntryKey(diffLogs[0]!);
 }
 
 export function computeRightInspectorSignature(params: RightInspectorSignatureParams): string {
   const { rightTab, checkpoint: cp, reversedLogs } = params;
   if (rightTab === 'diff') {
     const diffLogs = collectDiffLogs(reversedLogs, params.subagents);
+    const collapsedList = params.collapsedDiffKeys
+      ? Array.from(params.collapsedDiffKeys).sort().join(',')
+      : '';
     return hashStringFast(
       [
         'diff',
+        params.diffViewMode ?? 'list',
+        params.selectedDiffKey ?? '',
+        collapsedList,
         (cp?.modifiedFiles ?? []).join('\u001f'),
         ...diffLogs.map(
           (dl) =>

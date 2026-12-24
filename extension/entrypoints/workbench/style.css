@@ -2764,6 +2764,582 @@ button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-vi
   color: var(--text-sub);
 }
 
+.wb-diff-line.file-head {
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  font-weight: 600;
+  border-top: 1px solid var(--border);
+}
+
+.wb-diff-line.file-head:first-child {
+  border-top: none;
+}
+
+.wb-diff-box.is-nowrap {
+  display: grid;
+  grid-template-columns: minmax(100%, max-content);
+}
+
+.wb-diff-box.is-nowrap .wb-diff-line,
+.wb-diff-box.is-nowrap .wb-diff-code {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.wb-diff-box.has-line-numbers {
+  padding: 0;
+}
+
+.wb-diff-box.has-line-numbers .wb-diff-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 12px 0 0;
+  min-height: 21px;
+}
+
+.wb-diff-ln {
+  flex: 0 0 42px;
+  padding: 1px 6px 1px 4px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-dim);
+  user-select: none;
+  border-right: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.02);
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-diff-ln-new {
+  margin-right: 10px;
+}
+
+.wb-diff-code {
+  flex: 1;
+  min-width: 0;
+  padding: 1px 0;
+}
+
+/* Diff Inspector Pane: single outer scroll list + sticky navigation toolbar (no flex-shrink squishing) */
+.wb-right-body[data-right-tab='diff'] {
+  padding-top: 0;
+  gap: 10px;
+}
+
+.wb-right-body[data-right-tab='diff'] > * {
+  flex-shrink: 0;
+}
+
+.wb-right-body[data-right-tab='diff'] .wb-diff-box {
+  max-height: none;
+  overflow-y: visible;
+  overflow-x: auto;
+}
+
+.wb-diff-sticky-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  margin: 0 -14px;
+  padding: 12px 14px 10px;
+  background: var(--bg-inspector);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wb-diff-head-row {
+  gap: 8px;
+}
+
+.wb-diff-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.wb-diff-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wb-diff-count-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-sub);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.wb-diff-fullscreen-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wb-diff-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wb-diff-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.wb-diff-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: calc(var(--radius-md) - 2px);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.wb-diff-mode-btn:hover {
+  color: var(--text-main);
+}
+
+.wb-diff-mode-btn.active {
+  background: var(--bg-surface);
+  color: var(--text-main);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.wb-diff-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wb-diff-step-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.wb-diff-counter {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+  padding: 0 3px;
+  white-space: nowrap;
+}
+
+.wb-diff-jump-select {
+  width: 100%;
+  min-width: 0;
+  height: 29px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-main);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
+}
+
+.wb-diff-jump-select:focus {
+  border-color: var(--border-strong);
+}
+
+.wb-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.wb-diff-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.wb-diff-card.is-active {
+  border-color: var(--ink-primary);
+  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.08), var(--shadow-card);
+}
+
+.wb-diff-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.wb-diff-card.is-collapsed .wb-diff-card-head {
+  border-bottom: none;
+}
+
+.wb-diff-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wb-diff-card-meta.is-clickable {
+  cursor: pointer;
+}
+
+.wb-diff-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wb-diff-index-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  height: 18px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+}
+
+.wb-diff-stat-add {
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ok);
+  background: var(--ok-bg);
+  padding: 0 5px;
+  border-radius: 4px;
+}
+
+.wb-diff-stat-del {
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--err);
+  background: var(--err-bg);
+  padding: 0 5px;
+  border-radius: 4px;
+}
+
+.wb-diff-card-time {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-diff-card-heading {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-sub);
+  word-break: break-word;
+}
+
+.wb-diff-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.wb-diff-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+.wb-diff-card-body > .wb-diff-box {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.wb-diff-single-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.wb-diff-uncovered-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wb-diff-file-list-box {
+  padding: 6px 0;
+}
+
+.wb-btn-active-subtle {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-main);
+}
+
+/* FULL-PAGE FULLSCREEN DIFF VIEWER OVERLAY */
+.wb-diff-fullscreen-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483005;
+  width: 100vw;
+  height: 100vh;
+  background: var(--bg-root);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.wb-diff-fs-header {
+  flex-shrink: 0;
+  min-height: 48px;
+  padding: 8px 16px;
+  background: var(--bg-inspector);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.wb-diff-fs-header-left,
+.wb-diff-fs-header-center,
+.wb-diff-fs-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wb-diff-fs-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.wb-diff-fs-copy-btn,
+.wb-diff-fs-close-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wb-diff-fs-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.wb-diff-fs-sidebar {
+  width: 300px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg-inspector);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.wb-diff-fs-sidebar-head {
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-diff-fs-sidebar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.wb-diff-fs-kbd-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.wb-diff-fs-sidebar-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-diff-fs-nav-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid transparent;
+  background: var(--bg-surface);
+  border-color: var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--text-main);
+  transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.wb-diff-fs-nav-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.wb-diff-fs-nav-item.is-active {
+  border-color: var(--ink-primary);
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.08), var(--shadow-card);
+}
+
+.wb-diff-fs-nav-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-diff-fs-nav-round {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.wb-diff-fs-nav-path {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-diff-fs-nav-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wb-diff-fs-sidebar-uncovered {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wb-diff-fs-sidebar-uncovered-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  padding: 0 4px;
+}
+
+.wb-diff-fs-sidebar-uncovered-item {
+  font-family: var(--font-code);
+  font-size: 11px;
+  color: var(--text-sub);
+  padding: 3px 6px;
+  border-radius: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-diff-fs-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 20px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background: var(--bg-root);
+}
+
+.wb-diff-fs-main > * {
+  flex-shrink: 0;
+}
+
+.wb-diff-fs-main .wb-diff-box {
+  max-height: none;
+  overflow-y: visible;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+@media (max-width: 860px) {
+  .wb-diff-fs-sidebar {
+    width: 220px;
+  }
+  .wb-diff-fs-main {
+    padding: 12px;
+  }
+}
+
 /* BUTTONS */
 .wb-btn {
   appearance: none;
@@ -2896,7 +3472,7 @@ button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-vi
   position: fixed;
   top: 14px;
   right: 18px;
-  z-index: 50;
+  z-index: 2147483020;
   padding: 8px 14px;
   border-radius: var(--radius-md);
   background: var(--ink-primary);

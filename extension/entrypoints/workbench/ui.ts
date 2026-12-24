@@ -84,9 +84,13 @@ import {
 } from '../../src/workbench/chat-stream';
 import {
   buildRightInspectorTabsConfig,
+  collectDiffLogs,
   computeFleetStructuralSignature,
   computeRightInspectorSignature,
+  createDiffFullscreenController,
+  DiffViewMode,
   el,
+  findDiffLogKeyForToolItem,
   findFleetTargetElement,
   fleetJumpTargetKey,
   FleetJumpTarget,
@@ -96,6 +100,7 @@ import {
   renderMcpInspectorPane,
   renderProgressSettingsInspectorPane,
   renderTerminalInspectorPane,
+  scrollContainerToDiffCard,
   scrollRightInspectorToElement,
 } from '../../src/workbench/inspector';
 import {
@@ -407,6 +412,13 @@ export function mountWorkbenchApp(
     handle: HTMLElement;
   } | null = null;
   let rightTab: RightTab = persistedUi.rightTab ?? 'diff';
+  let diffViewMode: DiffViewMode = persistedUi.diffViewMode ?? 'list';
+  let selectedDiffKey: string | null = null;
+  let collapsedDiffKeys = new Set<string>();
+  let pendingDiffJump: { key: string; smooth: boolean } | null = null;
+  let pendingDiffResetTop = false;
+  let lastDiffSessionId: string | null = null;
+  let diffFullscreenTempExpandedFromSplit = false;
   const sidebarStore = createLeftSidebarStore(persistedUi);
   const chatStreamStore = createChatStreamStore();
   let composerIntroPlaceholderUsed = Boolean(persistedUi.composerIntroPlaceholderUsed);
@@ -452,6 +464,69 @@ export function mountWorkbenchApp(
   let liveElapsedTimer: ReturnType<typeof setInterval> | null = null;
   let compactionText: string | null = null;
   const shareCaptureController = createWorkbenchShareCaptureController();
+
+  function buildDiffFullscreenData() {
+    const cp = state?.checkpoint ?? null;
+    const reversedLogs = [...(cp?.logs ?? [])].reverse();
+    const diffLogs = collectDiffLogs(reversedLogs, cp?.subagents ?? []);
+    return {
+      modifiedFiles: cp?.modifiedFiles ?? [],
+      hasCheckpoint: Boolean(cp),
+      diffLogs,
+      viewMode: diffViewMode,
+      selectedDiffKey,
+      collapsedDiffKeys,
+    };
+  }
+
+  const diffFullscreenController = createDiffFullscreenController(root, {
+    onChangeViewMode: (mode) => {
+      diffViewMode = mode;
+      persistUiState({ saveVisibility: false });
+      render();
+    },
+    onSelectDiffKey: (key) => {
+      selectedDiffKey = key;
+      collapsedDiffKeys.delete(key);
+      if (diffViewMode === 'list') {
+        pendingDiffJump = { key, smooth: false };
+      } else {
+        pendingDiffResetTop = true;
+      }
+      render();
+    },
+    onToggleCollapseDiff: (key) => {
+      if (collapsedDiffKeys.has(key)) collapsedDiffKeys.delete(key);
+      else collapsedDiffKeys.add(key);
+      render();
+    },
+    onRestoreLatestCheckpoint: () => controller.restoreLatestCheckpoint(),
+    onShowToast: (msg) => showToast(msg),
+    onClose: () => {
+      if (diffFullscreenTempExpandedFromSplit) {
+        diffFullscreenTempExpandedFromSplit = false;
+        if (state?.inPageWorkbenchMode === 'full') {
+          void controller.setInPageWorkbenchMode?.('split');
+        }
+      }
+    },
+  });
+
+  function openDiffFullscreen(initialDiffKey?: string | null): void {
+    if (initialDiffKey !== undefined) {
+      selectedDiffKey = initialDiffKey;
+      if (initialDiffKey) collapsedDiffKeys.delete(initialDiffKey);
+    }
+    if (
+      isEmbedded &&
+      state?.inPageWorkbenchMode === 'split' &&
+      controller.setInPageWorkbenchMode
+    ) {
+      diffFullscreenTempExpandedFromSplit = true;
+      void controller.setInPageWorkbenchMode('full');
+    }
+    diffFullscreenController.open(buildDiffFullscreenData());
+  }
 
   function refreshLiveElapsedNodes(): void {
     if (!root.isConnected) {
@@ -846,10 +921,15 @@ export function mountWorkbenchApp(
     const next: PersistedWorkbenchUiState = {
       ...persistedUi,
       rightTab,
+      diffViewMode,
       ...serializeLeftSidebarPersistedFields(sidebarStore),
       composerIntroPlaceholderUsed,
     };
-    if (isEmbedded && (state?.inPageWorkbenchMode === 'full' || state?.inPageWorkbenchMode === 'split')) {
+    if (
+      !diffFullscreenTempExpandedFromSplit &&
+      isEmbedded &&
+      (state?.inPageWorkbenchMode === 'full' || state?.inPageWorkbenchMode === 'split')
+    ) {
       next.lastInPageMode = state.inPageWorkbenchMode;
     }
     const saveVis = opts.saveVisibility;
@@ -1404,10 +1484,25 @@ export function mountWorkbenchApp(
       jumpToFleetTask({ kind: 'job', jobId: matchedBgJob.jobId });
       return;
     }
+    const isEditTool = classifyToolActivity(item.toolName) === 'edit';
+    const alreadyOnDiff = showRight && rightTab === 'diff';
     showRight = true;
     const logs = state?.checkpoint?.logs ?? fallbackLogs ?? [];
     selectedLogIdx = findToolLogInspectorIndex(item, logs);
-    setRightTabPersisted(classifyToolActivity(item.toolName) === 'edit' ? 'diff' : 'terminal', {
+    if (isEditTool) {
+      const diffLogs = collectDiffLogs([...logs].reverse(), state?.checkpoint?.subagents);
+      const matchedKey = findDiffLogKeyForToolItem(item, diffLogs);
+      if (matchedKey) {
+        selectedDiffKey = matchedKey;
+        collapsedDiffKeys.delete(matchedKey);
+        if (diffViewMode === 'list') {
+          pendingDiffJump = { key: matchedKey, smooth: alreadyOnDiff };
+        } else {
+          pendingDiffResetTop = true;
+        }
+      }
+    }
+    setRightTabPersisted(isEditTool ? 'diff' : 'terminal', {
       showInspector: true,
     });
     render();
@@ -3325,6 +3420,15 @@ export function mountWorkbenchApp(
       }
     }
 
+    const activeDiffSessionId = cp?.sessionId ?? null;
+    if (activeDiffSessionId !== lastDiffSessionId) {
+      lastDiffSessionId = activeDiffSessionId;
+      selectedDiffKey = null;
+      collapsedDiffKeys.clear();
+      pendingDiffJump = null;
+      pendingDiffResetTop = false;
+    }
+
     if (
       rightTab === 'fleet' &&
       selectedSubagentId &&
@@ -3373,6 +3477,9 @@ export function mountWorkbenchApp(
         bgJobs,
         selectedSubagentId,
         selectedLogIdx,
+        diffViewMode,
+        selectedDiffKey,
+        collapsedDiffKeys,
         maxConcurrentWorkers: state?.preferences.maxConcurrentWorkers ?? null,
         aiTimeoutMs: state?.preferences.aiTimeoutMs ?? null,
         aiTimeoutMaxRetries: state?.preferences.aiTimeoutMaxRetries ?? null,
@@ -3459,6 +3566,35 @@ export function mountWorkbenchApp(
             hasCheckpoint: Boolean(cp),
             reversedLogs,
             subagents,
+            viewMode: diffViewMode,
+            selectedDiffKey,
+            collapsedDiffKeys,
+            onChangeViewMode: (nextMode) => {
+              diffViewMode = nextMode;
+              if (nextMode === 'single') {
+                pendingDiffResetTop = true;
+              } else if (selectedDiffKey) {
+                pendingDiffJump = { key: selectedDiffKey, smooth: false };
+              }
+              persistUiState({ saveVisibility: false });
+              render();
+            },
+            onSelectDiffKey: (nextKey, opts) => {
+              selectedDiffKey = nextKey;
+              collapsedDiffKeys.delete(nextKey);
+              if (diffViewMode === 'single') {
+                pendingDiffResetTop = true;
+              } else if (opts?.scrollIntoView) {
+                pendingDiffJump = { key: nextKey, smooth: true };
+              }
+              render();
+            },
+            onToggleCollapseDiff: (key) => {
+              if (collapsedDiffKeys.has(key)) collapsedDiffKeys.delete(key);
+              else collapsedDiffKeys.add(key);
+              render();
+            },
+            onOpenFullscreen: (initialKey) => openDiffFullscreen(initialKey),
             restoreLatestCheckpoint: () => controller.restoreLatestCheckpoint(),
             showToast,
           });
@@ -3645,6 +3781,24 @@ export function mountWorkbenchApp(
       applyPaneWidths(layout);
       lastAppliedPaneWidthKey = paneWidthKey;
     }
+    if (pendingDiffResetTop) {
+      pendingDiffResetTop = false;
+      if (showRight && rightTab === 'diff') {
+        rBody.scrollTop = 0;
+        rBody.scrollLeft = 0;
+      }
+    } else if (pendingDiffJump) {
+      const jump = pendingDiffJump;
+      pendingDiffJump = null;
+      if (showRight && rightTab === 'diff') {
+        scrollContainerToDiffCard(rBody, jump.key, jump.smooth);
+      }
+    }
+
+    if (diffFullscreenController.isOpen()) {
+      diffFullscreenController.update(buildDiffFullscreenData());
+    }
+
     if (pendingFleetJump) {
       const jump = pendingFleetJump;
       pendingFleetJump = null;
@@ -3761,6 +3915,7 @@ export function mountWorkbenchApp(
       if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
     }
     if (persistedUi.rightTab) rightTab = persistedUi.rightTab;
+    if (persistedUi.diffViewMode) diffViewMode = persistedUi.diffViewMode;
     hydrateLeftSidebarStore(sidebarStore, persistedUi);
     if (typeof persistedUi.composerIntroPlaceholderUsed === 'boolean') {
       composerIntroPlaceholderUsed = persistedUi.composerIntroPlaceholderUsed;
@@ -3826,11 +3981,13 @@ export function mountWorkbenchApp(
             saveWorkbenchUiState(persistedUi);
           }
         } else if (next.inPageWorkbenchMode === 'full') {
-          if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
-          if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
-          if (persistedUi.lastInPageMode !== 'full') {
-            persistedUi = { ...persistedUi, lastInPageMode: 'full' };
-            saveWorkbenchUiState(persistedUi);
+          if (!diffFullscreenTempExpandedFromSplit) {
+            if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
+            if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
+            if (persistedUi.lastInPageMode !== 'full') {
+              persistedUi = { ...persistedUi, lastInPageMode: 'full' };
+              saveWorkbenchUiState(persistedUi);
+            }
           }
         }
         prevInPageMode = next.inPageWorkbenchMode;
