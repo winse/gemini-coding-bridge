@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import {
   getPlatformDescriptor,
   MAX_TURN_PAYLOAD_BYTES_DEFAULT,
@@ -88,9 +89,27 @@ export const TOOL_NAMES = [
   'get_tool_schema',
   'lesson_search',
   'lesson_record',
+  ...(COMPILE_INCLUDE_FLOW_CODE
+    ? ([
+        'flow_inspect',
+        'flow_init_project',
+        'flow_batch_run',
+        'flow_get_status',
+        'flow_assemble_video',
+      ] as const)
+    : ([] as const)),
 ] as const;
 
-export type BuiltinToolName = (typeof TOOL_NAMES)[number];
+export type FlowBuiltinToolName =
+  | 'flow_inspect'
+  | 'flow_init_project'
+  | 'flow_batch_run'
+  | 'flow_get_status'
+  | 'flow_assemble_video';
+
+export type BuiltinToolName =
+  | Exclude<(typeof TOOL_NAMES)[number], never>
+  | FlowBuiltinToolName;
 export type LocalMcpToolName = `local_mcp__${string}`;
 export type ToolName = BuiltinToolName | LocalMcpToolName;
 
@@ -112,6 +131,7 @@ export const READ_ONLY_TOOLS = new Set<string>([
   'tool_lookup',
   'get_tool_schema',
   'lesson_search',
+  ...(COMPILE_INCLUDE_FLOW_CODE ? ['flow_inspect', 'flow_get_status'] : []),
 ]);
 
 export const MUTATING_TOOLS = new Set<string>([
@@ -119,6 +139,9 @@ export const MUTATING_TOOLS = new Set<string>([
   'write_file',
   'run_command',
   'start_job',
+  ...(COMPILE_INCLUDE_FLOW_CODE
+    ? ['flow_init_project', 'flow_batch_run', 'flow_assemble_video']
+    : []),
 ]);
 
 export const ORCHESTRATION_TOOLS = new Set<string>([
@@ -157,7 +180,7 @@ export const InlineVerifySpecSchema = z
   })
   .strict();
 
-export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
+export const ToolArgsSchemas = ({
   project_info: z
     .object({
       folder: z.string().min(1).max(160).optional(),
@@ -385,7 +408,56 @@ export const ToolArgsSchemas: Record<BuiltinToolName, z.ZodTypeAny> = {
           'lesson_record requires either an existing lesson id OR (title + solution + non-empty fingerprints)',
       },
     ),
-};
+  ...(COMPILE_INCLUDE_FLOW_CODE
+    ? {
+        flow_inspect: z
+    .object({
+      ensureTabOpen: z.boolean().optional(),
+      autoDisableAgentMode: z.boolean().optional(),
+    })
+    .strict(),
+  flow_init_project: z
+    .object({
+      folder: z.string().min(1).max(160).optional(),
+      projectDirName: z.string().min(1).max(160).optional(),
+      manifest: z.record(z.unknown()),
+      overwriteManifest: z.boolean().optional(),
+    })
+    .strict(),
+  flow_batch_run: z
+    .object({
+      folder: z.string().min(1).max(160).optional(),
+      projectDir: z.string().min(1).max(260).optional(),
+      projectId: z.string().min(1).max(160).optional(),
+      stage: z.enum(['images', 'videos']),
+      shotIds: z.array(z.string().min(1).max(32)).max(64).optional(),
+      dryRun: z.boolean().optional(),
+      force: z.boolean().optional(),
+      autoAdvanceVideos: z.boolean().optional(),
+    })
+    .strict(),
+  flow_get_status: z
+    .object({
+      folder: z.string().min(1).max(160).optional(),
+      projectDir: z.string().min(1).max(260).optional(),
+      projectId: z.string().min(1).max(160).optional(),
+    })
+    .strict(),
+  flow_assemble_video: z
+    .object({
+      folder: z.string().min(1).max(160).optional(),
+      projectDir: z.string().min(1).max(260).optional(),
+      projectId: z.string().min(1).max(160).optional(),
+      outputFilename: z.string().min(1).max(160).optional(),
+      ttsVoice: z.string().min(1).max(120).optional(),
+      bgmDuckDb: z.number().min(-40).max(0).optional(),
+      crossfadeSec: z.number().min(0).max(3).optional(),
+      dryRun: z.boolean().optional(),
+    })
+    .strict(),
+      }
+    : {}),
+}) as Record<BuiltinToolName, z.ZodTypeAny>;
 
 export const RawToolCallSchema = z
   .object({

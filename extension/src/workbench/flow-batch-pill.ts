@@ -1,0 +1,196 @@
+import { FlowBatchStatusSnapshot } from '../adapter/flow/types';
+import { BridgeDashboardState } from '../runtime-messages';
+import { StateUpdatableApp } from './responsiveness';
+
+export interface FlowBatchPillController {
+  pauseFlowBatch?(): Promise<void>;
+  resumeFlowBatch?(): Promise<void>;
+  focusFlowTab?(): Promise<void>;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function formatFlowStageLabel(stage: FlowBatchStatusSnapshot['stage']): string {
+  switch (stage) {
+    case 'images':
+      return '生首帧';
+    case 'videos':
+      return '生视频';
+    case 'postprod':
+      return '后制合成';
+    default:
+      return '批处理';
+  }
+}
+
+/**
+ * Mounts a lightweight, non-intrusive Flow batch progress capsule in the Workbench top bar.
+ * Strictly zero `innerHTML` (`document.createElement` only); hides automatically when idle.
+ */
+export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
+  root: HTMLElement,
+  controller: FlowBatchPillController,
+  app: T,
+): T {
+  let pillEl: HTMLDivElement | null = null;
+
+  function findTopbarRightSlot(): HTMLElement | null {
+    return (
+      root.querySelector<HTMLElement>('.wb-topbar-right, .wb-header-actions, .wb-topbar') ??
+      null
+    );
+  }
+
+  function renderFlowPill(status: FlowBatchStatusSnapshot | null | undefined): void {
+    if (!status || (!status.active && status.state === 'idle')) {
+      pillEl?.remove();
+      pillEl = null;
+      return;
+    }
+
+    const hostSlot = findTopbarRightSlot();
+    if (!hostSlot) return;
+
+    if (!pillEl || !pillEl.isConnected) {
+      pillEl = el('div', 'wb-flow-batch-pill');
+      pillEl.dataset.testid = 'wb-flow-batch-pill';
+      Object.assign(pillEl.style, {
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '3px 9px',
+        borderRadius: '999px',
+        fontSize: '12px',
+        lineHeight: '1.3',
+        border: '1px solid rgba(148, 163, 184, 0.35)',
+        marginRight: '6px',
+      });
+      hostSlot.insertBefore(pillEl, hostSlot.firstChild);
+    }
+
+    // Clear children via DOM API (zero innerHTML)
+    while (pillEl.firstChild) {
+      pillEl.removeChild(pillEl.firstChild);
+    }
+
+    const isPaused = status.state === 'paused_needs_human';
+    const isCompleted = status.state === 'completed';
+    pillEl.dataset.flowState = status.state;
+    pillEl.style.backgroundColor = isPaused
+      ? 'rgba(245, 158, 11, 0.14)'
+      : isCompleted
+        ? 'rgba(16, 185, 129, 0.14)'
+        : 'rgba(59, 130, 246, 0.12)';
+
+    const dot = el('span', 'wb-flow-pill-dot');
+    Object.assign(dot.style, {
+      width: '7px',
+      height: '7px',
+      borderRadius: '50%',
+      backgroundColor: isPaused ? '#f59e0b' : isCompleted ? '#10b981' : '#3b82f6',
+      flexShrink: '0',
+    });
+    pillEl.appendChild(dot);
+
+    const projectLabel = status.title || status.projectId || 'Flow';
+    const progressText =
+      status.totalShots > 0 ? `${status.completedShots}/${status.totalShots}` : '';
+    const summaryText = isPaused
+      ? `Flow 暂停 (${status.pauseReason ?? '需人工处理'}) · ${projectLabel} ${progressText}`.trim()
+      : status.state === 'cooling_down'
+        ? `Flow 批次冷却 · ${projectLabel} ${progressText}`.trim()
+        : isCompleted
+          ? `Flow 完成 · ${projectLabel} ${progressText}`.trim()
+          : `Flow ${formatFlowStageLabel(status.stage)} · ${projectLabel} ${progressText}`.trim();
+
+    const labelSpan = el('span', 'wb-flow-pill-label', summaryText);
+    if (status.pauseDetail) {
+      pillEl.title = status.pauseDetail;
+    } else if (status.currentShotId) {
+      pillEl.title = `当前分镜: #${status.currentShotId}`;
+    } else {
+      pillEl.title = summaryText;
+    }
+    pillEl.appendChild(labelSpan);
+
+    if (isPaused && controller.resumeFlowBatch) {
+      const resumeBtn = el('button', 'wb-flow-pill-btn', '续跑') as HTMLButtonElement;
+      resumeBtn.type = 'button';
+      resumeBtn.dataset.testid = 'wb-flow-pill-resume';
+      Object.assign(resumeBtn.style, {
+        border: 'none',
+        borderRadius: '999px',
+        padding: '1px 7px',
+        fontSize: '11px',
+        cursor: 'pointer',
+        backgroundColor: '#f59e0b',
+        color: '#111827',
+        fontWeight: '600',
+      });
+      resumeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void controller.resumeFlowBatch?.();
+      });
+      pillEl.appendChild(resumeBtn);
+    } else if (
+      (status.state === 'running' || status.state === 'cooling_down') &&
+      controller.pauseFlowBatch
+    ) {
+      const pauseBtn = el('button', 'wb-flow-pill-btn', '暂停') as HTMLButtonElement;
+      pauseBtn.type = 'button';
+      pauseBtn.dataset.testid = 'wb-flow-pill-pause';
+      Object.assign(pauseBtn.style, {
+        border: 'none',
+        borderRadius: '999px',
+        padding: '1px 7px',
+        fontSize: '11px',
+        cursor: 'pointer',
+        backgroundColor: 'rgba(100, 116, 139, 0.22)',
+        color: 'inherit',
+      });
+      pauseBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void controller.pauseFlowBatch?.();
+      });
+      pillEl.appendChild(pauseBtn);
+    }
+
+    if (controller.focusFlowTab) {
+      const openBtn = el('button', 'wb-flow-pill-btn', '窗口') as HTMLButtonElement;
+      openBtn.type = 'button';
+      openBtn.dataset.testid = 'wb-flow-pill-focus';
+      openBtn.title = '查看受控 Google Flow 窗口';
+      Object.assign(openBtn.style, {
+        border: 'none',
+        borderRadius: '999px',
+        padding: '1px 7px',
+        fontSize: '11px',
+        cursor: 'pointer',
+        backgroundColor: 'rgba(100, 116, 139, 0.16)',
+        color: 'inherit',
+      });
+      openBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void controller.focusFlowTab?.();
+      });
+      pillEl.appendChild(openBtn);
+    }
+  }
+
+  const origUpdate = app.updateState.bind(app);
+  app.updateState = (state: BridgeDashboardState) => {
+    origUpdate(state);
+    renderFlowPill(state.flowBatchStatus);
+  };
+
+  return app;
+}

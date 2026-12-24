@@ -1,5 +1,6 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
+import type { FlowExtensionEvent } from '../adapter/flow/types';
 import type { TaskCheckpoint } from '../storage/indexeddb';
 import { HostCommandEnvelope, NativeRpcError, NativeTransport } from './transport';
 
@@ -509,6 +510,9 @@ export interface ToolClient {
     pool?: Array<Record<string, unknown>>;
   }): Promise<void>;
   getSelectorOverrides?(): Promise<SelectorOverridesSnapshot>;
+  reportFlowEvent?(event: FlowExtensionEvent): Promise<Record<string, unknown>>;
+  pauseFlowBatch?(params?: { projectId?: string; reason?: string }): Promise<Record<string, unknown>>;
+  resumeFlowBatch?(params?: { projectId?: string }): Promise<Record<string, unknown>>;
 }
 
 export class NativeHostClient implements ToolClient {
@@ -1204,6 +1208,18 @@ export class NativeHostClient implements ToolClient {
 
   async clearLogs(): Promise<Record<string, unknown>> {
     return this.transport.request('logs.clear', {}, 10_000);
+  }
+
+  async reportFlowEvent(event: FlowExtensionEvent): Promise<Record<string, unknown>> {
+    return this.transport.request('flow.event', { event }, 15_000);
+  }
+
+  async pauseFlowBatch(params?: { projectId?: string; reason?: string }): Promise<Record<string, unknown>> {
+    return this.transport.request('flow.pause', params ?? {}, 15_000);
+  }
+
+  async resumeFlowBatch(params?: { projectId?: string }): Promise<Record<string, unknown>> {
+    return this.transport.request('flow.resume', params ?? {}, 30_000);
   }
 }
 

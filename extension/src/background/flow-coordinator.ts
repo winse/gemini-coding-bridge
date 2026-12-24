@@ -1,0 +1,532 @@
+import {
+  FlowBatchStatusSnapshot,
+  FlowContentCommandMessage,
+  FlowContentEventMessage,
+  FlowExtensionEvent,
+  FlowHostCommand,
+  FlowLoopbackFetchRequestMessage,
+  FlowLoopbackFetchResponseMessage,
+} from '../adapter/flow/types';
+import { HostCommandEnvelope } from '../native/transport';
+import { ToolClient } from '../native/client';
+import { FlowDownloadRouter } from './flow-download-router';
+
+export const DEFAULT_FLOW_ENTRY_URL = 'https://labs.google/fx/tools/flow';
+const COMPACT_FLOW_WINDOW_WIDTH = 960;
+const COMPACT_FLOW_WINDOW_HEIGHT = 720;
+const STRICT_LOOPBACK_ASSET_PATH_RE = /^\/flow-asset\/[0-9a-f]{32,128}\/[^/?#]+$/i;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export interface FlowBackgroundCoordinatorOptions {
+  host: ToolClient;
+  onBatchStatusChanged?: (status: FlowBatchStatusSnapshot) => void;
+}
+
+/**
+ * Background Service Worker coordinator for Google Flow (`flow-coordinator.ts`, Section 4.4).
+ * Instantiated ONLY in builds where `COMPILE_ENABLE_FLOW` is `true`.
+ * - Manages the dedicated `960x720` non-minimized `autoDiscardable: false` Flow window/tab.
+ * - Routes `flow.inspect`, `flow.exec_shot`, `flow.pause_queue`, `flow.restart_tab`, and `flow.batch_status` frames.
+ * - Coordinates `FlowDownloadRouter` expectation slots and forwards `FlowExtensionEvent` receipts to `gcb-host`.
+ */
+export class FlowBackgroundCoordinator {
+  private managedFlowTabId: number | null = null;
+  private managedFlowWindowId: number | null = null;
+  private readonly downloadRouter: FlowDownloadRouter;
+  private detachDownloads: (() => void) | null = null;
+  private unsubHostCmd: (() => void) | null = null;
+  private batchStatus: FlowBatchStatusSnapshot = {
+    active: false,
+    state: 'idle',
+    completedShots: 0,
+    totalShots: 0,
+    updatedAtMs: Date.now(),
+  };
+
+  constructor(private readonly opts: FlowBackgroundCoordinatorOptions) {
+    this.downloadRouter = new FlowDownloadRouter({
+      onAssetSaved: (ev) => {
+        void this.reportFlowEvent(ev);
+      },
+      onDownloadFailed: (info) => {
+        void this.reportFlowEvent({
+          type: 'flow.paused_needs_human',
+          requestId: info.requestId,
+          reason: 'SELECTOR_BROKEN',
+          detail: `Download interrupted for shot ${info.shotId} (variant ${info.variantIndex}): ${info.error}`,
+        });
+      },
+    });
+  }
+
+  start(): void {
+    this.detachDownloads = this.downloadRouter.attachToChromeDownloads();
+    if (this.opts.host.onHostCommand) {
+      this.unsubHostCmd = this.opts.host.onHostCommand((cmd) => {
+        void this.handleHostCommand(cmd);
+      });
+    }
+
+    if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
+      chrome.tabs.onRemoved.addListener((tabId) => {
+        if (this.managedFlowTabId === tabId) {
+          this.managedFlowTabId = null;
+          this.managedFlowWindowId = null;
+          this.downloadRouter.clearSlot();
+        }
+      });
+    }
+  }
+
+  dispose(): void {
+    this.detachDownloads?.();
+    this.detachDownloads = null;
+    this.unsubHostCmd?.();
+    this.unsubHostCmd = null;
+  }
+
+  getBatchStatusSnapshot(): FlowBatchStatusSnapshot {
+    return {
+      ...this.batchStatus,
+      managedTabId: this.managedFlowTabId,
+    };
+  }
+
+  private updateBatchStatus(patch: Partial<FlowBatchStatusSnapshot>): void {
+    this.batchStatus = {
+      ...this.batchStatus,
+      ...patch,
+      managedTabId: this.managedFlowTabId,
+      updatedAtMs: Date.now(),
+    };
+    this.opts.onBatchStatusChanged?.(this.getBatchStatusSnapshot());
+  }
+
+  private async reportFlowEvent(event: FlowExtensionEvent): Promise<void> {
+    if (event.type === 'flow.paused_needs_human') {
+      this.updateBatchStatus({
+        active: true,
+        state: 'paused_needs_human',
+        pauseReason: event.reason,
+        pauseDetail: event.detail,
+      });
+    }
+    try {
+      await this.opts.host.reportFlowEvent?.(event);
+    } catch {
+      // Best-effort if host disconnected mid-event
+    }
+  }
+
+  /**
+   * Finds an existing Google Flow tab or opens a dedicated non-minimized `960x720` compact window
+   * with `autoDiscardable: false` to prevent Chromium background timer freezing.
+   */
+  async ensureManagedFlowTab(createIfMissing: boolean): Promise<number | null> {
+    if (this.managedFlowTabId !== null) {
+      const existing = await chrome.tabs.get(this.managedFlowTabId).catch(() => null);
+      if (existing && typeof existing.id === 'number' && existing.url?.startsWith('https://labs.google/fx/')) {
+        if (typeof existing.windowId === 'number' && chrome.windows?.get) {
+          const win = await chrome.windows.get(existing.windowId).catch(() => null);
+          if (win?.state === 'minimized') {
+            await chrome.windows.update(existing.windowId, { state: 'normal' }).catch(() => undefined);
+          }
+        }
+        return existing.id;
+      }
+      this.managedFlowTabId = null;
+    }
+
+    const queried = await chrome.tabs
+      .query({ url: 'https://labs.google/fx/*' })
+      .catch(() => [] as chrome.tabs.Tab[]);
+    const reusable = queried.find((t) => typeof t.id === 'number');
+    if (reusable && typeof reusable.id === 'number') {
+      this.managedFlowTabId = reusable.id;
+      this.managedFlowWindowId = reusable.windowId ?? null;
+      await chrome.tabs.update(reusable.id, { autoDiscardable: false }).catch(() => undefined);
+      await this.waitForTabComplete(reusable.id, 15_000);
+      return reusable.id;
+    }
+
+    if (!createIfMissing) {
+      return null;
+    }
+
+    if (chrome.windows?.create) {
+      const createdWin = await chrome.windows
+        .create({
+          url: DEFAULT_FLOW_ENTRY_URL,
+          type: 'normal',
+          width: COMPACT_FLOW_WINDOW_WIDTH,
+          height: COMPACT_FLOW_WINDOW_HEIGHT,
+          focused: false,
+        })
+        .catch(() => null);
+      const tab = createdWin?.tabs?.[0];
+      if (tab && typeof tab.id === 'number') {
+        this.managedFlowTabId = tab.id;
+        this.managedFlowWindowId = createdWin?.id ?? tab.windowId ?? null;
+        await chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => undefined);
+        await this.waitForTabComplete(tab.id, 25_000);
+        return tab.id;
+      }
+    }
+
+    const createdTab = await chrome.tabs.create({
+      url: DEFAULT_FLOW_ENTRY_URL,
+      active: false,
+    });
+    if (typeof createdTab.id !== 'number') {
+      throw new Error('Failed to open Google Flow browser tab');
+    }
+    this.managedFlowTabId = createdTab.id;
+    this.managedFlowWindowId = createdTab.windowId ?? null;
+    await chrome.tabs.update(createdTab.id, { autoDiscardable: false }).catch(() => undefined);
+    await this.waitForTabComplete(createdTab.id, 25_000);
+    return createdTab.id;
+  }
+
+  async focusManagedFlowTab(): Promise<number | null> {
+    const tabId = await this.ensureManagedFlowTab(true);
+    if (tabId === null) return null;
+    const tab = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
+    if (tab && typeof tab.windowId === 'number' && chrome.windows?.update) {
+      await chrome.windows.update(tab.windowId, { focused: true, state: 'normal' }).catch(() => undefined);
+    }
+    return tabId;
+  }
+
+  private async waitForTabComplete(tabId: number, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() <= deadline) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) throw new Error(`Flow tab ${tabId} closed before loading`);
+      if (tab.status === 'complete') {
+        await sleep(350);
+        return;
+      }
+      await sleep(200);
+    }
+  }
+
+  private async sendFlowTabCommand<T = Record<string, unknown>>(
+    tabId: number,
+    command: FlowContentCommandMessage['command'],
+  ): Promise<T> {
+    const payload: FlowContentCommandMessage = {
+      channel: 'gcb:flow-cmd',
+      command,
+    };
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        return (await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 })) as T;
+      } catch (err) {
+        lastErr = err;
+        await sleep(300 * (attempt + 1));
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
+  async handleHostCommand(envelope: HostCommandEnvelope): Promise<void> {
+    const p = envelope.params ?? {};
+
+    if (envelope.method === 'flow.batch_status') {
+      this.updateBatchStatus({
+        active: Boolean(p.active),
+        ...(typeof p.projectId === 'string' ? { projectId: p.projectId } : {}),
+        ...(typeof p.title === 'string' ? { title: p.title } : {}),
+        ...(typeof p.stage === 'string'
+          ? { stage: p.stage as FlowBatchStatusSnapshot['stage'] }
+          : {}),
+        state:
+          (typeof p.state === 'string'
+            ? (p.state as FlowBatchStatusSnapshot['state'])
+            : 'idle'),
+        completedShots: typeof p.completedShots === 'number' ? p.completedShots : 0,
+        totalShots: typeof p.totalShots === 'number' ? p.totalShots : 0,
+        currentShotId: typeof p.currentShotId === 'string' ? p.currentShotId : null,
+        pauseReason:
+          typeof p.pauseReason === 'string'
+            ? (p.pauseReason as FlowBatchStatusSnapshot['pauseReason'])
+            : null,
+        pauseDetail: typeof p.pauseDetail === 'string' ? p.pauseDetail : null,
+      });
+      return;
+    }
+
+    if (envelope.method === 'flow.inspect') {
+      const cmd: Extract<FlowHostCommand, { type: 'flow.inspect' }> = {
+        type: 'flow.inspect',
+        requestId: String(p.requestId ?? ''),
+        ensureTabOpen: p.ensureTabOpen !== false,
+        autoDisableAgentMode: p.autoDisableAgentMode !== false,
+      };
+      const tabId = await this.ensureManagedFlowTab(cmd.ensureTabOpen);
+      if (tabId === null) {
+        await this.reportFlowEvent({
+          type: 'flow.inspect_result',
+          requestId: cmd.requestId,
+          authenticated: false,
+          activeRoute: 'tab_not_open',
+          agentModeDisabled: false,
+          availableModels: [],
+          degradedAnchors: [],
+          brokenAnchors: ['flowTabNotOpen'],
+        });
+        return;
+      }
+      try {
+        await this.sendFlowTabCommand(tabId, cmd);
+      } catch (err) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const tabUrl = tab?.url ?? '';
+        const isGoogleLogin = /accounts\.google\.com/i.test(tabUrl);
+        await this.reportFlowEvent({
+          type: 'flow.inspect_result',
+          requestId: cmd.requestId,
+          authenticated: !isGoogleLogin && false,
+          activeRoute: isGoogleLogin ? 'accounts.google.com' : tabUrl || 'unreachable',
+          agentModeDisabled: false,
+          availableModels: [],
+          degradedAnchors: [],
+          brokenAnchors: isGoogleLogin ? [] : ['contentScriptUnreachable'],
+          sanitizedSummary: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (envelope.method === 'flow.pause_queue') {
+      this.downloadRouter.clearSlot();
+      const reason = typeof p.reason === 'string' ? p.reason : undefined;
+      if (this.managedFlowTabId !== null) {
+        await this.sendFlowTabCommand(this.managedFlowTabId, {
+          type: 'flow.pause_queue',
+          ...(reason ? { reason } : {}),
+        }).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (envelope.method === 'flow.restart_tab') {
+      const requestId = String(p.requestId ?? '');
+      this.downloadRouter.clearSlot();
+      const tabId = await this.ensureManagedFlowTab(true);
+      if (tabId === null) return;
+      await chrome.tabs.reload(tabId);
+      await this.waitForTabComplete(tabId, 25_000);
+      const inspectResp = await this.sendFlowTabCommand<{
+        ok: boolean;
+        event?: Extract<FlowExtensionEvent, { type: 'flow.inspect_result' }>;
+      }>(tabId, {
+        type: 'flow.inspect',
+        requestId,
+        ensureTabOpen: true,
+        autoDisableAgentMode: true,
+      }).catch(() => null);
+      await this.reportFlowEvent({
+        type: 'flow.tab_restarted',
+        requestId,
+        tabId,
+        authenticated: Boolean(inspectResp?.event?.authenticated),
+      });
+      return;
+    }
+
+    if (envelope.method === 'flow.exec_shot') {
+      const cmd: Extract<FlowHostCommand, { type: 'flow.exec_shot' }> = {
+        type: 'flow.exec_shot',
+        requestId: String(p.requestId ?? ''),
+        projectId: String(p.projectId ?? ''),
+        shotId: String(p.shotId ?? ''),
+        stage: p.stage === 'video' ? 'video' : 'image',
+        mode:
+          p.mode === 'frames_to_video' || p.mode === 'ingredients_to_video'
+            ? p.mode
+            : 'text_to_image',
+        composedPrompt: String(p.composedPrompt ?? ''),
+        model: String(p.model ?? ''),
+        aspectRatio: p.aspectRatio === '9:16' ? '9:16' : '16:9',
+        outputCount: p.outputCount === 2 ? 2 : 1,
+        dryRun: Boolean(p.dryRun),
+        ...(Array.isArray(p.inProjectAssetIds)
+          ? { inProjectAssetIds: p.inProjectAssetIds.map(String) }
+          : {}),
+        ...(Array.isArray(p.loopbackAssetTickets)
+          ? {
+              loopbackAssetTickets: p.loopbackAssetTickets as Extract<
+                FlowHostCommand,
+                { type: 'flow.exec_shot' }
+              >['loopbackAssetTickets'],
+            }
+          : {}),
+        targetRelPaths: Array.isArray(p.targetRelPaths) ? p.targetRelPaths.map(String) : [],
+        ...(typeof p.timeoutMs === 'number' ? { timeoutMs: p.timeoutMs } : {}),
+      };
+
+      const tabId = await this.ensureManagedFlowTab(true);
+      if (tabId === null) {
+        await this.reportFlowEvent({
+          type: 'flow.paused_needs_human',
+          requestId: cmd.requestId,
+          reason: 'AUTH_REQUIRED',
+          detail: 'Could not open Google Flow browser tab.',
+        });
+        return;
+      }
+
+      if (!cmd.dryRun && cmd.targetRelPaths.length > 0) {
+        this.downloadRouter.registerExpectationSlot({
+          requestId: cmd.requestId,
+          projectId: cmd.projectId,
+          shotId: cmd.shotId,
+          stage: cmd.stage,
+          managedFlowTabId: tabId,
+          targetRelPaths: cmd.targetRelPaths,
+        });
+      }
+
+      try {
+        const res = await this.sendFlowTabCommand<{
+          ok: boolean;
+          discoveredAssetIds?: string[];
+          error?: string;
+        }>(tabId, cmd);
+        if (res?.discoveredAssetIds && res.discoveredAssetIds.length > 0) {
+          this.downloadRouter.updateSlotDiscoveredAssetIds(cmd.requestId, res.discoveredAssetIds);
+        }
+        if (!res?.ok) {
+          this.downloadRouter.clearSlot(cmd.requestId);
+          await this.reportFlowEvent({
+            type: 'flow.paused_needs_human',
+            requestId: cmd.requestId,
+            reason: 'SELECTOR_BROKEN',
+            detail: res?.error || `Flow content execution failed for shot ${cmd.shotId}`,
+          });
+        }
+      } catch (err) {
+        this.downloadRouter.clearSlot(cmd.requestId);
+        await this.reportFlowEvent({
+          type: 'flow.paused_needs_human',
+          requestId: cmd.requestId,
+          reason: 'SELECTOR_BROKEN',
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  /**
+   * Handles runtime messages emitted by `flow.content.ts` (events, SSRF-safe loopback fetch proxy, direct download fallback).
+   * Returns `true` if handled asynchronously.
+   */
+  handleRuntimeMessage(
+    rawMsg: unknown,
+    sender: chrome.runtime.MessageSender,
+    sendResponse: (resp: unknown) => void,
+  ): boolean {
+    if (!rawMsg || typeof rawMsg !== 'object') return false;
+    const channel = (rawMsg as { channel?: unknown }).channel;
+
+    // Only accept Flow content messages from our extension's own `https://labs.google/fx/*` content scripts
+    const senderUrl = sender.tab?.url ?? sender.url ?? '';
+    const isTrustedFlowTab =
+      sender.id === chrome.runtime?.id && /^https:\/\/labs\.google\/fx\//i.test(senderUrl);
+
+    if (channel === 'gcb:flow-event') {
+      if (!isTrustedFlowTab) {
+        sendResponse({ ok: false, error: 'Untrusted Flow event sender' });
+        return false;
+      }
+      const msg = rawMsg as FlowContentEventMessage;
+      // Avoid double-reporting `flow.inspect_result` if `sendResponse` already carried it, unless requested
+      void this.reportFlowEvent(msg.event).then(() => sendResponse({ ok: true }));
+      return true;
+    }
+
+    if (channel === 'gcb:flow-fetch-loopback') {
+      if (!isTrustedFlowTab) {
+        sendResponse({ ok: false, error: 'Untrusted loopback asset sender' });
+        return false;
+      }
+      const req = rawMsg as FlowLoopbackFetchRequestMessage;
+      if (
+        !Number.isInteger(req.port) ||
+        req.port < 1024 ||
+        req.port > 65535 ||
+        typeof req.path !== 'string' ||
+        !STRICT_LOOPBACK_ASSET_PATH_RE.test(req.path)
+      ) {
+        const bad: FlowLoopbackFetchResponseMessage = {
+          ok: false,
+          error: 'Rejected non-Flow loopback ticket URL',
+        };
+        sendResponse(bad);
+        return false;
+      }
+
+      void fetch(`http://127.0.0.1:${req.port}${req.path}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { 'X-GCB-Flow-Asset': '1' },
+      })
+        .then(async (resp) => {
+          if (!resp.ok) {
+            throw new Error(`Loopback asset server returned HTTP ${resp.status}`);
+          }
+          const buf = await resp.arrayBuffer();
+          const okResp: FlowLoopbackFetchResponseMessage = {
+            ok: true,
+            mimeType: resp.headers.get('content-type') || 'image/png',
+            base64Data: arrayBufferToBase64(buf),
+          };
+          sendResponse(okResp);
+        })
+        .catch((err) => {
+          const failResp: FlowLoopbackFetchResponseMessage = {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+          sendResponse(failResp);
+        });
+      return true;
+    }
+
+    if (channel === 'gcb:flow-direct-download') {
+      if (!isTrustedFlowTab) {
+        sendResponse({ ok: false, error: 'Untrusted direct download sender' });
+        return false;
+      }
+      const url = (rawMsg as { url?: unknown }).url;
+      if (typeof url !== 'string' || !/^https:\/\//i.test(url)) {
+        sendResponse({ ok: false, error: 'Invalid media download URL' });
+        return false;
+      }
+      void chrome.downloads
+        .download({ url, conflictAction: 'overwrite', saveAs: false })
+        .then((downloadId) => sendResponse({ ok: true, downloadId }))
+        .catch((err) =>
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+        );
+      return true;
+    }
+
+    return false;
+  }
+}
