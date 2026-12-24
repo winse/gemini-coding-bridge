@@ -1,0 +1,249 @@
+import { defineContentScript } from 'wxt/sandbox';
+import {
+  applyLearnedSelectors,
+  applySelectorOverrides,
+  SELECTOR_LEARNED_STORAGE_KEY,
+  SELECTOR_OVERRIDES_STORAGE_KEY,
+  setLearnedSelectorsPersistor,
+} from '../src/adapter/common/selector-health';
+import { executeFlowShotInPage } from '../src/adapter/flow/controller';
+import { inspectFlowPage } from '../src/adapter/flow/inspector';
+import {
+  FLOW_NET_HANDSHAKE_EVENT,
+  FLOW_NET_MESSAGE_SOURCE,
+  FlowContentCommandMessage,
+  FlowExtensionEvent,
+  FlowNetHookEvent,
+  FlowNetPostMessageEnvelope,
+} from '../src/adapter/flow/types';
+import {
+  COMPILE_ENABLE_FLOW,
+  FLOW_MATCH_PATTERNS,
+} from '../src/platform/build-config';
+
+const MAX_BUFFERED_NET_EVENTS = 128;
+
+function generateRandomHexNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+/**
+ * Renders a minimal, non-intrusive GCB Flow automation indicator in the corner of the managed Flow tab.
+ * Uses strictly `document.createElement` (ZERO `innerHTML`) and `data-gcb-ui="true"` isolation.
+ */
+function mountFlowInPageBadge(doc: Document): {
+  update: (label: string, tone: 'idle' | 'running' | 'paused') => void;
+} {
+  let badgeEl: HTMLDivElement | null = null;
+  let dotEl: HTMLSpanElement | null = null;
+  let textEl: HTMLSpanElement | null = null;
+
+  const ensureMounted = (): void => {
+    if (badgeEl && badgeEl.isConnected) return;
+    if (!doc.body) return;
+    badgeEl = doc.createElement('div');
+    badgeEl.setAttribute('data-gcb-ui', 'true');
+    badgeEl.setAttribute('data-testid', 'gcb-flow-tab-badge');
+    Object.assign(badgeEl.style, {
+      position: 'fixed',
+      right: '14px',
+      bottom: '14px',
+      zIndex: '2147483640',
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: '6px',
+      padding: '5px 10px',
+      borderRadius: '999px',
+      fontSize: '12px',
+      fontFamily: 'system-ui, -apple-system, sans-serif',
+      fontWeight: '500',
+      backgroundColor: 'rgba(17, 24, 39, 0.88)',
+      color: '#f9fafb',
+      boxShadow: '0 2px 8px rgba(0, 0, 0, 0.24)',
+      pointerEvents: 'none',
+      userSelect: 'none',
+    });
+
+    dotEl = doc.createElement('span');
+    Object.assign(dotEl.style, {
+      width: '7px',
+      height: '7px',
+      borderRadius: '50%',
+      backgroundColor: '#10b981',
+      flexShrink: '0',
+    });
+
+    textEl = doc.createElement('span');
+    textEl.textContent = 'GCB Flow 就绪';
+
+    badgeEl.appendChild(dotEl);
+    badgeEl.appendChild(textEl);
+    doc.body.appendChild(badgeEl);
+  };
+
+  return {
+    update(label, tone) {
+      ensureMounted();
+      if (!textEl || !dotEl) return;
+      textEl.textContent = label;
+      dotEl.style.backgroundColor =
+        tone === 'paused' ? '#f59e0b' : tone === 'running' ? '#3b82f6' : '#10b981';
+    },
+  };
+}
+
+export default defineContentScript({
+  exclude: COMPILE_ENABLE_FLOW ? [] : ['chrome'],
+  matches: [...FLOW_MATCH_PATTERNS],
+  runAt: 'document_idle',
+  allFrames: false,
+
+  main() {
+    if (!COMPILE_ENABLE_FLOW) return;
+    if (window.top !== window) return;
+
+    // 1. Hydrate local selector hot-overrides & self-learned selectors
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      void chrome.storage.local
+        .get([SELECTOR_OVERRIDES_STORAGE_KEY, SELECTOR_LEARNED_STORAGE_KEY])
+        .then((stored) => {
+          if (stored?.[SELECTOR_OVERRIDES_STORAGE_KEY]) {
+            applySelectorOverrides(stored[SELECTOR_OVERRIDES_STORAGE_KEY]);
+          }
+          if (stored?.[SELECTOR_LEARNED_STORAGE_KEY]) {
+            applyLearnedSelectors(stored[SELECTOR_LEARNED_STORAGE_KEY]);
+          }
+        })
+        .catch(() => undefined);
+
+      setLearnedSelectorsPersistor((learnedMap) => {
+        void chrome.storage.local
+          .set({ [SELECTOR_LEARNED_STORAGE_KEY]: learnedMap })
+          .catch(() => undefined);
+      });
+
+      chrome.storage.onChanged?.addListener((changes, area) => {
+        if (area === 'local' && changes[SELECTOR_OVERRIDES_STORAGE_KEY]) {
+          applySelectorOverrides(changes[SELECTOR_OVERRIDES_STORAGE_KEY].newValue);
+        }
+      });
+    }
+
+    // 2. Establish random session nonce handshake with MAIN-world `flow-net-hook.content.ts`
+    const sessionNonce = generateRandomHexNonce();
+    const bufferedNetEvents: FlowNetHookEvent[] = [];
+
+    window.addEventListener('message', (evt: MessageEvent) => {
+      if (evt.source !== window) return;
+      const data = evt.data as Partial<FlowNetPostMessageEnvelope> | null;
+      if (!data || data.source !== FLOW_NET_MESSAGE_SOURCE) return;
+      if (data.nonce !== sessionNonce || !data.payload) return;
+      bufferedNetEvents.push(data.payload);
+      if (bufferedNetEvents.length > MAX_BUFFERED_NET_EVENTS) {
+        bufferedNetEvents.splice(0, bufferedNetEvents.length - MAX_BUFFERED_NET_EVENTS);
+      }
+    });
+
+    window.dispatchEvent(
+      new CustomEvent(FLOW_NET_HANDSHAKE_EVENT, {
+        detail: { nonce: sessionNonce },
+      }),
+    );
+
+    const drainNetEventsSince = (sinceMs: number): FlowNetHookEvent[] =>
+      bufferedNetEvents.filter((e) => e.timestampMs >= sinceMs);
+
+    const forwardEvent = (event: FlowExtensionEvent): void => {
+      void chrome.runtime
+        .sendMessage({ channel: 'gcb:flow-event', event })
+        .catch(() => undefined);
+    };
+
+    const badge = mountFlowInPageBadge(document);
+
+    // 3. Handle commands routed from background `FlowBackgroundCoordinator`
+    chrome.runtime.onMessage.addListener((rawMsg: unknown, _sender, sendResponse) => {
+      const msg = rawMsg as Partial<FlowContentCommandMessage> | null;
+      if (!msg || msg.channel !== 'gcb:flow-cmd' || !msg.command) {
+        return false;
+      }
+
+      const cmd = msg.command;
+      if (cmd.type === 'flow.inspect') {
+        const snap = inspectFlowPage(document, window.location.href, {
+          autoDisableAgentMode: cmd.autoDisableAgentMode,
+        });
+        const event: FlowExtensionEvent = {
+          type: 'flow.inspect_result',
+          requestId: cmd.requestId,
+          authenticated: snap.authenticated,
+          activeRoute: snap.activeRoute,
+          agentModeDisabled: snap.agentModeDisabled,
+          ...(snap.creditsRemaining !== undefined ? { creditsRemaining: snap.creditsRemaining } : {}),
+          availableModels: snap.availableModels,
+          degradedAnchors: snap.degradedAnchors,
+          brokenAnchors: snap.brokenAnchors,
+          sanitizedSummary: snap.sanitizedSummary,
+        };
+        badge.update(
+          snap.authenticated ? 'GCB Flow 已连接' : 'GCB Flow 待登录',
+          snap.authenticated ? 'idle' : 'paused',
+        );
+        forwardEvent(event);
+        sendResponse({ ok: true, event });
+        return false;
+      }
+
+      if (cmd.type === 'flow.pause_queue') {
+        badge.update(
+          cmd.reason ? `GCB Flow 已暂停 (${cmd.reason})` : 'GCB Flow 已暂停',
+          'paused',
+        );
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (cmd.type === 'flow.exec_shot') {
+        badge.update(
+          `GCB Flow 渲染镜头 #${cmd.shotId}${cmd.dryRun ? ' (DryRun)' : ''}`,
+          'running',
+        );
+        void executeFlowShotInPage(document, window.location.href, cmd, {
+          drainNetEventsSince,
+          onEvent: (ev) => {
+            if (ev.type === 'flow.paused_needs_human') {
+              badge.update(`GCB Flow 需人工处理: ${ev.reason}`, 'paused');
+            }
+            forwardEvent(ev);
+          },
+          triggerDirectUrlDownload: async (url) => {
+            await chrome.runtime.sendMessage({
+              channel: 'gcb:flow-direct-download',
+              url,
+            });
+          },
+        })
+          .then((res) => {
+            if (res.status !== 'paused_needs_human') {
+              badge.update(`GCB Flow 镜头 #${cmd.shotId} 完成`, 'idle');
+            }
+            sendResponse({ ok: true, ...res });
+          })
+          .catch((err) => {
+            badge.update(`GCB Flow 镜头 #${cmd.shotId} 异常`, 'paused');
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        return true;
+      }
+
+      return false;
+    });
+  },
+});

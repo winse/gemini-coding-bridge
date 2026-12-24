@@ -1,0 +1,199 @@
+export type FlowStage = 'image' | 'video';
+
+export type FlowGenerationMode =
+  | 'text_to_image'
+  | 'frames_to_video'
+  | 'ingredients_to_video';
+
+export type FlowAspectRatio = '16:9' | '9:16';
+
+export type FlowAssetRole = 'start_frame' | 'end_frame' | 'ingredient';
+
+export type FlowPauseReason =
+  | 'AUTH_REQUIRED'
+  | 'CAPTCHA_DETECTED'
+  | 'QUOTA_EXHAUSTED'
+  | 'RATE_LIMITED_429'
+  | 'SELECTOR_BROKEN';
+
+export interface FlowLoopbackAssetTicket {
+  port: number;
+  path: string;
+  filename: string;
+  role: FlowAssetRole;
+  mimeType?: string;
+}
+
+/** Host -> Extension control frames (strictly <= 768 KiB JSON, zero Base64 media). */
+export type FlowHostCommand =
+  | {
+      type: 'flow.inspect';
+      requestId: string;
+      ensureTabOpen: boolean;
+      autoDisableAgentMode: boolean;
+    }
+  | {
+      type: 'flow.exec_shot';
+      requestId: string;
+      projectId: string;
+      shotId: string;
+      stage: FlowStage;
+      mode: FlowGenerationMode;
+      composedPrompt: string;
+      model: string;
+      aspectRatio: FlowAspectRatio;
+      outputCount: 1 | 2;
+      dryRun?: boolean;
+      /** Prefer reusing existing in-project card IDs before uploading via loopbackAssetTickets. */
+      inProjectAssetIds?: string[];
+      loopbackAssetTickets?: FlowLoopbackAssetTicket[];
+      /** Target paths relative to `Downloads/FlowStudio/`. */
+      targetRelPaths: string[];
+      /** Optional timeout override in milliseconds for asset generation. */
+      timeoutMs?: number;
+    }
+  | {
+      type: 'flow.pause_queue';
+      reason?: string;
+    }
+  | {
+      type: 'flow.restart_tab';
+      requestId: string;
+    };
+
+/** Extension -> Host event frames (strictly <= 768 KiB JSON). */
+export type FlowExtensionEvent =
+  | {
+      type: 'flow.inspect_result';
+      requestId: string;
+      authenticated: boolean;
+      activeRoute: string;
+      agentModeDisabled: boolean;
+      creditsRemaining?: number;
+      availableModels: string[];
+      degradedAnchors: string[];
+      brokenAnchors: string[];
+      sanitizedSummary?: string;
+    }
+  | {
+      type: 'flow.shot_submitted';
+      requestId: string;
+      shotId: string;
+      rpcBatchId?: string;
+      dryRun?: boolean;
+      reusedInProjectAssets?: string[];
+      uploadedLoopbackAssets?: string[];
+    }
+  | {
+      type: 'flow.asset_saved';
+      requestId: string;
+      shotId: string;
+      variantIndex: number;
+      savedRelPath: string;
+      inProjectAssetId?: string;
+    }
+  | {
+      type: 'flow.paused_needs_human';
+      requestId?: string;
+      reason: FlowPauseReason;
+      detail: string;
+    }
+  | {
+      type: 'flow.tab_restarted';
+      requestId: string;
+      tabId: number;
+      authenticated: boolean;
+    };
+
+export interface FlowInspectSnapshot {
+  authenticated: boolean;
+  activeRoute: string;
+  agentModeDisabled: boolean;
+  agentModeToggledOff: boolean;
+  captchaDetected: boolean;
+  creditsRemaining?: number;
+  availableModels: string[];
+  currentMode?: FlowGenerationMode | null;
+  degradedAnchors: string[];
+  brokenAnchors: string[];
+  sanitizedSummary: string;
+}
+
+export type FlowNetHookEventKind =
+  | 'rpc_submitted'
+  | 'generation_completed'
+  | 'rate_limited'
+  | 'auth_expired'
+  | 'quota_exhausted';
+
+export interface FlowNetHookEvent {
+  kind: FlowNetHookEventKind;
+  status: number;
+  endpoint: string;
+  rpcBatchId?: string;
+  mediaUrls?: string[];
+  inProjectAssetIds?: string[];
+  creditsRemaining?: number;
+  errorDetail?: string;
+  timestampMs: number;
+}
+
+export const FLOW_NET_HANDSHAKE_EVENT = 'gcb:flow-net-handshake';
+export const FLOW_NET_MESSAGE_SOURCE = 'gcb-flow-net-hook-v1';
+
+export interface FlowNetPostMessageEnvelope {
+  source: typeof FLOW_NET_MESSAGE_SOURCE;
+  nonce: string;
+  payload: FlowNetHookEvent;
+}
+
+export type FlowBatchQueueState =
+  | 'idle'
+  | 'running'
+  | 'cooling_down'
+  | 'paused_needs_human'
+  | 'completed'
+  | 'failed';
+
+export interface FlowBatchStatusSnapshot {
+  active: boolean;
+  projectId?: string;
+  title?: string;
+  stage?: 'images' | 'videos' | 'postprod' | 'idle';
+  state: FlowBatchQueueState;
+  completedShots: number;
+  totalShots: number;
+  currentShotId?: string | null;
+  managedTabId?: number | null;
+  pauseReason?: FlowPauseReason | null;
+  pauseDetail?: string | null;
+  updatedAtMs: number;
+}
+
+export type FlowContentCommandMessage =
+  | {
+      channel: 'gcb:flow-cmd';
+      command: Extract<FlowHostCommand, { type: 'flow.inspect' | 'flow.exec_shot' | 'flow.pause_queue' }>;
+    };
+
+export interface FlowLoopbackFetchRequestMessage {
+  channel: 'gcb:flow-fetch-loopback';
+  port: number;
+  path: string;
+}
+
+export type FlowLoopbackFetchResponseMessage =
+  | {
+      ok: true;
+      mimeType: string;
+      base64Data: string;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export interface FlowContentEventMessage {
+  channel: 'gcb:flow-event';
+  event: FlowExtensionEvent;
+}

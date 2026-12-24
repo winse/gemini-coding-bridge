@@ -2,6 +2,7 @@ import { defineConfig } from 'wxt';
 import {
   getBuildFlavorSpec,
   parseBuildPlatformFlavor,
+  resolveBuildFlowEnabled,
   resolveManifestKeyForBuild,
 } from './src/platform/build-config';
 
@@ -10,23 +11,37 @@ import {
 // or `GCB_EXTENSION_PUBLIC_KEY=<base64>` to override with a custom key.
 // Never uses wildcard allowed_origins in Native Host manifest (SPEC 4.2).
 // Adheres strictly to minimal MV3 host_permissions: ONLY the platforms enabled in the
-// chosen compile-time flavor (`google` = Gemini + AI Studio, `chatgpt` = ChatGPT Web,
-// `all` = Gemini + AI Studio + ChatGPT Web) are compiled and requested in manifest.json.
+// chosen compile-time flavor (`google` = Gemini + AI Studio, `google-flow` = Gemini + AI Studio + Flow,
+// `chatgpt` = ChatGPT Web, `all` = Gemini + AI Studio + ChatGPT Web) are compiled and requested in manifest.json.
+// Official `google` / CWS builds NEVER enable `__GCB_ENABLE_FLOW__`, `downloads`, or Flow content scripts.
 const buildFlavor = parseBuildPlatformFlavor(
   process.env.GCB_PLATFORMS ?? process.env.GCB_FLAVOR,
   'google',
 );
-const flavorSpec = getBuildFlavorSpec(buildFlavor);
+const enableFlow = resolveBuildFlowEnabled(buildFlavor, process.env);
+const flavorSpec = getBuildFlavorSpec(buildFlavor, { enableFlow });
 const resolvedManifestKey = resolveManifestKeyForBuild(buildFlavor, process.env);
 const outDir = process.env.GCB_OUT_DIR?.trim() || '.output';
 
+const CORE_ENTRYPOINTS = [
+  'background',
+  'keepalive',
+  'page',
+  'activity',
+  'setup',
+  'sidepanel',
+  'workbench',
+];
+
 export default defineConfig({
   outDir,
+  ...(flavorSpec.enableFlow ? {} : { filterEntrypoints: CORE_ENTRYPOINTS }),
   vite: () => ({
     define: {
       __GCB_BUILD_FLAVOR__: JSON.stringify(flavorSpec.flavor),
       __GCB_ENABLE_GOOGLE__: JSON.stringify(flavorSpec.enableGoogle),
       __GCB_ENABLE_CHATGPT__: JSON.stringify(flavorSpec.enableChatGpt),
+      __GCB_ENABLE_FLOW__: JSON.stringify(flavorSpec.enableFlow),
     },
   }),
   manifest: {
@@ -34,8 +49,8 @@ export default defineConfig({
     version: '0.3.10',
     description: flavorSpec.description,
     minimum_chrome_version: '116',
-    permissions: ['nativeMessaging', 'storage', 'sidePanel'],
-    host_permissions: [...flavorSpec.matchPatterns],
+    permissions: ['nativeMessaging', 'storage', 'sidePanel', ...flavorSpec.extraPermissions],
+    host_permissions: [...flavorSpec.hostPermissions],
     web_accessible_resources: [
       {
         resources: ['workbench.html', 'assets/*', 'chunks/*'],

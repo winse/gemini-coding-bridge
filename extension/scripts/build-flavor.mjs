@@ -9,7 +9,8 @@ const __dirname = path.dirname(__filename);
 const EXT_ROOT = path.resolve(__dirname, '..');
 const PKG = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
 const VERSION = String(PKG.version || '0.2.4');
-const ALL_FLAVORS = ['google', 'chatgpt', 'all'];
+const RELEASE_FLAVORS = ['google', 'chatgpt', 'all'];
+const SUPPORTED_FLAVORS = ['google', 'google-flow', 'chatgpt', 'all', 'all-flow'];
 
 function runWxt(wxtArgs, envOverrides) {
   const binName = process.platform === 'win32' ? 'wxt.cmd' : 'wxt';
@@ -29,9 +30,20 @@ function runWxt(wxtArgs, envOverrides) {
 
 function normalizeFlavor(raw) {
   const norm = String(raw || 'google').trim().toLowerCase();
-  if (ALL_FLAVORS.includes(norm)) return norm;
-  console.error(`[build-flavor] Unknown flavor "${raw}". Expected one of: ${ALL_FLAVORS.join(', ')}`);
+  if (SUPPORTED_FLAVORS.includes(norm)) return norm;
+  console.error(
+    `[build-flavor] Unknown flavor "${raw}". Expected one of: ${SUPPORTED_FLAVORS.join(', ')}`,
+  );
   process.exit(1);
+}
+
+function buildFlavorEnv(flavor, extra = {}) {
+  const enableFlow = flavor === 'google-flow' || flavor === 'all-flow';
+  return {
+    GCB_PLATFORMS: flavor,
+    ...(enableFlow ? { GCB_ENABLE_FLOW: '1' } : { GCB_ENABLE_FLOW: '0' }),
+    ...extra,
+  };
 }
 
 function renameFlavorZip(outDir, flavor, suffix = '') {
@@ -56,28 +68,33 @@ const [action = 'build', flavorArg = 'google'] = process.argv.slice(2);
 
 if (action === 'dev') {
   const flavor = normalizeFlavor(flavorArg);
-  runWxt([], { GCB_PLATFORMS: flavor });
+  runWxt([], buildFlavorEnv(flavor));
 } else if (action === 'build') {
   const flavor = normalizeFlavor(flavorArg);
-  console.log(`[build-flavor] Building flavor="${flavor}" -> .output/chrome-mv3`);
-  runWxt(['build'], { GCB_PLATFORMS: flavor, GCB_OUT_DIR: '.output' });
+  const customOutDir = process.env.GCB_OUT_DIR?.trim() || '.output';
+  console.log(`[build-flavor] Building flavor="${flavor}" -> ${customOutDir}/chrome-mv3`);
+  runWxt(['build'], buildFlavorEnv(flavor, { GCB_OUT_DIR: customOutDir }));
 } else if (action === 'zip') {
   const flavor = normalizeFlavor(flavorArg);
   console.log(`[build-flavor] Building & zipping flavor="${flavor}"`);
-  runWxt(['zip'], { GCB_PLATFORMS: flavor, GCB_OUT_DIR: '.output' });
+  runWxt(['zip'], buildFlavorEnv(flavor, { GCB_OUT_DIR: '.output' }));
   renameFlavorZip('.output', flavor);
 } else if (action === 'zip-store') {
   const flavor = normalizeFlavor(flavorArg);
+  if (flavor === 'google-flow' || flavor === 'all-flow') {
+    console.error(`[build-flavor] Flow developer flavor "${flavor}" cannot be packaged as a Chrome Web Store build.`);
+    process.exit(1);
+  }
   const outDir = `.output/${flavor}-store`;
   console.log(`[build-flavor] Building & zipping Chrome Web Store flavor="${flavor}" (manifest.key omitted)`);
-  runWxt(['zip'], { GCB_PLATFORMS: flavor, GCB_OUT_DIR: outDir, GCB_STORE_BUILD: '1' });
+  runWxt(['zip'], buildFlavorEnv(flavor, { GCB_OUT_DIR: outDir, GCB_STORE_BUILD: '1' }));
   renameFlavorZip(outDir, flavor, '-store');
 } else if (action === 'build-flavors' || action === 'zip-flavors') {
   const wxtCmd = action === 'zip-flavors' ? 'zip' : 'build';
-  for (const flavor of ALL_FLAVORS) {
+  for (const flavor of RELEASE_FLAVORS) {
     const outDir = `.output/${flavor}`;
     console.log(`\n[build-flavor] === ${wxtCmd.toUpperCase()} flavor="${flavor}" -> ${outDir}/chrome-mv3 ===`);
-    runWxt([wxtCmd], { GCB_PLATFORMS: flavor, GCB_OUT_DIR: outDir });
+    runWxt([wxtCmd], buildFlavorEnv(flavor, { GCB_OUT_DIR: outDir }));
     if (wxtCmd === 'zip') {
       renameFlavorZip(outDir, flavor);
     }
