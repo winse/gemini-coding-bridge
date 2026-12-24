@@ -439,7 +439,10 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     const toolsCard = root.querySelector<HTMLElement>('[data-testid="wb-system-tools-card"]')!;
     expect(toolsCard).toBeTruthy();
 
-    toolsCard.querySelector<HTMLButtonElement>('[data-testid="wb-btn-open-setup"]')!.click();
+    const setupBtn = toolsCard.querySelector<HTMLButtonElement>('[data-testid="wb-btn-open-setup"]')!;
+    expect(setupBtn.className).toContain('wb-btn-highlight');
+    expect(setupBtn.textContent).toBe('完整设置页 ↗');
+    setupBtn.click();
     toolsCard.querySelector<HTMLButtonElement>('[data-testid="wb-btn-open-activity"]')!.click();
     expect(controller.openSetupPage).toHaveBeenCalledTimes(1);
     expect(controller.openActivityPage).toHaveBeenCalledTimes(1);

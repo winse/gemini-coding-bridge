@@ -371,7 +371,7 @@ export function renderProgressSettingsInspectorPane(
     ),
   );
   const toolsActions = el('div', 'wb-row');
-  const setupNavBtn = el('button', 'wb-btn', '完整设置');
+  const setupNavBtn = el('button', 'wb-btn wb-btn-highlight', '完整设置页 ↗');
   setupNavBtn.type = 'button';
   setupNavBtn.dataset.testid = 'wb-btn-open-setup';
   setupNavBtn.addEventListener('click', () => void ctx.openSetupPage());

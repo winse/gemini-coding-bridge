@@ -2823,6 +2823,20 @@ button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-vi
   border-color: var(--err-border);
 }
 
+.wb-btn-highlight {
+  background: linear-gradient(135deg, #1a73e8 0%, #7c3aed 100%);
+  border-color: #1a73e8;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.35);
+}
+
+.wb-btn-highlight:hover:not(:disabled) {
+  background: linear-gradient(135deg, #1765cc 0%, #6d28d9 100%);
+  border-color: #1765cc;
+  box-shadow: 0 3px 12px rgba(26, 115, 232, 0.5);
+}
+
 .wb-btn-ghost {
   background: transparent;
   border-color: transparent;
