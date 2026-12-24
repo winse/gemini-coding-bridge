@@ -22,6 +22,7 @@ use crate::journal::{OperationJournal, OperationState};
 use crate::leases::PathLeaseRegistry;
 use crate::mcp::{McpHubManager, McpServerConfig, LOCAL_MCP_PREFIX};
 use crate::dock::coordinator::DockCoordinator;
+use crate::flow::FlowSubsystem;
 use crate::mcp_server::LoopbackMcpManager;
 use crate::transport::OutboundNativeFrame;
 use crate::output_filter::OutputFilterManager;
@@ -75,6 +76,7 @@ struct HostInner {
     mcp: McpHubManager,
     loopback_mcp: LoopbackMcpManager,
     dock: DockCoordinator,
+    flow: FlowSubsystem,
     output_filter: OutputFilterManager,
     search_index: WorkspaceIndexManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
@@ -117,6 +119,7 @@ impl HostServer {
                 mcp,
                 loopback_mcp: LoopbackMcpManager::new(),
                 dock: DockCoordinator::new(),
+                flow: FlowSubsystem::new(),
                 output_filter,
                 search_index: WorkspaceIndexManager::new(),
                 sessions: RwLock::new(HashMap::new()),
@@ -129,16 +132,22 @@ impl HostServer {
         resolve_lessons_dir(self.inner.lessons_dir_override.as_deref(), None).ok()
     }
 
+    pub fn flow(&self) -> &FlowSubsystem {
+        &self.inner.flow
+    }
+
     pub fn attach_outbound_sender(
         &self,
         tx: tokio::sync::mpsc::UnboundedSender<OutboundNativeFrame>,
     ) {
-        self.inner.dock.attach_outbound_sender(tx);
+        self.inner.dock.attach_outbound_sender(tx.clone());
+        self.inner.flow.attach_outbound_sender(tx);
         self.inner.loopback_mcp.sync_daemon_extension_state(true);
     }
 
     pub fn detach_outbound_sender(&self) {
         self.inner.dock.detach_outbound_sender();
+        self.inner.flow.detach_outbound_sender();
         self.inner.loopback_mcp.sync_daemon_extension_state(false);
     }
 
@@ -165,6 +174,7 @@ impl HostServer {
         self.detach_outbound_sender();
         self.inner.jobs.shutdown_all().await;
         self.inner.mcp.shutdown_all().await;
+        self.inner.flow.shutdown();
         self.inner.loopback_mcp.shutdown();
         let active_wts: Vec<(PathBuf, PathBuf)> = {
             let wts = self.inner.worktrees.read().unwrap();
@@ -329,6 +339,33 @@ impl HostServer {
             }
             "dock.resume" => self.handle_dock_resume(params),
             "dock.set_rate_limit_policy" => self.handle_dock_set_rate_limit_policy(params),
+            "flow.event" => {
+                let ev = params.get("event").unwrap_or(params);
+                self.inner.flow.orchestrator.handle_extension_event(ev)
+            }
+            "flow.inspect" => self.inner.flow.execute_flow_inspect(params).await,
+            "flow.init_project" => {
+                let root = self.resolve_flow_rpc_workspace_root(params)?;
+                self.inner.flow.execute_flow_init_project(&root, params)
+            }
+            "flow.batch_run" => {
+                let root = self.resolve_flow_rpc_workspace_root(params)?;
+                self.inner.flow.execute_flow_batch_run(&root, params).await
+            }
+            "flow.get_status" => {
+                let root = self.resolve_flow_rpc_workspace_root(params)?;
+                self.inner.flow.execute_flow_get_status(&root, params)
+            }
+            "flow.assemble_video" => {
+                let root = self.resolve_flow_rpc_workspace_root(params)?;
+                self.inner.flow.execute_flow_assemble_video(&root, params).await
+            }
+            "flow.pause" => self.inner.flow.orchestrator.pause_queue(
+                None,
+                params.get("reason").and_then(Value::as_str),
+            ),
+            "flow.resume" => self.inner.flow.orchestrator.resume_queue(None).await,
+            "flow.restart_tab" => self.inner.flow.orchestrator.restart_tab().await,
             other => Err(HostError::invalid_protocol(format!(
                 "Unknown RPC method '{other}'"
             ))),
@@ -631,7 +668,12 @@ impl HostServer {
                 { "name": "poll_job", "mutating": false, "signature": "poll_job(jobId, stdoutCursor=0, stderrCursor=0, waitMs?)" },
                 { "name": "stop_job", "mutating": false, "signature": "stop_job(jobId)" },
                 { "name": "lesson_search", "mutating": false, "signature": "lesson_search(query?, id?, command?, tags?, limit=5)" },
-                { "name": "lesson_record", "mutating": false, "signature": "lesson_record(title, fingerprints, rootCause, solution, id?, commands?, forbiddenAttempts?, verification?, tags?)" }
+                { "name": "lesson_record", "mutating": false, "signature": "lesson_record(title, fingerprints, rootCause, solution, id?, commands?, forbiddenAttempts?, verification?, tags?)" },
+                { "name": "flow_inspect", "mutating": false, "signature": "flow_inspect(ensureTabOpen=true, autoDisableAgentMode=true)" },
+                { "name": "flow_init_project", "mutating": true, "signature": "flow_init_project(manifest, projectDirName?, overwriteManifest=true)" },
+                { "name": "flow_batch_run", "mutating": true, "signature": "flow_batch_run(stage='images'|'videos', projectId?, shotIds?, dryRun=false, force=false)" },
+                { "name": "flow_get_status", "mutating": false, "signature": "flow_get_status(projectId?, projectDir?)" },
+                { "name": "flow_assemble_video", "mutating": true, "signature": "flow_assemble_video(projectId?, outputFilename?, ttsVoice?, bgmDuckDb=-16, crossfadeSec=0.35, dryRun=false)" }
             ]
         })
     }
@@ -715,7 +757,10 @@ impl HostServer {
         if mode == PermissionMode::Ask
             && matches!(
                 category,
-                ToolCategory::FileMutate | ToolCategory::ShellCommand | ToolCategory::LessonWrite
+                ToolCategory::FileMutate
+                    | ToolCategory::ShellCommand
+                    | ToolCategory::LessonWrite
+                    | ToolCategory::FlowMutate
             )
         {
             return Err(HostError::permission_denied(format!(
@@ -849,6 +894,34 @@ impl HostServer {
                     "summary": "记录全局经验库 (~/.gcb/lessons)",
                     "expectedHashes": [],
                     "risks": []
+                }))
+            }
+            "flow_init_project" | "flow_batch_run" | "flow_assemble_video" => {
+                self.inner.journal.lock().unwrap().record_prepared(
+                    operation_id,
+                    session_id,
+                    workspace_id,
+                    tool_name,
+                    &args_digest,
+                    HashMap::new(),
+                )?;
+                let dry_run = args
+                    .get("dryRun")
+                    .or_else(|| args.get("dry_run"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let requires_approval = mode != PermissionMode::Agent;
+                let mut risks = Vec::new();
+                if tool_name == "flow_batch_run" && !dry_run {
+                    risks.push("该操作将在浏览器中向 Google Flow 提交生成任务并消耗 AI 积分".to_string());
+                }
+                Ok(json!({
+                    "operationId": operation_id,
+                    "tool": tool_name,
+                    "requiresApproval": requires_approval,
+                    "summary": format!("执行 Google Flow 媒体流水线工具 {tool_name}{}", if dry_run { " (dryRun)" } else { "" }),
+                    "expectedHashes": [],
+                    "risks": risks
                 }))
             }
             _ => Ok(json!({
@@ -1093,6 +1166,66 @@ impl HostServer {
                 .map_err(|e| HostError::invalid_protocol(format!("Lesson worker panicked: {e}")))?;
 
                 match outcome {
+                    Ok(res_val) => {
+                        self.inner.journal.lock().unwrap().record_succeeded(
+                            operation_id,
+                            HashMap::new(),
+                            res_val.clone(),
+                        )?;
+                        Ok(res_val)
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .inner
+                            .journal
+                            .lock()
+                            .unwrap()
+                            .record_failed(operation_id, err.clone());
+                        Err(err)
+                    }
+                }
+            }
+            ToolCategory::FlowRead => match tool_name {
+                "flow_inspect" => self.inner.flow.execute_flow_inspect(&args).await,
+                "flow_get_status" => self.inner.flow.execute_flow_get_status(&root, &args),
+                _ => Err(HostError::tool_not_found(format!("Unknown Flow tool '{tool_name}'"))),
+            },
+            ToolCategory::FlowMutate => {
+                self.inner.policy.lock().unwrap().authorize_tool_call(
+                    mode,
+                    workspace_id,
+                    session_id,
+                    operation_id,
+                    tool_name,
+                    &args,
+                    &[],
+                    approval_id,
+                )?;
+                {
+                    let mut j = self.inner.journal.lock().unwrap();
+                    if j.get(operation_id).is_none() {
+                        j.record_prepared(
+                            operation_id,
+                            session_id,
+                            workspace_id,
+                            tool_name,
+                            &args_digest,
+                            HashMap::new(),
+                        )?;
+                    }
+                    j.record_started(operation_id)?;
+                }
+                let flow_outcome = match tool_name {
+                    "flow_init_project" => self.inner.flow.execute_flow_init_project(&root, &args),
+                    "flow_batch_run" => self.inner.flow.execute_flow_batch_run(&root, &args).await,
+                    "flow_assemble_video" => {
+                        self.inner.flow.execute_flow_assemble_video(&root, &args).await
+                    }
+                    _ => Err(HostError::tool_not_found(format!(
+                        "Unknown Flow tool '{tool_name}'"
+                    ))),
+                };
+                match flow_outcome {
                     Ok(res_val) => {
                         self.inner.journal.lock().unwrap().record_succeeded(
                             operation_id,
@@ -1639,6 +1772,38 @@ impl HostServer {
             .await
     }
 
+    fn resolve_flow_rpc_workspace_root(&self, params: &Value) -> HostResult<PathBuf> {
+        self.sync_workspaces_from_disk();
+        let ws_guard = self.inner.workspaces.read().unwrap();
+        if let Some(ws_id) = params
+            .get("workspaceId")
+            .or_else(|| params.get("folder"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(rec) = ws_guard.get_authorized(ws_id) {
+                return Ok(rec.root_path.clone());
+            }
+            for summary in ws_guard.list_active() {
+                if summary.name.eq_ignore_ascii_case(ws_id) {
+                    if let Ok(rec) = ws_guard.get_authorized(&summary.workspace_id) {
+                        return Ok(rec.root_path.clone());
+                    }
+                }
+            }
+            return Err(HostError::permission_denied(format!(
+                "Workspace '{ws_id}' is not authorized in GCB"
+            )));
+        }
+        let active = ws_guard.list_active();
+        if active.len() == 1 {
+            return Ok(ws_guard.get_authorized(&active[0].workspace_id)?.root_path.clone());
+        }
+        Err(HostError::invalid_args(
+            "Specify authorized 'workspaceId' or 'folder' for Flow project operation",
+        ))
+    }
 }
 
 fn intersect_permission_mode(parent: PermissionMode, requested: PermissionMode) -> PermissionMode {
