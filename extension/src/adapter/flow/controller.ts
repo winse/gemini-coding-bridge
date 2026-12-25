@@ -54,8 +54,24 @@ export interface FlowControllerDeps {
   onDiscoveredAssetIds?: (assetIds: string[]) => Promise<void> | void;
   /** Optional fallback download trigger via background `chrome.downloads.download` if loopback save is unavailable. */
   triggerDirectUrlDownload?: (url: string) => Promise<void>;
+  /** Dispatches genuine browser-level `isTrusted: true` CDP mouse/keyboard events via background `chrome.debugger`. */
+  dispatchTrustedInput?: (req: {
+    action: 'nudge_prompt' | 'click' | 'nudge_and_click';
+    promptX?: number;
+    promptY?: number;
+    buttonX?: number;
+    buttonY?: number;
+  }) => Promise<
+    | { ok: true; action: 'nudge_prompt' | 'click' | 'nudge_and_click' }
+    | { ok: false; error: string }
+  >;
   /** Called when Flow enforces `event.isTrusted` (0-credit action) and controller waits for a genuine physical click. */
-  onAwaitingHumanClick?: (info: { shotId: string; route: string; creditCostZero: boolean }) => void;
+  onAwaitingHumanClick?: (info: {
+    shotId: string;
+    route: string;
+    creditCostZero: boolean;
+    button?: HTMLButtonElement | null;
+  }) => void;
   /** Called immediately once the user's genuine physical click is captured during human-click handoff. */
   onHumanClickCaptured?: (signal: string) => void;
   /** Polling interval override for unit tests (default `250` ms). */
@@ -180,6 +196,20 @@ const FLOW_DIRECT_SLASH_COMMANDS: Record<
 };
 
 const UPLOAD_ACTION_LABEL_RE = /\b(?:add\s+ingredients?|add\s+frames?|upload)\b/i;
+const NON_GENERATION_MODE_SWITCHER_RE =
+  /\b(?:view\s*mode|display\s*mode|layout|grid\s*view|batch\s*view|theme|dark\s*mode|light\s*mode|sort|filter)\b/i;
+const HIGH_CONFIDENCE_GENERATION_RPC_RE =
+  /aisandbox-[a-z0-9-]+\.googleapis\.com|flowMedia|video:generate|image:generate|generate(?:Image|Video|Media)|batchAsync|batchGenerate|createMedia|v1beta\/models|\/api\/(?:generate\b|trpc\/(?:media|video|image|generation))/i;
+
+function isHighConfidenceGenerationRpcEndpoint(endpoint: string | undefined): boolean {
+  if (!endpoint) return false;
+  // Generic Google batchexecute traffic (e.g. `/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=WuwhI`)
+  // carries routine UI/project/credit RPCs and must never auto-confirm a generation click on its own.
+  if (/\/batchexecute(?:[/?#]|$)/i.test(endpoint)) {
+    return false;
+  }
+  return HIGH_CONFIDENCE_GENERATION_RPC_RE.test(endpoint);
+}
 
 function getLiveFlowPathname(doc: Document, fallbackRoute: string): string {
   try {
@@ -364,10 +394,24 @@ export async function switchFlowGenerationMode(
     return true;
   }
 
-  // Try opening dropdown mode switcher first (only for popup/button triggers, never plain
-  // non-popup tabs/tablists whose direct labels already failed matching above).
+  // Flow 2026 agent-centric Direct Studio canvas (`flow-creative-agent-prompt-box`): activate direct
+  // generation via `/image`, `/video`, or `/animate` BEFORE probing generic dropdowns so unrelated
+  // toolbar buttons (such as top-right `View mode` -> Grid/Batch view) are never opened by mistake.
+  const agentPromptBox = doc.querySelector('flow-creative-agent-prompt-box');
+  if (agentPromptBox && !isInsideGcbUi(agentPromptBox) && isElementVisible(agentPromptBox)) {
+    if (await trySwitchFlowDirectSlashCommand(doc, targetMode)) {
+      return true;
+    }
+  }
+
+  // Try opening dropdown mode switcher (only for generation-mode popup triggers, never view/layout
+  // menus or plain non-popup tabs/tablists whose direct labels already failed matching above).
   const switcher = queryFlowAnchor(doc, 'modeSwitcher');
   if (switcher) {
+    const switcherLabel = `${switcher.element.getAttribute('aria-label') ?? ''} ${switcher.element.getAttribute('title') ?? ''} ${switcher.element.textContent ?? ''}`.trim();
+    if (NON_GENERATION_MODE_SWITCHER_RE.test(switcherLabel)) {
+      return await trySwitchFlowDirectSlashCommand(doc, targetMode);
+    }
     const role = (switcher.element.getAttribute('role') ?? '').trim().toLowerCase();
     const hasPopup = switcher.element.hasAttribute('aria-haspopup');
     if ((role === 'tab' || role === 'tablist') && !hasPopup) {
@@ -389,9 +433,17 @@ export async function switchFlowGenerationMode(
       await sleep(50);
       return true;
     }
+    // Dismiss any unrelated popup menu we accidentally opened so its CDK backdrop never blocks clicks
+    doc.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }),
+    );
+    if (switcher.element.getAttribute('aria-expanded') === 'true') {
+      switcher.element.click();
+    }
+    await sleep(40);
   }
 
-  // Flow 2026 agent-centric Direct Studio canvas: activate direct generation via `/image`, `/video`, or `/animate`
+  // Flow 2026 agent-centric Direct Studio canvas fallback
   return await trySwitchFlowDirectSlashCommand(doc, targetMode);
 }
 
@@ -1502,6 +1554,36 @@ export async function executeFlowShotInPage(
     readyGenButton = readyRes.button;
     matchedGenSelector = readyRes.matchedSelector;
     finalWriteMethod = readyRes.writeMethod;
+    if (!readyGenButton && deps?.dispatchTrustedInput) {
+      const livePromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+      if (livePromptEl && livePromptEl.isConnected) {
+        // Release host composer send lock before dispatching genuine isTrusted keyboard events via CDP
+        releaseSendLock();
+        livePromptEl.scrollIntoView?.({ block: 'center', inline: 'center' });
+        const pRect = livePromptEl.getBoundingClientRect?.();
+        const promptCoords =
+          pRect && pRect.width > 0 && pRect.height > 0
+            ? { promptX: pRect.left + pRect.width / 2, promptY: pRect.top + pRect.height / 2 }
+            : {};
+        const nudgeRes = await deps
+          .dispatchTrustedInput({ action: 'nudge_prompt', ...promptCoords })
+          .catch(() => ({ ok: false as const, error: 'trusted nudge failed' }));
+        if (nudgeRes.ok) {
+          const afterNudge = await waitForFlowGenerateButtonReady(
+            doc,
+            cmd.composedPrompt,
+            finalWriteMethod,
+            {
+              timeoutMs: Math.min(1_200, deps?.generateReadyTimeoutMs ?? DEFAULT_GENERATE_READY_TIMEOUT_MS),
+              pollIntervalMs: deps?.pollIntervalMs,
+            },
+          );
+          readyGenButton = afterNudge.button;
+          if (afterNudge.matchedSelector) matchedGenSelector = afterNudge.matchedSelector;
+          finalWriteMethod = afterNudge.writeMethod;
+        }
+      }
+    }
     if (!readyGenButton) {
       const livePromptEl = queryFlowAnchor(doc, 'promptInput')?.element;
       const livePromptLen = livePromptEl ? readComposerInputText(livePromptEl).length : 0;
@@ -1563,7 +1645,10 @@ export async function executeFlowShotInPage(
 
   let rpcBatchId: string | undefined;
   let rpcStartedCount = 0;
+  let confirmedRpcStartedCount = 0;
+  let confirmedRpcEventCount = 0;
   let totalNetEventsSeen = 0;
+  const seenRpcEndpoints: string[] = [];
   const netDiscoveredMediaUrls: string[] = [];
   const netDiscoveredAssetIds: string[] = [];
   const processedNetEvents = new WeakSet<FlowNetHookEvent>();
@@ -1575,10 +1660,22 @@ export async function executeFlowShotInPage(
       if (processedNetEvents.has(ev)) continue;
       processedNetEvents.add(ev);
       totalNetEventsSeen += 1;
+      if (ev.endpoint && seenRpcEndpoints.length < 5 && !seenRpcEndpoints.includes(ev.endpoint)) {
+        seenRpcEndpoints.push(ev.endpoint);
+      }
       if (ev.kind === 'rpc_request_started') {
         rpcStartedCount += 1;
+        if (isHighConfidenceGenerationRpcEndpoint(ev.endpoint)) {
+          confirmedRpcStartedCount += 1;
+        }
       }
       if (ev.rpcBatchId && !rpcBatchId) rpcBatchId = ev.rpcBatchId;
+      if (
+        ev.kind === 'generation_completed' ||
+        (ev.kind === 'rpc_submitted' && Boolean(ev.rpcBatchId))
+      ) {
+        confirmedRpcEventCount += 1;
+      }
       if (ev.kind === 'rate_limited' || ev.status === 429) {
         emit({
           type: 'flow.paused_needs_human',
@@ -1630,10 +1727,10 @@ export async function executeFlowShotInPage(
     if (ingestNetEvents(netEvents).paused) {
       return { state: 'paused' };
     }
-    if (totalNetEventsSeen > 0) {
+    if (confirmedRpcStartedCount > 0 || confirmedRpcEventCount > 0) {
       return {
         state: 'confirmed',
-        signal: rpcStartedCount > 0 ? 'net_rpc_started' : 'net_rpc_event',
+        signal: confirmedRpcStartedCount > 0 ? 'net_rpc_started' : 'net_rpc_event',
       };
     }
 
@@ -1718,6 +1815,54 @@ export async function executeFlowShotInPage(
   dispatchFlowPointerAndClick(doc, activeBtn);
   submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
 
+  // Attempt 1b: Genuine browser-level CDP trusted click via chrome.debugger (bypasses Flow event.isTrusted gate)
+  if (submitResult.state === 'pending' && deps?.dispatchTrustedInput) {
+    const liveBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
+    if (liveBtn && liveBtn.isConnected) {
+      activeBtn = liveBtn;
+      activeBtn.scrollIntoView?.({ block: 'center', inline: 'center' });
+      const bRect = activeBtn.getBoundingClientRect?.();
+      if (bRect && bRect.width > 0 && bRect.height > 0) {
+        const buttonX = bRect.left + bRect.width / 2;
+        const buttonY = bRect.top + bRect.height / 2;
+        attemptsTried.push('debugger-click');
+        const clickRes = await deps
+          .dispatchTrustedInput({ action: 'click', buttonX, buttonY })
+          .catch(() => ({ ok: false as const, error: 'trusted click failed' }));
+        if (clickRes.ok) {
+          submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+        }
+        // If ProseMirror/Angular state still needed a genuine keystroke to commit the draft, nudge + click in one CDP session
+        if (submitResult.state === 'pending') {
+          const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+          const pRect = livePrompt?.isConnected ? livePrompt.getBoundingClientRect?.() : undefined;
+          const promptCoords =
+            pRect && pRect.width > 0 && pRect.height > 0
+              ? { promptX: pRect.left + pRect.width / 2, promptY: pRect.top + pRect.height / 2 }
+              : {};
+          const refreshedBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
+          refreshedBtn.scrollIntoView?.({ block: 'center', inline: 'center' });
+          const rbRect = refreshedBtn.getBoundingClientRect?.();
+          if (rbRect && rbRect.width > 0 && rbRect.height > 0) {
+            activeBtn = refreshedBtn;
+            attemptsTried.push('debugger-nudge-click');
+            const nudgeClickRes = await deps
+              .dispatchTrustedInput({
+                action: 'nudge_and_click',
+                ...promptCoords,
+                buttonX: rbRect.left + rbRect.width / 2,
+                buttonY: rbRect.top + rbRect.height / 2,
+              })
+              .catch(() => ({ ok: false as const, error: 'trusted nudge_and_click failed' }));
+            if (nudgeClickRes.ok) {
+              submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Attempt 2: Native HTMLFormElement.requestSubmit() if the button belongs to a <form>
   if (submitResult.state === 'pending') {
     const liveBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
@@ -1781,23 +1926,75 @@ export async function executeFlowShotInPage(
       /\b0\s*credits?\b/i.test(creditLabelText) ||
       currentRoute === '/' ||
       /\/chat(?:\/|$)/i.test(currentRoute);
+    let sawTrustedUserTrigger = false;
+    let trustedTriggerAt = 0;
+    let rpcCountAtTrustedTrigger = rpcStartedCount;
+    const markTrustedUserTrigger = (): void => {
+      const pendingNet = deps?.drainNetEventsSince?.(submitStartedAt) ?? [];
+      ingestNetEvents(pendingNet);
+      sawTrustedUserTrigger = true;
+      trustedTriggerAt = Date.now();
+      rpcCountAtTrustedTrigger = rpcStartedCount;
+    };
+    const onTrustedClick = (evt: Event): void => {
+      if (!evt.isTrusted) return;
+      const target = evt.target as Element | null;
+      if (!target) return;
+      if (target === activeBtn || activeBtn.contains(target) || Boolean(target.closest('button.generate-icon-button, button[aria-label="Start generation" i], button[type="submit"]'))) {
+        markTrustedUserTrigger();
+      }
+    };
+    const onTrustedKeydown = (evt: Event): void => {
+      const ke = evt as KeyboardEvent;
+      if (!ke.isTrusted || ke.key !== 'Enter' || ke.shiftKey || ke.isComposing) return;
+      const promptEl = queryFlowAnchor(doc, 'promptInput')?.element;
+      const target = ke.target as Element | null;
+      if (promptEl && target && (target === promptEl || promptEl.contains(target))) {
+        markTrustedUserTrigger();
+      }
+    };
+    doc.addEventListener('click', onTrustedClick, true);
+    doc.addEventListener('keydown', onTrustedKeydown, true);
     deps?.onAwaitingHumanClick?.({
       shotId: cmd.shotId,
       route: currentRoute,
       creditCostZero,
+      button: activeBtn,
     });
-    const handoffDeadline = Date.now() + handoffMs;
-    const handoffStepMs = Math.max(40, Math.min(120, pollMs));
-    while (Date.now() < handoffDeadline) {
-      await sleep(Math.min(handoffStepMs, Math.max(1, handoffDeadline - Date.now())));
-      const handoffProbe = probeSubmissionAccepted(activeBtn);
-      if (handoffProbe.state !== 'pending') {
-        submitResult = handoffProbe;
-        if (handoffProbe.state === 'confirmed') {
-          deps?.onHumanClickCaptured?.(handoffProbe.signal);
+    try {
+      const handoffDeadline = Date.now() + handoffMs;
+      const handoffStepMs = Math.max(40, Math.min(120, pollMs));
+      while (Date.now() < handoffDeadline) {
+        await sleep(Math.min(handoffStepMs, Math.max(1, handoffDeadline - Date.now())));
+        const handoffProbe = probeSubmissionAccepted(activeBtn);
+        if (handoffProbe.state !== 'pending') {
+          submitResult = handoffProbe;
+          if (handoffProbe.state === 'confirmed') {
+            deps?.onHumanClickCaptured?.(handoffProbe.signal);
+          }
+          break;
         }
-        break;
+        // If the user physically clicked Generate (or pressed Enter) and a new Flow RPC started
+        // right afterwards (e.g. Flow's `batchexecute` endpoint), treat that as confirmed handoff.
+        if (sawTrustedUserTrigger && rpcStartedCount > rpcCountAtTrustedTrigger) {
+          submitResult = { state: 'confirmed', signal: 'trusted_click_rpc' };
+          deps?.onHumanClickCaptured?.('trusted_click_rpc');
+          break;
+        }
+        if (sawTrustedUserTrigger && trustedTriggerAt > 0 && Date.now() - trustedTriggerAt >= 400) {
+          const postClickProbe = probeSubmissionAccepted(activeBtn);
+          if (postClickProbe.state !== 'pending') {
+            submitResult = postClickProbe;
+            if (postClickProbe.state === 'confirmed') {
+              deps?.onHumanClickCaptured?.(postClickProbe.signal);
+            }
+            break;
+          }
+        }
       }
+    } finally {
+      doc.removeEventListener('click', onTrustedClick, true);
+      doc.removeEventListener('keydown', onTrustedKeydown, true);
     }
   }
 
@@ -1992,7 +2189,8 @@ export async function executeFlowShotInPage(
   } catch {
     // keep preflight route
   }
+  const rpcEndpointsDiag = seenRpcEndpoints.length > 0 ? `, rpcEndpoints=${seenRpcEndpoints.join('|')}` : '';
   throw new Error(
-    `Timed out waiting ${Math.round(timeoutMs / 1000)}s for Flow ${cmd.stage} generation (shot ${cmd.shotId}; submitSignal=${confirmedSignal}, route=${finalRoute}, rpcStarted=${rpcStartedCount}, netUrls=${netDiscoveredMediaUrls.length}, netAssets=${netDiscoveredAssetIds.length})`,
+    `Timed out waiting ${Math.round(timeoutMs / 1000)}s for Flow ${cmd.stage} generation (shot ${cmd.shotId}; submitSignal=${confirmedSignal}, route=${finalRoute}, rpcStarted=${rpcStartedCount}, netUrls=${netDiscoveredMediaUrls.length}, netAssets=${netDiscoveredAssetIds.length}${rpcEndpointsDiag})`,
   );
 }

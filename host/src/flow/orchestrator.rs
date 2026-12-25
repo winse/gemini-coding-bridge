@@ -1202,7 +1202,7 @@ impl FlowOrchestrator {
         // Flow media directly into the project directory WITHOUT triggering Chrome's "Save As" popup.
         let mut output_upload_tickets = Vec::new();
         if !dry_run {
-            let upload_ttl = Duration::from_millis(timeout_ms.saturating_add(180_000));
+            let upload_ttl = Duration::from_millis(timeout_ms.saturating_add(240_000));
             let dir_prefix = format!("{dir_name}/");
             for (idx, saved_rel) in target_rel_paths.iter().enumerate() {
                 let project_rel = saved_rel
@@ -1274,7 +1274,7 @@ impl FlowOrchestrator {
 
         // Allow generous wait budget above `timeout_ms` so human-click handoff (for 0-credit
         // `event.isTrusted` actions) plus generation render never prematurely times out in Rust.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms + 75_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms + 110_000);
         loop {
             let snapshot_outcome = {
                 let mut guard = self.inner.lock().unwrap();

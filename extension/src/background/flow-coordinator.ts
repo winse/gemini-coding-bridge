@@ -9,6 +9,8 @@ import {
   FlowLoopbackSaveMediaRequestMessage,
   FlowLoopbackSaveMediaResponseMessage,
   FlowSlotAssetsMessage,
+  FlowTrustedInputRequestMessage,
+  FlowTrustedInputResponseMessage,
 } from '../adapter/flow/types';
 import { HostCommandEnvelope } from '../native/transport';
 import { ToolClient } from '../native/client';
@@ -880,6 +882,37 @@ export class FlowBackgroundCoordinator {
       return true;
     }
 
+    if (channel === 'gcb:flow-trusted-input') {
+      if (!isTrustedFlowTab) {
+        const bad: FlowTrustedInputResponseMessage = {
+          ok: false,
+          error: 'Untrusted Flow trusted-input sender',
+        };
+        sendResponse(bad);
+        return false;
+      }
+      const req = rawMsg as FlowTrustedInputRequestMessage;
+      const tabId = sender.tab?.id ?? this.managedFlowTabId;
+      if (typeof tabId !== 'number') {
+        const bad: FlowTrustedInputResponseMessage = {
+          ok: false,
+          error: 'Missing Flow tabId for trusted input',
+        };
+        sendResponse(bad);
+        return false;
+      }
+      void this.dispatchTrustedInputViaDebugger(tabId, req)
+        .then((resp) => sendResponse(resp))
+        .catch((err) => {
+          const fail: FlowTrustedInputResponseMessage = {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+          sendResponse(fail);
+        });
+      return true;
+    }
+
     if (channel === 'gcb:flow-save-media-loopback') {
       if (!isTrustedFlowTab) {
         sendResponse({ ok: false, error: 'Untrusted loopback media save sender' });
@@ -1015,5 +1048,142 @@ export class FlowBackgroundCoordinator {
     }
 
     return false;
+  }
+
+  private debuggerChain: Promise<void> = Promise.resolve();
+
+  /**
+   * Dispatches genuine browser-level `isTrusted: true` keyboard/mouse events via `chrome.debugger` (CDP `Input.*`)
+   * so Google Flow's `event.isTrusted` gate and ProseMirror state sync succeed with zero manual clicking.
+   * Detaches immediately in `finally` to minimize the Chrome debugging banner lifetime.
+   */
+  private async dispatchTrustedInputViaDebugger(
+    tabId: number,
+    req: FlowTrustedInputRequestMessage,
+  ): Promise<FlowTrustedInputResponseMessage> {
+    const action = req.action;
+    if (action !== 'nudge_prompt' && action !== 'click' && action !== 'nudge_and_click') {
+      return { ok: false, error: `Unsupported trusted input action: ${String(action)}` };
+    }
+    if (
+      (action === 'click' || action === 'nudge_and_click') &&
+      (typeof req.buttonX !== 'number' ||
+        !Number.isFinite(req.buttonX) ||
+        typeof req.buttonY !== 'number' ||
+        !Number.isFinite(req.buttonY))
+    ) {
+      return { ok: false, error: 'Invalid button coordinates for trusted click' };
+    }
+    const dbg = typeof chrome !== 'undefined' ? chrome.debugger : undefined;
+    if (!dbg?.attach || !dbg?.sendCommand || !dbg?.detach) {
+      return { ok: false, error: 'chrome.debugger API unavailable in current extension context' };
+    }
+
+    const runTask = async (): Promise<FlowTrustedInputResponseMessage> => {
+      const target: chrome.debugger.Debuggee = { tabId };
+      const sleepMs = (ms: number): Promise<void> =>
+        new Promise((resolve) => setTimeout(resolve, ms));
+      const dispatchMouseClick = async (x: number, y: number): Promise<void> => {
+        const cx = Math.round(x);
+        const cy = Math.round(y);
+        await dbg.sendCommand(target, 'Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: cx,
+          y: cy,
+          button: 'none',
+          pointerType: 'mouse',
+        });
+        await dbg.sendCommand(target, 'Input.dispatchMouseEvent', {
+          type: 'mousePressed',
+          x: cx,
+          y: cy,
+          button: 'left',
+          buttons: 1,
+          clickCount: 1,
+          pointerType: 'mouse',
+        });
+        await sleepMs(25);
+        await dbg.sendCommand(target, 'Input.dispatchMouseEvent', {
+          type: 'mouseReleased',
+          x: cx,
+          y: cy,
+          button: 'left',
+          buttons: 0,
+          clickCount: 1,
+          pointerType: 'mouse',
+        });
+      };
+
+      let attached = false;
+      try {
+        await dbg.attach(target, '1.3');
+        attached = true;
+
+        if (action === 'nudge_prompt' || action === 'nudge_and_click') {
+          if (
+            typeof req.promptX === 'number' &&
+            Number.isFinite(req.promptX) &&
+            typeof req.promptY === 'number' &&
+            Number.isFinite(req.promptY)
+          ) {
+            await dispatchMouseClick(req.promptX, req.promptY);
+            await sleepMs(25);
+          }
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyDown',
+            key: ' ',
+            code: 'Space',
+            text: ' ',
+            unmodifiedText: ' ',
+            windowsVirtualKeyCode: 32,
+            nativeVirtualKeyCode: 32,
+          });
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyUp',
+            key: ' ',
+            code: 'Space',
+            windowsVirtualKeyCode: 32,
+            nativeVirtualKeyCode: 32,
+          });
+          await sleepMs(35);
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyDown',
+            key: 'Backspace',
+            code: 'Backspace',
+            windowsVirtualKeyCode: 8,
+            nativeVirtualKeyCode: 8,
+          });
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyUp',
+            key: 'Backspace',
+            code: 'Backspace',
+            windowsVirtualKeyCode: 8,
+            nativeVirtualKeyCode: 8,
+          });
+          await sleepMs(60);
+        }
+
+        if (action === 'click' || action === 'nudge_and_click') {
+          await dispatchMouseClick(req.buttonX!, req.buttonY!);
+        }
+        return { ok: true, action };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        if (attached) {
+          await Promise.resolve(dbg.detach(target)).catch(() => undefined);
+        }
+      }
+    };
+
+    const next = this.debuggerChain.then(runTask, runTask);
+    this.debuggerChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 }

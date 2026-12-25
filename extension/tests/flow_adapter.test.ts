@@ -14,6 +14,7 @@ import {
 import {
   classifyFlowRpcPayload,
   installFlowReadOnlyNetworkHook,
+  isFlowMutationRpcRequest,
 } from '../entrypoints/flow-net-hook.content';
 import {
   detectFlowCaptcha,
@@ -136,7 +137,7 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     const unifiedGoogle = getBuildFlavorSpec('google');
     expect(unifiedGoogle.enableFlow).toBe(true);
     expect(unifiedGoogle.extensionName).toBe('Gemini Coding Bridge');
-    expect(unifiedGoogle.extraPermissions).toEqual(['downloads']);
+    expect(unifiedGoogle.extraPermissions).toEqual(['downloads', 'debugger']);
     expect(unifiedGoogle.flowMatchPatterns).toEqual([
       'https://flow.google.com/*',
       'https://labs.google/fx/*',
@@ -2726,6 +2727,314 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       );
     } finally {
       globalThis.fetch = origFetch;
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+  });
+
+  it('Regression: never opens View mode menu, filters non-generation POSTs, and enters 0-credit human-click handoff despite background batchexecute noise', async () => {
+    // 1. `isFlowMutationRpcRequest` rejects telemetry/preferences/generic flow.google.com POSTs
+    //    while accepting actual generation RPC paths.
+    expect(
+      isFlowMutationRpcRequest('POST', 'https://flow.google.com/api/preferences', 'https://flow.google.com'),
+    ).toBe(false);
+    expect(
+      isFlowMutationRpcRequest('POST', 'https://flow.google.com/v1/updateProject', 'https://flow.google.com'),
+    ).toBe(false);
+    expect(
+      isFlowMutationRpcRequest('POST', 'https://flow.google.com/logImpressions', 'https://flow.google.com'),
+    ).toBe(false);
+    expect(
+      isFlowMutationRpcRequest('POST', 'https://flow.google.com/some/unrelated/save', 'https://flow.google.com'),
+    ).toBe(false);
+    expect(
+      isFlowMutationRpcRequest('POST', 'https://flow.google.com/api/generate', 'https://flow.google.com'),
+    ).toBe(true);
+    expect(
+      isFlowMutationRpcRequest(
+        'POST',
+        'https://aisandbox-pa.googleapis.com/v1:batchGenerate',
+        'https://flow.google.com',
+      ),
+    ).toBe(true);
+    expect(
+      isFlowMutationRpcRequest(
+        'POST',
+        'https://flow.google.com/_/FlowUi/data/batchexecute?rpcids=AbCdEf',
+        'https://flow.google.com',
+      ),
+    ).toBe(true);
+
+    // 2. Flow 2026 Direct Studio canvas with top-right `View mode` (`Grid view` / `Batch view`)
+    //    dropdown MUST NOT click `View mode` when switching to `text_to_image`, and MUST NOT
+    //    skip human-click handoff when a background `batchexecute` POST fires during synthetic click.
+    const projectUrl = 'https://flow.google.com/project/1124fef2-1c57-46b9-87fe-dd7e59896510';
+    document.body.innerHTML = `
+      <header>
+        <button type="button" aria-haspopup="menu" aria-label="View mode">Grid</button>
+      </header>
+      <main>
+        <div id="grid"></div>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <flow-direct-command-chip>Image</flow-direct-command-chip>
+            <div role="textbox" contenteditable="true" class="ProseMirror"><p><br></p></div>
+            <flow-credit-cost-label>Generating will use 0 credits</flow-credit-cost-label>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+
+    const viewModeClicks = vi.fn();
+    document.querySelector('button[aria-label="View mode"]')!.addEventListener('click', viewModeClicks);
+    const pm = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+
+    const bgRpcEvents: Array<{
+      kind: 'rpc_request_started';
+      status: number;
+      endpoint: string;
+      timestampMs: number;
+    }> = [];
+    genBtn.addEventListener('click', () => {
+      // Simulate real-world Flow 2026 AiSandboxAngularFrontend background batchexecute traffic
+      // (which contains `AiSandbox` in its path) firing on synthetic click while prompt stays intact.
+      bgRpcEvents.push({
+        kind: 'rpc_request_started',
+        status: 0,
+        endpoint: 'https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=WuwhI',
+        timestampMs: Date.now(),
+      });
+    });
+
+    let awaitedButton: HTMLButtonElement | null | undefined;
+    const res = await executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-reg-no-false-confirm',
+        projectId: 'yong-e-flow-remake',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Snow-white goose gliding across celadon pond',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        outputUploadTickets: [
+          {
+            port: 54321,
+            path: '/flow-upload/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/01_v1.png',
+            filename: '01_v1.png',
+            savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.png',
+            variantIndex: 1,
+            stage: 'image',
+          },
+        ],
+        targetRelPaths: ['yong-e-flow-remake/01_candidates/01_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 40,
+        humanClickHandoffTimeoutMs: 600,
+        drainNetEventsSince: (since) => bgRpcEvents.filter((e) => e.timestampMs >= since),
+        onAwaitingHumanClick: ({ button }) => {
+          awaitedButton = button;
+          // Simulate user clicking the highlighted button -> prompt clears & new tile appears
+          setTimeout(() => {
+            pm.innerHTML = '<p><br></p>';
+            setTimeout(() => {
+              const outer = document.createElement('flow-grid-tile-container');
+              const tile = document.createElement('flow-image-tile');
+              const img = document.createElement('img');
+              img.setAttribute('data-media-id', 'reg-goose-01');
+              img.setAttribute('src', 'https://flow.google.com/asb/reg-goose-01=s1600-rw');
+              tile.appendChild(img);
+              outer.appendChild(tile);
+              document.getElementById('grid')!.appendChild(outer);
+            }, 25);
+          }, 35);
+        },
+        saveMediaToLoopback: async () => ({
+          ok: true,
+          savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.png',
+          bytes: 2048,
+        }),
+      },
+    );
+
+    expect(viewModeClicks).not.toHaveBeenCalled();
+    expect(awaitedButton).toBe(genBtn);
+    expect(res.status).toBe('submitted_and_triggered');
+    expect(res.discoveredAssetIds).toEqual(['reg-goose-01']);
+  });
+
+  it('Zero-touch trusted submit: chrome.debugger CDP nudge_prompt & click bypass Flow event.isTrusted gate automatically', async () => {
+    const projectUrl = 'https://flow.google.com/project/trusted-auto-test';
+    document.body.innerHTML = `
+      <form id="composer-form">
+        <div class="ProseMirror" contenteditable="true" role="textbox"><p><br class="ProseMirror-trailingBreak"></p></div>
+        <button type="submit" class="generate-icon-button" aria-label="Start generation" disabled>arrow_forward</button>
+      </form>
+      <div id="grid"></div>
+    `;
+    const pm = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+
+    Object.defineProperty(pm, 'getBoundingClientRect', {
+      value: () => ({ left: 100, top: 600, width: 400, height: 60, right: 500, bottom: 660 }),
+    });
+    Object.defineProperty(genBtn, 'getBoundingClientRect', {
+      value: () => ({ left: 520, top: 610, width: 40, height: 40, right: 560, bottom: 650 }),
+    });
+    genBtn.addEventListener('click', (e) => {
+      if (!e.isTrusted) e.preventDefault();
+    });
+
+    const trustedCalls: Array<{ action: string; promptX?: number; promptY?: number; buttonX?: number; buttonY?: number }> = [];
+    const res = await executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-zero-touch-cdp',
+        projectId: 'yong-e-flow-remake',
+        shotId: '02',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'White goose raising its curved neck toward the blue sky',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        outputUploadTickets: [
+          {
+            port: 54321,
+            path: '/flow-upload/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789/02_v1.png',
+            filename: '02_v1.png',
+            savedRelPath: 'yong-e-flow-remake/01_candidates/02_v1.png',
+            variantIndex: 1,
+            stage: 'image',
+          },
+        ],
+        targetRelPaths: ['yong-e-flow-remake/01_candidates/02_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        generateReadyTimeoutMs: 60,
+        submitConfirmTimeoutMs: 60,
+        dispatchTrustedInput: async (req) => {
+          trustedCalls.push(req);
+          if (req.action === 'nudge_prompt') {
+            genBtn.disabled = false;
+            genBtn.removeAttribute('disabled');
+          } else if (req.action === 'click') {
+            pm.innerHTML = '<p><br></p>';
+            setTimeout(() => {
+              const outer = document.createElement('flow-grid-tile-container');
+              const tile = document.createElement('flow-image-tile');
+              const img = document.createElement('img');
+              img.setAttribute('data-media-id', 'cdp-goose-02');
+              img.setAttribute('src', 'https://flow.google.com/asb/cdp-goose-02=s1600-rw');
+              tile.appendChild(img);
+              outer.appendChild(tile);
+              document.getElementById('grid')!.appendChild(outer);
+            }, 20);
+          }
+          return { ok: true, action: req.action };
+        },
+        saveMediaToLoopback: async () => ({
+          ok: true,
+          savedRelPath: 'yong-e-flow-remake/01_candidates/02_v1.png',
+          bytes: 4096,
+        }),
+      },
+    );
+
+    expect(trustedCalls.map((c) => c.action)).toEqual(['nudge_prompt', 'click']);
+    expect(trustedCalls[0]).toMatchObject({ promptX: 300, promptY: 630 });
+    expect(trustedCalls[1]).toMatchObject({ buttonX: 540, buttonY: 630 });
+    expect(res.status).toBe('submitted_and_triggered');
+    expect(res.discoveredAssetIds).toEqual(['cdp-goose-02']);
+
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    const attachMock = vi.fn(async () => undefined);
+    const sendCommandMock = vi.fn(async () => ({}));
+    const detachMock = vi.fn(async () => undefined);
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async () => null),
+        query: vi.fn(async () => []),
+        update: vi.fn(async () => ({})),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+      },
+      windows: {
+        get: vi.fn(async () => ({ id: 1, state: 'normal' })),
+        update: vi.fn(async () => ({})),
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+      debugger: {
+        attach: attachMock,
+        sendCommand: sendCommandMock,
+        detach: detachMock,
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({} as never);
+      const resp = await new Promise<Record<string, unknown>>((resolve) => {
+        const asyncHandled = coord.handleRuntimeMessage(
+          {
+            channel: 'gcb:flow-trusted-input',
+            action: 'nudge_and_click',
+            promptX: 300,
+            promptY: 630,
+            buttonX: 540,
+            buttonY: 630,
+          },
+          {
+            id: 'test-ext-id',
+            tab: { id: 77, url: 'https://flow.google.com/project/trusted-auto-test' },
+          } as chrome.runtime.MessageSender,
+          (r) => resolve(r as Record<string, unknown>),
+        );
+        expect(asyncHandled).toBe(true);
+      });
+      expect(resp).toEqual({ ok: true, action: 'nudge_and_click' });
+      expect(attachMock).toHaveBeenCalledWith({ tabId: 77 }, '1.3');
+      expect(sendCommandMock).toHaveBeenCalledWith(
+        { tabId: 77 },
+        'Input.dispatchKeyEvent',
+        expect.objectContaining({ type: 'keyDown', code: 'Space' }),
+      );
+      expect(sendCommandMock).toHaveBeenCalledWith(
+        { tabId: 77 },
+        'Input.dispatchKeyEvent',
+        expect.objectContaining({ type: 'keyDown', code: 'Backspace' }),
+      );
+      expect(sendCommandMock).toHaveBeenCalledWith(
+        { tabId: 77 },
+        'Input.dispatchMouseEvent',
+        expect.objectContaining({ type: 'mousePressed', x: 540, y: 630, button: 'left' }),
+      );
+      expect(detachMock).toHaveBeenCalledWith({ tabId: 77 });
+
+      attachMock.mockClear();
+      const denied = await new Promise<Record<string, unknown>>((resolve) => {
+        coord.handleRuntimeMessage(
+          { channel: 'gcb:flow-trusted-input', action: 'click', buttonX: 10, buttonY: 10 },
+          { id: 'test-ext-id', tab: { id: 99, url: 'https://evil.example.com/' } } as chrome.runtime.MessageSender,
+          (r) => resolve(r as Record<string, unknown>),
+        );
+      });
+      expect(denied).toMatchObject({ ok: false });
+      expect(attachMock).not.toHaveBeenCalled();
+    } finally {
       (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
     }
   });

@@ -245,3 +245,22 @@ export type FlowLoopbackSaveMediaResponseMessage =
       ok: false;
       error: string;
     };
+
+export interface FlowTrustedInputRequestMessage {
+  channel: 'gcb:flow-trusted-input';
+  action: 'nudge_prompt' | 'click' | 'nudge_and_click';
+  promptX?: number;
+  promptY?: number;
+  buttonX?: number;
+  buttonY?: number;
+}
+
+export type FlowTrustedInputResponseMessage =
+  | {
+      ok: true;
+      action: 'nudge_prompt' | 'click' | 'nudge_and_click';
+    }
+  | {
+      ok: false;
+      error: string;
+    };

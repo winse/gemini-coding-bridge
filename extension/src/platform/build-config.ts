@@ -204,7 +204,7 @@ export function getBuildFlavorSpec(
         hostPermissions: enableFlow
           ? [...GOOGLE_MATCH_PATTERNS, ...FLOW_MATCH_PATTERNS, ...FLOW_LOOPBACK_MATCH_PATTERNS]
           : GOOGLE_MATCH_PATTERNS,
-        extraPermissions: enableFlow ? ['downloads'] : [],
+        extraPermissions: enableFlow ? ['downloads', 'debugger'] : [],
         fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.google,
         manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.google,
       };
@@ -228,7 +228,7 @@ export function getBuildFlavorSpec(
         hostPermissions: enableFlow
           ? [...baseMatches, ...FLOW_MATCH_PATTERNS, ...FLOW_LOOPBACK_MATCH_PATTERNS]
           : baseMatches,
-        extraPermissions: enableFlow ? ['downloads'] : [],
+        extraPermissions: enableFlow ? ['downloads', 'debugger'] : [],
         fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.all,
         manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.all,
       };

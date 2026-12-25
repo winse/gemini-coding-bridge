@@ -403,23 +403,57 @@ export default defineContentScript({
           `GCB Flow 渲染镜头 #${cmd.shotId}${cmd.dryRun ? ' (DryRun)' : ''}`,
           'running',
         );
+        let highlightedBtn: HTMLButtonElement | null = null;
+        let savedBtnOutline = '';
+        let savedBtnOutlineOffset = '';
+        let savedBtnBoxShadow = '';
+        const clearHumanClickHighlight = (): void => {
+          if (highlightedBtn) {
+            highlightedBtn.style.outline = savedBtnOutline;
+            highlightedBtn.style.outlineOffset = savedBtnOutlineOffset;
+            highlightedBtn.style.boxShadow = savedBtnBoxShadow;
+            highlightedBtn = null;
+          }
+        };
         void storageReady
           .then(() =>
             executeFlowShotInPage(document, window.location.href, cmd, {
               drainNetEventsSince,
-              humanClickHandoffTimeoutMs: 60_000,
-              onAwaitingHumanClick: ({ shotId, creditCostZero }) => {
+              humanClickHandoffTimeoutMs: 90_000,
+              onAwaitingHumanClick: ({ shotId, creditCostZero, button }) => {
+                clearHumanClickHighlight();
+                if (button && button.isConnected) {
+                  highlightedBtn = button;
+                  savedBtnOutline = button.style.outline;
+                  savedBtnOutlineOffset = button.style.outlineOffset;
+                  savedBtnBoxShadow = button.style.boxShadow;
+                  button.style.outline = '3px solid #f59e0b';
+                  button.style.outlineOffset = '3px';
+                  button.style.boxShadow = '0 0 0 6px rgba(245, 158, 11, 0.35)';
+                  button.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+                }
                 badge.update(
                   creditCostZero
-                    ? `请点黑色 → 发送镜头 #${shotId}（0积分真实点击校验，点完自动静默保存）`
-                    : `请点黑色 → 确认发送镜头 #${shotId}（点完自动静默保存）`,
+                    ? `请点亮框 → 发送镜头 #${shotId}（0积分真实点击校验，点完自动静默保存）`
+                    : `请点亮框 → 确认发送镜头 #${shotId}（点完自动静默保存）`,
                   'paused',
                 );
                 void chrome.runtime
                   .sendMessage({ channel: 'gcb:flow-focus-window' })
                   .catch(() => undefined);
               },
+              dispatchTrustedInput: async (req) => {
+                const resp = (await chrome.runtime.sendMessage({
+                  channel: 'gcb:flow-trusted-input',
+                  ...req,
+                })) as
+                  | { ok: true; action: 'nudge_prompt' | 'click' | 'nudge_and_click' }
+                  | { ok: false; error: string }
+                  | undefined;
+                return resp ?? { ok: false, error: 'No response from background trusted-input proxy' };
+              },
               onHumanClickCaptured: () => {
+                clearHumanClickHighlight();
                 badge.update(`GCB Flow 渲染镜头 #${cmd.shotId} · 已发送，静默落盘中…`, 'running');
               },
               onEvent: (ev) => {
@@ -465,12 +499,14 @@ export default defineContentScript({
             }),
           )
           .then((res) => {
+            clearHumanClickHighlight();
             if (res.status !== 'paused_needs_human') {
               badge.update(`GCB Flow 镜头 #${cmd.shotId} 完成`, 'idle');
             }
             sendResponse({ ok: true, ...res });
           })
           .catch((err) => {
+            clearHumanClickHighlight();
             badge.update(`GCB Flow 镜头 #${cmd.shotId} 异常`, 'paused');
             sendResponse({
               ok: false,

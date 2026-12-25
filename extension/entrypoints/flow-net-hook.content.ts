@@ -14,26 +14,43 @@ import {
 const FLOW_RPC_PATH_RE =
   /\/fx\/api\/|batchexecute|aisandbox|flowMedia|video:generate|image:generate|v1beta\/models|flow\.google\.com|labs\.google/i;
 
+const FLOW_MUTATION_RPC_PATH_RE =
+  /\/fx\/api\/|batchexecute|aisandbox-[a-z0-9-]+\.googleapis\.com|flowMedia|video:generate|image:generate|generate(?:Image|Video|Media)|batchAsync|batchGenerate|createMedia|v1beta\/models|\/api\/(?:generate\b|trpc\/(?:media|video|image|generation))/i;
+
 const FLOW_TELEMETRY_EXCLUDE_RE =
-  /play\.google\.com|\/recaptcha\/|cspreport|gen_204|(?:^|\/)(?:log|logs|analytics|telemetry|metrics|events)(?:[/?#]|$)/i;
+  /play\.google\.com|\/recaptcha\/|cspreport|gen_204|(?:^|\/)(?:log|logs|logImpressions|analytics|telemetry|metrics|events|clearcut|jserror|feedback|heartbeat|ping|browserinfo)(?:[/?#.]|$)|(?:^|[/?&._-])(?:viewMode|displayMode|settings|preferences|autosave|draft|estimateCredit|getCredits|creditBalance|userState|updateProject|createProject|renameProject|listMedia|getProject)(?:[/?#=&._-]|$)/i;
 
 const MAX_INSPECTED_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 function sanitizeFlowRpcEndpoint(rawUrl: string, pageOrigin: string): string {
   try {
     const resolved = new URL(rawUrl, pageOrigin);
-    return `${resolved.origin}${resolved.pathname}`;
+    const rpcids = resolved.searchParams.get('rpcids');
+    const suffix =
+      rpcids && /^[A-Za-z0-9_,-]{1,64}$/.test(rpcids) ? `?rpcids=${rpcids}` : '';
+    return `${resolved.origin}${resolved.pathname}${suffix}`;
   } catch {
     return rawUrl.split(/[?#]/)[0] || rawUrl;
   }
 }
 
-function isFlowMutationRpcRequest(method: string, rawUrl: string, pageOrigin: string): boolean {
+export function isFlowMutationRpcRequest(
+  method: string,
+  rawUrl: string,
+  pageOrigin: string,
+): boolean {
   const normMethod = (method || 'GET').trim().toUpperCase();
   if (normMethod !== 'POST' && normMethod !== 'PUT') return false;
   if (!isFlowRpcEndpoint(rawUrl, pageOrigin)) return false;
   if (FLOW_TELEMETRY_EXCLUDE_RE.test(rawUrl)) return false;
-  return true;
+  try {
+    const resolved = new URL(rawUrl, pageOrigin);
+    return FLOW_MUTATION_RPC_PATH_RE.test(
+      `${resolved.hostname}${resolved.pathname}${resolved.search}`,
+    );
+  } catch {
+    return FLOW_MUTATION_RPC_PATH_RE.test(rawUrl);
+  }
 }
 
 function isFlowRpcEndpoint(rawUrl: string, pageOrigin: string): boolean {

@@ -71,11 +71,11 @@ export const FLOW_TIERED_SELECTORS = {
       '[data-testid*="mode-selector" i]',
       '[data-testid*="generation-mode" i]',
       '[data-testid*="tool-mode" i]',
-      'button[aria-haspopup="menu"][aria-label*="mode" i]',
+      'button[aria-haspopup="menu"][aria-label*="mode" i]:not([aria-label*="view mode" i]):not([aria-label*="display mode" i]):not([aria-label*="layout" i]):not([aria-label*="theme" i]):not([aria-label*="dark mode" i]):not([aria-label*="light mode" i])',
       '[role="tablist"][aria-label*="mode" i]',
     ],
     fallback: [
-      'button[aria-haspopup="listbox"][aria-label*="mode" i]',
+      'button[aria-haspopup="listbox"][aria-label*="mode" i]:not([aria-label*="view mode" i]):not([aria-label*="display mode" i]):not([aria-label*="layout" i]):not([aria-label*="theme" i]):not([aria-label*="dark mode" i]):not([aria-label*="light mode" i])',
       '[data-testid*="frames-to-video" i]',
       '[data-testid*="text-to-image" i]',
       '[role="tab"][data-flow-mode]',
