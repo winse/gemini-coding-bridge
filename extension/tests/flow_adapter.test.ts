@@ -27,6 +27,7 @@ import {
   queryFlowAnchor,
   switchFlowGenerationMode,
   writeFlowPrompt,
+  writeFlowPromptWithMethod,
 } from '../src/adapter/flow';
 import {
   FlowDownloadRouter,
@@ -49,6 +50,7 @@ import {
   resolveBuildFlowEnabled,
 } from '../src/platform/build-config';
 import { buildInitialTaskPrompt } from '../src/protocol/prompt';
+import { McpCatalogRegistry } from '../src/mcp/catalog';
 import { DEFAULT_PREFERENCES } from '../src/storage/preferences';
 import { BridgeDashboardState } from '../src/runtime-messages';
 import { enhanceWorkbenchWithFlowBatchPill } from '../src/workbench/flow-batch-pill';
@@ -111,48 +113,49 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     vi.restoreAllMocks();
   });
 
-  it('Phase 1.1: enforces strict compile-time flavor isolation so official google / CWS builds have zero Flow permissions or prompt leakage', () => {
+  it('Phase 1.1: unifies Google Flow into the single google package and discovers flow_* tools progressively via tool_lookup / get_tool_schema without bloating Round-1 prompt', () => {
     expect(parseBuildPlatformFlavor('google')).toBe('google');
     expect(parseBuildPlatformFlavor('google-flow')).toBe('google-flow');
     expect(parseBuildPlatformFlavor('flow')).toBe('google-flow');
     expect(parseBuildPlatformFlavor('all-flow')).toBe('all');
 
-    // Official `google` and any `GCB_STORE_BUILD=1` MUST stay hard-locked to `enableFlow = false`
-    expect(resolveBuildFlowEnabled('google', { GCB_ENABLE_FLOW: '1' })).toBe(false);
+    // Unified `google` and `all` enable Flow by default in ONE extension package;
+    // `chatgpt` and explicit `GCB_STORE_BUILD=1` / `GCB_ENABLE_FLOW=0` disable Flow cleanly.
+    expect(resolveBuildFlowEnabled('google', {})).toBe(true);
+    expect(resolveBuildFlowEnabled('google-flow', {})).toBe(true);
+    expect(resolveBuildFlowEnabled('all', {})).toBe(true);
     expect(resolveBuildFlowEnabled('chatgpt', { GCB_ENABLE_FLOW: '1' })).toBe(false);
-    expect(resolveBuildFlowEnabled('google-flow', { GCB_STORE_BUILD: '1' })).toBe(false);
+    expect(resolveBuildFlowEnabled('google', { GCB_STORE_BUILD: '1' })).toBe(false);
+    expect(resolveBuildFlowEnabled('google', { GCB_ENABLE_FLOW: '0' })).toBe(false);
     expect(resolveBuildFlowEnabled('all', { GCB_ENABLE_FLOW: '1', GCB_STORE_BUILD: '1' })).toBe(
       false,
     );
 
-    // Local developer `google-flow` and opt-in `all` enable Flow
-    expect(resolveBuildFlowEnabled('google-flow', {})).toBe(true);
-    expect(resolveBuildFlowEnabled('all', {})).toBe(false);
-    expect(resolveBuildFlowEnabled('all', { GCB_ENABLE_FLOW: '1' })).toBe(true);
-    expect(resolveBuildFlowEnabled('all', { GCB_PLATFORMS: 'all-flow' })).toBe(true);
+    const unifiedGoogle = getBuildFlavorSpec('google');
+    expect(unifiedGoogle.enableFlow).toBe(true);
+    expect(unifiedGoogle.extensionName).toBe('Gemini Coding Bridge');
+    expect(unifiedGoogle.extraPermissions).toEqual(['downloads']);
+    expect(unifiedGoogle.flowMatchPatterns).toEqual([
+      'https://flow.google.com/*',
+      'https://labs.google/fx/*',
+    ]);
+    expect(unifiedGoogle.hostPermissions).toContain('https://gemini.google.com/*');
+    expect(unifiedGoogle.hostPermissions).toContain('https://aistudio.google.com/*');
+    expect(unifiedGoogle.hostPermissions).toContain('https://flow.google.com/*');
+    expect(unifiedGoogle.hostPermissions).toContain('https://labs.google/fx/*');
+    expect(unifiedGoogle.hostPermissions).toContain('http://127.0.0.1/*');
 
-    const officialGoogle = getBuildFlavorSpec('google');
-    expect(officialGoogle.enableFlow).toBe(false);
-    expect(officialGoogle.extraPermissions).toEqual([]);
-    expect(officialGoogle.flowMatchPatterns).toEqual([]);
-    expect(officialGoogle.hostPermissions).toEqual([
+    const strippedGoogle = getBuildFlavorSpec('google', { enableFlow: false });
+    expect(strippedGoogle.enableFlow).toBe(false);
+    expect(strippedGoogle.extraPermissions).toEqual([]);
+    expect(strippedGoogle.flowMatchPatterns).toEqual([]);
+    expect(strippedGoogle.hostPermissions).toEqual([
       'https://gemini.google.com/*',
       'https://aistudio.google.com/*',
     ]);
 
-    const devFlow = getBuildFlavorSpec('google-flow');
-    expect(devFlow.enableFlow).toBe(true);
-    expect(devFlow.extraPermissions).toEqual(['downloads']);
-    expect(devFlow.flowMatchPatterns).toEqual([
-      'https://flow.google.com/*',
-      'https://labs.google/fx/*',
-    ]);
-    expect(devFlow.hostPermissions).toContain('https://flow.google.com/*');
-    expect(devFlow.hostPermissions).toContain('https://labs.google/fx/*');
-    expect(devFlow.hostPermissions).toContain('http://127.0.0.1/*');
-
-    // Verify prompt zero-leak when Flow is disabled vs enabled
-    const cwsPrompt = buildInitialTaskPrompt({
+    // Verify prompt zero-leak when Flow is explicitly disabled (e.g. GCB_STORE_BUILD=1)
+    const strippedPrompt = buildInitialTaskPrompt({
       session: 's-cws',
       request: 'r-1',
       round: 1,
@@ -161,10 +164,15 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       userTask: 'Write unit tests',
       enableFlowTools: false,
     });
-    expect(cwsPrompt).not.toContain('flow_inspect');
-    expect(cwsPrompt).not.toContain('flow_batch_run');
-    expect(cwsPrompt).not.toContain('flow_assemble_video');
+    expect(strippedPrompt).not.toContain('flow_inspect');
+    expect(strippedPrompt).not.toContain('flow_batch_run');
+    expect(strippedPrompt).not.toContain('flow_assemble_video');
+    expect(strippedPrompt).not.toContain('Google Flow');
+    expect(strippedPrompt).not.toContain('FlowStudio');
+    expect(strippedPrompt).not.toContain('flow.google.com');
 
+    // Verify Round-1 prompt stays lean: exposes ONLY the compact capability directory + tool_lookup/get_tool_schema
+    // (does NOT dump all 5 flow_* tool signatures directly into Round 1)
     const flowPrompt = buildInitialTaskPrompt({
       session: 's-flow',
       request: 'r-1',
@@ -174,11 +182,58 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       userTask: '制作《清平乐·村居》动态绘本',
       enableFlowTools: true,
     });
-    expect(flowPrompt).toContain('flow_inspect');
-    expect(flowPrompt).toContain('flow_init_project');
-    expect(flowPrompt).toContain('flow_batch_run');
-    expect(flowPrompt).toContain('flow_get_status');
-    expect(flowPrompt).toContain('flow_assemble_video');
+    expect(flowPrompt).toContain('[按需扩展能力目录（先 tool_lookup 检索，再调用）]');
+    expect(flowPrompt).toContain('google_flow');
+    expect(flowPrompt).toContain('tool_lookup');
+    expect(flowPrompt).toContain('get_tool_schema');
+    expect(flowPrompt).not.toContain('- flow_init_project(');
+    expect(flowPrompt).not.toContain('- flow_batch_run(');
+
+    // Progressive discovery via `tool_lookup` & `get_tool_schema` returns all 5 Flow tools, schemas & strict guardrails in 1ms
+    const catalog = new McpCatalogRegistry();
+    const lookupRes = catalog.executeMetaTool(
+      'tool_lookup',
+      { query: 'flow 视频' },
+      { enableFlowTools: true },
+    );
+    const lookedUpNames = (lookupRes.tools as Array<{ name: string }>).map((t) => t.name);
+    expect(lookedUpNames).toEqual([
+      'flow_inspect',
+      'flow_init_project',
+      'flow_batch_run',
+      'flow_get_status',
+      'flow_assemble_video',
+    ]);
+    const packs = lookupRes.capabilityPacks as Array<{ packId: string; guidelines: string[] }>;
+    expect(packs).toHaveLength(1);
+    expect(packs[0]?.packId).toBe('google_flow');
+    const joinedRules = packs[0]!.guidelines.join('\n');
+    expect(joinedRules).toContain('https://flow.google.com/');
+    expect(joinedRules).toContain('严禁使用本地 Python/PIL/FFmpeg 拼图、做幻灯片或剪片子来替代 Google Flow 生成视频');
+    expect(joinedRules).toContain('本地 ffmpeg/ffprobe 仅用于校验');
+    expect(joinedRules).toContain('严禁使用 run_command 或脚本扫描本机其他磁盘');
+
+    const schemaRes = catalog.executeMetaTool(
+      'get_tool_schema',
+      { names: ['flow_init_project', 'flow_batch_run'] },
+      { enableFlowTools: true },
+    );
+    const schemaNames = (schemaRes.schemas as Array<{ name: string }>).map((s) => s.name);
+    expect(schemaNames).toEqual(['flow_init_project', 'flow_batch_run']);
+    const initSchema = (schemaRes.schemas as Array<{ name: string; inputSchema: Record<string, unknown> }>)[0]!;
+    expect(JSON.stringify(initSchema.inputSchema)).toContain('schema_version');
+    expect(JSON.stringify(initSchema.inputSchema)).toContain('image_prompt');
+
+    // Read-only `ask` mode filters out mutating Flow tools in `tool_lookup`
+    const askLookup = catalog.executeMetaTool(
+      'tool_lookup',
+      { pack: 'google_flow' },
+      { readOnlyOnly: true, enableFlowTools: true },
+    );
+    expect((askLookup.tools as Array<{ name: string }>).map((t) => t.name)).toEqual([
+      'flow_inspect',
+      'flow_get_status',
+    ]);
   });
 
   it('Phase 1.2: enforces zero innerHTML usage across all new Flow extension UI and content-script modules', () => {
@@ -1644,5 +1699,120 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     const captchaForwardMatches = flowContentSrc.match(/captchaDetected:\s*snap\.captchaDetected/g);
     expect(captchaForwardMatches?.length).toBeGreaterThanOrEqual(2);
     expect(flowContentSrc).toContain('captchaDetail: snap.captchaDetail');
+  });
+
+  it('ProseMirror paste + async generateButton enable wait recovers from disabled button and reports diagnostics on timeout', async () => {
+    const flowUrl =
+      'https://flow.google.com/project/9115c772-32f4-47f3-9bca-bbb66523924a/chat/d4c40ea9-7afb-4a57-a4d7-102f56f09b7d';
+
+    // 1. Live ProseMirror handles ClipboardEvent('paste') and enables generate button asynchronously
+    document.body.innerHTML = `
+      <main>
+        <div role="textbox" contenteditable="true" class="ProseMirror"><p><br class="ProseMirror-trailingBreak"></p></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button" disabled>Go</button>
+      </main>
+    `;
+    const pm = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    pm.addEventListener('paste', (e) => {
+      const text = (e as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      e.preventDefault();
+      pm.innerHTML = '';
+      const p = document.createElement('p');
+      p.textContent = text;
+      pm.appendChild(p);
+      setTimeout(() => {
+        genBtn.disabled = false;
+      }, 45);
+    });
+
+    const events: FlowExtensionEvent[] = [];
+    const okRes = await executeFlowShotInPage(
+      document,
+      flowUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-pm-async-enable',
+        projectId: 'yong-e-v0317-fresh',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Snow-white goose gliding across misty pond',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        targetRelPaths: ['yong-e-v0317-fresh/01_candidates/01_v1.png'],
+      },
+      {
+        onEvent: (ev) => events.push(ev),
+        pollIntervalMs: 15,
+        generateReadyTimeoutMs: 500,
+      },
+    );
+    expect(okRes.status).toBe('dry_run_ok');
+    expect(pm.textContent).toContain('Snow-white goose gliding across misty pond');
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'flow.shot_submitted', dryRun: true }),
+    );
+
+    // 2. Fallback `<p>` write when paste is ignored still populates ProseMirror and enables via input event
+    document.body.innerHTML = `
+      <main>
+        <div role="textbox" contenteditable="true" class="ProseMirror"><p><br class="ProseMirror-trailingBreak"></p></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button" aria-disabled="true">Go</button>
+      </main>
+    `;
+    const pm2 = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn2 = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    pm2.addEventListener('input', () => {
+      if ((pm2.textContent ?? '').trim().length > 0) {
+        genBtn2.setAttribute('aria-disabled', 'false');
+      }
+    });
+    const writeOut = writeFlowPromptWithMethod(document, 'Line one\nLine two');
+    expect(writeOut.method).toBe('fallback-dom');
+    expect(pm2.querySelectorAll('p').length).toBe(2);
+    expect(genBtn2.getAttribute('aria-disabled')).toBe('false');
+
+    // 3. Permanently disabled button emits SELECTOR_BROKEN with diagnostic context
+    document.body.innerHTML = `
+      <main>
+        <div role="textbox" contenteditable="true" class="ProseMirror"><p><br></p></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button" disabled>Go</button>
+      </main>
+    `;
+    const failEvents: FlowExtensionEvent[] = [];
+    const failRes = await executeFlowShotInPage(
+      document,
+      flowUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-pm-still-disabled',
+        projectId: 'yong-e-v0317-fresh',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Still disabled test prompt',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        targetRelPaths: ['yong-e-v0317-fresh/01_candidates/01_v1.png'],
+      },
+      {
+        onEvent: (ev) => failEvents.push(ev),
+        pollIntervalMs: 15,
+        generateReadyTimeoutMs: 120,
+      },
+    );
+    expect(failRes.status).toBe('paused_needs_human');
+    expect(failEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'flow.paused_needs_human',
+        reason: 'SELECTOR_BROKEN',
+        detail: expect.stringMatching(/writeMethod=.*btnFound=true.*disabled=true.*promptLen=/),
+      }),
+    );
   });
 });

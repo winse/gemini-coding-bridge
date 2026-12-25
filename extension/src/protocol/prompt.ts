@@ -1,5 +1,9 @@
 import { COMPILE_ENABLE_FLOW, COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import { getActiveRoundOneBootstrapOptions } from './bootstrap-config';
+import {
+  buildDeferredCapabilitiesPromptSection,
+  getActiveBuiltinCapabilityPacks,
+} from './capability-packs';
 import { buildProgressiveMcpPromptSection, McpToolDescriptor } from '../mcp/catalog';
 import type { WorkspaceBootstrapSnapshot } from '../native/client';
 import { BuiltinToolName, PROTOCOL_VERSION, SubagentRoleName, ToolName } from './schemas';
@@ -73,8 +77,10 @@ export const TOOL_SIGNATURES = ({
   wait_subagents: '- wait_subagents({ids?, timeoutMs?}) -> 等待后台子代理返回结构化结果',
   followup_subagent: '- followup_subagent({id, prompt, wait?}) -> 复用已有子代理会话继续推进',
   stop_subagent: '- stop_subagent({id}) -> 终止不再需要的子代理并释放槽位',
-  tool_lookup: '- tool_lookup({query?, server?}) -> 按关键词检索本地已挂载 MCP 工具',
-  get_tool_schema: '- get_tool_schema({names:[...]}) -> 获取指定 local_mcp__* 工具的输入 JSON Schema',
+  tool_lookup:
+    '- tool_lookup({query?, pack?, server?}) -> 按关键词检索内置扩展能力包及本地已挂载 MCP 工具目录、签名与规范（1ms 内存返回）',
+  get_tool_schema:
+    '- get_tool_schema({names:[...]}) -> 获取指定内置扩展工具或 local_mcp__* 工具的完整输入 JSON Schema 与规范',
   lesson_search:
     '- lesson_search({query?, id?, command?, tags?, limit?}) -> 检索全局跨项目经验库 (~/.gcb/lessons) 中的症状指纹、根因与已验证解法',
   lesson_record:
@@ -90,7 +96,7 @@ export const TOOL_SIGNATURES = ({
   flow_get_status:
     '- flow_get_status({projectDir?|projectId?, folder?}) -> 离线读取并核对 jobs.json 与磁盘候选图/审片图/视频片段进度及暂停诊断',
         flow_assemble_video:
-          '- flow_assemble_video({projectDir?|projectId?, outputFilename?, ttsVoice?, bgmDuckDb?, crossfadeSec?, dryRun?}) -> 调用本地后制管线合成亲子原声/童声 TTS、环境音闪避与双层带声调拼音 .ass 字幕成片',
+          '- flow_assemble_video({projectDir?|projectId?, outputFilename?, ttsVoice?, bgmDuckDb?, crossfadeSec?, dryRun?}) -> 可选后期工具：仅在 Flow 视频已生成且明确需拼接/配音/拼音字幕时调用',
       }
     : {}),
 }) as Record<BuiltinToolName, string>;
@@ -203,6 +209,8 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
   const isReadOnlyMode = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
   const enableSub = ctx.enableSubagents !== false;
   const enableFlow = COMPILE_INCLUDE_FLOW_CODE && (ctx.enableFlowTools ?? COMPILE_ENABLE_FLOW);
+  const deferredPacks = getActiveBuiltinCapabilityPacks({ enableFlowTools: enableFlow });
+  const includeLookupMetaTools = deferredPacks.length > 0;
   const builtinToolNames: BuiltinToolName[] = isReadOnlyMode
     ? [
         'project_info',
@@ -210,6 +218,9 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
         'search',
         'read_files',
         'lesson_search',
+        ...(includeLookupMetaTools
+          ? (['tool_lookup', 'get_tool_schema'] as BuiltinToolName[])
+          : []),
         ...(enableSub
           ? ([
               'spawn_subagents',
@@ -218,7 +229,6 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
               'stop_subagent',
             ] as BuiltinToolName[])
           : []),
-        ...(COMPILE_INCLUDE_FLOW_CODE && enableFlow ? (['flow_inspect', 'flow_get_status'] as BuiltinToolName[]) : []),
       ]
     : [
         'project_info',
@@ -233,6 +243,9 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
         'stop_job',
         'lesson_search',
         'lesson_record',
+        ...(includeLookupMetaTools
+          ? (['tool_lookup', 'get_tool_schema'] as BuiltinToolName[])
+          : []),
         ...(enableSub
           ? ([
               'spawn_subagents',
@@ -241,18 +254,12 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
               'stop_subagent',
             ] as BuiltinToolName[])
           : []),
-        ...(COMPILE_INCLUDE_FLOW_CODE && enableFlow
-          ? ([
-              'flow_inspect',
-              'flow_init_project',
-              'flow_batch_run',
-              'flow_get_status',
-              'flow_assemble_video',
-            ] as BuiltinToolName[])
-          : []),
       ];
 
   const toolLines = builtinToolNames.map((name) => getToolSignature(name, ctx.os));
+  const deferredCapabilityLines = buildDeferredCapabilitiesPromptSection(deferredPacks, {
+    readOnlyOnly: isReadOnlyMode,
+  });
 
   const mcpLines = effectiveBootstrapOpts.includeMcpTools === false ? [] : buildProgressiveMcpPromptSection(ctx.mcpTools ?? [], {
     readOnlyOnly: ctx.readOnlyMcpOnly ?? isReadOnlyMode,
@@ -310,6 +317,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     ...formatWorkspaceBootstrapSection(ctx.bootstrap, effectiveBootstrapOpts),
     '[内置本地工具签名]',
     ...toolLines,
+    ...deferredCapabilityLines,
     ...mcpLines,
     '[输出协议（每轮必带）]',
     '- 每一轮最终可见回复末尾必须且仅输出 1 个完整闭合的 ```gcb JSON 代码块，按当前状态三选一：继续调用工具用 type="calls"，任务全部完成用 type="done"，需要用户决策/补充信息用 type="ask"。',

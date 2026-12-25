@@ -329,10 +329,8 @@ export function mountWorkbenchApp(
     initialInPageBucket === 'split'
       ? (persistedUi.splitShowLeft ?? persistedUi.showLeft ?? true)
       : (persistedUi.showLeft ?? true);
-  let showRight =
-    initialInPageBucket === 'split'
-      ? (persistedUi.splitShowRight ?? persistedUi.showRight ?? false)
-      : (persistedUi.showRight ?? false);
+  // Right inspector always starts collapsed by default on mount.
+  let showRight = false;
   let leftOverlayOpen = false;
   let wasLeftOverlayActive = false;
   let leftOverlayEnterTimer: ReturnType<typeof setTimeout> | null = null;
@@ -947,15 +945,14 @@ export function mountWorkbenchApp(
     const saveVis = opts.saveVisibility;
     if (saveVis !== false) {
       const saveLeft = saveVis === undefined || saveVis === true || saveVis === 'left';
-      const saveRight = saveVis === undefined || saveVis === true || saveVis === 'right';
       if (bucket === 'split') {
         if (saveLeft) next.splitShowLeft = showLeft;
-        if (saveRight) next.splitShowRight = showRight;
       } else {
         if (saveLeft) next.showLeft = showLeft;
-        if (saveRight) next.showRight = showRight;
       }
     }
+    delete next.showRight;
+    delete next.splitShowRight;
     persistedUi = next;
     saveWorkbenchUiState(next);
   }
@@ -1001,7 +998,7 @@ export function mountWorkbenchApp(
     if (opts.showInspector) {
       showRight = true;
     }
-    persistUiState({ saveVisibility: opts.showInspector ? 'right' : false });
+    persistUiState({ saveVisibility: false });
   }
 
 
@@ -2522,15 +2519,12 @@ export function mountWorkbenchApp(
         hideTip();
         const eff = computeEffectivePaneWidths();
         if (!eff.canDockRight) {
-          showRight = true;
-          persistUiState({ saveVisibility: 'right' });
           showToast(
             `当前宽度不足，至少需要 ${MIN_CENTER_PANE_WIDTH_PX + MIN_RIGHT_PANE_WIDTH_PX}px 才能展开右侧面板`,
           );
           return;
         }
         showRight = !showRight;
-        persistUiState({ saveVisibility: 'right' });
         render();
       });
       return btn;
@@ -2943,17 +2937,15 @@ export function mountWorkbenchApp(
       });
       splitBtn.addEventListener('click', () => {
         const nextMode: 'full' | 'split' = inPageMode === 'split' ? 'full' : 'split';
-        // Save current layout's visibility before switching buckets
-        persistUiState({ saveVisibility: true });
+        // Save current layout's left-pane visibility before switching buckets
+        persistUiState({ saveVisibility: 'left' });
         if (nextMode === 'split') {
-          const hasSavedSplit =
-            typeof persistedUi.splitShowLeft === 'boolean' ||
-            typeof persistedUi.splitShowRight === 'boolean';
+          const hasSavedSplit = typeof persistedUi.splitShowLeft === 'boolean';
           showLeft = hasSavedSplit ? (persistedUi.splitShowLeft ?? false) : false;
-          showRight = hasSavedSplit ? (persistedUi.splitShowRight ?? false) : false;
+          showRight = false;
         } else {
           showLeft = persistedUi.showLeft ?? true;
-          showRight = persistedUi.showRight ?? true;
+          showRight = false;
         }
         persistedUi = { ...persistedUi, lastInPageMode: nextMode };
         saveWorkbenchUiState(persistedUi);
@@ -4046,11 +4038,8 @@ export function mountWorkbenchApp(
     if (bucket === 'split') {
       if (typeof persistedUi.splitShowLeft === 'boolean') showLeft = persistedUi.splitShowLeft;
       else if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
-      if (typeof persistedUi.splitShowRight === 'boolean') showRight = persistedUi.splitShowRight;
-      else if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
     } else {
       if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
-      if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
     }
     if (persistedUi.rightTab) rightTab = persistedUi.rightTab;
     if (persistedUi.diffViewMode) diffViewMode = persistedUi.diffViewMode;
@@ -4104,16 +4093,13 @@ export function mountWorkbenchApp(
       syncOptimisticModeOnStateUpdate(popoversStore, next.preferences.mode);
       if (isEmbedded && next.inPageWorkbenchMode && next.inPageWorkbenchMode !== prevInPageMode) {
         if (next.inPageWorkbenchMode === 'split') {
-          const hasSavedSplit =
-            typeof persistedUi.splitShowLeft === 'boolean' ||
-            typeof persistedUi.splitShowRight === 'boolean';
+          const hasSavedSplit = typeof persistedUi.splitShowLeft === 'boolean';
           if (hasSavedSplit) {
             showLeft = persistedUi.splitShowLeft ?? showLeft;
-            showRight = persistedUi.splitShowRight ?? showRight;
           } else if (window.innerWidth < 1080) {
             showLeft = false;
-            showRight = false;
           }
+          showRight = false;
           if (persistedUi.lastInPageMode !== 'split') {
             persistedUi = { ...persistedUi, lastInPageMode: 'split' };
             saveWorkbenchUiState(persistedUi);
@@ -4121,7 +4107,6 @@ export function mountWorkbenchApp(
         } else if (next.inPageWorkbenchMode === 'full') {
           if (!diffFullscreenTempExpandedFromSplit) {
             if (typeof persistedUi.showLeft === 'boolean') showLeft = persistedUi.showLeft;
-            if (typeof persistedUi.showRight === 'boolean') showRight = persistedUi.showRight;
             if (persistedUi.lastInPageMode !== 'full') {
               persistedUi = { ...persistedUi, lastInPageMode: 'full' };
               saveWorkbenchUiState(persistedUi);

@@ -834,8 +834,8 @@ export function formatActivityGroupSummary(items: readonly ToolCallCardItem[]): 
     else if (single.toolName === 'stop_job') verb = '已停止进程';
     else if (single.toolName === 'lesson_search') verb = '已检索经验库';
     else if (single.toolName === 'lesson_record') verb = '已记录经验';
-    else if (single.toolName === 'tool_lookup') verb = '已检索 MCP 目录';
-    else if (single.toolName === 'get_tool_schema') verb = '已读取 MCP Schema';
+    else if (single.toolName === 'tool_lookup') verb = '已检索工具目录';
+    else if (single.toolName === 'get_tool_schema') verb = '已读取工具 Schema';
     else if (cmdCount === 1) verb = '已执行命令';
     else if (editCount === 1) verb = '已修改文件';
     else if (readCount === 1) verb = '已读取';
@@ -918,12 +918,13 @@ export function formatActivityItemPreview(item: ToolCallCardItem): string {
     .slice(folderPrefix.length)
     .replace(/^正在/, '')
     .replace(
-      /^(?:(?:执行本地命令|执行命令|后台启动命令|启动后台作业|写入修改|写入文件|列出目录|搜索代码|检索本地 MCP 工具目录|检索全局经验库|记录全局经验库|执行本地工具)[：:]\s*|读取[：:]\s*|读取文件[：:\s]+|读取\s+|读取(?=项目)|等待后台命令完成\s*)/,
+      /^(?:(?:执行本地命令|执行命令|后台启动命令|启动后台作业|写入修改|写入文件|列出目录|搜索代码|检索本地 MCP 工具目录|检索扩展工具目录|检索全局经验库|记录全局经验库|执行本地工具)[：:]\s*|读取[：:]\s*|读取文件[：:\s]+|读取\s+|读取(?=项目)|等待后台命令完成\s*)/,
       '',
     )
     .trim();
   if (
-    (item.toolName === 'get_tool_schema' && body === '拉取本地 MCP 工具参数 Schema') ||
+    (item.toolName === 'get_tool_schema' &&
+      (body === '拉取本地 MCP 工具参数 Schema' || body === '拉取扩展工具参数 Schema')) ||
     (item.toolName === 'stop_job' && body === '停止运行中的本地进程')
   ) {
     return folderPrefix.trim();

@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,6 +64,7 @@ pub struct BoundSession {
 struct HostInner {
     data_dir: PathBuf,
     lessons_dir_override: Option<PathBuf>,
+    flow_downloads_dir_override: RwLock<Option<PathBuf>>,
     workspaces: RwLock<WorkspaceRegistry>,
     policy: Mutex<PolicyEngine>,
     journal: Mutex<OperationJournal>,
@@ -107,6 +108,7 @@ impl HostServer {
             inner: Arc::new(HostInner {
                 data_dir,
                 lessons_dir_override,
+                flow_downloads_dir_override: RwLock::new(None),
                 workspaces: RwLock::new(workspaces),
                 policy: Mutex::new(PolicyEngine::new()),
                 journal: Mutex::new(journal),
@@ -343,10 +345,31 @@ impl HostServer {
                 let ev = params.get("event").unwrap_or(params);
                 self.inner.flow.orchestrator.handle_extension_event(ev)
             }
-            "flow.inspect" => self.inner.flow.execute_flow_inspect(params).await,
+            "flow.inspect" => {
+                let studio_root = self
+                    .resolve_flow_rpc_workspace_root(params)
+                    .ok()
+                    .map(|r| crate::flow::resolve_flow_studio_root(&r));
+                let dl_override = self.effective_flow_downloads_dir();
+                self.inner
+                    .flow
+                    .execute_flow_inspect_with_context(
+                        params,
+                        studio_root.as_deref(),
+                        dl_override.as_deref(),
+                        Some(&self.inner.data_dir),
+                    )
+                    .await
+            }
             "flow.init_project" => {
                 let root = self.resolve_flow_rpc_workspace_root(params)?;
-                self.inner.flow.execute_flow_init_project(&root, params)
+                let dl_override = self.effective_flow_downloads_dir();
+                self.inner.flow.execute_flow_init_project_with_context(
+                    &root,
+                    params,
+                    dl_override.as_deref(),
+                    Some(&self.inner.data_dir),
+                )
             }
             "flow.batch_run" => {
                 let root = self.resolve_flow_rpc_workspace_root(params)?;
@@ -1203,11 +1226,28 @@ impl HostServer {
                     }
                 }
             }
-            ToolCategory::FlowRead => match tool_name {
-                "flow_inspect" => self.inner.flow.execute_flow_inspect(&args).await,
-                "flow_get_status" => self.inner.flow.execute_flow_get_status(&root, &args),
-                _ => Err(HostError::tool_not_found(format!("Unknown Flow tool '{tool_name}'"))),
-            },
+            ToolCategory::FlowRead => {
+                let eff_root = self.resolve_flow_tool_root_for_active(&root, &args, tool_name);
+                match tool_name {
+                    "flow_inspect" => {
+                        let studio_root = crate::flow::resolve_flow_studio_root(&eff_root);
+                        let dl_override = self.effective_flow_downloads_dir();
+                        self.inner
+                            .flow
+                            .execute_flow_inspect_with_context(
+                                &args,
+                                Some(&studio_root),
+                                dl_override.as_deref(),
+                                Some(&self.inner.data_dir),
+                            )
+                            .await
+                    }
+                    "flow_get_status" => self.inner.flow.execute_flow_get_status(&eff_root, &args),
+                    _ => Err(HostError::tool_not_found(format!(
+                        "Unknown Flow tool '{tool_name}'"
+                    ))),
+                }
+            }
             ToolCategory::FlowMutate => {
                 self.inner.policy.lock().unwrap().authorize_tool_call(
                     mode,
@@ -1233,11 +1273,26 @@ impl HostServer {
                     }
                     j.record_started(operation_id)?;
                 }
+                let eff_root = self.resolve_flow_tool_root_for_active(&root, &args, tool_name);
+                let dl_override = self.effective_flow_downloads_dir();
                 let flow_outcome = match tool_name {
-                    "flow_init_project" => self.inner.flow.execute_flow_init_project(&root, &args),
-                    "flow_batch_run" => self.inner.flow.execute_flow_batch_run(&root, &args).await,
+                    "flow_init_project" => self.inner.flow.execute_flow_init_project_with_context(
+                        &eff_root,
+                        &args,
+                        dl_override.as_deref(),
+                        Some(&self.inner.data_dir),
+                    ),
+                    "flow_batch_run" => {
+                        self.inner
+                            .flow
+                            .execute_flow_batch_run(&eff_root, &args)
+                            .await
+                    }
                     "flow_assemble_video" => {
-                        self.inner.flow.execute_flow_assemble_video(&root, &args).await
+                        self.inner
+                            .flow
+                            .execute_flow_assemble_video(&eff_root, &args)
+                            .await
                     }
                     _ => Err(HostError::tool_not_found(format!(
                         "Unknown Flow tool '{tool_name}'"
@@ -1821,6 +1876,37 @@ impl HostServer {
         None
     }
 
+    /// Overrides the `Downloads/FlowStudio` path inspected for dedicated Flow workspace routing (tests).
+    pub fn set_flow_downloads_dir_override(&self, dir: Option<PathBuf>) {
+        *self.inner.flow_downloads_dir_override.write().unwrap() = dir;
+    }
+
+    fn effective_flow_downloads_dir(&self) -> Option<PathBuf> {
+        self.inner
+            .flow_downloads_dir_override
+            .read()
+            .unwrap()
+            .clone()
+    }
+
+    fn resolve_flow_tool_root_for_active(
+        &self,
+        active_root: &Path,
+        args: &Value,
+        tool_name: &str,
+    ) -> PathBuf {
+        self.sync_workspaces_from_disk();
+        let ws_guard = self.inner.workspaces.read().unwrap();
+        let dl_override = self.effective_flow_downloads_dir();
+        crate::flow::resolve_preferred_flow_workspace_root(
+            active_root,
+            &ws_guard,
+            args,
+            tool_name,
+            dl_override.as_deref(),
+        )
+    }
+
     fn resolve_flow_rpc_workspace_root(&self, params: &Value) -> HostResult<PathBuf> {
         self.sync_workspaces_from_disk();
         let ws_guard = self.inner.workspaces.read().unwrap();
@@ -1844,6 +1930,12 @@ impl HostServer {
             return Err(HostError::permission_denied(format!(
                 "Workspace '{ws_id}' is not authorized in GCB"
             )));
+        }
+        let dl_override = self.effective_flow_downloads_dir();
+        if let Some((_, linked_root, _)) =
+            crate::flow::find_authorized_linked_flow_workspace(&ws_guard, dl_override.as_deref())
+        {
+            return Ok(linked_root);
         }
         let active = ws_guard.list_active();
         if active.len() == 1 {

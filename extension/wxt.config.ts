@@ -10,10 +10,9 @@ import {
 // Set `GCB_STORE_BUILD=1` (or `GCB_OMIT_MANIFEST_KEY=1`) when packaging for Chrome Web Store upload,
 // or `GCB_EXTENSION_PUBLIC_KEY=<base64>` to override with a custom key.
 // Never uses wildcard allowed_origins in Native Host manifest (SPEC 4.2).
-// Adheres strictly to minimal MV3 host_permissions: ONLY the platforms enabled in the
-// chosen compile-time flavor (`google` = Gemini + AI Studio, `google-flow` = Gemini + AI Studio + Flow,
-// `chatgpt` = ChatGPT Web, `all` = Gemini + AI Studio + ChatGPT Web) are compiled and requested in manifest.json.
-// Official `google` / CWS builds NEVER enable `__GCB_ENABLE_FLOW__`, `downloads`, or Flow content scripts.
+// Unified single Chrome extension build: `google` (default) includes Gemini + AI Studio + Google Flow
+// in ONE package (`extension/.output/chrome-mv3`), with extended capabilities discovered progressively via `tool_lookup`.
+// Set `GCB_STORE_BUILD=1` or `GCB_ENABLE_FLOW=0` only when explicitly producing a stripped store-only bundle.
 const buildFlavor = parseBuildPlatformFlavor(
   process.env.GCB_PLATFORMS ?? process.env.GCB_FLAVOR,
   'google',

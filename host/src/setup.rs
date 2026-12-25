@@ -2124,7 +2124,7 @@ pub struct FlowStudioLinkReport {
     pub note: String,
 }
 
-fn resolve_user_downloads_dir(home_override: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_user_downloads_dir(home_override: Option<&Path>) -> PathBuf {
     if let Some(h) = home_override {
         return h.join("Downloads");
     }
@@ -2142,6 +2142,11 @@ fn resolve_user_downloads_dir(home_override: Option<&Path>) -> PathBuf {
         }
     }
     std::env::temp_dir().join("Downloads")
+}
+
+/// Returns the Chrome default `Downloads/FlowStudio` path used by `FlowDownloadRouter`.
+pub fn resolve_downloads_flow_dir(home_override: Option<&Path>) -> PathBuf {
+    resolve_user_downloads_dir(home_override).join("FlowStudio")
 }
 
 fn is_symlink_or_junction(path: &Path) -> bool {

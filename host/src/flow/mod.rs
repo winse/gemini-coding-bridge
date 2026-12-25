@@ -5,7 +5,9 @@ pub mod orchestrator;
 pub mod post_prod;
 
 use crate::error::{HostError, HostResult};
+use crate::setup::{inspect_flow_studio_link, resolve_downloads_flow_dir, same_filesystem_path};
 use crate::transport::OutboundNativeFrame;
+use crate::workspace::WorkspaceRegistry;
 use asset_server::FlowAssetServer;
 use drive_watcher::FlowDriveWatcher;
 use manifest::{
@@ -78,6 +80,49 @@ impl FlowSubsystem {
         self.orchestrator
             .inspect(ensure_tab_open, auto_disable_agent)
             .await
+    }
+
+    /// Tool 1 (`flow_inspect`) enriched with `Downloads/FlowStudio` zero-copy link diagnostics.
+    pub async fn execute_flow_inspect_with_context(
+        &self,
+        args: &Value,
+        target_studio_root: Option<&Path>,
+        downloads_flow_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> HostResult<Value> {
+        let mut val = self.execute_flow_inspect(args).await?;
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(studio) = target_studio_root {
+                obj.insert(
+                    "resolvedFlowStudioRoot".to_string(),
+                    json!(studio.to_string_lossy()),
+                );
+            }
+            obj.insert(
+                "flowStudioLink".to_string(),
+                build_flow_studio_link_diagnostic(target_studio_root, downloads_flow_dir, data_dir),
+            );
+        }
+        Ok(val)
+    }
+
+    /// Tool 2 (`flow_init_project`) enriched with `Downloads/FlowStudio` alignment diagnostics.
+    pub fn execute_flow_init_project_with_context(
+        &self,
+        workspace_root: &Path,
+        args: &Value,
+        downloads_flow_dir: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> HostResult<Value> {
+        let mut val = self.execute_flow_init_project(workspace_root, args)?;
+        let studio_root = resolve_flow_studio_root(workspace_root);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "flowStudioLink".to_string(),
+                build_flow_studio_link_diagnostic(Some(&studio_root), downloads_flow_dir, data_dir),
+            );
+        }
+        Ok(val)
     }
 
     /// Tool 2: `flow_init_project` (pure offline Rust file setup, zero credits, zero browser popup)
@@ -295,6 +340,156 @@ pub fn resolve_flow_studio_root(workspace_root: &Path) -> PathBuf {
         return workspace_root.to_path_buf();
     }
     nested
+}
+
+/// Builds a concise diagnostic JSON describing whether `Downloads/FlowStudio` is linked and
+/// aligned with the resolved `FlowStudio` directory so Chrome downloads land where `gcb-host` reads.
+pub fn build_flow_studio_link_diagnostic(
+    target_studio_root: Option<&Path>,
+    downloads_flow_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Value {
+    let report = inspect_flow_studio_link(downloads_flow_dir, target_studio_root, None, data_dir);
+    let aligned = target_studio_root
+        .map(|_| report.points_to_drive_target)
+        .unwrap_or(report.ok);
+    let recommended_command = target_studio_root
+        .map(|p| format!(r#"gcb-setup init-flow-studio --drive-dir "{}""#, p.display()))
+        .unwrap_or_else(|| report.recommended_command.clone());
+    let note = if aligned {
+        "Downloads/FlowStudio is linked and aligned with the target FlowStudio directory for zero-copy media delivery."
+            .to_string()
+    } else if let Some(target) = target_studio_root {
+        if !report.exists {
+            format!(
+                "Downloads/FlowStudio ('{}') is not linked yet; Chrome Flow downloads will not land in '{}'. Run `{}`.",
+                report.downloads_flow_path,
+                target.display(),
+                recommended_command
+            )
+        } else {
+            format!(
+                "Downloads/FlowStudio ('{}') points to a different directory than '{}'. Run `{}` or use the linked FlowStudio workspace.",
+                report.downloads_flow_path,
+                target.display(),
+                recommended_command
+            )
+        }
+    } else {
+        report.note.clone()
+    };
+
+    json!({
+        "ok": report.ok && aligned,
+        "aligned": aligned,
+        "downloadsFlowPath": report.downloads_flow_path,
+        "targetFlowStudioRoot": target_studio_root.map(|p| p.to_string_lossy().into_owned()),
+        "exists": report.exists,
+        "isLinkOrJunction": report.is_link_or_junction,
+        "authorizedInGcb": report.authorized_in_gcb,
+        "recommendedCommand": recommended_command,
+        "note": note,
+    })
+}
+
+/// Finds an already-authorized workspace in `WorkspaceRegistry` whose root (or nested `FlowStudio/`)
+/// points to the same filesystem directory as `Downloads/FlowStudio`.
+/// Strictly honors workspace authorization: never returns an unauthorized path.
+pub fn find_authorized_linked_flow_workspace(
+    registry: &WorkspaceRegistry,
+    downloads_flow_dir: Option<&Path>,
+) -> Option<(String, PathBuf, String)> {
+    let dl_flow = downloads_flow_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_downloads_flow_dir(None));
+    if std::fs::metadata(&dl_flow).is_err() {
+        return None;
+    }
+
+    let mut nested_match: Option<(String, PathBuf, String)> = None;
+    for summary in registry.list_active() {
+        let Ok(rec) = registry.get_authorized(&summary.workspace_id) else {
+            continue;
+        };
+        if same_filesystem_path(&rec.root_path, &dl_flow) {
+            return Some((
+                rec.workspace_id.clone(),
+                rec.root_path.clone(),
+                rec.name.clone(),
+            ));
+        }
+        if nested_match.is_none() {
+            let nested = rec.root_path.join("FlowStudio");
+            if nested.is_dir() && same_filesystem_path(&nested, &dl_flow) {
+                nested_match = Some((
+                    rec.workspace_id.clone(),
+                    rec.root_path.clone(),
+                    rec.name.clone(),
+                ));
+            }
+        }
+    }
+    nested_match
+}
+
+fn has_explicit_workspace_selector(args: &Value) -> bool {
+    for key in ["folder", "workspace", "workspaceId", "workspace_dir", "dir", "cwd"] {
+        if args
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves the effective authorized workspace root for Flow tools:
+/// - If the caller explicitly selected a workspace/folder, or the active workspace already aligns
+///   with `Downloads/FlowStudio`, uses `active_root` directly.
+/// - Otherwise, if a dedicated `Downloads/FlowStudio` workspace is linked AND authorized in GCB,
+///   automatically routes Flow tools there so code repositories are never polluted and Chrome
+///   downloads land in the exact directory `gcb-host` reads.
+pub fn resolve_preferred_flow_workspace_root(
+    active_root: &Path,
+    registry: &WorkspaceRegistry,
+    args: &Value,
+    tool_name: &str,
+    downloads_flow_dir: Option<&Path>,
+) -> PathBuf {
+    if has_explicit_workspace_selector(args) {
+        return active_root.to_path_buf();
+    }
+    let dl_flow = downloads_flow_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_downloads_flow_dir(None));
+    let active_studio = resolve_flow_studio_root(active_root);
+    if std::fs::metadata(&dl_flow).is_ok() && same_filesystem_path(&active_studio, &dl_flow) {
+        return active_root.to_path_buf();
+    }
+
+    let Some((_, linked_root, _)) =
+        find_authorized_linked_flow_workspace(registry, downloads_flow_dir)
+    else {
+        return active_root.to_path_buf();
+    };
+
+    if matches!(tool_name, "flow_init_project" | "flow_inspect") {
+        return linked_root;
+    }
+
+    // For read/batch/assemble calls targeting an existing project, prefer the dedicated linked
+    // FlowStudio workspace if the project exists there (or if it doesn't exist under `active_root`),
+    // while preserving access to an already-created project under `active_root/FlowStudio`.
+    if resolve_target_project_dir(&linked_root, args).is_ok() {
+        return linked_root;
+    }
+    if resolve_target_project_dir(active_root, args).is_ok() {
+        return active_root.to_path_buf();
+    }
+    linked_root
 }
 
 /// Resolves a safe Flow project directory inside the authorized `workspace_root`, preventing path traversal.

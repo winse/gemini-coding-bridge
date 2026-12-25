@@ -358,6 +358,7 @@ export const ToolArgsSchemas = ({
     .object({
       query: z.string().max(128).optional(),
       server: z.string().max(64).optional(),
+      pack: z.string().max(64).optional(),
     })
     .strict(),
   get_tool_schema: z

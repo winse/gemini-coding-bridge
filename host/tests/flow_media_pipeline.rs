@@ -950,3 +950,103 @@ async fn security_and_state_machine_hardening_boundaries() {
     ext_mock.abort();
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn dedicated_flow_studio_auto_routing_and_link_diagnostics() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("gcb_data");
+    let fake_home = tmp.path().join("home");
+    let code_repo = tmp.path().join("CodeRepo");
+    let dedicated_flow = tmp.path().join("DedicatedFlowStudio");
+    fs::create_dir_all(&code_repo).unwrap();
+
+    // 1. Authorize an unrelated code repo first, and link + authorize a dedicated FlowStudio directory.
+    let _ = run_authorize_dir(&data_dir, &code_repo, true).unwrap();
+    let link_report = setup_flow_studio_link(
+        None,
+        &dedicated_flow,
+        Some(&fake_home),
+        Some(&data_dir),
+        false,
+    )
+    .unwrap();
+    assert!(link_report.ok);
+    let dl_flow = fake_home.join("Downloads").join("FlowStudio");
+
+    let host = HostServer::new(data_dir.clone()).unwrap();
+    host.set_flow_downloads_dir_override(Some(dl_flow.clone()));
+
+    // 2. Calling `flow_init_project` with NO `folder` (even with 2 authorized workspaces and `CodeRepo` as CWD)
+    //    MUST auto-route into the authorized `Downloads/FlowStudio` target (`dedicated_flow`) and keep `code_repo` clean!
+    let init_res = host
+        .execute_loopback_mcp_tool(
+            None,
+            "flow_init_project",
+            &json!({
+                "project_dir_name": "02_yong_e",
+                "manifest": sample_qingpingle_manifest_json()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_res["ok"], true);
+    assert_eq!(init_res["flowStudioLink"]["ok"], true);
+    assert_eq!(init_res["flowStudioLink"]["aligned"], true);
+    assert!(dedicated_flow.join("02_yong_e/manifest.json").is_file());
+    assert!(
+        !code_repo.join("FlowStudio").exists(),
+        "CodeRepo must NOT be polluted when a dedicated FlowStudio workspace is linked & authorized"
+    );
+
+    // 3. Explicit `folder` selector overrides auto-routing and reports `flowStudioLink.aligned = false`
+    let explicit_res = host
+        .execute_loopback_mcp_tool(
+            None,
+            "flow_init_project",
+            &json!({
+                "folder": "CodeRepo",
+                "project_dir_name": "03_explicit_local",
+                "manifest": sample_qingpingle_manifest_json()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_res["ok"], true);
+    assert_eq!(explicit_res["flowStudioLink"]["aligned"], false);
+    assert!(code_repo
+        .join("FlowStudio/03_explicit_local/manifest.json")
+        .is_file());
+
+    // 4. Unauthorized Downloads/FlowStudio target MUST NEVER be routed to (strict authorization boundary)
+    let tmp2 = tempdir().unwrap();
+    let data_dir2 = tmp2.path().join("gcb_data");
+    let fake_home2 = tmp2.path().join("home");
+    let only_ws = tmp2.path().join("OnlyRepo");
+    let unauth_flow = tmp2.path().join("UnauthorizedFlow");
+    fs::create_dir_all(&only_ws).unwrap();
+    let _ = run_authorize_dir(&data_dir2, &only_ws, true).unwrap();
+    let _ = setup_flow_studio_link(None, &unauth_flow, Some(&fake_home2), None, false).unwrap();
+
+    let host2 = HostServer::new(data_dir2).unwrap();
+    host2.set_flow_downloads_dir_override(Some(fake_home2.join("Downloads").join("FlowStudio")));
+    let fallback_res = host2
+        .execute_loopback_mcp_tool(
+            None,
+            "flow_init_project",
+            &json!({
+                "project_dir_name": "04_stay_in_authorized",
+                "manifest": sample_qingpingle_manifest_json()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback_res["ok"], true);
+    assert_eq!(fallback_res["flowStudioLink"]["aligned"], false);
+    assert!(only_ws
+        .join("FlowStudio/04_stay_in_authorized/manifest.json")
+        .is_file());
+    assert!(!unauth_flow.join("04_stay_in_authorized").exists());
+
+    host.shutdown().await;
+    host2.shutdown().await;
+}

@@ -26,7 +26,7 @@ export interface BuildFlavorSpec {
 }
 
 export interface BuildFlavorOptions {
-  /** Optional Flow opt-in flag (honored ONLY on `all` developer flavor; ignored on official `google` / `chatgpt`). */
+  /** Optional Flow override (defaults to `true` for unified `google` / `all` builds; ignored on `chatgpt`). */
   readonly enableFlow?: boolean;
 }
 
@@ -97,6 +97,11 @@ export const FLOW_LOOPBACK_MATCH_PATTERNS: readonly string[] = COMPILE_INCLUDE_F
   ? ['http://127.0.0.1/*']
   : [];
 
+function isFalsyEnvFlag(raw: string | undefined): boolean {
+  const norm = (raw ?? '').trim().toLowerCase();
+  return norm === '0' || norm === 'false' || norm === 'no' || norm === 'off';
+}
+
 function isTruthyEnvFlag(raw: string | undefined): boolean {
   const norm = (raw ?? '').trim().toLowerCase();
   return norm === '1' || norm === 'true' || norm === 'yes' || norm === 'on';
@@ -137,9 +142,9 @@ export function parseBuildPlatformFlavor(
 
 /**
  * Determines whether Google Flow media adapter is enabled for a build.
- * - Official `google` (and any `GCB_STORE_BUILD=1` CWS build) is HARD-LOCKED to `false` (zero permission creep).
- * - `google-flow` local developer flavor always enables Flow (`true`).
- * - `all` developer flavor optionally enables Flow when `GCB_ENABLE_FLOW=1` or `GCB_PLATFORMS=all-flow` / `all+flow`.
+ * - Unified `google` (and `google-flow` alias / `all`) enables Flow by default in ONE single extension package.
+ * - `chatgpt` flavor keeps Flow disabled (`false`).
+ * - Explicit `GCB_STORE_BUILD=1` or `GCB_ENABLE_FLOW=0` disables Flow for stripped store-only builds.
  */
 export function resolveBuildFlowEnabled(
   flavor: BuildPlatformFlavor,
@@ -148,17 +153,13 @@ export function resolveBuildFlowEnabled(
   if (isTruthyEnvFlag(env.GCB_STORE_BUILD)) {
     return false;
   }
-  if (flavor === 'google' || flavor === 'chatgpt') {
+  if (flavor === 'chatgpt') {
     return false;
   }
-  if (flavor === 'google-flow') {
-    return true;
+  if (isFalsyEnvFlag(env.GCB_ENABLE_FLOW)) {
+    return false;
   }
-  const rawFlavor = (env.GCB_PLATFORMS ?? env.GCB_FLAVOR ?? '').trim().toLowerCase();
-  if (rawFlavor === 'all-flow' || rawFlavor === 'all+flow') {
-    return true;
-  }
-  return isTruthyEnvFlag(env.GCB_ENABLE_FLOW);
+  return true;
 }
 
 export function getBuildFlavorSpec(
@@ -184,29 +185,32 @@ export function getBuildFlavorSpec(
         manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.chatgpt,
       };
     case 'google-flow':
+    case 'google':
+    default: {
+      const enableFlow = opts?.enableFlow ?? true;
       return {
-        flavor: 'google-flow',
+        flavor: flavor === 'google-flow' ? 'google-flow' : 'google',
         enableGoogle: true,
         enableChatGpt: false,
-        enableFlow: true,
+        enableFlow,
         platformIds: ['gemini', 'aistudio'],
         defaultPlatform: 'gemini',
-        extensionName: 'Gemini Coding Bridge (Flow)',
-        description:
-          'Local coding & Google Flow media workbench for Gemini Web & Google AI Studio via Rust Native Host',
+        extensionName: 'Gemini Coding Bridge',
+        description: enableFlow
+          ? 'Local coding & Google Flow media workbench for Gemini Web & Google AI Studio via Rust Native Host'
+          : 'Local coding workbench for Gemini Web & Google AI Studio via Rust Native Host',
         matchPatterns: GOOGLE_MATCH_PATTERNS,
-        flowMatchPatterns: FLOW_MATCH_PATTERNS,
-        hostPermissions: [
-          ...GOOGLE_MATCH_PATTERNS,
-          ...FLOW_MATCH_PATTERNS,
-          ...FLOW_LOOPBACK_MATCH_PATTERNS,
-        ],
-        extraPermissions: ['downloads'],
-        fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS['google-flow'],
-        manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS['google-flow'],
+        flowMatchPatterns: enableFlow ? FLOW_MATCH_PATTERNS : [],
+        hostPermissions: enableFlow
+          ? [...GOOGLE_MATCH_PATTERNS, ...FLOW_MATCH_PATTERNS, ...FLOW_LOOPBACK_MATCH_PATTERNS]
+          : GOOGLE_MATCH_PATTERNS,
+        extraPermissions: enableFlow ? ['downloads'] : [],
+        fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.google,
+        manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.google,
       };
+    }
     case 'all': {
-      const enableFlow = Boolean(opts?.enableFlow);
+      const enableFlow = opts?.enableFlow ?? true;
       const baseMatches = [...GOOGLE_MATCH_PATTERNS, ...CHATGPT_MATCH_PATTERNS];
       return {
         flavor: 'all',
@@ -215,11 +219,10 @@ export function getBuildFlavorSpec(
         enableFlow,
         platformIds: ['gemini', 'aistudio', 'chatgpt'],
         defaultPlatform: 'gemini',
-        extensionName: enableFlow
-          ? 'Gemini Coding Bridge (All + Flow)'
-          : 'Gemini Coding Bridge (All)',
-        description:
-          'Local coding workbench for Gemini Web, Google AI Studio & ChatGPT Web via Rust Native Host',
+        extensionName: 'Gemini Coding Bridge (All)',
+        description: enableFlow
+          ? 'Local coding & Google Flow workbench for Gemini Web, Google AI Studio & ChatGPT Web via Rust Native Host'
+          : 'Local coding workbench for Gemini Web, Google AI Studio & ChatGPT Web via Rust Native Host',
         matchPatterns: baseMatches,
         flowMatchPatterns: enableFlow ? FLOW_MATCH_PATTERNS : [],
         hostPermissions: enableFlow
@@ -230,25 +233,6 @@ export function getBuildFlavorSpec(
         manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.all,
       };
     }
-    case 'google':
-    default:
-      return {
-        flavor: 'google',
-        enableGoogle: true,
-        enableChatGpt: false,
-        enableFlow: false,
-        platformIds: ['gemini', 'aistudio'],
-        defaultPlatform: 'gemini',
-        extensionName: 'Gemini Coding Bridge',
-        description:
-          'Local coding workbench for Gemini Web & Google AI Studio via Rust Native Host',
-        matchPatterns: GOOGLE_MATCH_PATTERNS,
-        flowMatchPatterns: [],
-        hostPermissions: GOOGLE_MATCH_PATTERNS,
-        extraPermissions: [],
-        fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.google,
-        manifestPublicKey: BUILTIN_FLAVOR_PUBLIC_KEYS.google,
-      };
   }
 }
 
@@ -298,10 +282,7 @@ export function getActiveBuildFlavorSpec(): BuildFlavorSpec {
   if (COMPILE_ENABLE_CHATGPT && !COMPILE_ENABLE_GOOGLE) {
     return getBuildFlavorSpec('chatgpt');
   }
-  if (COMPILE_ENABLE_FLOW) {
-    return getBuildFlavorSpec('google-flow');
-  }
-  return getBuildFlavorSpec('google');
+  return getBuildFlavorSpec('google', { enableFlow: COMPILE_ENABLE_FLOW });
 }
 
 export function listCompiledMatchPatterns(): string[] {

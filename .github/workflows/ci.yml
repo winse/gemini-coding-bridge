@@ -128,7 +128,13 @@ jobs:
           }
           const checks = {
             google: {
-              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*'],
+              hosts: [
+                'http://127.0.0.1/*',
+                'https://aistudio.google.com/*',
+                'https://flow.google.com/*',
+                'https://gemini.google.com/*',
+                'https://labs.google/fx/*',
+              ],
               expectedId: 'ffhibmpikdoknekccejhjabgkmjmaplm',
             },
             chatgpt: {
@@ -136,7 +142,14 @@ jobs:
               expectedId: 'ajjkajddpkkbfknjndjgilnjgdgodlia',
             },
             all: {
-              hosts: ['https://gemini.google.com/*', 'https://aistudio.google.com/*', 'https://chatgpt.com/*'],
+              hosts: [
+                'http://127.0.0.1/*',
+                'https://aistudio.google.com/*',
+                'https://chatgpt.com/*',
+                'https://flow.google.com/*',
+                'https://gemini.google.com/*',
+                'https://labs.google/fx/*',
+              ],
               expectedId: 'iggckbceopfedelaaghgppeejbdfdolc',
             },
           };

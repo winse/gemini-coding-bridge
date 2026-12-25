@@ -25,3 +25,6 @@ Thumbs.db
 # Standalone plugin cdylib build artifacts
 plugins/*/target/
 plugins/*/Cargo.lock
+
+# Local Google Flow test artifacts
+/FlowStudio/

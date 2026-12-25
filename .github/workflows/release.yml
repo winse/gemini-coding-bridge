@@ -127,7 +127,13 @@ jobs:
             }
             return id;
           }
-          const expectedHosts = ['https://aistudio.google.com/*', 'https://gemini.google.com/*'];
+          const expectedHosts = [
+            'http://127.0.0.1/*',
+            'https://aistudio.google.com/*',
+            'https://flow.google.com/*',
+            'https://gemini.google.com/*',
+            'https://labs.google/fx/*',
+          ];
           const expectedGoogleId = 'ffhibmpikdoknekccejhjabgkmjmaplm';
 
           const googleManifest = JSON.parse(fs.readFileSync('.output/chrome-mv3/manifest.json', 'utf8'));
@@ -310,61 +316,11 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256 checksums & Homebrew Formula
+      - name: Generate SHA256 checksums
         shell: bash
         run: |
           set -euo pipefail
-          VER="${{ needs.prepare.outputs.version }}"
-          TAG="${{ needs.prepare.outputs.tag }}"
           (cd dist && sha256sum * > SHA256SUMS.txt)
-          MAC_TAR="gemini-coding-bridge-host-v${VER}-macos-arm64.tar.gz"
-          LIN_TAR="gemini-coding-bridge-host-v${VER}-linux-x64.tar.gz"
-          MAC_SHA=$(awk -v f="$MAC_TAR" '$2 == f { print $1; exit }' dist/SHA256SUMS.txt)
-          LIN_SHA=$(awk -v f="$LIN_TAR" '$2 == f { print $1; exit }' dist/SHA256SUMS.txt)
-          if [ -n "$MAC_SHA" ] && [ -n "$LIN_SHA" ]; then
-            cat > dist/gcb-host.rb <<EOF
-          class GcbHost < Formula
-            desc "Local Rust Native Messaging Host & gcb-dock MCP gateway for Gemini Coding Bridge"
-            homepage "https://github.com/${{ github.repository }}"
-            version "${VER}"
-            license "MIT"
-
-            on_macos do
-              on_arm do
-                url "https://github.com/${{ github.repository }}/releases/download/${TAG}/${MAC_TAR}"
-                sha256 "${MAC_SHA}"
-              end
-            end
-
-            on_linux do
-              on_intel do
-                url "https://github.com/${{ github.repository }}/releases/download/${TAG}/${LIN_TAR}"
-                sha256 "${LIN_SHA}"
-              end
-            end
-
-            def install
-              bin.install "gcb-host"
-              bin.install "gcb-setup"
-            end
-
-            def caveats
-              <<~EOS
-                Run zero-copy Chrome Native Host registration (auto-binds official extension ID):
-                  gcb-host register
-                  gcb-host doctor --fix
-
-                Auto-detect and connect local coding agents (Cursor / Claude Code / Codex / Antigravity):
-                  gcb-setup install-agent auto
-              EOS
-            end
-
-            test do
-              system "#{bin}/gcb-host", "doctor", "--install-dir", testpath, "--data-dir", testpath
-            end
-          end
-          EOF
-          fi
           ls -lh dist
           cat dist/SHA256SUMS.txt
 
@@ -419,34 +375,3 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.prerelease }}
           fail_on_unmatched_files: true
           files: dist/*
-
-      - name: Update Homebrew Tap Formula (optional, requires HOMEBREW_TAP_TOKEN secret)
-        if: needs.prepare.outputs.prerelease != 'true'
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'winse/homebrew-tap' }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${TAP_TOKEN:-}" ]; then
-            echo "HOMEBREW_TAP_TOKEN secret not configured; skipping Homebrew Tap push (dist/gcb-host.rb is attached to the GitHub Release)."
-            exit 0
-          fi
-          if [ ! -f dist/gcb-host.rb ]; then
-            echo "Formula dist/gcb-host.rb not generated; skipping tap update."
-            exit 0
-          fi
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" homebrew-tap
-          mkdir -p homebrew-tap/Formula
-          cp dist/gcb-host.rb homebrew-tap/Formula/gcb-host.rb
-          cd homebrew-tap
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/gcb-host.rb
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(formula): bump gcb-host to ${TAG}"
-            git push origin HEAD
-          else
-            echo "Homebrew Formula already up to date."
-          fi

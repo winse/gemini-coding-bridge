@@ -82,7 +82,21 @@ impl HostServer {
                 .map_err(|e| HostError::unknown_outcome(format!("lesson_record panicked: {e}")))?;
             }
             "flow_inspect" => {
-                return self.inner.flow.execute_flow_inspect(args).await;
+                let studio_root = self
+                    .resolve_flow_rpc_workspace_root(args)
+                    .ok()
+                    .map(|r| crate::flow::resolve_flow_studio_root(&r));
+                let dl_override = self.effective_flow_downloads_dir();
+                return self
+                    .inner
+                    .flow
+                    .execute_flow_inspect_with_context(
+                        args,
+                        studio_root.as_deref(),
+                        dl_override.as_deref(),
+                        Some(&self.inner.data_dir),
+                    )
+                    .await;
             }
             _ => {}
         }
@@ -144,6 +158,11 @@ impl HostServer {
         let (workspace_id, root, project_name) = {
             let reg = self.inner.workspaces.read().unwrap();
             let active = reg.list_active();
+            let is_flow_tool = matches!(
+                tool_name,
+                "flow_init_project" | "flow_batch_run" | "flow_get_status" | "flow_assemble_video"
+            );
+            let dl_override = self.effective_flow_downloads_dir();
             let chosen_id = if let Some(selector) = requested_ws {
                 active
                     .into_iter()
@@ -158,6 +177,23 @@ impl HostServer {
                             "Workspace '{selector}' is not authorized in GCB"
                         ))
                     })?
+            } else if is_flow_tool {
+                if let Some((linked_id, _, _)) = crate::flow::find_authorized_linked_flow_workspace(
+                    &reg,
+                    dl_override.as_deref(),
+                ) {
+                    linked_id
+                } else if active.len() == 1 {
+                    active[0].workspace_id.clone()
+                } else if active.is_empty() {
+                    return Err(HostError::permission_denied(
+                        "No authorized workspace in GCB; authorize a folder first",
+                    ));
+                } else {
+                    return Err(HostError::invalid_args(
+                        "Multiple workspaces are authorized; link Downloads/FlowStudio via `gcb-setup init-flow-studio` or specify ?workspace=<id|name> / arguments.folder",
+                    ));
+                }
             } else if active.len() == 1 {
                 active[0].workspace_id.clone()
             } else if active.is_empty() {
@@ -187,16 +223,30 @@ impl HostServer {
     ) -> HostResult<Value> {
         match tool_name {
             "flow_init_project" => {
-                return self.inner.flow.execute_flow_init_project(&root, args);
+                let eff_root = self.resolve_flow_tool_root_for_active(&root, args, tool_name);
+                let dl_override = self.effective_flow_downloads_dir();
+                return self.inner.flow.execute_flow_init_project_with_context(
+                    &eff_root,
+                    args,
+                    dl_override.as_deref(),
+                    Some(&self.inner.data_dir),
+                );
             }
             "flow_batch_run" => {
-                return self.inner.flow.execute_flow_batch_run(&root, args).await;
+                let eff_root = self.resolve_flow_tool_root_for_active(&root, args, tool_name);
+                return self.inner.flow.execute_flow_batch_run(&eff_root, args).await;
             }
             "flow_get_status" => {
-                return self.inner.flow.execute_flow_get_status(&root, args);
+                let eff_root = self.resolve_flow_tool_root_for_active(&root, args, tool_name);
+                return self.inner.flow.execute_flow_get_status(&eff_root, args);
             }
             "flow_assemble_video" => {
-                return self.inner.flow.execute_flow_assemble_video(&root, args).await;
+                let eff_root = self.resolve_flow_tool_root_for_active(&root, args, tool_name);
+                return self
+                    .inner
+                    .flow
+                    .execute_flow_assemble_video(&eff_root, args)
+                    .await;
             }
             "project_info" | "list_files" | "search" | "read_files" => {
                 let tool_owned = tool_name.to_string();

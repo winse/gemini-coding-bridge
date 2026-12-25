@@ -1,4 +1,9 @@
 import { LOCAL_MCP_PREFIX } from '../protocol/schemas';
+import {
+  BuiltinCapabilityPack,
+  BuiltinCapabilityToolSpec,
+  getActiveBuiltinCapabilityPacks,
+} from '../protocol/capability-packs';
 
 export type McpTransportKind = 'stdio' | 'streamable_http';
 export type McpTrustMode = 'always_ask' | 'ask_by_annotation';
@@ -318,13 +323,26 @@ export class McpCatalogRegistry {
 
   /**
    * Executes client-side `tool_lookup` or `get_tool_schema` in ~1ms with zero network/Host overhead.
+   * Unified progressive discovery across BOTH built-in deferred capability packs (e.g. `google_flow`)
+   * and external `local_mcp__*` tools so Round-1 prompt stays lean as integrations scale.
    */
   executeMetaTool(
     name: 'tool_lookup' | 'get_tool_schema',
     args: Record<string, unknown>,
-    options: { readOnlyOnly?: boolean } = {},
+    options: { readOnlyOnly?: boolean; enableFlowTools?: boolean } = {},
   ): Record<string, unknown> {
-    const pool = this.getActiveTools(options);
+    const mcpPool = this.getActiveTools(options);
+    const activePacks = getActiveBuiltinCapabilityPacks({
+      enableFlowTools: options.enableFlowTools,
+    });
+    const builtinPool: Array<{ pack: BuiltinCapabilityPack; tool: BuiltinCapabilityToolSpec }> = [];
+    for (const pack of activePacks) {
+      for (const tool of pack.tools) {
+        if (!options.readOnlyOnly || tool.readOnly) {
+          builtinPool.push({ pack, tool });
+        }
+      }
+    }
 
     if (name === 'get_tool_schema') {
       const requested: string[] = Array.isArray(args.names)
@@ -335,10 +353,24 @@ export class McpCatalogRegistry {
 
       const schemas = [];
       const unknown: string[] = [];
+      const matchedPackMap = new Map<string, BuiltinCapabilityPack>();
       for (const reqName of requested) {
+        const builtinMatch = builtinPool.find((b) => b.tool.name === reqName);
+        if (builtinMatch) {
+          matchedPackMap.set(builtinMatch.pack.packId, builtinMatch.pack);
+          schemas.push({
+            name: builtinMatch.tool.name,
+            pack: builtinMatch.pack.packId,
+            readOnly: builtinMatch.tool.readOnly,
+            signature: builtinMatch.tool.compactSignature,
+            description: builtinMatch.tool.description,
+            inputSchema: compactInputSchema(builtinMatch.tool.inputSchema),
+          });
+          continue;
+        }
         const match =
-          pool.find((t) => t.qualifiedName === reqName) ??
-          pool.find((t) => t.rawName === reqName);
+          mcpPool.find((t) => t.qualifiedName === reqName) ??
+          mcpPool.find((t) => t.rawName === reqName);
         if (match) {
           schemas.push({
             name: match.qualifiedName,
@@ -351,45 +383,125 @@ export class McpCatalogRegistry {
           unknown.push(reqName);
         }
       }
+      const matchedPacks = Array.from(matchedPackMap.values()).map((p) => ({
+        packId: p.packId,
+        title: p.title,
+        guidelines: options.readOnlyOnly ? p.readOnlyGuidelines : p.guidelines,
+      }));
       return {
         schemas,
+        ...(matchedPacks.length > 0 ? { capabilityPacks: matchedPacks } : {}),
         ...(unknown.length > 0
-          ? { unknownTools: unknown, hint: 'Use tool_lookup({query}) to search available local_mcp__* tools' }
+          ? {
+              unknownTools: unknown,
+              hint: 'Use tool_lookup({query}) to search available built-in capability packs and local_mcp__* tools',
+            }
           : {}),
       };
     }
 
     // tool_lookup
     const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-    const serverFilter = typeof args.server === 'string' ? args.server.trim().toLowerCase() : '';
+    const serverFilter =
+      typeof args.pack === 'string' && args.pack.trim()
+        ? args.pack.trim().toLowerCase()
+        : typeof args.server === 'string'
+          ? args.server.trim().toLowerCase()
+          : '';
+    const isWildcardQuery = !query || query === '*' || query === 'all';
+    const tokens = isWildcardQuery ? [] : query.split(/[\s,，/]+/).filter(Boolean);
 
-    let candidates = pool;
+    // 1. Match built-in deferred capability packs
+    let matchedBuiltin = builtinPool;
     if (serverFilter) {
-      candidates = candidates.filter((t) => t.serverId.toLowerCase().includes(serverFilter));
+      matchedBuiltin = matchedBuiltin.filter(
+        ({ pack, tool }) =>
+          pack.packId.toLowerCase().includes(serverFilter) ||
+          pack.title.toLowerCase().includes(serverFilter) ||
+          tool.name.toLowerCase().includes(serverFilter),
+      );
     }
-    if (query && query !== '*' && query !== 'all') {
-      const tokens = query.split(/\s+/).filter(Boolean);
-      let matched = candidates.filter((t) => {
+    if (tokens.length > 0) {
+      const hayFor = ({ pack, tool }: { pack: BuiltinCapabilityPack; tool: BuiltinCapabilityToolSpec }) =>
+        [
+          pack.packId,
+          pack.title,
+          pack.summary,
+          ...pack.keywords,
+          tool.name,
+          tool.description,
+          ...tool.keywords,
+        ]
+          .join(' ')
+          .toLowerCase();
+      let strict = matchedBuiltin.filter((item) => {
+        const hay = hayFor(item);
+        return tokens.every((tok) => hay.includes(tok));
+      });
+      if (strict.length === 0 && tokens.length > 1) {
+        strict = matchedBuiltin.filter((item) => {
+          const hay = hayFor(item);
+          return tokens.some((tok) => hay.includes(tok));
+        });
+      }
+      matchedBuiltin = strict;
+    }
+
+    // 2. Match external local_mcp__* tools
+    let matchedMcp = mcpPool;
+    if (serverFilter) {
+      matchedMcp = matchedMcp.filter((t) => t.serverId.toLowerCase().includes(serverFilter));
+    }
+    if (tokens.length > 0) {
+      let strict = matchedMcp.filter((t) => {
         const hay = `${t.qualifiedName} ${t.rawName} ${t.description}`.toLowerCase();
         return tokens.every((tok) => hay.includes(tok));
       });
-      if (matched.length === 0 && tokens.length > 1) {
-        matched = candidates.filter((t) => {
+      if (strict.length === 0 && tokens.length > 1) {
+        strict = matchedMcp.filter((t) => {
           const hay = `${t.qualifiedName} ${t.rawName} ${t.description}`.toLowerCase();
           return tokens.some((tok) => hay.includes(tok));
         });
       }
-      candidates = matched;
+      matchedMcp = strict;
     }
 
+    const matchedPackMap = new Map<string, BuiltinCapabilityPack>();
+    const builtinEntries = matchedBuiltin.map(({ pack, tool }) => {
+      matchedPackMap.set(pack.packId, pack);
+      return {
+        name: tool.name,
+        pack: pack.packId,
+        signature: tool.compactSignature,
+        readOnly: tool.readOnly,
+        description: tool.description,
+      };
+    });
+    const mcpEntries = matchedMcp.map((t) => ({
+      name: t.qualifiedName,
+      server: t.serverId,
+      signature: `${t.qualifiedName}${formatCompactParamSignature(t.inputSchema)}`,
+      readOnly: t.effectiveReadOnly,
+      description: oneLiner(t.description, 90),
+    }));
+
+    const combined = [...builtinEntries, ...mcpEntries];
+    const capabilityPacks = Array.from(matchedPackMap.values()).map((p) => ({
+      packId: p.packId,
+      title: p.title,
+      summary: p.summary,
+      guidelines: options.readOnlyOnly ? p.readOnlyGuidelines : p.guidelines,
+    }));
+
     return {
-      totalMatches: candidates.length,
-      tools: candidates.slice(0, 30).map((t) => ({
-        name: t.qualifiedName,
-        signature: `${t.qualifiedName}${formatCompactParamSignature(t.inputSchema)}`,
-        readOnly: t.effectiveReadOnly,
-        description: oneLiner(t.description, 90),
-      })),
+      totalMatches: combined.length,
+      tools: combined.slice(0, 30),
+      ...(capabilityPacks.length > 0
+        ? {
+            capabilityPacks,
+            schemaHint: '如需查看某个工具的完整参数 JSON Schema，请调用 get_tool_schema({names:[...]})',
+          }
+        : {}),
     };
   }
 

@@ -62,8 +62,8 @@ const KNOWN_TOOL_LABELS: Record<string, string> = {
   wait_subagents: '等待子代理',
   followup_subagent: '追问子代理',
   stop_subagent: '停止子代理',
-  tool_lookup: '检索 MCP',
-  get_tool_schema: '查看 MCP 参数',
+  tool_lookup: '检索工具',
+  get_tool_schema: '查看参数',
   lesson_search: '查询经验库',
   lesson_record: '记录经验库',
 };

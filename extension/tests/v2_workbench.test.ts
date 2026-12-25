@@ -846,6 +846,10 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
     try {
       const ui = mountWorkbenchApp(root, makeController());
       const layout = root.querySelector<HTMLElement>('.wb-layout')!;
+      // Right inspector starts collapsed by default; expand it to test right-pane resizing
+      expect(layout.classList.contains('hide-right')).toBe(true);
+      root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!.click();
+      expect(layout.classList.contains('hide-right')).toBe(false);
       const leftResizer = root.querySelector<HTMLElement>('[data-testid="wb-resizer-left"]')!;
       const rightResizer = root.querySelector<HTMLElement>('[data-testid="wb-resizer-right"]')!;
 
@@ -955,7 +959,12 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
       document.body.appendChild(root2);
       mountWorkbenchApp(root2, makeController());
       const layout2 = root2.querySelector<HTMLElement>('.wb-layout')!;
+      expect(layout2.classList.contains('hide-right')).toBe(true);
       expect(layout2.style.getPropertyValue('--wb-left-width')).toBe('320px');
+      expect(layout2.style.getPropertyValue('--wb-right-width')).toBe('');
+      // Re-expanding the right panel restores its persisted width
+      root2.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!.click();
+      expect(layout2.classList.contains('hide-right')).toBe(false);
       expect(layout2.style.getPropertyValue('--wb-right-width')).toBe('480px');
 
       // Keyboard adjustment on right divider (ArrowLeft widens right pane by 16px, Shift by 48px)

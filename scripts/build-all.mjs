@@ -21,7 +21,7 @@ Usage:
 
 Options:
   --check            Verify source versions, built extension manifest, and built/installed host binaries match (no build)
-  --flavor <name>    Extension build flavor: google (default) | google-flow | chatgpt | all | all-flow
+  --flavor <name>    Extension build flavor: google (default, includes Flow) | chatgpt | all
   --host-only        Skip extension build; only build & sync Rust host binaries and verify
   --ext-only         Skip Rust host build; only build extension and verify manifest
   --no-sync-local    Do not copy built host binaries to %LOCALAPPDATA%\\GeminiCodingBridge on Windows
@@ -200,7 +200,10 @@ function samePath(a, b) {
   return IS_WIN ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
-function verifyBuiltArtifacts(expectedVersion, { checkExt = true, checkHost = true } = {}) {
+function verifyBuiltArtifacts(
+  expectedVersion,
+  { checkExt = true, checkHost = true, flavor = 'google' } = {},
+) {
   const failures = [];
   console.log(`\n[build-all] Verifying built artifacts against v${expectedVersion}:`);
 
@@ -210,11 +213,28 @@ function verifyBuiltArtifacts(expectedVersion, { checkExt = true, checkHost = tr
       console.log(`DIFF extension/.output/chrome-mv3/manifest.json: <missing>`);
       failures.push(`Missing built extension manifest: ${manifestPath}`);
     } else {
-      const manifestVer = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).version;
-      const ok = manifestVer === expectedVersion;
-      console.log(`${ok ? 'OK  ' : 'DIFF'} extension/.output/chrome-mv3/manifest.json: ${manifestVer}`);
-      if (!ok) {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const manifestVer = parsed.version;
+      const perms = Array.isArray(parsed.permissions) ? parsed.permissions : [];
+      const hosts = Array.isArray(parsed.host_permissions) ? parsed.host_permissions : [];
+      const hasFlowPerms =
+        perms.includes('downloads') && hosts.includes('https://flow.google.com/*');
+      const storeBuild = ['1', 'true', 'yes', 'on'].includes(
+        String(process.env.GCB_STORE_BUILD ?? '').trim().toLowerCase(),
+      );
+      const expectFlow = !storeBuild && String(flavor).toLowerCase() !== 'chatgpt';
+      const flowMatch = expectFlow ? hasFlowPerms : !hasFlowPerms;
+      const ok = manifestVer === expectedVersion && flowMatch;
+      console.log(
+        `${ok ? 'OK  ' : 'DIFF'} extension/.output/chrome-mv3/manifest.json: ${manifestVer} (flow=${hasFlowPerms})`,
+      );
+      if (manifestVer !== expectedVersion) {
         failures.push(`Built extension manifest version ${manifestVer} != ${expectedVersion}`);
+      }
+      if (!flowMatch) {
+        failures.push(
+          `Built extension manifest Flow capability mismatch: expected flow=${expectFlow}, got flow=${hasFlowPerms}`,
+        );
       }
     }
   }
@@ -310,12 +330,15 @@ function main() {
     verifyBuiltArtifacts(expectedVersion, {
       checkExt: !hostOnly,
       checkHost: !extOnly,
+      flavor,
     });
     return;
   }
 
   if (!hostOnly) {
-    console.log(`\n[build-all] Step 2: Building extension (flavor=${flavor}, v${expectedVersion})...`);
+    console.log(
+      `\n[build-all] Step 2: Building unified extension (flavor=${flavor}, v${expectedVersion})...`,
+    );
     runChecked(
       process.execPath,
       [path.join(EXT_DIR, 'scripts', 'build-flavor.mjs'), 'build', flavor],
@@ -354,6 +377,7 @@ function main() {
   verifyBuiltArtifacts(expectedVersion, {
     checkExt: !hostOnly,
     checkHost: !extOnly,
+    flavor,
   });
 }
 

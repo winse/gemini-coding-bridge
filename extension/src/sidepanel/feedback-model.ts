@@ -108,9 +108,9 @@ function describeToolCallActivityBase(call: ToolCallItem): string {
     case 'stop_subagent':
       return `正在停止子代理 ${String(call.args.id ?? '')}`;
     case 'tool_lookup':
-      return `正在检索本地 MCP 工具目录：${String(call.args.query ?? '*')}`;
+      return `正在检索扩展工具目录：${String(call.args.pack ?? call.args.query ?? call.args.server ?? '*')}`;
     case 'get_tool_schema':
-      return '正在拉取本地 MCP 工具参数 Schema';
+      return '正在拉取扩展工具参数 Schema';
     case 'lesson_search': {
       const q = String(call.args.id ?? call.args.query ?? call.args.command ?? '').trim();
       return q ? `正在检索全局经验库：${q.slice(0, 40)}` : '正在浏览全局经验库';

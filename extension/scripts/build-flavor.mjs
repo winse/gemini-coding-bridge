@@ -38,10 +38,16 @@ function normalizeFlavor(raw) {
 }
 
 function buildFlavorEnv(flavor, extra = {}) {
-  const enableFlow = flavor === 'google-flow' || flavor === 'all-flow';
+  const storeBuild = ['1', 'true', 'yes', 'on'].includes(
+    String(process.env.GCB_STORE_BUILD ?? '').trim().toLowerCase(),
+  );
+  const explicitlyDisabled = ['0', 'false', 'no', 'off'].includes(
+    String(process.env.GCB_ENABLE_FLOW ?? '').trim().toLowerCase(),
+  );
+  const enableFlow = !storeBuild && !explicitlyDisabled && flavor !== 'chatgpt';
   return {
-    GCB_PLATFORMS: flavor,
-    ...(enableFlow ? { GCB_ENABLE_FLOW: '1' } : { GCB_ENABLE_FLOW: '0' }),
+    GCB_PLATFORMS: flavor === 'google-flow' ? 'google' : flavor,
+    GCB_ENABLE_FLOW: enableFlow ? '1' : '0',
     ...extra,
   };
 }

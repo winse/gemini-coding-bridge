@@ -1,7 +1,16 @@
 import { isElementVisible, isInsideGcbUi } from '../common/dom';
 import { isImageUploadBusy } from '../common/image-uploader';
-import { populateComposer } from '../common/payload';
-import { acquireHostComposerSendLock } from '../../inpage/composer-send-lock';
+import {
+  isSamePayloadText,
+  normalizeComparablePayload,
+  populateComposer,
+  readComposerInputText,
+} from '../common/payload';
+import {
+  acquireHostComposerSendLock,
+  runAllowingProgrammaticComposerWrite,
+} from '../../inpage/composer-send-lock';
+import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { inspectFlowCaptcha, inspectFlowPage } from './inspector';
 import { queryAllFlowAnchors, queryFlowAnchor } from './selectors';
 import {
@@ -28,10 +37,15 @@ export interface FlowControllerDeps {
   triggerDirectUrlDownload?: (url: string) => Promise<void>;
   /** Polling interval override for unit tests (default `250` ms). */
   pollIntervalMs?: number;
+  /** Max wait for Flow's Generate button to become enabled after prompt entry (default `2000` ms). */
+  generateReadyTimeoutMs?: number;
 }
+
+export type FlowPromptWriteMethod = 'textarea' | 'paste' | 'execCommand' | 'fallback-dom';
 
 const DEFAULT_IMAGE_TIMEOUT_MS = 120_000;
 const DEFAULT_VIDEO_TIMEOUT_MS = 240_000;
+const DEFAULT_GENERATE_READY_TIMEOUT_MS = 2_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -393,16 +407,305 @@ export async function attachFilesToFlowUploadSlot(
   return 'drop';
 }
 
-export function writeFlowPrompt(doc: Document, promptText: string): HTMLElement {
+function selectFlowEditable(doc: Document, input: HTMLElement, collapseIntoFirstBlock: boolean): void {
+  const sel = doc.getSelection?.();
+  if (!sel) return;
+  const range = doc.createRange();
+  const first = input.firstElementChild;
+  if (collapseIntoFirstBlock && first && (first.tagName === 'P' || first.tagName === 'DIV')) {
+    range.setStart(first, 0);
+    range.collapse(true);
+  } else {
+    range.selectNodeContents(input);
+  }
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function isWrittenFlowPromptAcceptable(draft: string, targetText: string): boolean {
+  if (isSamePayloadText(draft, targetText)) return true;
+  const nd = normalizeComparablePayload(draft);
+  const nt = normalizeComparablePayload(targetText);
+  if (!nd || !nt) return false;
+  if (nt.length < 24) return nd === nt;
+  if (nd.length < Math.floor(nt.length * 0.78) || nd.length > Math.ceil(nt.length * 1.25)) {
+    return false;
+  }
+  const anchorLen = Math.min(20, Math.floor(nt.length / 3));
+  return (
+    anchorLen >= 8 &&
+    (nd.slice(0, anchorLen) === nt.slice(0, anchorLen) ||
+      nd.slice(-anchorLen) === nt.slice(-anchorLen))
+  );
+}
+
+function dispatchFlowSyntheticInputEvents(input: HTMLElement, text: string, inputType: string): void {
+  if (typeof InputEvent === 'function') {
+    try {
+      input.dispatchEvent(
+        new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType, data: text }),
+      );
+    } catch {
+      // ignore
+    }
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType, data: text }));
+  } else {
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function tryFlowProseMirrorPaste(doc: Document, input: HTMLElement, text: string): boolean {
+  try {
+    const win = doc.defaultView as (Window & { DataTransfer?: typeof DataTransfer; ClipboardEvent?: typeof ClipboardEvent }) | null;
+    const DTCtor = win?.DataTransfer ?? (typeof DataTransfer === 'function' ? DataTransfer : null);
+    let realDt: DataTransfer | null = null;
+    let dt: DataTransfer | { getData: (t: string) => string; types: string[] };
+    if (DTCtor) {
+      realDt = new DTCtor();
+      realDt.setData('text/plain', text);
+      dt = realDt;
+    } else {
+      dt = { getData: (t: string) => (t === 'text/plain' || t === 'text' ? text : ''), types: ['text/plain'] };
+    }
+    const EventCtor = win?.ClipboardEvent ?? (typeof ClipboardEvent === 'function' ? ClipboardEvent : Event);
+    let evt: Event;
+    try {
+      evt = realDt && EventCtor !== Event
+        ? new EventCtor('paste', { bubbles: true, cancelable: true, clipboardData: realDt } as ClipboardEventInit)
+        : new EventCtor('paste', { bubbles: true, cancelable: true });
+    } catch {
+      evt = new EventCtor('paste', { bubbles: true, cancelable: true });
+    }
+    if ((evt as ClipboardEvent).clipboardData?.getData?.('text/plain') !== text) {
+      try {
+        Object.defineProperty(evt, 'clipboardData', { value: dt, configurable: true });
+      } catch {
+        // ignore
+      }
+    }
+    const hasDraft = readComposerInputText(input).length > 0;
+    selectFlowEditable(doc, input, !hasDraft);
+    if (hasDraft && typeof doc.execCommand === 'function') {
+      try {
+        doc.execCommand('selectAll', false);
+      } catch {
+        // ignore
+      }
+    }
+    input.dispatchEvent(evt);
+    return evt.defaultPrevented && isWrittenFlowPromptAcceptable(readComposerInputText(input), text);
+  } catch {
+    return false;
+  }
+}
+
+function tryFlowExecCommandInsert(doc: Document, input: HTMLElement, text: string): boolean {
+  if (typeof doc.execCommand !== 'function') return false;
+  try {
+    const hasDraft = readComposerInputText(input).length > 0;
+    selectFlowEditable(doc, input, !hasDraft);
+    if (hasDraft) {
+      try {
+        doc.execCommand('selectAll', false);
+        doc.execCommand('delete', false);
+      } catch {
+        // ignore
+      }
+    }
+    doc.execCommand('insertText', false, text);
+    return isWrittenFlowPromptAcceptable(readComposerInputText(input), text);
+  } catch {
+    return false;
+  }
+}
+
+function writeFlowProseMirrorFallback(doc: Document, input: HTMLElement, text: string): void {
+  while (input.firstChild) {
+    input.removeChild(input.firstChild);
+  }
+  for (const line of text.replace(/\r\n/g, '\n').split('\n')) {
+    const p = doc.createElement('p');
+    if (line.length > 0) p.textContent = line;
+    else p.appendChild(doc.createElement('br'));
+    input.appendChild(p);
+  }
+  dispatchFlowSyntheticInputEvents(input, text, 'insertFromPaste');
+}
+
+export function writeFlowPromptWithMethod(
+  doc: Document,
+  promptText: string,
+  opts?: { skipPaste?: boolean; skipExecCommand?: boolean },
+): { element: HTMLElement; method: FlowPromptWriteMethod } {
   const hit = queryFlowAnchor(doc, 'promptInput');
   if (!hit) {
     throw new Error('SELECTOR_BROKEN: Flow promptInput anchor not found');
   }
   const el = hit.element;
-  // Delegate to shared `populateComposer`, which uses `execCommand('insertText')` for Angular/rich
-  // `contenteditable="true"` textboxes (matching live `flow.google.com`) with safe DOM fallback.
-  populateComposer(doc, el, promptText);
-  return el;
+  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+    populateComposer(doc, el, promptText);
+    return { element: el, method: 'textarea' };
+  }
+
+  const isProseMirrorLike =
+    el.classList.contains('ProseMirror') || Boolean(el.querySelector('p > br.ProseMirror-trailingBreak'));
+  const method = runWithTemporaryHostFocus(doc, () =>
+    runAllowingProgrammaticComposerWrite(doc, (): FlowPromptWriteMethod => {
+      el.focus();
+      if (!opts?.skipPaste && tryFlowProseMirrorPaste(doc, el, promptText)) {
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'paste';
+      }
+      if (!opts?.skipExecCommand && tryFlowExecCommandInsert(doc, el, promptText)) {
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return 'execCommand';
+      }
+      if (isProseMirrorLike) {
+        writeFlowProseMirrorFallback(doc, el, promptText);
+      }
+      return 'fallback-dom';
+    }),
+  );
+  if (method === 'fallback-dom' && !isProseMirrorLike) {
+    populateComposer(doc, el, promptText);
+  }
+  return { element: el, method };
+}
+
+export function writeFlowPrompt(doc: Document, promptText: string): HTMLElement {
+  return writeFlowPromptWithMethod(doc, promptText).element;
+}
+
+function isFlowGenerateButtonInteractable(
+  btn: HTMLButtonElement | null | undefined,
+): btn is HTMLButtonElement {
+  if (!btn || !btn.isConnected) return false;
+  if (btn.disabled) return false;
+  if (btn.getAttribute('aria-disabled') === 'true') return false;
+  return true;
+}
+
+function findFlowGenerateButtonCandidate(doc: Document): {
+  enabledButton: HTMLButtonElement | null;
+  matchedSelector?: string;
+  lastSeenButton: HTMLButtonElement | null;
+} {
+  const primaryHit = queryFlowAnchor<HTMLButtonElement>(doc, 'generateButton');
+  if (primaryHit && isFlowGenerateButtonInteractable(primaryHit.element)) {
+    return {
+      enabledButton: primaryHit.element,
+      matchedSelector: primaryHit.selector,
+      lastSeenButton: primaryHit.element,
+    };
+  }
+  let lastSeen: HTMLButtonElement | null = primaryHit?.element ?? null;
+  for (const candidate of queryAllFlowAnchors<HTMLButtonElement>(doc, 'generateButton')) {
+    if (!lastSeen) lastSeen = candidate;
+    if (isFlowGenerateButtonInteractable(candidate)) {
+      return {
+        enabledButton: candidate,
+        matchedSelector: primaryHit?.selector ?? 'generateButton',
+        lastSeenButton: candidate,
+      };
+    }
+  }
+  return {
+    enabledButton: null,
+    matchedSelector: primaryHit?.selector,
+    lastSeenButton: lastSeen,
+  };
+}
+
+async function waitForFlowGenerateButtonReady(
+  doc: Document,
+  promptText: string,
+  initialMethod: FlowPromptWriteMethod,
+  opts?: { timeoutMs?: number; pollIntervalMs?: number },
+): Promise<{
+  button: HTMLButtonElement | null;
+  writeMethod: FlowPromptWriteMethod;
+  matchedSelector?: string;
+  lastSeenButton: HTMLButtonElement | null;
+}> {
+  const immediate = findFlowGenerateButtonCandidate(doc);
+  if (immediate.enabledButton) {
+    return {
+      button: immediate.enabledButton,
+      writeMethod: initialMethod,
+      matchedSelector: immediate.matchedSelector,
+      lastSeenButton: immediate.lastSeenButton,
+    };
+  }
+
+  const timeoutMs = Math.max(0, opts?.timeoutMs ?? DEFAULT_GENERATE_READY_TIMEOUT_MS);
+  if (timeoutMs === 0) {
+    return {
+      button: null,
+      writeMethod: initialMethod,
+      matchedSelector: immediate.matchedSelector,
+      lastSeenButton: immediate.lastSeenButton,
+    };
+  }
+
+  const stepMs = Math.max(10, Math.min(50, opts?.pollIntervalMs ?? 50));
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let currentMethod: FlowPromptWriteMethod = initialMethod;
+  let lastSeenButton: HTMLButtonElement | null = immediate.lastSeenButton;
+  let matchedSelector = immediate.matchedSelector;
+  let didFirstNudge = false;
+  let didSecondNudge = false;
+
+  while (Date.now() <= deadline) {
+    await sleep(stepMs);
+    const probe = findFlowGenerateButtonCandidate(doc);
+    if (probe.lastSeenButton) lastSeenButton = probe.lastSeenButton;
+    if (probe.matchedSelector) matchedSelector = probe.matchedSelector;
+    if (probe.enabledButton) {
+      return {
+        button: probe.enabledButton,
+        writeMethod: currentMethod,
+        matchedSelector,
+        lastSeenButton,
+      };
+    }
+
+    const elapsed = Date.now() - startedAt;
+    if (!didFirstNudge && elapsed >= Math.min(250, Math.floor(timeoutMs / 3))) {
+      didFirstNudge = true;
+      const promptHit = queryFlowAnchor(doc, 'promptInput');
+      if (promptHit) {
+        const liveDraft = readComposerInputText(promptHit.element);
+        if (!isWrittenFlowPromptAcceptable(liveDraft, promptText)) {
+          currentMethod = writeFlowPromptWithMethod(doc, promptText, {
+            skipPaste: currentMethod === 'paste',
+          }).method;
+        } else {
+          runWithTemporaryHostFocus(doc, () =>
+            runAllowingProgrammaticComposerWrite(doc, () => {
+              promptHit.element.focus();
+              dispatchFlowSyntheticInputEvents(promptHit.element, '', 'insertText');
+            }),
+          );
+        }
+      }
+    } else if (!didSecondNudge && elapsed >= Math.min(750, Math.floor((timeoutMs * 2) / 3))) {
+      didSecondNudge = true;
+      currentMethod = writeFlowPromptWithMethod(doc, promptText, {
+        skipPaste: currentMethod === 'paste',
+        skipExecCommand: currentMethod === 'execCommand',
+      }).method;
+    }
+  }
+
+  const finalProbe = findFlowGenerateButtonCandidate(doc);
+  return {
+    button: finalProbe.enabledButton,
+    writeMethod: currentMethod,
+    matchedSelector: finalProbe.matchedSelector ?? matchedSelector,
+    lastSeenButton: finalProbe.lastSeenButton ?? lastSeenButton,
+  };
 }
 
 interface AssetCardDescriptor {
@@ -533,18 +836,38 @@ export async function executeFlowShotInPage(
   const releaseSendLock = acquireHostComposerSendLock(doc, {
     findComposer: (d) => queryFlowAnchor(d, 'promptInput')?.element ?? null,
   });
-  let genHit: ReturnType<typeof queryFlowAnchor<HTMLButtonElement>> = null;
+  let readyGenButton: HTMLButtonElement | null = null;
   try {
-    writeFlowPrompt(doc, cmd.composedPrompt);
+    const writeRes = writeFlowPromptWithMethod(doc, cmd.composedPrompt);
     await waitForFlowUploadSettle(doc);
 
-    genHit = queryFlowAnchor<HTMLButtonElement>(doc, 'generateButton');
-    if (!genHit || genHit.element.disabled || genHit.element.getAttribute('aria-disabled') === 'true') {
+    const readyRes = await waitForFlowGenerateButtonReady(doc, cmd.composedPrompt, writeRes.method, {
+      timeoutMs: deps?.generateReadyTimeoutMs,
+      pollIntervalMs: deps?.pollIntervalMs,
+    });
+    readyGenButton = readyRes.button;
+    if (!readyGenButton) {
+      const livePromptEl = queryFlowAnchor(doc, 'promptInput')?.element;
+      const livePromptLen = livePromptEl ? readComposerInputText(livePromptEl).length : 0;
+      const btn = readyRes.lastSeenButton;
+      const diag = [
+        `route=${preflight.activeRoute}`,
+        `writeMethod=${readyRes.writeMethod}`,
+        `btnFound=${Boolean(btn)}`,
+        ...(btn
+          ? [
+              `disabled=${btn.disabled}`,
+              `ariaDisabled=${btn.getAttribute('aria-disabled') ?? 'none'}`,
+            ]
+          : []),
+        ...(readyRes.matchedSelector ? [`selector=${readyRes.matchedSelector}`] : []),
+        `promptLen=${livePromptLen}`,
+      ].join(', ');
       emit({
         type: 'flow.paused_needs_human',
         requestId: cmd.requestId,
         reason: 'SELECTOR_BROKEN',
-        detail: 'Flow generate button is missing or remained disabled after prompt entry.',
+        detail: `Flow generate button is missing or remained disabled after prompt entry (${diag}).`,
       });
       return { status: 'paused_needs_human', discoveredAssetIds: [] };
     }
@@ -575,7 +898,7 @@ export async function executeFlowShotInPage(
     if (c.mediaUrl) baselineKeys.add(`url:${c.mediaUrl}`);
   }
   const submitStartedAt = Date.now();
-  genHit.element.click();
+  readyGenButton.click();
 
   const pollMs = deps?.pollIntervalMs ?? 250;
   await sleep(Math.min(80, pollMs));

@@ -286,7 +286,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     host4.dispose();
   });
 
-  it('3b. remembers workbench pane visibility (separately for full & split) and active right tab across remounts', () => {
+  it('3b. remembers left pane visibility and active right tab across remounts while keeping right inspector collapsed by default', () => {
     const prevWidth = window.innerWidth;
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 980 });
     try {
@@ -295,7 +295,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       const ui1 = mountWorkbenchApp(root1, makeController(), { embedded: true });
       ui1.updateState(makeState({ inPageWorkbenchMode: 'split' }));
 
-      // First-time narrow split starts collapsed; user explicitly expands both panes & picks fleet tab
+      // First-time narrow split starts collapsed; user expands both panes & picks fleet tab
       root1.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-left"]')!.click();
       root1.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!.click();
       root1.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-fleet"]')!.click();
@@ -304,11 +304,12 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       expect(savedRaw).not.toBeNull();
       const saved = JSON.parse(savedRaw!);
       expect(saved.splitShowLeft).toBe(true);
-      expect(saved.splitShowRight).toBe(true);
+      expect(saved.splitShowRight).toBeUndefined();
+      expect(saved.showRight).toBeUndefined();
       expect(saved.rightTab).toBe('fleet');
       root1.remove();
 
-      // Reopen embedded workbench in narrow split -> user's saved expanded panes & fleet tab are restored!
+      // Reopen embedded workbench in narrow split -> left pane & fleet tab restore, while right inspector starts collapsed
       const root2 = document.createElement('div');
       document.body.appendChild(root2);
       const ui2 = mountWorkbenchApp(root2, makeController(), { embedded: true });
@@ -316,7 +317,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
 
       const layout2 = root2.querySelector<HTMLElement>('.wb-layout')!;
       expect(layout2.classList.contains('hide-left')).toBe(false);
-      expect(layout2.classList.contains('hide-right')).toBe(false);
+      expect(layout2.classList.contains('hide-right')).toBe(true);
       expect(
         root2.querySelector('[data-testid="wb-rtab-fleet"]')?.classList.contains('active'),
       ).toBe(true);
@@ -2886,5 +2887,24 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(savedAfterLeftToggle.showRight).toBeUndefined();
 
     root.remove();
+
+    // Even when legacy storage has showRight/splitShowRight = true, fresh mount and split->full toggle keep right panel collapsed
+    window.localStorage.setItem(
+      WORKBENCH_UI_STATE_STORAGE_KEY,
+      JSON.stringify({ showLeft: true, showRight: true, splitShowRight: true }),
+    );
+    const rootLegacy = document.createElement('div');
+    document.body.appendChild(rootLegacy);
+    const uiLegacy = mountWorkbenchApp(rootLegacy, makeController(), { embedded: true });
+    uiLegacy.updateState(makeState({ inPageWorkbenchMode: 'split' }));
+    expect(rootLegacy.querySelector('.wb-layout')?.classList.contains('hide-right')).toBe(true);
+    rootLegacy.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-split"]')!.click();
+    expect(rootLegacy.querySelector('.wb-layout')?.classList.contains('hide-right')).toBe(true);
+    const savedAfterSplitSwitch = JSON.parse(
+      window.localStorage.getItem(WORKBENCH_UI_STATE_STORAGE_KEY) || '{}',
+    );
+    expect(savedAfterSplitSwitch.showRight).toBeUndefined();
+    expect(savedAfterSplitSwitch.splitShowRight).toBeUndefined();
+    rootLegacy.remove();
   });
 });
