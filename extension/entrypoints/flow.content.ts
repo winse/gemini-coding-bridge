@@ -140,6 +140,8 @@ export default defineContentScript({
             authenticated: snap.authenticated,
             activeRoute: snap.activeRoute,
             agentModeDisabled: snap.agentModeDisabled,
+            captchaDetected: snap.captchaDetected,
+            ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
             ...(snap.creditsRemaining !== undefined
               ? { creditsRemaining: snap.creditsRemaining }
               : {}),
@@ -203,6 +205,8 @@ export default defineContentScript({
           authenticated: snap.authenticated,
           activeRoute: snap.activeRoute,
           agentModeDisabled: snap.agentModeDisabled,
+          captchaDetected: snap.captchaDetected,
+          ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
           ...(snap.creditsRemaining !== undefined ? { creditsRemaining: snap.creditsRemaining } : {}),
           availableModels: snap.availableModels,
           degradedAnchors: snap.degradedAnchors,
@@ -210,8 +214,12 @@ export default defineContentScript({
           sanitizedSummary: snap.sanitizedSummary,
         };
         badge.update(
-          snap.authenticated ? 'GCB Flow 已连接' : 'GCB Flow 待登录',
-          snap.authenticated ? 'idle' : 'paused',
+          snap.captchaDetected
+            ? 'GCB Flow 需完成人机验证'
+            : snap.authenticated
+              ? 'GCB Flow 已连接'
+              : 'GCB Flow 待登录',
+          snap.captchaDetected || !snap.authenticated ? 'paused' : 'idle',
         );
         forwardEvent(event);
         sendResponse({ ok: true, event });

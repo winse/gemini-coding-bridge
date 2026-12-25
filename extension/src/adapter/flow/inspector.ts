@@ -1,4 +1,8 @@
-import { isElementVisible, isInsideGcbUi } from '../common/dom';
+import {
+  isElementVisible,
+  isInsideGcbUi,
+  isPassiveInvisibleRecaptchaIframe,
+} from '../common/dom';
 import { probeFlowDomHealth, queryAllFlowAnchors, queryFlowAnchor } from './selectors';
 import { FlowGenerationMode, FlowInspectSnapshot } from './types';
 
@@ -31,16 +35,209 @@ function isAuthRedirectUrl(href: string): boolean {
   }
 }
 
-export function detectFlowCaptcha(doc: Document, locationHref: string): boolean {
+export interface FlowCaptchaInspection {
+  detected: boolean;
+  detail?: string;
+}
+
+function parsePx(val: string | null | undefined): number | null {
+  if (!val) return null;
+  const trimmed = val.trim().toLowerCase();
+  if (!trimmed.endsWith('px')) return null;
+  const num = Number.parseFloat(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+
+function parseAttrPx(val: string | null): number | null {
+  if (!val) return null;
+  const trimmed = val.trim().toLowerCase();
+  if (!/^\d+(?:\.\d+)?(?:px)?$/.test(trimmed)) return null;
+  const num = Number.parseFloat(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+
+function isChallengeElementVisuallyRendered(el: Element): boolean {
+  if (isInsideGcbUi(el) || !isElementVisible(el)) return false;
+
+  if (el.tagName === 'IFRAME') {
+    const attrW = parseAttrPx(el.getAttribute('width'));
+    const attrH = parseAttrPx(el.getAttribute('height'));
+    if ((attrW !== null && attrW < 10) || (attrH !== null && attrH < 10)) {
+      return false;
+    }
+  }
+
+  const doc = el.ownerDocument;
+  const view = doc?.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    try {
+      let cur: Element | null = el;
+      let depth = 0;
+      while (cur && cur !== doc?.documentElement && depth < 16) {
+        const style = view.getComputedStyle(cur);
+        const wPx = parsePx(style.width);
+        const hPx = parsePx(style.height);
+        const maxWPx = parsePx(style.maxWidth);
+        const maxHPx = parsePx(style.maxHeight);
+        const overflowHidden =
+          style.overflow === 'hidden' ||
+          style.overflow === 'clip' ||
+          (style.overflowX === 'hidden' && style.overflowY === 'hidden');
+        if (
+          cur === el &&
+          ((wPx !== null && wPx < 10) ||
+            (hPx !== null && hPx < 10) ||
+            (maxWPx !== null && maxWPx < 10) ||
+            (maxHPx !== null && maxHPx < 10))
+        ) {
+          return false;
+        }
+        if (
+          cur !== el &&
+          overflowHidden &&
+          ((wPx !== null && wPx < 10) ||
+            (hPx !== null && hPx < 10) ||
+            (maxWPx !== null && maxWPx < 10) ||
+            (maxHPx !== null && maxHPx < 10))
+        ) {
+          return false;
+        }
+        const topPx = parsePx(style.top);
+        const leftPx = parsePx(style.left);
+        if ((topPx !== null && topPx <= -2000) || (leftPx !== null && leftPx <= -2000)) {
+          return false;
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+    } catch {
+      // Ignore detached node style lookup errors
+    }
+  }
+
+  if (typeof el.getBoundingClientRect === 'function') {
+    const rect = el.getBoundingClientRect();
+    const hasNonZeroRect =
+      rect.width !== 0 || rect.height !== 0 || rect.top !== 0 || rect.left !== 0;
+    if (hasNonZeroRect) {
+      if (rect.width < 10 || rect.height < 10) {
+        return false;
+      }
+      if ((rect.bottom <= 0 && rect.top <= -500) || (rect.right <= 0 && rect.left <= -500)) {
+        return false;
+      }
+    } else {
+      // Distinguish a real browser 0x0 unrendered node from jsdom (where documentElement is also 0x0)
+      const docRect = doc?.documentElement?.getBoundingClientRect?.();
+      if (docRect && (docRect.width > 0 || docRect.height > 0)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function classifyActiveCaptchaIframe(frame: Element): string | null {
+  if (!isChallengeElementVisuallyRendered(frame)) return null;
+  if (isPassiveInvisibleRecaptchaIframe(frame)) return null;
+
+  const src = (frame.getAttribute('src') ?? '').trim();
+  const title = (frame.getAttribute('title') ?? '').trim();
+
+  if (!src || /^about:blank$/i.test(src)) {
+    if (/challenge/i.test(title)) {
+      return `Visible CAPTCHA challenge iframe detected (title: ${title}).`;
+    }
+    return null;
+  }
+
+  if (
+    /(?:google\.com|recaptcha\.net)\/recaptcha\/(?:api2|enterprise)\/(?:bframe|fallback)/i.test(
+      src,
+    ) ||
+    /recaptcha\s+challenge/i.test(title)
+  ) {
+    return 'Visible reCAPTCHA challenge iframe (bframe) detected on Google Flow.';
+  }
+  if (/(?:google\.com|recaptcha\.net)\/recaptcha/i.test(src) || /recaptcha/i.test(title)) {
+    return 'Visible reCAPTCHA verification widget detected on Google Flow.';
+  }
+  if (/challenges\.cloudflare\.com|hcaptcha\.com/i.test(src)) {
+    return 'Visible anti-bot challenge iframe detected on Google Flow.';
+  }
+  return 'Visible CAPTCHA iframe detected on Google Flow.';
+}
+
+/**
+ * Detects an active, visible human verification / CAPTCHA challenge on Google Flow while
+ * ignoring Google's permanent invisible background reCAPTCHA v3 / Enterprise badge & hidden
+ * pre-mounted `bframe` containers.
+ */
+export function inspectFlowCaptcha(doc: Document, locationHref: string): FlowCaptchaInspection {
   if (/google\.com\/sorry\/index/i.test(locationHref)) {
-    return true;
+    return {
+      detected: true,
+      detail: 'Google anti-bot interstitial URL (google.com/sorry/index) detected.',
+    };
   }
-  const hit = queryFlowAnchor(doc, 'captchaChallenge', { visibleOnly: false });
-  if (!hit) return false;
-  if (hit.element.tagName === 'IFRAME') {
-    return isElementVisible(hit.element) || hit.element.hasAttribute('src');
+
+  const candidates = queryAllFlowAnchors(doc, 'captchaChallenge', { visibleOnly: false });
+  for (const el of candidates) {
+    if (!isChallengeElementVisuallyRendered(el)) continue;
+
+    if (el.tagName === 'IFRAME') {
+      const iframeReason = classifyActiveCaptchaIframe(el);
+      if (iframeReason) {
+        return { detected: true, detail: iframeReason };
+      }
+      continue;
+    }
+
+    if (el.closest('.grecaptcha-badge')) continue;
+
+    if (el.id === 'captcha-form') {
+      return { detected: true, detail: 'Visible #captcha-form detected on Google Flow.' };
+    }
+
+    const ariaLabel = (el.getAttribute('aria-label') ?? '').trim();
+    if (/verify\s+you\s+are\s+human|人机身份验证/i.test(ariaLabel)) {
+      return {
+        detected: true,
+        detail: `Visible human verification prompt detected (${ariaLabel}).`,
+      };
+    }
+
+    // Fallback widget hosts (`[data-sitekey]`, `.g-recaptcha`): ignore invisible v3/Enterprise bindings
+    const dataSize = (el.getAttribute('data-size') ?? '').trim().toLowerCase();
+    if (dataSize === 'invisible' || el.hasAttribute('data-badge')) continue;
+    if (['BUTTON', 'A', 'INPUT', 'SCRIPT', 'META', 'LINK'].includes(el.tagName)) continue;
+
+    const nestedIframes = Array.from(el.querySelectorAll('iframe'));
+    if (nestedIframes.length > 0) {
+      for (const frame of nestedIframes) {
+        const nestedReason = classifyActiveCaptchaIframe(frame);
+        if (nestedReason) {
+          return { detected: true, detail: nestedReason };
+        }
+      }
+      continue;
+    }
+
+    if (el.querySelector('.grecaptcha-badge')) continue;
+    if (el.childElementCount === 0 && !(el.textContent ?? '').trim()) continue;
+
+    return {
+      detected: true,
+      detail: 'Visible reCAPTCHA widget container detected on Google Flow.',
+    };
   }
-  return isElementVisible(hit.element);
+
+  return { detected: false };
+}
+
+export function detectFlowCaptcha(doc: Document, locationHref: string): boolean {
+  return inspectFlowCaptcha(doc, locationHref).detected;
 }
 
 export function detectFlowAuthenticated(doc: Document, locationHref: string): boolean {
@@ -261,7 +458,8 @@ export function inspectFlowPage(
     activeRoute = '/';
   }
 
-  const captchaDetected = detectFlowCaptcha(doc, locationHref);
+  const captcha = inspectFlowCaptcha(doc, locationHref);
+  const captchaDetected = captcha.detected;
   const authenticated = detectFlowAuthenticated(doc, locationHref);
   const agentToggleRes = authenticated
     ? ensureFlowAgentModeDisabled(doc, opts?.autoDisableAgentMode !== false, locationHref)
@@ -278,6 +476,7 @@ export function inspectFlowPage(
     agentModeDisabled: agentToggleRes.disabled,
     agentModeToggledOff: agentToggleRes.toggledOff,
     captchaDetected,
+    ...(captcha.detail ? { captchaDetail: captcha.detail } : {}),
     ...(creditsRemaining !== undefined ? { creditsRemaining } : {}),
     availableModels,
     currentMode,

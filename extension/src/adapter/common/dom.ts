@@ -56,6 +56,23 @@ export interface PlatformHumanInterventionResult {
 }
 
 /**
+ * Returns true when an iframe is a passive/invisible Google reCAPTCHA v3 or Enterprise
+ * badge/anchor iframe (not an interactive human verification challenge popup).
+ */
+export function isPassiveInvisibleRecaptchaIframe(frame: Element): boolean {
+  if (frame.tagName !== 'IFRAME') return false;
+  if (frame.closest('.grecaptcha-badge')) return true;
+  const src = frame.getAttribute('src') ?? '';
+  if (
+    /(?:google\.com|recaptcha\.net)\/recaptcha\/(?:api2|enterprise)\/anchor/i.test(src) &&
+    /[?&]size=invisible(?:&|$)/i.test(src)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * V12 P2.3: Classifies human-intervention conditions (Captcha / Cloudflare Turnstile,
  * login/session expiration, and rate-limit / quota banners) without scanning chat transcript prose
  * so user/assistant code discussions never trigger false positives.
@@ -71,7 +88,13 @@ export function detectPlatformHumanIntervention(
   for (let i = 0; i < iframes.length; i += 1) {
     const frame = iframes[i]!;
     const src = frame.getAttribute('src') ?? '';
-    if (src && CAPTCHA_IFRAME_SRC_RE.test(src) && !isInsideGcbUi(frame) && isElementVisible(frame)) {
+    if (
+      src &&
+      CAPTCHA_IFRAME_SRC_RE.test(src) &&
+      !isInsideGcbUi(frame) &&
+      !isPassiveInvisibleRecaptchaIframe(frame) &&
+      isElementVisible(frame)
+    ) {
       captchaNode = frame;
       break;
     }

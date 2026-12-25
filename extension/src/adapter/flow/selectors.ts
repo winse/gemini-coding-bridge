@@ -245,8 +245,11 @@ export const FLOW_TIERED_SELECTORS = {
   captchaChallenge: {
     primary: [
       'iframe[src*="google.com/recaptcha" i]',
+      'iframe[src*="recaptcha.net/recaptcha" i]',
       'iframe[src*="recaptcha/api2" i]',
+      'iframe[src*="recaptcha/enterprise" i]',
       'iframe[src*="challenges.cloudflare.com" i]',
+      'iframe[src*="hcaptcha.com" i]',
       '#captcha-form',
     ],
     fallback: [

@@ -70,6 +70,8 @@ export type FlowExtensionEvent =
       authenticated: boolean;
       activeRoute: string;
       agentModeDisabled: boolean;
+      captchaDetected?: boolean;
+      captchaDetail?: string;
       creditsRemaining?: number;
       availableModels: string[];
       degradedAnchors: string[];
@@ -112,6 +114,7 @@ export interface FlowInspectSnapshot {
   agentModeDisabled: boolean;
   agentModeToggledOff: boolean;
   captchaDetected: boolean;
+  captchaDetail?: string;
   creditsRemaining?: number;
   availableModels: string[];
   currentMode?: FlowGenerationMode | null;

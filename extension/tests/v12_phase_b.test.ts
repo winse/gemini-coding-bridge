@@ -123,6 +123,9 @@ describe('V12 P2.3: Captcha / Auth Expired / Rate-Limit Detection & paused_needs
     document.body.innerHTML = `
       <rich-textarea><div contenteditable="true" role="textbox"></div></rich-textarea>
       <model-response><p>We added captcha and session expired unit tests cleanly.</p></model-response>
+      <div class="grecaptcha-badge">
+        <iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/enterprise/anchor?k=6Le&size=invisible"></iframe>
+      </div>
     `;
     const normalGemini = readDomSnapshot(document, 'https://gemini.google.com/app/conv1', 'doc-g2');
     expect(normalGemini.platformBlocked).toBe(false);

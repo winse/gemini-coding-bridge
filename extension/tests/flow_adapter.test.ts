@@ -16,10 +16,12 @@ import {
   installFlowReadOnlyNetworkHook,
 } from '../entrypoints/flow-net-hook.content';
 import {
+  detectFlowCaptcha,
   executeFlowShotInPage,
   FlowExtensionEvent,
   FLOW_NET_HANDSHAKE_EVENT,
   FLOW_NET_MESSAGE_SOURCE,
+  inspectFlowCaptcha,
   inspectFlowPage,
   probeFlowDomHealth,
   queryFlowAnchor,
@@ -1376,5 +1378,194 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(wbStyleCss).toMatch(/\.wb-layout\s*\{[^}]*flex:\s*1\s+1\s+0%;[^}]*min-height:\s*0;/);
     expect(wbStyleCss).toMatch(/#workbench-app\s*>\s*\.wb-layout\s*\{[^}]*height:\s*auto;/);
     expect(wbDockCss).toMatch(/\.wb-health-banner\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
+  });
+
+  it('v0.3.17: ignores passive invisible reCAPTCHA v3/Enterprise iframes while still pausing on real visible challenges and forwarding captchaDetected in flow.inspect_result', async () => {
+    const flowUrl =
+      'https://flow.google.com/project/3d540b2e-be2a-4d73-b34f-5a6ed99405fe/chat/4bc5074a-50f0-476e-90d3-b39828daa9e5';
+
+    // 1. Live Google Flow passive reCAPTCHA Enterprise artifacts MUST NOT trigger false-positive CAPTCHA_DETECTED:
+    //    - visible `.grecaptcha-badge` with `size=invisible` anchor iframe
+    //    - pre-mounted hidden `bframe` (`visibility: hidden; opacity: 0; top: -10000px`)
+    //    - off-screen `bframe` positioned at `top: -10000px` without `visibility: hidden`
+    //    - invisible `data-sitekey` button / empty placeholder / 0x0 hidden iframe
+    document.body.innerHTML = `
+      <main>
+        <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button g-recaptcha" data-sitekey="6LeFlowKey">Go</button>
+        <div class="g-recaptcha" data-sitekey="6LeFlowKey" data-size="invisible"></div>
+        <div data-sitekey="6LeEmptyMount"></div>
+      </main>
+      <div class="grecaptcha-badge" data-style="bottomright" style="width: 256px; height: 60px;">
+        <div class="grecaptcha-logo">
+          <iframe title="reCAPTCHA" width="256" height="60" role="presentation"
+            src="https://www.google.com/recaptcha/enterprise/anchor?ar=1&k=6LeFlowKey&size=invisible&cb=abc">
+          </iframe>
+        </div>
+      </div>
+      <div style="visibility: hidden; position: absolute; width: 100%; top: -10000px; left: 0px; opacity: 0;">
+        <iframe title="recaptcha challenge expires in two minutes"
+          src="https://www.google.com/recaptcha/enterprise/bframe?hl=en&k=6LeFlowKey">
+        </iframe>
+      </div>
+      <div style="position: absolute; top: -10000px; left: 0px;">
+        <iframe title="recaptcha challenge expires in two minutes"
+          src="https://www.google.com/recaptcha/api2/bframe?hl=en&k=6LeFlowKey">
+        </iframe>
+      </div>
+      <iframe width="0" height="0" src="https://www.google.com/recaptcha/api2/anchor?k=6LeFlowKey"></iframe>
+    `;
+
+    expect(detectFlowCaptcha(document, flowUrl)).toBe(false);
+    const cleanSnap = inspectFlowPage(document, flowUrl, { autoDisableAgentMode: true });
+    expect(cleanSnap.captchaDetected).toBe(false);
+    expect(cleanSnap.captchaDetail).toBeUndefined();
+
+    // Dry-run execution MUST proceed cleanly without false-positive CAPTCHA pause
+    const cleanEvents: FlowExtensionEvent[] = [];
+    const dryRes = await executeFlowShotInPage(
+      document,
+      flowUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-v0317-clean-dry',
+        projectId: 'yong-e-v0315-test',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'White goose floating on emerald pond, ink wash style',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        targetRelPaths: ['yong-e-v0315-test/01_candidates/01_v1.png'],
+      },
+      { onEvent: (ev) => cleanEvents.push(ev) },
+    );
+    expect(dryRes.status).toBe('dry_run_ok');
+    expect(cleanEvents.some((e) => e.type === 'flow.paused_needs_human')).toBe(false);
+    expect(cleanEvents.some((e) => e.type === 'flow.shot_submitted' && e.dryRun === true)).toBe(
+      true,
+    );
+
+    // 2. Real-browser 0x0 unrendered iframe (when documentElement has non-zero layout) MUST NOT trigger
+    document.body.innerHTML = `
+      <main>
+        <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+        <button type="submit" class="generate-icon-button">Go</button>
+      </main>
+      <iframe id="zero-rect-frame" src="https://www.google.com/recaptcha/enterprise/bframe?k=6Le"></iframe>
+    `;
+    const zeroRectFrame = document.getElementById('zero-rect-frame')!;
+    const frameRectSpy = vi.spyOn(zeroRectFrame, 'getBoundingClientRect').mockReturnValue({
+      width: 0,
+      height: 0,
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const docRectSpy = vi
+      .spyOn(document.documentElement, 'getBoundingClientRect')
+      .mockReturnValue({
+        width: 1280,
+        height: 800,
+        top: 0,
+        left: 0,
+        right: 1280,
+        bottom: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+    try {
+      expect(detectFlowCaptcha(document, flowUrl)).toBe(false);
+    } finally {
+      frameRectSpy.mockRestore();
+      docRectSpy.mockRestore();
+    }
+
+    // 3. Combo test: passive `.grecaptcha-badge` FIRST in DOM + active visible `bframe` SECOND MUST still pause!
+    document.body.innerHTML = `
+      <main>
+        <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+        <button type="submit" class="generate-icon-button">Go</button>
+      </main>
+      <div class="grecaptcha-badge">
+        <iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/enterprise/anchor?k=6Le&size=invisible"></iframe>
+      </div>
+      <div style="visibility: visible; opacity: 1;">
+        <iframe title="recaptcha challenge expires in two minutes"
+          src="https://www.recaptcha.net/recaptcha/enterprise/bframe?hl=zh-CN&k=6Le">
+        </iframe>
+      </div>
+    `;
+    const activeBframe = inspectFlowCaptcha(document, flowUrl);
+    expect(activeBframe.detected).toBe(true);
+    expect(activeBframe.detail).toMatch(/bframe/i);
+
+    const pausedEvents: FlowExtensionEvent[] = [];
+    const pausedRes = await executeFlowShotInPage(
+      document,
+      flowUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-v0317-real-captcha',
+        projectId: 'yong-e-v0315-test',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Test prompt',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        targetRelPaths: ['yong-e-v0315-test/01_candidates/01_v1.png'],
+      },
+      { onEvent: (ev) => pausedEvents.push(ev) },
+    );
+    expect(pausedRes.status).toBe('paused_needs_human');
+    expect(pausedEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'flow.paused_needs_human',
+        reason: 'CAPTCHA_DETECTED',
+        detail: expect.stringMatching(/bframe/i),
+      }),
+    );
+
+    // 4. Other real visible challenges: v2 checkbox anchor, Cloudflare Turnstile, #captcha-form, and google.com/sorry/index
+    document.body.innerHTML = `
+      <iframe title="reCAPTCHA" width="304" height="78"
+        src="https://www.google.com/recaptcha/api2/anchor?ar=1&k=6Le&size=normal"></iframe>
+    `;
+    expect(detectFlowCaptcha(document, flowUrl)).toBe(true);
+
+    document.body.innerHTML = `
+      <iframe src="https://challenges.cloudflare.com/turnstile/v0/api"></iframe>
+    `;
+    expect(detectFlowCaptcha(document, flowUrl)).toBe(true);
+
+    document.body.innerHTML = `<form id="captcha-form">Verify</form>`;
+    expect(detectFlowCaptcha(document, flowUrl)).toBe(true);
+
+    document.body.innerHTML = `<div>Normal body</div>`;
+    expect(
+      detectFlowCaptcha(
+        document,
+        'https://www.google.com/sorry/index?continue=https://flow.google.com/',
+      ),
+    ).toBe(true);
+
+    // 5. Contract check: `flow.content.ts` forwards `captchaDetected` & `captchaDetail` in `flow.inspect_result`
+    const flowContentSrc = fs.readFileSync(
+      path.join(EXT_ROOT, 'entrypoints', 'flow.content.ts'),
+      'utf8',
+    );
+    const captchaForwardMatches = flowContentSrc.match(/captchaDetected:\s*snap\.captchaDetected/g);
+    expect(captchaForwardMatches?.length).toBeGreaterThanOrEqual(2);
+    expect(flowContentSrc).toContain('captchaDetail: snap.captchaDetail');
   });
 });

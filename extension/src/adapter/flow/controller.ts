@@ -2,7 +2,7 @@ import { isElementVisible, isInsideGcbUi } from '../common/dom';
 import { isImageUploadBusy } from '../common/image-uploader';
 import { populateComposer } from '../common/payload';
 import { acquireHostComposerSendLock } from '../../inpage/composer-send-lock';
-import { detectFlowCaptcha, inspectFlowPage } from './inspector';
+import { inspectFlowCaptcha, inspectFlowPage } from './inspector';
 import { queryAllFlowAnchors, queryFlowAnchor } from './selectors';
 import {
   FlowAspectRatio,
@@ -457,7 +457,9 @@ export async function executeFlowShotInPage(
       type: 'flow.paused_needs_human',
       requestId: cmd.requestId,
       reason: 'CAPTCHA_DETECTED',
-      detail: 'Detected human verification / reCAPTCHA challenge on Google Flow.',
+      detail:
+        preflight.captchaDetail ||
+        'Detected visible human verification / reCAPTCHA challenge on Google Flow.',
     });
     return { status: 'paused_needs_human', discoveredAssetIds: [] };
   }
@@ -645,12 +647,13 @@ export async function executeFlowShotInPage(
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() <= deadline) {
-    if (detectFlowCaptcha(doc, doc.location?.href || locationHref)) {
+    const midCaptcha = inspectFlowCaptcha(doc, doc.location?.href || locationHref);
+    if (midCaptcha.detected) {
       emit({
         type: 'flow.paused_needs_human',
         requestId: cmd.requestId,
         reason: 'CAPTCHA_DETECTED',
-        detail: 'Captcha challenge appeared during Flow generation.',
+        detail: midCaptcha.detail || 'Captcha challenge appeared during Flow generation.',
       });
       return { status: 'paused_needs_human', discoveredAssetIds: [] };
     }
