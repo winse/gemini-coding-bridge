@@ -39,34 +39,43 @@
 
 ## 快速上手
 
-### 1. 安装扩展与本地助手（零拷贝自动绑定）
+按以下 **3 步主线** 完成安装与绑定（官方扩展已内置固定 ID，无需手动复制 32 位扩展 ID）：
 
-前往 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载最新版本的官方扩展压缩包（`gemini-coding-bridge-extension-v*-google-chrome.zip`，含 Gemini Web + Google AI Studio）：
+### 第 1 步：安装 Chrome 扩展（全平台通用）
 
-1. **安装 Chrome 扩展**：解压扩展压缩包，打开 `chrome://extensions/` 开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 选择解压目录。官方扩展已内置固定 `manifest.key`，**无需手动复制 32 位扩展 ID**。
-2. **一行命令安装并自动绑定本地助手（Rust Native Host，自动校验 `SHA256SUMS.txt` 并默认零拷贝绑定官方固定 ID）**：
-   - **macOS (ARM64) / Linux (x64)**：
-     ```bash
-     curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh \
-       | bash -s -- --agent auto
-     ```
-   - **Windows（PowerShell 一行脚本或图形安装包）**：
-     ```powershell
-     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
-     ```
-     也可直接下载运行 `GeminiCodingBridge-Host-Setup-v*.exe`（免管理员权限），**留空扩展 ID** 直接下一步即可一键绑定官方固定 ID。
-3. **添加项目目录**：打开 **Gemini 网页版** 或 **Google AI Studio**（或扩展设置页）确认显示 **本地已连接**，添加要操作的本地项目目录即可使用；若环境出现异常，随时运行 `gcb-host doctor --fix --connect-agents` 一键自愈修复。
+1. 前往 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载并解压 `gemini-coding-bridge-extension-v*-google-chrome.zip`（支持 Gemini Web + Google AI Studio，最小权限）。
+2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
 
-### 2. 自动探测并接入 Cursor / Claude Code / Codex / Antigravity（推荐）
+### 第 2 步：安装并自动绑定本地助手（按系统任选一种方式）
 
-如果安装时未顺带执行 `--agent auto`，随时运行一条命令自动探测本机已安装的 IDE / CLI 并无损写入 MCP 配置与防套娃技能说明：
+安装程序会自动校验 `SHA256SUMS.txt`、部署 Rust Native Host，并自动绑定官方扩展 ID。
 
-```bash
-# 自动探测本机已安装的宿主（也可显式指定：antigravity | cursor | codex | claude | all）
-gcb-setup install-agent auto
-```
+- **Windows（二选一）**：
+  - **图形向导（推荐）**：下载并运行 `GeminiCodingBridge-Host-Setup-v*.exe`（免管理员权限，扩展 ID 留空直接下一步即可）。
+  - **PowerShell 一行安装**：
+    ```powershell
+    irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
+    ```
+- **macOS (ARM64) / Linux (x64)**：
+  - **终端一行安装**：
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
+    ```
 
-只有真正派发网页后台任务（`gcb_dispatch`）且浏览器未在线时才会按需拉起 Chrome；首次访问未授权目录会弹出原生确认框。想把后台 Worker 与日常浏览账号隔离开，可运行 `gcb-setup init-profile` 一键初始化 `~/.gcb/chrome-profile` 独立小号启动器；更多细节见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)。
+### 第 3 步：开始使用与接入本地 IDE
+
+1. **直接使用网页工作台**：打开 **Gemini 网页版** 或 **Google AI Studio**，确认扩展显示 **本地已连接**，添加要操作的本地项目目录即可使用。
+2. **接入外部 IDE / CLI（`gcb-dock`，可选但推荐）**：一条命令自动探测本机已安装的 Cursor / Claude Code / Codex / Antigravity 并无损写入 MCP 配置与防套娃技能说明：
+   ```bash
+   # 自动探测本机已安装的宿主（也可显式指定：antigravity | cursor | codex | claude | all）
+   gcb-setup install-agent auto
+   ```
+   纯本地代码检索、文件编辑与经验库工具在 Rust 侧离线直跑，只有真正派发网页后台任务（`gcb_dispatch`）且浏览器未在线时才会按需拉起 Chrome；首次访问未授权目录会弹出原生确认框。
+
+### 可选进阶配置
+
+- **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 独立小号配置目录与防休眠启动脚本（详见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)）。
+- **环境自检与修复**：遇到连接异常时运行 `gcb-host doctor --fix --connect-agents` 一键自愈修复。
 
 ## 常用指令
 
@@ -95,7 +104,7 @@ gcb-setup install-agent auto
 cd host && cargo build --release --bin gcb-host --bin gcb-setup
 ```
 
-### 2. 构建浏览器扩展（官方 Release 仅发 `google`；`chatgpt` / `all` 仅用于本地开发）
+### 2. 构建浏览器扩展
 
 ```bash
 cd extension && npm ci
@@ -103,10 +112,7 @@ cd extension && npm ci
 # 官方默认 / Release 模式：Gemini Web + Google AI Studio（输出到 .output/chrome-mv3）
 npm run build            # 或 npm run build:google / npm run zip:google
 
-# Chrome Web Store 上架专用无 key 包（google 最小权限版）：
-npm run zip:store:google
-
-# --- 以下模式仅用于本地开发运行（不再包含于 Release 发布包）---
+# 本地开发模式：
 npm run dev:all          # 或 npm run build:all（Gemini + AI Studio + ChatGPT）
 npm run dev:chatgpt      # 或 npm run build:chatgpt（仅 ChatGPT Web）
 npm run build:flavors    # CI / 本地验证全部三种编译模式的隔离与构建

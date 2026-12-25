@@ -67,13 +67,12 @@ npm ci
 npm run typecheck
 npm test
 npm run zip:flavors
-npm run zip:store:google
 ```
 
 Confirm all checks pass:
 * `npm run typecheck` — zero TypeScript errors.
 * `npm test` — all Vitest adapter & workbench regression tests pass (add a small DOM fixture test for the new selector!).
-* `npm run zip:flavors` & `npm run zip:store:google` — verifies `google` (release), `google-store` (keyless CWS), and `chatgpt` / `all` (local dev) bundles build cleanly with deterministic IDs and zero cross-flavor leakage.
+* `npm run zip:flavors` — verifies `google` (release) and `chatgpt` / `all` (local dev) bundles build cleanly with deterministic IDs and zero cross-flavor leakage.
 
 ---
 

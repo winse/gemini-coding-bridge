@@ -14,9 +14,8 @@ npm install
 
 # 官方默认 / Release 模式（输出到 extension/.output/chrome-mv3/）：
 npm run build            # google 模式：Gemini Web + Google AI Studio (ffhibmpikdoknekccejhjabgkmjmaplm)
-# npm run zip:store:google # Chrome Web Store 上架用无 key 包
 
-# --- 以下模式仅用于本地开发运行（不再包含于 Release 发布包）---
+# 本地开发模式：
 # npm run build:chatgpt  # 仅 ChatGPT Web (ajjkajddpkkbfknjndjgilnjgdgodlia)
 # npm run build:all      # 三平台全量 (iggckbceopfedelaaghgppeejbdfdolc)
 # npm run zip:flavors    # CI / 本地验证全部三种编译模式

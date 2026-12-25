@@ -36,38 +36,43 @@ Start with the three highest-leverage workflows in [`docs/recipes/`](./docs/reci
 
 ## Quick Start (2 Minutes)
 
-### Step 1: Install the Chrome Extension & Rust Native Host (Zero-Copy Binding)
+Follow these **3 main steps** to install and connect (the official extension ships with a deterministic fixed ID — no manual 32-char ID copying required):
 
-Download the latest official extension zip (`gemini-coding-bridge-extension-v*-google-chrome.zip` — Gemini Web + Google AI Studio) from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**, unzip it, and load it at `chrome://extensions/` (**Developer mode -> Load unpacked**). It ships with a deterministic fixed extension ID — **no manual 32-char ID copying required**.
+### Step 1: Install the Chrome Extension (All Platforms)
 
-Then install and auto-bind `gcb-host` + `gcb-setup` (automatically verifies `SHA256SUMS.txt` and registers the built-in extension IDs):
+1. Download and unzip `gemini-coding-bridge-extension-v*-google-chrome.zip` (Gemini Web + Google AI Studio, minimal permissions) from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**.
+2. Open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
 
-**macOS (ARM64) / Linux (x64):**
-```bash
-curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh \
-  | bash -s -- --agent auto
-```
+### Step 2: Install & Auto-Bind the Local Host (Pick One Method for Your OS)
 
-**Windows (PowerShell):**
-```powershell
-irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
-# Or run GeminiCodingBridge-Host-Setup-v*.exe (no admin required) — leave Extension ID blank to auto-bind
-```
+The installer verifies `SHA256SUMS.txt`, deploys the Rust Native Host (`gcb-host` / `gcb-setup`), and automatically binds the official extension ID.
 
-> Using a custom-built or Chrome Web Store extension ID? Pass `--extension-id <32-CHAR-ID>` (it will be placed alongside the built-in IDs). Any setup drift can be auto-repaired anytime via `gcb-host doctor --fix --connect-agents`.
+* **Windows (choose one)**:
+  * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Host-Setup-v*.exe` (no admin required; leave Extension ID blank and continue).
+  * **PowerShell one-liner**:
+    ```powershell
+    irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
+    ```
+* **macOS (ARM64) / Linux (x64)**:
+  * **Terminal one-liner**:
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
+    ```
 
-### Step 2: Connect Your Main IDE / CLI (`gcb-dock`)
+### Step 3: Start Using & Connect Your Main IDE / CLI
 
-If you didn't pass `--agent auto` above, auto-detect installed IDEs (Cursor, Claude Code, Codex, Antigravity) and connect them with one command:
+1. **Use the Web Workbench**: open **Gemini Web** or **Google AI Studio**, confirm **Local Connected**, and authorize a local project folder.
+2. **Connect Your IDE / CLI (`gcb-dock`, Optional & Recommended)**: auto-detect installed hosts (Cursor, Claude Code, Codex, Antigravity) with one command:
+   ```bash
+   # Auto-detect installed agents (or specify: antigravity | cursor | codex | claude | all)
+   gcb-setup install-agent auto
+   ```
+   Pure local workspace & lesson tools (`search`, `read_files`, `edit_files`, `lesson_search`, etc.) run **offline in Rust** — Chrome is launched on demand **only** when `gcb_dispatch` delegates a task to a web model and no live browser session is connected.
 
-```bash
-# Auto-detect installed agents (or target specific ones: antigravity | cursor | codex | claude | all)
-gcb-setup install-agent auto
-```
+### Optional
 
-* Pure local workspace & lesson tools (`search`, `read_files`, `edit_files`, `lesson_search`, etc.) run **offline in Rust** — GCB never pops up a browser window on IDE startup.
-* Chrome is launched on demand **only** when `gcb_dispatch` delegates a task to a web model and no live browser session is connected.
-* Want a separate secondary Chrome account for background workers? Run `gcb-setup init-profile` to initialize `~/.gcb/chrome-profile` with a dedicated anti-throttling launcher. See the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)** for full details.
+* **Isolated secondary Chrome profile**: run `gcb-setup init-profile` to initialize `~/.gcb/chrome-profile` with a dedicated anti-throttling launcher (see the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)**).
+* **Self-check & repair**: run `gcb-host doctor --fix --connect-agents` anytime (or pass `--extension-id <32-CHAR-ID>` during install if using a custom-built extension ID).
 
 ---
 
@@ -109,7 +114,7 @@ cd host && cargo build --release --bin gcb-host --bin gcb-setup
 
 ### 2. Build the Chrome MV3 Extension
 
-Official GitHub Releases ship only the minimal-permission **`google`** flavor (Gemini Web + Google AI Studio). The `chatgpt` and `all` flavors remain in the repo strictly for local development and source builds.
+Official GitHub Releases ship the minimal-permission **`google`** flavor (Gemini Web + Google AI Studio). The `chatgpt` and `all` flavors remain in the repo for local development and source builds.
 
 ```bash
 cd extension && npm ci
@@ -117,10 +122,7 @@ cd extension && npm ci
 # Default / Release flavor: Gemini Web + Google AI Studio
 npm run build            # or npm run build:google / npm run zip:google
 
-# Chrome Web Store keyless package (google minimal-permission flavor)
-npm run zip:store:google
-
-# Local development flavors (not included in Release artifacts)
+# Local development flavors
 npm run dev:all          # or npm run build:all (Gemini + AI Studio + ChatGPT)
 npm run dev:chatgpt      # or npm run build:chatgpt (ChatGPT Web only)
 npm run build:flavors    # CI / local build verification across all flavors
