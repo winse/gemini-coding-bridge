@@ -407,6 +407,21 @@ export default defineContentScript({
           .then(() =>
             executeFlowShotInPage(document, window.location.href, cmd, {
               drainNetEventsSince,
+              humanClickHandoffTimeoutMs: 60_000,
+              onAwaitingHumanClick: ({ shotId, creditCostZero }) => {
+                badge.update(
+                  creditCostZero
+                    ? `请点黑色 → 发送镜头 #${shotId}（0积分真实点击校验，点完自动静默保存）`
+                    : `请点黑色 → 确认发送镜头 #${shotId}（点完自动静默保存）`,
+                  'paused',
+                );
+                void chrome.runtime
+                  .sendMessage({ channel: 'gcb:flow-focus-window' })
+                  .catch(() => undefined);
+              },
+              onHumanClickCaptured: () => {
+                badge.update(`GCB Flow 渲染镜头 #${cmd.shotId} · 已发送，静默落盘中…`, 'running');
+              },
               onEvent: (ev) => {
                 if (ev.type === 'flow.paused_needs_human') {
                   badge.update(`GCB Flow 需人工处理: ${ev.reason}`, 'paused');
@@ -421,6 +436,25 @@ export default defineContentScript({
                     assetIds,
                   })
                   .catch(() => undefined);
+              },
+              saveMediaToLoopback: async ({
+                ticket,
+                mediaUrl,
+                base64Data,
+                mimeType,
+                inProjectAssetId,
+              }) => {
+                const resp = (await chrome.runtime.sendMessage({
+                  channel: 'gcb:flow-save-media-loopback',
+                  requestId: cmd.requestId,
+                  shotId: cmd.shotId,
+                  ticket,
+                  ...(mediaUrl ? { mediaUrl } : {}),
+                  ...(base64Data ? { base64Data } : {}),
+                  ...(mimeType ? { mimeType } : {}),
+                  ...(inProjectAssetId ? { inProjectAssetId } : {}),
+                })) as { ok: boolean; savedRelPath?: string; bytes?: number; error?: string } | undefined;
+                return resp ?? { ok: false, error: 'No response from background loopback save proxy' };
               },
               triggerDirectUrlDownload: async (url) => {
                 await chrome.runtime.sendMessage({

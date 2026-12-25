@@ -1198,6 +1198,31 @@ impl FlowOrchestrator {
             pacing.image_render_timeout_ms
         };
 
+        // Issue single-use loopback PUT upload tickets so the extension can save generated
+        // Flow media directly into the project directory WITHOUT triggering Chrome's "Save As" popup.
+        let mut output_upload_tickets = Vec::new();
+        if !dry_run {
+            let upload_ttl = Duration::from_millis(timeout_ms.saturating_add(180_000));
+            let dir_prefix = format!("{dir_name}/");
+            for (idx, saved_rel) in target_rel_paths.iter().enumerate() {
+                let project_rel = saved_rel
+                    .strip_prefix(&dir_prefix)
+                    .unwrap_or(saved_rel.as_str());
+                let ticket = self
+                    .asset_server
+                    .issue_upload_ticket(
+                        project_dir,
+                        project_rel,
+                        saved_rel,
+                        idx + 1,
+                        flow_stage,
+                        Some(upload_ttl),
+                    )
+                    .await?;
+                output_upload_tickets.push(ticket);
+            }
+        }
+
         let notify = Arc::new(Notify::new());
         {
             let mut guard = self.inner.lock().unwrap();
@@ -1234,6 +1259,7 @@ impl FlowOrchestrator {
                 "dryRun": dry_run,
                 "inProjectAssetIds": in_proj_ids,
                 "loopbackAssetTickets": tickets,
+                "outputUploadTickets": output_upload_tickets,
                 "targetRelPaths": target_rel_paths,
                 "timeoutMs": timeout_ms,
             }),
@@ -1246,7 +1272,9 @@ impl FlowOrchestrator {
             return Err(send_err);
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms + 5_000);
+        // Allow generous wait budget above `timeout_ms` so human-click handoff (for 0-credit
+        // `event.isTrusted` actions) plus generation render never prematurely times out in Rust.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms + 75_000);
         loop {
             let snapshot_outcome = {
                 let mut guard = self.inner.lock().unwrap();

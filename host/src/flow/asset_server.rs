@@ -6,13 +6,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub const DEFAULT_ASSET_TICKET_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_UPLOAD_TICKET_TTL: Duration = Duration::from_secs(600);
 pub const MAX_FLOW_ASSET_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB cap for local reference frame images
+pub const MAX_FLOW_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB cap for generated Flow images/videos
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -24,10 +26,29 @@ pub struct LoopbackAssetTicket {
     pub mime_type: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopbackUploadTicket {
+    pub port: u16,
+    pub path: String,
+    pub filename: String,
+    pub saved_rel_path: String,
+    pub variant_index: usize,
+    pub stage: String,
+}
+
 struct StoredTicket {
     file_path: PathBuf,
     filename: String,
     mime_type: String,
+    expires_at: Instant,
+}
+
+struct StoredUploadTicket {
+    dest_path: PathBuf,
+    filename: String,
+    saved_rel_path: String,
+    stage: String,
     expires_at: Instant,
 }
 
@@ -39,6 +60,7 @@ struct RunningAssetListener {
 struct AssetServerState {
     ttl: Duration,
     tickets: HashMap<String, StoredTicket>,
+    upload_tickets: HashMap<String, StoredUploadTicket>,
     listener: Option<RunningAssetListener>,
 }
 
@@ -59,6 +81,7 @@ impl FlowAssetServer {
             state: Arc::new(Mutex::new(AssetServerState {
                 ttl,
                 tickets: HashMap::new(),
+                upload_tickets: HashMap::new(),
                 listener: None,
             })),
         }
@@ -202,10 +225,109 @@ impl FlowAssetServer {
         })
     }
 
+    /// Issues a single-use, time-bounded (burn-on-write) loopback HTTP PUT upload ticket so the
+    /// Chrome extension can silently stream generated Flow images/videos directly into the project
+    /// directory WITHOUT triggering Chrome's "Save As" dialog or exceeding ADR-05 Native Messaging limits.
+    pub async fn issue_upload_ticket(
+        &self,
+        project_dir: &Path,
+        project_rel_path: &str,
+        saved_rel_path: &str,
+        variant_index: usize,
+        stage: &str,
+        ttl: Option<Duration>,
+    ) -> HostResult<LoopbackUploadTicket> {
+        if !matches!(stage, "image" | "video") {
+            return Err(HostError::invalid_args(format!(
+                "Unsupported Flow upload ticket stage '{stage}'"
+            )));
+        }
+        let norm_rel = project_rel_path.trim().replace('\\', "/");
+        if norm_rel.is_empty()
+            || norm_rel.starts_with('/')
+            || norm_rel.contains('\0')
+            || norm_rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(HostError::invalid_path(format!(
+                "Unsafe Flow upload destination path '{project_rel_path}'"
+            )));
+        }
+
+        let canon_project = std::fs::canonicalize(project_dir).map_err(|e| {
+            HostError::invalid_path(format!(
+                "Cannot canonicalize Flow project directory '{}': {e}",
+                project_dir.display()
+            ))
+        })?;
+        let dest_path = canon_project.join(&norm_rel);
+        let parent_dir = dest_path.parent().ok_or_else(|| {
+            HostError::invalid_path(format!(
+                "Invalid Flow upload destination '{}'",
+                dest_path.display()
+            ))
+        })?;
+        std::fs::create_dir_all(parent_dir).map_err(|e| {
+            HostError::unknown_outcome(format!(
+                "Failed creating Flow output directory '{}': {e}",
+                parent_dir.display()
+            ))
+        })?;
+        let canon_parent = std::fs::canonicalize(parent_dir).map_err(|e| {
+            HostError::invalid_path(format!(
+                "Cannot canonicalize Flow output parent '{}': {e}",
+                parent_dir.display()
+            ))
+        })?;
+        if !canon_parent.starts_with(&canon_project) {
+            return Err(HostError::permission_denied(format!(
+                "Flow upload target '{}' escapes authorized project directory '{}'",
+                canon_parent.display(),
+                canon_project.display()
+            )));
+        }
+
+        let file_name = dest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(if stage == "video" { "clip.mp4" } else { "frame.png" });
+        let safe_name = sanitize_url_filename(file_name);
+        let canonical_dest = canon_parent.join(&safe_name);
+
+        let port = self.ensure_bound().await?;
+        let token = generate_one_time_token();
+        let effective_ttl = ttl.unwrap_or(DEFAULT_UPLOAD_TICKET_TTL);
+
+        {
+            let mut guard = self.state.lock().unwrap();
+            let now = Instant::now();
+            guard.upload_tickets.retain(|_, v| v.expires_at >= now);
+            guard.upload_tickets.insert(
+                token.clone(),
+                StoredUploadTicket {
+                    dest_path: canonical_dest,
+                    filename: safe_name.clone(),
+                    saved_rel_path: saved_rel_path.trim().replace('\\', "/"),
+                    stage: stage.to_string(),
+                    expires_at: now + effective_ttl,
+                },
+            );
+        }
+
+        Ok(LoopbackUploadTicket {
+            port,
+            path: format!("/flow-upload/{token}/{safe_name}"),
+            filename: safe_name,
+            saved_rel_path: saved_rel_path.trim().replace('\\', "/"),
+            variant_index,
+            stage: stage.to_string(),
+        })
+    }
+
     pub fn shutdown(&self) {
         let tx = {
             let mut guard = self.state.lock().unwrap();
             guard.tickets.clear();
+            guard.upload_tickets.clear();
             guard.listener.take().map(|l| l.shutdown_tx)
         };
         if let Some(tx) = tx {
@@ -294,6 +416,45 @@ fn resolve_permitted_cors_origin(origin: Option<&str>) -> Result<&'static str, (
     Err(())
 }
 
+fn detect_image_extension(magic: &[u8], content_type: Option<&str>) -> Option<&'static str> {
+    if magic.len() >= 8 && &magic[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if magic.len() >= 3 && magic[0] == 0xFF && magic[1] == 0xD8 && magic[2] == 0xFF {
+        return Some("jpg");
+    }
+    if magic.len() >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if let Some(ct) = content_type {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("image/webp") {
+            return Some("webp");
+        }
+        if lower.contains("image/jpeg") || lower.contains("image/jpg") {
+            return Some("jpg");
+        }
+        if lower.contains("image/png") {
+            return Some("png");
+        }
+    }
+    None
+}
+
+fn replace_path_extension(path: &Path, new_ext: &str) -> PathBuf {
+    let mut next = path.to_path_buf();
+    next.set_extension(new_ext);
+    next
+}
+
+fn replace_rel_extension(rel: &str, new_ext: &str) -> String {
+    if let Some((prefix, _)) = rel.rsplit_once('.') {
+        format!("{prefix}.{new_ext}")
+    } else {
+        format!("{rel}.{new_ext}")
+    }
+}
+
 async fn write_asset_response(
     stream: &mut TcpStream,
     status_code: u16,
@@ -309,8 +470,8 @@ async fn write_asset_response(
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Access-Control-Allow-Origin: {cors_origin}\r\n\
-         Access-Control-Allow-Methods: GET, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, X-GCB-Flow-Asset\r\n\
+         Access-Control-Allow-Methods: GET, PUT, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type, X-GCB-Flow-Asset, X-GCB-Flow-Asset-Id\r\n\
          Access-Control-Allow-Private-Network: true\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -340,7 +501,7 @@ async fn handle_asset_http_conn(
     let parts: Vec<&str> = req_line.trim_end().split_whitespace().collect();
     if parts.len() < 2 {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             400,
             "Bad Request",
             "application/json",
@@ -354,6 +515,8 @@ async fn handle_asset_http_conn(
 
     let header_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut origin_header: Option<String> = None;
+    let mut content_length: Option<u64> = None;
+    let mut content_type_header: Option<String> = None;
     for _ in 0..64 {
         let mut line = String::new();
         let read = tokio::time::timeout_at(header_deadline, reader.read_line(&mut line))
@@ -369,15 +532,23 @@ async fn handle_asset_http_conn(
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("origin") {
-                origin_header = Some(v.trim().to_string());
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("origin") {
+                origin_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if let Ok(parsed) = val.parse::<u64>() {
+                    content_length = Some(parsed);
+                }
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type_header = Some(val.to_string());
             }
         }
     }
 
     let Ok(cors_origin) = resolve_permitted_cors_origin(origin_header.as_deref()) else {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             403,
             "Forbidden",
             "application/json",
@@ -389,7 +560,7 @@ async fn handle_asset_http_conn(
 
     if method.eq_ignore_ascii_case("OPTIONS") {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             204,
             "No Content",
             "text/plain",
@@ -399,14 +570,207 @@ async fn handle_asset_http_conn(
         .await;
     }
 
+    if method.eq_ignore_ascii_case("PUT") {
+        // Expected route: `/flow-upload/<64_hex_token>/<filename>`
+        let Some(rest) = target.strip_prefix("/flow-upload/") else {
+            return write_asset_response(
+                reader.into_inner(),
+                404,
+                "Not Found",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Not found"}"#,
+            )
+            .await;
+        };
+        let Some((token, requested_filename)) = rest.split_once('/') else {
+            return write_asset_response(
+                reader.into_inner(),
+                404,
+                "Not Found",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Missing upload ticket token or filename"}"#,
+            )
+            .await;
+        };
+        let Some(expected_len) = content_length else {
+            return write_asset_response(
+                reader.into_inner(),
+                411,
+                "Length Required",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Content-Length header is required"}"#,
+            )
+            .await;
+        };
+        if expected_len == 0 || expected_len > MAX_FLOW_UPLOAD_BYTES {
+            return write_asset_response(
+                reader.into_inner(),
+                413,
+                "Payload Too Large",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Upload payload outside allowed size bounds"}"#,
+            )
+            .await;
+        }
+
+        // Burn-on-write: atomically pop the upload ticket on first access!
+        let popped = {
+            let mut guard = state.lock().unwrap();
+            guard.upload_tickets.remove(token)
+        };
+        let Some(ticket) = popped else {
+            return write_asset_response(
+                reader.into_inner(),
+                404,
+                "Not Found",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Invalid or already-consumed Flow upload ticket"}"#,
+            )
+            .await;
+        };
+        if Instant::now() > ticket.expires_at {
+            return write_asset_response(
+                reader.into_inner(),
+                410,
+                "Gone",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Flow upload ticket expired"}"#,
+            )
+            .await;
+        }
+        if requested_filename != ticket.filename {
+            return write_asset_response(
+                reader.into_inner(),
+                404,
+                "Not Found",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Upload ticket filename mismatch"}"#,
+            )
+            .await;
+        }
+
+        let parent = ticket.dest_path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_path = parent.join(format!(".gcb-flow-upload-{}.tmp", Uuid::new_v4()));
+        let mut tmp_file = match tokio::fs::File::create(&tmp_path).await {
+            Ok(f) => f,
+            Err(_) => {
+                return write_asset_response(
+                    reader.into_inner(),
+                    500,
+                    "Internal Server Error",
+                    "application/json",
+                    cors_origin,
+                    br#"{"error":"Failed creating temp output file"}"#,
+                )
+                .await;
+            }
+        };
+
+        let mut remaining = expected_len;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut magic = Vec::with_capacity(16);
+        let upload_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let mut read_failed = false;
+
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let read_res = tokio::time::timeout_at(upload_deadline, reader.read(&mut buf[..to_read])).await;
+            match read_res {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                    read_failed = true;
+                    break;
+                }
+                Ok(Ok(n_read)) => {
+                    if magic.len() < 16 {
+                        let take = (16 - magic.len()).min(n_read);
+                        magic.extend_from_slice(&buf[..take]);
+                    }
+                    if tmp_file.write_all(&buf[..n_read]).await.is_err() {
+                        read_failed = true;
+                        break;
+                    }
+                    remaining -= n_read as u64;
+                }
+            }
+        }
+
+        if read_failed || tmp_file.flush().await.is_err() {
+            drop(tmp_file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return write_asset_response(
+                reader.into_inner(),
+                400,
+                "Bad Request",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Incomplete or aborted upload stream"}"#,
+            )
+            .await;
+        }
+        drop(tmp_file);
+
+        let (final_dest, final_saved_rel) = if ticket.stage == "image" {
+            if let Some(ext) = detect_image_extension(&magic, content_type_header.as_deref()) {
+                (
+                    replace_path_extension(&ticket.dest_path, ext),
+                    replace_rel_extension(&ticket.saved_rel_path, ext),
+                )
+            } else {
+                (ticket.dest_path.clone(), ticket.saved_rel_path.clone())
+            }
+        } else {
+            (ticket.dest_path.clone(), ticket.saved_rel_path.clone())
+        };
+
+        // Atomic swap into final destination (on Windows remove existing file first if present)
+        if final_dest.exists() {
+            let _ = tokio::fs::remove_file(&final_dest).await;
+        }
+        if tokio::fs::rename(&tmp_path, &final_dest).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return write_asset_response(
+                reader.into_inner(),
+                500,
+                "Internal Server Error",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Failed committing uploaded Flow output file"}"#,
+            )
+            .await;
+        }
+
+        let resp_body = serde_json::json!({
+            "ok": true,
+            "savedRelPath": final_saved_rel,
+            "bytes": expected_len,
+        })
+        .to_string();
+        return write_asset_response(
+            reader.into_inner(),
+            200,
+            "OK",
+            "application/json",
+            cors_origin,
+            resp_body.as_bytes(),
+        )
+        .await;
+    }
+
     if !method.eq_ignore_ascii_case("GET") {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             405,
             "Method Not Allowed",
             "application/json",
             cors_origin,
-            br#"{"error":"Only GET and OPTIONS are permitted"}"#,
+            br#"{"error":"Only GET, PUT, and OPTIONS are permitted"}"#,
         )
         .await;
     }
@@ -414,7 +778,7 @@ async fn handle_asset_http_conn(
     // Expected route: `/flow-asset/<64_hex_token>/<filename>`
     let Some(rest) = target.strip_prefix("/flow-asset/") else {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             404,
             "Not Found",
             "application/json",
@@ -425,7 +789,7 @@ async fn handle_asset_http_conn(
     };
     let Some((token, requested_filename)) = rest.split_once('/') else {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             404,
             "Not Found",
             "application/json",
@@ -443,7 +807,7 @@ async fn handle_asset_http_conn(
 
     let Some(ticket) = popped else {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             404,
             "Not Found",
             "application/json",
@@ -455,7 +819,7 @@ async fn handle_asset_http_conn(
 
     if Instant::now() > ticket.expires_at {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             410,
             "Gone",
             "application/json",
@@ -467,7 +831,7 @@ async fn handle_asset_http_conn(
 
     if requested_filename != ticket.filename {
         return write_asset_response(
-            &mut stream,
+            reader.into_inner(),
             404,
             "Not Found",
             "application/json",
@@ -480,7 +844,7 @@ async fn handle_asset_http_conn(
     match tokio::fs::read(&ticket.file_path).await {
         Ok(bytes) => {
             write_asset_response(
-                &mut stream,
+                reader.into_inner(),
                 200,
                 "OK",
                 &ticket.mime_type,
@@ -491,7 +855,7 @@ async fn handle_asset_http_conn(
         }
         Err(_) => {
             write_asset_response(
-                &mut stream,
+                reader.into_inner(),
                 404,
                 "Not Found",
                 "application/json",

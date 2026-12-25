@@ -126,7 +126,7 @@ export function classifyFlowRpcPayload(
 
   const mediaUrls: string[] = [];
   const urlMatches = normalizedBody.matchAll(
-    /https:\/\/(?:storage\.googleapis\.com|lh\d+\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com)\/[^\s"'\\<>]+/gi,
+    /https:\/\/(?:storage\.googleapis\.com|lh\d+\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com|flow\.google\.com\/asb)\/[^\s"'\\<>]+/gi,
   );
   for (const m of urlMatches) {
     if (m[0] && !mediaUrls.includes(m[0])) {

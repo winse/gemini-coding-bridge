@@ -21,14 +21,18 @@ const DEFAULT_FLOW_HYDRATION_TIMEOUT_MS = 8_000;
 const DEFAULT_FLOW_HYDRATION_POLL_MS = 200;
 
 const KNOWN_FLOW_MODEL_PATTERNS: ReadonlyArray<{ pattern: RegExp; canonical: string }> = [
+  { pattern: /\bnano\s*banana\s*3\b/i, canonical: 'nano-banana-3' },
+  { pattern: /\bnano\s*banana\s*2\.1\b/i, canonical: 'nano-banana-2.1' },
+  { pattern: /\bnano\s*banana\s*2\s*lite\b/i, canonical: 'nano-banana-2-lite' },
   { pattern: /\bnano\s*banana\s*2\b/i, canonical: 'nano-banana-2' },
   { pattern: /\bnano\s*banana\s*pro\b/i, canonical: 'nano-banana-pro' },
   { pattern: /\bnano\s*banana\b/i, canonical: 'nano-banana' },
+  { pattern: /\bomni\s*1\.2\s*flash\b/i, canonical: 'omni-1.2-flash' },
   { pattern: /\bimagen\s*4\b/i, canonical: 'imagen-4' },
   { pattern: /\bimagen\s*3\b/i, canonical: 'imagen-3' },
-  { pattern: /\bveo\s*3\.1\s*fast\b/i, canonical: 'veo-3.1-fast' },
-  { pattern: /\bveo\s*3\.1\s*lite\b/i, canonical: 'veo-3.1-lite' },
-  { pattern: /\bveo\s*3\.1\s*quality\b/i, canonical: 'veo-3.1-quality' },
+  { pattern: /\bveo\s*3\.1\s*-?\s*fast\b/i, canonical: 'veo-3.1-fast' },
+  { pattern: /\bveo\s*3\.1\s*-?\s*lite\b/i, canonical: 'veo-3.1-lite' },
+  { pattern: /\bveo\s*3\.1\s*-?\s*quality\b/i, canonical: 'veo-3.1-quality' },
   { pattern: /\bveo\s*3\.1\b/i, canonical: 'veo-3.1' },
   { pattern: /\bveo\s*3\b/i, canonical: 'veo-3' },
   { pattern: /\bveo\s*2\b/i, canonical: 'veo-2' },
@@ -377,12 +381,20 @@ export function parseFlowCreditsRemaining(doc: Document): number | undefined {
   }
 
   for (const node of candidates) {
+    if (node.closest('flow-credit-cost-label, .credit-cost-tooltip, .settings-credit-cost')) {
+      continue;
+    }
     const rawData = node.getAttribute('data-credits');
     if (rawData && /^\d+$/.test(rawData.trim())) {
       return Number(rawData.trim());
     }
     const combined = `${node.getAttribute('aria-label') ?? ''} ${node.textContent ?? ''}`.trim();
-    const enMatch = combined.match(/([0-9][0-9,]*)\s*(?:ai\s*)?credits?(?:\s*(?:left|remaining))?/i);
+    if (/generating\s+will\s+use|summary\s*·/i.test(combined)) {
+      continue;
+    }
+    const enMatch = combined.match(
+      /([0-9][0-9,]*)\s*(?:(?:google\s*flow|ai)\s*)?credits?(?:\s*(?:left|remaining))?/i,
+    );
     if (enMatch?.[1]) {
       const parsed = Number(enMatch[1].replace(/,/g, ''));
       if (Number.isFinite(parsed)) return parsed;

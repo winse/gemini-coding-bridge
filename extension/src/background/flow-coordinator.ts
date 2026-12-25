@@ -6,6 +6,8 @@ import {
   FlowHostCommand,
   FlowLoopbackFetchRequestMessage,
   FlowLoopbackFetchResponseMessage,
+  FlowLoopbackSaveMediaRequestMessage,
+  FlowLoopbackSaveMediaResponseMessage,
   FlowSlotAssetsMessage,
 } from '../adapter/flow/types';
 import { HostCommandEnvelope } from '../native/transport';
@@ -20,6 +22,7 @@ export const FLOW_TAB_QUERY_PATTERNS: readonly string[] = [
 const COMPACT_FLOW_WINDOW_WIDTH = 960;
 const COMPACT_FLOW_WINDOW_HEIGHT = 720;
 const STRICT_LOOPBACK_ASSET_PATH_RE = /^\/flow-asset\/[0-9a-f]{32,128}\/[^/?#]+$/i;
+const STRICT_LOOPBACK_UPLOAD_PATH_RE = /^\/flow-upload\/[0-9a-f]{32,128}\/[^/?#]+$/i;
 
 export function isTrustedFlowTabUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
@@ -108,6 +111,25 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function isSameOriginCookieMediaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'flow.google.com' || host === 'labs.google';
+  } catch {
+    return false;
+  }
 }
 
 export interface FlowBackgroundCoordinatorOptions {
@@ -644,6 +666,14 @@ export class FlowBackgroundCoordinator {
               >['loopbackAssetTickets'],
             }
           : {}),
+        ...(Array.isArray(p.outputUploadTickets)
+          ? {
+              outputUploadTickets: p.outputUploadTickets as Extract<
+                FlowHostCommand,
+                { type: 'flow.exec_shot' }
+              >['outputUploadTickets'],
+            }
+          : {}),
         targetRelPaths: Array.isArray(p.targetRelPaths) ? p.targetRelPaths.map(String) : [],
         ...(typeof p.timeoutMs === 'number' ? { timeoutMs: p.timeoutMs } : {}),
       };
@@ -827,6 +857,141 @@ export class FlowBackgroundCoordinator {
           };
           sendResponse(failResp);
         });
+      return true;
+    }
+
+    if (channel === 'gcb:flow-focus-window') {
+      if (!isTrustedFlowTab) {
+        sendResponse({ ok: false, error: 'Untrusted Flow focus sender' });
+        return false;
+      }
+      const tabId = sender.tab?.id ?? this.managedFlowTabId;
+      const windowId = sender.tab?.windowId ?? this.managedFlowWindowId;
+      void (async () => {
+        if (typeof tabId === 'number') {
+          await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+        }
+        if (typeof windowId === 'number' && chrome.windows?.update) {
+          await chrome.windows
+            .update(windowId, { focused: true, state: 'normal' })
+            .catch(() => undefined);
+        }
+      })().then(() => sendResponse({ ok: true }));
+      return true;
+    }
+
+    if (channel === 'gcb:flow-save-media-loopback') {
+      if (!isTrustedFlowTab) {
+        sendResponse({ ok: false, error: 'Untrusted loopback media save sender' });
+        return false;
+      }
+      const req = rawMsg as FlowLoopbackSaveMediaRequestMessage;
+      const ticket = req.ticket;
+      if (
+        !ticket ||
+        !Number.isInteger(ticket.port) ||
+        ticket.port < 1024 ||
+        ticket.port > 65535 ||
+        typeof ticket.path !== 'string' ||
+        !STRICT_LOOPBACK_UPLOAD_PATH_RE.test(ticket.path)
+      ) {
+        const bad: FlowLoopbackSaveMediaResponseMessage = {
+          ok: false,
+          error: 'Rejected invalid Flow loopback upload ticket',
+        };
+        sendResponse(bad);
+        return false;
+      }
+      if (!req.base64Data && (typeof req.mediaUrl !== 'string' || !isTrustedFlowMediaUrl(req.mediaUrl))) {
+        const bad: FlowLoopbackSaveMediaResponseMessage = {
+          ok: false,
+          error: 'Rejected untrusted Flow media URL for loopback save',
+        };
+        sendResponse(bad);
+        return false;
+      }
+
+      void (async () => {
+        let bodyBytes: Uint8Array;
+        let contentType = req.mimeType || (ticket.stage === 'video' ? 'video/mp4' : 'image/png');
+        if (typeof req.base64Data === 'string' && req.base64Data.length > 0) {
+          bodyBytes = base64ToUint8Array(req.base64Data);
+        } else {
+          const mediaUrl = req.mediaUrl!;
+          const primaryCreds: RequestCredentials = isSameOriginCookieMediaUrl(mediaUrl)
+            ? 'include'
+            : 'omit';
+          let mediaResp = await fetch(mediaUrl, {
+            method: 'GET',
+            credentials: primaryCreds,
+            cache: 'no-store',
+          }).catch(() => null);
+          if (!mediaResp || !mediaResp.ok) {
+            const altCreds: RequestCredentials = primaryCreds === 'include' ? 'omit' : 'include';
+            mediaResp = await fetch(mediaUrl, {
+              method: 'GET',
+              credentials: altCreds,
+              cache: 'no-store',
+            });
+          }
+          if (!mediaResp.ok) {
+            throw new Error(`Fetching Flow media failed with HTTP ${mediaResp.status}`);
+          }
+          const respCt = mediaResp.headers.get('content-type');
+          if (respCt && respCt.trim()) {
+            contentType = respCt.trim();
+          }
+          const buf = await mediaResp.arrayBuffer();
+          bodyBytes = new Uint8Array(buf);
+        }
+
+        if (bodyBytes.byteLength === 0) {
+          throw new Error('Fetched Flow media payload was empty (0 bytes)');
+        }
+
+        const putResp = await fetch(`http://127.0.0.1:${ticket.port}${ticket.path}`, {
+          method: 'PUT',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': contentType,
+            'X-GCB-Flow-Asset': '1',
+          },
+          body: bodyBytes.buffer as ArrayBuffer,
+        });
+        if (!putResp.ok) {
+          throw new Error(`Loopback upload server returned HTTP ${putResp.status}`);
+        }
+        const putJson = (await putResp.json().catch(() => ({}))) as {
+          savedRelPath?: string;
+          bytes?: number;
+        };
+        const savedRelPath =
+          typeof putJson.savedRelPath === 'string' && putJson.savedRelPath.trim()
+            ? putJson.savedRelPath.trim()
+            : ticket.savedRelPath;
+
+        // Clear any download slot expectation for this shot variant and immediately notify Rust orchestrator!
+        await this.reportFlowEvent({
+          type: 'flow.asset_saved',
+          requestId: req.requestId,
+          shotId: req.shotId,
+          variantIndex: ticket.variantIndex,
+          savedRelPath,
+          ...(req.inProjectAssetId ? { inProjectAssetId: req.inProjectAssetId } : {}),
+        });
+        const okResp: FlowLoopbackSaveMediaResponseMessage = {
+          ok: true,
+          savedRelPath,
+          bytes: putJson.bytes ?? bodyBytes.byteLength,
+        };
+        sendResponse(okResp);
+      })().catch((err) => {
+        const failResp: FlowLoopbackSaveMediaResponseMessage = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        sendResponse(failResp);
+      });
       return true;
     }
 

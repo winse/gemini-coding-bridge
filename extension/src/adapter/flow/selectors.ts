@@ -94,6 +94,7 @@ export const FLOW_TIERED_SELECTORS = {
   agentModeToggle: {
     primary: [
       '[data-flow-anchor="agent-toggle"]',
+      'flow-agent-mode-switch button.switch',
       '[data-testid*="agent-mode" i]',
       'button[data-testid*="agent-toggle" i]',
       '[role="switch"][data-testid*="agent" i]',
@@ -112,6 +113,8 @@ export const FLOW_TIERED_SELECTORS = {
   modelSelector: {
     primary: [
       '[data-flow-anchor="model-selector"]',
+      'button[aria-label="Select model family" i]',
+      'button.settings-trigger-button',
       '[data-testid*="model-selector" i]',
       'button[data-testid*="model-picker" i]',
     ],
@@ -120,6 +123,7 @@ export const FLOW_TIERED_SELECTORS = {
       'button[aria-haspopup="menu"][aria-label*="model" i]',
       'button[aria-label*="Veo" i]',
       'button[aria-label*="Nano Banana" i]',
+      'button[aria-label*="Omni" i]',
       'button[aria-label*="Imagen" i]',
     ],
     semantic: [
@@ -131,6 +135,8 @@ export const FLOW_TIERED_SELECTORS = {
   aspectRatioSelector: {
     primary: [
       '[data-flow-anchor="aspect-ratio"]',
+      'button.aspect-ratio-menu-trigger',
+      'flow-toggles[aria-label="Aspect ratio" i]',
       '[data-testid*="aspect-ratio" i]',
     ],
     fallback: [
@@ -148,6 +154,7 @@ export const FLOW_TIERED_SELECTORS = {
   outputCountSelector: {
     primary: [
       '[data-flow-anchor="output-count"]',
+      'flow-toggles[aria-label="Output count" i]',
       '[data-testid*="output-count" i]',
       '[data-testid*="candidate-count" i]',
     ],
@@ -185,6 +192,11 @@ export const FLOW_TIERED_SELECTORS = {
   assetCard: {
     primary: [
       '[data-flow-asset-id]',
+      'flow-grid-tile-container',
+      'flow-chat-media-gallery .media-card[data-tile-id]',
+      'flow-image-tile',
+      'flow-video-tile',
+      '[data-tile-id]',
       '[data-testid*="asset-card" i]',
       '[data-testid*="generation-card" i]',
       '[data-testid*="media-card" i]',
@@ -203,6 +215,7 @@ export const FLOW_TIERED_SELECTORS = {
   downloadButton: {
     primary: [
       '[data-flow-anchor="download-button"]',
+      'button.download-button',
       'button[data-testid*="download" i]',
       'a[data-testid*="download" i]',
     ],

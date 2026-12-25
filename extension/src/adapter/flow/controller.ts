@@ -25,22 +25,39 @@ import {
   FlowGenerationMode,
   FlowHostCommand,
   FlowLoopbackAssetTicket,
+  FlowLoopbackUploadTicket,
   FlowNetHookEvent,
 } from './types';
 
 export type ExecShotCommand = Extract<FlowHostCommand, { type: 'flow.exec_shot' }>;
 
+export interface FlowLoopbackSaveParams {
+  ticket: FlowLoopbackUploadTicket;
+  mediaUrl?: string;
+  base64Data?: string;
+  mimeType?: string;
+  inProjectAssetId?: string;
+}
+
 export interface FlowControllerDeps {
   /** Fetches a one-time loopback asset (`http://127.0.0.1:<port>/flow-asset/<token>/<file>`) as a `File`. */
   fetchLoopbackAsset?: (ticket: FlowLoopbackAssetTicket) => Promise<File>;
+  /** Saves generated Flow media directly to `gcb-host` via single-use loopback PUT (zero "Save As" dialog). */
+  saveMediaToLoopback?: (
+    params: FlowLoopbackSaveParams,
+  ) => Promise<{ ok: boolean; savedRelPath?: string; bytes?: number; error?: string }>;
   /** Reads buffered MAIN-world read-only RPC events observed since `sinceMs`. */
   drainNetEventsSince?: (sinceMs: number) => FlowNetHookEvent[];
   /** Emits intermediate `FlowExtensionEvent` frames (`flow.shot_submitted`, `flow.paused_needs_human`). */
   onEvent?: (ev: FlowExtensionEvent) => void;
   /** Synchronizes discovered in-project asset IDs to background `FlowDownloadRouter` BEFORE triggering downloads. */
   onDiscoveredAssetIds?: (assetIds: string[]) => Promise<void> | void;
-  /** Optional fallback download trigger via background `chrome.downloads.download` if card uses a direct URL without `<a download>`. */
+  /** Optional fallback download trigger via background `chrome.downloads.download` if loopback save is unavailable. */
   triggerDirectUrlDownload?: (url: string) => Promise<void>;
+  /** Called when Flow enforces `event.isTrusted` (0-credit action) and controller waits for a genuine physical click. */
+  onAwaitingHumanClick?: (info: { shotId: string; route: string; creditCostZero: boolean }) => void;
+  /** Called immediately once the user's genuine physical click is captured during human-click handoff. */
+  onHumanClickCaptured?: (signal: string) => void;
   /** Polling interval override for unit tests (default `250` ms). */
   pollIntervalMs?: number;
   /** Max wait for Flow's Generate button to become enabled after prompt entry (default `2000` ms). */
@@ -49,6 +66,8 @@ export interface FlowControllerDeps {
   hydrationTimeoutMs?: number;
   /** Per-attempt wait for Flow to confirm a submission click/Enter before escalating fallback (default `1500` ms). */
   submitConfirmTimeoutMs?: number;
+  /** Max wait for user's physical click when Flow enforces `event.isTrusted` on 0-credit shots (default `0` in tests; `60000` in live content script). */
+  humanClickHandoffTimeoutMs?: number;
 }
 
 export type FlowPromptWriteMethod =
@@ -151,7 +170,168 @@ const MODE_LABELS: Record<FlowGenerationMode, RegExp> = {
     /ingredients?\s*to\s*video|^(?:ingredients|reference(?:\s*images?)?)$|参考图生视频|素材生视频/i,
 };
 
+const FLOW_DIRECT_SLASH_COMMANDS: Record<
+  FlowGenerationMode,
+  { command: string; chipRe: RegExp }
+> = {
+  text_to_image: { command: '/image', chipRe: /\bimage\b/i },
+  frames_to_video: { command: '/animate', chipRe: /\banimate\b/i },
+  ingredients_to_video: { command: '/video', chipRe: /\bvideo\b/i },
+};
+
 const UPLOAD_ACTION_LABEL_RE = /\b(?:add\s+ingredients?|add\s+frames?|upload)\b/i;
+
+function getLiveFlowPathname(doc: Document, fallbackRoute: string): string {
+  try {
+    if (doc.location?.href && /^https?:\/\/(?:flow\.google\.com|labs\.google)/i.test(doc.location.href)) {
+      return new URL(doc.location.href).pathname || fallbackRoute;
+    }
+  } catch {
+    // keep fallback
+  }
+  return fallbackRoute;
+}
+
+/**
+ * Navigates from Flow `/` home, `/projects`, or `/project/<id>/chat/...` into a Direct Studio
+ * Media Grid canvas (`/project/<id>`, non-chat) using Flow's normal navigation buttons
+ * (`New project` and left-rail `All media`), which require no `event.isTrusted` check.
+ */
+async function ensureDirectStudioCanvasRoute(
+  doc: Document,
+  initialRoute: string,
+  opts?: { pollIntervalMs?: number },
+): Promise<string> {
+  const stepMs = Math.max(20, Math.min(100, opts?.pollIntervalMs ?? 60));
+  let route = getLiveFlowPathname(doc, initialRoute);
+
+  // 1. From `/` or `/projects` -> click `New project` if rendered on the page
+  if (route === '/' || route === '/projects' || route === '/projects/') {
+    const newProjBtn = Array.from(
+      doc.querySelectorAll<HTMLButtonElement>(
+        'button.projects-grid-new-project-button, button.new-project-button',
+      ),
+    ).find((el) => !isInsideGcbUi(el) && isElementVisible(el) && !el.disabled);
+    if (newProjBtn) {
+      newProjBtn.click();
+      const navDeadline = Date.now() + 8_000;
+      while (Date.now() < navDeadline) {
+        await sleep(stepMs);
+        route = getLiveFlowPathname(doc, route);
+        if (/\/project\/[^/]+/i.test(route)) {
+          break;
+        }
+      }
+      await sleep(Math.min(250, stepMs * 3));
+    }
+  }
+
+  // 2. From `/project/<id>/chat/...` -> click left-rail `All media` (`a.library-nav-item`)
+  if (/\/project\/[^/]+\/chat(?:\/|$)/i.test(route)) {
+    const allMediaLink = Array.from(
+      doc.querySelectorAll<HTMLElement>(
+        'a.library-nav-item[href^="/project/"], flow-agent-centric-nav-rail a[href^="/project/"]:not([href*="/chat"]):not([href*="/tools"]):not([href*="/trash"])',
+      ),
+    ).find((el) => !isInsideGcbUi(el) && isElementVisible(el));
+    if (allMediaLink) {
+      allMediaLink.click();
+      const navDeadline = Date.now() + 5_000;
+      while (Date.now() < navDeadline) {
+        await sleep(stepMs);
+        route = getLiveFlowPathname(doc, route);
+        if (/\/project\/[^/]+/i.test(route) && !/\/chat(?:\/|$)/i.test(route)) {
+          break;
+        }
+      }
+      await sleep(Math.min(250, stepMs * 3));
+    }
+  }
+
+  return route;
+}
+
+async function trySwitchFlowDirectSlashCommand(
+  doc: Document,
+  targetMode: FlowGenerationMode,
+): Promise<boolean> {
+  const agentBox = doc.querySelector('flow-creative-agent-prompt-box');
+  if (!agentBox || isInsideGcbUi(agentBox)) return false;
+
+  const spec = FLOW_DIRECT_SLASH_COMMANDS[targetMode];
+  const existingChip = doc.querySelector<HTMLElement>('flow-direct-command-chip');
+  if (existingChip && !isInsideGcbUi(existingChip) && isElementVisible(existingChip)) {
+    const chipText = (existingChip.textContent ?? '').trim();
+    if (spec.chipRe.test(chipText)) {
+      return true;
+    }
+    const removeBtn = existingChip.querySelector<HTMLButtonElement>(
+      'button[aria-label*="Remove command" i], button',
+    );
+    if (removeBtn) {
+      removeBtn.click();
+      await sleep(50);
+    }
+  }
+
+  const promptHit = queryFlowAnchor(doc, 'promptInput');
+  if (!promptHit) return false;
+  const el = promptHit.element;
+
+  // Trigger Flow 2026 direct slash command menu (`/image`, `/video`, `/animate`)
+  const findSlashOption = (): HTMLElement | undefined =>
+    Array.from(
+      doc.querySelectorAll<HTMLElement>(
+        'flow-direct-command-menu [role="option"], [role="listbox"][aria-label="Commands" i] [role="option"]',
+      ),
+    ).find(
+      (opt) =>
+        !isInsideGcbUi(opt) &&
+        isElementVisible(opt) &&
+        (opt.textContent ?? '').toLowerCase().includes(spec.command),
+    );
+
+  let option = findSlashOption();
+  if (!option) {
+    runWithTemporaryHostFocus(doc, () =>
+      runAllowingProgrammaticComposerWrite(doc, () => {
+        el.focus();
+        if (typeof doc.execCommand === 'function') {
+          try {
+            selectFlowEditable(doc, el, true);
+            doc.execCommand('selectAll', false);
+            doc.execCommand('delete', false);
+            doc.execCommand('insertText', false, '/');
+          } catch {
+            // fallback below
+          }
+        }
+        if (readComposerInputText(el) !== '/') {
+          writeFlowProseMirrorFallback(doc, el, '/');
+        }
+      }),
+    );
+    const menuDeadline = Date.now() + 450;
+    while (Date.now() < menuDeadline) {
+      await sleep(30);
+      option = findSlashOption();
+      if (option) break;
+    }
+  }
+
+  if (!option) {
+    return false;
+  }
+  option.click();
+  const chipDeadline = Date.now() + 450;
+  while (Date.now() < chipDeadline) {
+    await sleep(30);
+    const chip = doc.querySelector<HTMLElement>('flow-direct-command-chip');
+    if (chip && !isInsideGcbUi(chip) && isElementVisible(chip)) {
+      return true;
+    }
+  }
+  return true;
+}
 
 export async function switchFlowGenerationMode(
   doc: Document,
@@ -191,7 +371,7 @@ export async function switchFlowGenerationMode(
     const role = (switcher.element.getAttribute('role') ?? '').trim().toLowerCase();
     const hasPopup = switcher.element.hasAttribute('aria-haspopup');
     if ((role === 'tab' || role === 'tablist') && !hasPopup) {
-      return false;
+      return await trySwitchFlowDirectSlashCommand(doc, targetMode);
     }
     switcher.element.click();
     await sleep(60);
@@ -210,6 +390,20 @@ export async function switchFlowGenerationMode(
       return true;
     }
   }
+
+  // Flow 2026 agent-centric Direct Studio canvas: activate direct generation via `/image`, `/video`, or `/animate`
+  return await trySwitchFlowDirectSlashCommand(doc, targetMode);
+}
+
+function modelMatchesOption(targetModel: string, optionText: string): boolean {
+  const targetNorm = targetModel.trim().toLowerCase().replace(/[-_\s.]+/g, '');
+  const optNorm = optionText.trim().toLowerCase().replace(/[-_\s.]+/g, '');
+  if (!targetNorm || !optNorm) return false;
+  if (optNorm === targetNorm || optNorm.includes(targetNorm)) return true;
+  // Flow 2026 model family aliases (e.g., `nano-banana-2` -> `Nano Banana 2.1` / `Nano Banana 2 Lite`;
+  // `veo-3.1-fast` -> `Veo 3.1 - Lite` when Fast is absent)
+  if (targetNorm === 'nanobanana2' && /nanobanana(?:21|2lite|3)/.test(optNorm)) return true;
+  if (targetNorm === 'veo31fast' && /veo31(?:fast|lite)/.test(optNorm)) return true;
   return false;
 }
 
@@ -217,92 +411,148 @@ export async function applyFlowGenerationOptions(
   doc: Document,
   opts: { model: string; aspectRatio: FlowAspectRatio; outputCount: 1 | 2 },
 ): Promise<void> {
-  // 1. Model selection (best-effort when interactive model picker exists)
-  if (opts.model.trim()) {
-    const targetNorm = opts.model.trim().toLowerCase().replace(/[-_\s]+/g, '');
-    const modelTrigger = queryFlowAnchor(doc, 'modelSelector');
-    if (modelTrigger) {
-      const currentText = `${modelTrigger.element.getAttribute('aria-label') ?? ''} ${modelTrigger.element.textContent ?? ''}`
-        .toLowerCase()
-        .replace(/[-_\s]+/g, '');
-      if (!currentText.includes(targetNorm)) {
-        modelTrigger.element.click();
-        await sleep(50);
-        const options = Array.from(
-          doc.querySelectorAll<HTMLElement>('[role="option"], [role="menuitemradio"], [data-model-id]'),
-        ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
-        const match = options.find((el) => {
-          const id = (el.getAttribute('data-model-id') ?? '').toLowerCase().replace(/[-_\s]+/g, '');
-          const txt = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`
-            .toLowerCase()
-            .replace(/[-_\s]+/g, '');
-          return id === targetNorm || txt.includes(targetNorm);
-        });
-        if (match) {
-          match.click();
-          await sleep(40);
+  // Flow 2026 Direct Studio keeps model / ratio / output count inside the `button.settings-trigger-button` popover.
+  const settingsTrigger = Array.from(
+    doc.querySelectorAll<HTMLButtonElement>('button.settings-trigger-button[aria-label*="Settings trigger" i], button.settings-trigger-button'),
+  ).find((el) => !isInsideGcbUi(el) && isElementVisible(el) && !el.disabled);
+  let openedSettingsPopover = false;
+  if (settingsTrigger && !doc.querySelector('flow-prompt-box-settings')) {
+    settingsTrigger.click();
+    openedSettingsPopover = true;
+    await sleep(60);
+  }
+
+  try {
+    // 1. Model selection (best-effort when interactive model picker exists)
+    if (opts.model.trim()) {
+      const explicitModelBtn = Array.from(
+        doc.querySelectorAll<HTMLElement>(
+          'flow-prompt-box-settings button[aria-label="Select model family" i], button[aria-label="Select model family" i]',
+        ),
+      ).find((el) => !isInsideGcbUi(el) && isElementVisible(el));
+      const modelTrigger = explicitModelBtn
+        ? { element: explicitModelBtn }
+        : queryFlowAnchor(doc, 'modelSelector');
+      if (modelTrigger && modelTrigger.element !== settingsTrigger) {
+        const currentText = `${modelTrigger.element.getAttribute('aria-label') ?? ''} ${modelTrigger.element.textContent ?? ''}`;
+        if (!modelMatchesOption(opts.model, currentText)) {
+          modelTrigger.element.click();
+          await sleep(60);
+          const options = Array.from(
+            doc.querySelectorAll<HTMLElement>(
+              '[role="option"], [role="menuitem"], [role="menuitemradio"], [data-model-id], flow-menu-item button',
+            ),
+          ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
+          const exact = options.find((el) => {
+            const id = (el.getAttribute('data-model-id') ?? '').toLowerCase().replace(/[-_\s.]+/g, '');
+            const targetNorm = opts.model.trim().toLowerCase().replace(/[-_\s.]+/g, '');
+            const txt = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`
+              .toLowerCase()
+              .replace(/[-_\s.]+/g, '');
+            return id === targetNorm || txt.includes(targetNorm);
+          });
+          const match =
+            exact ??
+            options.find((el) =>
+              modelMatchesOption(
+                opts.model,
+                `${el.getAttribute('data-model-id') ?? ''} ${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`,
+              ),
+            );
+          if (match) {
+            match.click();
+            await sleep(40);
+          }
         }
       }
     }
-  }
 
-  // 2. Aspect ratio (`16:9` | `9:16`) — open dropdown trigger first if option isn't already rendered
-  const findRatioButton = (): HTMLElement | undefined =>
-    Array.from(
-      doc.querySelectorAll<HTMLElement>(
-        `[data-aspect-ratio="${opts.aspectRatio}"], button[aria-label*="${opts.aspectRatio}"], [role="radio"][aria-label*="${opts.aspectRatio}"], [role="option"][aria-label*="${opts.aspectRatio}"], [role="menuitemradio"][aria-label*="${opts.aspectRatio}"]`,
-      ),
-    ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el))[0];
+    // 2. Aspect ratio (`16:9` | `9:16`) — supports direct buttons, `flow-toggles`, and `button.aspect-ratio-menu-trigger`
+    const findRatioButton = (): HTMLElement | undefined =>
+      Array.from(
+        doc.querySelectorAll<HTMLElement>(
+          `[data-aspect-ratio="${opts.aspectRatio}"], button[aria-label*="${opts.aspectRatio}"], [role="radio"][aria-label*="${opts.aspectRatio}"], [role="option"][aria-label*="${opts.aspectRatio}"], [role="menuitemradio"][aria-label*="${opts.aspectRatio}"], flow-toggles[aria-label="Aspect ratio" i] button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"]`,
+        ),
+      ).find((el) => {
+        if (isInsideGcbUi(el) || !isElementVisible(el)) return false;
+        if (el.classList.contains('aspect-ratio-menu-trigger')) return false;
+        const txt = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`;
+        return txt.includes(opts.aspectRatio);
+      });
 
-  let ratioBtn = findRatioButton();
-  if (!ratioBtn) {
-    const ratioTrigger = queryFlowAnchor(doc, 'aspectRatioSelector');
-    if (ratioTrigger) {
-      const triggerText = `${ratioTrigger.element.getAttribute('aria-label') ?? ''} ${ratioTrigger.element.textContent ?? ''}`;
-      if (!triggerText.includes(opts.aspectRatio)) {
-        ratioTrigger.element.click();
-        await sleep(50);
+    const aspectMenuTrigger = Array.from(
+      doc.querySelectorAll<HTMLButtonElement>('button.aspect-ratio-menu-trigger'),
+    ).find((el) => !isInsideGcbUi(el) && isElementVisible(el));
+
+    let ratioBtn = findRatioButton();
+    if (!ratioBtn && aspectMenuTrigger) {
+      const trigTxt = `${aspectMenuTrigger.getAttribute('aria-label') ?? ''} ${aspectMenuTrigger.textContent ?? ''}`;
+      if (!trigTxt.includes(opts.aspectRatio)) {
+        aspectMenuTrigger.click();
+        await sleep(60);
         ratioBtn = findRatioButton();
       }
+    } else if (!ratioBtn) {
+      const ratioTrigger = queryFlowAnchor(doc, 'aspectRatioSelector');
+      if (ratioTrigger) {
+        const triggerText = `${ratioTrigger.element.getAttribute('aria-label') ?? ''} ${ratioTrigger.element.textContent ?? ''}`;
+        if (!triggerText.includes(opts.aspectRatio)) {
+          ratioTrigger.element.click();
+          await sleep(50);
+          ratioBtn = findRatioButton();
+        }
+      }
     }
-  }
-  if (ratioBtn) {
-    const selected =
-      ratioBtn.getAttribute('aria-checked') === 'true' ||
-      ratioBtn.getAttribute('aria-pressed') === 'true' ||
-      ratioBtn.getAttribute('aria-selected') === 'true';
-    if (!selected) {
-      ratioBtn.click();
-      await sleep(30);
+    if (ratioBtn) {
+      const selected =
+        ratioBtn.getAttribute('aria-checked') === 'true' ||
+        ratioBtn.getAttribute('aria-pressed') === 'true' ||
+        ratioBtn.getAttribute('aria-selected') === 'true';
+      if (!selected) {
+        ratioBtn.click();
+        await sleep(30);
+      }
     }
-  }
 
-  // 3. Output count (`1` | `2`) — open dropdown trigger first if option isn't already rendered
-  const countStr = String(opts.outputCount);
-  const findCountButton = (): HTMLElement | undefined =>
-    Array.from(
-      doc.querySelectorAll<HTMLElement>(
-        `[data-output-count="${countStr}"], button[aria-label="x${countStr}" i], button[aria-label="${countStr} outputs" i], [role="radio"][data-value="${countStr}"], [role="option"][data-value="${countStr}"], [role="menuitemradio"][data-value="${countStr}"]`,
-      ),
-    ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el))[0];
+    // 3. Output count (`1` | `2`) — supports direct buttons and Flow 2026 `flow-toggles[aria-label="Output count"]`
+    const countStr = String(opts.outputCount);
+    const findCountButton = (): HTMLElement | undefined =>
+      Array.from(
+        doc.querySelectorAll<HTMLElement>(
+          `[data-output-count="${countStr}"], button[aria-label="x${countStr}" i], button[aria-label="${countStr} outputs" i], [role="radio"][data-value="${countStr}"], [role="option"][data-value="${countStr}"], [role="menuitemradio"][data-value="${countStr}"], flow-toggles[aria-label="Output count" i] button`,
+        ),
+      ).find((el) => {
+        if (isInsideGcbUi(el) || !isElementVisible(el)) return false;
+        if (el.closest('flow-toggles[aria-label="Output count" i]')) {
+          const txt = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`.trim();
+          return new RegExp(`(?:^|\\b)x?${countStr}(?:\\b|$)`, 'i').test(txt);
+        }
+        return true;
+      });
 
-  let countBtn = findCountButton();
-  if (!countBtn) {
-    const countTrigger = queryFlowAnchor(doc, 'outputCountSelector');
-    if (countTrigger) {
-      countTrigger.element.click();
-      await sleep(50);
-      countBtn = findCountButton();
+    let countBtn = findCountButton();
+    if (!countBtn) {
+      const countTrigger = queryFlowAnchor(doc, 'outputCountSelector');
+      if (countTrigger && countTrigger.element.tagName !== 'FLOW-TOGGLES') {
+        countTrigger.element.click();
+        await sleep(50);
+        countBtn = findCountButton();
+      }
     }
-  }
-  if (countBtn) {
-    const selected =
-      countBtn.getAttribute('aria-checked') === 'true' ||
-      countBtn.getAttribute('aria-pressed') === 'true' ||
-      countBtn.getAttribute('aria-selected') === 'true';
-    if (!selected) {
-      countBtn.click();
-      await sleep(30);
+    if (countBtn) {
+      const selected =
+        countBtn.getAttribute('aria-checked') === 'true' ||
+        countBtn.getAttribute('aria-pressed') === 'true' ||
+        countBtn.getAttribute('aria-selected') === 'true';
+      if (!selected) {
+        countBtn.click();
+        await sleep(30);
+      }
+    }
+  } finally {
+    if (openedSettingsPopover && settingsTrigger && settingsTrigger.isConnected) {
+      settingsTrigger.click();
+      await sleep(40);
     }
   }
 }
@@ -1017,29 +1267,63 @@ interface AssetCardDescriptor {
   mediaUrl?: string;
 }
 
+function arrayBufferToBase64InPage(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+const NON_GALLERY_CARD_ANCESTOR_SELECTOR =
+  'nav, header, flow-agent-centric-nav-rail, flow-agent-session-thumbnail, flow-header-user-icon';
+
 function collectReadyAssetCards(doc: Document, stage: 'image' | 'video'): AssetCardDescriptor[] {
   const cards = queryAllFlowAnchors(doc, 'assetCard', { visibleOnly: false });
   const out: AssetCardDescriptor[] = [];
+  const seenAssetIds = new Set<string>();
+  const seenUrls = new Set<string>();
+  const acceptedElements: HTMLElement[] = [];
 
   for (const card of cards) {
-    const busy = card.querySelector('[role="progressbar"], [aria-busy="true"], [data-generating="true"]');
+    if (card.closest(NON_GALLERY_CARD_ANCESTOR_SELECTOR)) continue;
+    // Deduplicate nested Flow 2026 wrappers (`flow-grid-tile-container` containing `flow-image-tile`)
+    if (acceptedElements.some((parent) => parent.contains(card))) continue;
+
+    const busy = card.querySelector(
+      '[role="progressbar"], [aria-busy="true"], [data-generating="true"], mat-spinner, mat-progress-bar',
+    );
     if (busy) continue;
 
     const mediaEl =
       stage === 'video'
         ? card.querySelector<HTMLVideoElement>('video[src], video source[src]')
-        : card.querySelector<HTMLImageElement>('img[src]');
+        : card.querySelector<HTMLImageElement>('img[data-media-id][src], img[src]');
     if (!mediaEl && !card.hasAttribute('data-ready')) continue;
 
-    const mediaUrl =
+    const rawUrl =
       mediaEl?.getAttribute('src') ??
       card.querySelector<HTMLAnchorElement>('a[download]')?.href ??
       undefined;
+    if (rawUrl && /^data:image\/svg/i.test(rawUrl.trim())) continue;
+
+    const mediaUrl = rawUrl?.trim() || undefined;
     const assetId =
+      mediaEl?.getAttribute('data-media-id') ??
+      card.getAttribute('data-media-id') ??
+      card.getAttribute('data-tile-id') ??
       card.getAttribute('data-flow-asset-id') ??
       card.getAttribute('data-asset-id') ??
       card.getAttribute('data-id') ??
       undefined;
+
+    if (assetId && seenAssetIds.has(assetId)) continue;
+    if (!assetId && mediaUrl && seenUrls.has(mediaUrl)) continue;
+    if (assetId) seenAssetIds.add(assetId);
+    if (mediaUrl) seenUrls.add(mediaUrl);
+    acceptedElements.push(card);
 
     out.push({ element: card, assetId, mediaUrl });
   }
@@ -1113,6 +1397,30 @@ export async function executeFlowShotInPage(
       detail: `Required Flow DOM anchors missing: ${preflight.brokenAnchors.join(', ')}`,
     });
     return { status: 'paused_needs_human', discoveredAssetIds: [] };
+  }
+
+  // 1b. Auto-enter Direct Studio Media Grid (`/project/<id>`, non-chat) when running a real shot
+  //     from `/` homepage, `/projects`, or `/project/<id>/chat/...` using Flow's normal navigation buttons.
+  let activeRoute = preflight.activeRoute;
+  if (!cmd.dryRun) {
+    const navigatedRoute = await ensureDirectStudioCanvasRoute(doc, activeRoute, {
+      pollIntervalMs: deps?.pollIntervalMs,
+    });
+    if (navigatedRoute !== activeRoute) {
+      activeRoute = navigatedRoute;
+      await waitForFlowPageReady(
+        doc,
+        () =>
+          doc.location?.href && doc.location.href !== initialDocHref
+            ? doc.location.href
+            : locationHref,
+        {
+          autoDisableAgentMode: true,
+          timeoutMs: deps?.hydrationTimeoutMs ?? DEFAULT_PREFLIGHT_HYDRATION_TIMEOUT_MS,
+          pollIntervalMs: deps?.pollIntervalMs,
+        },
+      );
+    }
   }
 
   // 2. Switch generation mode & apply model / aspect ratio / output count
@@ -1465,6 +1773,34 @@ export async function executeFlowShotInPage(
     }
   }
 
+  if (submitResult.state === 'pending' && (deps?.humanClickHandoffTimeoutMs ?? 0) > 0) {
+    const handoffMs = deps!.humanClickHandoffTimeoutMs!;
+    const currentRoute = getLiveFlowPathname(doc, activeRoute);
+    const creditLabelText = (doc.querySelector('flow-credit-cost-label')?.textContent ?? '').trim();
+    const creditCostZero =
+      /\b0\s*credits?\b/i.test(creditLabelText) ||
+      currentRoute === '/' ||
+      /\/chat(?:\/|$)/i.test(currentRoute);
+    deps?.onAwaitingHumanClick?.({
+      shotId: cmd.shotId,
+      route: currentRoute,
+      creditCostZero,
+    });
+    const handoffDeadline = Date.now() + handoffMs;
+    const handoffStepMs = Math.max(40, Math.min(120, pollMs));
+    while (Date.now() < handoffDeadline) {
+      await sleep(Math.min(handoffStepMs, Math.max(1, handoffDeadline - Date.now())));
+      const handoffProbe = probeSubmissionAccepted(activeBtn);
+      if (handoffProbe.state !== 'pending') {
+        submitResult = handoffProbe;
+        if (handoffProbe.state === 'confirmed') {
+          deps?.onHumanClickCaptured?.(handoffProbe.signal);
+        }
+        break;
+      }
+    }
+  }
+
   if (submitResult.state === 'paused') {
     return { status: 'paused_needs_human', discoveredAssetIds: [] };
   }
@@ -1472,11 +1808,11 @@ export async function executeFlowShotInPage(
   if (submitResult.state !== 'confirmed') {
     const livePromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
     const promptLenAfter = livePromptEl ? readComposerInputText(livePromptEl).length : 0;
+    const liveRoute = getLiveFlowPathname(doc, activeRoute);
     const isDirectProjectRoute =
-      /\/project\/[^/]+/i.test(preflight.activeRoute) &&
-      !/\/chat(?:\/|$)/i.test(preflight.activeRoute);
+      /\/project\/[^/]+/i.test(liveRoute) && !/\/chat(?:\/|$)/i.test(liveRoute);
     const diag = [
-      `route=${preflight.activeRoute}`,
+      `route=${liveRoute}`,
       ...(matchedGenSelector ? [`selector=${matchedGenSelector}`] : []),
       formatFlowButtonDiag(activeBtn),
       `writeMethod=${finalWriteMethod}`,
@@ -1506,6 +1842,44 @@ export async function executeFlowShotInPage(
     reusedInProjectAssets: reusedAssets,
     uploadedLoopbackAssets: uploadedAssets,
   });
+
+  // Helper: zero-popup silent save via `gcb-host` single-use loopback PUT upload ticket.
+  // Never opens Chrome's "Save As" dialog even when "Ask where to save each file" is enabled.
+  const trySilentLoopbackSave = async (
+    variantIdx: number,
+    mediaUrl: string | undefined,
+    inProjectAssetId: string | undefined,
+  ): Promise<boolean> => {
+    const ticket = cmd.outputUploadTickets?.[variantIdx];
+    if (!ticket || !mediaUrl || !deps?.saveMediaToLoopback) {
+      return false;
+    }
+    try {
+      let saveRes: { ok: boolean; savedRelPath?: string; error?: string };
+      if (mediaUrl.startsWith('blob:')) {
+        const blobResp = await fetch(mediaUrl);
+        if (!blobResp.ok) return false;
+        const mimeType = blobResp.headers.get('content-type') || undefined;
+        const buf = await blobResp.arrayBuffer();
+        if (buf.byteLength === 0) return false;
+        saveRes = await deps.saveMediaToLoopback({
+          ticket,
+          base64Data: arrayBufferToBase64InPage(buf),
+          mimeType,
+          inProjectAssetId,
+        });
+      } else {
+        saveRes = await deps.saveMediaToLoopback({
+          ticket,
+          mediaUrl,
+          inProjectAssetId,
+        });
+      }
+      return Boolean(saveRes?.ok);
+    } catch {
+      return false;
+    }
+  };
 
   // 7. Await expected outputs (`outputCount`) via dual DOM + MAIN-world RPC observation
   const timeoutMs =
@@ -1545,21 +1919,28 @@ export async function executeFlowShotInPage(
         if (!discoveredAssetIds.includes(netId)) discoveredAssetIds.push(netId);
       }
 
-      // Sync discovered asset IDs to background `FlowDownloadRouter` BEFORE clicking download buttons
-      // so `onDeterminingFilename` has the exact `inProjectAssetId` when Chrome intercepts the download.
+      // Sync discovered asset IDs to background `FlowDownloadRouter` BEFORE fallback downloads
       if (discoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
         await deps.onDiscoveredAssetIds(discoveredAssetIds);
       }
 
-      for (const card of selected) {
+      for (let idx = 0; idx < selected.length; idx += 1) {
+        const card = selected[idx]!;
+        const candidateUrl = card.mediaUrl ?? netDiscoveredMediaUrls[idx];
+        const candidateAssetId = card.assetId ?? discoveredAssetIds[idx];
+        const savedSilently = await trySilentLoopbackSave(idx, candidateUrl, candidateAssetId);
+        if (savedSilently) {
+          await sleep(40);
+          continue;
+        }
         const dlMatch = queryFlowAnchor(doc, 'downloadButton', {
           root: card.element,
           visibleOnly: false,
         });
         if (dlMatch) {
           dlMatch.element.click();
-        } else if (card.mediaUrl && deps?.triggerDirectUrlDownload) {
-          await deps.triggerDirectUrlDownload(card.mediaUrl);
+        } else if (candidateUrl && deps?.triggerDirectUrlDownload) {
+          await deps.triggerDirectUrlDownload(candidateUrl);
         }
         await sleep(80);
       }
@@ -1572,13 +1953,26 @@ export async function executeFlowShotInPage(
 
     if (
       netDiscoveredMediaUrls.length >= cmd.outputCount &&
-      deps?.triggerDirectUrlDownload
+      (deps?.saveMediaToLoopback || deps?.triggerDirectUrlDownload)
     ) {
       if (netDiscoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
         await deps.onDiscoveredAssetIds(netDiscoveredAssetIds);
       }
-      for (const mediaUrl of netDiscoveredMediaUrls.slice(0, cmd.outputCount)) {
-        await deps.triggerDirectUrlDownload(mediaUrl);
+      const chosenUrls = netDiscoveredMediaUrls.slice(0, cmd.outputCount);
+      for (let idx = 0; idx < chosenUrls.length; idx += 1) {
+        const mediaUrl = chosenUrls[idx]!;
+        const savedSilently = await trySilentLoopbackSave(
+          idx,
+          mediaUrl,
+          netDiscoveredAssetIds[idx],
+        );
+        if (savedSilently) {
+          await sleep(40);
+          continue;
+        }
+        if (deps?.triggerDirectUrlDownload) {
+          await deps.triggerDirectUrlDownload(mediaUrl);
+        }
         await sleep(80);
       }
       return {

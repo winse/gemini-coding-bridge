@@ -26,6 +26,15 @@ export interface FlowLoopbackAssetTicket {
   mimeType?: string;
 }
 
+export interface FlowLoopbackUploadTicket {
+  port: number;
+  path: string;
+  filename: string;
+  savedRelPath: string;
+  variantIndex: number;
+  stage: FlowStage;
+}
+
 /** Host -> Extension control frames (strictly <= 768 KiB JSON, zero Base64 media). */
 export type FlowHostCommand =
   | {
@@ -49,6 +58,8 @@ export type FlowHostCommand =
       /** Prefer reusing existing in-project card IDs before uploading via loopbackAssetTickets. */
       inProjectAssetIds?: string[];
       loopbackAssetTickets?: FlowLoopbackAssetTicket[];
+      /** Single-use loopback PUT upload tickets for zero-popup direct save into project directory. */
+      outputUploadTickets?: FlowLoopbackUploadTicket[];
       /** Target paths relative to `Downloads/FlowStudio/`. */
       targetRelPaths: string[];
       /** Optional timeout override in milliseconds for asset generation. */
@@ -212,3 +223,25 @@ export interface FlowSlotAssetsMessage {
   requestId: string;
   assetIds: string[];
 }
+
+export interface FlowLoopbackSaveMediaRequestMessage {
+  channel: 'gcb:flow-save-media-loopback';
+  requestId: string;
+  shotId: string;
+  ticket: FlowLoopbackUploadTicket;
+  mediaUrl?: string;
+  base64Data?: string;
+  mimeType?: string;
+  inProjectAssetId?: string;
+}
+
+export type FlowLoopbackSaveMediaResponseMessage =
+  | {
+      ok: true;
+      savedRelPath: string;
+      bytes: number;
+    }
+  | {
+      ok: false;
+      error: string;
+    };

@@ -2464,4 +2464,269 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
     }
   });
+
+  it('Live Flow 2026 DOM: /image slash mode, zero-popup loopback save, human-click handoff for 0-credit shots, and credit-cost isolation', async () => {
+    const projectUrl = 'https://flow.google.com/project/af1793ec-ae13-4776-a5b3-63b96953779d';
+
+    // 1. `parseFlowCreditsRemaining` MUST ignore `flow-credit-cost-label` ("Generating will use 0 credits")
+    //    and accurately read account balance ("25,959 Google Flow credits").
+    document.body.innerHTML = `
+      <main>
+        <flow-credit-cost-label><span class="credit-cost-label">Generating will use 0 credits</span></flow-credit-cost-label>
+        <div role="textbox" contenteditable="true" class="ProseMirror"><p><br></p></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+      </main>
+    `;
+    const zeroCostSnap = inspectFlowPage(document, projectUrl, { autoDisableAgentMode: false });
+    expect(zeroCostSnap.creditsRemaining).toBeUndefined();
+
+    document.body.innerHTML = `
+      <nav>
+        <div aria-label="25,959 Google Flow credits">25,959 Google Flow credits</div>
+      </nav>
+      <main>
+        <flow-credit-cost-label><span class="credit-cost-label">Generating will use 0 credits</span></flow-credit-cost-label>
+        <div role="textbox" contenteditable="true" class="ProseMirror"><p><br></p></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+      </main>
+    `;
+    const balanceSnap = inspectFlowPage(document, projectUrl, { autoDisableAgentMode: false });
+    expect(balanceSnap.creditsRemaining).toBe(25959);
+
+    // 2. Live Flow 2026 Direct Studio DOM:
+    //    - `/image` slash command activates `flow-direct-command-chip` + `button.settings-trigger-button`
+    //    - 0-credit shot invokes `onAwaitingHumanClick` and captures user's subsequent physical click
+    //    - Detects deduplicated `flow-grid-tile-container > flow-image-tile > img[data-media-id]` (ignoring sidebar thumbnails)
+    //    - Saves silently via `saveMediaToLoopback` WITHOUT clicking `downloadButton` or calling `triggerDirectUrlDownload`!
+    document.body.innerHTML = `
+      <flow-agent-centric-nav-rail>
+        <flow-agent-session-thumbnail><img src="https://flow.google.com/asb/sidebar-thumb=s1600-rw" data-media-id="sidebar-thumb-id" /></flow-agent-session-thumbnail>
+      </flow-agent-centric-nav-rail>
+      <main>
+        <div id="grid"></div>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <div id="chip-slot"></div>
+            <div role="textbox" contenteditable="true" class="ProseMirror"><p><br></p></div>
+            <button type="button" class="settings-trigger-button" aria-label="Settings trigger" style="display: none;">Nano Banana 3 16:9 x1</button>
+            <flow-credit-cost-label>Generating will use 0 credits</flow-credit-cost-label>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    const pm = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const settingsBtn = document.querySelector<HTMLButtonElement>('button.settings-trigger-button')!;
+    const chipSlot = document.getElementById('chip-slot')!;
+    let slashActivated = false;
+    pm.addEventListener('input', () => {
+      if ((pm.textContent ?? '').trim() === '/' && !document.querySelector('flow-direct-command-menu')) {
+        const menu = document.createElement('flow-direct-command-menu');
+        const opt = document.createElement('button');
+        opt.setAttribute('role', 'option');
+        opt.textContent = '/image Generate an image directly';
+        opt.addEventListener('click', () => {
+          slashActivated = true;
+          menu.remove();
+          const chip = document.createElement('flow-direct-command-chip');
+          chip.textContent = 'Image';
+          chipSlot.appendChild(chip);
+          settingsBtn.style.display = 'inline-flex';
+          pm.innerHTML = '<p><br></p>';
+        });
+        menu.appendChild(opt);
+        document.body.appendChild(menu);
+      }
+    });
+
+    const downloadBtnClicks = vi.fn();
+    const directDlSpy = vi.fn(async () => undefined);
+    const loopbackSaves: Array<{ mediaUrl?: string; inProjectAssetId?: string; path: string }> = [];
+    let awaitedHumanClick = false;
+    let capturedHumanClick = false;
+
+    const handoffRes = await executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-flow-2026-handoff',
+        projectId: 'yong-e-flow-remake',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Snow-white goose gliding across celadon pond at dawn',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        outputUploadTickets: [
+          {
+            port: 54321,
+            path: '/flow-upload/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/01_v1.png',
+            filename: '01_v1.png',
+            savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.png',
+            variantIndex: 1,
+            stage: 'image',
+          },
+        ],
+        targetRelPaths: ['yong-e-flow-remake/01_candidates/01_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 45,
+        humanClickHandoffTimeoutMs: 600,
+        onAwaitingHumanClick: () => {
+          awaitedHumanClick = true;
+          // Simulate genuine user clicking Flow's Generate arrow 40ms later
+          setTimeout(() => {
+            pm.innerHTML = '<p><br></p>';
+            setTimeout(() => {
+              const grid = document.getElementById('grid')!;
+              const outer = document.createElement('flow-grid-tile-container');
+              const tile = document.createElement('flow-image-tile');
+              const img = document.createElement('img');
+              img.setAttribute('data-media-id', '47d3ca9b-goose-01');
+              img.setAttribute('src', 'https://flow.google.com/asb/47d3ca9b-goose-01=s1600-rw');
+              const dlBtn = document.createElement('button');
+              dlBtn.className = 'download-button';
+              dlBtn.setAttribute('aria-label', 'Download');
+              dlBtn.addEventListener('click', downloadBtnClicks);
+              tile.appendChild(img);
+              tile.appendChild(dlBtn);
+              outer.appendChild(tile);
+              grid.appendChild(outer);
+            }, 30);
+          }, 40);
+        },
+        onHumanClickCaptured: () => {
+          capturedHumanClick = true;
+        },
+        saveMediaToLoopback: async ({ ticket, mediaUrl, inProjectAssetId }) => {
+          loopbackSaves.push({ mediaUrl, inProjectAssetId, path: ticket.path });
+          return {
+            ok: true,
+            savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.jpg',
+            bytes: 4096,
+          };
+        },
+        triggerDirectUrlDownload: directDlSpy,
+      },
+    );
+
+    expect(slashActivated).toBe(true);
+    expect(awaitedHumanClick).toBe(true);
+    expect(capturedHumanClick).toBe(true);
+    expect(handoffRes.status).toBe('submitted_and_triggered');
+    expect(handoffRes.discoveredAssetIds).toEqual(['47d3ca9b-goose-01']);
+    expect(loopbackSaves).toHaveLength(1);
+    expect(loopbackSaves[0]).toMatchObject({
+      mediaUrl: 'https://flow.google.com/asb/47d3ca9b-goose-01=s1600-rw',
+      inProjectAssetId: '47d3ca9b-goose-01',
+    });
+    // Zero-popup guarantee: neither webpage Download button nor `chrome.downloads` was triggered!
+    expect(downloadBtnClicks).not.toHaveBeenCalled();
+    expect(directDlSpy).not.toHaveBeenCalled();
+
+    // 3. `FlowBackgroundCoordinator` `gcb:flow-save-media-loopback` streams bytes from
+    //    `https://flow.google.com/asb/...` to loopback `PUT /flow-upload/...` and emits `flow.asset_saved`
+    //    without touching `chrome.downloads`.
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    const origFetch = globalThis.fetch;
+    const chromeDlSpy = vi.fn(async () => 1);
+    const reportedEvents: FlowExtensionEvent[] = [];
+    const fetchCalls: Array<{ url: string; method: string; credentials?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fetchCalls.push({
+        url,
+        method: (init?.method ?? 'GET').toUpperCase(),
+        credentials: init?.credentials,
+      });
+      if (url.startsWith('https://flow.google.com/asb/')) {
+        return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'content-type': 'image/jpeg' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.jpg',
+          bytes: 8,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof globalThis.fetch;
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: { onRemoved: { addListener: vi.fn() } },
+      downloads: {
+        download: chromeDlSpy,
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({
+        host: {
+          reportFlowEvent: vi.fn(async (ev: FlowExtensionEvent) => {
+            reportedEvents.push(ev);
+            return { ok: true };
+          }),
+        } as unknown as ToolClient,
+      });
+      const saveResp = await new Promise<unknown>((resolve) => {
+        coord.handleRuntimeMessage(
+          {
+            channel: 'gcb:flow-save-media-loopback',
+            requestId: 'req-loopback-save',
+            shotId: '01',
+            mediaUrl: 'https://flow.google.com/asb/47d3ca9b-goose-01=s1600-rw',
+            inProjectAssetId: '47d3ca9b-goose-01',
+            ticket: {
+              port: 54321,
+              path: '/flow-upload/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/01_v1.png',
+              filename: '01_v1.png',
+              savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.png',
+              variantIndex: 1,
+              stage: 'image',
+            },
+          },
+          {
+            id: 'test-ext-id',
+            tab: { id: 42, url: projectUrl },
+          } as chrome.runtime.MessageSender,
+          resolve,
+        );
+      });
+      expect(saveResp).toMatchObject({
+        ok: true,
+        savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.jpg',
+        bytes: 8,
+      });
+      expect(fetchCalls[0]).toMatchObject({
+        url: 'https://flow.google.com/asb/47d3ca9b-goose-01=s1600-rw',
+        method: 'GET',
+        credentials: 'include',
+      });
+      expect(fetchCalls[1]).toMatchObject({
+        url: 'http://127.0.0.1:54321/flow-upload/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/01_v1.png',
+        method: 'PUT',
+      });
+      expect(chromeDlSpy).not.toHaveBeenCalled();
+      expect(reportedEvents).toContainEqual(
+        expect.objectContaining({
+          type: 'flow.asset_saved',
+          requestId: 'req-loopback-save',
+          shotId: '01',
+          variantIndex: 1,
+          savedRelPath: 'yong-e-flow-remake/01_candidates/01_v1.jpg',
+          inProjectAssetId: '47d3ca9b-goose-01',
+        }),
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+  });
 });

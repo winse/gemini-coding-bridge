@@ -1050,3 +1050,80 @@ async fn dedicated_flow_studio_auto_routing_and_link_diagnostics() {
     host.shutdown().await;
     host2.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase_2_loopback_output_upload_saves_silently_burns_token_and_enforces_origin() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("yong-e-upload");
+    fs::create_dir_all(project_dir.join("01_candidates")).unwrap();
+
+    let server = FlowAssetServer::new(Duration::from_secs(60));
+
+    // Path traversal rejected immediately
+    assert!(server
+        .issue_upload_ticket(
+            &project_dir,
+            "../escape.png",
+            "yong-e-upload/01_candidates/01_v1.png",
+            1,
+            "image",
+            None,
+        )
+        .await
+        .is_err());
+
+    let ticket = server
+        .issue_upload_ticket(
+            &project_dir,
+            "01_candidates/01_v1.png",
+            "yong-e-upload/01_candidates/01_v1.png",
+            1,
+            "image",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ticket.path.starts_with("/flow-upload/"));
+
+    // Cross-site Origin is rejected with 403 Forbidden (without burning the ticket)
+    let forbidden_req = format!(
+        "PUT {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nContent-Length: 4\r\n\r\nTEST",
+        ticket.path, ticket.port
+    );
+    let (status_403, _, _) = raw_http_request(ticket.port, &forbidden_req).await;
+    assert_eq!(status_403, 403);
+
+    // Valid JPEG payload uploaded via PUT -> magic bytes align extension to `.jpg` and write atomically
+    let jpeg_payload = b"\xFF\xD8\xFF\xE0FAKE_JPEG_DATA_FOR_TEST";
+    let mut put_bytes = format!(
+        "PUT {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        ticket.path,
+        ticket.port,
+        jpeg_payload.len()
+    )
+    .into_bytes();
+    put_bytes.extend_from_slice(jpeg_payload);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", ticket.port)).await.unwrap();
+    stream.write_all(&put_bytes).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut resp_buf = Vec::new();
+    stream.read_to_end(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "got: {resp_str}");
+    assert!(resp_str.contains("yong-e-upload/01_candidates/01_v1.jpg"));
+
+    let saved_file = project_dir.join("01_candidates/01_v1.jpg");
+    assert!(saved_file.is_file());
+    assert_eq!(fs::read(&saved_file).unwrap(), jpeg_payload);
+
+    // Second PUT with the same token MUST fail with 404 (burn-on-write!)
+    let replay_req = format!(
+        "PUT {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 4\r\n\r\nTEST",
+        ticket.path, ticket.port
+    );
+    let (status_404, _, _) = raw_http_request(ticket.port, &replay_req).await;
+    assert_eq!(status_404, 404);
+
+    server.shutdown();
+}
