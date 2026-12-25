@@ -1,6 +1,9 @@
 import { isElementVisible, isInsideGcbUi } from '../common/dom';
 import { isImageUploadBusy } from '../common/image-uploader';
-import { runAllowingProgrammaticComposerWrite } from '../../inpage/composer-send-lock';
+import {
+  acquireHostComposerSendLock,
+  runAllowingProgrammaticComposerWrite,
+} from '../../inpage/composer-send-lock';
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { detectFlowCaptcha, inspectFlowPage } from './inspector';
 import { queryAllFlowAnchors, queryFlowAnchor } from './selectors';
@@ -22,6 +25,8 @@ export interface FlowControllerDeps {
   drainNetEventsSince?: (sinceMs: number) => FlowNetHookEvent[];
   /** Emits intermediate `FlowExtensionEvent` frames (`flow.shot_submitted`, `flow.paused_needs_human`). */
   onEvent?: (ev: FlowExtensionEvent) => void;
+  /** Synchronizes discovered in-project asset IDs to background `FlowDownloadRouter` BEFORE triggering downloads. */
+  onDiscoveredAssetIds?: (assetIds: string[]) => Promise<void> | void;
   /** Optional fallback download trigger via background `chrome.downloads.download` if card uses a direct URL without `<a download>`. */
   triggerDirectUrlDownload?: (url: string) => Promise<void>;
   /** Polling interval override for unit tests (default `250` ms). */
@@ -74,38 +79,41 @@ export async function defaultFetchLoopbackAsset(ticket: FlowLoopbackAssetTicket)
   const url = `http://127.0.0.1:${ticket.port}${ticket.path}`;
   const mime = inferMimeFromFilename(ticket.filename, ticket.mimeType);
 
-  try {
-    const resp = await fetch(url, {
-      method: 'GET',
-      cache: 'no-store',
-      headers: { 'X-GCB-Flow-Asset': '1' },
-    });
-    if (!resp.ok) {
-      throw new Error(`Loopback asset HTTP ${resp.status}`);
-    }
-    const blob = await resp.blob();
-    return new File([blob], ticket.filename, { type: blob.type || mime });
-  } catch (directErr) {
-    // Fallback to extension background service worker when page CSP `connect-src` blocks 127.0.0.1
-    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-      const proxyResp = (await chrome.runtime.sendMessage({
-        channel: 'gcb:flow-fetch-loopback',
-        port: ticket.port,
-        path: ticket.path,
-      })) as { ok: boolean; mimeType?: string; base64Data?: string; error?: string } | undefined;
-      if (proxyResp?.ok && typeof proxyResp.base64Data === 'string') {
-        const binary = atob(proxyResp.base64Data);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i += 1) {
-          bytes[i] = binary.charCodeAt(i);
-        }
-        return new File([bytes], ticket.filename, {
-          type: proxyResp.mimeType || mime,
-        });
+  // Prefer the extension background service worker proxy first when available:
+  // it holds `http://127.0.0.1/*` host permission, avoids Chrome Private Network Access prompts /
+  // `labs.google` CSP `connect-src` blocks, and never burns a one-time token on a CORS-rejected fetch.
+  if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+    const proxyResp = (await chrome.runtime.sendMessage({
+      channel: 'gcb:flow-fetch-loopback',
+      port: ticket.port,
+      path: ticket.path,
+    })) as { ok: boolean; mimeType?: string; base64Data?: string; error?: string } | undefined;
+    if (proxyResp?.ok && typeof proxyResp.base64Data === 'string') {
+      const binary = atob(proxyResp.base64Data);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
       }
+      return new File([bytes], ticket.filename, {
+        type: proxyResp.mimeType || mime,
+      });
     }
-    throw directErr;
+    if (proxyResp && proxyResp.ok === false) {
+      throw new Error(proxyResp.error || 'Background loopback asset fetch failed');
+    }
   }
+
+  // Direct loopback fetch fallback for non-extension / unit-test environments
+  const resp = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: { 'X-GCB-Flow-Asset': '1' },
+  });
+  if (!resp.ok) {
+    throw new Error(`Loopback asset HTTP ${resp.status}`);
+  }
+  const blob = await resp.blob();
+  return new File([blob], ticket.filename, { type: blob.type || mime });
 }
 
 const MODE_LABELS: Record<FlowGenerationMode, RegExp> = {
@@ -200,30 +208,64 @@ export async function applyFlowGenerationOptions(
     }
   }
 
-  // 2. Aspect ratio (`16:9` | `9:16`)
-  const ratioButtons = Array.from(
-    doc.querySelectorAll<HTMLElement>(
-      `[data-aspect-ratio="${opts.aspectRatio}"], button[aria-label*="${opts.aspectRatio}"], [role="radio"][aria-label*="${opts.aspectRatio}"]`,
-    ),
-  ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
-  if (ratioButtons[0]) {
-    const btn = ratioButtons[0];
-    if (btn.getAttribute('aria-checked') !== 'true' && btn.getAttribute('aria-pressed') !== 'true') {
-      btn.click();
+  // 2. Aspect ratio (`16:9` | `9:16`) — open dropdown trigger first if option isn't already rendered
+  const findRatioButton = (): HTMLElement | undefined =>
+    Array.from(
+      doc.querySelectorAll<HTMLElement>(
+        `[data-aspect-ratio="${opts.aspectRatio}"], button[aria-label*="${opts.aspectRatio}"], [role="radio"][aria-label*="${opts.aspectRatio}"], [role="option"][aria-label*="${opts.aspectRatio}"], [role="menuitemradio"][aria-label*="${opts.aspectRatio}"]`,
+      ),
+    ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el))[0];
+
+  let ratioBtn = findRatioButton();
+  if (!ratioBtn) {
+    const ratioTrigger = queryFlowAnchor(doc, 'aspectRatioSelector');
+    if (ratioTrigger) {
+      const triggerText = `${ratioTrigger.element.getAttribute('aria-label') ?? ''} ${ratioTrigger.element.textContent ?? ''}`;
+      if (!triggerText.includes(opts.aspectRatio)) {
+        ratioTrigger.element.click();
+        await sleep(50);
+        ratioBtn = findRatioButton();
+      }
+    }
+  }
+  if (ratioBtn) {
+    const selected =
+      ratioBtn.getAttribute('aria-checked') === 'true' ||
+      ratioBtn.getAttribute('aria-pressed') === 'true' ||
+      ratioBtn.getAttribute('aria-selected') === 'true';
+    if (!selected) {
+      ratioBtn.click();
       await sleep(30);
     }
   }
 
-  // 3. Output count (`1` | `2`)
+  // 3. Output count (`1` | `2`) — open dropdown trigger first if option isn't already rendered
   const countStr = String(opts.outputCount);
-  const countButtons = Array.from(
-    doc.querySelectorAll<HTMLElement>(
-      `[data-output-count="${countStr}"], button[aria-label="x${countStr}" i], button[aria-label="${countStr} outputs" i], [role="radio"][data-value="${countStr}"]`,
-    ),
-  ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
-  if (countButtons[0]) {
-    countButtons[0].click();
-    await sleep(30);
+  const findCountButton = (): HTMLElement | undefined =>
+    Array.from(
+      doc.querySelectorAll<HTMLElement>(
+        `[data-output-count="${countStr}"], button[aria-label="x${countStr}" i], button[aria-label="${countStr} outputs" i], [role="radio"][data-value="${countStr}"], [role="option"][data-value="${countStr}"], [role="menuitemradio"][data-value="${countStr}"]`,
+      ),
+    ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el))[0];
+
+  let countBtn = findCountButton();
+  if (!countBtn) {
+    const countTrigger = queryFlowAnchor(doc, 'outputCountSelector');
+    if (countTrigger) {
+      countTrigger.element.click();
+      await sleep(50);
+      countBtn = findCountButton();
+    }
+  }
+  if (countBtn) {
+    const selected =
+      countBtn.getAttribute('aria-checked') === 'true' ||
+      countBtn.getAttribute('aria-pressed') === 'true' ||
+      countBtn.getAttribute('aria-selected') === 'true';
+    if (!selected) {
+      countBtn.click();
+      await sleep(30);
+    }
   }
 }
 
@@ -492,18 +534,23 @@ export async function executeFlowShotInPage(
     outputCount: cmd.outputCount,
   });
 
-  // 3. Reference frame / ingredient injection (Shortcut 1: in-project card -> Fallback 2: loopback stream)
+  // 3. Reference frame / ingredient injection (Shortcut 1: in-project start_frame card -> Fallback 2: loopback stream)
+  // Reusing an in-project card satisfies `start_frame` only; `ingredient` (e.g. character sheet) and `end_frame`
+  // tickets must STILL be uploaded via loopback so character refs are never silently skipped.
   const reusedAssets = trySelectInProjectAssets(doc, cmd.inProjectAssetIds ?? []);
   const uploadedAssets: string[] = [];
 
-  const needLoopbackUpload =
-    (cmd.loopbackAssetTickets?.length ?? 0) > 0 &&
-    reusedAssets.length < (cmd.inProjectAssetIds?.length || 1);
+  const ticketsToUpload = (cmd.loopbackAssetTickets ?? []).filter((ticket) => {
+    if (ticket.role === 'start_frame' && reusedAssets.length > 0) {
+      return false;
+    }
+    return true;
+  });
 
-  if (needLoopbackUpload && cmd.loopbackAssetTickets) {
+  if (ticketsToUpload.length > 0) {
     const fetcher = deps?.fetchLoopbackAsset ?? defaultFetchLoopbackAsset;
     const files: File[] = [];
-    for (const ticket of cmd.loopbackAssetTickets) {
+    for (const ticket of ticketsToUpload) {
       const file = await fetcher(ticket);
       files.push(file);
       uploadedAssets.push(ticket.filename);
@@ -511,36 +558,51 @@ export async function executeFlowShotInPage(
     await attachFilesToFlowUploadSlot(doc, files);
   }
 
-  // 4. Write composed prompt into Flow input
-  writeFlowPrompt(doc, cmd.composedPrompt);
-  await waitForFlowUploadSettle(doc);
+  // 4. Write composed prompt into Flow input under host composer send-lock protection
+  const releaseSendLock = acquireHostComposerSendLock(doc, {
+    findComposer: (d) => queryFlowAnchor(d, 'promptInput')?.element ?? null,
+  });
+  let genHit: ReturnType<typeof queryFlowAnchor<HTMLButtonElement>> = null;
+  try {
+    writeFlowPrompt(doc, cmd.composedPrompt);
+    await waitForFlowUploadSettle(doc);
 
-  const genHit = queryFlowAnchor<HTMLButtonElement>(doc, 'generateButton');
-  if (!genHit || genHit.element.disabled || genHit.element.getAttribute('aria-disabled') === 'true') {
-    emit({
-      type: 'flow.paused_needs_human',
-      requestId: cmd.requestId,
-      reason: 'SELECTOR_BROKEN',
-      detail: 'Flow generate button is missing or remained disabled after prompt entry.',
-    });
-    return { status: 'paused_needs_human', discoveredAssetIds: [] };
+    genHit = queryFlowAnchor<HTMLButtonElement>(doc, 'generateButton');
+    if (!genHit || genHit.element.disabled || genHit.element.getAttribute('aria-disabled') === 'true') {
+      emit({
+        type: 'flow.paused_needs_human',
+        requestId: cmd.requestId,
+        reason: 'SELECTOR_BROKEN',
+        detail: 'Flow generate button is missing or remained disabled after prompt entry.',
+      });
+      return { status: 'paused_needs_human', discoveredAssetIds: [] };
+    }
+
+    // 5. Zero-credit dryRun short-circuit
+    if (cmd.dryRun) {
+      emit({
+        type: 'flow.shot_submitted',
+        requestId: cmd.requestId,
+        shotId: cmd.shotId,
+        dryRun: true,
+        reusedInProjectAssets: reusedAssets,
+        uploadedLoopbackAssets: uploadedAssets,
+      });
+      return { status: 'dry_run_ok', discoveredAssetIds: [] };
+    }
+  } finally {
+    releaseSendLock();
   }
 
-  // 5. Zero-credit dryRun short-circuit
-  if (cmd.dryRun) {
-    emit({
-      type: 'flow.shot_submitted',
-      requestId: cmd.requestId,
-      shotId: cmd.shotId,
-      dryRun: true,
-      reusedInProjectAssets: reusedAssets,
-      uploadedLoopbackAssets: uploadedAssets,
-    });
-    return { status: 'dry_run_ok', discoveredAssetIds: [] };
+  // 6. Snapshot baseline gallery cards (by element reference AND assetId/mediaUrl so React re-mounts
+  //    never misclassify pre-existing cards as new outputs), click Generate, and correlate RPC + DOM.
+  const baselineDescriptors = collectReadyAssetCards(doc, cmd.stage);
+  const baselineCards = new Set(baselineDescriptors.map((c) => c.element));
+  const baselineKeys = new Set<string>();
+  for (const c of baselineDescriptors) {
+    if (c.assetId) baselineKeys.add(`id:${c.assetId}`);
+    if (c.mediaUrl) baselineKeys.add(`url:${c.mediaUrl}`);
   }
-
-  // 6. Snapshot baseline gallery cards, click Generate, and correlate MAIN-world RPC + DOM cards
-  const baselineCards = new Set(collectReadyAssetCards(doc, cmd.stage).map((c) => c.element));
   const submitStartedAt = Date.now();
   genHit.element.click();
 
@@ -548,36 +610,61 @@ export async function executeFlowShotInPage(
   await sleep(Math.min(80, pollMs));
 
   let rpcBatchId: string | undefined;
+  const netDiscoveredMediaUrls: string[] = [];
+  const netDiscoveredAssetIds: string[] = [];
+  const processedNetEvents = new WeakSet<FlowNetHookEvent>();
+
+  const ingestNetEvents = (
+    events: FlowNetHookEvent[],
+  ): { paused: true } | { paused: false } => {
+    for (const ev of events) {
+      if (processedNetEvents.has(ev)) continue;
+      processedNetEvents.add(ev);
+      if (ev.rpcBatchId && !rpcBatchId) rpcBatchId = ev.rpcBatchId;
+      if (ev.kind === 'rate_limited' || ev.status === 429) {
+        emit({
+          type: 'flow.paused_needs_human',
+          requestId: cmd.requestId,
+          reason: 'RATE_LIMITED_429',
+          detail: ev.errorDetail || `Flow RPC returned HTTP 429 on ${ev.endpoint}`,
+        });
+        return { paused: true };
+      }
+      if (ev.kind === 'quota_exhausted') {
+        emit({
+          type: 'flow.paused_needs_human',
+          requestId: cmd.requestId,
+          reason: 'QUOTA_EXHAUSTED',
+          detail: ev.errorDetail || 'Flow RPC reported insufficient AI credits / quota exhausted.',
+        });
+        return { paused: true };
+      }
+      if (ev.kind === 'auth_expired' || ev.status === 401 || ev.status === 403) {
+        emit({
+          type: 'flow.paused_needs_human',
+          requestId: cmd.requestId,
+          reason: 'AUTH_REQUIRED',
+          detail: ev.errorDetail || `Flow RPC returned HTTP ${ev.status}`,
+        });
+        return { paused: true };
+      }
+      if (ev.mediaUrls) {
+        for (const u of ev.mediaUrls) {
+          if (!netDiscoveredMediaUrls.includes(u)) netDiscoveredMediaUrls.push(u);
+        }
+      }
+      if (ev.inProjectAssetIds) {
+        for (const id of ev.inProjectAssetIds) {
+          if (!netDiscoveredAssetIds.includes(id)) netDiscoveredAssetIds.push(id);
+        }
+      }
+    }
+    return { paused: false };
+  };
+
   const initialNetEvents = deps?.drainNetEventsSince?.(submitStartedAt) ?? [];
-  for (const ev of initialNetEvents) {
-    if (ev.rpcBatchId && !rpcBatchId) rpcBatchId = ev.rpcBatchId;
-    if (ev.kind === 'rate_limited' || ev.status === 429) {
-      emit({
-        type: 'flow.paused_needs_human',
-        requestId: cmd.requestId,
-        reason: 'RATE_LIMITED_429',
-        detail: ev.errorDetail || `Flow RPC returned HTTP 429 on ${ev.endpoint}`,
-      });
-      return { status: 'paused_needs_human', discoveredAssetIds: [] };
-    }
-    if (ev.kind === 'quota_exhausted') {
-      emit({
-        type: 'flow.paused_needs_human',
-        requestId: cmd.requestId,
-        reason: 'QUOTA_EXHAUSTED',
-        detail: ev.errorDetail || 'Flow RPC reported insufficient AI credits / quota exhausted.',
-      });
-      return { status: 'paused_needs_human', discoveredAssetIds: [] };
-    }
-    if (ev.kind === 'auth_expired' || ev.status === 401 || ev.status === 403) {
-      emit({
-        type: 'flow.paused_needs_human',
-        requestId: cmd.requestId,
-        reason: 'AUTH_REQUIRED',
-        detail: ev.errorDetail || `Flow RPC returned HTTP ${ev.status}`,
-      });
-      return { status: 'paused_needs_human', discoveredAssetIds: [] };
-    }
+  if (ingestNetEvents(initialNetEvents).paused) {
+    return { status: 'paused_needs_human', discoveredAssetIds: [] };
   }
 
   emit({
@@ -593,9 +680,6 @@ export async function executeFlowShotInPage(
   const timeoutMs =
     cmd.timeoutMs ?? (cmd.stage === 'video' ? DEFAULT_VIDEO_TIMEOUT_MS : DEFAULT_IMAGE_TIMEOUT_MS);
   const deadline = Date.now() + timeoutMs;
-  let cursorMs = Date.now();
-  const netDiscoveredMediaUrls: string[] = [];
-  const netDiscoveredAssetIds: string[] = [];
 
   while (Date.now() <= deadline) {
     if (detectFlowCaptcha(doc, doc.location?.href || locationHref)) {
@@ -608,55 +692,34 @@ export async function executeFlowShotInPage(
       return { status: 'paused_needs_human', discoveredAssetIds: [] };
     }
 
-    const events = deps?.drainNetEventsSince?.(cursorMs) ?? [];
-    cursorMs = Date.now();
-    for (const ev of events) {
-      if (ev.kind === 'rate_limited' || ev.status === 429) {
-        emit({
-          type: 'flow.paused_needs_human',
-          requestId: cmd.requestId,
-          reason: 'RATE_LIMITED_429',
-          detail: ev.errorDetail || `Flow RPC returned HTTP 429 on ${ev.endpoint}`,
-        });
-        return { status: 'paused_needs_human', discoveredAssetIds: [] };
-      }
-      if (ev.kind === 'quota_exhausted') {
-        emit({
-          type: 'flow.paused_needs_human',
-          requestId: cmd.requestId,
-          reason: 'QUOTA_EXHAUSTED',
-          detail: ev.errorDetail || 'Flow quota exhausted during generation.',
-        });
-        return { status: 'paused_needs_human', discoveredAssetIds: [] };
-      }
-      if (ev.kind === 'auth_expired' || ev.status === 401) {
-        emit({
-          type: 'flow.paused_needs_human',
-          requestId: cmd.requestId,
-          reason: 'AUTH_REQUIRED',
-          detail: ev.errorDetail || 'Flow authentication expired during generation.',
-        });
-        return { status: 'paused_needs_human', discoveredAssetIds: [] };
-      }
-      if (ev.mediaUrls) {
-        for (const u of ev.mediaUrls) {
-          if (!netDiscoveredMediaUrls.includes(u)) netDiscoveredMediaUrls.push(u);
-        }
-      }
-      if (ev.inProjectAssetIds) {
-        for (const id of ev.inProjectAssetIds) {
-          if (!netDiscoveredAssetIds.includes(id)) netDiscoveredAssetIds.push(id);
-        }
-      }
+    const events = deps?.drainNetEventsSince?.(submitStartedAt) ?? [];
+    if (ingestNetEvents(events).paused) {
+      return { status: 'paused_needs_human', discoveredAssetIds: [] };
     }
 
-    const newCards = collectReadyAssetCards(doc, cmd.stage).filter((c) => !baselineCards.has(c.element));
+    const newCards = collectReadyAssetCards(doc, cmd.stage).filter((c) => {
+      if (baselineCards.has(c.element)) return false;
+      if (c.assetId && baselineKeys.has(`id:${c.assetId}`)) return false;
+      if (c.mediaUrl && baselineKeys.has(`url:${c.mediaUrl}`)) return false;
+      return true;
+    });
     if (newCards.length >= cmd.outputCount) {
       const selected = newCards.slice(0, cmd.outputCount);
       const discoveredAssetIds: string[] = [];
-
       for (const card of selected) {
         if (card.assetId) discoveredAssetIds.push(card.assetId);
+      }
+      for (const netId of netDiscoveredAssetIds) {
+        if (!discoveredAssetIds.includes(netId)) discoveredAssetIds.push(netId);
+      }
+
+      // Sync discovered asset IDs to background `FlowDownloadRouter` BEFORE clicking download buttons
+      // so `onDeterminingFilename` has the exact `inProjectAssetId` when Chrome intercepts the download.
+      if (discoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
+        await deps.onDiscoveredAssetIds(discoveredAssetIds);
+      }
+
+      for (const card of selected) {
         const dlMatch = queryFlowAnchor(doc, 'downloadButton', {
           root: card.element,
           visibleOnly: false,
@@ -669,10 +732,6 @@ export async function executeFlowShotInPage(
         await sleep(80);
       }
 
-      for (const netId of netDiscoveredAssetIds) {
-        if (!discoveredAssetIds.includes(netId)) discoveredAssetIds.push(netId);
-      }
-
       return {
         status: 'submitted_and_triggered',
         discoveredAssetIds,
@@ -683,6 +742,9 @@ export async function executeFlowShotInPage(
       netDiscoveredMediaUrls.length >= cmd.outputCount &&
       deps?.triggerDirectUrlDownload
     ) {
+      if (netDiscoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
+        await deps.onDiscoveredAssetIds(netDiscoveredAssetIds);
+      }
       for (const mediaUrl of netDiscoveredMediaUrls.slice(0, cmd.outputCount)) {
         await deps.triggerDirectUrlDownload(mediaUrl);
         await sleep(80);

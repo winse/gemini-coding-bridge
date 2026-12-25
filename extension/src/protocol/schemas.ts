@@ -422,6 +422,7 @@ export const ToolArgsSchemas = ({
       projectDirName: z.string().min(1).max(160).optional(),
       manifest: z.record(z.unknown()),
       overwriteManifest: z.boolean().optional(),
+      autoAdvanceVideos: z.boolean().optional(),
     })
     .strict(),
   flow_batch_run: z
@@ -453,6 +454,7 @@ export const ToolArgsSchemas = ({
       bgmDuckDb: z.number().min(-40).max(0).optional(),
       crossfadeSec: z.number().min(0).max(3).optional(),
       dryRun: z.boolean().optional(),
+      allowSilentTtsFallback: z.boolean().optional(),
     })
     .strict(),
       }

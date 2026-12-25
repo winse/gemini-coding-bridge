@@ -360,11 +360,29 @@ impl HostServer {
                 let root = self.resolve_flow_rpc_workspace_root(params)?;
                 self.inner.flow.execute_flow_assemble_video(&root, params).await
             }
-            "flow.pause" => self.inner.flow.orchestrator.pause_queue(
-                None,
-                params.get("reason").and_then(Value::as_str),
-            ),
-            "flow.resume" => self.inner.flow.orchestrator.resume_queue(None).await,
+            "flow.pause" => {
+                let target_dir = self.try_resolve_flow_project_dir_for_control(params);
+                self.inner.flow.orchestrator.pause_queue(
+                    target_dir.as_deref(),
+                    params.get("reason").and_then(Value::as_str),
+                )
+            }
+            "flow.resume" => {
+                let target_dir = self.try_resolve_flow_project_dir_for_control(params);
+                let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
+                if wait {
+                    self.inner
+                        .flow
+                        .orchestrator
+                        .resume_queue(target_dir.as_deref())
+                        .await
+                } else {
+                    self.inner
+                        .flow
+                        .orchestrator
+                        .spawn_resume_queue(target_dir.as_deref())
+                }
+            }
             "flow.restart_tab" => self.inner.flow.orchestrator.restart_tab().await,
             other => Err(HostError::invalid_protocol(format!(
                 "Unknown RPC method '{other}'"
@@ -1770,6 +1788,37 @@ impl HostServer {
             .jobs
             .stop_job(session_id, workspace_id, job_id)
             .await
+    }
+
+    /// Best-effort lookup of a Flow project directory across authorized workspaces when `projectId`
+    /// or `projectDir` is supplied to `flow.pause` / `flow.resume` (survives host restarts).
+    fn try_resolve_flow_project_dir_for_control(&self, params: &Value) -> Option<PathBuf> {
+        let has_selector = params
+            .get("projectId")
+            .or_else(|| params.get("project_id"))
+            .or_else(|| params.get("projectDir"))
+            .or_else(|| params.get("project_dir"))
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_selector {
+            return None;
+        }
+        if let Ok(root) = self.resolve_flow_rpc_workspace_root(params) {
+            if let Ok(dir) = crate::flow::resolve_target_project_dir(&root, params) {
+                return Some(dir);
+            }
+        }
+        self.sync_workspaces_from_disk();
+        let ws_guard = self.inner.workspaces.read().unwrap();
+        for summary in ws_guard.list_active() {
+            if let Ok(rec) = ws_guard.get_authorized(&summary.workspace_id) {
+                if let Ok(dir) = crate::flow::resolve_target_project_dir(&rec.root_path, params) {
+                    return Some(dir);
+                }
+            }
+        }
+        None
     }
 
     fn resolve_flow_rpc_workspace_root(&self, params: &Value) -> HostResult<PathBuf> {

@@ -14,7 +14,8 @@ export type FlowPauseReason =
   | 'CAPTCHA_DETECTED'
   | 'QUOTA_EXHAUSTED'
   | 'RATE_LIMITED_429'
-  | 'SELECTOR_BROKEN';
+  | 'SELECTOR_BROKEN'
+  | 'USER_PAUSED';
 
 export interface FlowLoopbackAssetTicket {
   port: number;
@@ -199,4 +200,10 @@ export type FlowLoopbackFetchResponseMessage =
 export interface FlowContentEventMessage {
   channel: 'gcb:flow-event';
   event: FlowExtensionEvent;
+}
+
+export interface FlowSlotAssetsMessage {
+  channel: 'gcb:flow-slot-assets';
+  requestId: string;
+  assetIds: string[];
 }

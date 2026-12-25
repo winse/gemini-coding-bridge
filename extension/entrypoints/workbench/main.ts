@@ -728,11 +728,21 @@ function bootstrapWorkbench(): void {
     ...(COMPILE_ENABLE_FLOW
       ? {
           async pauseFlowBatch() {
-            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'pauseFlowBatch' });
+            const projectId = sessionSync.getLatestState()?.flowBatchStatus?.projectId;
+            const r = await sendScopedAction({
+              channel: 'gcb:ui-action',
+              action: 'pauseFlowBatch',
+              ...(projectId ? { projectId } : {}),
+            });
             if (r.state) applyState(r.state);
           },
           async resumeFlowBatch() {
-            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'resumeFlowBatch' });
+            const projectId = sessionSync.getLatestState()?.flowBatchStatus?.projectId;
+            const r = await sendScopedAction({
+              channel: 'gcb:ui-action',
+              action: 'resumeFlowBatch',
+              ...(projectId ? { projectId } : {}),
+            });
             if (r.state) applyState(r.state);
           },
           async focusFlowTab() {

@@ -84,7 +84,7 @@ export const TOOL_SIGNATURES = ({
         flow_inspect:
     '- flow_inspect({ensureTabOpen?, autoDisableAgentMode?}) -> 零积分探测 Google Flow 登录态、积分余额、模型列表与选择器三级健康度（自动关闭 Agent 对话模式）',
   flow_init_project:
-    '- flow_init_project({manifest, projectDirName?, overwriteManifest?, folder?}) -> 在授权 FlowStudio/ 目录初始化 5 层制片目录并原子落盘 manifest.json 与 jobs.json',
+    '- flow_init_project({manifest, projectDirName?, overwriteManifest?, autoAdvanceVideos?, folder?}) -> 在授权 FlowStudio/ 目录初始化 5 层制片目录并原子落盘 manifest.json 与 jobs.json',
   flow_batch_run:
     '- flow_batch_run({stage:"images"|"videos", projectDir?|projectId?, shotIds?, dryRun?, force?, autoAdvanceVideos?}) -> 按阶段批量驱动 Flow 生首帧图或视频（支持 dryRun 空跑、自动拆批抖动与 429/验证码熔断暂停）',
   flow_get_status:

@@ -250,6 +250,29 @@ fn infer_image_mime(filename: &str) -> &'static str {
     }
 }
 
+fn is_exact_loopback_http_origin(lower: &str) -> bool {
+    for prefix in ["http://127.0.0.1", "http://localhost"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return true;
+            }
+            if let Some(port_str) = rest.strip_prefix(':') {
+                return !port_str.is_empty()
+                    && port_str.len() <= 5
+                    && port_str.bytes().all(|b| b.is_ascii_digit());
+            }
+        }
+    }
+    false
+}
+
+fn is_valid_chrome_extension_origin(lower: &str) -> bool {
+    let Some(id) = lower.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
 fn resolve_permitted_cors_origin(origin: Option<&str>) -> Result<&'static str, ()> {
     let Some(raw) = origin else {
         return Ok("https://labs.google");
@@ -262,10 +285,7 @@ fn resolve_permitted_cors_origin(origin: Option<&str>) -> Result<&'static str, (
     if lower == "https://labs.google" {
         return Ok("https://labs.google");
     }
-    if lower.starts_with("chrome-extension://")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-    {
+    if is_valid_chrome_extension_origin(&lower) || is_exact_loopback_http_origin(&lower) {
         return Ok("*");
     }
     Err(())
@@ -329,10 +349,15 @@ async fn handle_asset_http_conn(
     let method = parts[0].to_string();
     let target = parts[1].split('?').next().unwrap_or("").to_string();
 
+    let header_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut origin_header: Option<String> = None;
     for _ in 0..64 {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await.unwrap_or(0);
+        let read = tokio::time::timeout_at(header_deadline, reader.read_line(&mut line))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0);
         if read == 0 {
             break;
         }

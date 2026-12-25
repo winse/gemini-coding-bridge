@@ -41,7 +41,7 @@ fn main() {
         std::process::exit(code);
     }
     eprintln!(
-        "gcb-setup CLI subcommands:\n  install-agent [antigravity|cursor|codex|claude|auto|all] [--chrome-user-data-dir <dir>] [--chrome-profile <name>] [--dry-run]\n  init-profile [--profile-dir <dir>] [--bind-agent <auto|all|...>] [--desktop-shortcut]\n  authorize-dir <path> [--allow-subdirectories|--no-subdirectories]\n  resolve-workspace --dir <path>\n  doctor-agent [--fix] [--connect-agents]\n(Windows GUI mode runs on Windows; for zero-copy Native Host binding on Unix/macOS run `gcb-host register`.)"
+        "gcb-setup CLI subcommands:\n  install-agent [antigravity|cursor|codex|claude|auto|all] [--chrome-user-data-dir <dir>] [--chrome-profile <name>] [--dry-run]\n  init-profile [--profile-dir <dir>] [--bind-agent <auto|all|...>] [--desktop-shortcut]\n  init-flow-studio [--drive-dir <path>] [--downloads-dir <path>] [--check] [--dry-run]\n  authorize-dir <path> [--allow-subdirectories|--no-subdirectories]\n  resolve-workspace --dir <path>\n  doctor-agent [--fix] [--connect-agents]\n(Windows GUI mode runs on Windows; for zero-copy Native Host binding on Unix/macOS run `gcb-host register`.)"
     );
     std::process::exit(1);
 }

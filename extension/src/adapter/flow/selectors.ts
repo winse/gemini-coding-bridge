@@ -259,7 +259,10 @@ export const FLOW_TIERED_SELECTORS = {
 
 export type FlowSelectorKey = keyof typeof FLOW_TIERED_SELECTORS;
 
-export const FLOW_SELECTORS = createLiveSelectorTable(FLOW_PLATFORM_ID, FLOW_TIERED_SELECTORS);
+export const FLOW_SELECTORS = /*#__PURE__*/ createLiveSelectorTable(
+  FLOW_PLATFORM_ID,
+  FLOW_TIERED_SELECTORS,
+);
 
 export const FLOW_ANCHOR_PROBES: readonly AnchorProbeSpec[] = [
   { anchor: 'promptInput', chain: FLOW_TIERED_SELECTORS.promptInput, required: true },

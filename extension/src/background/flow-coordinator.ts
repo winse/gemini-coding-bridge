@@ -6,10 +6,11 @@ import {
   FlowHostCommand,
   FlowLoopbackFetchRequestMessage,
   FlowLoopbackFetchResponseMessage,
+  FlowSlotAssetsMessage,
 } from '../adapter/flow/types';
 import { HostCommandEnvelope } from '../native/transport';
 import { ToolClient } from '../native/client';
-import { FlowDownloadRouter } from './flow-download-router';
+import { FlowDownloadRouter, isTrustedFlowMediaUrl } from './flow-download-router';
 
 export const DEFAULT_FLOW_ENTRY_URL = 'https://labs.google/fx/tools/flow';
 const COMPACT_FLOW_WINDOW_WIDTH = 960;
@@ -86,6 +87,7 @@ export class FlowBackgroundCoordinator {
           this.managedFlowTabId = null;
           this.managedFlowWindowId = null;
           this.downloadRouter.clearSlot();
+          this.updateBatchStatus({});
         }
       });
     }
@@ -232,10 +234,17 @@ export class FlowBackgroundCoordinator {
   private async sendFlowTabCommand<T = Record<string, unknown>>(
     tabId: number,
     command: FlowContentCommandMessage['command'],
+    opts?: { retryOnlyOnNotReady?: boolean },
   ): Promise<T> {
     const payload: FlowContentCommandMessage = {
       channel: 'gcb:flow-cmd',
       command,
+    };
+    const isContentScriptNotReadyError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return /receiving end does not exist|could not establish connection|message port closed before a response was received/i.test(
+        msg,
+      );
     };
     let lastErr: unknown;
     for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -243,6 +252,18 @@ export class FlowBackgroundCoordinator {
         return (await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 })) as T;
       } catch (err) {
         lastErr = err;
+        // For credit-consuming `flow.exec_shot`, ONLY retry when the content script wasn't attached yet
+        // (and never retry "message port closed" after a long-running generation already started).
+        if (opts?.retryOnlyOnNotReady) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const notInjectedYet =
+            /receiving end does not exist|could not establish connection/i.test(msg);
+          if (!notInjectedYet) {
+            throw err;
+          }
+        } else if (!isContentScriptNotReadyError(err) && attempt >= 1) {
+          throw err;
+        }
         await sleep(300 * (attempt + 1));
       }
     }
@@ -306,7 +327,7 @@ export class FlowBackgroundCoordinator {
         await this.reportFlowEvent({
           type: 'flow.inspect_result',
           requestId: cmd.requestId,
-          authenticated: !isGoogleLogin && false,
+          authenticated: false,
           activeRoute: isGoogleLogin ? 'accounts.google.com' : tabUrl || 'unreachable',
           agentModeDisabled: false,
           availableModels: [],
@@ -411,13 +432,16 @@ export class FlowBackgroundCoordinator {
       try {
         const res = await this.sendFlowTabCommand<{
           ok: boolean;
+          status?: 'submitted_and_triggered' | 'dry_run_ok' | 'paused_needs_human';
           discoveredAssetIds?: string[];
           error?: string;
-        }>(tabId, cmd);
+        }>(tabId, cmd, { retryOnlyOnNotReady: true });
         if (res?.discoveredAssetIds && res.discoveredAssetIds.length > 0) {
           this.downloadRouter.updateSlotDiscoveredAssetIds(cmd.requestId, res.discoveredAssetIds);
         }
-        if (!res?.ok) {
+        if (res?.status === 'paused_needs_human' || res?.status === 'dry_run_ok') {
+          this.downloadRouter.clearSlot(cmd.requestId);
+        } else if (!res?.ok) {
           this.downloadRouter.clearSlot(cmd.requestId);
           await this.reportFlowEvent({
             type: 'flow.paused_needs_human',
@@ -464,6 +488,22 @@ export class FlowBackgroundCoordinator {
       // Avoid double-reporting `flow.inspect_result` if `sendResponse` already carried it, unless requested
       void this.reportFlowEvent(msg.event).then(() => sendResponse({ ok: true }));
       return true;
+    }
+
+    if (channel === 'gcb:flow-slot-assets') {
+      if (!isTrustedFlowTab) {
+        sendResponse({ ok: false, error: 'Untrusted Flow slot-assets sender' });
+        return false;
+      }
+      const msg = rawMsg as FlowSlotAssetsMessage;
+      if (typeof msg.requestId === 'string' && Array.isArray(msg.assetIds)) {
+        this.downloadRouter.updateSlotDiscoveredAssetIds(
+          msg.requestId,
+          msg.assetIds.map(String),
+        );
+      }
+      sendResponse({ ok: true });
+      return false;
     }
 
     if (channel === 'gcb:flow-fetch-loopback') {
@@ -520,8 +560,8 @@ export class FlowBackgroundCoordinator {
         return false;
       }
       const url = (rawMsg as { url?: unknown }).url;
-      if (typeof url !== 'string' || !/^https:\/\//i.test(url)) {
-        sendResponse({ ok: false, error: 'Invalid media download URL' });
+      if (typeof url !== 'string' || !isTrustedFlowMediaUrl(url)) {
+        sendResponse({ ok: false, error: 'Rejected untrusted Flow media download URL' });
         return false;
       }
       void chrome.downloads

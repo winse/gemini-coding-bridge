@@ -130,6 +130,24 @@ export default defineContentScript({
       chrome.storage.onChanged?.addListener((changes, area) => {
         if (area === 'local' && changes[SELECTOR_OVERRIDES_STORAGE_KEY]) {
           applySelectorOverrides(changes[SELECTOR_OVERRIDES_STORAGE_KEY].newValue);
+          // Re-probe DOM health immediately so Workbench Flow degradation banner updates without manual re-inspect
+          const snap = inspectFlowPage(document, window.location.href, {
+            autoDisableAgentMode: false,
+          });
+          forwardEvent({
+            type: 'flow.inspect_result',
+            requestId: '',
+            authenticated: snap.authenticated,
+            activeRoute: snap.activeRoute,
+            agentModeDisabled: snap.agentModeDisabled,
+            ...(snap.creditsRemaining !== undefined
+              ? { creditsRemaining: snap.creditsRemaining }
+              : {}),
+            availableModels: snap.availableModels,
+            degradedAnchors: snap.degradedAnchors,
+            brokenAnchors: snap.brokenAnchors,
+            sanitizedSummary: snap.sanitizedSummary,
+          });
         }
       });
     }
@@ -222,6 +240,15 @@ export default defineContentScript({
               badge.update(`GCB Flow 需人工处理: ${ev.reason}`, 'paused');
             }
             forwardEvent(ev);
+          },
+          onDiscoveredAssetIds: async (assetIds) => {
+            await chrome.runtime
+              .sendMessage({
+                channel: 'gcb:flow-slot-assets',
+                requestId: cmd.requestId,
+                assetIds,
+              })
+              .catch(() => undefined);
           },
           triggerDirectUrlDownload: async (url) => {
             await chrome.runtime.sendMessage({

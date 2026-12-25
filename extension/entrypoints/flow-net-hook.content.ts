@@ -1,5 +1,4 @@
 import { defineContentScript } from 'wxt/sandbox';
-import { installBackgroundKeepAlive } from '../src/inpage/background-keepalive';
 import {
   COMPILE_ENABLE_FLOW,
   FLOW_MATCH_PATTERNS,
@@ -35,12 +34,30 @@ function isFlowRpcEndpoint(rawUrl: string, pageOrigin: string): boolean {
   }
 }
 
+/**
+ * Normalizes Google `batchexecute` double-JSON-escaped payloads (`\"`, `\/`, `\u0026`, `\u003d`, `\u002f`)
+ * so signed GCS media URLs and nested asset IDs are extracted cleanly without truncating query strings.
+ */
+function normalizeRpcBodyForInspection(rawBody: string): string {
+  if (!rawBody.includes('\\')) {
+    return rawBody;
+  }
+  return rawBody
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\u003d/gi, '=')
+    .replace(/\\u002f/gi, '/')
+    .replace(/\\u003f/gi, '?')
+    .replace(/\\\//g, '/')
+    .replace(/\\"/g, '"');
+}
+
 export function classifyFlowRpcPayload(
   status: number,
   endpoint: string,
   bodyText: string,
 ): FlowNetHookEvent | null {
   const now = Date.now();
+  const normalizedBody = normalizeRpcBodyForInspection(bodyText);
   if (status === 429) {
     return {
       kind: 'rate_limited',
@@ -51,7 +68,7 @@ export function classifyFlowRpcPayload(
     };
   }
   if (status === 401 || status === 403) {
-    if (/INSUFFICIENT_CREDITS|QUOTA_EXCEEDED|RESOURCE_EXHAUSTED/i.test(bodyText)) {
+    if (/INSUFFICIENT_CREDITS|QUOTA_EXCEEDED|RESOURCE_EXHAUSTED/i.test(normalizedBody)) {
       return {
         kind: 'quota_exhausted',
         status,
@@ -69,8 +86,8 @@ export function classifyFlowRpcPayload(
     };
   }
 
-  if (/RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|TOO_MANY_REQUESTS/i.test(bodyText)) {
-    const isQuota = /INSUFFICIENT_CREDITS|CREDIT_BALANCE|QUOTA_EXCEEDED/i.test(bodyText);
+  if (/RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|TOO_MANY_REQUESTS/i.test(normalizedBody)) {
+    const isQuota = /INSUFFICIENT_CREDITS|CREDIT_BALANCE|QUOTA_EXCEEDED/i.test(normalizedBody);
     return {
       kind: isQuota ? 'quota_exhausted' : 'rate_limited',
       status,
@@ -82,12 +99,12 @@ export function classifyFlowRpcPayload(
     };
   }
 
-  if (status < 200 || status >= 300 || !bodyText) {
+  if (status < 200 || status >= 300 || !normalizedBody) {
     return null;
   }
 
   const mediaUrls: string[] = [];
-  const urlMatches = bodyText.matchAll(
+  const urlMatches = normalizedBody.matchAll(
     /https:\/\/(?:storage\.googleapis\.com|lh3\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com)\/[^\s"'\\<>]+/gi,
   );
   for (const m of urlMatches) {
@@ -97,7 +114,7 @@ export function classifyFlowRpcPayload(
   }
 
   const inProjectAssetIds: string[] = [];
-  const assetMatches = bodyText.matchAll(/"(?:assetId|mediaGenerationId|mediaKey)"\s*:\s*"([A-Za-z0-9_-]{6,128})"/g);
+  const assetMatches = normalizedBody.matchAll(/"(?:assetId|mediaGenerationId|mediaKey)"\s*:\s*"([A-Za-z0-9_-]{6,128})"/g);
   for (const m of assetMatches) {
     if (m[1] && !inProjectAssetIds.includes(m[1])) {
       inProjectAssetIds.push(m[1]);
@@ -105,13 +122,13 @@ export function classifyFlowRpcPayload(
   }
 
   let rpcBatchId: string | undefined;
-  const batchMatch = bodyText.match(/"(?:batchId|operationName|jobId|taskId)"\s*:\s*"([A-Za-z0-9_/-]{6,160})"/);
+  const batchMatch = normalizedBody.match(/"(?:batchId|operationName|jobId|taskId)"\s*:\s*"([A-Za-z0-9_/-]{6,160})"/);
   if (batchMatch?.[1]) {
     rpcBatchId = batchMatch[1];
   }
 
   let creditsRemaining: number | undefined;
-  const creditMatch = bodyText.match(/"(?:remainingCredits|creditsRemaining)"\s*:\s*(\d+)/);
+  const creditMatch = normalizedBody.match(/"(?:remainingCredits|creditsRemaining)"\s*:\s*(\d+)/);
   if (creditMatch?.[1]) {
     creditsRemaining = Number(creditMatch[1]);
   }
@@ -299,7 +316,7 @@ export default defineContentScript({
   main() {
     if (!COMPILE_ENABLE_FLOW) return;
     if (window.top !== window) return;
-    installBackgroundKeepAlive(window, document);
+    // Background keep-alive shim is owned by `keepalive.content.ts`; keep this MAIN script purely read-only RPC observation.
     installFlowReadOnlyNetworkHook(window);
   },
 });

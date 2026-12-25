@@ -2357,6 +2357,7 @@ export default defineBackground({
       if (COMPILE_ENABLE_FLOW && flowCoordinator) {
         if (
           channel === 'gcb:flow-event' ||
+          channel === 'gcb:flow-slot-assets' ||
           channel === 'gcb:flow-fetch-loopback' ||
           channel === 'gcb:flow-direct-download'
         ) {

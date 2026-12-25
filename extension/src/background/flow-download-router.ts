@@ -192,6 +192,15 @@ export class FlowDownloadRouter {
     if (this.activeSlot && this.activeSlot.requestId === requestId) {
       this.activeSlot.inProjectAssetIds = [...assetIds];
     }
+    // Belt-and-suspenders: also backfill any already-claimed (in-progress) downloads for this requestId
+    for (const record of this.claimedByDownloadId.values()) {
+      if (record.requestId === requestId && !record.inProjectAssetId) {
+        const candidateId = assetIds[record.variantIndex - 1];
+        if (candidateId) {
+          record.inProjectAssetId = candidateId;
+        }
+      }
+    }
   }
 
   clearSlot(requestId?: string): void {

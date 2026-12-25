@@ -2297,23 +2297,38 @@ pub fn setup_flow_studio_link(
     } else {
         #[cfg(windows)]
         {
-            let status = std::process::Command::new("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &dl_flow.to_string_lossy(),
-                    &drive_flow_dir.to_string_lossy(),
-                ])
-                .status()
+            use std::os::windows::process::CommandExt;
+            let dl_str = dl_flow.to_string_lossy();
+            let drive_str = drive_flow_dir.to_string_lossy();
+            if dl_str.contains('"') || drive_str.contains('"') {
+                return Err(HostError::invalid_path(
+                    "Downloads/FlowStudio or Google Drive path must not contain double-quote characters",
+                ));
+            }
+            // Quote the entire cmd /C payload in outer quotes so paths containing spaces on BOTH
+            // sides (e.g. `C:\Users\My Name\Downloads\FlowStudio` and `G:\My Drive\FlowStudio`)
+            // are never mangled by cmd.exe's quote-stripping rules, and capture stdout/stderr
+            // so `Junction created for ...` never pollutes JSON CLI output.
+            let raw_cmd = format!(r#"/C "mklink /J "{dl_str}" "{drive_str}"""#);
+            let output = std::process::Command::new("cmd")
+                .raw_arg(raw_cmd)
+                .output()
                 .map_err(|e| {
                     HostError::unknown_outcome(format!("Failed invoking cmd mklink /J: {e}"))
                 })?;
-            if !status.success() {
+            if !output.status.success() {
+                let err_detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let out_detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let detail = if !err_detail.is_empty() {
+                    err_detail
+                } else {
+                    out_detail
+                };
                 return Err(HostError::unknown_outcome(format!(
-                    "mklink /J failed linking '{}' -> '{}'",
+                    "mklink /J failed linking '{}' -> '{}': {}",
                     dl_flow.display(),
-                    drive_flow_dir.display()
+                    drive_flow_dir.display(),
+                    detail
                 )));
             }
             created = true;
@@ -2331,8 +2346,11 @@ pub fn setup_flow_studio_link(
         }
     }
 
+    let mut auth_error: Option<String> = None;
     if let Some(d_dir) = data_dir {
-        let _ = run_authorize_dir(d_dir, drive_flow_dir, true);
+        if let Err(err) = run_authorize_dir(d_dir, drive_flow_dir, true) {
+            auth_error = Some(err.to_string());
+        }
     }
 
     let mut report = inspect_flow_studio_link(
@@ -2342,6 +2360,9 @@ pub fn setup_flow_studio_link(
         data_dir,
     );
     report.created = created;
+    if let Some(err_msg) = auth_error {
+        report.note = format!("{} (Workspace auto-authorization warning: {err_msg})", report.note);
+    }
     Ok(report)
 }
 

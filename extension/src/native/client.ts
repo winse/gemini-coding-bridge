@@ -988,11 +988,19 @@ export class NativeHostClient implements ToolClient {
     approvalId?: string;
   }): Promise<Record<string, unknown>> {
     const isReadOnlyTool = READ_ONLY_TOOLS.has(params.name);
+    // Long-running Flow media generation & FFmpeg post-production pipelines can legitimately run
+    // for many minutes (Veo 3.1 video clips + batch cooldowns); never abort them at 65s.
+    const timeoutMs =
+      params.name === 'flow_batch_run'
+        ? 1_800_000
+        : params.name === 'flow_assemble_video'
+          ? 600_000
+          : 65_000;
     return this.requestSessionScoped(
       params.sessionId,
       'tool.call',
       params,
-      65_000,
+      timeoutMs,
       isReadOnlyTool,
     );
   }

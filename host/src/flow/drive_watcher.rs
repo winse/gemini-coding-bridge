@@ -60,16 +60,24 @@ impl FlowDriveWatcher {
     }
 
     pub fn watch_project(&self, project_dir: PathBuf, auto_trigger_videos: bool) {
+        self.watch_project_opt(project_dir, Some(auto_trigger_videos));
+    }
+
+    /// Registers `project_dir` in the watcher. When `auto_trigger_videos` is `None`,
+    /// preserves any previously configured `auto_trigger_videos` setting (defaults to `false` if new).
+    pub fn watch_project_opt(&self, project_dir: PathBuf, auto_trigger_videos: Option<bool>) {
         let mut guard = self.inner.lock().unwrap();
         let entry = guard
             .projects
-            .entry(project_dir.clone())
+            .entry(project_dir)
             .or_insert_with(|| WatchedProjectState {
-                auto_trigger_videos,
+                auto_trigger_videos: auto_trigger_videos.unwrap_or(false),
                 last_triggered_approved_set: Vec::new(),
                 notified_clips_complete: false,
             });
-        entry.auto_trigger_videos = auto_trigger_videos;
+        if let Some(flag) = auto_trigger_videos {
+            entry.auto_trigger_videos = flag;
+        }
     }
 
     pub fn unwatch_project(&self, project_dir: &Path) {
@@ -178,7 +186,12 @@ impl FlowDriveWatcher {
                 tokio::select! {
                     _ = &mut rx => break,
                     _ = tokio::time::sleep(interval) => {
-                        let transitions = watcher.poll_transitions_once();
+                        let poll_watcher = watcher.clone();
+                        let transitions = tokio::task::spawn_blocking(move || {
+                            poll_watcher.poll_transitions_once()
+                        })
+                        .await
+                        .unwrap_or_default();
                         for ev in transitions {
                             if let DriveTransitionEvent::ApprovedFramesReady {
                                 project_dir,

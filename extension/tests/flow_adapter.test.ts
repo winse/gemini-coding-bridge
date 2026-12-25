@@ -28,6 +28,11 @@ import {
   FlowDownloadRouter,
   sanitizeFlowStudioRelativePath,
 } from '../src/background/flow-download-router';
+import { FlowBackgroundCoordinator } from '../src/background/flow-coordinator';
+import { NativeHostClient, ToolClient } from '../src/native/client';
+import { NativeTransport } from '../src/native/transport';
+import { ToolArgsSchemas } from '../src/protocol/schemas';
+import { buildApprovalCardModel } from '../src/approval/policy-view';
 import {
   getBuildFlavorSpec,
   parseBuildPlatformFlavor,
@@ -799,5 +804,270 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(banner.textContent).toContain('selector-overrides.json');
     root.querySelector<HTMLButtonElement>('[data-testid="wb-flow-dom-health-dismiss"]')!.click();
     expect(root.querySelector('[data-testid="wb-flow-dom-health-banner"]')).toBeNull();
+  });
+
+  it('Hardening: parses batchexecute escaped URLs/IDs, preserves ingredient uploads alongside reused start_frame, syncs asset IDs before download click, and verifies FlowBackgroundCoordinator + timeouts', async () => {
+    // 1. Google batchexecute double-escaped JSON & signed GCS URL unescaping
+    const escapedBody = String.raw`)]}'\n[["wrb.fr","abc","{\"mediaGenerationId\":\"card_escaped_01\",\"url\":\"https:\/\/storage.googleapis.com\/aisandbox\/clip.mp4?Expires=1700000000\u0026Signature=abc\u003d\u003d\",\"remainingCredits\":420}"]]`;
+    const parsed = classifyFlowRpcPayload(200, 'https://labs.google/fx/api/batchexecute', escapedBody);
+    expect(parsed?.kind).toBe('generation_completed');
+    expect(parsed?.inProjectAssetIds).toEqual(['card_escaped_01']);
+    expect(parsed?.mediaUrls).toEqual([
+      'https://storage.googleapis.com/aisandbox/clip.mp4?Expires=1700000000&Signature=abc==',
+    ]);
+    expect(parsed?.creditsRemaining).toBe(420);
+
+    // 2. Role-aware asset upload: reusing `start_frame` in-project MUST STILL upload `ingredient` char ref,
+    //    and `onDiscoveredAssetIds` MUST run strictly BEFORE download button click!
+    document.body.innerHTML = `
+      <main>
+        <div role="tablist" aria-label="Generation mode">
+          <button role="tab" data-flow-mode="ingredients_to_video" aria-selected="false">Ingredients to Video</button>
+        </div>
+        <button data-flow-anchor="aspect-ratio" aria-label="Aspect ratio">Ratio</button>
+        <button data-flow-anchor="output-count" aria-label="Outputs">Count</button>
+        <input type="file" accept="image/png" multiple />
+        <textarea data-flow-anchor="prompt-input"></textarea>
+        <button data-flow-anchor="generate-button">Generate</button>
+        <div id="gallery">
+          <article data-flow-asset-id="existing_start_card">
+            <img src="https://lh3.googleusercontent.com/approved05" />
+            <button data-flow-action="use-as-frame">Use as frame</button>
+          </article>
+        </div>
+      </main>
+    `;
+
+    // Dropdown popovers for aspect ratio & output count open on trigger click
+    document.querySelector('[data-flow-anchor="aspect-ratio"]')!.addEventListener('click', () => {
+      const opt = document.createElement('button');
+      opt.setAttribute('role', 'option');
+      opt.setAttribute('aria-label', '9:16');
+      opt.addEventListener('click', () => opt.setAttribute('aria-selected', 'true'));
+      document.body.appendChild(opt);
+    });
+    let outputCountSelected = false;
+    document.querySelector('[data-flow-anchor="output-count"]')!.addEventListener('click', () => {
+      const opt = document.createElement('button');
+      opt.setAttribute('role', 'option');
+      opt.setAttribute('data-value', '1');
+      opt.addEventListener('click', () => {
+        outputCountSelected = true;
+        opt.setAttribute('aria-selected', 'true');
+      });
+      document.body.appendChild(opt);
+    });
+
+    const callOrder: string[] = [];
+    const genBtn = document.querySelector<HTMLButtonElement>('[data-flow-anchor="generate-button"]')!;
+    genBtn.addEventListener(
+      'click',
+      () => {
+        const gallery = document.getElementById('gallery')!;
+        const card = document.createElement('article');
+        card.setAttribute('data-flow-asset-id', 'new_video_card_order');
+        const vid = document.createElement('video');
+        vid.setAttribute('src', 'https://storage.googleapis.com/aisandbox/05_new.mp4');
+        const dl = document.createElement('button');
+        dl.setAttribute('data-flow-anchor', 'download-button');
+        dl.addEventListener('click', () => callOrder.push('download_clicked'));
+        card.appendChild(vid);
+        card.appendChild(dl);
+        gallery.appendChild(card);
+      },
+      { once: true },
+    );
+
+    const fetchedFilenames: string[] = [];
+    const res = await executeFlowShotInPage(
+      document,
+      'https://labs.google/fx/tools/flow',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-role-test',
+        projectId: '01_qingpingle_cunju',
+        shotId: '05',
+        stage: 'video',
+        mode: 'ingredients_to_video',
+        composedPrompt: 'Toddler peeling lotus pod',
+        model: 'veo-3.1-fast',
+        aspectRatio: '9:16',
+        outputCount: 1,
+        inProjectAssetIds: ['existing_start_card'],
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/05.png',
+            filename: '05.png',
+            role: 'start_frame',
+          },
+          {
+            port: 51234,
+            path: '/flow-asset/fedcba9876543210fedcba9876543210/char_song_boy.png',
+            filename: 'char_song_boy.png',
+            role: 'ingredient',
+          },
+        ],
+        targetRelPaths: ['01_清平乐_村居/03_clips/05.mp4'],
+      },
+      {
+        fetchLoopbackAsset: async (ticket) => {
+          fetchedFilenames.push(ticket.filename);
+          return new File(['img'], ticket.filename, { type: 'image/png' });
+        },
+        onDiscoveredAssetIds: (ids) => {
+          callOrder.push(`sync_ids:${ids.join(',')}`);
+        },
+        pollIntervalMs: 20,
+      },
+    );
+
+    expect(res.status).toBe('submitted_and_triggered');
+    // start_frame was satisfied by `existing_start_card`, while ingredient `char_song_boy.png` WAS uploaded!
+    expect(fetchedFilenames).toEqual(['char_song_boy.png']);
+    expect(outputCountSelected).toBe(true);
+    expect(callOrder).toEqual(['sync_ids:new_video_card_order', 'download_clicked']);
+
+    // 3. FlowDownloadRouter backfill on in-progress downloads + FlowBackgroundCoordinator safety checks
+    const savedEvents: Array<Extract<FlowExtensionEvent, { type: 'flow.asset_saved' }>> = [];
+    const router = new FlowDownloadRouter({ onAssetSaved: (ev) => savedEvents.push(ev) });
+    router.registerExpectationSlot({
+      requestId: 'req-backfill',
+      projectId: 'p',
+      shotId: '01',
+      stage: 'image',
+      managedFlowTabId: 9,
+      targetRelPaths: ['p/01_candidates/01_v1.png'],
+    });
+    const suggest = vi.fn();
+    expect(
+      router.handleDeterminingFilename(
+        { id: 101, tabId: 9, url: 'blob:https://labs.google/x', mime: 'image/png' },
+        suggest,
+      ),
+    ).toBe(true);
+    // Backfill arrives before download completes
+    router.updateSlotDiscoveredAssetIds('req-backfill', ['card_backfilled_1']);
+    router.handleDownloadChanged({ id: 101, state: { current: 'complete' } });
+    expect(savedEvents[0]?.inProjectAssetId).toBe('card_backfilled_1');
+
+    // Coordinator: rejects untrusted direct-download URLs & does not retry mid-flight exec_shot failures
+    const reportedEvents: FlowExtensionEvent[] = [];
+    const mockHost = {
+      reportFlowEvent: vi.fn(async (ev: FlowExtensionEvent) => {
+        reportedEvents.push(ev);
+        return { ok: true };
+      }),
+    } as unknown as ToolClient;
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    const sendMessageTabSpy = vi.fn(async () => {
+      throw new Error('The message port closed before a response was received.');
+    });
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async (id: number) => ({
+          id,
+          url: 'https://labs.google/fx/tools/flow',
+          status: 'complete',
+          windowId: 1,
+        })),
+        query: vi.fn(async () => [{ id: 55, url: 'https://labs.google/fx/tools/flow', status: 'complete' }]),
+        update: vi.fn(async () => ({})),
+        sendMessage: sendMessageTabSpy,
+        onRemoved: { addListener: vi.fn() },
+      },
+      windows: { get: vi.fn(async () => ({ id: 1, state: 'normal' })) },
+      downloads: {
+        download: vi.fn(async () => 1),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({ host: mockHost });
+      const badDlResp = vi.fn();
+      coord.handleRuntimeMessage(
+        { channel: 'gcb:flow-direct-download', url: 'https://evil.example/payload.mp4' },
+        { id: 'test-ext-id', tab: { url: 'https://labs.google/fx/tools/flow' } } as chrome.runtime.MessageSender,
+        badDlResp,
+      );
+      expect(badDlResp).toHaveBeenCalledWith(
+        expect.objectContaining({ ok: false }),
+      );
+
+      // Mid-flight channel closure on flow.exec_shot MUST NOT retry 4 times (prevents double credit billing!)
+      await coord.handleHostCommand({
+        v: 1,
+        kind: 'host_command',
+        cmdId: 'cmd-1',
+        method: 'flow.exec_shot',
+        params: {
+          requestId: 'req-no-retry',
+          projectId: 'p',
+          shotId: '01',
+          stage: 'video',
+          mode: 'frames_to_video',
+          composedPrompt: 'test',
+          model: 'veo-3.1-fast',
+          aspectRatio: '16:9',
+          outputCount: 1,
+          targetRelPaths: ['p/03_clips/01.mp4'],
+        },
+      });
+      expect(sendMessageTabSpy).toHaveBeenCalledTimes(1);
+      expect(reportedEvents.some((e) => e.type === 'flow.paused_needs_human')).toBe(true);
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+
+    // 4. Schema contract alignment & long-running callTool timeout & Flow approval card formatting
+    expect(
+      ToolArgsSchemas.flow_init_project.safeParse({
+        manifest: { schema_version: '1.0' },
+        autoAdvanceVideos: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      ToolArgsSchemas.flow_assemble_video.safeParse({
+        projectId: '01_qingpingle_cunju',
+        allowSilentTtsFallback: true,
+      }).success,
+    ).toBe(true);
+
+    const requestSpy = vi.fn(async () => ({ ok: true }));
+    const mockTransport = {
+      onDisconnect: () => () => undefined,
+      request: requestSpy,
+    } as unknown as NativeTransport;
+    const client = new NativeHostClient(mockTransport);
+    await client.callTool({
+      sessionId: 's1',
+      workspaceId: 'w1',
+      operationId: 'op1',
+      name: 'flow_batch_run',
+      args: { stage: 'videos' },
+    });
+    expect(requestSpy).toHaveBeenLastCalledWith('tool.call', expect.anything(), 1_800_000);
+    await client.callTool({
+      sessionId: 's1',
+      workspaceId: 'w1',
+      operationId: 'op2',
+      name: 'flow_assemble_video',
+      args: {},
+    });
+    expect(requestSpy).toHaveBeenLastCalledWith('tool.call', expect.anything(), 600_000);
+
+    const card = buildApprovalCardModel({
+      operationId: 'op-flow',
+      tool: 'flow_batch_run',
+      requiresApproval: true,
+      summary: '执行 Google Flow 媒体流水线工具 flow_batch_run',
+      expectedHashes: [],
+      risks: ['该操作将在浏览器中向 Google Flow 提交生成任务并消耗 AI 积分'],
+    });
+    expect(card.subline).toContain('flow_batch_run');
+    expect(card.subline).not.toContain('变更文件');
+    expect(card.expandableDetailBody).toContain('消耗 AI 积分');
   });
 });

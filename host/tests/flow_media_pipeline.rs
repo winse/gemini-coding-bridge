@@ -1,10 +1,12 @@
 use gcb_host::flow::asset_server::FlowAssetServer;
 use gcb_host::flow::drive_watcher::{DriveTransitionEvent, FlowDriveWatcher};
 use gcb_host::flow::manifest::{
-    init_flow_project_on_disk, load_manifest_from_dir, load_or_init_jobs_ledger, FlowManifest,
-    FlowQueueState,
+    init_flow_project_on_disk, load_manifest_from_dir, load_or_init_jobs_ledger,
+    match_approved_frame_in_project_asset_id, reconcile_ledger_with_disk, FlowManifest,
+    FlowQueueState, ShotStageStatus,
 };
 use gcb_host::flow::orchestrator::{FlowBatchRunRequest, FlowOrchestrator, FlowPacingConfig};
+use gcb_host::flow::resolve_target_project_dir;
 use gcb_host::mcp_server::exposed_mcp_tools;
 use gcb_host::rpc::HostServer;
 use gcb_host::setup::{inspect_flow_studio_link, run_authorize_dir, setup_flow_studio_link};
@@ -477,8 +479,8 @@ async fn phase4_orchestrator_splits_batches_over_4_shots_pauses_on_429_and_resum
 fn phase2_setup_flow_studio_link_creates_and_verifies_zero_copy_drive_link() {
     let tmp = tempdir().unwrap();
     let data_dir = tmp.path().join("data");
-    let fake_home = tmp.path().join("home");
-    let drive_flow = tmp.path().join("GoogleDrive").join("FlowStudio");
+    let fake_home = tmp.path().join("My User Home");
+    let drive_flow = tmp.path().join("My Google Drive").join("FlowStudio");
 
     let before = inspect_flow_studio_link(None, Some(&drive_flow), Some(&fake_home), Some(&data_dir));
     assert!(!before.ok);
@@ -687,7 +689,259 @@ async fn phase5_mcp_tools_and_full_qingpingle_postprod_pipeline_produce_accurate
             "expected valid non-empty H.264+AAC MP4, got {} bytes",
             meta.len()
         );
+
+        // Also verify `crossfade_sec: 0.0` (direct concat path without xfade=0 error)
+        let zero_xfade_res = host
+            .execute_loopback_mcp_tool(
+                None,
+                "flow_assemble_video",
+                &json!({
+                    "project_id": "01_qingpingle_cunju",
+                    "output_filename": "qingpingle_no_xfade.mp4",
+                    "crossfade_sec": 0.0,
+                    "allow_silent_tts_fallback": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero_xfade_res["ok"], true);
+        assert!(proj_dir.join("05_final/qingpingle_no_xfade.mp4").is_file());
     }
 
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn security_and_state_machine_hardening_boundaries() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("gcb_data");
+    let ws_root = tmp.path().join("Workspace");
+    let studio_root = ws_root.join("FlowStudio");
+    fs::create_dir_all(&studio_root).unwrap();
+    // Seed an unrelated manifest.json at workspace root (e.g. browser extension repo) to ensure
+    // `resolve_target_project_dir` does NOT hijack explicit `projectId` lookup!
+    fs::write(ws_root.join("manifest.json"), r#"{"manifest_version": 3}"#).unwrap();
+
+    // 1. Reject absolute / traversal / sensitive / non-image `characters[].ref_path`
+    for bad_ref in [
+        "/etc/passwd",
+        r"C:\Windows\win.ini",
+        "../../outside_secret.png",
+        "../.env",
+        "../_assets/notes.txt",
+    ] {
+        let mut bad_val = sample_qingpingle_manifest_json();
+        bad_val["characters"][0]["ref_path"] = json!(bad_ref);
+        let bad_manifest: FlowManifest = serde_json::from_value(bad_val).unwrap();
+        assert!(
+            bad_manifest.validate().is_err(),
+            "expected manifest.validate() to reject ref_path '{bad_ref}'"
+        );
+    }
+
+    // 2. Reject spoofed localhost origins (`http://localhost.evil.com`, `http://127.0.0.1.evil.com`)
+    let png_path = tmp.path().join("safe.png");
+    fs::write(&png_path, b"\x89PNG\r\n\x1a\nOK").unwrap();
+    let server = FlowAssetServer::new(Duration::from_secs(60));
+    let ticket = server
+        .issue_ticket(&png_path, Some("safe.png"), "start_frame")
+        .await
+        .unwrap();
+    for bad_origin in [
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
+        "chrome-extension://not-a-valid-id/evil",
+    ] {
+        let (st, _, _) = raw_http_request(
+            ticket.port,
+            &format!(
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\n\r\n",
+                ticket.path, ticket.port, bad_origin
+            ),
+        )
+        .await;
+        assert_eq!(st, 403, "origin '{bad_origin}' must be forbidden");
+    }
+    let (ok_st, _, _) = raw_http_request(
+        ticket.port,
+        &format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:5173\r\n\r\n",
+            ticket.path, ticket.port
+        ),
+    )
+    .await;
+    assert_eq!(ok_st, 200);
+    server.shutdown();
+
+    // 3. Reject `outputFilename` path traversal & absolute paths in `flow_assemble_video`
+    let _ = run_authorize_dir(&data_dir, &ws_root, true).unwrap();
+    let host = HostServer::new(data_dir).unwrap();
+    let init_res = host
+        .execute_loopback_mcp_tool(
+            None,
+            "flow_init_project",
+            &json!({
+                "project_dir_name": "01_清平乐_村居",
+                "manifest": sample_qingpingle_manifest_json()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_res["ok"], true);
+    let proj_dir = studio_root.join("01_清平乐_村居");
+    assert_eq!(
+        resolve_target_project_dir(&ws_root, &json!({ "projectId": "01_qingpingle_cunju" }))
+            .unwrap()
+            .file_name(),
+        proj_dir.file_name()
+    );
+
+    for bad_out in ["../../escape.mp4", "/tmp/evil.mp4", r"C:\Temp\evil.mp4", "script.bat"] {
+        let err = host
+            .execute_loopback_mcp_tool(
+                None,
+                "flow_assemble_video",
+                &json!({
+                    "project_id": "01_qingpingle_cunju",
+                    "output_filename": bad_out,
+                    "dry_run": true
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code.as_str(),
+            "INVALID_PATH",
+            "expected INVALID_PATH for output_filename '{bad_out}', got {err}"
+        );
+    }
+
+    // 4. Stage 2 approved-frame SHA-256 matching & candidate deletion reset
+    let manifest = load_manifest_from_dir(&proj_dir).unwrap();
+    fs::write(proj_dir.join("01_candidates/01_v1.png"), b"CANDIDATE_ONE_REJECTED").unwrap();
+    fs::write(proj_dir.join("01_candidates/01_v2.png"), b"CANDIDATE_TWO_APPROVED").unwrap();
+    fs::write(proj_dir.join("02_approved/01.png"), b"CANDIDATE_TWO_APPROVED").unwrap();
+
+    let mut ledger = load_or_init_jobs_ledger(&proj_dir, &manifest).unwrap();
+    {
+        let rec = ledger.shot_mut("01").unwrap();
+        rec.in_project_asset_ids = vec!["card_v1".to_string(), "card_v2".to_string()];
+        rec.candidate_asset_ids
+            .insert("01_candidates/01_v1.png".to_string(), "card_v1".to_string());
+        rec.candidate_asset_ids
+            .insert("01_candidates/01_v2.png".to_string(), "card_v2".to_string());
+    }
+    assert_eq!(
+        match_approved_frame_in_project_asset_id(&proj_dir, &ledger.shots[0]).as_deref(),
+        Some("card_v2")
+    );
+    // Human edits `02_approved/01.png` externally -> MUST NOT reuse either old card
+    fs::write(proj_dir.join("02_approved/01.png"), b"HUMAN_EDITED_FRAME").unwrap();
+    assert_eq!(
+        match_approved_frame_in_project_asset_id(&proj_dir, &ledger.shots[0]),
+        None
+    );
+
+    // Deleting a candidate resets `image_status` from `Succeeded` back to `Pending`
+    assert_eq!(ledger.shots[0].image_status, ShotStageStatus::Succeeded);
+    fs::remove_file(proj_dir.join("01_candidates/01_v2.png")).unwrap();
+    assert!(reconcile_ledger_with_disk(&proj_dir, &manifest, &mut ledger));
+    assert_eq!(ledger.shots[0].image_status, ShotStageStatus::Pending);
+
+    // 5. Pausing during cooldown interrupts immediately and preserves `PausedNeedsHuman`
+    let asset_server = FlowAssetServer::default();
+    let pacing = FlowPacingConfig {
+        max_concurrent_flow_tasks: 1,
+        shot_jitter_min_ms: 5,
+        shot_jitter_max_ms: 5,
+        batch_size_before_cooldown: 1,
+        batch_cooldown_min_ms: 10_000,
+        batch_cooldown_max_ms: 10_000,
+        inspect_timeout_ms: 2_000,
+        image_render_timeout_ms: 2_000,
+        video_render_timeout_ms: 2_000,
+    };
+    let orch = FlowOrchestrator::with_pacing(asset_server.clone(), pacing);
+    let (tx, mut rx) = mpsc::unbounded_channel::<OutboundNativeFrame>();
+    orch.attach_outbound_sender(tx);
+
+    let orch_bg = orch.clone();
+    let studio_bg = studio_root.clone();
+    let submitted_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sub_counter = submitted_count.clone();
+    let ext_mock = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            let OutboundNativeFrame::Command(cmd) = frame else {
+                continue;
+            };
+            match cmd.method.as_str() {
+                "flow.inspect" => {
+                    let _ = orch_bg.handle_extension_event(&json!({
+                        "type": "flow.inspect_result",
+                        "requestId": cmd.params["requestId"],
+                        "authenticated": true,
+                        "activeRoute": "/fx/tools/flow",
+                        "agentModeDisabled": true,
+                        "creditsRemaining": 500,
+                        "availableModels": ["nano-banana-2"],
+                        "degradedAnchors": [],
+                        "brokenAnchors": []
+                    }));
+                }
+                "flow.exec_shot" => {
+                    sub_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let req_id = cmd.params["requestId"].as_str().unwrap().to_string();
+                    let shot_id = cmd.params["shotId"].as_str().unwrap().to_string();
+                    let rels = cmd.params["targetRelPaths"].as_array().unwrap();
+                    for (idx, rel_val) in rels.iter().enumerate() {
+                        let rel = rel_val.as_str().unwrap();
+                        let abs = studio_bg.join(rel);
+                        fs::create_dir_all(abs.parent().unwrap()).unwrap();
+                        fs::write(&abs, b"IMG").unwrap();
+                        let _ = orch_bg.handle_extension_event(&json!({
+                            "type": "flow.asset_saved",
+                            "requestId": req_id,
+                            "shotId": shot_id,
+                            "variantIndex": idx + 1,
+                            "savedRelPath": rel
+                        }));
+                    }
+                }
+                "flow.batch_status" => {
+                    if cmd.params["state"] == "cooling_down" {
+                        let _ = orch_bg.pause_queue(None, Some("USER_PAUSED"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let paused_res = orch
+        .run_batch(FlowBatchRunRequest {
+            project_dir: proj_dir.clone(),
+            stage: "images".to_string(),
+            shot_ids: Some(vec!["01".to_string(), "02".to_string()]),
+            dry_run: false,
+            force: true,
+            auto_advance_videos: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "pause during 10s cooldown must interrupt immediately, took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(paused_res["pausedNeedsHuman"], true);
+    assert_eq!(paused_res["reason"], "USER_PAUSED");
+    assert_eq!(submitted_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let after_pause = load_or_init_jobs_ledger(&proj_dir, &manifest).unwrap();
+    assert_eq!(after_pause.queue_state, FlowQueueState::PausedNeedsHuman);
+
+    orch.detach_outbound_sender();
+    asset_server.shutdown();
+    ext_mock.abort();
     host.shutdown().await;
 }

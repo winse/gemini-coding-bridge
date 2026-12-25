@@ -1,10 +1,14 @@
 use crate::error::{HostError, HostResult};
+use crate::filesystem::persist_temp_file_atomic;
+use crate::policy::is_sensitive_relative_path;
 use crate::workspace::now_ms;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use uuid::Uuid;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use tempfile::NamedTempFile;
 
 pub const FLOW_MANIFEST_SCHEMA_VERSION: &str = "1.0";
 pub const FLOW_JOBS_SCHEMA_VERSION: &str = "1.0";
@@ -179,6 +183,7 @@ impl FlowManifest {
                     ch.id
                 )));
             }
+            validate_character_ref_path_syntax(&ch.id, &ch.ref_path)?;
         }
 
         let mut shot_ids = HashSet::new();
@@ -340,6 +345,9 @@ pub struct FlowShotJobRecord {
     pub clip_rel_path: Option<String>,
     #[serde(default)]
     pub in_project_asset_ids: Vec<String>,
+    /// Maps project-relative candidate path (e.g. `01_candidates/01_v2.png`) -> Flow in-project card ID.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub candidate_asset_ids: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rpc_batch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -388,6 +396,7 @@ impl FlowJobsLedger {
                 approved_frame_rel_path: None,
                 clip_rel_path: None,
                 in_project_asset_ids: Vec::new(),
+                candidate_asset_ids: HashMap::new(),
                 last_rpc_batch_id: None,
                 last_error: None,
                 updated_at_ms: ts,
@@ -418,44 +427,145 @@ impl FlowJobsLedger {
 }
 
 pub fn write_json_atomic<T: Serialize>(target_path: &Path, value: &T) -> HostResult<()> {
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            HostError::unknown_outcome(format!(
-                "Failed creating parent directory '{}': {e}",
-                parent.display()
-            ))
-        })?;
-    }
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| {
+        HostError::unknown_outcome(format!(
+            "Failed creating parent directory '{}': {e}",
+            parent.display()
+        ))
+    })?;
     let serialized = serde_json::to_vec_pretty(value).map_err(|e| {
         HostError::invalid_protocol(format!(
             "Failed serializing JSON for '{}': {e}",
             target_path.display()
         ))
     })?;
-    let tmp_name = format!(
-        ".{}.tmp-{}",
-        target_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("flow.json"),
-        Uuid::new_v4()
-    );
-    let tmp_path = target_path.with_file_name(tmp_name);
-    fs::write(&tmp_path, &serialized).map_err(|e| {
+    let mut temp = NamedTempFile::new_in(parent).map_err(|e| {
         HostError::unknown_outcome(format!(
-            "Failed writing temp file '{}': {e}",
-            tmp_path.display()
+            "Failed creating temp file in '{}': {e}",
+            parent.display()
         ))
     })?;
-    fs::rename(&tmp_path, target_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
+    temp.write_all(&serialized).map_err(|e| {
         HostError::unknown_outcome(format!(
-            "Failed atomically renaming '{}' -> '{}': {e}",
-            tmp_path.display(),
+            "Failed writing temp file for '{}': {e}",
             target_path.display()
         ))
     })?;
+    temp.flush().map_err(|e| {
+        HostError::unknown_outcome(format!(
+            "Failed flushing temp file for '{}': {e}",
+            target_path.display()
+        ))
+    })?;
+    persist_temp_file_atomic(temp, target_path).map_err(|e| {
+        HostError::unknown_outcome(format!(
+            "Failed atomically persisting '{}': {}",
+            target_path.display(),
+            e.error
+        ))
+    })?;
     Ok(())
+}
+
+pub fn validate_character_ref_path_syntax(char_id: &str, raw_ref_path: &str) -> HostResult<()> {
+    let trimmed = raw_ref_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(HostError::invalid_args(format!(
+            "Character '{char_id}' ref_path is empty or contains null byte"
+        )));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if normalized.starts_with('/')
+        || normalized.starts_with("//")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err(HostError::permission_denied(format!(
+            "Character '{char_id}' ref_path '{trimmed}' must be a relative path inside FlowStudio/ (absolute paths forbidden)"
+        )));
+    }
+    let mut parent_depth: i32 = 0;
+    let mut min_depth: i32 = 0;
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::ParentDir => {
+                parent_depth -= 1;
+                if parent_depth < min_depth {
+                    min_depth = parent_depth;
+                }
+            }
+            Component::Normal(_) => {
+                parent_depth += 1;
+            }
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(HostError::permission_denied(format!(
+                    "Character '{char_id}' ref_path '{trimmed}' escapes FlowStudio boundary"
+                )));
+            }
+        }
+    }
+    // Allow at most 1 level up (`../_assets/<file>.png`) so shared FlowStudio/_assets works,
+    // while blocking deeper traversal out of FlowStudio.
+    if min_depth < -1 {
+        return Err(HostError::permission_denied(format!(
+            "Character '{char_id}' ref_path '{trimmed}' traverses above FlowStudio root"
+        )));
+    }
+    if is_sensitive_relative_path(Path::new(&normalized)) {
+        return Err(HostError::sensitive_file(format!(
+            "Character '{char_id}' ref_path '{trimmed}' targets a restricted/sensitive file"
+        )));
+    }
+    let lower = normalized.to_ascii_lowercase();
+    let is_image_ext = lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg");
+    if !is_image_ext {
+        return Err(HostError::invalid_args(format!(
+            "Character '{char_id}' ref_path '{trimmed}' must point to an image file (.png/.webp/.jpg/.jpeg)"
+        )));
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Option<[u8; 32]> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(hasher.finalize().into())
+}
+
+/// Returns the exact Flow `inProjectAssetId` for `02_approved/{shot_id}.*` ONLY when its SHA-256
+/// matches a tracked Stage-1 candidate in `01_candidates/`. Prevents Stage 2 from silently reusing
+/// a rejected candidate or ignoring human edits to the approved frame.
+pub fn match_approved_frame_in_project_asset_id(
+    project_dir: &Path,
+    rec: &FlowShotJobRecord,
+) -> Option<String> {
+    let approved_rel = rec.approved_frame_rel_path.as_deref()?;
+    let approved_hash = sha256_file(&project_dir.join(approved_rel))?;
+
+    for (idx, cand_rel) in rec.candidate_rel_paths.iter().enumerate() {
+        let cand_abs = project_dir.join(cand_rel);
+        if sha256_file(&cand_abs).as_ref() == Some(&approved_hash) {
+            if let Some(id) = rec.candidate_asset_ids.get(cand_rel) {
+                if !id.trim().is_empty() {
+                    return Some(id.clone());
+                }
+            }
+            // Fallback for ledgers created before `candidate_asset_ids` existed: match by sorted index
+            if let Some(id) = rec.in_project_asset_ids.get(idx) {
+                if !id.trim().is_empty() {
+                    return Some(id.clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn load_manifest_from_dir(project_dir: &Path) -> HostResult<FlowManifest> {
@@ -516,6 +626,7 @@ pub fn load_or_init_jobs_ledger(
                 approved_frame_rel_path: None,
                 clip_rel_path: None,
                 in_project_asset_ids: Vec::new(),
+                candidate_asset_ids: HashMap::new(),
                 last_rpc_batch_id: None,
                 last_error: None,
                 updated_at_ms: ts,
@@ -604,6 +715,13 @@ pub fn reconcile_ledger_with_disk(
             rec.image_status = ShotStageStatus::Succeeded;
             rec.updated_at_ms = ts;
             changed = true;
+        } else if rec.candidate_rel_paths.len() < expected_candidates
+            && rec.image_status == ShotStageStatus::Succeeded
+        {
+            // Candidate files were deleted from disk manually -> reset to Pending so user can regenerate
+            rec.image_status = ShotStageStatus::Pending;
+            rec.updated_at_ms = ts;
+            changed = true;
         }
 
         // 2. Reconcile Stage 2 approved start frame (`02_approved/{shot_id}.png`)
@@ -652,25 +770,27 @@ pub fn reconcile_ledger_with_disk(
         }
     }
 
-    // 4. Reconcile Stage 3 final MP4 (`05_final/*.mp4`)
+    // 4. Reconcile Stage 3 final MP4 (`05_final/*.mp4`), selecting the newest by mtime (tie-break by name desc)
     if let Ok(entries) = fs::read_dir(&final_dir) {
-        let mut mp4s: Vec<String> = entries
+        let mut mp4s: Vec<(std::time::SystemTime, String)> = entries
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                if !is_non_empty_file(&p) {
+                let meta = fs::metadata(&p).ok()?;
+                if !meta.is_file() || meta.len() == 0 {
                     return None;
                 }
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.to_ascii_lowercase().ends_with(".mp4") {
-                    Some(format!("{SUBDIR_FINAL}/{name}"))
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    Some((mtime, format!("{SUBDIR_FINAL}/{name}")))
                 } else {
                     None
                 }
             })
             .collect();
-        mp4s.sort();
-        let latest = mp4s.into_iter().next();
+        mp4s.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let latest = mp4s.into_iter().last().map(|(_, rel)| rel);
         if latest != ledger.final_video_rel_path {
             ledger.final_video_rel_path = latest;
             changed = true;

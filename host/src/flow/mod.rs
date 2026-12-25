@@ -167,12 +167,8 @@ impl FlowSubsystem {
             .or_else(|| args.get("auto_advance_videos"))
             .and_then(Value::as_bool);
 
-        if let Some(auto_adv) = auto_advance_videos {
-            self.drive_watcher
-                .watch_project(project_dir.clone(), auto_adv);
-        } else {
-            self.drive_watcher.watch_project(project_dir.clone(), false);
-        }
+        self.drive_watcher
+            .watch_project_opt(project_dir.clone(), auto_advance_videos);
 
         self.orchestrator
             .run_batch(FlowBatchRunRequest {
@@ -303,10 +299,9 @@ pub fn resolve_flow_studio_root(workspace_root: &Path) -> PathBuf {
 
 /// Resolves a safe Flow project directory inside the authorized `workspace_root`, preventing path traversal.
 pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostResult<PathBuf> {
-    if workspace_root.join("manifest.json").is_file() {
-        return Ok(workspace_root.to_path_buf());
-    }
-
+    let canon_ws = std::fs::canonicalize(workspace_root).map_err(|e| {
+        HostError::invalid_path(format!("Cannot canonicalize workspace root: {e}"))
+    })?;
     let studio_root = resolve_flow_studio_root(workspace_root);
     let selector = args
         .get("projectDir")
@@ -317,16 +312,50 @@ pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostRe
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let verify_inside_workspace = |p: &Path| -> HostResult<PathBuf> {
+        let canon = std::fs::canonicalize(p).map_err(|e| {
+            HostError::invalid_path(format!(
+                "Flow project directory '{}' does not exist: {e}",
+                p.display()
+            ))
+        })?;
+        if !canon.starts_with(&canon_ws) {
+            return Err(HostError::permission_denied(format!(
+                "Flow project directory '{}' is outside authorized workspace '{}'",
+                canon.display(),
+                canon_ws.display()
+            )));
+        }
+        Ok(canon)
+    };
+
     if let Some(raw_sel) = selector {
+        // Check workspace_root itself only if it is already a Flow project whose dir name or project_id matches `raw_sel`
+        if workspace_root.join("manifest.json").is_file() {
+            let dir_matches = workspace_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n == raw_sel)
+                .unwrap_or(false);
+            if dir_matches {
+                return Ok(workspace_root.to_path_buf());
+            }
+            if let Ok(m) = load_manifest_from_dir(workspace_root) {
+                if m.project_id == raw_sel {
+                    return Ok(workspace_root.to_path_buf());
+                }
+            }
+        }
+
         // Allow either a single directory name under `FlowStudio/` or `workspace_root/`, or a canonicalized child path
         if is_safe_single_segment(raw_sel) {
             let cand_studio = studio_root.join(raw_sel);
             if cand_studio.join("manifest.json").is_file() {
-                return Ok(cand_studio);
+                return verify_inside_workspace(&cand_studio);
             }
             let cand_ws = workspace_root.join(raw_sel);
             if cand_ws.join("manifest.json").is_file() {
-                return Ok(cand_ws);
+                return verify_inside_workspace(&cand_ws);
             }
             // Also scan immediate subdirectories whose `manifest.json` has `project_id == raw_sel`
             for base in [&studio_root, workspace_root] {
@@ -336,7 +365,7 @@ pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostRe
                         if p.join("manifest.json").is_file() {
                             if let Ok(m) = load_manifest_from_dir(&p) {
                                 if m.project_id == raw_sel {
-                                    return Ok(p);
+                                    return verify_inside_workspace(&p);
                                 }
                             }
                         }
@@ -354,22 +383,7 @@ pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostRe
         } else {
             workspace_root.join(raw_sel)
         };
-        let canon_ws = std::fs::canonicalize(workspace_root).map_err(|e| {
-            HostError::invalid_path(format!("Cannot canonicalize workspace root: {e}"))
-        })?;
-        let canon_cand = std::fs::canonicalize(&candidate).map_err(|e| {
-            HostError::invalid_path(format!(
-                "Flow project directory '{}' does not exist: {e}",
-                candidate.display()
-            ))
-        })?;
-        if !canon_cand.starts_with(&canon_ws) {
-            return Err(HostError::permission_denied(format!(
-                "Flow project directory '{}' is outside authorized workspace '{}'",
-                canon_cand.display(),
-                canon_ws.display()
-            )));
-        }
+        let canon_cand = verify_inside_workspace(&candidate)?;
         if !canon_cand.join("manifest.json").is_file() {
             return Err(HostError::invalid_path(format!(
                 "Directory '{}' does not contain a Flow manifest.json",
@@ -377,6 +391,10 @@ pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostRe
             )));
         }
         return Ok(canon_cand);
+    }
+
+    if workspace_root.join("manifest.json").is_file() {
+        return Ok(workspace_root.to_path_buf());
     }
 
     // If no project selector was passed and exactly 1 Flow project exists under `studio_root`, select it
@@ -390,7 +408,7 @@ pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostRe
         }
     }
     if discovered.len() == 1 {
-        return Ok(discovered.remove(0));
+        return verify_inside_workspace(&discovered.remove(0));
     }
 
     Err(HostError::invalid_args(

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 Song-Ci Children's Picture-Book Post-Production Pipeline (`assemble_poem.py`).
 
 Implements Section 05 of `docs/plans/GOOGLE_FLOW_ADAPTER_AND_MEDIA_PIPELINE_PLAN.md`:
@@ -127,7 +127,7 @@ def generate_dual_layer_ass_subtitles(
     shot_plans: List[ShotPlan],
     ass_path: Path,
 ) -> str:
-    """
+    r"""
     Generates an ASS v4.00+ subtitle script where every tone-marked `py` token from `manifest.json`
     is vertically locked directly above its corresponding Hanzi character via `\an5\pos(x, y)`.
     """
@@ -216,6 +216,11 @@ def generate_dual_layer_ass_subtitles(
                     cell_widths.append(py_px)
 
             total_width = sum(cell_widths)
+            max_row_width = PLAY_RES_X - 160
+            if total_width > max_row_width and total_width > 0:
+                scale = max_row_width / float(total_width)
+                cell_widths = [max(32, int(round(w * scale))) for w in cell_widths]
+                total_width = sum(cell_widths)
             cursor_x = (PLAY_RES_X - total_width) / 2.0
 
             for tok, w in zip(row_tokens, cell_widths):
@@ -270,6 +275,8 @@ def probe_media_info(path: Path, ffprobe_bin: Optional[str]) -> Tuple[float, boo
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
@@ -336,6 +343,8 @@ def pad_and_normalize_audio_with_ffmpeg(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if proc.returncode != 0:
@@ -366,7 +375,15 @@ def try_synthesize_tts_raw(
 
     for cmd in edge_cmds:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=False)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                check=False,
+            )
             if res.returncode == 0 and mp3_target.is_file() and mp3_target.stat().st_size > 0:
                 return (mp3_target, "edge_tts")
         except (OSError, subprocess.TimeoutExpired):
@@ -376,7 +393,7 @@ def try_synthesize_tts_raw(
     sys_name = platform.system()
     if sys_name == "Windows":
         wav_target = raw_out_base.with_suffix(".wav")
-        escaped_text = text_cn.replace("'", "''")
+        escaped_text = text_cn.replace("\r", " ").replace("\n", " ").replace("'", "''")
         escaped_wav = str(wav_target.resolve()).replace("'", "''")
         ps_script = (
             "Add-Type -AssemblyName System.Speech; "
@@ -394,6 +411,8 @@ def try_synthesize_tts_raw(
                 [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=False,
             )
@@ -408,6 +427,8 @@ def try_synthesize_tts_raw(
                 [say_bin, "-v", "Tingting", "-o", str(aiff_target), text_cn],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=False,
             )
@@ -422,6 +443,8 @@ def try_synthesize_tts_raw(
                 [espeak, "-v", "cmn", "-s", "135", "-w", str(wav_target), text_cn],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=False,
             )
@@ -434,7 +457,7 @@ def try_synthesize_tts_raw(
 def estimate_poem_line_duration(line_cn: str, target_duration_sec: float, lead_sec: float, tail_sec: float) -> float:
     hanzi_count = sum(1 for ch in line_cn if ch not in PUNCTUATION_CHARS)
     spoken = max(1.8, hanzi_count * 0.40)
-    return max(min(target_duration_sec, spoken + lead_sec + tail_sec), spoken + lead_sec + tail_sec)
+    return max(target_duration_sec, spoken + lead_sec + tail_sec)
 
 
 def find_custom_shot_recording(audio_sub_dir: Path, shot_id: str) -> Optional[Path]:
@@ -487,9 +510,9 @@ def build_ffmpeg_command(
     n = len(shot_plans)
     inputs: List[str] = []
     for sp in shot_plans:
-        inputs.extend(["-i", str(sp.clip_path)])
+        inputs.extend(["-i", str(sp.clip_path.resolve())])
     for sp in shot_plans:
-        inputs.extend(["-i", str(sp.narration_wav_path)])
+        inputs.extend(["-i", str(sp.narration_wav_path.resolve())])
 
     filters: List[str] = []
 
@@ -504,7 +527,7 @@ def build_ffmpeg_command(
         ]
         if sp.speed_factor < 0.9999:
             pts_mult = 1.0 / sp.speed_factor
-            v_chain.append(f"setpts={pts_mult:.5f}*PTS")
+            v_chain.append(f"setpts={pts_mult:.5f}*(PTS-STARTPTS)")
         else:
             v_chain.append("setpts=PTS-STARTPTS")
 
@@ -533,10 +556,18 @@ def build_ffmpeg_command(
             )
 
     # 2. Chain `xfade` across `[v0]..[v{n-1}]` and `acrossfade` across `[amb0]..[amb{n-1}]`
+    # When `crossfade_sec <= 0`, use direct `concat` because FFmpeg `xfade`/`acrossfade` reject duration=0.
     total_duration = shot_plans[-1].end_sec if shot_plans else 0.0
     if n == 1:
         last_v = "v0"
         last_amb = "amb0"
+    elif crossfade_sec <= 1e-4:
+        v_concat_inputs = "".join(f"[v{i}]" for i in range(n))
+        amb_concat_inputs = "".join(f"[amb{i}]" for i in range(n))
+        filters.append(f"{v_concat_inputs}concat=n={n}:v=1:a=0[vcat]")
+        filters.append(f"{amb_concat_inputs}concat=n={n}:v=0:a=1[ambcat]")
+        last_v = "vcat"
+        last_amb = "ambcat"
     else:
         prev_v = "v0"
         prev_amb = "amb0"
@@ -557,17 +588,21 @@ def build_ffmpeg_command(
         last_amb = prev_amb
 
     # 3. Concatenate aligned narration WAVs `[n:a]..[2n-1:a]`
+    # Note: `sidechaincompress` requires packed `flt`/`dbl` sample format (not planar `fltp`) on many FFmpeg builds.
     narr_inputs = "".join(
         f"[{n + idx}:a]" for idx in range(n)
     )
     filters.append(
         f"{narr_inputs}concat=n={n}:v=0:a=1,"
-        f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[narr_raw]"
+        f"aresample=48000,aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo[narr_raw]"
     )
     filters.append("[narr_raw]asplit=2[narr_sc][narr_mix]")
 
     # 4. Ambient baseline attenuation (`-16dB`) + sidechain ducking under human/TTS voice + final mix & 0.6s fade
-    filters.append(f"[{last_amb}]volume={bgm_duck_db:.1f}dB[amb_base]")
+    filters.append(
+        f"[{last_amb}]aresample=48000,aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,"
+        f"volume={bgm_duck_db:.1f}dB[amb_base]"
+    )
     filters.append(
         "[amb_base][narr_sc]sidechaincompress=threshold=0.025:ratio=4:attack=35:release=320[amb_ducked]"
     )
@@ -578,8 +613,18 @@ def build_ffmpeg_command(
         f"afade=t=out:st={fade_out_start:.4f}:d={fade_io_sec:.2f}[aout]"
     )
 
-    # 5. Burn dual-layer Pinyin `.ass` subtitles + 0.6s video fade-in/out
-    escaped_ass = escape_ffmpeg_filter_path(ass_path)
+    # 5. Burn dual-layer Pinyin `.ass` subtitles + 0.6s video fade-in/out.
+    # Use the bare ASCII basename (`subtitles.ass`) with FFmpeg `cwd=ass_path.parent` so Windows libass
+    # (which calls ANSI `fopen()` on Windows builds) never fails on Chinese project/Google Drive folder names.
+    escaped_ass = (
+        ass_path.name.replace("\\", "/")
+        .replace(":", r"\:")
+        .replace("'", r"\'")
+        .replace("[", r"\[")
+        .replace("]", r"\]")
+        .replace(",", r"\,")
+        .replace(";", r"\;")
+    )
     filters.append(
         f"[{last_v}]ass=filename='{escaped_ass}',"
         f"fade=t=in:st=0:d={fade_io_sec:.2f},"
@@ -616,7 +661,7 @@ def build_ffmpeg_command(
         "192k",
         "-movflags",
         "+faststart",
-        str(output_path),
+        str(output_path.resolve()),
     ]
 
 
@@ -742,7 +787,7 @@ def assemble_poem_project(
             padded_tmp.replace(narration_wav)
 
         is_last = idx == total_shots - 1
-        eff_xfade = 0.0 if (is_last or total_shots == 1) else crossfade_sec
+        eff_xfade = 0.0 if (is_last or total_shots == 1 or crossfade_sec <= 1e-4) else crossfade_sec
         required_visual_sec = slot_sec + eff_xfade
         speed_factor, clone_pad_sec = compute_visual_alignment(clip_dur, required_visual_sec)
 
@@ -783,7 +828,15 @@ def assemble_poem_project(
     )
 
     if not dry_run:
-        proc = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            ffmpeg_cmd,
+            cwd=str(ass_path.parent.resolve()),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg assembly failed:\n{proc.stderr.strip()}")
 

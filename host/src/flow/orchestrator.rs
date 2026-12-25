@@ -1,7 +1,8 @@
 use super::asset_server::{FlowAssetServer, LoopbackAssetTicket};
 use super::manifest::{
-    load_manifest_from_dir, load_or_init_jobs_ledger, reconcile_ledger_with_disk,
-    write_json_atomic, FlowJobsLedger, FlowManifest, FlowQueueState, FlowShotDef, ShotStageStatus,
+    load_manifest_from_dir, load_or_init_jobs_ledger, match_approved_frame_in_project_asset_id,
+    reconcile_ledger_with_disk, validate_character_ref_path_syntax, write_json_atomic,
+    FlowJobsLedger, FlowManifest, FlowQueueState, FlowShotDef, ShotStageStatus,
     SUBDIR_CANDIDATES, SUBDIR_CLIPS,
 };
 use crate::error::{ErrorCode, HostError, HostResult};
@@ -17,7 +18,9 @@ use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_CONCURRENT_FLOW_TASKS: usize = 1;
-pub const HARD_MAX_CONCURRENT_FLOW_TASKS: usize = 2;
+/// Hard-locked to 1 because the Chrome extension operates a single managed Flow tab and
+/// single active `FlowDownloadRouter` expectation slot at a time.
+pub const HARD_MAX_CONCURRENT_FLOW_TASKS: usize = 1;
 pub const DEFAULT_SHOT_JITTER_MIN_MS: u64 = 6_000;
 pub const DEFAULT_SHOT_JITTER_MAX_MS: u64 = 14_000;
 pub const DEFAULT_BATCH_SIZE_BEFORE_COOLDOWN: usize = 4;
@@ -108,6 +111,7 @@ enum ShotWaitOutcome {
     Completed {
         saved_rel_paths: Vec<String>,
         in_project_asset_ids: Vec<String>,
+        candidate_asset_ids: HashMap<String, String>,
         rpc_batch_id: Option<String>,
     },
     PausedNeedsHuman {
@@ -125,6 +129,7 @@ struct ActiveShotTracker {
     uploaded_assets: Vec<String>,
     saved_rel_paths: Vec<String>,
     in_project_asset_ids: Vec<String>,
+    candidate_asset_ids: HashMap<String, String>,
     paused: Option<(String, String)>,
     notify: Arc<Notify>,
 }
@@ -136,6 +141,8 @@ struct OrchestratorInner {
     restart_waiters: HashMap<String, oneshot::Sender<Value>>,
     shot_trackers: HashMap<String, ActiveShotTracker>,
     pause_requested: bool,
+    pause_reason: Option<String>,
+    pause_notify: Arc<Notify>,
     last_active_project_dir: Option<PathBuf>,
 }
 
@@ -162,6 +169,8 @@ impl FlowOrchestrator {
                 restart_waiters: HashMap::new(),
                 shot_trackers: HashMap::new(),
                 pause_requested: false,
+                pause_reason: None,
+                pause_notify: Arc::new(Notify::new()),
                 last_active_project_dir: None,
             })),
             concurrency_sem: sem,
@@ -322,11 +331,18 @@ impl FlowOrchestrator {
                 let mut guard = self.inner.lock().unwrap();
                 if let Some(tracker) = guard.shot_trackers.get_mut(req_id) {
                     if !saved_rel.is_empty() && !tracker.saved_rel_paths.contains(&saved_rel) {
-                        tracker.saved_rel_paths.push(saved_rel);
+                        tracker.saved_rel_paths.push(saved_rel.clone());
                     }
                     if let Some(id) = asset_id {
-                        if !id.is_empty() && !tracker.in_project_asset_ids.contains(&id) {
-                            tracker.in_project_asset_ids.push(id);
+                        if !id.is_empty() {
+                            if !tracker.in_project_asset_ids.contains(&id) {
+                                tracker.in_project_asset_ids.push(id.clone());
+                            }
+                            // Normalize `<project_dir>/01_candidates/...` -> `01_candidates/...`
+                            let proj_rel = normalize_candidate_rel_path(&saved_rel);
+                            if !proj_rel.is_empty() {
+                                tracker.candidate_asset_ids.insert(proj_rel, id);
+                            }
                         }
                     }
                     if tracker.saved_rel_paths.len() >= tracker.expected_variants {
@@ -352,6 +368,8 @@ impl FlowOrchestrator {
                 {
                     let mut guard = self.inner.lock().unwrap();
                     guard.pause_requested = true;
+                    guard.pause_reason = Some(reason.clone());
+                    to_notify.push(Arc::clone(&guard.pause_notify));
                     if !req_id.is_empty() {
                         if let Some(tracker) = guard.shot_trackers.get_mut(req_id) {
                             tracker.paused = Some((reason.clone(), detail.clone()));
@@ -468,6 +486,8 @@ impl FlowOrchestrator {
         {
             let mut guard = self.inner.lock().unwrap();
             guard.pause_requested = true;
+            guard.pause_reason = Some(reason.unwrap_or("USER_PAUSED").to_string());
+            guard.pause_notify.notify_waiters();
             for tracker in guard.shot_trackers.values_mut() {
                 tracker.paused = Some((
                     "USER_PAUSED".to_string(),
@@ -503,6 +523,66 @@ impl FlowOrchestrator {
     }
 
     pub async fn resume_queue(&self, project_dir: Option<&Path>) -> HostResult<Value> {
+        let (dir, stage, auto_adv) = self.prepare_resume_target(project_dir)?;
+        self.run_batch(FlowBatchRunRequest {
+            project_dir: dir,
+            stage,
+            shot_ids: None,
+            dry_run: false,
+            force: false,
+            auto_advance_videos: Some(auto_adv),
+        })
+        .await
+    }
+
+    /// Validates the target Flow project and spawns `run_batch` asynchronously so UI controls
+    /// (such as the Workbench topbar pill Resume button) return immediately without hitting short RPC timeouts.
+    pub fn spawn_resume_queue(&self, project_dir: Option<&Path>) -> HostResult<Value> {
+        if !self.is_extension_connected() {
+            return Err(HostError::new(
+                ErrorCode::HostUnavailable,
+                "Chrome extension is not connected to gcb-host; open Chrome with the Flow-enabled GCB extension loaded",
+                true,
+            ));
+        }
+        let (dir, stage, auto_adv) = self.prepare_resume_target(project_dir)?;
+        let manifest = load_manifest_from_dir(&dir)?;
+        let mut ledger = load_or_init_jobs_ledger(&dir, &manifest)?;
+        ledger.queue_state = FlowQueueState::Running;
+        ledger.active_stage = Some(stage.clone());
+        ledger.pause_reason = None;
+        ledger.pause_detail = None;
+        ledger.updated_at_ms = now_ms();
+        write_json_atomic(&dir.join("jobs.json"), &ledger)?;
+        self.broadcast_batch_status(&ledger, Some(&stage), true);
+
+        let orch = self.clone();
+        let dir_clone = dir.clone();
+        let stage_clone = stage.clone();
+        tokio::spawn(async move {
+            let _ = orch
+                .run_batch(FlowBatchRunRequest {
+                    project_dir: dir_clone,
+                    stage: stage_clone,
+                    shot_ids: None,
+                    dry_run: false,
+                    force: false,
+                    auto_advance_videos: Some(auto_adv),
+                })
+                .await;
+        });
+
+        Ok(json!({
+            "ok": true,
+            "resumed": true,
+            "async": true,
+            "projectId": ledger.project_id,
+            "stage": stage,
+            "queueState": "running",
+        }))
+    }
+
+    fn prepare_resume_target(&self, project_dir: Option<&Path>) -> HostResult<(PathBuf, String, bool)> {
         let dir = project_dir
             .map(Path::to_path_buf)
             .or_else(|| self.inner.lock().unwrap().last_active_project_dir.clone())
@@ -516,16 +596,7 @@ impl FlowOrchestrator {
             .active_stage
             .clone()
             .unwrap_or_else(|| "images".to_string());
-
-        self.run_batch(FlowBatchRunRequest {
-            project_dir: dir,
-            stage,
-            shot_ids: None,
-            dry_run: false,
-            force: false,
-            auto_advance_videos: Some(ledger.auto_advance_videos),
-        })
-        .await
+        Ok((dir, stage, ledger.auto_advance_videos))
     }
 
     /// Runs a batch of Stage 1 (`images`) or Stage 2 (`videos`) shots with automatic >4 batch splitting,
@@ -554,6 +625,7 @@ impl FlowOrchestrator {
         {
             let mut guard = self.inner.lock().unwrap();
             guard.pause_requested = false;
+            guard.pause_reason = None;
             guard.last_active_project_dir = Some(req.project_dir.clone());
         }
 
@@ -648,9 +720,19 @@ impl FlowOrchestrator {
         let mut cooldowns_inserted: usize = 0;
         let mut total_jitter_slept_ms: u64 = 0;
 
+        let pause_notify = Arc::clone(&self.inner.lock().unwrap().pause_notify);
+
         for shot in selected_shots {
-            if self.inner.lock().unwrap().pause_requested {
-                break;
+            if let Some(reason) = self.take_pause_request_reason() {
+                return self.persist_paused_and_return(
+                    &req.project_dir,
+                    &mut ledger,
+                    &req.stage,
+                    &reason,
+                    "Flow batch paused before starting next shot.",
+                    &submitted_shots,
+                    &skipped_completed_shots,
+                );
             }
 
             let rec_snapshot = ledger
@@ -694,6 +776,7 @@ impl FlowOrchestrator {
 
             // Apply batch cooldown after every `batch_size_before_cooldown` (4) consecutive submissions,
             // or apply 6–14s uniform random jitter between shots within a batch.
+            // Both sleeps are immediately interruptible by `pause_queue` so pausing never submits another shot.
             if consecutive_submitted > 0 && !req.dry_run {
                 let pacing = self.pacing_config();
                 if consecutive_submitted % pacing.batch_size_before_cooldown == 0 {
@@ -704,14 +787,50 @@ impl FlowOrchestrator {
                     write_json_atomic(&req.project_dir.join("jobs.json"), &ledger)?;
                     self.broadcast_batch_status(&ledger, Some(&req.stage), true);
                     if cooldown_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(cooldown_ms)).await;
+                        let notified = pause_notify.notified();
+                        if !self.inner.lock().unwrap().pause_requested {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(cooldown_ms),
+                                notified,
+                            )
+                            .await;
+                        }
+                    }
+                    if let Some(reason) = self.take_pause_request_reason() {
+                        return self.persist_paused_and_return(
+                            &req.project_dir,
+                            &mut ledger,
+                            &req.stage,
+                            &reason,
+                            "Flow batch paused during batch cooldown.",
+                            &submitted_shots,
+                            &skipped_completed_shots,
+                        );
                     }
                     ledger.queue_state = FlowQueueState::Running;
                 } else {
                     let jitter_ms = pacing.sample_shot_jitter_ms();
                     total_jitter_slept_ms += jitter_ms;
                     if jitter_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                        let notified = pause_notify.notified();
+                        if !self.inner.lock().unwrap().pause_requested {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(jitter_ms),
+                                notified,
+                            )
+                            .await;
+                        }
+                    }
+                    if let Some(reason) = self.take_pause_request_reason() {
+                        return self.persist_paused_and_return(
+                            &req.project_dir,
+                            &mut ledger,
+                            &req.stage,
+                            &reason,
+                            "Flow batch paused during inter-shot jitter.",
+                            &submitted_shots,
+                            &skipped_completed_shots,
+                        );
                     }
                 }
             }
@@ -734,7 +853,7 @@ impl FlowOrchestrator {
             write_json_atomic(&req.project_dir.join("jobs.json"), &ledger)?;
             self.broadcast_batch_status(&ledger, Some(&req.stage), true);
 
-            let outcome = self
+            let outcome = match self
                 .execute_single_shot_with_self_heal(
                     &req.project_dir,
                     &manifest,
@@ -743,7 +862,34 @@ impl FlowOrchestrator {
                     &req.stage,
                     req.dry_run,
                 )
-                .await?;
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    // Never leave `jobs.json` wedged in `Running` on fatal error / timeout / disconnect
+                    if let Some(rec) = ledger.shot_mut(&shot.shot_id) {
+                        if req.stage == "images" && rec.image_status == ShotStageStatus::Submitted {
+                            rec.image_status = ShotStageStatus::Failed;
+                        } else if req.stage == "videos" && rec.video_status == ShotStageStatus::Submitted {
+                            rec.video_status = ShotStageStatus::Failed;
+                        }
+                        rec.last_error = Some(err.message.clone());
+                        rec.updated_at_ms = now_ms();
+                    }
+                    ledger.current_shot_id = None;
+                    ledger.queue_state = if err.code == ErrorCode::HostUnavailable {
+                        FlowQueueState::PausedNeedsHuman
+                    } else {
+                        FlowQueueState::Failed
+                    };
+                    ledger.pause_reason = Some(err.code.as_str().to_string());
+                    ledger.pause_detail = Some(err.message.clone());
+                    ledger.updated_at_ms = now_ms();
+                    let _ = write_json_atomic(&req.project_dir.join("jobs.json"), &ledger);
+                    self.broadcast_batch_status(&ledger, Some(&req.stage), false);
+                    return Err(err);
+                }
+            };
 
             match outcome {
                 ShotWaitOutcome::DryRunSubmitted { reused_assets, uploaded_assets } => {
@@ -765,6 +911,7 @@ impl FlowOrchestrator {
                 ShotWaitOutcome::Completed {
                     saved_rel_paths,
                     in_project_asset_ids,
+                    candidate_asset_ids,
                     rpc_batch_id,
                 } => {
                     submitted_shots.push(shot.shot_id.clone());
@@ -775,6 +922,9 @@ impl FlowOrchestrator {
                             rec.candidate_rel_paths = saved_rel_paths;
                             if !in_project_asset_ids.is_empty() {
                                 rec.in_project_asset_ids = in_project_asset_ids;
+                            }
+                            if !candidate_asset_ids.is_empty() {
+                                rec.candidate_asset_ids.extend(candidate_asset_ids);
                             }
                         } else {
                             rec.video_status = ShotStageStatus::Succeeded;
@@ -886,6 +1036,20 @@ impl FlowOrchestrator {
         }))
     }
 
+    fn take_pause_request_reason(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap();
+        if guard.pause_requested {
+            Some(
+                guard
+                    .pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "USER_PAUSED".to_string()),
+            )
+        } else {
+            None
+        }
+    }
+
     async fn execute_single_shot_with_self_heal(
         &self,
         project_dir: &Path,
@@ -900,7 +1064,36 @@ impl FlowOrchestrator {
             .await
         {
             Ok(outcome) => Ok(outcome),
-            Err(first_err) if !dry_run => {
+            Err(first_err) if !dry_run && first_err.code == ErrorCode::Timeout => {
+                // Before retrying after a timeout, check disk first so already-landed outputs are NEVER double-billed!
+                let mut probe_ledger = ledger.clone();
+                reconcile_ledger_with_disk(project_dir, manifest, &mut probe_ledger);
+                if let Some(rec) = probe_ledger.shots.iter().find(|r| r.shot_id == shot.shot_id) {
+                    let already_landed = if stage == "images" {
+                        rec.image_status == ShotStageStatus::Succeeded
+                    } else {
+                        rec.video_status == ShotStageStatus::Succeeded
+                    };
+                    if already_landed {
+                        let saved = if stage == "images" {
+                            rec.candidate_rel_paths.clone()
+                        } else {
+                            rec.clip_rel_path.clone().into_iter().collect()
+                        };
+                        return Ok(ShotWaitOutcome::Completed {
+                            saved_rel_paths: saved,
+                            in_project_asset_ids: rec.in_project_asset_ids.clone(),
+                            candidate_asset_ids: rec.candidate_asset_ids.clone(),
+                            rpc_batch_id: rec.last_rpc_batch_id.clone(),
+                        });
+                    }
+                }
+                if let Some(reason) = self.take_pause_request_reason() {
+                    return Ok(ShotWaitOutcome::PausedNeedsHuman {
+                        reason,
+                        detail: "Paused before retrying timed-out shot.".to_string(),
+                    });
+                }
                 // Tab self-healing (`/flow-restart`): reload unresponsive Flow tab once and retry shot
                 let _ = self.restart_tab().await;
                 self.execute_single_shot_once(project_dir, manifest, ledger, shot, stage, dry_run)
@@ -975,9 +1168,12 @@ impl FlowOrchestrator {
                 let use_ingredients_mode = !char_tickets.is_empty();
                 tickets.extend(char_tickets);
 
-                let in_proj = rec
-                    .map(|r| r.in_project_asset_ids.clone())
-                    .unwrap_or_default();
+                // Only reuse an in-project asset card if `02_approved/{shot_id}.*` SHA-256 matches
+                // that exact Stage-1 candidate (prevents reusing a rejected candidate or ignoring edits).
+                let in_proj: Vec<String> = rec
+                    .and_then(|r| match_approved_frame_in_project_asset_id(project_dir, r))
+                    .into_iter()
+                    .collect();
                 let video_mode = if use_ingredients_mode && tickets.len() > 1 {
                     "ingredients_to_video"
                 } else {
@@ -1016,6 +1212,7 @@ impl FlowOrchestrator {
                     uploaded_assets: Vec::new(),
                     saved_rel_paths: Vec::new(),
                     in_project_asset_ids: Vec::new(),
+                    candidate_asset_ids: HashMap::new(),
                     paused: None,
                     notify: Arc::clone(&notify),
                 },
@@ -1074,6 +1271,7 @@ impl FlowOrchestrator {
                         let out = ShotWaitOutcome::Completed {
                             saved_rel_paths: tracker.saved_rel_paths.clone(),
                             in_project_asset_ids: tracker.in_project_asset_ids.clone(),
+                            candidate_asset_ids: tracker.candidate_asset_ids.clone(),
                             rpc_batch_id: tracker.rpc_batch_id.clone(),
                         };
                         guard.shot_trackers.remove(&request_id);
@@ -1123,7 +1321,7 @@ impl FlowOrchestrator {
             let Some(ch) = cmap.get(cref.as_str()) else {
                 continue;
             };
-            let candidate_path = resolve_character_ref_path(project_dir, &ch.ref_path);
+            let candidate_path = resolve_safe_character_ref_path(project_dir, &ch.id, &ch.ref_path)?;
             if candidate_path.is_file() {
                 let fname = candidate_path
                     .file_name()
@@ -1146,13 +1344,47 @@ impl FlowOrchestrator {
     }
 }
 
-fn resolve_character_ref_path(project_dir: &Path, ref_path: &str) -> PathBuf {
-    let rel = Path::new(ref_path);
-    if rel.is_absolute() {
-        rel.to_path_buf()
-    } else {
-        project_dir.join(rel)
+fn normalize_candidate_rel_path(saved_rel: &str) -> String {
+    let norm = saved_rel.trim().replace('\\', "/");
+    if let Some(idx) = norm.find(SUBDIR_CANDIDATES) {
+        return norm[idx..].to_string();
     }
+    norm
+}
+
+/// Resolves a character reference image path while strictly enforcing the FlowStudio directory boundary
+/// (rejecting absolute paths, `../../` escapes, symlinks pointing outside FlowStudio, sensitive files,
+/// and non-image extensions).
+fn resolve_safe_character_ref_path(
+    project_dir: &Path,
+    char_id: &str,
+    ref_path: &str,
+) -> HostResult<PathBuf> {
+    validate_character_ref_path_syntax(char_id, ref_path)?;
+    let joined = project_dir.join(ref_path.trim());
+    let allowed_root = project_dir.parent().unwrap_or(project_dir);
+    let canon_root = std::fs::canonicalize(allowed_root).map_err(|e| {
+        HostError::invalid_path(format!(
+            "Cannot canonicalize FlowStudio boundary '{}': {e}",
+            allowed_root.display()
+        ))
+    })?;
+    if joined.exists() || std::fs::symlink_metadata(&joined).is_ok() {
+        let canon_cand = std::fs::canonicalize(&joined).map_err(|e| {
+            HostError::invalid_path(format!(
+                "Cannot canonicalize character ref '{}': {e}",
+                joined.display()
+            ))
+        })?;
+        if !canon_cand.starts_with(&canon_root) {
+            return Err(HostError::permission_denied(format!(
+                "Character '{char_id}' ref_path '{ref_path}' escapes authorized FlowStudio directory '{}'",
+                canon_root.display()
+            )));
+        }
+        return Ok(canon_cand);
+    }
+    Ok(joined)
 }
 
 fn count_completed_shots(ledger: &FlowJobsLedger, stage: Option<&str>) -> usize {

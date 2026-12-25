@@ -1077,7 +1077,8 @@ pub fn exposed_mcp_tools() -> Value {
                     "tts_voice": { "type": "string", "description": "Mandarin TTS voice name when custom audio is absent (default zh-CN-XiaoshuangNeural)." },
                     "bgm_duck_db": { "type": "number", "description": "Ambient audio baseline attenuation in dB (default -16)." },
                     "crossfade_sec": { "type": "number", "description": "Crossfade duration between shots in seconds (default 0.35)." },
-                    "dry_run": { "type": "boolean", "description": "Generate dual-layer Pinyin .ass subtitles and alignment plan without invoking FFmpeg encode." }
+                    "dry_run": { "type": "boolean", "description": "Generate dual-layer Pinyin .ass subtitles and alignment plan without invoking FFmpeg encode." },
+                    "allow_silent_tts_fallback": { "type": "boolean", "description": "Allow silent placeholder narration audio when neither custom recordings nor TTS engines are available (default false)." }
                 }
             }
         }
