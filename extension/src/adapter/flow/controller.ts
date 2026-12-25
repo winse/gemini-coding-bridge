@@ -1,10 +1,7 @@
 import { isElementVisible, isInsideGcbUi } from '../common/dom';
 import { isImageUploadBusy } from '../common/image-uploader';
-import {
-  acquireHostComposerSendLock,
-  runAllowingProgrammaticComposerWrite,
-} from '../../inpage/composer-send-lock';
-import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
+import { populateComposer } from '../common/payload';
+import { acquireHostComposerSendLock } from '../../inpage/composer-send-lock';
 import { detectFlowCaptcha, inspectFlowPage } from './inspector';
 import { queryAllFlowAnchors, queryFlowAnchor } from './selectors';
 import {
@@ -392,47 +389,9 @@ export function writeFlowPrompt(doc: Document, promptText: string): HTMLElement 
     throw new Error('SELECTOR_BROKEN: Flow promptInput anchor not found');
   }
   const el = hit.element;
-
-  runAllowingProgrammaticComposerWrite(doc, () => {
-    runWithTemporaryHostFocus(doc, () => {
-      try {
-        el.focus({ preventScroll: true });
-      } catch {
-        el.focus();
-      }
-
-      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-        const proto =
-          el instanceof HTMLTextAreaElement
-            ? HTMLTextAreaElement.prototype
-            : HTMLInputElement.prototype;
-        const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (nativeSetter) {
-          nativeSetter.call(el, promptText);
-        } else {
-          el.value = promptText;
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        return;
-      }
-
-      // Contenteditable / role="textbox" composer
-      el.textContent = promptText;
-      let inputEvt: Event;
-      if (typeof InputEvent === 'function') {
-        inputEvt = new InputEvent('input', {
-          bubbles: true,
-          inputType: 'insertText',
-          data: promptText,
-        });
-      } else {
-        inputEvt = new Event('input', { bubbles: true });
-      }
-      el.dispatchEvent(inputEvt);
-    });
-  });
-
+  // Delegate to shared `populateComposer`, which uses `execCommand('insertText')` for Angular/rich
+  // `contenteditable="true"` textboxes (matching live `flow.google.com`) with safe DOM fallback.
+  populateComposer(doc, el, promptText);
   return el;
 }
 

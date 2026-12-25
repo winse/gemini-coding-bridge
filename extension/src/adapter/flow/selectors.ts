@@ -16,6 +16,7 @@ export const FLOW_TIERED_SELECTORS = {
   promptInput: {
     primary: [
       '[data-flow-anchor="prompt-input"]',
+      'main [contenteditable="true"][role="textbox"]',
       'textarea[data-testid*="prompt" i]',
       '[data-testid*="flow-prompt" i] textarea',
       '[data-testid*="prompt-input" i]',
@@ -31,7 +32,6 @@ export const FLOW_TIERED_SELECTORS = {
     ],
     semantic: [
       'main textarea:not([readonly]):not([disabled])',
-      'main [contenteditable="true"][role="textbox"]',
       '[role="textbox"][aria-label*="prompt" i]',
       '[role="textbox"][aria-label*="describe" i]',
       'textarea[aria-label]',
@@ -43,6 +43,8 @@ export const FLOW_TIERED_SELECTORS = {
       'button[data-testid*="generate" i]',
       'button[data-testid*="create-media" i]',
       'button[data-testid*="submit-prompt" i]',
+      'main form button[type="submit"]:not([aria-label*="search" i])',
+      'button[type="submit"]:not([aria-label*="search" i])',
     ],
     fallback: [
       'button[aria-label*="Generate" i]',
@@ -52,7 +54,6 @@ export const FLOW_TIERED_SELECTORS = {
       'main form button[type="submit"]',
     ],
     semantic: [
-      'button[type="submit"]:not([aria-label*="search" i])',
       'main button[aria-label*="Send" i]',
       'main button[aria-label*="Run" i]',
     ],
@@ -63,11 +64,11 @@ export const FLOW_TIERED_SELECTORS = {
       '[data-testid*="mode-selector" i]',
       '[data-testid*="generation-mode" i]',
       '[data-testid*="tool-mode" i]',
+      'button[aria-haspopup="menu"][aria-label*="mode" i]',
     ],
     fallback: [
       '[role="tablist"][aria-label*="mode" i]',
       'button[aria-haspopup="listbox"][aria-label*="mode" i]',
-      'button[aria-haspopup="menu"][aria-label*="mode" i]',
       '[data-testid*="frames-to-video" i]',
       '[data-testid*="text-to-image" i]',
     ],
@@ -155,13 +156,13 @@ export const FLOW_TIERED_SELECTORS = {
       '[data-testid*="frame-upload" i]',
       '[data-testid*="start-frame" i]',
       '[data-testid*="ingredient-upload" i]',
+      'button[aria-label*="Add ingredient" i]',
     ],
     fallback: [
       'input[type="file"][accept*="image" i]',
       'button[aria-label*="Start frame" i]',
       'button[aria-label*="First frame" i]',
       'button[aria-label*="Add frame" i]',
-      'button[aria-label*="Add ingredient" i]',
       '[aria-label*="首帧"]',
     ],
     semantic: [
@@ -402,9 +403,24 @@ export function probeFlowDomHealth(doc: Document, locationHref: string): DomHeal
         ? 'degraded'
         : 'healthy';
 
+  let sanitizedSummary = baseReport.sanitizedSummary;
+  if (nextStatus !== baseReport.status || degraded.length > baseReport.degradedAnchors.length) {
+    sanitizedSummary = sanitizedSummary.replace(
+      `- Status: \`${baseReport.status}\``,
+      `- Status: \`${nextStatus}\``,
+    );
+    if (degraded.length > 0 && !sanitizedSummary.includes('- Degraded anchors:')) {
+      sanitizedSummary = sanitizedSummary.replace(
+        `- Checked at:`,
+        `- Degraded anchors: ${degraded.map((a) => `\`${a}\``).join(', ')}\n- Checked at:`,
+      );
+    }
+  }
+
   return {
     ...baseReport,
     status: nextStatus,
     degradedAnchors: degraded,
+    sanitizedSummary,
   };
 }

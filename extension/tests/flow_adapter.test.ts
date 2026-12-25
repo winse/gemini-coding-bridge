@@ -23,6 +23,7 @@ import {
   inspectFlowPage,
   probeFlowDomHealth,
   queryFlowAnchor,
+  writeFlowPrompt,
 } from '../src/adapter/flow';
 import {
   FlowDownloadRouter,
@@ -202,8 +203,8 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     // Only fallback/semantic selectors present (primary drifted upstream)
     document.body.innerHTML = `
       <main>
-        <div contenteditable="true" role="textbox" aria-label="Describe your scene"></div>
-        <button type="submit">Run</button>
+        <textarea placeholder="Describe your scene"></textarea>
+        <button type="button" aria-label="Run generation">Run</button>
       </main>
     `;
 
@@ -212,6 +213,8 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(report.failedAnchors).toEqual([]);
     expect(report.degradedAnchors).toContain('promptInput');
     expect(report.degradedAnchors).toContain('generateButton');
+    expect(report.sanitizedSummary).toContain('- Status: `degraded`');
+    expect(report.sanitizedSummary).toContain('- Degraded anchors:');
     expect(persistedSnapshots.length).toBeGreaterThan(0);
 
     const learned = getLearnedSelectors();
@@ -222,8 +225,8 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     applySelectorOverrides({
       platforms: {
         flow: {
-          promptInput: { primary: ['[role="textbox"][aria-label*="Describe" i]'] },
-          generateButton: { primary: ['main button[type="submit"]'] },
+          promptInput: { primary: ['textarea[placeholder*="Describe" i]'] },
+          generateButton: { primary: ['main button[aria-label*="Run" i]'] },
         },
       },
     });
@@ -236,6 +239,46 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(patchedReport.overridesApplied).toBe(true);
     expect(patchedReport.degradedAnchors).toEqual([]);
     expect(queryFlowAnchor(document, 'promptInput')?.tier).toBe('override');
+
+    // Live `https://flow.google.com/project/<uuid>` Angular Material DOM MUST report `healthy`
+    // with zero degraded anchors on primary tier (no yellow warning banner).
+    clearSelectorOverrides();
+    clearLearnedSelectors();
+    document.body.innerHTML = `
+      <main>
+        <form>
+          <button type="button" aria-haspopup="menu" aria-label="Change generation mode" class="mat-mdc-button-base">Mode</button>
+          <button type="button" aria-label="Add ingredient" class="mat-mdc-icon-button">+</button>
+          <div contenteditable="true" role="textbox"></div>
+          <button type="submit" class="mat-mdc-icon-button">Go</button>
+        </form>
+      </main>
+    `;
+    const liveFlowReport = probeFlowDomHealth(
+      document,
+      'https://flow.google.com/project/3d540b2e-be2a-4d73-b34f-5a6ed99405fe',
+    );
+    expect(liveFlowReport.status).toBe('healthy');
+    expect(liveFlowReport.failedAnchors).toEqual([]);
+    expect(liveFlowReport.degradedAnchors).toEqual([]);
+    const tierByAnchor = Object.fromEntries(
+      liveFlowReport.anchors.map((a) => [a.anchor, a.matchedTier]),
+    );
+    expect(tierByAnchor.promptInput).toBe('primary');
+    expect(tierByAnchor.generateButton).toBe('primary');
+    expect(tierByAnchor.modeSwitcher).toBe('primary');
+    expect(tierByAnchor.frameUploadSlot).toBe('primary');
+
+    // Re-probing after learned selectors are persisted MUST remain `healthy` with zero degradation
+    const repeatLiveReport = probeFlowDomHealth(
+      document,
+      'https://flow.google.com/project/3d540b2e-be2a-4d73-b34f-5a6ed99405fe',
+    );
+    expect(repeatLiveReport.status).toBe('healthy');
+    expect(repeatLiveReport.degradedAnchors).toEqual([]);
+
+    const textbox = writeFlowPrompt(document, '白毛浮绿水，红掌拨清波');
+    expect(textbox.textContent).toBe('白毛浮绿水，红掌拨清波');
   });
 
   it('Phase 1.4: flow_inspect detects login state, remaining AI credits, models, Captcha, and auto-disables Flow Agent mode', () => {
