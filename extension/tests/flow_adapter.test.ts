@@ -26,9 +26,15 @@ import {
 } from '../src/adapter/flow';
 import {
   FlowDownloadRouter,
+  isTrustedFlowMediaUrl,
   sanitizeFlowStudioRelativePath,
 } from '../src/background/flow-download-router';
-import { FlowBackgroundCoordinator } from '../src/background/flow-coordinator';
+import {
+  DEFAULT_FLOW_ENTRY_URL,
+  FLOW_TAB_QUERY_PATTERNS,
+  FlowBackgroundCoordinator,
+  isTrustedFlowTabUrl,
+} from '../src/background/flow-coordinator';
 import { NativeHostClient, ToolClient } from '../src/native/client';
 import { NativeTransport } from '../src/native/transport';
 import { ToolArgsSchemas } from '../src/protocol/schemas';
@@ -133,7 +139,11 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     const devFlow = getBuildFlavorSpec('google-flow');
     expect(devFlow.enableFlow).toBe(true);
     expect(devFlow.extraPermissions).toEqual(['downloads']);
-    expect(devFlow.flowMatchPatterns).toEqual(['https://labs.google/fx/*']);
+    expect(devFlow.flowMatchPatterns).toEqual([
+      'https://flow.google.com/*',
+      'https://labs.google/fx/*',
+    ]);
+    expect(devFlow.hostPermissions).toContain('https://flow.google.com/*');
     expect(devFlow.hostPermissions).toContain('https://labs.google/fx/*');
     expect(devFlow.hostPermissions).toContain('http://127.0.0.1/*');
 
@@ -1069,5 +1079,195 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(card.subline).toContain('flow_batch_run');
     expect(card.subline).not.toContain('变更文件');
     expect(card.expandableDetailBody).toContain('消耗 AI 积分');
+  });
+
+  it('supports flow.google.com alongside legacy labs.google/fx/*, auto-reloads stale tabs on contentScriptUnreachable, and renders accurate connectivity banner', async () => {
+    expect(DEFAULT_FLOW_ENTRY_URL).toBe('https://flow.google.com/');
+    expect(FLOW_TAB_QUERY_PATTERNS).toEqual([
+      'https://flow.google.com/*',
+      'https://labs.google/fx/*',
+    ]);
+
+    expect(isTrustedFlowTabUrl('https://flow.google.com/')).toBe(true);
+    expect(isTrustedFlowTabUrl('https://flow.google.com/project/abc-123')).toBe(true);
+    expect(isTrustedFlowTabUrl('https://labs.google/fx/tools/flow')).toBe(true);
+    expect(isTrustedFlowTabUrl('https://flow.google.com.evil.example/')).toBe(false);
+    expect(isTrustedFlowTabUrl('http://flow.google.com/')).toBe(false);
+    expect(isTrustedFlowTabUrl('https://labs.google/other')).toBe(false);
+
+    expect(isTrustedFlowMediaUrl('blob:https://flow.google.com/uuid-flow-1')).toBe(true);
+    expect(isTrustedFlowMediaUrl('https://flow.google.com/media/1.png')).toBe(true);
+    expect(isTrustedFlowMediaUrl('blob:https://labs.google/uuid-labs-1')).toBe(true);
+    expect(isTrustedFlowMediaUrl('https://flow.google.com.evil.example/a.png')).toBe(false);
+
+    // 1. Read-only network hook observes `flow.google.com` RPC traffic without mutating outgoing requests
+    const origFetch = window.fetch;
+    const receivedNetEvents: unknown[] = [];
+    const onMsg = (evt: MessageEvent) => {
+      if (evt.data?.source === FLOW_NET_MESSAGE_SOURCE) {
+        receivedNetEvents.push(evt.data.payload);
+      }
+    };
+    window.addEventListener('message', onMsg);
+    window.fetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          mediaGenerationId: 'flow_com_card_1',
+          url: 'https://lh4.googleusercontent.com/flow-com-preview',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as typeof window.fetch;
+    const detachNet = installFlowReadOnlyNetworkHook(window);
+    try {
+      const nonce = '0123456789abcdef0123456789abcdef';
+      window.dispatchEvent(new CustomEvent(FLOW_NET_HANDSHAKE_EVENT, { detail: { nonce } }));
+      await window.fetch('https://flow.google.com/api/generate', { method: 'POST' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(receivedNetEvents).toHaveLength(1);
+      expect(receivedNetEvents[0]).toMatchObject({
+        kind: 'generation_completed',
+        inProjectAssetIds: ['flow_com_card_1'],
+        mediaUrls: ['https://lh4.googleusercontent.com/flow-com-preview'],
+      });
+    } finally {
+      detachNet();
+      window.removeEventListener('message', onMsg);
+      window.fetch = origFetch;
+    }
+
+    // 2. Coordinator trusts `flow.google.com`, queries both URL patterns, and auto-reloads a stale
+    //    already-open Flow tab ONCE when content script is unreachable (e.g. post extension reload).
+    const reportedEvents: FlowExtensionEvent[] = [];
+    const mockHost = {
+      reportFlowEvent: vi.fn(async (ev: FlowExtensionEvent) => {
+        reportedEvents.push(ev);
+        return { ok: true };
+      }),
+    } as unknown as ToolClient;
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    let reloaded = false;
+    const reloadSpy = vi.fn(async () => {
+      reloaded = true;
+    });
+    const querySpy = vi.fn(async () => [
+      { id: 77, url: 'https://flow.google.com/', status: 'complete', windowId: 3 },
+    ]);
+    const sendMessageSpy = vi.fn(async () => {
+      if (!reloaded) {
+        throw new Error('Could not establish connection. Receiving end does not exist.');
+      }
+      return { ok: true };
+    });
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async (id: number) => ({
+          id,
+          url: 'https://flow.google.com/',
+          status: 'complete',
+          windowId: 3,
+        })),
+        query: querySpy,
+        update: vi.fn(async () => ({})),
+        reload: reloadSpy,
+        sendMessage: sendMessageSpy,
+        onRemoved: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+      windows: { get: vi.fn(async () => ({ id: 3, state: 'normal' })) },
+      downloads: {
+        download: vi.fn(async () => 42),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({ host: mockHost });
+
+      // Runtime event from `https://flow.google.com/` is accepted
+      const evResp = vi.fn();
+      coord.handleRuntimeMessage(
+        {
+          channel: 'gcb:flow-event',
+          event: {
+            type: 'flow.inspect_result',
+            requestId: 'req-flow-com',
+            authenticated: true,
+            activeRoute: '/',
+            agentModeDisabled: true,
+            availableModels: ['veo-3.1-fast'],
+            degradedAnchors: [],
+            brokenAnchors: [],
+          },
+        },
+        {
+          id: 'test-ext-id',
+          tab: { url: 'https://flow.google.com/' },
+        } as chrome.runtime.MessageSender,
+        evResp,
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(evResp).toHaveBeenCalledWith({ ok: true });
+
+      // Stale tab inspect auto-reloads ONCE and recovers without emitting `contentScriptUnreachable`
+      await coord.handleHostCommand({
+        v: 1,
+        kind: 'host_command',
+        cmdId: 'cmd-inspect-recover',
+        method: 'flow.inspect',
+        params: { requestId: 'req-recover-1', ensureTabOpen: true },
+      });
+      expect(querySpy).toHaveBeenCalledWith({
+        url: ['https://flow.google.com/*', 'https://labs.google/fx/*'],
+      });
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+      expect(reloadSpy).toHaveBeenCalledWith(77);
+      expect(
+        reportedEvents.some(
+          (e) =>
+            e.type === 'flow.inspect_result' &&
+            e.brokenAnchors.includes('contentScriptUnreachable'),
+        ),
+      ).toBe(false);
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+
+    // 3. Workbench banner distinguishes `contentScriptUnreachable` from real DOM selector breakage
+    const root = document.createElement('div');
+    const centerPane = document.createElement('div');
+    centerPane.className = 'wb-center-pane';
+    root.appendChild(centerPane);
+    document.body.appendChild(root);
+
+    const focusSpy = vi.fn(async () => undefined);
+    const wrapped = enhanceWorkbenchWithFlowBatchPill(
+      root,
+      { focusFlowTab: focusSpy },
+      { updateState: vi.fn() },
+    );
+    wrapped.updateState({
+      flowBatchStatus: {
+        active: false,
+        state: 'idle',
+        completedShots: 0,
+        totalShots: 0,
+        brokenAnchors: ['contentScriptUnreachable'],
+        degradedAnchors: [],
+        updatedAtMs: Date.now(),
+      },
+    } as unknown as BridgeDashboardState);
+
+    const banner = root.querySelector<HTMLElement>('[data-testid="wb-flow-dom-health-banner"]')!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain('页面脚本未连接');
+    expect(banner.textContent).not.toContain('上游网页可能已改版');
+    expect(banner.textContent).not.toContain('selector-overrides.json');
+    const focusBtn = root.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-flow-dom-health-focus"]',
+    )!;
+    expect(focusBtn).not.toBeNull();
+    focusBtn.click();
+    expect(focusSpy).toHaveBeenCalledTimes(1);
   });
 });

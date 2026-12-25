@@ -231,7 +231,7 @@ export function inspectFlowPage(
 ): FlowInspectSnapshot {
   let activeRoute = '/';
   try {
-    activeRoute = new URL(locationHref || 'https://labs.google/fx/tools/flow').pathname || '/';
+    activeRoute = new URL(locationHref || 'https://flow.google.com/').pathname || '/';
   } catch {
     activeRoute = '/';
   }

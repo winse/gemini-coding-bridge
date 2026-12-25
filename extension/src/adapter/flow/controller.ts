@@ -81,7 +81,7 @@ export async function defaultFetchLoopbackAsset(ticket: FlowLoopbackAssetTicket)
 
   // Prefer the extension background service worker proxy first when available:
   // it holds `http://127.0.0.1/*` host permission, avoids Chrome Private Network Access prompts /
-  // `labs.google` CSP `connect-src` blocks, and never burns a one-time token on a CORS-rejected fetch.
+  // `flow.google.com` & `labs.google` CSP `connect-src` blocks, and never burns a one-time token on a CORS-rejected fetch.
   if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
     const proxyResp = (await chrome.runtime.sendMessage({
       channel: 'gcb:flow-fetch-loopback',

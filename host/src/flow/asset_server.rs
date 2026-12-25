@@ -275,13 +275,16 @@ fn is_valid_chrome_extension_origin(lower: &str) -> bool {
 
 fn resolve_permitted_cors_origin(origin: Option<&str>) -> Result<&'static str, ()> {
     let Some(raw) = origin else {
-        return Ok("https://labs.google");
+        return Ok("https://flow.google.com");
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok("https://labs.google");
+        return Ok("https://flow.google.com");
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower == "https://flow.google.com" {
+        return Ok("https://flow.google.com");
+    }
     if lower == "https://labs.google" {
         return Ok("https://labs.google");
     }
@@ -341,7 +344,7 @@ async fn handle_asset_http_conn(
             400,
             "Bad Request",
             "application/json",
-            "https://labs.google",
+            "https://flow.google.com",
             br#"{"error":"Malformed HTTP request"}"#,
         )
         .await;
@@ -378,7 +381,7 @@ async fn handle_asset_http_conn(
             403,
             "Forbidden",
             "application/json",
-            "https://labs.google",
+            "https://flow.google.com",
             br#"{"error":"Forbidden cross-site Origin"}"#,
         )
         .await;

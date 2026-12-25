@@ -12,7 +12,7 @@ import {
 } from '../src/adapter/flow/types';
 
 const FLOW_RPC_PATH_RE =
-  /\/fx\/api\/|batchexecute|aisandbox|flowMedia|video:generate|image:generate|v1beta\/models|labs\.google/i;
+  /\/fx\/api\/|batchexecute|aisandbox|flowMedia|video:generate|image:generate|v1beta\/models|flow\.google\.com|labs\.google/i;
 
 const MAX_INSPECTED_RESPONSE_BYTES = 2 * 1024 * 1024;
 
@@ -22,6 +22,7 @@ function isFlowRpcEndpoint(rawUrl: string, pageOrigin: string): boolean {
     const resolved = new URL(rawUrl, pageOrigin);
     if (
       resolved.origin !== pageOrigin &&
+      resolved.hostname !== 'flow.google.com' &&
       resolved.hostname !== 'labs.google' &&
       !resolved.hostname.endsWith('.googleapis.com') &&
       !resolved.hostname.endsWith('.google.com')
@@ -105,7 +106,7 @@ export function classifyFlowRpcPayload(
 
   const mediaUrls: string[] = [];
   const urlMatches = normalizedBody.matchAll(
-    /https:\/\/(?:storage\.googleapis\.com|lh3\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com)\/[^\s"'\\<>]+/gi,
+    /https:\/\/(?:storage\.googleapis\.com|lh\d+\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com)\/[^\s"'\\<>]+/gi,
   );
   for (const m of urlMatches) {
     if (m[0] && !mediaUrls.includes(m[0])) {

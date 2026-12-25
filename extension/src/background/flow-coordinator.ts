@@ -12,10 +12,45 @@ import { HostCommandEnvelope } from '../native/transport';
 import { ToolClient } from '../native/client';
 import { FlowDownloadRouter, isTrustedFlowMediaUrl } from './flow-download-router';
 
-export const DEFAULT_FLOW_ENTRY_URL = 'https://labs.google/fx/tools/flow';
+export const DEFAULT_FLOW_ENTRY_URL = 'https://flow.google.com/';
+export const FLOW_TAB_QUERY_PATTERNS: readonly string[] = [
+  'https://flow.google.com/*',
+  'https://labs.google/fx/*',
+];
 const COMPACT_FLOW_WINDOW_WIDTH = 960;
 const COMPACT_FLOW_WINDOW_HEIGHT = 720;
 const STRICT_LOOPBACK_ASSET_PATH_RE = /^\/flow-asset\/[0-9a-f]{32,128}\/[^/?#]+$/i;
+
+export function isTrustedFlowTabUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'flow.google.com') return true;
+    if (host === 'labs.google' && (parsed.pathname === '/fx' || parsed.pathname.startsWith('/fx/'))) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isFlowGoogleHostUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'flow.google.com';
+  } catch {
+    return false;
+  }
+}
+
+function isContentScriptNotInjectedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /receiving end does not exist|could not establish connection/i.test(msg);
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -140,38 +175,50 @@ export class FlowBackgroundCoordinator {
   }
 
   /**
-   * Finds an existing Google Flow tab or opens a dedicated non-minimized `960x720` compact window
-   * with `autoDiscardable: false` to prevent Chromium background timer freezing.
+   * Finds an existing Google Flow tab (`https://flow.google.com/*` or legacy `https://labs.google/fx/*`)
+   * or opens a dedicated non-minimized `960x720` compact window with `autoDiscardable: false`
+   * to prevent Chromium background timer freezing.
    */
   async ensureManagedFlowTab(createIfMissing: boolean): Promise<number | null> {
+    const { tabId } = await this.ensureManagedFlowTabWithMeta(createIfMissing);
+    return tabId;
+  }
+
+  private async ensureManagedFlowTabWithMeta(
+    createIfMissing: boolean,
+  ): Promise<{ tabId: number | null; reusedExisting: boolean }> {
     if (this.managedFlowTabId !== null) {
       const existing = await chrome.tabs.get(this.managedFlowTabId).catch(() => null);
-      if (existing && typeof existing.id === 'number' && existing.url?.startsWith('https://labs.google/fx/')) {
+      if (existing && typeof existing.id === 'number' && isTrustedFlowTabUrl(existing.url)) {
         if (typeof existing.windowId === 'number' && chrome.windows?.get) {
           const win = await chrome.windows.get(existing.windowId).catch(() => null);
           if (win?.state === 'minimized') {
             await chrome.windows.update(existing.windowId, { state: 'normal' }).catch(() => undefined);
           }
         }
-        return existing.id;
+        return { tabId: existing.id, reusedExisting: true };
       }
       this.managedFlowTabId = null;
     }
 
     const queried = await chrome.tabs
-      .query({ url: 'https://labs.google/fx/*' })
+      .query({ url: [...FLOW_TAB_QUERY_PATTERNS] })
       .catch(() => [] as chrome.tabs.Tab[]);
-    const reusable = queried.find((t) => typeof t.id === 'number');
+    const reusable =
+      queried.find((t) => typeof t.id === 'number' && !t.discarded && isFlowGoogleHostUrl(t.url)) ??
+      queried.find((t) => typeof t.id === 'number' && !t.discarded) ??
+      queried.find((t) => typeof t.id === 'number' && isFlowGoogleHostUrl(t.url)) ??
+      queried.find((t) => typeof t.id === 'number');
     if (reusable && typeof reusable.id === 'number') {
       this.managedFlowTabId = reusable.id;
       this.managedFlowWindowId = reusable.windowId ?? null;
       await chrome.tabs.update(reusable.id, { autoDiscardable: false }).catch(() => undefined);
       await this.waitForTabComplete(reusable.id, 15_000);
-      return reusable.id;
+      return { tabId: reusable.id, reusedExisting: true };
     }
 
     if (!createIfMissing) {
-      return null;
+      return { tabId: null, reusedExisting: false };
     }
 
     if (chrome.windows?.create) {
@@ -190,7 +237,7 @@ export class FlowBackgroundCoordinator {
         this.managedFlowWindowId = createdWin?.id ?? tab.windowId ?? null;
         await chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => undefined);
         await this.waitForTabComplete(tab.id, 25_000);
-        return tab.id;
+        return { tabId: tab.id, reusedExisting: false };
       }
     }
 
@@ -205,7 +252,7 @@ export class FlowBackgroundCoordinator {
     this.managedFlowWindowId = createdTab.windowId ?? null;
     await chrome.tabs.update(createdTab.id, { autoDiscardable: false }).catch(() => undefined);
     await this.waitForTabComplete(createdTab.id, 25_000);
-    return createdTab.id;
+    return { tabId: createdTab.id, reusedExisting: false };
   }
 
   async focusManagedFlowTab(): Promise<number | null> {
@@ -223,7 +270,8 @@ export class FlowBackgroundCoordinator {
     while (Date.now() <= deadline) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (!tab) throw new Error(`Flow tab ${tabId} closed before loading`);
-      if (tab.status === 'complete') {
+      const isPreNavBlank = tab.url === 'about:blank' || Boolean(tab.pendingUrl);
+      if (tab.status === 'complete' && !isPreNavBlank) {
         await sleep(350);
         return;
       }
@@ -231,10 +279,50 @@ export class FlowBackgroundCoordinator {
     }
   }
 
+  private async reloadFlowTabAndWait(tabId: number, timeoutMs: number): Promise<void> {
+    if (typeof chrome === 'undefined' || typeof chrome.tabs?.reload !== 'function') {
+      return;
+    }
+    if (chrome.tabs.onUpdated?.addListener && chrome.tabs.onUpdated?.removeListener) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          chrome.tabs.onUpdated.removeListener(onUpdated);
+          chrome.tabs.onRemoved?.removeListener?.(onRemoved);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onUpdated = (updatedTabId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
+          if (updatedTabId === tabId && changeInfo.status === 'complete') {
+            finish();
+          }
+        };
+        const onRemoved = (removedTabId: number) => {
+          if (removedTabId === tabId) {
+            finish(new Error(`Flow tab ${tabId} closed while reloading`));
+          }
+        };
+        const timer = setTimeout(() => finish(), timeoutMs);
+        chrome.tabs.onUpdated.addListener(onUpdated);
+        chrome.tabs.onRemoved?.addListener?.(onRemoved);
+        Promise.resolve(chrome.tabs.reload(tabId)).catch((err) => {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        });
+      });
+      await sleep(350);
+      return;
+    }
+    await chrome.tabs.reload(tabId);
+    await this.waitForTabComplete(tabId, timeoutMs);
+  }
+
   private async sendFlowTabCommand<T = Record<string, unknown>>(
     tabId: number,
     command: FlowContentCommandMessage['command'],
-    opts?: { retryOnlyOnNotReady?: boolean },
+    opts?: { retryOnlyOnNotReady?: boolean; maxAttempts?: number },
   ): Promise<T> {
     const payload: FlowContentCommandMessage = {
       channel: 'gcb:flow-cmd',
@@ -246,8 +334,9 @@ export class FlowBackgroundCoordinator {
         msg,
       );
     };
+    const maxAttempts = Math.max(1, opts?.maxAttempts ?? 4);
     let lastErr: unknown;
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
         return (await chrome.tabs.sendMessage(tabId, payload, { frameId: 0 })) as T;
       } catch (err) {
@@ -255,16 +344,15 @@ export class FlowBackgroundCoordinator {
         // For credit-consuming `flow.exec_shot`, ONLY retry when the content script wasn't attached yet
         // (and never retry "message port closed" after a long-running generation already started).
         if (opts?.retryOnlyOnNotReady) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const notInjectedYet =
-            /receiving end does not exist|could not establish connection/i.test(msg);
-          if (!notInjectedYet) {
+          if (!isContentScriptNotInjectedError(err)) {
             throw err;
           }
         } else if (!isContentScriptNotReadyError(err) && attempt >= 1) {
           throw err;
         }
-        await sleep(300 * (attempt + 1));
+        if (attempt + 1 < maxAttempts) {
+          await sleep(250 * (attempt + 1));
+        }
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
@@ -304,7 +392,7 @@ export class FlowBackgroundCoordinator {
         ensureTabOpen: p.ensureTabOpen !== false,
         autoDisableAgentMode: p.autoDisableAgentMode !== false,
       };
-      const tabId = await this.ensureManagedFlowTab(cmd.ensureTabOpen);
+      const { tabId, reusedExisting } = await this.ensureManagedFlowTabWithMeta(cmd.ensureTabOpen);
       if (tabId === null) {
         await this.reportFlowEvent({
           type: 'flow.inspect_result',
@@ -319,8 +407,26 @@ export class FlowBackgroundCoordinator {
         return;
       }
       try {
-        await this.sendFlowTabCommand(tabId, cmd);
+        await this.sendFlowTabCommand(tabId, cmd, {
+          maxAttempts: reusedExisting ? 2 : 4,
+        });
       } catch (err) {
+        // Auto-recover ONCE when an already-open Flow tab has no injected content script
+        // (e.g. immediately after extension reload/update or waking a discarded tab).
+        const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+        if (
+          isContentScriptNotInjectedError(err) &&
+          isTrustedFlowTabUrl(currentTab?.url) &&
+          typeof chrome.tabs?.reload === 'function'
+        ) {
+          try {
+            await this.reloadFlowTabAndWait(tabId, 15_000);
+            await this.sendFlowTabCommand(tabId, cmd, { maxAttempts: 4 });
+            return;
+          } catch (retryErr) {
+            err = retryErr;
+          }
+        }
         const tab = await chrome.tabs.get(tabId).catch(() => null);
         const tabUrl = tab?.url ?? '';
         const isGoogleLogin = /accounts\.google\.com/i.test(tabUrl);
@@ -356,8 +462,7 @@ export class FlowBackgroundCoordinator {
       this.downloadRouter.clearSlot();
       const tabId = await this.ensureManagedFlowTab(true);
       if (tabId === null) return;
-      await chrome.tabs.reload(tabId);
-      await this.waitForTabComplete(tabId, 25_000);
+      await this.reloadFlowTabAndWait(tabId, 25_000);
       const inspectResp = await this.sendFlowTabCommand<{
         ok: boolean;
         event?: Extract<FlowExtensionEvent, { type: 'flow.inspect_result' }>;
@@ -407,7 +512,7 @@ export class FlowBackgroundCoordinator {
         ...(typeof p.timeoutMs === 'number' ? { timeoutMs: p.timeoutMs } : {}),
       };
 
-      const tabId = await this.ensureManagedFlowTab(true);
+      const { tabId, reusedExisting } = await this.ensureManagedFlowTabWithMeta(true);
       if (tabId === null) {
         await this.reportFlowEvent({
           type: 'flow.paused_needs_human',
@@ -430,12 +535,36 @@ export class FlowBackgroundCoordinator {
       }
 
       try {
-        const res = await this.sendFlowTabCommand<{
+        type ExecShotResp = {
           ok: boolean;
           status?: 'submitted_and_triggered' | 'dry_run_ok' | 'paused_needs_human';
           discoveredAssetIds?: string[];
           error?: string;
-        }>(tabId, cmd, { retryOnlyOnNotReady: true });
+        };
+        let res: ExecShotResp;
+        try {
+          res = await this.sendFlowTabCommand<ExecShotResp>(tabId, cmd, {
+            retryOnlyOnNotReady: true,
+            maxAttempts: reusedExisting ? 2 : 4,
+          });
+        } catch (firstErr) {
+          // Only auto-reload when NO content script was attached (zero message received, zero credit risk).
+          // Never reload/retry mid-flight "message port closed" errors.
+          const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+          if (
+            isContentScriptNotInjectedError(firstErr) &&
+            isTrustedFlowTabUrl(currentTab?.url) &&
+            typeof chrome.tabs?.reload === 'function'
+          ) {
+            await this.reloadFlowTabAndWait(tabId, 20_000);
+            res = await this.sendFlowTabCommand<ExecShotResp>(tabId, cmd, {
+              retryOnlyOnNotReady: true,
+              maxAttempts: 4,
+            });
+          } else {
+            throw firstErr;
+          }
+        }
         if (res?.discoveredAssetIds && res.discoveredAssetIds.length > 0) {
           this.downloadRouter.updateSlotDiscoveredAssetIds(cmd.requestId, res.discoveredAssetIds);
         }
@@ -474,10 +603,10 @@ export class FlowBackgroundCoordinator {
     if (!rawMsg || typeof rawMsg !== 'object') return false;
     const channel = (rawMsg as { channel?: unknown }).channel;
 
-    // Only accept Flow content messages from our extension's own `https://labs.google/fx/*` content scripts
+    // Only accept Flow content messages from our extension's own trusted Flow content scripts
+    // (`https://flow.google.com/*` or legacy `https://labs.google/fx/*`).
     const senderUrl = sender.tab?.url ?? sender.url ?? '';
-    const isTrustedFlowTab =
-      sender.id === chrome.runtime?.id && /^https:\/\/labs\.google\/fx\//i.test(senderUrl);
+    const isTrustedFlowTab = sender.id === chrome.runtime?.id && isTrustedFlowTabUrl(senderUrl);
 
     if (channel === 'gcb:flow-event') {
       if (!isTrustedFlowTab) {

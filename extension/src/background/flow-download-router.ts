@@ -58,6 +58,7 @@ export type FilenameSuggestFn = (suggestion?: {
 }) => void;
 
 const TRUSTED_FLOW_MEDIA_HOST_PATTERNS: readonly RegExp[] = [
+  /^flow\.google\.com$/i,
   /^labs\.google$/i,
   /(?:^|\.)googleapis\.com$/i,
   /(?:^|\.)googleusercontent\.com$/i,
@@ -100,7 +101,10 @@ export function sanitizeFlowStudioRelativePath(rawRelPath: string): string {
 export function isTrustedFlowMediaUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
   const trimmed = rawUrl.trim();
-  if (trimmed.startsWith('blob:https://labs.google/')) {
+  if (
+    trimmed.startsWith('blob:https://flow.google.com/') ||
+    trimmed.startsWith('blob:https://labs.google/')
+  ) {
     return true;
   }
   try {

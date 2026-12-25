@@ -215,19 +215,21 @@ async fn phase3_loopback_asset_server_enforces_cors_pna_single_use_burn_and_ttl_
     assert!(ticket.path.starts_with("/flow-asset/"));
     assert_eq!(ticket.mime_type, "image/png");
 
-    // 1. OPTIONS preflight returns 204 with Private Network Access header
-    let (opt_status, opt_head, _) = raw_http_request(
-        ticket.port,
-        &format!(
-            "OPTIONS {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://labs.google\r\n\r\n",
-            ticket.path, ticket.port
-        ),
-    )
-    .await;
-    assert_eq!(opt_status, 204);
-    assert!(opt_head
-        .to_ascii_lowercase()
-        .contains("access-control-allow-private-network: true"));
+    // 1. OPTIONS preflight returns 204 with Private Network Access header for BOTH flow.google.com and legacy labs.google
+    for origin in ["https://flow.google.com", "https://labs.google"] {
+        let (opt_status, opt_head, _) = raw_http_request(
+            ticket.port,
+            &format!(
+                "OPTIONS {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\n\r\n",
+                ticket.path, ticket.port, origin
+            ),
+        )
+        .await;
+        assert_eq!(opt_status, 204);
+        let lower_head = opt_head.to_ascii_lowercase();
+        assert!(lower_head.contains("access-control-allow-private-network: true"));
+        assert!(lower_head.contains(&format!("access-control-allow-origin: {origin}")));
+    }
 
     // 2. Spoofed cross-site Origin is rejected with 403 WITHOUT burning the valid ticket
     let (forbid_status, _, _) = raw_http_request(
@@ -240,17 +242,20 @@ async fn phase3_loopback_asset_server_enforces_cors_pna_single_use_burn_and_ttl_
     .await;
     assert_eq!(forbid_status, 403);
 
-    // 3. First authorized GET streams exact bytes and burns the token immediately
+    // 3. First authorized GET from https://flow.google.com streams exact bytes and burns the token immediately
     let (ok_status, ok_head, ok_body) = raw_http_request(
         ticket.port,
         &format!(
-            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://labs.google\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://flow.google.com\r\n\r\n",
             ticket.path, ticket.port
         ),
     )
     .await;
     assert_eq!(ok_status, 200);
     assert!(ok_head.to_ascii_lowercase().contains("content-type: image/png"));
+    assert!(ok_head
+        .to_ascii_lowercase()
+        .contains("access-control-allow-origin: https://flow.google.com"));
     assert_eq!(ok_body.as_slice(), png_bytes);
 
     // 4. Immediate replay of the same one-time token MUST return 404 Not Found

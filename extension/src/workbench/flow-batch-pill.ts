@@ -52,6 +52,8 @@ export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
     );
   }
 
+  const FLOW_CONNECTIVITY_SENTINELS = new Set(['contentScriptUnreachable', 'flowTabNotOpen']);
+
   function renderFlowDomHealthBanner(status: FlowBatchStatusSnapshot | null | undefined): void {
     const existing = root.querySelector<HTMLElement>('[data-testid="wb-flow-dom-health-banner"]');
     const broken = status?.brokenAnchors ?? [];
@@ -71,6 +73,10 @@ export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
     }
     existing?.remove();
 
+    const realBroken = broken.filter((a) => !FLOW_CONNECTIVITY_SENTINELS.has(a));
+    const connectionIssues = broken.filter((a) => FLOW_CONNECTIVITY_SENTINELS.has(a));
+    const isConnectivityOnly =
+      realBroken.length === 0 && degraded.length === 0 && connectionIssues.length > 0;
     const isBroken = broken.length > 0;
     const banner = el(
       'div',
@@ -81,30 +87,79 @@ export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
     banner.setAttribute('role', 'status');
 
     const textWrap = el('div', 'wb-health-banner-text');
-    const detailParts: string[] = [];
-    if (broken.length > 0) {
-      detailParts.push(`失效锚点：${broken.join(', ')}`);
+    const actions = el('div', 'wb-health-banner-actions');
+
+    if (isConnectivityOnly) {
+      const isUnreachable = connectionIssues.includes('contentScriptUnreachable');
+      textWrap.append(
+        el(
+          'strong',
+          undefined,
+          isUnreachable
+            ? '⚠ Google Flow 页面脚本未连接 (flow)'
+            : '⚠ Google Flow 标签页尚未打开 (flow)',
+        ),
+        el(
+          'span',
+          'wb-muted',
+          isUnreachable
+            ? '未能连接到 Google Flow 页面内容脚本（可能刚重载扩展、停留在旧标签页或未位于 flow.google.com）。请刷新 Flow 页面后重试。'
+            : '尚未检测到受控的 Google Flow 标签页，请打开 https://flow.google.com/ 并完成登录。',
+        ),
+      );
+      if (controller.focusFlowTab) {
+        const focusBtn = el('button', 'wb-btn wb-btn-sm', '查看 Flow 窗口') as HTMLButtonElement;
+        focusBtn.type = 'button';
+        focusBtn.dataset.testid = 'wb-flow-dom-health-focus';
+        focusBtn.addEventListener('click', () => {
+          void controller.focusFlowTab?.();
+        });
+        actions.appendChild(focusBtn);
+      }
+    } else {
+      const detailParts: string[] = [];
+      if (realBroken.length > 0) {
+        detailParts.push(`失效锚点：${realBroken.join(', ')}`);
+      }
+      if (degraded.length > 0) {
+        detailParts.push(`已降级锚点：${degraded.join(', ')}`);
+      }
+      textWrap.append(
+        el(
+          'strong',
+          undefined,
+          realBroken.length > 0
+            ? '⚠ Google Flow 页面 DOM 锚点失效 (flow) · 上游网页可能已改版'
+            : '⚠ Google Flow 选择器已触发降级匹配 (flow)',
+        ),
+        el(
+          'span',
+          'wb-muted',
+          `${detailParts.join(' · ')}（支持通过 ~/.gcb/selector-overrides.json 的 "flow" 键 30 秒本地热覆写）`,
+        ),
+      );
+      if (status.sanitizedDomSummary) {
+        const copyBtn = el(
+          'button',
+          'wb-btn wb-btn-sm wb-btn-primary',
+          '复制脱敏 DOM 诊断摘要',
+        ) as HTMLButtonElement;
+        copyBtn.type = 'button';
+        copyBtn.dataset.testid = 'wb-flow-dom-health-copy';
+        copyBtn.addEventListener('click', () => {
+          void Promise.resolve(navigator.clipboard?.writeText(status.sanitizedDomSummary ?? ''))
+            .then(() => {
+              copyBtn.textContent = '已复制脱敏摘要 ✓';
+            })
+            .catch(() => {
+              copyBtn.textContent = '复制失败，请手动重试';
+            });
+        });
+        actions.appendChild(copyBtn);
+      }
     }
-    if (degraded.length > 0) {
-      detailParts.push(`已降级锚点：${degraded.join(', ')}`);
-    }
-    textWrap.append(
-      el(
-        'strong',
-        undefined,
-        isBroken
-          ? '⚠ Google Flow 页面 DOM 锚点失效 (flow) · 上游网页可能已改版'
-          : '⚠ Google Flow 选择器已触发降级匹配 (flow)',
-      ),
-      el(
-        'span',
-        'wb-muted',
-        `${detailParts.join(' · ')}（支持通过 ~/.gcb/selector-overrides.json 的 "flow" 键 30 秒本地热覆写）`,
-      ),
-    );
     banner.appendChild(textWrap);
 
-    const actions = el('div', 'wb-health-banner-actions');
     const dismissBtn = el('button', 'wb-btn wb-btn-sm', '忽略') as HTMLButtonElement;
     dismissBtn.type = 'button';
     dismissBtn.dataset.testid = 'wb-flow-dom-health-dismiss';

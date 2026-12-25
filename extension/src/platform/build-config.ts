@@ -90,7 +90,7 @@ export const COMPILE_INCLUDE_FLOW_CODE: boolean =
   typeof __GCB_ENABLE_FLOW__ === 'undefined' || __GCB_ENABLE_FLOW__;
 
 export const FLOW_MATCH_PATTERNS: readonly string[] = COMPILE_INCLUDE_FLOW_CODE
-  ? ['https://labs.google/fx/*']
+  ? ['https://flow.google.com/*', 'https://labs.google/fx/*']
   : [];
 
 export const FLOW_LOOPBACK_MATCH_PATTERNS: readonly string[] = COMPILE_INCLUDE_FLOW_CODE
