@@ -419,6 +419,30 @@ export function buildSanitizedDomDiagnosticSummary(
     lines.push(`- Degraded anchors: ${report.degradedAnchors.map((a) => `\`${a}\``).join(', ')}`);
   }
 
+  if (report.status === 'broken') {
+    const bodyChildren = doc.body
+      ? Array.from(doc.body.children).filter((el) => !isInsideGcbUi(el)).length
+      : 0;
+    const hasMain = Array.from(doc.querySelectorAll('main')).some(
+      (el) => !isInsideGcbUi(el) && isElementVisible(el),
+    );
+    const visibleButtons = Array.from(doc.querySelectorAll('button, [role="button"]')).filter(
+      (el) => !isInsideGcbUi(el) && isElementVisible(el),
+    ).length;
+    const visibleInputs = Array.from(
+      doc.querySelectorAll('textarea, input, [contenteditable="true"], [role="textbox"]'),
+    ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el)).length;
+    const hasProgressbar = Array.from(
+      doc.querySelectorAll('[role="progressbar"], [aria-busy="true"], mat-spinner, mat-progress-bar'),
+    ).some((el) => !isInsideGcbUi(el) && isElementVisible(el));
+    const hasDialog = Array.from(
+      doc.querySelectorAll('[role="dialog"], [role="alertdialog"], mat-dialog-container, dialog[open]'),
+    ).some((el) => !isInsideGcbUi(el) && isElementVisible(el));
+    lines.push(
+      `- Document state: readyState=\`${doc.readyState ?? 'unknown'}\`, bodyChildren=${bodyChildren}, hasMain=${hasMain ? 'yes' : 'no'}, visibleButtons=${visibleButtons}, visibleInputs=${visibleInputs}, hasProgressbar=${hasProgressbar ? 'yes' : 'no'}, hasDialog=${hasDialog ? 'yes' : 'no'}`,
+    );
+  }
+
   lines.push('', '#### Anchor Tier Matrix');
   for (const a of report.anchors) {
     const tierInfo = a.matchedTier ? `${a.matchedTier} (${a.matchedSelector})` : 'none';
@@ -428,13 +452,25 @@ export function buildSanitizedDomDiagnosticSummary(
   }
 
   // Include structural-only skeleton of top visible composer/button candidates (NO innerText!)
-  const candidates = Array.from(
+  let candidates = Array.from(
     doc.querySelectorAll(
       'textarea, [contenteditable="true"], [role="textbox"], form button, footer button, main button[aria-label], [data-testid*="send" i], [data-test-id*="send" i]',
     ),
   )
     .filter((el) => !isInsideGcbUi(el) && isElementVisible(el))
     .slice(0, 12);
+
+  // When broken and no primary composer/button candidate matched (e.g. splash/landing/dialog/loading screen),
+  // fall back to broader structural-only landmarks & interactive controls (still strictly zero textContent!).
+  if (candidates.length === 0 && report.status === 'broken') {
+    candidates = Array.from(
+      doc.querySelectorAll(
+        'main, header, [role="dialog"], mat-dialog-container, [role="progressbar"], [aria-busy="true"], button, [role="button"], input, a[href]',
+      ),
+    )
+      .filter((el) => !isInsideGcbUi(el) && isElementVisible(el))
+      .slice(0, 12);
+  }
 
   if (candidates.length > 0) {
     lines.push('', '#### Sanitized Interactive DOM Skeleton (no message content)');
@@ -443,6 +479,12 @@ export function buildSanitizedDomDiagnosticSummary(
       lines.push(formatSanitizedElementSkeleton(node));
     }
     lines.push('```');
+  } else if (report.status === 'broken') {
+    lines.push(
+      '',
+      '#### Sanitized Interactive DOM Skeleton (no message content)',
+      '- `(no visible interactive elements detected — page may still be hydrating or hidden)`',
+    );
   }
 
   lines.push(

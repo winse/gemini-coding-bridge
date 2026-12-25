@@ -749,6 +749,10 @@ function bootstrapWorkbench(): void {
             const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'focusFlowTab' });
             if (r.state) applyState(r.state);
           },
+          async reInspectFlow() {
+            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'reInspectFlow' });
+            if (r.state) applyState(r.state);
+          },
         }
       : {}),
   };

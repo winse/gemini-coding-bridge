@@ -7,12 +7,13 @@ import {
   setLearnedSelectorsPersistor,
 } from '../src/adapter/common/selector-health';
 import { executeFlowShotInPage } from '../src/adapter/flow/controller';
-import { inspectFlowPage } from '../src/adapter/flow/inspector';
+import { inspectFlowPage, waitForFlowPageReady } from '../src/adapter/flow/inspector';
 import {
   FLOW_NET_HANDSHAKE_EVENT,
   FLOW_NET_MESSAGE_SOURCE,
   FlowContentCommandMessage,
   FlowExtensionEvent,
+  FlowInspectSnapshot,
   FlowNetHookEvent,
   FlowNetPostMessageEnvelope,
 } from '../src/adapter/flow/types';
@@ -23,6 +24,9 @@ import {
 } from '../src/platform/build-config';
 
 const MAX_BUFFERED_NET_EVENTS = 128;
+const INSPECT_HYDRATION_TIMEOUT_MS = 8_000;
+const RECOVERY_OBSERVER_TTL_MS = 60_000;
+const RECOVERY_DEBOUNCE_MS = 500;
 
 function generateRandomHexNonce(): string {
   const bytes = new Uint8Array(16);
@@ -107,52 +111,25 @@ export default defineContentScript({
     if (!COMPILE_ENABLE_FLOW) return;
     if (window.top !== window) return;
 
-    // 1. Hydrate local selector hot-overrides & self-learned selectors
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      void chrome.storage.local
-        .get([SELECTOR_OVERRIDES_STORAGE_KEY, SELECTOR_LEARNED_STORAGE_KEY])
-        .then((stored) => {
-          if (stored?.[SELECTOR_OVERRIDES_STORAGE_KEY]) {
-            applySelectorOverrides(stored[SELECTOR_OVERRIDES_STORAGE_KEY]);
-          }
-          if (stored?.[SELECTOR_LEARNED_STORAGE_KEY]) {
-            applyLearnedSelectors(stored[SELECTOR_LEARNED_STORAGE_KEY]);
-          }
-        })
-        .catch(() => undefined);
-
-      setLearnedSelectorsPersistor((learnedMap) => {
-        void chrome.storage.local
-          .set({ [SELECTOR_LEARNED_STORAGE_KEY]: learnedMap })
-          .catch(() => undefined);
-      });
-
-      chrome.storage.onChanged?.addListener((changes, area) => {
-        if (area === 'local' && changes[SELECTOR_OVERRIDES_STORAGE_KEY]) {
-          applySelectorOverrides(changes[SELECTOR_OVERRIDES_STORAGE_KEY].newValue);
-          // Re-probe DOM health immediately so Workbench Flow degradation banner updates without manual re-inspect
-          const snap = inspectFlowPage(document, window.location.href, {
-            autoDisableAgentMode: false,
-          });
-          forwardEvent({
-            type: 'flow.inspect_result',
-            requestId: '',
-            authenticated: snap.authenticated,
-            activeRoute: snap.activeRoute,
-            agentModeDisabled: snap.agentModeDisabled,
-            captchaDetected: snap.captchaDetected,
-            ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
-            ...(snap.creditsRemaining !== undefined
-              ? { creditsRemaining: snap.creditsRemaining }
-              : {}),
-            availableModels: snap.availableModels,
-            degradedAnchors: snap.degradedAnchors,
-            brokenAnchors: snap.brokenAnchors,
-            sanitizedSummary: snap.sanitizedSummary,
-          });
-        }
-      });
-    }
+    // 1. Hydrate local selector hot-overrides & self-learned selectors before handling inspect/exec commands
+    const storageReady: Promise<void> =
+      typeof chrome !== 'undefined' && chrome.storage?.local
+        ? Promise.resolve(
+            chrome.storage.local.get([
+              SELECTOR_OVERRIDES_STORAGE_KEY,
+              SELECTOR_LEARNED_STORAGE_KEY,
+            ]),
+          )
+            .then((stored) => {
+              if (stored?.[SELECTOR_OVERRIDES_STORAGE_KEY]) {
+                applySelectorOverrides(stored[SELECTOR_OVERRIDES_STORAGE_KEY]);
+              }
+              if (stored?.[SELECTOR_LEARNED_STORAGE_KEY]) {
+                applyLearnedSelectors(stored[SELECTOR_LEARNED_STORAGE_KEY]);
+              }
+            })
+            .catch(() => undefined)
+        : Promise.resolve();
 
     // 2. Establish random session nonce handshake with MAIN-world `flow-net-hook.content.ts`
     const sessionNonce = generateRandomHexNonce();
@@ -186,6 +163,171 @@ export default defineContentScript({
 
     const badge = mountFlowInPageBadge(document);
 
+    const updateBadgeForInspect = (snap: FlowInspectSnapshot): void => {
+      badge.update(
+        snap.captchaDetected
+          ? 'GCB Flow 需完成人机验证'
+          : snap.authenticated
+            ? 'GCB Flow 已连接'
+            : 'GCB Flow 待登录',
+        snap.captchaDetected || !snap.authenticated ? 'paused' : 'idle',
+      );
+    };
+
+    let hasReceivedExplicitInspect = false;
+    let recoveryObserver: MutationObserver | null = null;
+    let recoveryDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let recoveryTtlTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const disarmRecoveryObserver = (): void => {
+      if (recoveryDebounceTimer !== null) {
+        clearTimeout(recoveryDebounceTimer);
+        recoveryDebounceTimer = null;
+      }
+      if (recoveryTtlTimer !== null) {
+        clearTimeout(recoveryTtlTimer);
+        recoveryTtlTimer = null;
+      }
+      recoveryObserver?.disconnect();
+      recoveryObserver = null;
+    };
+
+    const armRecoveryObserver = (): void => {
+      disarmRecoveryObserver();
+      const root = document.documentElement ?? document.body;
+      if (typeof MutationObserver !== 'function' || !root) return;
+
+      const checkRecovered = (): void => {
+        const snap = inspectFlowPage(document, window.location.href, {
+          autoDisableAgentMode: false,
+        });
+        if (
+          snap.authenticated &&
+          !snap.captchaDetected &&
+          snap.brokenAnchors.length === 0 &&
+          snap.degradedAnchors.length === 0
+        ) {
+          disarmRecoveryObserver();
+          updateBadgeForInspect(snap);
+          forwardEvent({
+            type: 'flow.inspect_result',
+            requestId: '',
+            authenticated: snap.authenticated,
+            activeRoute: snap.activeRoute,
+            agentModeDisabled: snap.agentModeDisabled,
+            captchaDetected: snap.captchaDetected,
+            ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
+            ...(snap.creditsRemaining !== undefined
+              ? { creditsRemaining: snap.creditsRemaining }
+              : {}),
+            availableModels: snap.availableModels,
+            degradedAnchors: snap.degradedAnchors,
+            brokenAnchors: snap.brokenAnchors,
+            sanitizedSummary: snap.sanitizedSummary,
+          });
+        }
+      };
+
+      try {
+        recoveryObserver = new MutationObserver(() => {
+          if (recoveryDebounceTimer !== null) {
+            clearTimeout(recoveryDebounceTimer);
+          }
+          recoveryDebounceTimer = setTimeout(() => {
+            recoveryDebounceTimer = null;
+            checkRecovered();
+          }, RECOVERY_DEBOUNCE_MS);
+        });
+        recoveryObserver.observe(root, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['style', 'class', 'hidden', 'aria-hidden', 'contenteditable', 'role'],
+        });
+        recoveryTtlTimer = setTimeout(() => {
+          disarmRecoveryObserver();
+        }, RECOVERY_OBSERVER_TTL_MS);
+      } catch {
+        disarmRecoveryObserver();
+      }
+    };
+
+    // Passive healthy-only boot sync: if the user manually refreshes a Flow tab after a broken/stale
+    // banner, clear the Workbench banner automatically once Angular finishes hydrating (never pops new errors).
+    const passiveBootTimer = setTimeout(() => {
+      if (hasReceivedExplicitInspect) return;
+      void storageReady
+        .then(() =>
+          waitForFlowPageReady(document, () => window.location.href, {
+            autoDisableAgentMode: false,
+            timeoutMs: INSPECT_HYDRATION_TIMEOUT_MS,
+          }),
+        )
+        .then((snap) => {
+          if (hasReceivedExplicitInspect) return;
+          if (
+            snap.authenticated &&
+            !snap.captchaDetected &&
+            snap.brokenAnchors.length === 0 &&
+            snap.degradedAnchors.length === 0
+          ) {
+            forwardEvent({
+              type: 'flow.inspect_result',
+              requestId: '',
+              authenticated: snap.authenticated,
+              activeRoute: snap.activeRoute,
+              agentModeDisabled: snap.agentModeDisabled,
+              captchaDetected: snap.captchaDetected,
+              ...(snap.creditsRemaining !== undefined
+                ? { creditsRemaining: snap.creditsRemaining }
+                : {}),
+              availableModels: snap.availableModels,
+              degradedAnchors: snap.degradedAnchors,
+              brokenAnchors: snap.brokenAnchors,
+              sanitizedSummary: snap.sanitizedSummary,
+            });
+          }
+        })
+        .catch(() => undefined);
+    }, 1_000);
+
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      setLearnedSelectorsPersistor((learnedMap) => {
+        void chrome.storage.local
+          .set({ [SELECTOR_LEARNED_STORAGE_KEY]: learnedMap })
+          .catch(() => undefined);
+      });
+
+      chrome.storage.onChanged?.addListener((changes, area) => {
+        if (area === 'local' && changes[SELECTOR_OVERRIDES_STORAGE_KEY]) {
+          applySelectorOverrides(changes[SELECTOR_OVERRIDES_STORAGE_KEY].newValue);
+          // Re-probe DOM health immediately so Workbench Flow degradation banner updates without manual re-inspect
+          const snap = inspectFlowPage(document, window.location.href, {
+            autoDisableAgentMode: false,
+          });
+          if (snap.brokenAnchors.length === 0 && snap.degradedAnchors.length === 0) {
+            disarmRecoveryObserver();
+          }
+          forwardEvent({
+            type: 'flow.inspect_result',
+            requestId: '',
+            authenticated: snap.authenticated,
+            activeRoute: snap.activeRoute,
+            agentModeDisabled: snap.agentModeDisabled,
+            captchaDetected: snap.captchaDetected,
+            ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
+            ...(snap.creditsRemaining !== undefined
+              ? { creditsRemaining: snap.creditsRemaining }
+              : {}),
+            availableModels: snap.availableModels,
+            degradedAnchors: snap.degradedAnchors,
+            brokenAnchors: snap.brokenAnchors,
+            sanitizedSummary: snap.sanitizedSummary,
+          });
+        }
+      });
+    }
+
     // 3. Handle commands routed from background `FlowBackgroundCoordinator`
     chrome.runtime.onMessage.addListener((rawMsg: unknown, _sender, sendResponse) => {
       const msg = rawMsg as Partial<FlowContentCommandMessage> | null;
@@ -195,35 +337,53 @@ export default defineContentScript({
 
       const cmd = msg.command;
       if (cmd.type === 'flow.inspect') {
+        hasReceivedExplicitInspect = true;
+        clearTimeout(passiveBootTimer);
         setBackgroundKeepAliveFlag(document, true);
-        const snap = inspectFlowPage(document, window.location.href, {
-          autoDisableAgentMode: cmd.autoDisableAgentMode,
-        });
-        const event: FlowExtensionEvent = {
-          type: 'flow.inspect_result',
-          requestId: cmd.requestId,
-          authenticated: snap.authenticated,
-          activeRoute: snap.activeRoute,
-          agentModeDisabled: snap.agentModeDisabled,
-          captchaDetected: snap.captchaDetected,
-          ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
-          ...(snap.creditsRemaining !== undefined ? { creditsRemaining: snap.creditsRemaining } : {}),
-          availableModels: snap.availableModels,
-          degradedAnchors: snap.degradedAnchors,
-          brokenAnchors: snap.brokenAnchors,
-          sanitizedSummary: snap.sanitizedSummary,
-        };
-        badge.update(
-          snap.captchaDetected
-            ? 'GCB Flow 需完成人机验证'
-            : snap.authenticated
-              ? 'GCB Flow 已连接'
-              : 'GCB Flow 待登录',
-          snap.captchaDetected || !snap.authenticated ? 'paused' : 'idle',
-        );
-        forwardEvent(event);
-        sendResponse({ ok: true, event });
-        return false;
+        void storageReady
+          .then(() =>
+            waitForFlowPageReady(document, () => window.location.href, {
+              autoDisableAgentMode: cmd.autoDisableAgentMode,
+              timeoutMs: INSPECT_HYDRATION_TIMEOUT_MS,
+            }),
+          )
+          .then((snap) => {
+            const event: FlowExtensionEvent = {
+              type: 'flow.inspect_result',
+              requestId: cmd.requestId,
+              authenticated: snap.authenticated,
+              activeRoute: snap.activeRoute,
+              agentModeDisabled: snap.agentModeDisabled,
+              captchaDetected: snap.captchaDetected,
+              ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
+              ...(snap.creditsRemaining !== undefined
+                ? { creditsRemaining: snap.creditsRemaining }
+                : {}),
+              availableModels: snap.availableModels,
+              degradedAnchors: snap.degradedAnchors,
+              brokenAnchors: snap.brokenAnchors,
+              sanitizedSummary: snap.sanitizedSummary,
+            };
+            updateBadgeForInspect(snap);
+            if (
+              !snap.authenticated ||
+              snap.brokenAnchors.length > 0 ||
+              snap.degradedAnchors.length > 0
+            ) {
+              armRecoveryObserver();
+            } else {
+              disarmRecoveryObserver();
+            }
+            forwardEvent(event);
+            sendResponse({ ok: true, event });
+          })
+          .catch((err) => {
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        return true;
       }
 
       if (cmd.type === 'flow.pause_queue') {
@@ -236,35 +396,40 @@ export default defineContentScript({
       }
 
       if (cmd.type === 'flow.exec_shot') {
+        hasReceivedExplicitInspect = true;
+        clearTimeout(passiveBootTimer);
         setBackgroundKeepAliveFlag(document, true);
         badge.update(
           `GCB Flow 渲染镜头 #${cmd.shotId}${cmd.dryRun ? ' (DryRun)' : ''}`,
           'running',
         );
-        void executeFlowShotInPage(document, window.location.href, cmd, {
-          drainNetEventsSince,
-          onEvent: (ev) => {
-            if (ev.type === 'flow.paused_needs_human') {
-              badge.update(`GCB Flow 需人工处理: ${ev.reason}`, 'paused');
-            }
-            forwardEvent(ev);
-          },
-          onDiscoveredAssetIds: async (assetIds) => {
-            await chrome.runtime
-              .sendMessage({
-                channel: 'gcb:flow-slot-assets',
-                requestId: cmd.requestId,
-                assetIds,
-              })
-              .catch(() => undefined);
-          },
-          triggerDirectUrlDownload: async (url) => {
-            await chrome.runtime.sendMessage({
-              channel: 'gcb:flow-direct-download',
-              url,
-            });
-          },
-        })
+        void storageReady
+          .then(() =>
+            executeFlowShotInPage(document, window.location.href, cmd, {
+              drainNetEventsSince,
+              onEvent: (ev) => {
+                if (ev.type === 'flow.paused_needs_human') {
+                  badge.update(`GCB Flow 需人工处理: ${ev.reason}`, 'paused');
+                }
+                forwardEvent(ev);
+              },
+              onDiscoveredAssetIds: async (assetIds) => {
+                await chrome.runtime
+                  .sendMessage({
+                    channel: 'gcb:flow-slot-assets',
+                    requestId: cmd.requestId,
+                    assetIds,
+                  })
+                  .catch(() => undefined);
+              },
+              triggerDirectUrlDownload: async (url) => {
+                await chrome.runtime.sendMessage({
+                  channel: 'gcb:flow-direct-download',
+                  url,
+                });
+              },
+            }),
+          )
           .then((res) => {
             if (res.status !== 'paused_needs_human') {
               badge.update(`GCB Flow 镜头 #${cmd.shotId} 完成`, 'idle');

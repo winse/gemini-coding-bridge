@@ -589,7 +589,8 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'clearLogs' }
   | { channel: 'gcb:ui-action'; action: 'pauseFlowBatch'; projectId?: string }
   | { channel: 'gcb:ui-action'; action: 'resumeFlowBatch'; projectId?: string }
-  | { channel: 'gcb:ui-action'; action: 'focusFlowTab' };
+  | { channel: 'gcb:ui-action'; action: 'focusFlowTab' }
+  | { channel: 'gcb:ui-action'; action: 'reInspectFlow' };
 
 export type SidePanelActionMessage = SidePanelActionPayload & {
   /** Optional explicit model tab target used by standalone Workbench, Side Panel, and Activity pages. */

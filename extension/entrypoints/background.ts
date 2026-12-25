@@ -2726,6 +2726,14 @@ export default defineBackground({
                 sendResponse({ ok: true, state: await stateFor() });
                 return;
               }
+              if (msg.action === 'reInspectFlow') {
+                await flowCoordinator.inspectManagedFlowTab({
+                  ensureTabOpen: true,
+                  autoDisableAgentMode: false,
+                });
+                sendResponse({ ok: true, state: await stateFor() });
+                return;
+              }
             }
             if (await handleWorkspaceAndSystemUiAction(actionEnv, invocation)) return;
             if (await handleTaskLifecycleUiAction(actionEnv, invocation)) return;

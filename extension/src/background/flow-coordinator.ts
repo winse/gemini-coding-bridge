@@ -122,7 +122,11 @@ export class FlowBackgroundCoordinator {
           this.managedFlowTabId = null;
           this.managedFlowWindowId = null;
           this.downloadRouter.clearSlot();
-          this.updateBatchStatus({});
+          this.updateBatchStatus({
+            degradedAnchors: [],
+            brokenAnchors: [],
+            sanitizedDomSummary: null,
+          });
         }
       });
     }
@@ -212,6 +216,14 @@ export class FlowBackgroundCoordinator {
     if (reusable && typeof reusable.id === 'number') {
       this.managedFlowTabId = reusable.id;
       this.managedFlowWindowId = reusable.windowId ?? null;
+      if (typeof reusable.windowId === 'number' && chrome.windows?.get) {
+        const win = await chrome.windows.get(reusable.windowId).catch(() => null);
+        if (win?.state === 'minimized') {
+          await chrome.windows
+            .update(reusable.windowId, { state: 'normal' })
+            .catch(() => undefined);
+        }
+      }
       await chrome.tabs.update(reusable.id, { autoDiscardable: false }).catch(() => undefined);
       await this.waitForTabComplete(reusable.id, 15_000);
       return { tabId: reusable.id, reusedExisting: true };
@@ -236,7 +248,7 @@ export class FlowBackgroundCoordinator {
         this.managedFlowTabId = tab.id;
         this.managedFlowWindowId = createdWin?.id ?? tab.windowId ?? null;
         await chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => undefined);
-        await this.waitForTabComplete(tab.id, 25_000);
+        await this.waitForTabComplete(tab.id, 15_000);
         return { tabId: tab.id, reusedExisting: false };
       }
     }
@@ -251,7 +263,7 @@ export class FlowBackgroundCoordinator {
     this.managedFlowTabId = createdTab.id;
     this.managedFlowWindowId = createdTab.windowId ?? null;
     await chrome.tabs.update(createdTab.id, { autoDiscardable: false }).catch(() => undefined);
-    await this.waitForTabComplete(createdTab.id, 25_000);
+    await this.waitForTabComplete(createdTab.id, 15_000);
     return { tabId: createdTab.id, reusedExisting: false };
   }
 
@@ -270,12 +282,108 @@ export class FlowBackgroundCoordinator {
     while (Date.now() <= deadline) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (!tab) throw new Error(`Flow tab ${tabId} closed before loading`);
-      const isPreNavBlank = tab.url === 'about:blank' || Boolean(tab.pendingUrl);
+      const isPreNavBlank = !tab.url || tab.url === 'about:blank' || Boolean(tab.pendingUrl);
       if (tab.status === 'complete' && !isPreNavBlank) {
         await sleep(350);
         return;
       }
       await sleep(200);
+    }
+  }
+
+  /**
+   * Manually triggers a read-only DOM/session inspection on the managed Flow tab (e.g. Workbench
+   * banner "重新检测" action), updating `batchStatus` and clearing stale broken-anchor banners.
+   */
+  async inspectManagedFlowTab(opts?: {
+    ensureTabOpen?: boolean;
+    autoDisableAgentMode?: boolean;
+  }): Promise<void> {
+    await this.executeInspectCommand({
+      type: 'flow.inspect',
+      requestId: '',
+      ensureTabOpen: opts?.ensureTabOpen !== false,
+      autoDisableAgentMode: opts?.autoDisableAgentMode === true,
+    });
+  }
+
+  private async executeInspectCommand(
+    cmd: Extract<FlowHostCommand, { type: 'flow.inspect' }>,
+  ): Promise<void> {
+    const { tabId, reusedExisting } = await this.ensureManagedFlowTabWithMeta(cmd.ensureTabOpen);
+    if (tabId === null) {
+      await this.reportFlowEvent({
+        type: 'flow.inspect_result',
+        requestId: cmd.requestId,
+        authenticated: false,
+        activeRoute: 'tab_not_open',
+        agentModeDisabled: false,
+        captchaDetected: false,
+        availableModels: [],
+        degradedAnchors: [],
+        brokenAnchors: ['flowTabNotOpen'],
+      });
+      return;
+    }
+    const applyInspectResponseStatus = (
+      resp: {
+        ok?: boolean;
+        event?: Extract<FlowExtensionEvent, { type: 'flow.inspect_result' }>;
+      } | null | undefined,
+    ): void => {
+      if (resp?.event?.type === 'flow.inspect_result') {
+        this.updateBatchStatus({
+          degradedAnchors: resp.event.degradedAnchors,
+          brokenAnchors: resp.event.brokenAnchors,
+          sanitizedDomSummary: resp.event.sanitizedSummary ?? null,
+        });
+      }
+    };
+
+    try {
+      const resp = await this.sendFlowTabCommand<{
+        ok?: boolean;
+        event?: Extract<FlowExtensionEvent, { type: 'flow.inspect_result' }>;
+      }>(tabId, cmd, {
+        maxAttempts: reusedExisting ? 2 : 4,
+      });
+      applyInspectResponseStatus(resp);
+    } catch (err) {
+      // Auto-recover ONCE when an already-open Flow tab has no injected content script
+      // (e.g. immediately after extension reload/update or waking a discarded tab).
+      const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+      if (
+        isContentScriptNotInjectedError(err) &&
+        isTrustedFlowTabUrl(currentTab?.url) &&
+        typeof chrome.tabs?.reload === 'function'
+      ) {
+        try {
+          await this.reloadFlowTabAndWait(tabId, 15_000);
+          const retryResp = await this.sendFlowTabCommand<{
+            ok?: boolean;
+            event?: Extract<FlowExtensionEvent, { type: 'flow.inspect_result' }>;
+          }>(tabId, cmd, { maxAttempts: 4 });
+          applyInspectResponseStatus(retryResp);
+          return;
+        } catch (retryErr) {
+          err = retryErr;
+        }
+      }
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const tabUrl = tab?.pendingUrl || tab?.url || '';
+      const isGoogleLogin = /accounts\.google\.com/i.test(tabUrl);
+      await this.reportFlowEvent({
+        type: 'flow.inspect_result',
+        requestId: cmd.requestId,
+        authenticated: false,
+        activeRoute: isGoogleLogin ? 'accounts.google.com' : tabUrl || 'unreachable',
+        agentModeDisabled: false,
+        captchaDetected: false,
+        availableModels: [],
+        degradedAnchors: [],
+        brokenAnchors: isGoogleLogin ? [] : ['contentScriptUnreachable'],
+        sanitizedSummary: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -392,58 +500,7 @@ export class FlowBackgroundCoordinator {
         ensureTabOpen: p.ensureTabOpen !== false,
         autoDisableAgentMode: p.autoDisableAgentMode !== false,
       };
-      const { tabId, reusedExisting } = await this.ensureManagedFlowTabWithMeta(cmd.ensureTabOpen);
-      if (tabId === null) {
-        await this.reportFlowEvent({
-          type: 'flow.inspect_result',
-          requestId: cmd.requestId,
-          authenticated: false,
-          activeRoute: 'tab_not_open',
-          agentModeDisabled: false,
-          captchaDetected: false,
-          availableModels: [],
-          degradedAnchors: [],
-          brokenAnchors: ['flowTabNotOpen'],
-        });
-        return;
-      }
-      try {
-        await this.sendFlowTabCommand(tabId, cmd, {
-          maxAttempts: reusedExisting ? 2 : 4,
-        });
-      } catch (err) {
-        // Auto-recover ONCE when an already-open Flow tab has no injected content script
-        // (e.g. immediately after extension reload/update or waking a discarded tab).
-        const currentTab = await chrome.tabs.get(tabId).catch(() => null);
-        if (
-          isContentScriptNotInjectedError(err) &&
-          isTrustedFlowTabUrl(currentTab?.url) &&
-          typeof chrome.tabs?.reload === 'function'
-        ) {
-          try {
-            await this.reloadFlowTabAndWait(tabId, 15_000);
-            await this.sendFlowTabCommand(tabId, cmd, { maxAttempts: 4 });
-            return;
-          } catch (retryErr) {
-            err = retryErr;
-          }
-        }
-        const tab = await chrome.tabs.get(tabId).catch(() => null);
-        const tabUrl = tab?.url ?? '';
-        const isGoogleLogin = /accounts\.google\.com/i.test(tabUrl);
-        await this.reportFlowEvent({
-          type: 'flow.inspect_result',
-          requestId: cmd.requestId,
-          authenticated: false,
-          activeRoute: isGoogleLogin ? 'accounts.google.com' : tabUrl || 'unreachable',
-          agentModeDisabled: false,
-          captchaDetected: false,
-          availableModels: [],
-          degradedAnchors: [],
-          brokenAnchors: isGoogleLogin ? [] : ['contentScriptUnreachable'],
-          sanitizedSummary: err instanceof Error ? err.message : String(err),
-        });
-      }
+      await this.executeInspectCommand(cmd);
       return;
     }
 
@@ -464,7 +521,7 @@ export class FlowBackgroundCoordinator {
       this.downloadRouter.clearSlot();
       const tabId = await this.ensureManagedFlowTab(true);
       if (tabId === null) return;
-      await this.reloadFlowTabAndWait(tabId, 25_000);
+      await this.reloadFlowTabAndWait(tabId, 15_000);
       const inspectResp = await this.sendFlowTabCommand<{
         ok: boolean;
         event?: Extract<FlowExtensionEvent, { type: 'flow.inspect_result' }>;
@@ -616,6 +673,17 @@ export class FlowBackgroundCoordinator {
         return false;
       }
       const msg = rawMsg as FlowContentEventMessage;
+      const isPassiveInspect =
+        msg.event.type === 'flow.inspect_result' && !msg.event.requestId;
+      const isFromManagedTab =
+        typeof sender.tab?.id === 'number' && sender.tab.id === this.managedFlowTabId;
+      const hasExistingHealthBanner =
+        (this.batchStatus.brokenAnchors?.length ?? 0) > 0 ||
+        (this.batchStatus.degradedAnchors?.length ?? 0) > 0;
+      if (isPassiveInspect && !isFromManagedTab && !hasExistingHealthBanner) {
+        sendResponse({ ok: true, ignored: true });
+        return false;
+      }
       // Avoid double-reporting `flow.inspect_result` if `sendResponse` already carried it, unless requested
       void this.reportFlowEvent(msg.event).then(() => sendResponse({ ok: true }));
       return true;

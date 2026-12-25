@@ -10,6 +10,16 @@ export interface InspectFlowOptions {
   autoDisableAgentMode?: boolean;
 }
 
+export interface WaitForFlowPageReadyOptions extends InspectFlowOptions {
+  /** Max time (ms) to wait for Flow SPA hydration before reporting broken anchors (default: 8000). */
+  timeoutMs?: number;
+  /** Polling interval (ms) fallback alongside MutationObserver (default: 200). */
+  pollIntervalMs?: number;
+}
+
+const DEFAULT_FLOW_HYDRATION_TIMEOUT_MS = 8_000;
+const DEFAULT_FLOW_HYDRATION_POLL_MS = 200;
+
 const KNOWN_FLOW_MODEL_PATTERNS: ReadonlyArray<{ pattern: RegExp; canonical: string }> = [
   { pattern: /\bnano\s*banana\s*2\b/i, canonical: 'nano-banana-2' },
   { pattern: /\bnano\s*banana\s*pro\b/i, canonical: 'nano-banana-pro' },
@@ -252,13 +262,18 @@ export function detectFlowAuthenticated(doc: Document, locationHref: string): bo
   }
   // Check for explicit unauthenticated landing CTA buttons when composer is absent
   if (!promptHit) {
-    const buttons = Array.from(doc.querySelectorAll('a, button')).filter(
+    const buttons = Array.from(doc.querySelectorAll('a, button, [role="button"]')).filter(
       (el) => !isInsideGcbUi(el) && isElementVisible(el),
     );
     const hasSignInCta = buttons.some((el) => {
-      const text = (el.textContent ?? '').trim();
-      return /^(sign\s*in|log\s*in|sign\s*in\s*with\s*google|登录|使用\s*google\s*账号登录)$/i.test(
-        text,
+      const normalizedText = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+      const aria = (el.getAttribute('aria-label') ?? '').replace(/\s+/g, ' ').trim();
+      const combined = `${aria} ${normalizedText}`.trim();
+      if (!combined || combined.length > 64) return false;
+      return (
+        /(?:^|\s)(?:sign\s*in(?:\s+with\s+google|\s+to\s+(?:flow|continue|your\s+account))?|log\s*in(?:\s+with\s+google)?)(?:\s|$)/i.test(
+          combined,
+        ) || /(?:^|\s)(?:登录|立即登录|使用\s*google\s*账号登录)(?:\s|$)/i.test(combined)
       );
     });
     if (hasSignInCta) {
@@ -484,4 +499,108 @@ export function inspectFlowPage(
     brokenAnchors: authenticated ? domHealth.failedAnchors : [],
     sanitizedSummary: domHealth.sanitizedSummary,
   };
+}
+
+function isFlowInspectTerminal(snap: FlowInspectSnapshot): boolean {
+  return snap.captchaDetected || !snap.authenticated || snap.brokenAnchors.length === 0;
+}
+
+/**
+ * Waits briefly for Google Flow's Angular SPA to finish hydrating before returning a broken-anchor
+ * `FlowInspectSnapshot`. Returns immediately (0ms) whenever the page is already hydrated,
+ * unauthenticated, or showing an active CAPTCHA challenge.
+ */
+export async function waitForFlowPageReady(
+  doc: Document,
+  getLocationHref: string | (() => string),
+  opts?: WaitForFlowPageReadyOptions,
+): Promise<FlowInspectSnapshot> {
+  const resolveHref =
+    typeof getLocationHref === 'function' ? getLocationHref : () => getLocationHref;
+  const firstSnap = inspectFlowPage(doc, resolveHref(), opts);
+  if (isFlowInspectTerminal(firstSnap)) {
+    return firstSnap;
+  }
+
+  const timeoutMs = Math.max(0, opts?.timeoutMs ?? DEFAULT_FLOW_HYDRATION_TIMEOUT_MS);
+  if (timeoutMs === 0) {
+    return firstSnap;
+  }
+
+  const pollIntervalMs = Math.max(20, opts?.pollIntervalMs ?? DEFAULT_FLOW_HYDRATION_POLL_MS);
+
+  return new Promise<FlowInspectSnapshot>((resolve) => {
+    let settled = false;
+    let mutationTimer: ReturnType<typeof setTimeout> | null = null;
+    let observer: MutationObserver | null = null;
+
+    const cleanup = (): void => {
+      if (mutationTimer !== null) {
+        clearTimeout(mutationTimer);
+        mutationTimer = null;
+      }
+      clearInterval(pollTimer);
+      clearTimeout(deadlineTimer);
+      observer?.disconnect();
+      observer = null;
+    };
+
+    const finish = (snap: FlowInspectSnapshot): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(snap);
+    };
+
+    const checkOnce = (): void => {
+      if (settled) return;
+      const probe = inspectFlowPage(doc, resolveHref(), { autoDisableAgentMode: false });
+      if (isFlowInspectTerminal(probe)) {
+        const finalSnap =
+          opts?.autoDisableAgentMode === false
+            ? probe
+            : inspectFlowPage(doc, resolveHref(), opts);
+        finish(finalSnap);
+      }
+    };
+
+    const scheduleMutationCheck = (): void => {
+      if (settled || mutationTimer !== null) return;
+      mutationTimer = setTimeout(() => {
+        mutationTimer = null;
+        checkOnce();
+      }, Math.min(80, pollIntervalMs));
+    };
+
+    const pollTimer = setInterval(checkOnce, pollIntervalMs);
+    const deadlineTimer = setTimeout(() => {
+      finish(inspectFlowPage(doc, resolveHref(), opts));
+    }, timeoutMs);
+
+    const observeRoot = doc.documentElement ?? doc.body;
+    if (typeof MutationObserver === 'function' && observeRoot) {
+      try {
+        observer = new MutationObserver(() => {
+          scheduleMutationCheck();
+        });
+        observer.observe(observeRoot, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: [
+            'style',
+            'class',
+            'hidden',
+            'aria-hidden',
+            'disabled',
+            'aria-disabled',
+            'contenteditable',
+            'role',
+          ],
+        });
+      } catch {
+        observer = null;
+      }
+    }
+  });
 }

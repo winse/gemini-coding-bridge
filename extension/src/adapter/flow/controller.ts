@@ -11,7 +11,7 @@ import {
   runAllowingProgrammaticComposerWrite,
 } from '../../inpage/composer-send-lock';
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
-import { inspectFlowCaptcha, inspectFlowPage } from './inspector';
+import { inspectFlowCaptcha, waitForFlowPageReady } from './inspector';
 import { queryAllFlowAnchors, queryFlowAnchor } from './selectors';
 import {
   FlowAspectRatio,
@@ -39,6 +39,8 @@ export interface FlowControllerDeps {
   pollIntervalMs?: number;
   /** Max wait for Flow's Generate button to become enabled after prompt entry (default `2000` ms). */
   generateReadyTimeoutMs?: number;
+  /** Max wait for Flow SPA hydration before failing pre-flight selector gate (default `6000` ms). */
+  hydrationTimeoutMs?: number;
 }
 
 export type FlowPromptWriteMethod = 'textarea' | 'paste' | 'execCommand' | 'fallback-dom';
@@ -46,6 +48,7 @@ export type FlowPromptWriteMethod = 'textarea' | 'paste' | 'execCommand' | 'fall
 const DEFAULT_IMAGE_TIMEOUT_MS = 120_000;
 const DEFAULT_VIDEO_TIMEOUT_MS = 240_000;
 const DEFAULT_GENERATE_READY_TIMEOUT_MS = 2_000;
+const DEFAULT_PREFLIGHT_HYDRATION_TIMEOUT_MS = 6_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -759,8 +762,20 @@ export async function executeFlowShotInPage(
     deps?.onEvent?.(ev);
   };
 
-  // 1. Zero-credit pre-flight safety & selector gate
-  const preflight = inspectFlowPage(doc, locationHref, { autoDisableAgentMode: true });
+  // 1. Zero-credit pre-flight safety & selector gate (waits briefly if Flow SPA is still hydrating)
+  const initialDocHref = doc.location?.href;
+  const preflight = await waitForFlowPageReady(
+    doc,
+    () =>
+      doc.location?.href && doc.location.href !== initialDocHref
+        ? doc.location.href
+        : locationHref,
+    {
+      autoDisableAgentMode: true,
+      timeoutMs: deps?.hydrationTimeoutMs ?? DEFAULT_PREFLIGHT_HYDRATION_TIMEOUT_MS,
+      pollIntervalMs: deps?.pollIntervalMs,
+    },
+  );
   if (preflight.captchaDetected) {
     emit({
       type: 'flow.paused_needs_human',

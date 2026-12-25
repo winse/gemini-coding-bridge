@@ -6,6 +6,7 @@ export interface FlowBatchPillController {
   pauseFlowBatch?(): Promise<void>;
   resumeFlowBatch?(): Promise<void>;
   focusFlowTab?(): Promise<void>;
+  reInspectFlow?(): Promise<void>;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -116,6 +117,23 @@ export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
         });
         actions.appendChild(focusBtn);
       }
+      if (controller.reInspectFlow) {
+        const reInspectBtn = el('button', 'wb-btn wb-btn-sm', '重新检测') as HTMLButtonElement;
+        reInspectBtn.type = 'button';
+        reInspectBtn.dataset.testid = 'wb-flow-dom-health-reinspect';
+        reInspectBtn.addEventListener('click', () => {
+          dismissedHealthSig = null;
+          reInspectBtn.disabled = true;
+          reInspectBtn.textContent = '检测中…';
+          void Promise.resolve(controller.reInspectFlow?.()).finally(() => {
+            if (reInspectBtn.isConnected) {
+              reInspectBtn.disabled = false;
+              reInspectBtn.textContent = '重新检测';
+            }
+          });
+        });
+        actions.appendChild(reInspectBtn);
+      }
     } else {
       const detailParts: string[] = [];
       if (realBroken.length > 0) {
@@ -156,6 +174,32 @@ export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
             });
         });
         actions.appendChild(copyBtn);
+      }
+      if (controller.focusFlowTab) {
+        const focusBtn = el('button', 'wb-btn wb-btn-sm', '查看 Flow 窗口') as HTMLButtonElement;
+        focusBtn.type = 'button';
+        focusBtn.dataset.testid = 'wb-flow-dom-health-focus';
+        focusBtn.addEventListener('click', () => {
+          void controller.focusFlowTab?.();
+        });
+        actions.appendChild(focusBtn);
+      }
+      if (controller.reInspectFlow) {
+        const reInspectBtn = el('button', 'wb-btn wb-btn-sm', '重新检测') as HTMLButtonElement;
+        reInspectBtn.type = 'button';
+        reInspectBtn.dataset.testid = 'wb-flow-dom-health-reinspect';
+        reInspectBtn.addEventListener('click', () => {
+          dismissedHealthSig = null;
+          reInspectBtn.disabled = true;
+          reInspectBtn.textContent = '检测中…';
+          void Promise.resolve(controller.reInspectFlow?.()).finally(() => {
+            if (reInspectBtn.isConnected) {
+              reInspectBtn.disabled = false;
+              reInspectBtn.textContent = '重新检测';
+            }
+          });
+        });
+        actions.appendChild(reInspectBtn);
       }
     }
     banner.appendChild(textWrap);

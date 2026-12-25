@@ -26,6 +26,7 @@ import {
   probeFlowDomHealth,
   queryFlowAnchor,
   switchFlowGenerationMode,
+  waitForFlowPageReady,
   writeFlowPrompt,
   writeFlowPromptWithMethod,
 } from '../src/adapter/flow';
@@ -1814,5 +1815,291 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
         detail: expect.stringMatching(/writeMethod=.*btnFound=true.*disabled=true.*promptLen=/),
       }),
     );
+  });
+
+  it('SPA hydration wait, Material icon Sign-in detection, rich broken diagnostics, and Flow banner re-inspect', async () => {
+    const flowHomeUrl = 'https://flow.google.com/';
+
+    // 1. Cold-start empty Angular shell -> waits for async hydration and resolves healthy without false brokenAnchors
+    document.body.innerHTML = `<app-root><div role="progressbar"></div></app-root>`;
+    setTimeout(() => {
+      document.body.innerHTML = `
+        <main>
+          <div role="textbox" contenteditable="true" aria-label="Create an ad, short film, moodboard" class="ProseMirror"></div>
+          <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+        </main>
+      `;
+    }, 60);
+
+    const hydratedSnap = await waitForFlowPageReady(document, () => flowHomeUrl, {
+      autoDisableAgentMode: true,
+      timeoutMs: 1_500,
+      pollIntervalMs: 30,
+    });
+    expect(hydratedSnap.authenticated).toBe(true);
+    expect(hydratedSnap.activeRoute).toBe('/');
+    expect(hydratedSnap.brokenAnchors).toEqual([]);
+    expect(hydratedSnap.degradedAnchors).toEqual([]);
+
+    // 2. Opacity 0 -> 1 fade-in transition also resolves healthy once visible
+    document.body.innerHTML = `
+      <main id="fade-root" style="opacity: 0;">
+        <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+      </main>
+    `;
+    setTimeout(() => {
+      const fadeRoot = document.getElementById('fade-root');
+      if (fadeRoot) fadeRoot.style.opacity = '1';
+    }, 50);
+    const fadedSnap = await waitForFlowPageReady(document, () => flowHomeUrl, {
+      autoDisableAgentMode: false,
+      timeoutMs: 1_500,
+      pollIntervalMs: 25,
+    });
+    expect(fadedSnap.brokenAnchors).toEqual([]);
+
+    // 3. Angular Material icon-prefixed Sign-in CTA on `/` is detected as unauthenticated (zero false brokenAnchors!)
+    document.body.innerHTML = `
+      <header>
+        <button type="button" class="mat-mdc-button"><span>login</span> Sign in with Google</button>
+      </header>
+    `;
+    const startedUnauth = Date.now();
+    const unauthSnap = await waitForFlowPageReady(document, () => flowHomeUrl, {
+      autoDisableAgentMode: true,
+      timeoutMs: 1_500,
+      pollIntervalMs: 25,
+    });
+    expect(Date.now() - startedUnauth).toBeLessThan(400);
+    expect(unauthSnap.authenticated).toBe(false);
+    expect(unauthSnap.brokenAnchors).toEqual([]);
+
+    // 4. Permanently empty/broken page includes Document state + sanitized fallback skeleton (zero user text!)
+    document.body.innerHTML = `
+      <div role="dialog" aria-label="Welcome dialog">
+        <button type="button" class="welcome-cta">Secret user draft must not leak</button>
+      </div>
+    `;
+    const brokenSnap = await waitForFlowPageReady(document, () => flowHomeUrl, {
+      autoDisableAgentMode: false,
+      timeoutMs: 80,
+      pollIntervalMs: 25,
+    });
+    expect(brokenSnap.authenticated).toBe(true);
+    expect(brokenSnap.brokenAnchors).toEqual(['promptInput', 'generateButton']);
+    expect(brokenSnap.sanitizedSummary).toContain('- Document state:');
+    expect(brokenSnap.sanitizedSummary).toContain('hasDialog=yes');
+    expect(brokenSnap.sanitizedSummary).toContain('#### Sanitized Interactive DOM Skeleton');
+    expect(brokenSnap.sanitizedSummary).toContain('<button type="button" class="welcome-cta">');
+    expect(brokenSnap.sanitizedSummary).not.toContain('Secret user draft');
+
+    // Empty body explicitly reports hydrating/hidden hint
+    document.body.innerHTML = '';
+    const emptyReport = probeFlowDomHealth(document, flowHomeUrl);
+    expect(emptyReport.status).toBe('broken');
+    expect(emptyReport.sanitizedSummary).toContain('bodyChildren=0');
+    expect(emptyReport.sanitizedSummary).toContain('page may still be hydrating or hidden');
+
+    // 5. executeFlowShotInPage pre-flight hydration wait succeeds when composer mounts right after reload
+    document.body.innerHTML = `<app-root></app-root>`;
+    setTimeout(() => {
+      document.body.innerHTML = `
+        <main>
+          <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+          <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+        </main>
+      `;
+    }, 50);
+    const hydratedDry = await executeFlowShotInPage(
+      document,
+      flowHomeUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-hydrate-dry',
+        projectId: 'yong-e-hydrate',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'White goose on emerald pond',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        targetRelPaths: ['yong-e-hydrate/01_candidates/01_v1.png'],
+      },
+      { hydrationTimeoutMs: 1_500, pollIntervalMs: 25 },
+    );
+    expect(hydratedDry.status).toBe('dry_run_ok');
+
+    // 6. FlowBackgroundCoordinator: un-minimizes reused Flow window, clears stale banner on tab close,
+    //    recognizes mid-redirect `pendingUrl` login, and supports manual `inspectManagedFlowTab()`
+    const reportedEvents: FlowExtensionEvent[] = [];
+    const batchUpdates: Array<Record<string, unknown>> = [];
+    const mockHost = {
+      reportFlowEvent: vi.fn(async (ev: FlowExtensionEvent) => {
+        reportedEvents.push(ev);
+        return { ok: true };
+      }),
+    } as unknown as ToolClient;
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    const winUpdateSpy = vi.fn(async () => ({}));
+    const removedListeners: Array<(tabId: number) => void> = [];
+    const sendMessageSpy = vi.fn(async () => ({
+      ok: true,
+      event: {
+        type: 'flow.inspect_result' as const,
+        requestId: '',
+        authenticated: true,
+        activeRoute: '/',
+        agentModeDisabled: true,
+        captchaDetected: false,
+        availableModels: [],
+        degradedAnchors: [],
+        brokenAnchors: [],
+        sanitizedSummary: 'healthy',
+      },
+    }));
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async (id: number) => ({
+          id,
+          url: 'https://flow.google.com/',
+          status: 'complete',
+          windowId: 9,
+        })),
+        query: vi.fn(async () => [
+          { id: 88, url: 'https://flow.google.com/', status: 'complete', windowId: 9 },
+        ]),
+        update: vi.fn(async () => ({})),
+        sendMessage: sendMessageSpy,
+        onRemoved: {
+          addListener: vi.fn((fn: (tabId: number) => void) => {
+            removedListeners.push(fn);
+          }),
+        },
+      },
+      windows: {
+        get: vi.fn(async () => ({ id: 9, state: 'minimized' })),
+        update: winUpdateSpy,
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({
+        host: mockHost,
+        onBatchStatusChanged: (st) => batchUpdates.push(st as unknown as Record<string, unknown>),
+      });
+      coord.start();
+
+      // Seed a broken banner state, then call `inspectManagedFlowTab()` -> un-minimizes & clears brokenAnchors
+      coord.handleRuntimeMessage(
+        {
+          channel: 'gcb:flow-event',
+          event: {
+            type: 'flow.inspect_result',
+            requestId: 'req-seed-broken',
+            authenticated: true,
+            activeRoute: '/',
+            agentModeDisabled: true,
+            availableModels: [],
+            degradedAnchors: [],
+            brokenAnchors: ['promptInput', 'generateButton'],
+          },
+        },
+        { id: 'test-ext-id', tab: { id: 88, url: 'https://flow.google.com/' } } as chrome.runtime.MessageSender,
+        vi.fn(),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(coord.getBatchStatusSnapshot().brokenAnchors).toEqual([
+        'promptInput',
+        'generateButton',
+      ]);
+
+      await coord.inspectManagedFlowTab();
+      expect(winUpdateSpy).toHaveBeenCalledWith(9, { state: 'normal' });
+      expect(coord.getBatchStatusSnapshot().brokenAnchors).toEqual([]);
+
+      // Closing managed tab clears any broken banner state
+      coord.handleRuntimeMessage(
+        {
+          channel: 'gcb:flow-event',
+          event: {
+            type: 'flow.inspect_result',
+            requestId: 'req-seed-broken-2',
+            authenticated: true,
+            activeRoute: '/',
+            agentModeDisabled: true,
+            availableModels: [],
+            degradedAnchors: [],
+            brokenAnchors: ['promptInput'],
+          },
+        },
+        { id: 'test-ext-id', tab: { id: 88, url: 'https://flow.google.com/' } } as chrome.runtime.MessageSender,
+        vi.fn(),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect(coord.getBatchStatusSnapshot().brokenAnchors).toEqual(['promptInput']);
+      expect(removedListeners.length).toBeGreaterThan(0);
+      removedListeners.forEach((fn) => fn(88));
+      expect(coord.getBatchStatusSnapshot().brokenAnchors).toEqual([]);
+      expect(batchUpdates.length).toBeGreaterThan(0);
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+
+    // 7. Workbench Flow DOM health banner exposes both `查看 Flow 窗口` and `重新检测` actions
+    const root = document.createElement('div');
+    const centerPane = document.createElement('div');
+    centerPane.className = 'wb-center-pane';
+    root.appendChild(centerPane);
+    document.body.appendChild(root);
+
+    const focusSpy = vi.fn(async () => undefined);
+    const reInspectSpy = vi.fn(async () => undefined);
+    const wrapped = enhanceWorkbenchWithFlowBatchPill(
+      root,
+      { focusFlowTab: focusSpy, reInspectFlow: reInspectSpy },
+      { updateState: vi.fn() },
+    );
+    wrapped.updateState({
+      flowBatchStatus: {
+        active: false,
+        state: 'idle',
+        completedShots: 0,
+        totalShots: 0,
+        brokenAnchors: ['promptInput', 'generateButton'],
+        degradedAnchors: [],
+        sanitizedDomSummary: '### GCB DOM Selector Health Diagnostic (Sanitized)',
+        updatedAtMs: Date.now(),
+      },
+    } as unknown as BridgeDashboardState);
+
+    const focusBtn = root.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-flow-dom-health-focus"]',
+    )!;
+    const reInspectBtn = root.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-flow-dom-health-reinspect"]',
+    )!;
+    expect(focusBtn).not.toBeNull();
+    expect(reInspectBtn).not.toBeNull();
+    focusBtn.click();
+    reInspectBtn.click();
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(reInspectSpy).toHaveBeenCalledTimes(1);
+
+    // 8. Contract check: `flow.content.ts` awaits hydration (`waitForFlowPageReady`) and storageReady
+    const flowContentSrc = fs.readFileSync(
+      path.join(EXT_ROOT, 'entrypoints', 'flow.content.ts'),
+      'utf8',
+    );
+    expect(flowContentSrc).toContain('waitForFlowPageReady');
+    expect(flowContentSrc).toContain('storageReady');
+    expect(flowContentSrc).toContain('armRecoveryObserver');
   });
 });
