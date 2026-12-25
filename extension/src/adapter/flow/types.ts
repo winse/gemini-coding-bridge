@@ -167,6 +167,9 @@ export interface FlowBatchStatusSnapshot {
   managedTabId?: number | null;
   pauseReason?: FlowPauseReason | null;
   pauseDetail?: string | null;
+  degradedAnchors?: string[];
+  brokenAnchors?: string[];
+  sanitizedDomSummary?: string | null;
   updatedAtMs: number;
 }
 

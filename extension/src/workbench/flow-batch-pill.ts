@@ -33,8 +33,9 @@ function formatFlowStageLabel(stage: FlowBatchStatusSnapshot['stage']): string {
 }
 
 /**
- * Mounts a lightweight, non-intrusive Flow batch progress capsule in the Workbench top bar.
- * Strictly zero `innerHTML` (`document.createElement` only); hides automatically when idle.
+ * Mounts a lightweight, non-intrusive Flow batch progress capsule in the Workbench top bar
+ * and surfaces a Flow DOM selector degradation/broken warning banner when Flow anchors degrade.
+ * Strictly zero `innerHTML` (`document.createElement` only); hides automatically when idle/healthy.
  */
 export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
   root: HTMLElement,
@@ -42,6 +43,7 @@ export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
   app: T,
 ): T {
   let pillEl: HTMLDivElement | null = null;
+  let dismissedHealthSig: string | null = null;
 
   function findTopbarRightSlot(): HTMLElement | null {
     return (
@@ -50,7 +52,76 @@ export function enhanceWorkbenchWithFlowBatchPill<T extends StateUpdatableApp>(
     );
   }
 
+  function renderFlowDomHealthBanner(status: FlowBatchStatusSnapshot | null | undefined): void {
+    const existing = root.querySelector<HTMLElement>('[data-testid="wb-flow-dom-health-banner"]');
+    const broken = status?.brokenAnchors ?? [];
+    const degraded = status?.degradedAnchors ?? [];
+    if (!status || (broken.length === 0 && degraded.length === 0)) {
+      existing?.remove();
+      return;
+    }
+
+    const sig = `flow:${broken.join(',')}:${degraded.join(',')}`;
+    if (dismissedHealthSig === sig) {
+      existing?.remove();
+      return;
+    }
+    if (existing && existing.dataset.sig === sig) {
+      return;
+    }
+    existing?.remove();
+
+    const isBroken = broken.length > 0;
+    const banner = el(
+      'div',
+      `wb-health-banner ${isBroken ? 'wb-health-banner-err' : 'wb-health-banner-warn'}`,
+    );
+    banner.dataset.testid = 'wb-flow-dom-health-banner';
+    banner.dataset.sig = sig;
+    banner.setAttribute('role', 'status');
+
+    const textWrap = el('div', 'wb-health-banner-text');
+    const detailParts: string[] = [];
+    if (broken.length > 0) {
+      detailParts.push(`失效锚点：${broken.join(', ')}`);
+    }
+    if (degraded.length > 0) {
+      detailParts.push(`已降级锚点：${degraded.join(', ')}`);
+    }
+    textWrap.append(
+      el(
+        'strong',
+        undefined,
+        isBroken
+          ? '⚠ Google Flow 页面 DOM 锚点失效 (flow) · 上游网页可能已改版'
+          : '⚠ Google Flow 选择器已触发降级匹配 (flow)',
+      ),
+      el(
+        'span',
+        'wb-muted',
+        `${detailParts.join(' · ')}（支持通过 ~/.gcb/selector-overrides.json 的 "flow" 键 30 秒本地热覆写）`,
+      ),
+    );
+    banner.appendChild(textWrap);
+
+    const actions = el('div', 'wb-health-banner-actions');
+    const dismissBtn = el('button', 'wb-btn wb-btn-sm', '忽略') as HTMLButtonElement;
+    dismissBtn.type = 'button';
+    dismissBtn.dataset.testid = 'wb-flow-dom-health-dismiss';
+    dismissBtn.addEventListener('click', () => {
+      dismissedHealthSig = sig;
+      banner.remove();
+    });
+    actions.appendChild(dismissBtn);
+    banner.appendChild(actions);
+
+    const centerPane = root.querySelector<HTMLElement>('.wb-center-pane') ?? root;
+    centerPane.insertBefore(banner, centerPane.firstChild);
+  }
+
   function renderFlowPill(status: FlowBatchStatusSnapshot | null | undefined): void {
+    renderFlowDomHealthBanner(status);
+
     if (!status || (!status.active && status.state === 'idle')) {
       pillEl?.remove();
       pillEl = null;

@@ -1,6 +1,6 @@
 # Adapter Troubleshooting & Contributing Guide（适配器 10 分钟排障与贡献指南）
 
-Web AI platforms (**Gemini Web**, **Google AI Studio**, and the local-dev **ChatGPT Web** adapter) ship frontend DOM updates frequently. This guide helps you diagnose and submit a clean fix for a broken selector in under 10 minutes.
+Web AI platforms (**Gemini Web**, **Google AI Studio**, and the local-dev **ChatGPT Web** / **Google Flow** adapters) ship frontend DOM updates frequently. This guide helps you diagnose and submit a clean fix for a broken selector in under 10 minutes.
 
 ---
 
@@ -13,11 +13,12 @@ extension/src/adapter/
 ├── gemini/      # gemini.google.com (selectors.ts, sender.ts, reader.ts, model-picker.ts, composer-*)
 ├── aistudio/    # aistudio.google.com
 ├── chatgpt/     # chatgpt.com (local dev flavors only; excluded from Release packages)
+├── flow/        # labs.google/fx/tools/flow (local google-flow / all-flow dev flavors only)
 ├── common/      # shared helpers (dom.ts, selector-health.ts 3-tier chain & health probe)
 └── registry.ts  # compile-time flavor registration
 ```
 
-> **Compile-time isolation rule (ADR-12)**: Never import ChatGPT-specific symbols inside `gemini/` or `aistudio/`, and vice versa. Keep `/*#__PURE__*/ createLiveSelectorTable(...)` annotations intact in `selectors.ts` — CI enforces that the `google` flavor bundle contains zero ChatGPT code or `chatgpt.com` strings.
+> **Compile-time isolation rule (ADR-12)**: Never import ChatGPT- or Flow-specific symbols inside `gemini/` or `aistudio/`, and vice versa. Keep `/*#__PURE__*/ createLiveSelectorTable(...)` annotations intact in `selectors.ts` — CI enforces that the `google` flavor bundle contains zero ChatGPT/Flow code or `chatgpt.com`/`labs.google` strings.
 
 ---
 
@@ -38,7 +39,7 @@ Need an immediate workaround while waiting for a new release? `gcb-host` automat
 }
 ```
 
-* Supported platform keys: `gemini`, `aistudio`, `chatgpt`.
+* Supported platform keys: `gemini`, `aistudio`, `chatgpt`, `flow`.
 * Each anchor accepts either a string/array (prepended to `primary`) or `{ primary?, fallback?, semantic?, mode?: "prepend" | "replace" }`.
 * When the Workbench DOM Health Probe detects degraded or broken anchors, a top banner shows the exact failed anchor names along with **Copy sanitized DOM diagnostic summary** (strips all private text/emails/IDs automatically) and **Reload overrides** buttons.
 
@@ -46,7 +47,7 @@ Need an immediate workaround while waiting for a new release? `gcb-host` automat
 
 ## 2. How to Locate a Broken Selector (5 Minutes)
 
-1. Open the affected platform (`gemini.google.com`, `aistudio.google.com`, or `chatgpt.com`) in Chrome with the unpacked extension loaded.
+1. Open the affected platform (`gemini.google.com`, `aistudio.google.com`, `chatgpt.com`, or `labs.google/fx/tools/flow`) in Chrome with the unpacked extension loaded.
 2. Open DevTools (`F12`) and identify which anchor failed:
    * **Composer input** (`contenteditable` / `textarea` / ProseMirror node)
    * **Send / Stop button** (`button[aria-label=...]`, `data-testid=...`)

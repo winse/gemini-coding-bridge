@@ -16,6 +16,7 @@ import {
   FlowNetHookEvent,
   FlowNetPostMessageEnvelope,
 } from '../src/adapter/flow/types';
+import { setBackgroundKeepAliveFlag } from '../src/inpage/background-keepalive';
 import {
   COMPILE_ENABLE_FLOW,
   FLOW_MATCH_PATTERNS,
@@ -174,6 +175,7 @@ export default defineContentScript({
 
       const cmd = msg.command;
       if (cmd.type === 'flow.inspect') {
+        setBackgroundKeepAliveFlag(document, true);
         const snap = inspectFlowPage(document, window.location.href, {
           autoDisableAgentMode: cmd.autoDisableAgentMode,
         });
@@ -208,6 +210,7 @@ export default defineContentScript({
       }
 
       if (cmd.type === 'flow.exec_shot') {
+        setBackgroundKeepAliveFlag(document, true);
         badge.update(
           `GCB Flow 渲染镜头 #${cmd.shotId}${cmd.dryRun ? ' (DryRun)' : ''}`,
           'running',

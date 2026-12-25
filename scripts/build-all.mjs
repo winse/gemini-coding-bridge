@@ -21,7 +21,7 @@ Usage:
 
 Options:
   --check            Verify source versions, built extension manifest, and built/installed host binaries match (no build)
-  --flavor <name>    Extension build flavor: google (default) | chatgpt | all
+  --flavor <name>    Extension build flavor: google (default) | google-flow | chatgpt | all | all-flow
   --host-only        Skip extension build; only build & sync Rust host binaries and verify
   --ext-only         Skip Rust host build; only build extension and verify manifest
   --no-sync-local    Do not copy built host binaries to %LOCALAPPDATA%\\GeminiCodingBridge on Windows
