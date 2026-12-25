@@ -18,6 +18,7 @@ import {
 import { McpHubSnapshot, McpImportCandidate } from './mcp/catalog';
 import type { FileLockDecisionAction } from './agent/file-lock';
 import type { GeminiComposerToolsSnapshot } from './adapter/gemini/composer-tools';
+import type { FlowBatchStatusSnapshot } from './adapter/flow/types';
 import {
   DockAgentConfigSnapshot,
   HostHelloInfo,
@@ -332,6 +333,8 @@ export interface BridgeDashboardState {
   recentSessions?: SessionThreadSummary[];
   /** Compact metadata snapshot of conversations visible in the native Gemini / AI Studio sidebar. */
   sidebarConversations?: NativeSidebarConversation[];
+  /** Google Flow batch status snapshot (populated only in Flow-enabled developer flavors). */
+  flowBatchStatus?: FlowBatchStatusSnapshot | null;
 }
 
 export type SidePanelActionPayload =
@@ -583,7 +586,10 @@ export type SidePanelActionPayload =
       relativePath: string;
     }
   | { channel: 'gcb:ui-action'; action: 'exportLogs' }
-  | { channel: 'gcb:ui-action'; action: 'clearLogs' };
+  | { channel: 'gcb:ui-action'; action: 'clearLogs' }
+  | { channel: 'gcb:ui-action'; action: 'pauseFlowBatch'; projectId?: string }
+  | { channel: 'gcb:ui-action'; action: 'resumeFlowBatch'; projectId?: string }
+  | { channel: 'gcb:ui-action'; action: 'focusFlowTab' };
 
 export type SidePanelActionMessage = SidePanelActionPayload & {
   /** Optional explicit model tab target used by standalone Workbench, Side Panel, and Activity pages. */

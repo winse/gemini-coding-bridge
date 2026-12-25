@@ -42,6 +42,7 @@
 | V12 | [V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md](./plans/V12_ADOPTION_RESILIENCE_AND_DISTRIBUTION_PLAN.md) | 冷启动零摩擦安装、双语定位与 `gcb-dock` 配方、风控护栏与 DOM 抗改版韧性 |
 | 专项 | [GLOBAL_AGENT_LESSONS_PLAN.md](./plans/GLOBAL_AGENT_LESSONS_PLAN.md) | 跨项目全局经验库（`~/.gcb/lessons/`）与两振失败熔断机制 |
 | 专项 | [WORKBENCH_LONG_SCREENSHOT_SHARE_PLAN.md](./plans/WORKBENCH_LONG_SCREENSHOT_SHARE_PLAN.md) | 工作台对话长屏截图采集（滚动增选 / 剪贴板）与 ImageSplice 跨应用联动 |
+| 专项 | [GOOGLE_FLOW_ADAPTER_AND_MEDIA_PIPELINE_PLAN.md](./plans/GOOGLE_FLOW_ADAPTER_AND_MEDIA_PIPELINE_PLAN.md) | Google Flow 音视频制片适配器、Google Drive 资产总线与宋词启蒙后制流水线 |
 
 ## 历史归档与资产
 

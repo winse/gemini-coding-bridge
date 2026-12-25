@@ -81,6 +81,9 @@ impl HostServer {
                 .await
                 .map_err(|e| HostError::unknown_outcome(format!("lesson_record panicked: {e}")))?;
             }
+            "flow_inspect" => {
+                return self.inner.flow.execute_flow_inspect(args).await;
+            }
             _ => {}
         }
 
@@ -183,6 +186,18 @@ impl HostServer {
         args: &Value,
     ) -> HostResult<Value> {
         match tool_name {
+            "flow_init_project" => {
+                return self.inner.flow.execute_flow_init_project(&root, args);
+            }
+            "flow_batch_run" => {
+                return self.inner.flow.execute_flow_batch_run(&root, args).await;
+            }
+            "flow_get_status" => {
+                return self.inner.flow.execute_flow_get_status(&root, args);
+            }
+            "flow_assemble_video" => {
+                return self.inner.flow.execute_flow_assemble_video(&root, args).await;
+            }
             "project_info" | "list_files" | "search" | "read_files" => {
                 let tool_owned = tool_name.to_string();
                 let args_owned = args.clone();

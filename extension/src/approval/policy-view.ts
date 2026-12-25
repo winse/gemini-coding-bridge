@@ -1,4 +1,5 @@
 import { ToolPreviewInfo } from '../native/client';
+import { COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import { ApprovalPolicy } from '../storage/preferences';
 
 export type { ApprovalPolicy };
@@ -106,12 +107,22 @@ export function getApprovalPolicyMeta(policy: ApprovalPolicy | undefined): Appro
 
 export function buildApprovalCardModel(preview: ToolPreviewInfo): ApprovalCardModel {
   const isCommand = preview.tool === 'run_command' || preview.tool === 'start_job';
+  const isFlowTool =
+    COMPILE_INCLUDE_FLOW_CODE &&
+    typeof preview.tool === 'string' &&
+    preview.tool.startsWith('flow_');
   const headline = `待批准：${preview.summary}`;
   const subline = isCommand
     ? `工作目录：${preview.cwd === '.' || !preview.cwd ? '项目根目录' : preview.cwd}`
-    : `变更文件：${(preview.files ?? []).map((f) => String(f.path ?? '')).join(', ') || '1 个文件'}`;
+    : isFlowTool
+      ? `媒体流水线工具：${preview.tool}`
+      : `变更文件：${(preview.files ?? []).map((f) => String(f.path ?? '')).join(', ') || '1 个文件'}`;
 
-  const expandableDetailTitle = isCommand ? '查看命令与风险' : '查看 Diff 预览';
+  const expandableDetailTitle = isCommand
+    ? '查看命令与风险'
+    : isFlowTool
+      ? '查看流水线操作与风险'
+      : '查看 Diff 预览';
   const expandableDetailBody = isCommand
     ? [
         `命令: ${preview.command ?? preview.summary}`,
@@ -121,7 +132,14 @@ export function buildApprovalCardModel(preview: ToolPreviewInfo): ApprovalCardMo
           : '超时上限: 不限时（运行至结束或手动终止）',
         ...(preview.risks.length > 0 ? [`风险提示:\n- ${preview.risks.join('\n- ')}`] : ['风险提示: 常规命令（仍以当前系统用户权限运行）']),
       ].join('\n')
-    : preview.diff ?? '(无 Diff 内容)';
+    : isFlowTool
+      ? [
+          `操作: ${preview.summary}`,
+          ...(preview.risks.length > 0
+            ? [`风险提示:\n- ${preview.risks.join('\n- ')}`]
+            : ['风险提示: 本地/受控浏览器媒体制片操作']),
+        ].join('\n')
+      : preview.diff ?? '(无 Diff 内容)';
 
   return {
     operationId: preview.operationId,

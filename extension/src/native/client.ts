@@ -1,5 +1,7 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
+import { COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
+import type { FlowExtensionEvent } from '../adapter/flow/types';
 import type { TaskCheckpoint } from '../storage/indexeddb';
 import { HostCommandEnvelope, NativeRpcError, NativeTransport } from './transport';
 
@@ -509,6 +511,9 @@ export interface ToolClient {
     pool?: Array<Record<string, unknown>>;
   }): Promise<void>;
   getSelectorOverrides?(): Promise<SelectorOverridesSnapshot>;
+  reportFlowEvent?(event: FlowExtensionEvent): Promise<Record<string, unknown>>;
+  pauseFlowBatch?(params?: { projectId?: string; reason?: string }): Promise<Record<string, unknown>>;
+  resumeFlowBatch?(params?: { projectId?: string }): Promise<Record<string, unknown>>;
 }
 
 export class NativeHostClient implements ToolClient {
@@ -984,11 +989,19 @@ export class NativeHostClient implements ToolClient {
     approvalId?: string;
   }): Promise<Record<string, unknown>> {
     const isReadOnlyTool = READ_ONLY_TOOLS.has(params.name);
+    // Long-running Flow media generation & FFmpeg post-production pipelines can legitimately run
+    // for many minutes (Veo 3.1 video clips + batch cooldowns); never abort them at 65s.
+    const timeoutMs =
+      COMPILE_INCLUDE_FLOW_CODE && params.name === 'flow_batch_run'
+        ? 1_800_000
+        : COMPILE_INCLUDE_FLOW_CODE && params.name === 'flow_assemble_video'
+          ? 600_000
+          : 65_000;
     return this.requestSessionScoped(
       params.sessionId,
       'tool.call',
       params,
-      65_000,
+      timeoutMs,
       isReadOnlyTool,
     );
   }
@@ -1204,6 +1217,18 @@ export class NativeHostClient implements ToolClient {
 
   async clearLogs(): Promise<Record<string, unknown>> {
     return this.transport.request('logs.clear', {}, 10_000);
+  }
+
+  async reportFlowEvent(event: FlowExtensionEvent): Promise<Record<string, unknown>> {
+    return this.transport.request('flow.event', { event }, 15_000);
+  }
+
+  async pauseFlowBatch(params?: { projectId?: string; reason?: string }): Promise<Record<string, unknown>> {
+    return this.transport.request('flow.pause', params ?? {}, 15_000);
+  }
+
+  async resumeFlowBatch(params?: { projectId?: string }): Promise<Record<string, unknown>> {
+    return this.transport.request('flow.resume', params ?? {}, 30_000);
   }
 }
 

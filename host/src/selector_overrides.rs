@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_OVERRIDE_FILE_BYTES: usize = 256 * 1024;
-const ALLOWED_PLATFORMS: &[&str] = &["gemini", "aistudio", "chatgpt"];
+const ALLOWED_PLATFORMS: &[&str] = &["gemini", "aistudio", "chatgpt", "flow"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -270,6 +270,9 @@ mod tests {
                   "mode": "replace"
                 }
               },
+              "flow": {
+                "promptInput": ["textarea[data-flow-hotpatch='1']"]
+              },
               "unknown_platform": {
                 "composerInputs": ["ignored"]
               }
@@ -286,5 +289,10 @@ mod tests {
         );
         assert_eq!(ok.overrides["gemini"]["composerInputs"]["mode"], "prepend");
         assert_eq!(ok.overrides["gemini"]["sendButtons"]["mode"], "replace");
+        assert_eq!(
+            ok.overrides["flow"]["promptInput"]["primary"],
+            json!(["textarea[data-flow-hotpatch='1']"])
+        );
+        assert_eq!(ok.overrides["flow"]["promptInput"]["mode"], "prepend");
     }
 }

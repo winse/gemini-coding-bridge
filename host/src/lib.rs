@@ -1,6 +1,7 @@
 pub mod dock;
 pub mod error;
 pub mod filesystem;
+pub mod flow;
 pub mod history;
 pub mod jobs;
 pub mod journal;
