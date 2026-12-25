@@ -572,7 +572,10 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       expect(capturedInput).toBe('https://labs.google/fx/api/batchexecute');
       expect(capturedInit?.headers).toEqual(originalHeaders);
       expect(capturedInit?.body).toBe('f.req=123');
-      expect(receivedEnvelopes).toEqual([{ nonce: validNonce, kind: 'rate_limited' }]);
+      expect(receivedEnvelopes).toEqual([
+        { nonce: validNonce, kind: 'rpc_request_started' },
+        { nonce: validNonce, kind: 'rate_limited' },
+      ]);
     } finally {
       uninstall();
       window.removeEventListener('message', onMsg);
@@ -1350,8 +1353,12 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       window.dispatchEvent(new CustomEvent(FLOW_NET_HANDSHAKE_EVENT, { detail: { nonce } }));
       await window.fetch('https://flow.google.com/api/generate', { method: 'POST' });
       await new Promise((r) => setTimeout(r, 30));
-      expect(receivedNetEvents).toHaveLength(1);
+      expect(receivedNetEvents).toHaveLength(2);
       expect(receivedNetEvents[0]).toMatchObject({
+        kind: 'rpc_request_started',
+        endpoint: 'https://flow.google.com/api/generate',
+      });
+      expect(receivedNetEvents[1]).toMatchObject({
         kind: 'generation_completed',
         inProjectAssetIds: ['flow_com_card_1'],
         mediaUrls: ['https://lh4.googleusercontent.com/flow-com-preview'],
@@ -2101,5 +2108,309 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(flowContentSrc).toContain('waitForFlowPageReady');
     expect(flowContentSrc).toContain('storageReady');
     expect(flowContentSrc).toContain('armRecoveryObserver');
+  });
+
+  it('Submit confirmation, primary-button scoping, dryRun reuse, fallback strategies, and fast-fail diagnostics', async () => {
+    const flowHomeUrl = 'https://flow.google.com/';
+
+    // 1. Read-only net hook emits query-stripped `rpc_request_started` for Flow POSTs,
+    //    while ignoring GET requests and telemetry/reCAPTCHA endpoints.
+    const origFetch = window.fetch;
+    const hookPayloads: Array<{ kind: string; endpoint: string }> = [];
+    const onHookMsg = (evt: MessageEvent) => {
+      if (evt.data?.source === FLOW_NET_MESSAGE_SOURCE) {
+        hookPayloads.push({
+          kind: evt.data.payload.kind,
+          endpoint: evt.data.payload.endpoint,
+        });
+      }
+    };
+    window.addEventListener('message', onHookMsg);
+    window.fetch = vi.fn(async () => new Response('{}', { status: 200 })) as typeof window.fetch;
+    const detachHook = installFlowReadOnlyNetworkHook(window);
+    try {
+      const nonce = 'fedcba9876543210fedcba9876543210';
+      window.dispatchEvent(new CustomEvent(FLOW_NET_HANDSHAKE_EVENT, { detail: { nonce } }));
+      await window.fetch('https://flow.google.com/api/projects?token=secret123', { method: 'GET' });
+      await window.fetch('https://flow.google.com/recaptcha/enterprise/reload', { method: 'POST' });
+      await window.fetch('https://flow.google.com/api/generate?key=secret999', { method: 'POST' });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(hookPayloads).toEqual([
+        { kind: 'rpc_request_started', endpoint: 'https://flow.google.com/api/generate' },
+      ]);
+    } finally {
+      detachHook();
+      window.removeEventListener('message', onHookMsg);
+      window.fetch = origFetch;
+    }
+
+    // 2. Primary button scoping & `.mat-mdc-button-disabled` guard:
+    //    While `button.generate-icon-button` is disabled via Angular Material class, controller MUST
+    //    wait for it and NEVER click unrelated enabled `Send feedback` or outside submit buttons.
+    document.body.innerHTML = `
+      <main>
+        <button type="button" aria-label="Send feedback" id="unrelated-feedback">Send feedback</button>
+        <form id="other-form"><button type="submit" id="unrelated-submit">Other</button></form>
+        <form id="composer-form">
+          <div role="textbox" contenteditable="true" class="ProseMirror"><p><br class="ProseMirror-trailingBreak"></p></div>
+          <button type="submit" aria-label="Start generation" class="mdc-icon-button mat-mdc-icon-button mat-mdc-button-disabled generate-icon-button">
+            <span class="mat-mdc-button-touch-target"></span>
+          </button>
+        </form>
+      </main>
+    `;
+    const unrelatedFeedbackClicks = vi.fn();
+    const unrelatedSubmitClicks = vi.fn();
+    const genClicks = vi.fn();
+    document.getElementById('unrelated-feedback')!.addEventListener('click', unrelatedFeedbackClicks);
+    document.getElementById('unrelated-submit')!.addEventListener('click', unrelatedSubmitClicks);
+    const pm = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    let pasteCount = 0;
+    pm.addEventListener('paste', (e) => {
+      pasteCount += 1;
+      const text = (e as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      e.preventDefault();
+      pm.innerHTML = '';
+      const p = document.createElement('p');
+      p.textContent = text;
+      pm.appendChild(p);
+      setTimeout(() => {
+        genBtn.classList.remove('mat-mdc-button-disabled');
+      }, 40);
+    });
+    genBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      genClicks();
+      // Confirm submission via prompt clearing & card mounting
+      pm.innerHTML = '<p><br></p>';
+      const card = document.createElement('article');
+      card.setAttribute('data-flow-asset-id', 'scoped_gen_card_01');
+      const img = document.createElement('img');
+      img.setAttribute('src', 'https://lh3.googleusercontent.com/scoped_01.png');
+      const dl = document.createElement('button');
+      dl.setAttribute('data-flow-anchor', 'download-button');
+      card.appendChild(img);
+      card.appendChild(dl);
+      document.querySelector('main')!.appendChild(card);
+    });
+
+    const promptText = 'Snow-white goose on celadon-green pond, ink-wash style.';
+    // First run: dryRun populates ProseMirror and waits for `.mat-mdc-button-disabled` to clear
+    const dryOut = await executeFlowShotInPage(
+      document,
+      flowHomeUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-scoped-dry',
+        projectId: 'yong-e',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: promptText,
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        targetRelPaths: ['yong-e/01_candidates/01_v1.png'],
+      },
+      { pollIntervalMs: 15, generateReadyTimeoutMs: 500 },
+    );
+    expect(dryOut.status).toBe('dry_run_ok');
+    expect(unrelatedFeedbackClicks).not.toHaveBeenCalled();
+    expect(unrelatedSubmitClicks).not.toHaveBeenCalled();
+    expect(genClicks).not.toHaveBeenCalled();
+    expect(pasteCount).toBe(1);
+
+    // Second run (real): exact same prompt is already populated & button enabled -> reuses without re-paste race & clicks ONCE
+    const liveOut = await executeFlowShotInPage(
+      document,
+      flowHomeUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-scoped-live',
+        projectId: 'yong-e',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: promptText,
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        targetRelPaths: ['yong-e/01_candidates/01_v1.png'],
+      },
+      { pollIntervalMs: 15, submitConfirmTimeoutMs: 80 },
+    );
+    expect(liveOut.status).toBe('submitted_and_triggered');
+    expect(liveOut.discoveredAssetIds).toEqual(['scoped_gen_card_01']);
+    expect(pasteCount).toBe(1);
+    expect(genClicks).toHaveBeenCalledTimes(1);
+    expect(unrelatedFeedbackClicks).not.toHaveBeenCalled();
+    expect(unrelatedSubmitClicks).not.toHaveBeenCalled();
+
+    // 3. Enter keydown fallback confirms submission when button click is ignored
+    document.body.innerHTML = `
+      <main>
+        <div role="textbox" contenteditable="true" class="ProseMirror"><p>Initial</p></div>
+        <button type="button" aria-label="Start generation" class="generate-icon-button">Go</button>
+      </main>
+    `;
+    const enterPm = document.querySelector<HTMLElement>('.ProseMirror')!;
+    let enterSubmitted = false;
+    enterPm.addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key === 'Enter') {
+        enterSubmitted = true;
+        enterPm.innerHTML = '<p><br></p>';
+        const card = document.createElement('article');
+        card.setAttribute('data-flow-asset-id', 'enter_fallback_card');
+        const img = document.createElement('img');
+        img.setAttribute('src', 'https://lh3.googleusercontent.com/enter_fallback.png');
+        card.appendChild(img);
+        document.querySelector('main')!.appendChild(card);
+      }
+    });
+    const enterRes = await executeFlowShotInPage(
+      document,
+      flowHomeUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-enter-fallback',
+        projectId: 'yong-e',
+        shotId: '02',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Goose curving its neck toward the sky',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        targetRelPaths: ['yong-e/01_candidates/02_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 60,
+        triggerDirectUrlDownload: vi.fn(async () => undefined),
+      },
+    );
+    expect(enterSubmitted).toBe(true);
+    expect(enterRes.status).toBe('submitted_and_triggered');
+    expect(enterRes.discoveredAssetIds).toEqual(['enter_fallback_card']);
+
+    // 4. `rpc_request_started` immediately confirms Attempt 1 with ZERO duplicate fallback clicks
+    document.body.innerHTML = `
+      <main>
+        <form id="rpc-form">
+          <div role="textbox" contenteditable="true" class="ProseMirror"><p>Ready</p></div>
+          <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+        </form>
+      </main>
+    `;
+    let rpcClicks = 0;
+    const rpcEvents: Array<{
+      kind: 'rpc_request_started' | 'generation_completed';
+      status: number;
+      endpoint: string;
+      mediaUrls?: string[];
+      inProjectAssetIds?: string[];
+      timestampMs: number;
+    }> = [];
+    document
+      .querySelector<HTMLButtonElement>('button.generate-icon-button')!
+      .addEventListener('click', (e) => {
+        e.preventDefault();
+        rpcClicks += 1;
+        rpcEvents.push({
+          kind: 'rpc_request_started',
+          status: 0,
+          endpoint: 'https://flow.google.com/api/generate',
+          timestampMs: Date.now(),
+        });
+        setTimeout(() => {
+          rpcEvents.push({
+            kind: 'generation_completed',
+            status: 200,
+            endpoint: 'https://flow.google.com/api/generate',
+            mediaUrls: ['https://storage.googleapis.com/aisandbox/rpc_confirmed.png'],
+            inProjectAssetIds: ['rpc_confirmed_id'],
+            timestampMs: Date.now(),
+          });
+        }, 30);
+      });
+    const directDlSpy = vi.fn(async () => undefined);
+    const rpcRes = await executeFlowShotInPage(
+      document,
+      flowHomeUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-rpc-started',
+        projectId: 'yong-e',
+        shotId: '03',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'White feathers floating on emerald water',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        targetRelPaths: ['yong-e/01_candidates/03_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 80,
+        drainNetEventsSince: (since) => rpcEvents.filter((ev) => ev.timestampMs >= since),
+        triggerDirectUrlDownload: directDlSpy,
+      },
+    );
+    expect(rpcRes.status).toBe('submitted_and_triggered');
+    expect(rpcClicks).toBe(1);
+    expect(directDlSpy).toHaveBeenCalledWith(
+      'https://storage.googleapis.com/aisandbox/rpc_confirmed.png',
+    );
+
+    // 5. Fast-fail diagnostics when page ignores ALL synthetic submissions (never hangs 150s!)
+    document.body.innerHTML = `
+      <main>
+        <form id="stuck-form">
+          <div role="textbox" contenteditable="true" class="ProseMirror"><p><br></p></div>
+          <button type="submit" aria-label="Start generation" class="mdc-icon-button mat-mdc-icon-button generate-icon-button">Go</button>
+        </form>
+      </main>
+    `;
+    document.getElementById('stuck-form')!.addEventListener('submit', (e) => e.preventDefault());
+    const stuckEvents: FlowExtensionEvent[] = [];
+    const stuckStarted = Date.now();
+    const stuckRes = await executeFlowShotInPage(
+      document,
+      flowHomeUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-stuck-submit',
+        projectId: 'yong-e',
+        shotId: '04',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Red webbed feet paddling in clear ripples',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        timeoutMs: 150_000,
+        targetRelPaths: ['yong-e/01_candidates/04_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 50,
+        onEvent: (ev) => stuckEvents.push(ev),
+      },
+    );
+    expect(Date.now() - stuckStarted).toBeLessThan(2_000);
+    expect(stuckRes.status).toBe('paused_needs_human');
+    expect(stuckEvents.some((e) => e.type === 'flow.shot_submitted')).toBe(false);
+    expect(stuckEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'flow.paused_needs_human',
+        reason: 'SELECTOR_BROKEN',
+        detail: expect.stringMatching(
+          /submit click was not accepted.*selector=button\.generate-icon-button.*inForm=true.*attempts=pointer-click,form-requestSubmit,enter-key,resync-click.*netEvents=0/,
+        ),
+      }),
+    );
   });
 });

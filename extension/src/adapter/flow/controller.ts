@@ -1,4 +1,4 @@
-import { isElementVisible, isInsideGcbUi } from '../common/dom';
+import { isButtonInteractable, isElementVisible, isInsideGcbUi } from '../common/dom';
 import { isImageUploadBusy } from '../common/image-uploader';
 import {
   isSamePayloadText,
@@ -6,13 +6,19 @@ import {
   populateComposer,
   readComposerInputText,
 } from '../common/payload';
+import { resolveEffectiveSelectorChain } from '../common/selector-health';
 import {
   acquireHostComposerSendLock,
   runAllowingProgrammaticComposerWrite,
 } from '../../inpage/composer-send-lock';
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { inspectFlowCaptcha, waitForFlowPageReady } from './inspector';
-import { queryAllFlowAnchors, queryFlowAnchor } from './selectors';
+import {
+  FLOW_PLATFORM_ID,
+  FLOW_TIERED_SELECTORS,
+  queryAllFlowAnchors,
+  queryFlowAnchor,
+} from './selectors';
 import {
   FlowAspectRatio,
   FlowExtensionEvent,
@@ -41,14 +47,22 @@ export interface FlowControllerDeps {
   generateReadyTimeoutMs?: number;
   /** Max wait for Flow SPA hydration before failing pre-flight selector gate (default `6000` ms). */
   hydrationTimeoutMs?: number;
+  /** Per-attempt wait for Flow to confirm a submission click/Enter before escalating fallback (default `1500` ms). */
+  submitConfirmTimeoutMs?: number;
 }
 
-export type FlowPromptWriteMethod = 'textarea' | 'paste' | 'execCommand' | 'fallback-dom';
+export type FlowPromptWriteMethod =
+  | 'existing'
+  | 'textarea'
+  | 'paste'
+  | 'execCommand'
+  | 'fallback-dom';
 
 const DEFAULT_IMAGE_TIMEOUT_MS = 120_000;
 const DEFAULT_VIDEO_TIMEOUT_MS = 240_000;
 const DEFAULT_GENERATE_READY_TIMEOUT_MS = 2_000;
 const DEFAULT_PREFLIGHT_HYDRATION_TIMEOUT_MS = 6_000;
+const DEFAULT_SUBMIT_CONFIRM_TIMEOUT_MS = 1_500;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -580,36 +594,193 @@ export function writeFlowPrompt(doc: Document, promptText: string): HTMLElement 
   return writeFlowPromptWithMethod(doc, promptText).element;
 }
 
+const HIGH_PRIORITY_GENERATE_BUTTON_SELECTORS: readonly string[] = [
+  '[data-flow-anchor="generate-button"]',
+  'button.generate-icon-button',
+  'button[aria-label="Start generation" i]',
+  'button[aria-label="开始生成"]',
+  'button[data-testid*="generate" i]',
+  'button[data-testid*="create-media" i]',
+  'button[data-testid*="submit-prompt" i]',
+];
+
+const NON_GENERATE_BUTTON_LABEL_RE =
+  /\b(?:stop|cancel|abort|feedback|search|clear|close|dismiss|upload|attach|settings?|menu|sort|more\s+options|download|share)\b|停止|取消|反馈|搜索|清除|关闭|上传|设置|菜单|下载|分享/i;
+
+function isFlowGenerateButtonCandidateElement(btn: HTMLButtonElement): boolean {
+  if (btn.getAttribute('data-flow-anchor') === 'generate-button') {
+    return true;
+  }
+  const label = [
+    btn.getAttribute('aria-label') ?? '',
+    btn.getAttribute('mattooltip') ?? '',
+    btn.getAttribute('title') ?? '',
+  ]
+    .join(' ')
+    .trim();
+  if (label && NON_GENERATE_BUTTON_LABEL_RE.test(label)) {
+    return false;
+  }
+  return true;
+}
+
 function isFlowGenerateButtonInteractable(
   btn: HTMLButtonElement | null | undefined,
 ): btn is HTMLButtonElement {
   if (!btn || !btn.isConnected) return false;
-  if (btn.disabled) return false;
-  if (btn.getAttribute('aria-disabled') === 'true') return false;
-  return true;
+  if (!isFlowGenerateButtonCandidateElement(btn)) return false;
+  return isButtonInteractable(btn);
 }
 
-function findFlowGenerateButtonCandidate(doc: Document): {
+function resolveFlowComposerScope(
+  doc: Document,
+  promptEl: HTMLElement | null | undefined,
+): HTMLElement | null {
+  if (!promptEl || !promptEl.isConnected) return null;
+  const form = promptEl.closest<HTMLElement>('form');
+  if (
+    form &&
+    form !== doc.body &&
+    form !== doc.documentElement &&
+    form.tagName !== 'MAIN' &&
+    form.getAttribute('role') !== 'main' &&
+    !isInsideGcbUi(form)
+  ) {
+    return form;
+  }
+  const probeSel = [...HIGH_PRIORITY_GENERATE_BUTTON_SELECTORS, 'button[type="submit"]'].join(', ');
+  let cur: HTMLElement | null = promptEl.parentElement;
+  let depth = 0;
+  while (
+    cur &&
+    cur !== doc.body &&
+    cur !== doc.documentElement &&
+    cur.tagName !== 'MAIN' &&
+    cur.getAttribute('role') !== 'main' &&
+    depth < 4
+  ) {
+    if (!isInsideGcbUi(cur)) {
+      try {
+        if (cur.querySelector(probeSel)) {
+          return cur;
+        }
+      } catch {
+        // ignore invalid selector edge cases
+      }
+    }
+    cur = cur.parentElement;
+    depth += 1;
+  }
+  return null;
+}
+
+function findFlowGenerateButtonCandidate(
+  doc: Document,
+  promptEl?: HTMLElement | null,
+): {
   enabledButton: HTMLButtonElement | null;
   matchedSelector?: string;
   lastSeenButton: HTMLButtonElement | null;
+  waitingOnPrimary: boolean;
 } {
+  const activePrompt = promptEl ?? queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+  const composerScope = resolveFlowComposerScope(doc, activePrompt);
+  const eff = resolveEffectiveSelectorChain(
+    FLOW_PLATFORM_ID,
+    'generateButton',
+    FLOW_TIERED_SELECTORS.generateButton,
+  );
+  const prioritySelectors = [...eff.override, ...HIGH_PRIORITY_GENERATE_BUTTON_SELECTORS];
+  const scopes: ParentNode[] = composerScope ? [composerScope, doc] : [doc];
+
+  let disabledPrimary: HTMLButtonElement | null = null;
+  let disabledPrimarySelector: string | undefined;
+
+  for (const scope of scopes) {
+    for (const sel of prioritySelectors) {
+      let nodes: HTMLButtonElement[] = [];
+      try {
+        nodes = Array.from(scope.querySelectorAll<HTMLButtonElement>(sel));
+      } catch {
+        continue;
+      }
+      for (const el of nodes) {
+        if (isInsideGcbUi(el) || !isElementVisible(el)) continue;
+        if (!isFlowGenerateButtonCandidateElement(el)) continue;
+        if (isFlowGenerateButtonInteractable(el)) {
+          return {
+            enabledButton: el,
+            matchedSelector: sel,
+            lastSeenButton: el,
+            waitingOnPrimary: false,
+          };
+        }
+        if (!disabledPrimary) {
+          disabledPrimary = el;
+          disabledPrimarySelector = sel;
+        }
+      }
+    }
+    if (disabledPrimary) {
+      // A visible primary generate button (e.g. `button.generate-icon-button`) is present
+      // but not yet enabled: wait for it rather than falling through to unrelated buttons.
+      return {
+        enabledButton: null,
+        matchedSelector: disabledPrimarySelector,
+        lastSeenButton: disabledPrimary,
+        waitingOnPrimary: true,
+      };
+    }
+  }
+
+  if (composerScope) {
+    const scopedHit = queryFlowAnchor<HTMLButtonElement>(doc, 'generateButton', {
+      root: composerScope,
+    });
+    if (scopedHit && isFlowGenerateButtonCandidateElement(scopedHit.element)) {
+      if (isFlowGenerateButtonInteractable(scopedHit.element)) {
+        return {
+          enabledButton: scopedHit.element,
+          matchedSelector: scopedHit.selector,
+          lastSeenButton: scopedHit.element,
+          waitingOnPrimary: false,
+        };
+      }
+      return {
+        enabledButton: null,
+        matchedSelector: scopedHit.selector,
+        lastSeenButton: scopedHit.element,
+        waitingOnPrimary: true,
+      };
+    }
+  }
+
   const primaryHit = queryFlowAnchor<HTMLButtonElement>(doc, 'generateButton');
-  if (primaryHit && isFlowGenerateButtonInteractable(primaryHit.element)) {
+  if (
+    primaryHit &&
+    isFlowGenerateButtonCandidateElement(primaryHit.element) &&
+    isFlowGenerateButtonInteractable(primaryHit.element)
+  ) {
     return {
       enabledButton: primaryHit.element,
       matchedSelector: primaryHit.selector,
       lastSeenButton: primaryHit.element,
+      waitingOnPrimary: false,
     };
   }
-  let lastSeen: HTMLButtonElement | null = primaryHit?.element ?? null;
+  let lastSeen: HTMLButtonElement | null =
+    primaryHit && isFlowGenerateButtonCandidateElement(primaryHit.element)
+      ? primaryHit.element
+      : null;
   for (const candidate of queryAllFlowAnchors<HTMLButtonElement>(doc, 'generateButton')) {
+    if (!isFlowGenerateButtonCandidateElement(candidate)) continue;
     if (!lastSeen) lastSeen = candidate;
     if (isFlowGenerateButtonInteractable(candidate)) {
       return {
         enabledButton: candidate,
         matchedSelector: primaryHit?.selector ?? 'generateButton',
         lastSeenButton: candidate,
+        waitingOnPrimary: false,
       };
     }
   }
@@ -617,7 +788,136 @@ function findFlowGenerateButtonCandidate(doc: Document): {
     enabledButton: null,
     matchedSelector: primaryHit?.selector,
     lastSeenButton: lastSeen,
+    waitingOnPrimary: false,
   };
+}
+
+function countFlowBusyIndicators(doc: Document): number {
+  const nodes = doc.querySelectorAll(
+    'main [role="progressbar"], main [aria-busy="true"], main [data-generating="true"], main mat-spinner, main mat-progress-bar, [data-flow-generating="true"]',
+  );
+  let count = 0;
+  for (const el of Array.from(nodes)) {
+    if (!isInsideGcbUi(el) && isElementVisible(el)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function dispatchFlowPointerAndClick(doc: Document, btn: HTMLButtonElement): void {
+  runWithTemporaryHostFocus(doc, () => {
+    btn.focus?.();
+    const rect =
+      typeof btn.getBoundingClientRect === 'function' ? btn.getBoundingClientRect() : null;
+    const cx = rect && rect.width > 0 ? rect.left + rect.width / 2 : 0;
+    const cy = rect && rect.height > 0 ? rect.top + rect.height / 2 : 0;
+    const baseInit: MouseEventInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      buttons: 1,
+      clientX: cx,
+      clientY: cy,
+    };
+    const touchTarget = btn.querySelector<HTMLElement>('.mat-mdc-button-touch-target') ?? btn;
+    if (typeof PointerEvent === 'function') {
+      touchTarget.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          ...baseInit,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+    }
+    touchTarget.dispatchEvent(new MouseEvent('mousedown', baseInit));
+    if (typeof PointerEvent === 'function') {
+      touchTarget.dispatchEvent(
+        new PointerEvent('pointerup', {
+          ...baseInit,
+          buttons: 0,
+          pointerId: 1,
+          pointerType: 'mouse',
+          isPrimary: true,
+        }),
+      );
+    }
+    touchTarget.dispatchEvent(new MouseEvent('mouseup', { ...baseInit, buttons: 0 }));
+    btn.click();
+  });
+}
+
+function dispatchFlowFormRequestSubmit(doc: Document, btn: HTMLButtonElement): boolean {
+  const form = btn.form ?? btn.closest('form');
+  if (!form) return false;
+  runWithTemporaryHostFocus(doc, () => {
+    let sawSubmit = false;
+    const onSubmit = () => {
+      sawSubmit = true;
+    };
+    form.addEventListener('submit', onSubmit, true);
+    try {
+      if (typeof form.requestSubmit === 'function') {
+        try {
+          form.requestSubmit(btn.isConnected && btn.form === form ? btn : undefined);
+        } catch {
+          // Fall through to submit event dispatch below
+        }
+      }
+      if (!sawSubmit) {
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      }
+    } finally {
+      form.removeEventListener('submit', onSubmit, true);
+    }
+  });
+  return true;
+}
+
+function dispatchFlowEnterSubmit(doc: Document, promptEl: HTMLElement): void {
+  runWithTemporaryHostFocus(doc, () => {
+    promptEl.focus();
+    const keyInit: KeyboardEventInit = {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    };
+    promptEl.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+    promptEl.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+    promptEl.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+  });
+}
+
+function formatFlowButtonDiag(btn: HTMLButtonElement | null | undefined): string {
+  if (!btn) return 'btnFound=false';
+  const classes = (btn.getAttribute('class') ?? '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 5)
+    .join('.');
+  const aria = (btn.getAttribute('aria-label') ?? '').trim().slice(0, 40);
+  return [
+    `btnFound=true`,
+    `tag=${btn.tagName.toLowerCase()}`,
+    `type=${btn.getAttribute('type') ?? 'none'}`,
+    ...(aria ? [`aria="${aria}"`] : []),
+    ...(classes ? [`cls="${classes}"`] : []),
+    `inForm=${Boolean(btn.form ?? btn.closest('form'))}`,
+    `disabled=${btn.disabled}`,
+    `ariaDisabled=${btn.getAttribute('aria-disabled') ?? 'none'}`,
+    `matDisabled=${btn.classList.contains('mat-mdc-button-disabled')}`,
+  ].join(', ');
 }
 
 async function waitForFlowGenerateButtonReady(
@@ -852,15 +1152,48 @@ export async function executeFlowShotInPage(
     findComposer: (d) => queryFlowAnchor(d, 'promptInput')?.element ?? null,
   });
   let readyGenButton: HTMLButtonElement | null = null;
+  let matchedGenSelector: string | undefined;
+  let finalWriteMethod: FlowPromptWriteMethod = 'paste';
   try {
-    const writeRes = writeFlowPromptWithMethod(doc, cmd.composedPrompt);
-    await waitForFlowUploadSettle(doc);
+    const initialPromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+    const initialDraft = initialPromptEl ? readComposerInputText(initialPromptEl) : '';
+    const hadInteractableButtonBeforeWrite = Boolean(
+      findFlowGenerateButtonCandidate(doc, initialPromptEl).enabledButton,
+    );
+    const alreadyPopulated =
+      initialDraft.length > 0 && isSamePayloadText(initialDraft, cmd.composedPrompt);
 
-    const readyRes = await waitForFlowGenerateButtonReady(doc, cmd.composedPrompt, writeRes.method, {
-      timeoutMs: deps?.generateReadyTimeoutMs,
-      pollIntervalMs: deps?.pollIntervalMs,
-    });
+    let initialWriteMethod: FlowPromptWriteMethod;
+    if (alreadyPopulated && hadInteractableButtonBeforeWrite && initialPromptEl) {
+      // Preserve an already-synced composer state (e.g. immediately after a dryRun on the exact same shot)
+      // instead of destructively re-pasting and racing with Angular/ProseMirror before the click.
+      initialWriteMethod = 'existing';
+      runWithTemporaryHostFocus(doc, () =>
+        runAllowingProgrammaticComposerWrite(doc, () => {
+          initialPromptEl.focus();
+        }),
+      );
+    } else {
+      const writeRes = writeFlowPromptWithMethod(doc, cmd.composedPrompt);
+      initialWriteMethod = writeRes.method;
+    }
+    await waitForFlowUploadSettle(doc);
+    if (initialWriteMethod !== 'existing' && hadInteractableButtonBeforeWrite) {
+      await sleep(Math.min(120, Math.max(20, (deps?.pollIntervalMs ?? 50) * 2)));
+    }
+
+    const readyRes = await waitForFlowGenerateButtonReady(
+      doc,
+      cmd.composedPrompt,
+      initialWriteMethod,
+      {
+        timeoutMs: deps?.generateReadyTimeoutMs,
+        pollIntervalMs: deps?.pollIntervalMs,
+      },
+    );
     readyGenButton = readyRes.button;
+    matchedGenSelector = readyRes.matchedSelector;
+    finalWriteMethod = readyRes.writeMethod;
     if (!readyGenButton) {
       const livePromptEl = queryFlowAnchor(doc, 'promptInput')?.element;
       const livePromptLen = livePromptEl ? readComposerInputText(livePromptEl).length : 0;
@@ -868,13 +1201,7 @@ export async function executeFlowShotInPage(
       const diag = [
         `route=${preflight.activeRoute}`,
         `writeMethod=${readyRes.writeMethod}`,
-        `btnFound=${Boolean(btn)}`,
-        ...(btn
-          ? [
-              `disabled=${btn.disabled}`,
-              `ariaDisabled=${btn.getAttribute('aria-disabled') ?? 'none'}`,
-            ]
-          : []),
+        formatFlowButtonDiag(btn),
         ...(readyRes.matchedSelector ? [`selector=${readyRes.matchedSelector}`] : []),
         `promptLen=${livePromptLen}`,
       ].join(', ');
@@ -904,7 +1231,9 @@ export async function executeFlowShotInPage(
   }
 
   // 6. Snapshot baseline gallery cards (by element reference AND assetId/mediaUrl so React re-mounts
-  //    never misclassify pre-existing cards as new outputs), click Generate, and correlate RPC + DOM.
+  //    never misclassify pre-existing cards as new outputs), trigger Generate with post-click confirmation
+  //    and multi-strategy fallback (pointer+click -> form.requestSubmit -> Enter -> resync+click),
+  //    and correlate RPC + DOM without blindly hanging 150s when a click is ignored.
   const baselineDescriptors = collectReadyAssetCards(doc, cmd.stage);
   const baselineCards = new Set(baselineDescriptors.map((c) => c.element));
   const baselineKeys = new Set<string>();
@@ -912,13 +1241,21 @@ export async function executeFlowShotInPage(
     if (c.assetId) baselineKeys.add(`id:${c.assetId}`);
     if (c.mediaUrl) baselineKeys.add(`url:${c.mediaUrl}`);
   }
-  const submitStartedAt = Date.now();
-  readyGenButton.click();
+  const beforeClickHref = doc.location?.href ?? '';
+  const baselineBusyCount = countFlowBusyIndicators(doc);
+  const preClickPromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+  const promptLenBefore = preClickPromptEl ? readComposerInputText(preClickPromptEl).length : 0;
 
   const pollMs = deps?.pollIntervalMs ?? 250;
-  await sleep(Math.min(80, pollMs));
+  const confirmStepTimeoutMs = Math.max(
+    40,
+    deps?.submitConfirmTimeoutMs ?? DEFAULT_SUBMIT_CONFIRM_TIMEOUT_MS,
+  );
+  const submitStartedAt = Date.now();
 
   let rpcBatchId: string | undefined;
+  let rpcStartedCount = 0;
+  let totalNetEventsSeen = 0;
   const netDiscoveredMediaUrls: string[] = [];
   const netDiscoveredAssetIds: string[] = [];
   const processedNetEvents = new WeakSet<FlowNetHookEvent>();
@@ -929,6 +1266,10 @@ export async function executeFlowShotInPage(
     for (const ev of events) {
       if (processedNetEvents.has(ev)) continue;
       processedNetEvents.add(ev);
+      totalNetEventsSeen += 1;
+      if (ev.kind === 'rpc_request_started') {
+        rpcStartedCount += 1;
+      }
       if (ev.rpcBatchId && !rpcBatchId) rpcBatchId = ev.rpcBatchId;
       if (ev.kind === 'rate_limited' || ev.status === 429) {
         emit({
@@ -971,10 +1312,185 @@ export async function executeFlowShotInPage(
     return { paused: false };
   };
 
-  const initialNetEvents = deps?.drainNetEventsSince?.(submitStartedAt) ?? [];
-  if (ingestNetEvents(initialNetEvents).paused) {
+  type SubmitProbeResult =
+    | { state: 'confirmed'; signal: string }
+    | { state: 'paused' }
+    | { state: 'pending' };
+
+  const probeSubmissionAccepted = (clickedBtn: HTMLButtonElement): SubmitProbeResult => {
+    const netEvents = deps?.drainNetEventsSince?.(submitStartedAt) ?? [];
+    if (ingestNetEvents(netEvents).paused) {
+      return { state: 'paused' };
+    }
+    if (totalNetEventsSeen > 0) {
+      return {
+        state: 'confirmed',
+        signal: rpcStartedCount > 0 ? 'net_rpc_started' : 'net_rpc_event',
+      };
+    }
+
+    const liveCaptcha = inspectFlowCaptcha(doc, doc.location?.href || locationHref);
+    if (liveCaptcha.detected) {
+      emit({
+        type: 'flow.paused_needs_human',
+        requestId: cmd.requestId,
+        reason: 'CAPTCHA_DETECTED',
+        detail: liveCaptcha.detail || 'Captcha challenge appeared when submitting Flow prompt.',
+      });
+      return { state: 'paused' };
+    }
+
+    if (beforeClickHref && doc.location?.href && doc.location.href !== beforeClickHref) {
+      return { state: 'confirmed', signal: 'route_changed' };
+    }
+
+    const newCardsNow = collectReadyAssetCards(doc, cmd.stage).filter((c) => {
+      if (baselineCards.has(c.element)) return false;
+      if (c.assetId && baselineKeys.has(`id:${c.assetId}`)) return false;
+      if (c.mediaUrl && baselineKeys.has(`url:${c.mediaUrl}`)) return false;
+      return true;
+    });
+    if (newCardsNow.length > 0) {
+      return { state: 'confirmed', signal: 'new_asset_card' };
+    }
+
+    const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+    if (!livePrompt) {
+      return { state: 'confirmed', signal: 'prompt_unmounted' };
+    }
+    const liveDraft = readComposerInputText(livePrompt);
+    if (
+      promptLenBefore > 0 &&
+      (liveDraft.length === 0 || !isWrittenFlowPromptAcceptable(liveDraft, cmd.composedPrompt))
+    ) {
+      return { state: 'confirmed', signal: 'prompt_cleared' };
+    }
+
+    if (!clickedBtn.isConnected) {
+      return { state: 'confirmed', signal: 'button_unmounted' };
+    }
+    if (!isFlowGenerateButtonCandidateElement(clickedBtn)) {
+      return { state: 'confirmed', signal: 'button_changed_to_stop' };
+    }
+    if (!isFlowGenerateButtonInteractable(clickedBtn)) {
+      return { state: 'confirmed', signal: 'button_disabled' };
+    }
+
+    if (countFlowBusyIndicators(doc) > baselineBusyCount) {
+      return { state: 'confirmed', signal: 'busy_indicator' };
+    }
+
+    return { state: 'pending' };
+  };
+
+  const waitForSubmitConfirmation = async (
+    clickedBtn: HTMLButtonElement,
+    windowMs: number,
+  ): Promise<SubmitProbeResult> => {
+    await Promise.resolve();
+    const immediate = probeSubmissionAccepted(clickedBtn);
+    if (immediate.state !== 'pending') return immediate;
+
+    const confirmStepMs = Math.max(10, Math.min(50, pollMs));
+    const confirmDeadline = Date.now() + windowMs;
+    while (Date.now() < confirmDeadline) {
+      await sleep(Math.min(confirmStepMs, Math.max(1, confirmDeadline - Date.now())));
+      const probe = probeSubmissionAccepted(clickedBtn);
+      if (probe.state !== 'pending') return probe;
+    }
+    return probeSubmissionAccepted(clickedBtn);
+  };
+
+  const attemptsTried: string[] = [];
+  let submitResult: SubmitProbeResult = { state: 'pending' };
+  let activeBtn: HTMLButtonElement = readyGenButton;
+
+  // Attempt 1: Full pointer + mouse + native click sequence on the located Generate button
+  attemptsTried.push('pointer-click');
+  dispatchFlowPointerAndClick(doc, activeBtn);
+  submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+
+  // Attempt 2: Native HTMLFormElement.requestSubmit() if the button belongs to a <form>
+  if (submitResult.state === 'pending') {
+    const liveBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
+    if (liveBtn && liveBtn.isConnected && (liveBtn.form || liveBtn.closest('form'))) {
+      activeBtn = liveBtn;
+      attemptsTried.push('form-requestSubmit');
+      dispatchFlowFormRequestSubmit(doc, activeBtn);
+      submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+    }
+  }
+
+  // Attempt 3: ProseMirror / composer Enter keydown fallback
+  if (submitResult.state === 'pending') {
+    const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element;
+    if (livePrompt && livePrompt.isConnected) {
+      attemptsTried.push('enter-key');
+      dispatchFlowEnterSubmit(doc, livePrompt);
+      submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+    }
+  }
+
+  // Attempt 4: Re-sync composer editor state with an alternate write path, settle, then click once more
+  if (submitResult.state === 'pending') {
+    const resyncPrompt = queryFlowAnchor(doc, 'promptInput')?.element;
+    if (resyncPrompt && resyncPrompt.isConnected) {
+      const releaseResyncLock = acquireHostComposerSendLock(doc, {
+        findComposer: (d) => queryFlowAnchor(d, 'promptInput')?.element ?? null,
+      });
+      try {
+        finalWriteMethod = writeFlowPromptWithMethod(doc, cmd.composedPrompt, {
+          skipPaste: finalWriteMethod === 'paste',
+        }).method;
+      } finally {
+        releaseResyncLock();
+      }
+      await sleep(Math.min(150, Math.max(25, pollMs)));
+      const refreshed = await waitForFlowGenerateButtonReady(
+        doc,
+        cmd.composedPrompt,
+        finalWriteMethod,
+        {
+          timeoutMs: Math.min(800, deps?.generateReadyTimeoutMs ?? DEFAULT_GENERATE_READY_TIMEOUT_MS),
+          pollIntervalMs: deps?.pollIntervalMs,
+        },
+      );
+      if (refreshed.button) {
+        activeBtn = refreshed.button;
+        if (refreshed.matchedSelector) matchedGenSelector = refreshed.matchedSelector;
+        attemptsTried.push('resync-click');
+        dispatchFlowPointerAndClick(doc, activeBtn);
+        submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+      }
+    }
+  }
+
+  if (submitResult.state === 'paused') {
     return { status: 'paused_needs_human', discoveredAssetIds: [] };
   }
+
+  if (submitResult.state !== 'confirmed') {
+    const livePromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+    const promptLenAfter = livePromptEl ? readComposerInputText(livePromptEl).length : 0;
+    const diag = [
+      `route=${preflight.activeRoute}`,
+      ...(matchedGenSelector ? [`selector=${matchedGenSelector}`] : []),
+      formatFlowButtonDiag(activeBtn),
+      `writeMethod=${finalWriteMethod}`,
+      `promptLen=${promptLenBefore}->${promptLenAfter}`,
+      `attempts=${attemptsTried.join(',')}`,
+      `netEvents=${totalNetEventsSeen}`,
+    ].join(', ');
+    emit({
+      type: 'flow.paused_needs_human',
+      requestId: cmd.requestId,
+      reason: 'SELECTOR_BROKEN',
+      detail: `Flow submit click was not accepted by page — no RPC started and prompt remained unchanged (${diag}). Click the Generate arrow in the Flow window directly or open a Flow project canvas first.`,
+    });
+    return { status: 'paused_needs_human', discoveredAssetIds: [] };
+  }
+
+  const confirmedSignal = submitResult.signal;
 
   emit({
     type: 'flow.shot_submitted',
@@ -1068,7 +1584,15 @@ export async function executeFlowShotInPage(
     await sleep(pollMs);
   }
 
+  let finalRoute = preflight.activeRoute;
+  try {
+    if (doc.location?.href) {
+      finalRoute = new URL(doc.location.href).pathname || finalRoute;
+    }
+  } catch {
+    // keep preflight route
+  }
   throw new Error(
-    `Timed out waiting ${Math.round(timeoutMs / 1000)}s for Flow ${cmd.stage} generation (shot ${cmd.shotId})`,
+    `Timed out waiting ${Math.round(timeoutMs / 1000)}s for Flow ${cmd.stage} generation (shot ${cmd.shotId}; submitSignal=${confirmedSignal}, route=${finalRoute}, rpcStarted=${rpcStartedCount}, netUrls=${netDiscoveredMediaUrls.length}, netAssets=${netDiscoveredAssetIds.length})`,
   );
 }

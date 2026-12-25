@@ -124,6 +124,7 @@ export interface FlowInspectSnapshot {
 }
 
 export type FlowNetHookEventKind =
+  | 'rpc_request_started'
   | 'rpc_submitted'
   | 'generation_completed'
   | 'rate_limited'

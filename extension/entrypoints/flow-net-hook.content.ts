@@ -14,7 +14,27 @@ import {
 const FLOW_RPC_PATH_RE =
   /\/fx\/api\/|batchexecute|aisandbox|flowMedia|video:generate|image:generate|v1beta\/models|flow\.google\.com|labs\.google/i;
 
+const FLOW_TELEMETRY_EXCLUDE_RE =
+  /play\.google\.com|\/recaptcha\/|cspreport|gen_204|(?:^|\/)(?:log|logs|analytics|telemetry|metrics|events)(?:[/?#]|$)/i;
+
 const MAX_INSPECTED_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+function sanitizeFlowRpcEndpoint(rawUrl: string, pageOrigin: string): string {
+  try {
+    const resolved = new URL(rawUrl, pageOrigin);
+    return `${resolved.origin}${resolved.pathname}`;
+  } catch {
+    return rawUrl.split(/[?#]/)[0] || rawUrl;
+  }
+}
+
+function isFlowMutationRpcRequest(method: string, rawUrl: string, pageOrigin: string): boolean {
+  const normMethod = (method || 'GET').trim().toUpperCase();
+  if (normMethod !== 'POST' && normMethod !== 'PUT') return false;
+  if (!isFlowRpcEndpoint(rawUrl, pageOrigin)) return false;
+  if (FLOW_TELEMETRY_EXCLUDE_RE.test(rawUrl)) return false;
+  return true;
+}
 
 function isFlowRpcEndpoint(rawUrl: string, pageOrigin: string): boolean {
   if (!rawUrl) return false;
@@ -195,15 +215,33 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
       input: RequestInfo | URL,
       init?: RequestInit,
     ): Promise<Response> {
-      // Pass exact untouched arguments straight through to native fetch
-      const response = await origFetch(input, init);
+      let rawUrl = '';
       try {
-        const rawUrl =
+        rawUrl =
           typeof input === 'string'
             ? input
             : input instanceof URL
               ? input.toString()
               : input?.url ?? '';
+        const method =
+          init?.method ??
+          (typeof input === 'object' && input !== null && 'method' in input
+            ? String((input as Request).method || 'GET')
+            : 'GET');
+        if (isFlowMutationRpcRequest(method, rawUrl, win.location.origin)) {
+          emitToIsolatedWorld({
+            kind: 'rpc_request_started',
+            status: 0,
+            endpoint: sanitizeFlowRpcEndpoint(rawUrl, win.location.origin),
+            timestampMs: Date.now(),
+          });
+        }
+      } catch {
+        // Passive observer must never throw into host page caller
+      }
+      // Pass exact untouched arguments straight through to native fetch
+      const response = await origFetch(input, init);
+      try {
         if (isFlowRpcEndpoint(rawUrl, win.location.origin)) {
           const status = response.status;
           if (status === 429 || status === 401 || status === 403) {
@@ -251,7 +289,7 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
   const OrigXhr = win.XMLHttpRequest;
   const origOpen = OrigXhr?.prototype?.open;
   const origSend = OrigXhr?.prototype?.send;
-  const xhrEndpointMap = new WeakMap<XMLHttpRequest, string>();
+  const xhrMetaMap = new WeakMap<XMLHttpRequest, { method: string; url: string }>();
 
   if (OrigXhr && typeof origOpen === 'function' && typeof origSend === 'function') {
     OrigXhr.prototype.open = function gcbFlowXhrOpenObserver(
@@ -260,7 +298,10 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
       ...rest: unknown[]
     ): void {
       try {
-        xhrEndpointMap.set(this, typeof url === 'string' ? url : url.toString());
+        xhrMetaMap.set(this, {
+          method: typeof method === 'string' ? method : String(method || 'GET'),
+          url: typeof url === 'string' ? url : url.toString(),
+        });
       } catch {
         // ignore
       }
@@ -271,7 +312,16 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
       body?: Document | XMLHttpRequestBodyInit | null,
     ): void {
       try {
-        const rawUrl = xhrEndpointMap.get(this) ?? '';
+        const meta = xhrMetaMap.get(this);
+        const rawUrl = meta?.url ?? '';
+        if (meta && isFlowMutationRpcRequest(meta.method, rawUrl, win.location.origin)) {
+          emitToIsolatedWorld({
+            kind: 'rpc_request_started',
+            status: 0,
+            endpoint: sanitizeFlowRpcEndpoint(rawUrl, win.location.origin),
+            timestampMs: Date.now(),
+          });
+        }
         if (isFlowRpcEndpoint(rawUrl, win.location.origin)) {
           this.addEventListener('loadend', () => {
             try {
