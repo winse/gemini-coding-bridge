@@ -1,5 +1,6 @@
 import { isElementVisible, isInsideGcbUi } from '../common/dom';
 import { isImageUploadBusy } from '../common/image-uploader';
+import { runAllowingProgrammaticComposerWrite } from '../../inpage/composer-send-lock';
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
 import { detectFlowCaptcha, inspectFlowPage } from './inspector';
 import { queryAllFlowAnchors, queryFlowAnchor } from './selectors';
@@ -350,42 +351,44 @@ export function writeFlowPrompt(doc: Document, promptText: string): HTMLElement 
   }
   const el = hit.element;
 
-  runWithTemporaryHostFocus(doc, () => {
-    try {
-      el.focus({ preventScroll: true });
-    } catch {
-      el.focus();
-    }
-
-    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-      const proto =
-        el instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
-      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (nativeSetter) {
-        nativeSetter.call(el, promptText);
-      } else {
-        el.value = promptText;
+  runAllowingProgrammaticComposerWrite(doc, () => {
+    runWithTemporaryHostFocus(doc, () => {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
       }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      return;
-    }
 
-    // Contenteditable / role="textbox" composer
-    el.textContent = promptText;
-    let inputEvt: Event;
-    if (typeof InputEvent === 'function') {
-      inputEvt = new InputEvent('input', {
-        bubbles: true,
-        inputType: 'insertText',
-        data: promptText,
-      });
-    } else {
-      inputEvt = new Event('input', { bubbles: true });
-    }
-    el.dispatchEvent(inputEvt);
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        const proto =
+          el instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (nativeSetter) {
+          nativeSetter.call(el, promptText);
+        } else {
+          el.value = promptText;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+      }
+
+      // Contenteditable / role="textbox" composer
+      el.textContent = promptText;
+      let inputEvt: Event;
+      if (typeof InputEvent === 'function') {
+        inputEvt = new InputEvent('input', {
+          bubbles: true,
+          inputType: 'insertText',
+          data: promptText,
+        });
+      } else {
+        inputEvt = new Event('input', { bubbles: true });
+      }
+      el.dispatchEvent(inputEvt);
+    });
   });
 
   return el;

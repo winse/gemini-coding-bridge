@@ -780,5 +780,24 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(resumeFlowBatch).toHaveBeenCalledTimes(1);
     root.querySelector<HTMLButtonElement>('[data-testid="wb-flow-pill-focus"]')!.click();
     expect(focusFlowTab).toHaveBeenCalledTimes(1);
+
+    // Degraded Flow DOM selectors -> surfaces Flow degradation warning banner in Workbench
+    enhanced.updateState(
+      makeState({
+        active: false,
+        state: 'idle',
+        completedShots: 0,
+        totalShots: 0,
+        degradedAnchors: ['promptInput', 'generateButton'],
+        brokenAnchors: [],
+        updatedAtMs: Date.now(),
+      }),
+    );
+    const banner = root.querySelector<HTMLElement>('[data-testid="wb-flow-dom-health-banner"]')!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain('promptInput, generateButton');
+    expect(banner.textContent).toContain('selector-overrides.json');
+    root.querySelector<HTMLButtonElement>('[data-testid="wb-flow-dom-health-dismiss"]')!.click();
+    expect(root.querySelector('[data-testid="wb-flow-dom-health-banner"]')).toBeNull();
   });
 });

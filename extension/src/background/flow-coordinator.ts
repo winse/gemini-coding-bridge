@@ -116,7 +116,13 @@ export class FlowBackgroundCoordinator {
   }
 
   private async reportFlowEvent(event: FlowExtensionEvent): Promise<void> {
-    if (event.type === 'flow.paused_needs_human') {
+    if (event.type === 'flow.inspect_result') {
+      this.updateBatchStatus({
+        degradedAnchors: event.degradedAnchors,
+        brokenAnchors: event.brokenAnchors,
+        sanitizedDomSummary: event.sanitizedSummary ?? null,
+      });
+    } else if (event.type === 'flow.paused_needs_human') {
       this.updateBatchStatus({
         active: true,
         state: 'paused_needs_human',
