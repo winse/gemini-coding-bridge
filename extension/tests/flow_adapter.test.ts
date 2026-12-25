@@ -40,6 +40,7 @@ import {
   FLOW_TAB_QUERY_PATTERNS,
   FlowBackgroundCoordinator,
   isTrustedFlowTabUrl,
+  scoreFlowTabUrl,
 } from '../src/background/flow-coordinator';
 import { NativeHostClient, ToolClient } from '../src/native/client';
 import { NativeTransport } from '../src/native/transport';
@@ -2406,11 +2407,61 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(stuckEvents).toContainEqual(
       expect.objectContaining({
         type: 'flow.paused_needs_human',
-        reason: 'SELECTOR_BROKEN',
+        reason: 'TRUSTED_CLICK_REQUIRED',
         detail: expect.stringMatching(
-          /submit click was not accepted.*selector=button\.generate-icon-button.*inForm=true.*attempts=pointer-click,form-requestSubmit,enter-key,resync-click.*netEvents=0/,
+          /event\.isTrusted required.*selector=button\.generate-icon-button.*inForm=true.*attempts=pointer-click,form-requestSubmit,enter-key,resync-click.*netEvents=0/,
         ),
       }),
     );
+
+    // 6. Direct Studio Project Canvas tab prioritization:
+    //    `scoreFlowTabUrl` ranks `/project/<id>` (non-chat) strictly ahead of `/chat`, `/projects`, and `/`,
+    //    and `FlowBackgroundCoordinator` automatically upgrades a pinned `/` home tab to an open `/project/<id>` tab.
+    expect(scoreFlowTabUrl('https://flow.google.com/project/abc-123')).toBeGreaterThan(
+      scoreFlowTabUrl('https://flow.google.com/project/abc-123/chat/xyz'),
+    );
+    expect(scoreFlowTabUrl('https://flow.google.com/project/abc-123/chat/xyz')).toBeGreaterThan(
+      scoreFlowTabUrl('https://flow.google.com/'),
+    );
+
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    let tabsList: Array<{ id: number; url: string; status: string; windowId: number; discarded?: boolean }> = [
+      { id: 10, url: 'https://flow.google.com/', status: 'complete', windowId: 1 },
+    ];
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async (id: number) => tabsList.find((t) => t.id === id) ?? null),
+        query: vi.fn(async () => tabsList),
+        update: vi.fn(async () => ({})),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+      },
+      windows: {
+        get: vi.fn(async (id: number) => ({ id, state: 'normal' })),
+        update: vi.fn(async () => ({})),
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({
+        host: { reportFlowEvent: vi.fn(async () => ({ ok: true })) } as unknown as ToolClient,
+      });
+      // First binds to the only open `/` home tab
+      expect(await coord.ensureManagedFlowTab(false)).toBe(10);
+      // Once user opens a Direct Studio Project Canvas tab, coordinator upgrades automatically from tab 10 -> tab 20
+      tabsList = [
+        { id: 10, url: 'https://flow.google.com/', status: 'complete', windowId: 1 },
+        { id: 15, url: 'https://flow.google.com/project/abc-123/chat/c1', status: 'complete', windowId: 2 },
+        { id: 20, url: 'https://flow.google.com/project/abc-123', status: 'complete', windowId: 2 },
+      ];
+      expect(await coord.ensureManagedFlowTab(false)).toBe(20);
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
   });
 });

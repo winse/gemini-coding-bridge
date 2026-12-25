@@ -15,6 +15,7 @@ export type FlowPauseReason =
   | 'QUOTA_EXHAUSTED'
   | 'RATE_LIMITED_429'
   | 'SELECTOR_BROKEN'
+  | 'TRUSTED_CLICK_REQUIRED'
   | 'USER_PAUSED';
 
 export interface FlowLoopbackAssetTicket {

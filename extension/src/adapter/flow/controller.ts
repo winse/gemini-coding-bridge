@@ -1472,6 +1472,9 @@ export async function executeFlowShotInPage(
   if (submitResult.state !== 'confirmed') {
     const livePromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
     const promptLenAfter = livePromptEl ? readComposerInputText(livePromptEl).length : 0;
+    const isDirectProjectRoute =
+      /\/project\/[^/]+/i.test(preflight.activeRoute) &&
+      !/\/chat(?:\/|$)/i.test(preflight.activeRoute);
     const diag = [
       `route=${preflight.activeRoute}`,
       ...(matchedGenSelector ? [`selector=${matchedGenSelector}`] : []),
@@ -1481,11 +1484,14 @@ export async function executeFlowShotInPage(
       `attempts=${attemptsTried.join(',')}`,
       `netEvents=${totalNetEventsSeen}`,
     ].join(', ');
+    const guidance = isDirectProjectRoute
+      ? 'Google Flow enforces physical user clicks (event.isTrusted) on 0-credit generations (such as free/Ultra 0-credit image models). Click the Generate arrow directly in the Flow window, or switch to a credit-consuming model.'
+      : 'Google Flow homepage/chat routes have creditCost=0 and enforce physical user clicks (event.isTrusted), and lack direct Studio model/ratio selectors. Open a Flow Direct Studio project canvas (/project/<id>, non-chat) first, or click the Generate arrow manually in the Flow window.';
     emit({
       type: 'flow.paused_needs_human',
       requestId: cmd.requestId,
-      reason: 'SELECTOR_BROKEN',
-      detail: `Flow submit click was not accepted by page — no RPC started and prompt remained unchanged (${diag}). Click the Generate arrow in the Flow window directly or open a Flow project canvas first.`,
+      reason: 'TRUSTED_CLICK_REQUIRED',
+      detail: `Flow rejected synthetic submit click (event.isTrusted required — no RPC started and prompt remained unchanged) (${diag}). ${guidance}`,
     });
     return { status: 'paused_needs_human', discoveredAssetIds: [] };
   }

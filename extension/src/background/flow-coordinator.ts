@@ -47,6 +47,50 @@ function isFlowGoogleHostUrl(rawUrl: string | undefined): boolean {
   }
 }
 
+/**
+ * Ranks open Flow tabs so Direct Studio Project Canvas routes (`/project/<id>`, non-chat)
+ * always win over `/` home landing tabs, `/projects`, and `/chat` tabs (whose 0-credit prompt box
+ * enforces `event.isTrusted` and lacks direct Studio model/ratio selectors).
+ */
+export function scoreFlowTabUrl(rawUrl: string | undefined): number {
+  if (!isTrustedFlowTabUrl(rawUrl)) return -1;
+  try {
+    const parsed = new URL(rawUrl!.trim());
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    const isProjectRoute = /\/project\/[^/]+/i.test(path);
+    const isChatSubRoute = /\/chat(?:\/|$)/i.test(path);
+    if (host === 'flow.google.com') {
+      if (isProjectRoute && !isChatSubRoute) return 4;
+      if (isProjectRoute && isChatSubRoute) return 2;
+      if (path.startsWith('/projects')) return 2;
+      return 1;
+    }
+    if (isProjectRoute && !isChatSubRoute) return 3;
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+function pickBestFlowTab(tabs: readonly chrome.tabs.Tab[]): chrome.tabs.Tab | undefined {
+  let best: chrome.tabs.Tab | undefined;
+  let bestKey = -1;
+  for (const t of tabs) {
+    if (typeof t.id !== 'number') continue;
+    const urlScore = scoreFlowTabUrl(t.url);
+    if (urlScore < 0) continue;
+    // Prefer non-discarded tabs first at equal or higher studio priority; always prefer a live
+    // Direct Studio Project Canvas (`urlScore >= 3`) over a non-canvas home tab.
+    const key = urlScore * 10 + (t.discarded ? 0 : 5) + (t.active ? 1 : 0);
+    if (key > bestKey) {
+      bestKey = key;
+      best = t;
+    }
+  }
+  return best;
+}
+
 function isContentScriptNotInjectedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /receiving end does not exist|could not establish connection/i.test(msg);
@@ -191,13 +235,48 @@ export class FlowBackgroundCoordinator {
   private async ensureManagedFlowTabWithMeta(
     createIfMissing: boolean,
   ): Promise<{ tabId: number | null; reusedExisting: boolean }> {
+    const queried = await chrome.tabs
+      .query({ url: [...FLOW_TAB_QUERY_PATTERNS] })
+      .catch(() => [] as chrome.tabs.Tab[]);
+    const bestQueried = pickBestFlowTab(queried);
+
     if (this.managedFlowTabId !== null) {
       const existing = await chrome.tabs.get(this.managedFlowTabId).catch(() => null);
       if (existing && typeof existing.id === 'number' && isTrustedFlowTabUrl(existing.url)) {
+        const existingScore = scoreFlowTabUrl(existing.url);
+        const bestScore = bestQueried ? scoreFlowTabUrl(bestQueried.url) : -1;
+        // If our previously pinned tab is still on `/` home or `/chat`, automatically upgrade
+        // to an open Direct Studio Project Canvas (`/project/<id>`) tab if the user opened one.
+        if (
+          existingScore < 3 &&
+          bestQueried &&
+          typeof bestQueried.id === 'number' &&
+          bestQueried.id !== existing.id &&
+          bestScore >= 3
+        ) {
+          this.managedFlowTabId = bestQueried.id;
+          this.managedFlowWindowId = bestQueried.windowId ?? null;
+          if (typeof bestQueried.windowId === 'number' && chrome.windows?.get) {
+            const win = await chrome.windows.get(bestQueried.windowId).catch(() => null);
+            if (win?.state === 'minimized') {
+              await chrome.windows
+                .update(bestQueried.windowId, { state: 'normal' })
+                .catch(() => undefined);
+            }
+          }
+          await chrome.tabs
+            .update(bestQueried.id, { autoDiscardable: false })
+            .catch(() => undefined);
+          await this.waitForTabComplete(bestQueried.id, 15_000);
+          return { tabId: bestQueried.id, reusedExisting: true };
+        }
+
         if (typeof existing.windowId === 'number' && chrome.windows?.get) {
           const win = await chrome.windows.get(existing.windowId).catch(() => null);
           if (win?.state === 'minimized') {
-            await chrome.windows.update(existing.windowId, { state: 'normal' }).catch(() => undefined);
+            await chrome.windows
+              .update(existing.windowId, { state: 'normal' })
+              .catch(() => undefined);
           }
         }
         return { tabId: existing.id, reusedExisting: true };
@@ -205,10 +284,8 @@ export class FlowBackgroundCoordinator {
       this.managedFlowTabId = null;
     }
 
-    const queried = await chrome.tabs
-      .query({ url: [...FLOW_TAB_QUERY_PATTERNS] })
-      .catch(() => [] as chrome.tabs.Tab[]);
     const reusable =
+      bestQueried ??
       queried.find((t) => typeof t.id === 'number' && !t.discarded && isFlowGoogleHostUrl(t.url)) ??
       queried.find((t) => typeof t.id === 'number' && !t.discarded) ??
       queried.find((t) => typeof t.id === 'number' && isFlowGoogleHostUrl(t.url)) ??
