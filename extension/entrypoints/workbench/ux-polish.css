@@ -3934,10 +3934,15 @@ body,
 .wb-pinned-prompt-content {
   width: 100%;
   min-width: 0;
-  gap: 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .wb-pinned-prompt-content.is-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
   max-height: calc(3 * 1.62em);
   overflow: hidden;
 }

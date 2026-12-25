@@ -446,5 +446,71 @@ describe('Extracted Chat Stream Module', () => {
       }),
     );
     expect(root.querySelector('[data-msg-id="u-1"]')).toBe(firstMsgEl);
+    root.remove();
+  });
+
+  it('renders user prompts as literal plain text without Markdown or raw JSON output formatting', () => {
+    const rawJsonUserPrompt = [
+      JSON.stringify(
+        {
+          url: '/project/1124fef2-1c57-46b9-87fe-dd7e59896510',
+          boxTag: 'FLOW-CREATIVE-AGENT-PROMPT-BOX',
+          items: Array.from({ length: 28 }, (_, i) => ({
+            id: `node-${i + 1}`,
+            snippet: '<div class="compact-layout agent-card">raw</div>',
+          })),
+        },
+        null,
+        2,
+      ),
+      '---',
+      '### **没有触发** `foo`',
+    ].join('\n');
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const app = mountWorkbenchApp(root, makeController());
+
+    app.updateState(
+      makeDashboardState({
+        checkpoint: makeCheckpoint({
+          state: 'COMPLETED',
+          round: 1,
+          messages: [
+            {
+              id: 'u-raw-json',
+              role: 'user',
+              round: 1,
+              timestampMs: 1_700_000_000_000,
+              parts: [{ kind: 'text', text: rawJsonUserPrompt }],
+            },
+            {
+              id: 'a-md',
+              role: 'assistant',
+              round: 1,
+              timestampMs: 1_700_000_005_000,
+              parts: [{ kind: 'text', text: '**已排查** `flow.content.ts`' }],
+            },
+          ],
+        }),
+      }),
+    );
+
+    const userBubble = root.querySelector<HTMLElement>('[data-msg-id="u-raw-json"] .wb-user-bubble')!;
+    const userContent = userBubble.querySelector<HTMLElement>('.wb-user-bubble-content')!;
+    expect(userContent.classList.contains('md-body')).toBe(false);
+    expect(userContent.classList.contains('is-clamped')).toBe(true);
+    expect(userContent.children.length).toBe(0);
+    expect(userContent.textContent).toBe(rawJsonUserPrompt);
+    expect(userBubble.querySelector('.md-code-wrap')).toBeNull();
+    expect(userBubble.querySelector('[data-testid="md-raw-output-block"]')).toBeNull();
+    expect(userBubble.querySelector('hr, strong, code, pre, h3, h4, h5')).toBeNull();
+
+    // Assistant replies continue rendering Markdown normally
+    const assistantBody = root.querySelector<HTMLElement>('.wb-msg-assistant .wb-assistant-body')!;
+    expect(assistantBody.querySelector('strong')?.textContent).toBe('已排查');
+    expect(assistantBody.querySelector('code.md-inline-code')?.textContent).toBe('flow.content.ts');
+
+    root.remove();
   });
 });

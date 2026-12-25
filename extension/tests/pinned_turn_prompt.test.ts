@@ -514,5 +514,78 @@ describe('Pinned Turn Prompt (Original Bubble Style + Seamless Handoff)', () => 
     expect(pinnedCss).toContain('color: var(--text-user-bubble);');
     expect(pinnedCss).toContain('align-items: flex-end;');
     expect(pinnedCss).not.toContain('backdrop-filter');
+    expect(pinnedCss).toContain('white-space: pre-wrap;');
+  });
+
+  it('renders pinned prompt content as plain text without Markdown or raw JSON cards', () => {
+    const rawPrompt = [
+      JSON.stringify(
+        {
+          url: '/project/demo',
+          boxTag: 'FLOW-CREATIVE-AGENT-PROMPT-BOX',
+          entries: Array.from({ length: 30 }, (_, i) => ({
+            index: i,
+            html: `<button data-id="${i}">Submit</button>`,
+          })),
+        },
+        null,
+        2,
+      ),
+      '---',
+      '**没有触发**',
+    ].join('\n');
+
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const ui = mountWorkbenchApp(root, makeController());
+
+    ui.updateState(
+      makeMultiTurnState({
+        messages: [
+          {
+            id: 'm-u-raw',
+            role: 'user',
+            round: 1,
+            timestampMs: 1_700_000_000_000,
+            parts: [{ kind: 'text', text: rawPrompt }],
+          },
+          {
+            id: 'm-a-raw',
+            role: 'assistant',
+            round: 1,
+            timestampMs: 1_700_000_005_000,
+            parts: [{ kind: 'text', text: '正在分析日志。' }],
+          },
+        ],
+      }),
+    );
+
+    const stream = root.querySelector<HTMLElement>('.wb-stream')!;
+    const streamInner = root.querySelector<HTMLElement>('.wb-stream-inner')!;
+    const rail = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-rail"]')!;
+    const contentEl = root.querySelector<HTMLElement>('[data-testid="wb-pinned-prompt-content"]')!;
+    const turn = root.querySelector<HTMLElement>('[data-testid="wb-turn"]')!;
+    const promptEl = turn.querySelector<HTMLElement>('[data-turn-prompt="1"]')!;
+    const bubbleEl = promptEl.querySelector<HTMLElement>('.wb-user-bubble')!;
+
+    Object.defineProperty(stream, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(stream, 'scrollHeight', { configurable: true, get: () => 1600 });
+    stream.scrollTop = 360;
+    mockRect(stream, 40, 540);
+    mockRect(streamInner, 68 - 360, 1600 - 360);
+    mockRect(turn, 68 - 360, 1100 - 360);
+    mockRect(promptEl, 68 - 360, 168 - 360);
+    mockRect(bubbleEl, 68 - 360, 168 - 360);
+
+    stream.dispatchEvent(new Event('scroll'));
+
+    expect(rail.hidden).toBe(false);
+    expect(contentEl.classList.contains('md-body')).toBe(false);
+    expect(contentEl.classList.contains('is-clamped')).toBe(true);
+    expect(contentEl.children.length).toBe(0);
+    expect(contentEl.textContent).toBe(rawPrompt);
+    expect(contentEl.querySelector('.md-code-wrap, [data-testid="md-raw-output-block"], hr, strong')).toBeNull();
+
+    root.remove();
   });
 });

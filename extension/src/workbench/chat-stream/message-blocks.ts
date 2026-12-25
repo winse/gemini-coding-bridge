@@ -115,9 +115,9 @@ export function renderUserMessageBlock(
       bubble.dataset.rawUserText = part.text;
       const content = el(
         'div',
-        `wb-user-bubble-content md-body ${!isExpanded ? 'is-clamped' : ''}`.trim(),
+        `wb-user-bubble-content ${!isExpanded ? 'is-clamped' : ''}`.trim(),
       );
-      renderSafeMarkdown(content, part.text);
+      content.textContent = part.text;
       bubble.appendChild(content);
 
       if (collapsible) {

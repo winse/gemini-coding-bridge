@@ -38,7 +38,6 @@ import {
 } from '../../src/storage/preferences';
 import { LocalProjectRecord } from '../../src/storage/projects';
 import { createWorkbenchIcon } from '../../src/workbench/icons';
-import { renderSafeMarkdown } from '../../src/workbench/markdown';
 import {
   OPTIMISTIC_CHAT_MSG_PREFIX,
   OptimisticPendingSend,
@@ -739,8 +738,7 @@ export function mountWorkbenchApp(
       pinnedPromptRawText = resolution.rawText;
       pinnedPromptCollapsible = resolution.isCollapsible;
 
-      content.textContent = '';
-      renderSafeMarkdown(content, resolution.rawText);
+      content.textContent = resolution.rawText;
 
       if (resolution.attachmentCount > 0) {
         attachEl.textContent = `${resolution.attachmentCount} 个附件`;
@@ -2250,7 +2248,7 @@ export function mountWorkbenchApp(
       pinnedPromptBubble.setAttribute('aria-label', '当前对话提问');
       pinnedPromptBubble.title = '点击回到原提问位置';
 
-      const pinnedPromptContent = el('div', 'wb-pinned-prompt-content md-body');
+      const pinnedPromptContent = el('div', 'wb-pinned-prompt-content');
       pinnedPromptContent.dataset.testid = 'wb-pinned-prompt-content';
 
       const pinnedPromptAttach = el('span', 'wb-pinned-prompt-attach');
