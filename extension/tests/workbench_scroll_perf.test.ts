@@ -6,6 +6,7 @@ import { mountWorkbenchApp, WorkbenchController } from '../entrypoints/workbench
 import { BridgeDashboardState } from '../src/runtime-messages';
 import { ChatMessage, TaskCheckpoint } from '../src/storage/indexeddb';
 import { mountWorkbenchComposerImages } from '../src/workbench/composer-images';
+import { DockUiController, enhanceWorkbenchWithDockUi } from '../src/workbench/dock-workbench-ui';
 import { mountWorkbenchMessageEditor } from '../src/workbench/message-editor-ui';
 import {
   areDashboardStatesEqual,
@@ -17,7 +18,9 @@ import {
   reconcileKeyedChildren,
 } from '../src/workbench/stream-reconcile';
 
-function makeController(overrides: Partial<WorkbenchController> = {}): WorkbenchController {
+function makeController(
+  overrides: Partial<WorkbenchController & DockUiController> = {},
+): WorkbenchController & DockUiController {
   return {
     openSetupPage: vi.fn(async () => undefined),
     openActivityPage: vi.fn(async () => undefined),
@@ -187,6 +190,7 @@ function makeLongActiveRunState(params: {
       state: 'WAIT_AI',
       messages,
       logs,
+      operations: [],
       streamingText: params.streamingText ?? 'Thinking...',
       modifiedFiles: [],
       subagents: [],
@@ -423,5 +427,201 @@ describe('Workbench Content Area Scroll Performance Optimizations', () => {
     const scrollBtnBlock = css.match(/\.wb-scroll-bottom-btn\s*\{[^}]*\}/)?.[0] ?? '';
     expect(scrollBtnBlock).toContain('rgba(255, 255, 255, 0.96)');
     expect(scrollBtnBlock).not.toContain('backdrop-filter');
+
+    const sessListBlock = css.match(/\.wb-session-list\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sessListBlock).toContain('overflow-anchor: none;');
+    expect(sessListBlock).toContain('overscroll-behavior: contain;');
+
+    const rightBodyBlock = css.match(/\.wb-right-body\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(rightBodyBlock).toContain('overflow-anchor: none;');
+    expect(rightBodyBlock).toContain('overscroll-behavior: contain;');
+    expect(css).toMatch(/\.wb-right-body > \*\s*\{[^}]*flex-shrink:\s*0;/s);
+  });
+
+  it('keeps right inspector 配置项 scrolled to bottom (no jump to middle) when center loads new content or settings rebuild with V8 Dock card', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    try {
+      const ctrl = makeController();
+      const baseApp = mountWorkbenchApp(root, ctrl);
+      const app = enhanceWorkbenchWithDockUi(root, ctrl, baseApp);
+
+      const state1 = makeLongActiveRunState({
+        roundCount: 19,
+        streamingText: '正在排查第 19 轮问题…',
+      });
+      state1.checkpoint!.state = 'WAIT_AI';
+      state1.checkpoint!.round = 19;
+      state1.outputFilter = {
+        enableBuiltinCompactor: true,
+        enableRtk: true,
+        rtk: { enabled: true, available: false },
+      };
+      app.updateState(state1);
+
+      // Open right inspector and switch to 配置项 (progress) tab
+      const toggleRightBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]');
+      if (toggleRightBtn && root.querySelector('.wb-layout')?.classList.contains('hide-right')) {
+        toggleRightBtn.click();
+      }
+      const progressTab = root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-progress"]')!;
+      expect(progressTab).not.toBeNull();
+      progressTab.click();
+
+      const rBody = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
+      expect(rBody.dataset.rightTab).toBe('progress');
+      const dockCardBefore = rBody.querySelector<HTMLElement>('[data-testid="wb-dock-settings-card"]')!;
+      const filterCardBefore = rBody.querySelector<HTMLElement>('[data-testid="wb-output-filter-card"]')!;
+      const handoffCardBefore = rBody.querySelector<HTMLElement>('[data-testid="wb-progress-handoff-card"]')!;
+      expect(dockCardBefore).not.toBeNull();
+      expect(filterCardBefore).not.toBeNull();
+      expect(handoffCardBefore).not.toBeNull();
+
+      // Simulate Chromium's real layout + scrollTop clamping behavior:
+      // - Without the ~400px V8 Dock card, scrollHeight is 1400 (max scrollTop = 600)
+      // - With the V8 Dock card present, scrollHeight is 1800 (max scrollTop = 1000)
+      // Any DOM replacement that temporarily drops the Dock card clamps scrollTop down to 600!
+      let rawScrollTop = 0;
+      const clientHeight = 800;
+      const computeScrollHeight = () =>
+        rBody.querySelector('[data-testid="wb-dock-settings-card"]') ? 1800 : 1400;
+      const clampScrollTop = () => {
+        const maxTop = Math.max(0, computeScrollHeight() - clientHeight);
+        if (rawScrollTop > maxTop) rawScrollTop = maxTop;
+        if (rawScrollTop < 0) rawScrollTop = 0;
+      };
+      Object.defineProperty(rBody, 'clientHeight', { configurable: true, get: () => clientHeight });
+      Object.defineProperty(rBody, 'scrollHeight', { configurable: true, get: computeScrollHeight });
+      Object.defineProperty(rBody, 'scrollTop', {
+        configurable: true,
+        get: () => rawScrollTop,
+        set: (v: number) => {
+          rawScrollTop = Number(v) || 0;
+          clampScrollTop();
+        },
+      });
+      const origReplaceChildren = rBody.replaceChildren.bind(rBody);
+      rBody.replaceChildren = (...nodes: (Node | string)[]) => {
+        origReplaceChildren(...nodes);
+        clampScrollTop();
+      };
+
+      // User scrolls right panel all the way to the bottom (Image 2 state: scrollTop = 1000)
+      rBody.scrollTop = 1000;
+      expect(rBody.scrollTop).toBe(1000);
+
+      // 1. Center content loads round 20 + state changes (feedback activityLine/nextActionHint change)
+      const state2 = makeLongActiveRunState({
+        roundCount: 20,
+        streamingText: '已提交第 20 轮上下文，正在等待 Gemini 回复...',
+      });
+      state2.checkpoint!.state = 'EXECUTE';
+      state2.checkpoint!.round = 20;
+      state2.outputFilter = state1.outputFilter;
+      app.updateState(state2);
+
+      // Scrollbar must stay pinned at exact bottom (1000), NOT jump to 600 (middle)!
+      expect(rBody.scrollTop).toBe(1000);
+      // Progress tab DOM & Dock card must be patched in-place without rebuilding!
+      expect(rBody.querySelector('[data-testid="wb-dock-settings-card"]')).toBe(dockCardBefore);
+      expect(rBody.querySelector('[data-testid="wb-output-filter-card"]')).toBe(filterCardBefore);
+      expect(rBody.querySelector('[data-testid="wb-progress-handoff-card"]')).toBe(handoffCardBefore);
+      expect(handoffCardBefore.textContent).toContain('执行工具调用');
+
+      // 2. Center advances again to round 21 WAIT_AI
+      const state3 = makeLongActiveRunState({
+        roundCount: 21,
+        streamingText: 'Thinking on round 21...',
+      });
+      state3.checkpoint!.state = 'WAIT_AI';
+      state3.checkpoint!.round = 21;
+      state3.outputFilter = state1.outputFilter;
+      app.updateState(state3);
+      expect(rBody.scrollTop).toBe(1000);
+      expect(rBody.querySelector('[data-testid="wb-dock-settings-card"]')).toBe(dockCardBefore);
+      expect(handoffCardBefore.textContent).toContain('21');
+
+      // 3. Even when a structural setting inside 配置项 changes (forcing rBody rebuild),
+      //    preserving the Dock card before replaceChildren prevents scrollTop clamping!
+      const state4 = makeLongActiveRunState({
+        roundCount: 21,
+        streamingText: 'Thinking on round 21...',
+      });
+      state4.checkpoint!.state = 'WAIT_AI';
+      state4.checkpoint!.round = 21;
+      state4.outputFilter = {
+        enableBuiltinCompactor: true,
+        enableRtk: false,
+        rtk: { enabled: false, available: false },
+      };
+      app.updateState(state4);
+      expect(rBody.scrollTop).toBe(1000);
+      expect(rBody.querySelector('[data-testid="wb-dock-settings-card"]')).not.toBeNull();
+
+      // 4. Updating a V8 Dock preference while scrolled to the bottom also keeps scrollTop = 1000!
+      const state5 = makeLongActiveRunState({
+        roundCount: 21,
+        streamingText: 'Thinking on round 21...',
+      });
+      state5.checkpoint!.state = 'WAIT_AI';
+      state5.checkpoint!.round = 21;
+      state5.outputFilter = state4.outputFilter;
+      state5.preferences = { ...state5.preferences, dockMaxConcurrentSlots: 4 };
+      app.updateState(state5);
+      expect(rBody.scrollTop).toBe(1000);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it('maintains strictly independent scroll positions across left, center, and right panels during live updates', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    try {
+      const ctrl = makeController();
+      const app = enhanceWorkbenchWithDockUi(root, ctrl, mountWorkbenchApp(root, ctrl));
+
+      const s1 = makeLongActiveRunState({ roundCount: 10, streamingText: 'round 10 streaming' });
+      s1.checkpoint!.round = 10;
+      s1.checkpoint!.state = 'WAIT_AI';
+      app.updateState(s1);
+
+      const layout = root.querySelector<HTMLElement>('.wb-layout')!;
+      if (layout.classList.contains('hide-right')) {
+        root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')?.click();
+      }
+      root.querySelector<HTMLButtonElement>('[data-testid="wb-rtab-progress"]')!.click();
+
+      const leftList = root.querySelector<HTMLElement>('.wb-session-list')!;
+      const centerStream = root.querySelector<HTMLElement>('.wb-stream')!;
+      const rightBody = root.querySelector<HTMLElement>('[data-testid="wb-right-body"]')!;
+
+      Object.defineProperty(centerStream, 'clientHeight', { configurable: true, get: () => 600 });
+      Object.defineProperty(centerStream, 'scrollHeight', { configurable: true, get: () => 5000 });
+      centerStream.scrollTop = 4400;
+      centerStream.dispatchEvent(new Event('scroll'));
+      centerStream.scrollTop = 1250;
+      centerStream.dispatchEvent(new Event('scroll'));
+
+      leftList.scrollTop = 340;
+      rightBody.scrollTop = 920;
+
+      // Push a state update that changes left sidebar (round/state), center stream (new round),
+      // and right progress card (feedback) simultaneously
+      const s2 = makeLongActiveRunState({ roundCount: 11, streamingText: 'round 11 executing' });
+      s2.checkpoint!.round = 11;
+      s2.checkpoint!.state = 'EXECUTE';
+      app.updateState(s2);
+
+      // All three scroll containers remain persistent DOM nodes with independent scrollTops
+      expect(root.querySelector('.wb-session-list')).toBe(leftList);
+      expect(root.querySelector('.wb-stream')).toBe(centerStream);
+      expect(root.querySelector('[data-testid="wb-right-body"]')).toBe(rightBody);
+      expect(leftList.scrollTop).toBe(340);
+      expect(centerStream.scrollTop).toBe(1250);
+      expect(rightBody.scrollTop).toBe(920);
+    } finally {
+      root.remove();
+    }
   });
 });

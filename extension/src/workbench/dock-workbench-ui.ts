@@ -307,17 +307,24 @@ export function enhanceWorkbenchWithDockUi<T extends StateUpdatableApp>(
       return;
     }
 
+    const prevScrollTop = rBody.scrollTop;
+    const prevScrollLeft = rBody.scrollLeft;
     const nextCard = buildDockSettingsCard();
     if (existing) {
       existing.replaceWith(nextCard);
-      return;
-    }
-
-    const filterCard = rBody.querySelector('[data-testid="wb-output-filter-card"]');
-    if (filterCard && filterCard.parentElement === rBody) {
-      rBody.insertBefore(nextCard, filterCard);
     } else {
-      rBody.appendChild(nextCard);
+      const filterCard = rBody.querySelector('[data-testid="wb-output-filter-card"]');
+      if (filterCard && filterCard.parentElement === rBody) {
+        rBody.insertBefore(nextCard, filterCard);
+      } else {
+        rBody.appendChild(nextCard);
+      }
+    }
+    if (rBody.scrollTop !== prevScrollTop) {
+      rBody.scrollTop = prevScrollTop;
+    }
+    if (rBody.scrollLeft !== prevScrollLeft) {
+      rBody.scrollLeft = prevScrollLeft;
     }
   }
 
@@ -514,8 +521,30 @@ export function enhanceWorkbenchWithDockUi<T extends StateUpdatableApp>(
   app.updateState = (next: BridgeDashboardState) => {
     latestState = next;
     rebuildDockIndex(next);
+    const rBodyBefore = root.querySelector<HTMLElement>('.wb-right-body');
+    const prevRightViewKey = rBodyBefore?.dataset.rightViewKey ?? null;
+    const prevRightScrollTop = rBodyBefore ? rBodyBefore.scrollTop : 0;
+    const prevRightScrollLeft = rBodyBefore ? rBodyBefore.scrollLeft : 0;
+    const prevRightHadDockCard = Boolean(
+      rBodyBefore?.querySelector('[data-testid="wb-dock-settings-card"]'),
+    );
     origUpdateState(next);
     syncAllDockDecorations();
+    const rBodyAfter = root.querySelector<HTMLElement>('.wb-right-body');
+    if (
+      rBodyAfter &&
+      prevRightHadDockCard &&
+      prevRightViewKey !== null &&
+      rBodyAfter.dataset.rightViewKey === prevRightViewKey &&
+      rBodyAfter.dataset.rightTab === 'progress'
+    ) {
+      if (rBodyAfter.scrollTop !== prevRightScrollTop) {
+        rBodyAfter.scrollTop = prevRightScrollTop;
+      }
+      if (rBodyAfter.scrollLeft !== prevRightScrollLeft) {
+        rBodyAfter.scrollLeft = prevRightScrollLeft;
+      }
+    }
   };
 
   return app;

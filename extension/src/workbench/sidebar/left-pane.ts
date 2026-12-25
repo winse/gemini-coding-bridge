@@ -46,6 +46,7 @@ export interface LeftSidebarPaneRenderParams {
 export interface LeftSidebarPaneRenderResult {
   rebuiltSessList: HTMLElement | null;
   prevSessScrollTop: number;
+  prevSessScrollLeft: number;
   shouldRebuildLeftPane: boolean;
 }
 
@@ -164,13 +165,24 @@ export function renderLeftSidebarPane(
 
   let rebuiltSessList: HTMLElement | null = null;
   let prevSessScrollTop = 0;
+  let prevSessScrollLeft = 0;
 
   if (!shouldRebuildLeftPane) {
-    return { rebuiltSessList, prevSessScrollTop, shouldRebuildLeftPane };
+    return { rebuiltSessList, prevSessScrollTop, prevSessScrollLeft, shouldRebuildLeftPane };
   }
 
-  const prevSessList = leftPane.querySelector<HTMLElement>('.wb-session-list');
+  const prevDirectChildren = Array.from(leftPane.children).filter(
+    (node): node is HTMLElement => node instanceof HTMLElement,
+  );
+  const prevBrandBar =
+    prevDirectChildren.find((node) => node.classList.contains('wb-brand-bar')) ?? null;
+  const prevSessList =
+    prevDirectChildren.find((node) => node.classList.contains('wb-session-list')) ??
+    leftPane.querySelector<HTMLElement>('.wb-session-list');
+  const prevLeftFooter =
+    prevDirectChildren.find((node) => node.classList.contains('wb-left-footer')) ?? null;
   prevSessScrollTop = prevSessList ? prevSessList.scrollTop : 0;
+  prevSessScrollLeft = prevSessList ? prevSessList.scrollLeft : 0;
   const manifestVersion =
     typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
       ? chrome.runtime.getManifest()?.version
@@ -486,7 +498,7 @@ export function renderLeftSidebarPane(
     }
   };
 
-  const sessList = el('div', 'wb-session-list');
+  const sessList = document.createDocumentFragment();
 
   // Section A: Pinned conversations
   if (sidebarTree.pinnedItems.length > 0) {
@@ -863,9 +875,31 @@ export function renderLeftSidebarPane(
   } else {
     leftFooter.append(hostLine);
   }
-  leftPane.replaceChildren(brandBar, sessList, leftFooter);
-  rebuiltSessList = sessList;
+  if (
+    prevBrandBar &&
+    prevSessList &&
+    prevSessList.parentElement === leftPane &&
+    prevLeftFooter
+  ) {
+    // Keep `.wb-session-list` mounted across updates so its independent scroll container
+    // never detaches or interrupts scrolling while center/right panels update.
+    prevBrandBar.replaceWith(brandBar);
+    prevSessList.replaceChildren(sessList);
+    prevLeftFooter.replaceWith(leftFooter);
+    if (prevSessScrollTop > 0) {
+      prevSessList.scrollTop = prevSessScrollTop;
+    }
+    if (prevSessScrollLeft > 0) {
+      prevSessList.scrollLeft = prevSessScrollLeft;
+    }
+    rebuiltSessList = prevSessList;
+  } else {
+    const nextSessList = el('div', 'wb-session-list');
+    nextSessList.appendChild(sessList);
+    leftPane.replaceChildren(brandBar, nextSessList, leftFooter);
+    rebuiltSessList = nextSessList;
+  }
   store.lastLeftPaneSignature = leftPaneSignature;
 
-  return { rebuiltSessList, prevSessScrollTop, shouldRebuildLeftPane };
+  return { rebuiltSessList, prevSessScrollTop, prevSessScrollLeft, shouldRebuildLeftPane };
 }

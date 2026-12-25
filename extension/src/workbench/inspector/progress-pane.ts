@@ -49,6 +49,32 @@ export interface ProgressSettingsInspectorPaneContext {
   showToast: (message: string) => void;
 }
 
+export function patchProgressFeedbackInPlace(
+  container: HTMLElement,
+  feedback: Pick<TurnFeedbackModel, 'activityLine' | 'nextActionHint'> | null,
+): boolean {
+  const handoffCard = container.querySelector<HTMLElement>(
+    '[data-testid="wb-progress-handoff-card"]',
+  );
+  if (!handoffCard) return false;
+  const activityEl = handoffCard.querySelector<HTMLElement>(
+    '[data-role="progress-activity-line"]',
+  );
+  const hintEl = handoffCard.querySelector<HTMLElement>(
+    '[data-role="progress-next-action-hint"]',
+  );
+  if (!activityEl || !hintEl) return false;
+
+  const hasFeedback = Boolean(feedback);
+  const nextActivity = feedback?.activityLine ?? '';
+  const nextHint = feedback?.nextActionHint ?? '';
+  if (activityEl.hidden !== !hasFeedback) activityEl.hidden = !hasFeedback;
+  if (activityEl.textContent !== nextActivity) activityEl.textContent = nextActivity;
+  if (hintEl.hidden !== !hasFeedback) hintEl.hidden = !hasFeedback;
+  if (hintEl.textContent !== nextHint) hintEl.textContent = nextHint;
+  return true;
+}
+
 export function renderProgressSettingsInspectorPane(
   container: HTMLElement,
   ctx: ProgressSettingsInspectorPaneContext,
@@ -324,11 +350,15 @@ export function renderProgressSettingsInspectorPane(
 
   // Session Progress & Dual-Platform Hot-Standby Handoff Card
   const handoffCard = el('div', 'wb-fleet-card');
+  handoffCard.dataset.testid = 'wb-progress-handoff-card';
   handoffCard.appendChild(el('strong', undefined, '当前进度与切换平台'));
-  if (ctx.feedback) {
-    handoffCard.appendChild(el('div', 'wb-muted', ctx.feedback.activityLine));
-    handoffCard.appendChild(el('div', 'wb-muted', ctx.feedback.nextActionHint));
-  }
+  const activityLineEl = el('div', 'wb-muted', ctx.feedback?.activityLine ?? '');
+  activityLineEl.dataset.role = 'progress-activity-line';
+  activityLineEl.hidden = !ctx.feedback;
+  const nextActionHintEl = el('div', 'wb-muted', ctx.feedback?.nextActionHint ?? '');
+  nextActionHintEl.dataset.role = 'progress-next-action-hint';
+  nextActionHintEl.hidden = !ctx.feedback;
+  handoffCard.append(activityLineEl, nextActionHintEl);
 
   const handoffActions = el('div', 'wb-composer-left');
   handoffActions.style.flexWrap = 'wrap';

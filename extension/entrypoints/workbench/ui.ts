@@ -87,6 +87,7 @@ import {
   buildRightInspectorTabsConfig,
   collectDiffLogs,
   computeFleetStructuralSignature,
+  computeProgressStructuralSignature,
   computeRightInspectorSignature,
   createDiffFullscreenController,
   DiffViewMode,
@@ -95,6 +96,7 @@ import {
   findFleetTargetElement,
   fleetJumpTargetKey,
   FleetJumpTarget,
+  patchProgressFeedbackInPlace,
   patchRunningBackgroundJobsInPlace,
   renderDiffInspectorPane,
   renderFleetInspectorPane,
@@ -375,6 +377,7 @@ export function mountWorkbenchApp(
   let lastRightBodySignature: string | null = null;
   let lastRightBodyViewKey: string | null = null;
   let lastRightFleetStructuralSig: string | null = null;
+  let lastRightProgressStructuralSig: string | null = null;
   let lastAppliedPaneWidthKey: string | null = null;
   const streamNodeCache = new Map<string, KeyedNodeEntry>();
   const pendingUserBubbleChecks: Array<{
@@ -2399,6 +2402,7 @@ export function mountWorkbenchApp(
       lastRightBodySignature = null;
       lastRightBodyViewKey = null;
       lastRightFleetStructuralSig = null;
+      lastRightProgressStructuralSig = null;
       lastAppliedPaneWidthKey = null;
       activeStreamEl = boundStream;
       activeScrollBtnEl = boundScrollBtn;
@@ -2533,7 +2537,8 @@ export function mountWorkbenchApp(
     };
 
     // ================= LEFT PANE =================
-    const { rebuiltSessList, prevSessScrollTop, shouldRebuildLeftPane } = renderLeftSidebarPane({
+    const { rebuiltSessList, prevSessScrollTop, prevSessScrollLeft, shouldRebuildLeftPane } =
+      renderLeftSidebarPane({
       leftPane,
       store: sidebarStore,
       deps: sidebarDeps,
@@ -3525,6 +3530,7 @@ export function mountWorkbenchApp(
       lastRightBodySignature = null;
       lastRightBodyViewKey = rightBodyViewKey;
       lastRightFleetStructuralSig = null;
+      lastRightProgressStructuralSig = null;
     } else {
       const reversedLogs = [...(cp?.logs ?? [])].reverse();
       const currentMcpWorkspaceId =
@@ -3595,6 +3601,25 @@ export function mountWorkbenchApp(
             })
           : null;
 
+      const progressStructuralSig =
+        rightTab === 'progress'
+          ? computeProgressStructuralSignature({
+              followUpBehavior,
+              workbenchModeScope: state?.preferences.workbenchModeScope,
+              compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
+              currentApprovalPolicy,
+              bootstrapIncludeLessonDisciplineRule:
+                state?.preferences.bootstrapIncludeLessonDisciplineRule !== false,
+              bootstrapIncludeGlobalLessons:
+                state?.preferences.bootstrapIncludeGlobalLessons !== false,
+              outFilter,
+              compactionText,
+              platform: cp?.platform ?? currentPlatform,
+              canFailover: Boolean(controller.failoverPlatform),
+              canUpdateFilter: Boolean(controller.updateOutputFilter),
+            })
+          : null;
+
       let patchedFleetInPlace = false;
       if (
         shouldRebuildRightBody &&
@@ -3612,11 +3637,34 @@ export function mountWorkbenchApp(
         }
       }
 
-      if (shouldRebuildRightBody && !patchedFleetInPlace) {
+      let patchedProgressInPlace = false;
+      if (
+        shouldRebuildRightBody &&
+        rightTab === 'progress' &&
+        !layoutFreshlyMounted &&
+        !viewKeyChanged &&
+        progressStructuralSig !== null &&
+        progressStructuralSig === lastRightProgressStructuralSig
+      ) {
+        if (patchProgressFeedbackInPlace(rBody, feedback)) {
+          patchedProgressInPlace = true;
+          lastRightBodySignature = rightBodySignature;
+        }
+      }
+
+      if (shouldRebuildRightBody && !patchedFleetInPlace && !patchedProgressInPlace) {
         rightBodyRebuilt = true;
         const preserveRightScroll = !viewKeyChanged && lastRightBodyViewKey === rightBodyViewKey;
         const prevRightBodyScrollTop = preserveRightScroll ? rBody.scrollTop : 0;
         const prevRightBodyScrollLeft = preserveRightScroll ? rBody.scrollLeft : 0;
+        const preservedDockCard =
+          rightTab === 'progress' && preserveRightScroll
+            ? (Array.from(rBody.children).find(
+                (node): node is HTMLElement =>
+                  node instanceof HTMLElement &&
+                  node.dataset.testid === 'wb-dock-settings-card',
+              ) ?? null)
+            : null;
         const prevRightInnerScrolls = preserveRightScroll
           ? Array.from(
               rBody.querySelectorAll<HTMLElement>('.wb-diff-box, .wb-subagent-log-list, .wb-pre'),
@@ -3785,6 +3833,19 @@ export function mountWorkbenchApp(
             openActivityPage: () => controller.openActivityPage(),
             showToast,
           });
+          // Preserve any externally injected V8 Dock settings card in its exact slot BEFORE
+          // `rBody.replaceChildren(...)` so `rBody.scrollHeight` never temporarily shrinks and
+          // clamps `rBody.scrollTop` upward before the Dock enhancer runs!
+          if (preservedDockCard) {
+            const filterCard = nextBodyTarget.querySelector(
+              '[data-testid="wb-output-filter-card"]',
+            );
+            if (filterCard && filterCard.parentElement === nextBodyTarget) {
+              nextBodyTarget.insertBefore(preservedDockCard, filterCard);
+            } else {
+              nextBodyTarget.appendChild(preservedDockCard);
+            }
+          }
         }
 
         while (nextBodyTarget.firstChild) {
@@ -3794,6 +3855,7 @@ export function mountWorkbenchApp(
         lastRightBodySignature = rightBodySignature;
         lastRightBodyViewKey = rightBodyViewKey;
         lastRightFleetStructuralSig = fleetStructuralSig;
+        lastRightProgressStructuralSig = progressStructuralSig;
 
         if (viewKeyChanged) {
           rBody.scrollTop = 0;
@@ -3900,8 +3962,13 @@ export function mountWorkbenchApp(
       }
       activeFleetJumpLanding = null;
     }
-    if (rebuiltSessList && prevSessScrollTop > 0) {
-      rebuiltSessList.scrollTop = prevSessScrollTop;
+    if (rebuiltSessList) {
+      if (prevSessScrollTop > 0 && rebuiltSessList.scrollTop !== prevSessScrollTop) {
+        rebuiltSessList.scrollTop = prevSessScrollTop;
+      }
+      if (prevSessScrollLeft > 0 && rebuiltSessList.scrollLeft !== prevSessScrollLeft) {
+        rebuiltSessList.scrollLeft = prevSessScrollLeft;
+      }
     }
 
     if (toastMsg) {

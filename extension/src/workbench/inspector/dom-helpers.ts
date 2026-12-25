@@ -319,6 +319,37 @@ export interface RightInspectorSignatureParams {
   canUpdateFilter: boolean;
 }
 
+export function computeProgressStructuralSignature(params: {
+  followUpBehavior: FollowUpBehavior;
+  workbenchModeScope: WorkbenchModeScope | undefined;
+  compactNativePageHistory: boolean;
+  currentApprovalPolicy: ApprovalPolicy;
+  bootstrapIncludeLessonDisciplineRule: boolean;
+  bootstrapIncludeGlobalLessons: boolean;
+  outFilter: OutputFilterSnapshot | null | undefined;
+  compactionText: string | null;
+  platform: WebModelPlatform;
+  canFailover: boolean;
+  canUpdateFilter: boolean;
+}): string {
+  return hashStringFast(
+    JSON.stringify({
+      tab: 'progress',
+      followUpBehavior: params.followUpBehavior,
+      workbenchModeScope: normalizeWorkbenchModeScope(params.workbenchModeScope),
+      compactNativePageHistory: params.compactNativePageHistory,
+      currentApprovalPolicy: params.currentApprovalPolicy,
+      bootstrapIncludeLessonDisciplineRule: params.bootstrapIncludeLessonDisciplineRule,
+      bootstrapIncludeGlobalLessons: params.bootstrapIncludeGlobalLessons,
+      outFilter: params.outFilter,
+      compactionText: params.compactionText,
+      platform: params.platform,
+      canFailover: params.canFailover,
+      canUpdateFilter: params.canUpdateFilter,
+    }),
+  );
+}
+
 export function computeFleetStructuralSignature(params: {
   selectedSubagentId: string | null;
   subagents: SubagentSummaryRecord[];

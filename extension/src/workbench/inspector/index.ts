@@ -3,6 +3,7 @@ export {
   collectDiffLogs,
   computeDiffStats,
   computeFleetStructuralSignature,
+  computeProgressStructuralSignature,
   computeRightInspectorSignature,
   diffLogEntryKey,
   type DiffStats,
@@ -50,6 +51,7 @@ export {
 } from './mcp-pane';
 export {
   type ProgressSettingsInspectorPaneContext,
+  patchProgressFeedbackInPlace,
   renderProgressSettingsInspectorPane,
 } from './progress-pane';
 export {

@@ -291,6 +291,7 @@ body,
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   contain: layout style paint;
   padding: 6px 10px;
@@ -2745,12 +2746,17 @@ button.wb-live-status-row.wb-gemini-status-row.wb-live-status-clickable:focus-vi
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   contain: layout style paint;
   padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.wb-right-body > * {
+  flex-shrink: 0;
 }
 
 .wb-diff-box {
