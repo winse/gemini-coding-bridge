@@ -153,9 +153,15 @@ export async function switchFlowGenerationMode(
     return true;
   }
 
-  // Try opening dropdown mode switcher first
+  // Try opening dropdown mode switcher first (only for popup/button triggers, never plain
+  // non-popup tabs/tablists whose direct labels already failed matching above).
   const switcher = queryFlowAnchor(doc, 'modeSwitcher');
   if (switcher) {
+    const role = (switcher.element.getAttribute('role') ?? '').trim().toLowerCase();
+    const hasPopup = switcher.element.hasAttribute('aria-haspopup');
+    if ((role === 'tab' || role === 'tablist') && !hasPopup) {
+      return false;
+    }
     switcher.element.click();
     await sleep(60);
     const menuItems = Array.from(

@@ -329,6 +329,83 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     // `switchFlowGenerationMode('ingredients_to_video')` MUST NOT click the upload button
     expect(await switchFlowGenerationMode(document, 'ingredients_to_video')).toBe(false);
     expect(addIngrClicks).not.toHaveBeenCalled();
+
+    // Live `https://flow.google.com/` home route:
+    // - Unrelated Angular Material `<div role="tablist"><div role="tab">` (projects/gallery tabs)
+    //   MUST NOT false-match `modeSwitcher` or trigger a yellow degradation banner, even when a
+    //   stale learned selector `'main [role="tablist"] [role="tab"]'` was previously persisted.
+    // - `switchFlowGenerationMode` MUST NOT click unrelated tabs on `/`.
+    clearSelectorOverrides();
+    clearLearnedSelectors();
+    applyLearnedSelectors({
+      flow: {
+        modeSwitcher: ['main [role="tablist"] [role="tab"]'],
+      },
+    });
+    document.body.innerHTML = `
+      <main>
+        <button aria-label="More options" class="mdc-icon-button mat-mdc-icon-button mat-mdc-button-base mat-mdc-menu-trigger"></button>
+        <button type="button" aria-label="Upload" class="mdc-icon-button mat-mdc-icon-button mat-mdc-button-base mat-mdc-tooltip-trigger"></button>
+        <div role="textbox" contenteditable="true" aria-label="Create an ad, short film, moodboard" class="ProseMirror"></div>
+        <button type="submit" aria-label="Start generation" class="mdc-icon-button mat-mdc-icon-button mat-mdc-button-base generate-icon-button"></button>
+        <div role="tablist">
+          <div role="tab" aria-selected="true">Projects</div>
+          <div role="tab" aria-selected="false">Templates</div>
+        </div>
+        <button type="button" aria-label="Sort projects" class="mdc-icon-button mat-mdc-icon-button mat-mdc-button-base mat-mdc-menu-trigger"></button>
+        <button type="button" class="home-footer-button"></button>
+      </main>
+    `;
+    const homeTabClicks = vi.fn();
+    for (const tab of Array.from(document.querySelectorAll('[role="tab"]'))) {
+      tab.addEventListener('click', homeTabClicks);
+    }
+
+    const homeReport = probeFlowDomHealth(document, 'https://flow.google.com/');
+    expect(homeReport.status).toBe('healthy');
+    expect(homeReport.failedAnchors).toEqual([]);
+    expect(homeReport.degradedAnchors).toEqual([]);
+    expect(homeReport.anchors.find((a) => a.anchor === 'modeSwitcher')?.status).toBe('inactive');
+    expect(homeReport.anchors.find((a) => a.anchor === 'promptInput')?.status).toBe('ok');
+    expect(homeReport.anchors.find((a) => a.anchor === 'generateButton')?.status).toBe('ok');
+
+    const homeSnap = inspectFlowPage(document, 'https://flow.google.com/', {
+      autoDisableAgentMode: true,
+    });
+    expect(homeSnap.authenticated).toBe(true);
+    expect(homeSnap.activeRoute).toBe('/');
+    expect(homeSnap.degradedAnchors).toEqual([]);
+    expect(homeSnap.brokenAnchors).toEqual([]);
+
+    expect(await switchFlowGenerationMode(document, 'text_to_image')).toBe(false);
+    expect(homeTabClicks).not.toHaveBeenCalled();
+
+    // Genuine generation-mode tablist (`aria-label="Generation mode"`) stays `primary` & healthy,
+    // and missing target modes never trigger blind clicks on the tablist container.
+    clearSelectorOverrides();
+    clearLearnedSelectors();
+    document.body.innerHTML = `
+      <main>
+        <div role="tablist" aria-label="Generation mode">
+          <button role="tab" aria-selected="true">Create image</button>
+        </div>
+        <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+        <button type="submit" aria-label="Start generation" class="generate-icon-button"></button>
+      </main>
+    `;
+    const modeTablistClicks = vi.fn();
+    document.querySelector('[role="tablist"]')!.addEventListener('click', modeTablistClicks);
+    const modeTablistReport = probeFlowDomHealth(
+      document,
+      'https://flow.google.com/project/3d540b2e-be2a-4d73-b34f-5a6ed99405fe',
+    );
+    expect(modeTablistReport.status).toBe('healthy');
+    expect(modeTablistReport.degradedAnchors).toEqual([]);
+    expect(modeTablistReport.anchors.find((a) => a.anchor === 'modeSwitcher')?.matchedTier).toBe(
+      'primary',
+    );
+    expect(await switchFlowGenerationMode(document, 'ingredients_to_video')).toBe(false);
+    expect(modeTablistClicks).not.toHaveBeenCalled();
   });
 
   it('Phase 1.4: flow_inspect detects login state, remaining AI credits, models, Captcha, and auto-disables Flow Agent mode', () => {
