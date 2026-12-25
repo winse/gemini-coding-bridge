@@ -1,4 +1,5 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
+import { COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
 import type { FlowExtensionEvent } from '../adapter/flow/types';
 import type { TaskCheckpoint } from '../storage/indexeddb';
@@ -991,9 +992,9 @@ export class NativeHostClient implements ToolClient {
     // Long-running Flow media generation & FFmpeg post-production pipelines can legitimately run
     // for many minutes (Veo 3.1 video clips + batch cooldowns); never abort them at 65s.
     const timeoutMs =
-      params.name === 'flow_batch_run'
+      COMPILE_INCLUDE_FLOW_CODE && params.name === 'flow_batch_run'
         ? 1_800_000
-        : params.name === 'flow_assemble_video'
+        : COMPILE_INCLUDE_FLOW_CODE && params.name === 'flow_assemble_video'
           ? 600_000
           : 65_000;
     return this.requestSessionScoped(

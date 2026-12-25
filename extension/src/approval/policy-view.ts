@@ -1,4 +1,5 @@
 import { ToolPreviewInfo } from '../native/client';
+import { COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import { ApprovalPolicy } from '../storage/preferences';
 
 export type { ApprovalPolicy };
@@ -106,7 +107,10 @@ export function getApprovalPolicyMeta(policy: ApprovalPolicy | undefined): Appro
 
 export function buildApprovalCardModel(preview: ToolPreviewInfo): ApprovalCardModel {
   const isCommand = preview.tool === 'run_command' || preview.tool === 'start_job';
-  const isFlowTool = typeof preview.tool === 'string' && preview.tool.startsWith('flow_');
+  const isFlowTool =
+    COMPILE_INCLUDE_FLOW_CODE &&
+    typeof preview.tool === 'string' &&
+    preview.tool.startsWith('flow_');
   const headline = `待批准：${preview.summary}`;
   const subline = isCommand
     ? `工作目录：${preview.cwd === '.' || !preview.cwd ? '项目根目录' : preview.cwd}`
