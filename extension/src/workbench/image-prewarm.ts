@@ -48,6 +48,7 @@ export interface ComposerImagePrewarmer {
   handleImagesCleared(cleared: ComposerImageAttachment[]): void;
   handleContextChanged(next?: PrewarmTargetContext): void;
   prepareImagesForSubmit(pending: ComposerImageAttachment[]): Promise<void>;
+  discardPrewarmed(discarded: ComposerImageAttachment[]): Promise<void>;
   markSubmitted(submitted: ComposerImageAttachment[]): void;
   isPrewarmed(imageId: string): boolean;
   waitForIdle(): Promise<void>;
@@ -57,12 +58,26 @@ interface PrewarmedRecord {
   imageId: string;
   name: string;
   tabId: number;
+  conversationKey: string | null;
   contextKey: string;
   observedPreview: boolean;
 }
 
 function buildContextKey(tabId: number, conversationKey: string | null): string {
   return `${tabId}::${conversationKey ?? ''}`;
+}
+
+function isCompatibleTabContext(
+  recTabId: number,
+  recConvKey: string | null,
+  tabId: number,
+  convKey: string | null,
+): boolean {
+  if (recTabId !== tabId) return false;
+  if (recConvKey !== null && convKey !== null && recConvKey !== convKey) {
+    return false;
+  }
+  return true;
 }
 
 export function createComposerImagePrewarmer(
@@ -73,6 +88,7 @@ export function createComposerImagePrewarmer(
   const prewarmedById = new Map<string, PrewarmedRecord>();
   const queuedOrInFlightIds = new Set<string>();
   const canceledIds = new Set<string>();
+  const submittingIds = new Set<string>();
   let activeContextKey: string | null = null;
   let opChain: Promise<void> = Promise.resolve();
 
@@ -110,9 +126,18 @@ export function createComposerImagePrewarmer(
     activeContextKey = targetContextKey;
 
     const toQueue = targets.filter((img) => {
-      if (canceledIds.has(img.id)) return false;
+      if (canceledIds.has(img.id) || submittingIds.has(img.id)) return false;
       const existing = prewarmedById.get(img.id);
-      if (existing && existing.contextKey === targetContextKey) return false;
+      if (
+        existing &&
+        isCompatibleTabContext(existing.tabId, existing.conversationKey, targetTabId, ctx.conversationKey)
+      ) {
+        if (existing.conversationKey === null && ctx.conversationKey !== null) {
+          existing.conversationKey = ctx.conversationKey;
+          existing.contextKey = targetContextKey;
+        }
+        return false;
+      }
       if (queuedOrInFlightIds.has(img.id)) return false;
       return true;
     });
@@ -127,7 +152,11 @@ export function createComposerImagePrewarmer(
     for (const img of toQueue) {
       void enqueueOp(async () => {
         try {
-          if (canceledIds.has(img.id) || !isStillPendingInComposer(img.id)) {
+          if (
+            canceledIds.has(img.id) ||
+            submittingIds.has(img.id) ||
+            !isStillPendingInComposer(img.id)
+          ) {
             return;
           }
           const liveCtx = getContext();
@@ -137,7 +166,19 @@ export function createComposerImagePrewarmer(
           }
           const liveKey = buildContextKey(liveCtx.tabId, liveCtx.conversationKey);
           const already = prewarmedById.get(img.id);
-          if (already && already.contextKey === liveKey) {
+          if (
+            already &&
+            isCompatibleTabContext(
+              already.tabId,
+              already.conversationKey,
+              liveCtx.tabId,
+              liveCtx.conversationKey,
+            )
+          ) {
+            if (already.conversationKey === null && liveCtx.conversationKey !== null) {
+              already.conversationKey = liveCtx.conversationKey;
+              already.contextKey = liveKey;
+            }
             setState(img.id, 'ready');
             return;
           }
@@ -150,7 +191,14 @@ export function createComposerImagePrewarmer(
             .catch(() => null);
 
           if (resp?.ok && (resp.attachedCount ?? 1) > 0) {
-            if (canceledIds.has(img.id) || !isStillPendingInComposer(img.id)) {
+            // Note: when the user submits while prewarm is in-flight, `consumeImagesForSubmit`
+            // empties the composer BEFORE `prepareImagesForSubmit` awaits `opChain`.
+            // Checking `submittingIds` prevents mistakenly treating the actively-submitted image
+            // as canceled and triggering a redundant second upload.
+            if (
+              canceledIds.has(img.id) ||
+              (!isStillPendingInComposer(img.id) && !submittingIds.has(img.id))
+            ) {
               await bridge
                 .removeAttachedImages(liveCtx.tabId, {
                   names: [img.name],
@@ -162,20 +210,29 @@ export function createComposerImagePrewarmer(
             }
 
             const postCtx = getContext();
-            const postKey =
-              postCtx.tabId !== null
-                ? buildContextKey(postCtx.tabId, postCtx.conversationKey)
-                : null;
-            if (postKey !== liveKey) {
+            if (
+              postCtx.tabId !== null &&
+              !isCompatibleTabContext(
+                liveCtx.tabId,
+                liveCtx.conversationKey,
+                postCtx.tabId,
+                postCtx.conversationKey,
+              )
+            ) {
               setState(img.id, 'idle');
               return;
             }
 
+            const effectiveConvKey =
+              postCtx.tabId === liveCtx.tabId
+                ? (postCtx.conversationKey ?? liveCtx.conversationKey)
+                : liveCtx.conversationKey;
             prewarmedById.set(img.id, {
               imageId: img.id,
               name: img.name,
               tabId: liveCtx.tabId,
-              contextKey: liveKey,
+              conversationKey: effectiveConvKey,
+              contextKey: buildContextKey(liveCtx.tabId, effectiveConvKey),
               observedPreview: (resp.previewDelta ?? 0) > 0,
             });
             setState(img.id, 'ready');
@@ -206,12 +263,13 @@ export function createComposerImagePrewarmer(
       if (!rec) return;
 
       const ctx = getContext();
-      const currentKey =
-        ctx.tabId !== null ? buildContextKey(ctx.tabId, ctx.conversationKey) : null;
       const orderIdx = getPrewarmedOrderIndex(removed.id, rec.contextKey);
       prewarmedById.delete(removed.id);
 
-      if (currentKey === rec.contextKey && ctx.tabId !== null) {
+      if (
+        ctx.tabId !== null &&
+        isCompatibleTabContext(rec.tabId, rec.conversationKey, ctx.tabId, ctx.conversationKey)
+      ) {
         const targetTabId = ctx.tabId;
         const idxToUse = orderIdx >= 0 ? orderIdx : removedIndex;
         void enqueueOp(async () => {
@@ -230,15 +288,16 @@ export function createComposerImagePrewarmer(
     handleImagesCleared(cleared: ComposerImageAttachment[]) {
       if (!cleared || cleared.length === 0) return;
       const ctx = getContext();
-      const currentKey =
-        ctx.tabId !== null ? buildContextKey(ctx.tabId, ctx.conversationKey) : null;
 
       let hadPrewarmedInCurrentContext = false;
       for (const img of cleared) {
         canceledIds.add(img.id);
         const rec = prewarmedById.get(img.id);
         if (rec) {
-          if (currentKey && rec.contextKey === currentKey) {
+          if (
+            ctx.tabId !== null &&
+            isCompatibleTabContext(rec.tabId, rec.conversationKey, ctx.tabId, ctx.conversationKey)
+          ) {
             hadPrewarmedInCurrentContext = true;
           }
           prewarmedById.delete(img.id);
@@ -258,17 +317,65 @@ export function createComposerImagePrewarmer(
       }
     },
 
+    async discardPrewarmed(discarded: ComposerImageAttachment[]): Promise<void> {
+      if (!discarded || discarded.length === 0) return;
+      const ctx = getContext();
+      const hadQueuedOrInFlight = discarded.some((img) => queuedOrInFlightIds.has(img.id));
+      const toRemoveNamesByTab = new Map<number, string[]>();
+
+      for (const img of discarded) {
+        canceledIds.add(img.id);
+        const rec = prewarmedById.get(img.id);
+        if (rec) {
+          prewarmedById.delete(img.id);
+          if (
+            ctx.tabId === null ||
+            isCompatibleTabContext(rec.tabId, rec.conversationKey, ctx.tabId, ctx.conversationKey)
+          ) {
+            const list = toRemoveNamesByTab.get(rec.tabId) ?? [];
+            list.push(rec.name);
+            toRemoveNamesByTab.set(rec.tabId, list);
+          }
+        }
+      }
+
+      if (!hadQueuedOrInFlight && toRemoveNamesByTab.size === 0) {
+        return;
+      }
+
+      for (const [tabId, names] of toRemoveNamesByTab.entries()) {
+        void enqueueOp(async () => {
+          await bridge
+            .removeAttachedImages(tabId, {
+              names,
+              count: names.length,
+              preserveFocus: true,
+            })
+            .catch(() => null);
+        });
+      }
+
+      await opChain;
+    },
+
     handleContextChanged(next?: PrewarmTargetContext) {
       const ctx = next ?? getContext();
       const nextKey =
         ctx.tabId !== null ? buildContextKey(ctx.tabId, ctx.conversationKey) : null;
 
-      if (nextKey !== activeContextKey) {
-        activeContextKey = nextKey;
+      if (ctx.tabId !== null) {
+        if (nextKey !== activeContextKey) {
+          activeContextKey = nextKey;
+        }
         for (const [id, rec] of prewarmedById.entries()) {
-          if (rec.contextKey !== nextKey) {
+          if (
+            !isCompatibleTabContext(rec.tabId, rec.conversationKey, ctx.tabId, ctx.conversationKey)
+          ) {
             prewarmedById.delete(id);
             setState(id, 'idle');
+          } else if (rec.conversationKey === null && ctx.conversationKey !== null) {
+            rec.conversationKey = ctx.conversationKey;
+            rec.contextKey = nextKey!;
           }
         }
       }
@@ -288,70 +395,93 @@ export function createComposerImagePrewarmer(
       const targetTabId = ctx.tabId;
       const currentKey = buildContextKey(targetTabId, ctx.conversationKey);
 
-      await opChain;
-
-      const prewarmedForCurrent: ComposerImageAttachment[] = [];
-      let missing: ComposerImageAttachment[] = [];
       for (const img of pending) {
-        const rec = prewarmedById.get(img.id);
-        if (rec && rec.contextKey === currentKey) {
-          prewarmedForCurrent.push(img);
-        } else {
-          missing.push(img);
-        }
+        canceledIds.delete(img.id);
+        submittingIds.add(img.id);
       }
 
-      if (prewarmedForCurrent.length > 0) {
-        const expectedObservableCount = prewarmedForCurrent.filter(
-          (img) => prewarmedById.get(img.id)?.observedPreview,
-        ).length;
-        const inspected = await bridge
-          .inspectAttachedImages(targetTabId, { waitForSettleMs: 6000 })
+      try {
+        await opChain;
+
+        const liveCtx = getContext();
+        const effectiveTabId = liveCtx.tabId ?? targetTabId;
+        const effectiveConvKey =
+          liveCtx.tabId === effectiveTabId
+            ? (liveCtx.conversationKey ?? ctx.conversationKey)
+            : ctx.conversationKey;
+        const effectiveKey = buildContextKey(effectiveTabId, effectiveConvKey);
+
+        const prewarmedForCurrent: ComposerImageAttachment[] = [];
+        let missing: ComposerImageAttachment[] = [];
+        for (const img of pending) {
+          const rec = prewarmedById.get(img.id);
+          if (
+            rec &&
+            isCompatibleTabContext(rec.tabId, rec.conversationKey, effectiveTabId, effectiveConvKey)
+          ) {
+            prewarmedForCurrent.push(img);
+          } else {
+            missing.push(img);
+          }
+        }
+
+        if (prewarmedForCurrent.length > 0) {
+          const expectedObservableCount = prewarmedForCurrent.filter(
+            (img) => prewarmedById.get(img.id)?.observedPreview,
+          ).length;
+          const inspected = await bridge
+            .inspectAttachedImages(effectiveTabId, { waitForSettleMs: 6000 })
+            .catch(() => null);
+
+          if (
+            expectedObservableCount > 0 &&
+            inspected?.ok &&
+            typeof inspected.previewCount === 'number' &&
+            inspected.previewCount < expectedObservableCount
+          ) {
+            if (inspected.previewCount > 0) {
+              await bridge
+                .removeAttachedImages(effectiveTabId, { removeAll: true, preserveFocus: true })
+                .catch(() => null);
+            }
+            for (const img of prewarmedForCurrent) {
+              prewarmedById.delete(img.id);
+            }
+            missing = [...pending];
+          }
+        }
+
+        if (missing.length === 0) {
+          return;
+        }
+
+        const resp = await bridge
+          .attachImages(effectiveTabId, missing, {
+            preserveFocus: true,
+            uploadSettleTimeoutMs: 6000,
+          })
           .catch(() => null);
-
-        if (
-          expectedObservableCount > 0 &&
-          inspected?.ok &&
-          typeof inspected.previewCount === 'number' &&
-          inspected.previewCount < expectedObservableCount
-        ) {
-          if (inspected.previewCount > 0) {
-            await bridge
-              .removeAttachedImages(targetTabId, { removeAll: true, preserveFocus: true })
-              .catch(() => null);
-          }
-          for (const img of prewarmedForCurrent) {
-            prewarmedById.delete(img.id);
-          }
-          missing = [...pending];
+        if (resp && resp.ok === false) {
+          throw new Error(resp.error ?? '图片上传到左侧页面失败');
         }
-      }
 
-      if (missing.length === 0) {
-        return;
-      }
-
-      const resp = await bridge
-        .attachImages(targetTabId, missing, {
-          preserveFocus: true,
-          uploadSettleTimeoutMs: 6000,
-        })
-        .catch(() => null);
-      if (resp && resp.ok === false) {
-        throw new Error(resp.error ?? '图片上传到左侧页面失败');
-      }
-
-      if (!resp || resp.ok) {
-        const sawPreview = (resp?.previewDelta ?? 0) > 0;
-        for (const img of missing) {
-          prewarmedById.set(img.id, {
-            imageId: img.id,
-            name: img.name,
-            tabId: targetTabId,
-            contextKey: currentKey,
-            observedPreview: sawPreview,
-          });
-          setState(img.id, 'ready');
+        if (!resp || resp.ok) {
+          const sawPreview = (resp?.previewDelta ?? 0) > 0;
+          for (const img of missing) {
+            prewarmedById.set(img.id, {
+              imageId: img.id,
+              name: img.name,
+              tabId: effectiveTabId,
+              conversationKey: effectiveConvKey,
+              contextKey: effectiveKey || currentKey,
+              observedPreview: sawPreview,
+            });
+            setState(img.id, 'ready');
+          }
+        }
+      } finally {
+        for (const img of pending) {
+          submittingIds.delete(img.id);
         }
       }
     },
@@ -368,7 +498,9 @@ export function createComposerImagePrewarmer(
       const ctx = getContext();
       if (ctx.tabId === null) return false;
       const rec = prewarmedById.get(imageId);
-      return Boolean(rec && rec.contextKey === buildContextKey(ctx.tabId, ctx.conversationKey));
+      return Boolean(
+        rec && isCompatibleTabContext(rec.tabId, rec.conversationKey, ctx.tabId, ctx.conversationKey),
+      );
     },
 
     waitForIdle(): Promise<void> {

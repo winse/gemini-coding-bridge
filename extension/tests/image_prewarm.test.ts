@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   attachImagesToPageComposer,
+  countImagePreviews,
   dataUrlToFile,
   inspectAttachedImagesInPageComposer,
   removeImagesFromPageComposer,
@@ -336,5 +337,317 @@ describe('Composer image prewarming & page sync', () => {
 
     imgHandle.dispose();
     root.remove();
+  });
+
+  it('reuses in-flight prewarm upload when user submits immediately instead of removing and re-uploading a duplicate', async () => {
+    const root = mountMinimalComposerDom();
+    const ctx: PrewarmTargetContext = {
+      tabId: 505,
+      conversationKey: 'conv:fast-submit',
+      activeRun: false,
+    };
+
+    let resolveUpload!: (val: {
+      ok: boolean;
+      attachedCount: number;
+      previewCount: number;
+      previewDelta: number;
+    }) => void;
+    const attachImages = vi.fn<PrewarmPageBridge['attachImages']>().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+    const inspectAttachedImages = vi
+      .fn<PrewarmPageBridge['inspectAttachedImages']>()
+      .mockResolvedValue({ ok: true, previewCount: 1, busy: false });
+    const removeAttachedImages = vi
+      .fn<PrewarmPageBridge['removeAttachedImages']>()
+      .mockResolvedValue({ ok: true, removedCount: 0, remainingCount: 1 });
+
+    let imgHandle!: ReturnType<typeof mountWorkbenchComposerImages>;
+    const prewarmer = createComposerImagePrewarmer({
+      bridge: { attachImages, inspectAttachedImages, removeAttachedImages },
+      getContext: () => ctx,
+      getPendingImages: () => imgHandle.getImages(),
+      onStateChange: (id, state, detail) => imgHandle.setImagePrewarmState(id, state, detail),
+    });
+
+    imgHandle = mountWorkbenchComposerImages(root, {
+      onImagesAdded: (added) => prewarmer.handleImagesAdded(added),
+    });
+
+    await imgHandle.addFiles([dataUrlToFile(makeAttachment('img-fast', 'fast.png'))]);
+    expect(attachImages).toHaveBeenCalledTimes(1);
+
+    // User presses Enter while prewarm upload is still in-flight:
+    // consumeImagesForSubmit clears composerImages BEFORE prepareImagesForSubmit awaits opChain.
+    const pending = imgHandle.consumeImagesForSubmit('还是不行!');
+    const submitPromise = prewarmer.prepareImagesForSubmit(pending);
+
+    resolveUpload({ ok: true, attachedCount: 1, previewCount: 1, previewDelta: 1 });
+    await submitPromise;
+
+    expect(removeAttachedImages).not.toHaveBeenCalled();
+    expect(inspectAttachedImages).toHaveBeenCalledTimes(1);
+    expect(attachImages).toHaveBeenCalledTimes(1);
+
+    prewarmer.markSubmitted(pending);
+    imgHandle.dispose();
+    root.remove();
+  });
+
+  it('does not re-upload prewarmed images on transient conversationKey or tabId null flicker', async () => {
+    const root = mountMinimalComposerDom();
+    let ctx: PrewarmTargetContext = {
+      tabId: 606,
+      conversationKey: 'conv:r131',
+      activeRun: false,
+    };
+
+    const attachImages = vi.fn<PrewarmPageBridge['attachImages']>().mockResolvedValue({
+      ok: true,
+      attachedCount: 1,
+      previewCount: 1,
+      previewDelta: 1,
+    });
+    const inspectAttachedImages = vi
+      .fn<PrewarmPageBridge['inspectAttachedImages']>()
+      .mockResolvedValue({ ok: true, previewCount: 1, busy: false });
+    const removeAttachedImages = vi
+      .fn<PrewarmPageBridge['removeAttachedImages']>()
+      .mockResolvedValue({ ok: true, removedCount: 1, remainingCount: 0 });
+
+    let imgHandle!: ReturnType<typeof mountWorkbenchComposerImages>;
+    const prewarmer = createComposerImagePrewarmer({
+      bridge: { attachImages, inspectAttachedImages, removeAttachedImages },
+      getContext: () => ctx,
+      getPendingImages: () => imgHandle.getImages(),
+    });
+
+    imgHandle = mountWorkbenchComposerImages(root, {
+      onImagesAdded: (added) => prewarmer.handleImagesAdded(added),
+    });
+
+    await imgHandle.addFiles([dataUrlToFile(makeAttachment('img-flicker', 'flicker.png'))]);
+    await prewarmer.waitForIdle();
+    expect(attachImages).toHaveBeenCalledTimes(1);
+
+    // Transient state updates where conversationKey or tabId momentarily drops to null
+    ctx = { tabId: 606, conversationKey: null, activeRun: false };
+    prewarmer.handleContextChanged(ctx);
+    ctx = { tabId: null, conversationKey: null, activeRun: false };
+    prewarmer.handleContextChanged(ctx);
+    ctx = { tabId: 606, conversationKey: 'conv:r131', activeRun: false };
+    prewarmer.handleContextChanged(ctx);
+    await prewarmer.waitForIdle();
+
+    expect(attachImages).toHaveBeenCalledTimes(1);
+
+    const pending = imgHandle.consumeImagesForSubmit('继续排查');
+    await prewarmer.prepareImagesForSubmit(pending);
+    expect(attachImages).toHaveBeenCalledTimes(1);
+
+    imgHandle.dispose();
+    root.remove();
+  });
+
+  it('cleans up prewarmed page attachment on discardPrewarmed before deferred background submit', async () => {
+    const root = mountMinimalComposerDom();
+    const ctx: PrewarmTargetContext = {
+      tabId: 707,
+      conversationKey: 'conv:defer',
+      activeRun: false,
+    };
+
+    const attachImages = vi.fn<PrewarmPageBridge['attachImages']>().mockResolvedValue({
+      ok: true,
+      attachedCount: 1,
+      previewCount: 1,
+      previewDelta: 1,
+    });
+    const inspectAttachedImages = vi.fn<PrewarmPageBridge['inspectAttachedImages']>();
+    const removeAttachedImages = vi
+      .fn<PrewarmPageBridge['removeAttachedImages']>()
+      .mockResolvedValue({ ok: true, removedCount: 1, remainingCount: 0 });
+
+    let imgHandle!: ReturnType<typeof mountWorkbenchComposerImages>;
+    const prewarmer = createComposerImagePrewarmer({
+      bridge: { attachImages, inspectAttachedImages, removeAttachedImages },
+      getContext: () => ctx,
+      getPendingImages: () => imgHandle.getImages(),
+    });
+
+    imgHandle = mountWorkbenchComposerImages(root, {
+      onImagesAdded: (added) => prewarmer.handleImagesAdded(added),
+    });
+
+    await imgHandle.addFiles([dataUrlToFile(makeAttachment('img-defer', 'defer.png'))]);
+    await prewarmer.waitForIdle();
+    expect(attachImages).toHaveBeenCalledTimes(1);
+
+    const taken = imgHandle.consumeImagesForSubmit('插队消息');
+    await prewarmer.discardPrewarmed(taken);
+
+    expect(removeAttachedImages).toHaveBeenCalledTimes(1);
+    expect(removeAttachedImages.mock.calls[0]?.[1]).toMatchObject({
+      names: ['defer.png'],
+      count: 1,
+      preserveFocus: true,
+    });
+
+    imgHandle.dispose();
+    root.remove();
+  });
+
+  it('detects, attaches once, and removes previews on 2026-12 redesigned Gemini React UI while ignoring historical turns', async () => {
+    document.body.innerHTML = `
+      <main>
+        <div class="chat-history">
+          <div data-message-author-role="user">
+            <img src="blob:https://gemini.google.com/historical-turn-img" alt="old.png" />
+          </div>
+        </div>
+        <div class="composer-shell">
+          <div class="preview-strip"></div>
+          <div data-testid="composer-background">
+            <div data-testid="prompt-input" contenteditable="true" role="textbox" aria-label="Ask Gemini"></div>
+            <button type="button" data-testid="send-button">Send</button>
+          </div>
+        </div>
+      </main>
+    `;
+
+    const promptInput = document.querySelector<HTMLElement>('[data-testid="prompt-input"]')!;
+    const previewStrip = document.querySelector<HTMLElement>('.preview-strip')!;
+
+    // Historical user turn blob image must never be counted as a composer preview
+    expect(countImagePreviews(document, 'gemini')).toBe(0);
+
+    let pasteDispatches = 0;
+    // Simulate React onPaste handler that does NOT call preventDefault() synchronously and
+    // renders an obfuscated thumbnail card inside the sibling preview strip above composer-background
+    promptInput.addEventListener('paste', (ev: Event) => {
+      pasteDispatches += 1;
+      const cd = (ev as ClipboardEvent).clipboardData;
+      const files = cd?.files ? Array.from(cd.files) : [];
+      setTimeout(() => {
+        for (const f of files) {
+          const card = document.createElement('div');
+          card.className = 'obfuscated-thumb-card';
+          const img = document.createElement('img');
+          img.src = `blob:https://gemini.google.com/${f.name}-${pasteDispatches}`;
+          img.alt = f.name;
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button';
+          removeBtn.setAttribute('aria-label', 'Remove attachment');
+          removeBtn.addEventListener('click', () => card.remove());
+          card.append(img, removeBtn);
+          previewStrip.appendChild(card);
+        }
+      }, 60);
+    });
+
+    const res = await attachImagesToPageComposer(
+      document,
+      'gemini',
+      [makeAttachment('img-react', 'react-shot.png')],
+      { preserveFocus: true },
+    );
+
+    expect(pasteDispatches).toBe(1);
+    expect(res).toMatchObject({
+      attachedCount: 1,
+      method: 'paste',
+      previewCount: 1,
+      previewDelta: 1,
+    });
+    expect(previewStrip.querySelectorAll('img')).toHaveLength(1);
+
+    const inspected = await inspectAttachedImagesInPageComposer(document, 0, 'gemini');
+    expect(inspected).toEqual({ previewCount: 1, busy: false });
+
+    const removed = await removeImagesFromPageComposer(document, 'gemini', {
+      count: 1,
+      preserveFocus: true,
+    });
+    expect(removed).toEqual({ removedCount: 1, remainingCount: 0 });
+    expect(previewStrip.querySelectorAll('img')).toHaveLength(0);
+  });
+
+  it('trims self-inflicted duplicate preview when a slow async unfocused paste lands after focused fallback', async () => {
+    document.body.innerHTML = `
+      <div class="composer-shell">
+        <div class="preview-strip"></div>
+        <div data-testid="composer-background">
+          <div data-testid="prompt-input" contenteditable="true" role="textbox" aria-label="Ask Gemini"></div>
+          <button type="button" data-testid="send-button">Send</button>
+        </div>
+      </div>
+    `;
+
+    const promptInput = document.querySelector<HTMLElement>('[data-testid="prompt-input"]')!;
+    const previewStrip = document.querySelector<HTMLElement>('.preview-strip')!;
+
+    let pasteDispatches = 0;
+    promptInput.addEventListener('paste', (ev: Event) => {
+      pasteDispatches += 1;
+      const attemptNo = pasteDispatches;
+      const cd = (ev as ClipboardEvent).clipboardData;
+      const files = cd?.files ? Array.from(cd.files) : [];
+      const focused = document.activeElement === promptInput;
+      // First unfocused paste is accepted WITHOUT preventDefault() and takes 420ms (exceeds 360ms probe)
+      // while focused fallback mounts in 20ms, simulating a heavy 131-round tab race.
+      const mountDelayMs = !focused && attemptNo === 1 ? 420 : 20;
+      setTimeout(() => {
+        for (const f of files) {
+          const card = document.createElement('div');
+          card.className = 'thumb-card';
+          const img = document.createElement('img');
+          img.src = `blob:https://gemini.google.com/${f.name}-${attemptNo}`;
+          img.alt = f.name;
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button';
+          removeBtn.setAttribute('aria-label', 'Remove file');
+          removeBtn.addEventListener('click', () => card.remove());
+          card.append(img, removeBtn);
+          previewStrip.appendChild(card);
+        }
+      }, mountDelayMs);
+    });
+
+    const r1 = await attachImagesToPageComposer(
+      document,
+      'gemini',
+      [makeAttachment('img-slow-1', 'slow-1.png')],
+      { preserveFocus: true },
+    );
+
+    // Fallback happened, both mounted, and excess duplicate was automatically trimmed back to 1
+    expect(pasteDispatches).toBe(2);
+    expect(r1).toMatchObject({
+      attachedCount: 1,
+      method: 'paste',
+      previewCount: 1,
+      previewDelta: 1,
+    });
+    expect(previewStrip.querySelectorAll('img')).toHaveLength(1);
+
+    // Subsequent upload on the same composer uses sticky focused mode -> single dispatch only
+    const r2 = await attachImagesToPageComposer(
+      document,
+      'gemini',
+      [makeAttachment('img-slow-2', 'slow-2.png')],
+      { preserveFocus: true },
+    );
+    expect(pasteDispatches).toBe(3);
+    expect(r2).toMatchObject({
+      attachedCount: 1,
+      method: 'paste',
+      previewCount: 2,
+      previewDelta: 1,
+    });
+    expect(previewStrip.querySelectorAll('img')).toHaveLength(2);
   });
 });

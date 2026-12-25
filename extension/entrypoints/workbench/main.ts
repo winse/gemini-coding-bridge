@@ -346,6 +346,9 @@ function bootstrapWorkbench(): void {
       const attached = deferImagesToBackground
         ? composerImages.consumeImagesForSubmit(userTask)
         : await uploadPendingImagesToPage(userTask);
+      if (deferImagesToBackground && attached.length > 0) {
+        await imagePrewarmer.discardPrewarmed(attached);
+      }
       try {
         const r = await sendScopedAction<{
           ok: boolean;
@@ -493,6 +496,9 @@ function bootstrapWorkbench(): void {
       // Images are uploaded by the background right before the message is actually sent;
       // uploading now would hit a page that is still generating and get dropped.
       const attached = composerImages.consumeImagesForSubmit(instruction);
+      if (attached.length > 0) {
+        await imagePrewarmer.discardPrewarmed(attached);
+      }
       try {
         const r = await sendScopedAction({
           channel: 'gcb:ui-action',
@@ -510,6 +516,9 @@ function bootstrapWorkbench(): void {
     async steerNow(instruction) {
       await flushPendingModelPersist();
       const attached = composerImages.consumeImagesForSubmit(instruction);
+      if (attached.length > 0) {
+        await imagePrewarmer.discardPrewarmed(attached);
+      }
       try {
         const r = await sendScopedAction<{
           ok: boolean;
@@ -535,6 +544,9 @@ function bootstrapWorkbench(): void {
       // Images are stored with the queued item; the background uploads them together with the
       // text once the current task finishes (or when the item is promoted to a steer).
       const attached = composerImages.consumeImagesForSubmit(message);
+      if (attached.length > 0) {
+        await imagePrewarmer.discardPrewarmed(attached);
+      }
       try {
         const r = await sendScopedAction({
           channel: 'gcb:ui-action',

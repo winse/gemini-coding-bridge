@@ -4213,6 +4213,7 @@ export class AgentRuntime {
     this.pauseRequested = true;
     this.pausedByUser = false;
     this.pausedByUiDisconnect = false;
+    this.pendingSteerImages = [];
     this.clearAiTimer();
 
     if (this.approvalResolver) {

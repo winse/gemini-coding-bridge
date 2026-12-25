@@ -468,6 +468,18 @@ export function bootstrapPlatformContentScript(
 
   const supportsInteractivePicker = descriptor.capabilities.supportsInteractiveModelPicker;
 
+  // Serialize host-composer attachment operations so concurrent prewarm / background commands
+  // never race each other's preview baselines and cause duplicate uploads.
+  let attachmentOpChain: Promise<void> = Promise.resolve();
+  const serializeAttachmentOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = attachmentOpChain.then(fn, fn);
+    attachmentOpChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
   const onRuntimeMessage = (
     raw: unknown,
     sender: chrome.runtime.MessageSender,
@@ -727,30 +739,37 @@ export function bootstrapPlatformContentScript(
           sendResponse({ ok: true, modelPicker });
         } else if (msg.cmd === 'attachImages' && Array.isArray(msg.images)) {
           const imagesToAttach = msg.images;
-          const result = await focusGuard.run('attachImages', () =>
-            attachMixedFilesToPageComposer(doc, platform, imagesToAttach, {
-              preserveFocus: Boolean(msg.preserveFocus),
-              ...(typeof msg.uploadSettleTimeoutMs === 'number'
-                ? { uploadSettleTimeoutMs: msg.uploadSettleTimeoutMs }
-                : {}),
-            }),
+          const result = await serializeAttachmentOp(() =>
+            focusGuard.run('attachImages', () =>
+              attachMixedFilesToPageComposer(doc, platform, imagesToAttach, {
+                preserveFocus: Boolean(msg.preserveFocus),
+                ...(typeof msg.uploadSettleTimeoutMs === 'number'
+                  ? { uploadSettleTimeoutMs: msg.uploadSettleTimeoutMs }
+                  : {}),
+              }),
+            ),
           );
           sendResponse({ ok: true, ...result });
         } else if (msg.cmd === 'inspectAttachedImages') {
-          const result = await inspectAttachedImagesInPageComposer(
-            doc,
-            typeof msg.waitForSettleMs === 'number' ? msg.waitForSettleMs : 0,
+          const result = await serializeAttachmentOp(() =>
+            inspectAttachedImagesInPageComposer(
+              doc,
+              typeof msg.waitForSettleMs === 'number' ? msg.waitForSettleMs : 0,
+              platform,
+            ),
           );
           sendResponse({ ok: true, ...result });
         } else if (msg.cmd === 'removeAttachedImages') {
-          const result = await focusGuard.run('removeAttachedImages', () =>
-            removeMixedFilesFromPageComposer(doc, platform, {
-              removeAll: Boolean(msg.removeAll),
-              names: Array.isArray(msg.names) ? msg.names : undefined,
-              indices: Array.isArray(msg.indices) ? msg.indices : undefined,
-              count: typeof msg.count === 'number' ? msg.count : undefined,
-              preserveFocus: Boolean(msg.preserveFocus),
-            }),
+          const result = await serializeAttachmentOp(() =>
+            focusGuard.run('removeAttachedImages', () =>
+              removeMixedFilesFromPageComposer(doc, platform, {
+                removeAll: Boolean(msg.removeAll),
+                names: Array.isArray(msg.names) ? msg.names : undefined,
+                indices: Array.isArray(msg.indices) ? msg.indices : undefined,
+                count: typeof msg.count === 'number' ? msg.count : undefined,
+                preserveFocus: Boolean(msg.preserveFocus),
+              }),
+            ),
           );
           sendResponse({ ok: true, ...result });
         } else if (

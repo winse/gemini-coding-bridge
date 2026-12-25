@@ -26,11 +26,20 @@ export interface RemoveAttachmentChipResult {
   remainingCount: number;
 }
 
+const CONVERSATION_TURN_SELECTOR =
+  'user-query, model-response, [data-message-author-role], ms-chat-turn, article[data-testid^="conversation-turn-"]';
+
 const ATTACHMENT_CHIP_SELECTORS = [
   'uploader-file-preview',
   'file-preview-chip',
-  '[data-test-id*="file-preview"]',
-  '[data-test-id*="image-preview"]',
+  '[data-test-id*="file-preview" i]',
+  '[data-test-id*="image-preview" i]',
+  '[data-testid*="file-preview" i]',
+  '[data-testid*="image-preview" i]',
+  '[data-testid*="attachment-preview" i]',
+  '[data-testid*="file-thumbnail" i]',
+  '[data-testid*="media-preview" i]',
+  '[data-testid*="upload-preview" i]',
   'ms-file-preview',
   'ms-media-preview',
   'ms-image-preview',
@@ -43,6 +52,8 @@ const ATTACHMENT_CHIP_SELECTORS = [
   'input-area-v2 img[src^="data:"]',
   '.input-area-container img[src^="blob:"]',
   '.input-area-container img[src^="data:"]',
+  '[data-testid="composer-background"] img[src^="blob:"]',
+  '[data-testid="composer-background"] img[src^="data:"]',
   'form [data-testid*="attachment" i]',
   'form [data-testid*="file-thumbnail" i]',
   'form img[src^="blob:"]',
@@ -77,6 +88,10 @@ const ATTACHMENT_BUSY_SELECTORS = [
   'input-area-v2 [role="progressbar"]',
   'input-area-v2 [aria-busy="true"]',
   'input-area-v2 .uploading',
+  '[data-testid="composer-background"] mat-progress-spinner',
+  '[data-testid="composer-background"] [role="progressbar"]',
+  '[data-testid="composer-background"] [aria-busy="true"]',
+  '[data-testid="composer-background"] .uploading',
   'ms-prompt-box mat-progress-spinner',
   'ms-prompt-box [role="progressbar"]',
   'ms-prompt-box [aria-busy="true"]',
@@ -133,7 +148,11 @@ export function collectAttachmentPreviewChips(doc: Document): HTMLElement[] {
   const seen = new Set<HTMLElement>();
   for (const sel of ATTACHMENT_CHIP_SELECTORS) {
     for (const el of Array.from(doc.querySelectorAll<HTMLElement>(sel))) {
-      if (!isInsideGcbUi(el) && !el.closest('[data-app-shell-active-page="false"]')) {
+      if (
+        !isInsideGcbUi(el) &&
+        !el.closest('[data-app-shell-active-page="false"]') &&
+        !el.closest(CONVERSATION_TURN_SELECTOR)
+      ) {
         seen.add(el);
       }
     }
@@ -168,7 +187,11 @@ export function countAttachmentPreviewChips(doc: Document): number {
 export function isAttachmentUploadBusy(doc: Document): boolean {
   for (const sel of ATTACHMENT_BUSY_SELECTORS) {
     for (const el of Array.from(doc.querySelectorAll(sel))) {
-      if (!isInsideGcbUi(el) && !el.closest('[data-app-shell-active-page="false"]')) {
+      if (
+        !isInsideGcbUi(el) &&
+        !el.closest('[data-app-shell-active-page="false"]') &&
+        !el.closest(CONVERSATION_TURN_SELECTOR)
+      ) {
         return true;
       }
     }
