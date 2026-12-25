@@ -801,6 +801,22 @@ export function bootstrapPlatformContentScript(
                   originalText,
                   newText,
                   userTurnIndex: typeof msg.userTurnIndex === 'number' ? msg.userTurnIndex : 0,
+                  absoluteUserTurnIndex:
+                    typeof msg.absoluteUserTurnIndex === 'number'
+                      ? msg.absoluteUserTurnIndex
+                      : undefined,
+                  totalSentUserTurns:
+                    typeof msg.totalSentUserTurns === 'number'
+                      ? msg.totalSentUserTurns
+                      : undefined,
+                  isUniqueOriginalText:
+                    typeof msg.isUniqueOriginalText === 'boolean'
+                      ? msg.isUniqueOriginalText
+                      : undefined,
+                  prevUserText:
+                    typeof msg.prevUserText === 'string' ? msg.prevUserText : undefined,
+                  nextUserText:
+                    typeof msg.nextUserText === 'string' ? msg.nextUserText : undefined,
                   domMessageKey:
                     typeof msg.domMessageKey === 'string' ? msg.domMessageKey : undefined,
                   targetSessionId:
@@ -813,6 +829,9 @@ export function bootstrapPlatformContentScript(
                     typeof msg.expectedGcbSessionId === 'string'
                       ? msg.expectedGcbSessionId
                       : undefined,
+                  knownGcbSessionIds: Array.isArray(msg.knownGcbSessionIds)
+                    ? msg.knownGcbSessionIds.filter((s): s is string => typeof s === 'string')
+                    : undefined,
                   expectedGcbRound:
                     typeof msg.expectedGcbRound === 'number' ? msg.expectedGcbRound : undefined,
                   hydratedMentionContext:

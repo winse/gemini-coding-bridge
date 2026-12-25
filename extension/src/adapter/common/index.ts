@@ -6,5 +6,6 @@ export * from './account';
 export * from './image-uploader';
 export * from './sidebar-conversations';
 export * from './supported-pages';
+export * from './turn-scroller';
 export * from './turn-editor';
 export * from './model-picker';

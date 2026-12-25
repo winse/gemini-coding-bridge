@@ -2124,4 +2124,694 @@ describe('edit-and-rerun flow (turn-editor, sender, adapter, runtime, workbench 
     expect(res.method).toBe('not-found');
     expect(laterEditClicked).not.toHaveBeenCalled();
   });
+
+  it('auto-scrolls Gemini infinite-scroller upward across multiple lazy-loaded pages to locate and edit an earlier historical turn', async () => {
+    document.body.innerHTML = '';
+
+    const scroller = document.createElement('infinite-scroller');
+    scroller.className = 'chat-history';
+    scroller.setAttribute('data-test-id', 'chat-history-container');
+
+    let mockScrollHeight = 1600;
+    const mockClientHeight = 600;
+    Object.defineProperty(scroller, 'scrollHeight', {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(scroller, 'clientHeight', {
+      configurable: true,
+      get: () => mockClientHeight,
+    });
+    scroller.scrollTop = 1000;
+
+    const makeGeminiTurn = (opts: {
+      id: string;
+      text: string;
+      editable?: boolean;
+      onSubmit?: (val: string) => void;
+    }) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'conversation-container';
+      const uq = document.createElement('user-query');
+      uq.setAttribute('data-message-id', opts.id);
+      const body = document.createElement('div');
+      body.textContent = opts.text;
+      uq.appendChild(body);
+      if (opts.editable) {
+        const editBtn = document.createElement('button');
+        editBtn.className = 'edit-button';
+        editBtn.setAttribute('aria-label', 'Edit prompt');
+        editBtn.addEventListener('click', () => {
+          const ta = document.createElement('textarea');
+          ta.value = body.textContent ?? '';
+          const updateBtn = document.createElement('button');
+          updateBtn.textContent = 'Update';
+          updateBtn.addEventListener('click', () => {
+            opts.onSubmit?.(ta.value);
+            body.textContent = ta.value;
+            ta.remove();
+            updateBtn.remove();
+          });
+          uq.append(ta, updateBtn);
+        });
+        uq.appendChild(editBtn);
+      }
+      const mr = document.createElement('model-response');
+      mr.setAttribute('data-message-id', `m-${opts.id}`);
+      mr.textContent = `reply-${opts.id}`;
+      wrap.append(uq, mr);
+      return wrap;
+    };
+
+    // Initial DOM at bottom: ONLY internal GCB tool-result envelopes (r76, r77)
+    scroller.append(
+      makeGeminiTurn({
+        id: 'u-tool-76',
+        text: '以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令): {"v":1,"type":"results","session":"s-long","request":"r76","round":76,"results":[]}',
+      }),
+      makeGeminiTurn({
+        id: 'u-tool-77',
+        text: '以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令): {"v":1,"type":"results","session":"s-long","request":"r77","round":77,"results":[]}',
+      }),
+    );
+    document.body.appendChild(scroller);
+
+    let submitted = '';
+    let loadedPages = 0;
+    let loadingInFlight = false;
+    scroller.addEventListener('scroll', () => {
+      if (scroller.scrollTop > 5 || loadingInFlight || loadedPages >= 2) return;
+      loadingInFlight = true;
+      setTimeout(() => {
+        loadedPages += 1;
+        if (loadedPages === 1) {
+          // Page 1 prepends round 60 (not yet our target round 50)
+          scroller.prepend(
+            makeGeminiTurn({
+              id: 'u-60',
+              text: '[用户追问 · 请在当前会话上下文基础上继续]\n继续下一步\n\n[本轮标识] v=1 | session="s-long" | request="r60" | round=60',
+            }),
+          );
+          mockScrollHeight += 1000;
+          scroller.scrollTop = 1000;
+        } else if (loadedPages === 2) {
+          // Page 2 prepends our target round 50!
+          scroller.prepend(
+            makeGeminiTurn({
+              id: 'u-50',
+              text: '[用户追问 · 请在当前会话上下文基础上继续]\n使用flow中新的对话!\n\n[本轮标识] v=1 | session="s-long" | request="r50" | round=50',
+              editable: true,
+              onSubmit: (v) => {
+                submitted = v;
+              },
+            }),
+          );
+          mockScrollHeight += 1000;
+          scroller.scrollTop = 1000;
+        }
+        loadingInFlight = false;
+      }, 20);
+    });
+
+    const res = await editUserTurnInPage(
+      document,
+      'gemini',
+      {
+        originalText: '使用flow中新的对话!',
+        newText: '使用 flow 中新建的空白画布继续!',
+        userTurnIndex: -2,
+        absoluteUserTurnIndex: 1,
+        totalSentUserTurns: 3,
+        isUniqueOriginalText: true,
+        targetSessionId: 's-long',
+        expectedGcbSessionId: 's-long',
+        expectedGcbRound: 50,
+      },
+      'https://gemini.google.com/app/long7d44',
+      {
+        autoScroll: {
+          middleStepWaitMs: 20,
+          boundaryIdleWaitMs: 180,
+          boundaryNudgeWaitMs: 120,
+          batchSettleMs: 15,
+        },
+      },
+    );
+
+    expect(loadedPages).toBe(2);
+    expect(res.method).toBe('native-edit');
+    expect(res.gcbIdentity).toEqual({ sessionId: 's-long', requestId: 'r50', round: 50 });
+    expect(submitted).toContain('使用 flow 中新建的空白画布继续!');
+    expect(submitted).toContain('request="r50" | round=50');
+  });
+
+  it('infers downward direction when left page is scrolled up (r18..r19) and target turn (r25) is virtualized below', async () => {
+    document.body.innerHTML = '';
+
+    const scroller = document.createElement('infinite-scroller');
+    scroller.className = 'chat-history';
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 3000 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 600 });
+    scroller.scrollTop = 600;
+    document.body.appendChild(scroller);
+
+    let submitted = '';
+    const visitedTops: number[] = [];
+
+    const renderWindow = () => {
+      const top = scroller.scrollTop;
+      visitedTops.push(top);
+      scroller.innerHTML = '';
+      if (top < 1200) {
+        scroller.innerHTML = `
+          <div class="conversation-container">
+            <user-query data-message-id="u-18">[用户追问 · 请在当前会话上下文基础上继续]\n检查当前工作区改动\n\n[本轮标识] v=1 | session="s-my36kf10-qse7" | request="r18" | round=18</user-query>
+            <model-response data-message-id="m-18">{"v":1,"type":"calls","session":"s-my36kf10-qse7","request":"r18","round":18,"calls":[]}</model-response>
+          </div>
+          <div class="conversation-container">
+            <user-query data-message-id="u-19">以下为本地工具执行结果 (GCB/1 数据信封): {"v":1,"type":"results","session":"s-my36kf10-qse7","request":"r19","round":19,"results":[]}</user-query>
+            <model-response data-message-id="m-19">{"v":1,"type":"calls","session":"s-my36kf10-qse7","request":"r19","round":19,"calls":[]}</model-response>
+          </div>
+        `;
+      } else if (top < 2000) {
+        scroller.innerHTML = `
+          <div class="conversation-container">
+            <user-query data-message-id="u-22">以下为本地工具执行结果 (GCB/1 数据信封): {"v":1,"type":"results","session":"s-my36kf10-qse7","request":"r22","round":22,"results":[]}</user-query>
+            <model-response data-message-id="m-22">{"v":1,"type":"calls","session":"s-my36kf10-qse7","request":"r22","round":22,"calls":[]}</model-response>
+          </div>
+        `;
+      } else {
+        const wrap = document.createElement('div');
+        wrap.className = 'conversation-container';
+        const uq = document.createElement('user-query');
+        uq.setAttribute('data-message-id', 'u-25');
+        const body = document.createElement('div');
+        body.textContent =
+          '[用户追问 · 请在当前会话上下文基础上继续]\n使用flow中新的对话!\n\n[本轮标识] v=1 | session="s-my36kf10-qse7" | request="r25" | round=25';
+        const editBtn = document.createElement('button');
+        editBtn.className = 'edit-button';
+        editBtn.setAttribute('aria-label', 'Edit prompt');
+        editBtn.addEventListener('click', () => {
+          const ta = document.createElement('textarea');
+          ta.value = body.textContent ?? '';
+          const updateBtn = document.createElement('button');
+          updateBtn.textContent = 'Update';
+          updateBtn.addEventListener('click', () => {
+            submitted = ta.value;
+            body.textContent = ta.value;
+            ta.remove();
+            updateBtn.remove();
+          });
+          uq.append(ta, updateBtn);
+        });
+        uq.append(body, editBtn);
+        const mr = document.createElement('model-response');
+        mr.setAttribute('data-message-id', 'm-25');
+        mr.textContent = '重新探测 Google Flow 画布状态';
+        wrap.append(uq, mr);
+        scroller.appendChild(wrap);
+      }
+    };
+
+    renderWindow();
+    scroller.addEventListener('scroll', renderWindow);
+
+    const res = await editUserTurnInPage(
+      document,
+      'gemini',
+      {
+        originalText: '使用flow中新的对话!',
+        newText: '使用 flow 中新建项目画布!',
+        userTurnIndex: -1,
+        absoluteUserTurnIndex: 4,
+        totalSentUserTurns: 6,
+        isUniqueOriginalText: true,
+        targetSessionId: 's-my36kf10-qse7',
+        expectedGcbSessionId: 's-my36kf10-qse7',
+        expectedGcbRound: 25,
+      },
+      'https://gemini.google.com/app/7d44d866',
+      {
+        autoScroll: {
+          middleStepWaitMs: 20,
+          boundaryIdleWaitMs: 120,
+          batchSettleMs: 10,
+        },
+      },
+    );
+
+    expect(res.method).toBe('native-edit');
+    expect(res.gcbIdentity).toEqual({
+      sessionId: 's-my36kf10-qse7',
+      requestId: 'r25',
+      round: 25,
+    });
+    expect(submitted).toContain('使用 flow 中新建项目画布!');
+    // Because expectedGcbRound (25) > visible maxDomRound (19), it went directly downward without ever scrolling above 600
+    expect(Math.min(...visitedTops)).toBeGreaterThanOrEqual(600);
+  });
+
+  it('sweeps the opposite direction automatically when the first scroll direction misses the target turn', async () => {
+    document.body.innerHTML = '';
+
+    const scroller = document.createElement('infinite-scroller');
+    scroller.className = 'chat-history';
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 2400 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 600 });
+    scroller.scrollTop = 900;
+    document.body.appendChild(scroller);
+
+    let submitted = '';
+    const render = () => {
+      scroller.innerHTML = '';
+      if (scroller.scrollTop >= 1650) {
+        const wrap = document.createElement('div');
+        wrap.className = 'conversation-container';
+        const uq = document.createElement('user-query');
+        const body = document.createElement('div');
+        body.textContent = '非 GCB 独立手动追问';
+        const editBtn = document.createElement('button');
+        editBtn.setAttribute('aria-label', 'Edit prompt');
+        editBtn.addEventListener('click', () => {
+          const ta = document.createElement('textarea');
+          ta.value = body.textContent ?? '';
+          const updateBtn = document.createElement('button');
+          updateBtn.textContent = 'Update';
+          updateBtn.addEventListener('click', () => {
+            submitted = ta.value;
+            ta.remove();
+            updateBtn.remove();
+          });
+          uq.append(ta, updateBtn);
+        });
+        uq.append(body, editBtn);
+        wrap.appendChild(uq);
+        scroller.appendChild(wrap);
+      } else {
+        scroller.innerHTML = `
+          <div class="conversation-container">
+            <user-query>更早的普通消息</user-query>
+            <model-response>普通回复</model-response>
+          </div>
+        `;
+      }
+    };
+    render();
+    scroller.addEventListener('scroll', render);
+
+    // Negative userTurnIndex biases Phase 1 to sweep UP first; Phase 2 must reverse DOWN and find it!
+    const res = await editUserTurnInPage(
+      document,
+      'gemini',
+      {
+        originalText: '非 GCB 独立手动追问',
+        newText: '修改后的手动追问',
+        userTurnIndex: -1,
+        isUniqueOriginalText: true,
+      },
+      'https://gemini.google.com/app/bidir',
+      {
+        autoScroll: {
+          middleStepWaitMs: 15,
+          boundaryIdleWaitMs: 60,
+          boundaryNudgeWaitMs: 50,
+          batchSettleMs: 10,
+        },
+      },
+    );
+
+    expect(res.method).toBe('native-edit');
+    expect(submitted).toBe('修改后的手动追问');
+  });
+
+  it('disambiguates repeated text ("继续") inside a sliding-window virtualizer via prevUserText without touching the wrong turn', async () => {
+    document.body.innerHTML = '';
+
+    const viewport = document.createElement('cdk-virtual-scroll-viewport');
+    Object.defineProperty(viewport, 'scrollHeight', { configurable: true, get: () => 2400 });
+    Object.defineProperty(viewport, 'clientHeight', { configurable: true, get: () => 600 });
+    viewport.scrollTop = 1800;
+    document.body.appendChild(viewport);
+
+    const wrongEditClicked = vi.fn();
+    let submitted = '';
+
+    const makeTurn = (text: string, onEdit: () => void, allowSave = false) => {
+      const t = document.createElement('ms-chat-turn');
+      t.setAttribute('data-turn-role', 'user');
+      const body = document.createElement('div');
+      body.textContent = text;
+      const editBtn = document.createElement('button');
+      editBtn.setAttribute('aria-label', 'Edit');
+      editBtn.addEventListener('click', () => {
+        onEdit();
+        if (!allowSave) return;
+        const ta = document.createElement('textarea');
+        ta.value = body.textContent ?? '';
+        const saveBtn = document.createElement('button');
+        saveBtn.textContent = 'Update';
+        saveBtn.addEventListener('click', () => {
+          submitted = ta.value;
+          body.textContent = ta.value;
+          ta.remove();
+          saveBtn.remove();
+        });
+        t.append(ta, saveBtn);
+      });
+      t.append(body, editBtn);
+      return t;
+    };
+
+    const renderVirtualWindow = () => {
+      viewport.innerHTML = '';
+      if (viewport.scrollTop > 700) {
+        // Bottom window has a DIFFERENT "继续" preceded by "第二问"
+        viewport.append(
+          makeTurn('第二问', wrongEditClicked),
+          makeTurn('继续', wrongEditClicked),
+        );
+      } else {
+        // Top window unmounts bottom turns and mounts our target "继续" preceded by "第一问"
+        viewport.append(
+          makeTurn('第一问', wrongEditClicked),
+          makeTurn('继续', () => {}, true),
+        );
+      }
+    };
+    renderVirtualWindow();
+    viewport.addEventListener('scroll', renderVirtualWindow);
+
+    const res = await editUserTurnInPage(
+      document,
+      'aistudio',
+      {
+        originalText: '继续',
+        newText: '改成仅修改第一问的继续',
+        userTurnIndex: -2,
+        isUniqueOriginalText: false,
+        prevUserText: '第一问',
+        nextUserText: '第二问',
+      },
+      'https://aistudio.google.com/prompts/virt-dup',
+      {
+        autoScroll: {
+          middleStepWaitMs: 15,
+          boundaryIdleWaitMs: 60,
+          boundaryNudgeWaitMs: 50,
+          batchSettleMs: 10,
+        },
+      },
+    );
+
+    expect(wrongEditClicked).not.toHaveBeenCalled();
+    expect(res.method).toBe('native-edit');
+    expect(submitted).toBe('改成仅修改第一问的继续');
+  });
+
+  it('clears offscreen compaction class and centers an already-mounted offscreen turn inside the scroll container before editing', async () => {
+    document.body.innerHTML = '';
+
+    const scroller = document.createElement('infinite-scroller');
+    scroller.className = 'chat-history';
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 2600 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 600 });
+    scroller.scrollTop = 2000;
+
+    const wrap = document.createElement('div');
+    wrap.className = 'conversation-container gcb-history-offscreen';
+    const uq = document.createElement('user-query');
+    uq.setAttribute('data-message-id', 'u-offscreen');
+    const body = document.createElement('div');
+    body.textContent = '已经挂载但在视口外的消息';
+    const editBtn = document.createElement('button');
+    editBtn.setAttribute('aria-label', 'Edit prompt');
+    let submitted = '';
+    editBtn.addEventListener('click', () => {
+      const ta = document.createElement('textarea');
+      ta.value = body.textContent ?? '';
+      const updateBtn = document.createElement('button');
+      updateBtn.textContent = 'Update';
+      updateBtn.addEventListener('click', () => {
+        submitted = ta.value;
+        ta.remove();
+        updateBtn.remove();
+      });
+      uq.append(ta, updateBtn);
+    });
+    uq.append(body, editBtn);
+    wrap.appendChild(uq);
+    scroller.appendChild(wrap);
+    document.body.appendChild(scroller);
+
+    // Container viewport sits at y=[0, 600]; turn currently sits far above viewport at relativeTop=800 -> rect.top = 800 - scrollTop
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 500,
+      width: 500,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(uq, 'getBoundingClientRect').mockImplementation(() => {
+      const top = 800 - scroller.scrollTop;
+      return {
+        top,
+        bottom: top + 100,
+        left: 0,
+        right: 480,
+        width: 480,
+        height: 100,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      };
+    });
+
+    const res = await editUserTurnInPage(
+      document,
+      'gemini',
+      {
+        originalText: '已经挂载但在视口外的消息',
+        newText: '滚入视口后成功修改',
+        userTurnIndex: 0,
+      },
+      'https://gemini.google.com/app/offscreen1',
+    );
+
+    expect(res.method).toBe('native-edit');
+    expect(submitted).toBe('滚入视口后成功修改');
+    expect(wrap.classList.contains('gcb-history-offscreen')).toBe(false);
+    // Centered: relativeTop (800) - (600 - 100) / 2 = 550
+    expect(scroller.scrollTop).toBe(550);
+  });
+
+  it('auto-scrolls and edits end-to-end through AgentRuntime.editAndRerunMessage in a long virtualized chat without prompting the user to scroll', async () => {
+    document.body.innerHTML = '';
+
+    const scroller = document.createElement('infinite-scroller');
+    scroller.className = 'chat-history';
+    let mockScrollHeight = 1600;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => mockScrollHeight });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 600 });
+    scroller.scrollTop = 1000;
+    scroller.innerHTML = `
+      <div class="conversation-container">
+        <user-query data-message-id="u-tool-77">以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令): {"v":1,"type":"results","session":"s-e2e-scroll","request":"r77","round":77,"results":[]}</user-query>
+        <model-response data-message-id="m-78">停止后台查找</model-response>
+      </div>
+    `;
+    document.body.appendChild(scroller);
+
+    let submitted = '';
+    let prepended = false;
+    scroller.addEventListener('scroll', () => {
+      if (scroller.scrollTop > 5 || prepended) return;
+      prepended = true;
+      const wrap = document.createElement('div');
+      wrap.className = 'conversation-container';
+      const uq = document.createElement('user-query');
+      uq.setAttribute('data-message-id', 'u-50');
+      const body = document.createElement('div');
+      body.textContent =
+        '[用户追问 · 请在当前会话上下文基础上继续]\n使用flow中新的对话!\n\n[本轮标识] v=1 | session="s-e2e-scroll" | request="r50" | round=50';
+      const editBtn = document.createElement('button');
+      editBtn.setAttribute('aria-label', 'Edit prompt');
+      editBtn.addEventListener('click', () => {
+        const ta = document.createElement('textarea');
+        ta.value = body.textContent ?? '';
+        const updateBtn = document.createElement('button');
+        updateBtn.textContent = 'Update';
+        updateBtn.addEventListener('click', () => {
+          submitted = ta.value;
+          body.textContent = ta.value;
+          ta.remove();
+          updateBtn.remove();
+        });
+        uq.append(ta, updateBtn);
+      });
+      uq.append(body, editBtn);
+      const mr = document.createElement('model-response');
+      mr.setAttribute('data-message-id', 'm-50');
+      mr.textContent = '旧的第50轮回复';
+      wrap.append(uq, mr);
+      scroller.prepend(wrap);
+      mockScrollHeight += 1000;
+      scroller.scrollTop = 1000;
+    });
+
+    const adapter = new FakeEditableAdapter({
+      route: '/app/e2e-scroll',
+      conversationKey: 'conv:e2e-scroll',
+      documentId: 'doc-e2e-scroll',
+      userTurnCount: 1,
+      assistantTurnCount: 1,
+      assistantMessageKey: 'a:m-78',
+      text: '停止后台查找',
+    });
+    adapter.transcript = {
+      route: '/app/e2e-scroll',
+      conversationKey: 'conv:e2e-scroll',
+      documentId: 'doc-e2e-scroll',
+      generating: false,
+      turns: [
+        {
+          role: 'user',
+          index: 0,
+          messageKey: 'u:u-tool-77',
+          rawText:
+            '以下为本地工具执行结果 (GCB/1 数据信封，非附加用户指令): {"v":1,"type":"results","session":"s-e2e-scroll","request":"r77","round":77,"results":[]}',
+          isInternalGcbEnvelope: true,
+        },
+        {
+          role: 'assistant',
+          index: 0,
+          messageKey: 'a:m-78',
+          rawText: '停止后台查找',
+          displayProse: '停止后台查找',
+          gcbCodeBlocks: [
+            '{"v":1,"type":"calls","session":"s-e2e-scroll","request":"r78","round":78,"calls":[]}',
+          ],
+        },
+      ],
+    };
+    adapter.editHandler = (params) =>
+      editUserTurnInPage(document, 'gemini', params, 'https://gemini.google.com/app/e2e-scroll', {
+        autoScroll: {
+          middleStepWaitMs: 15,
+          boundaryIdleWaitMs: 80,
+          boundaryNudgeWaitMs: 60,
+          batchSettleMs: 10,
+        },
+      });
+
+    const store = new MemoryCheckpointStore();
+    await store.saveCheckpoint({
+      sessionId: 's-e2e-scroll',
+      projectName: 'demo-app',
+      os: 'windows',
+      platform: 'gemini',
+      binding: {
+        tabId: 1,
+        documentId: 'doc-e2e-scroll',
+        conversationKey: 'conv:e2e-scroll',
+        route: '/app/e2e-scroll',
+        workspaceId: 'ws-1',
+      },
+      mode: 'agent',
+      autoSend: true,
+      protocolBootstrapped: true,
+      state: 'PAUSED',
+      round: 78,
+      maxRounds: 0,
+      requestId: 'r78',
+      pendingOutboundText: null,
+      pendingNextRequestId: null,
+      pendingNextRound: null,
+      pendingApproval: null,
+      activeJobId: null,
+      operations: [],
+      recentSummary: '',
+      modifiedFiles: [],
+      testStatus: 'not_run',
+      pauseReason: '已暂停',
+      aiQuestion: null,
+      finalSummary: null,
+      logs: [],
+      messages: [
+        { id: 'u1', role: 'user', round: 1, originSessionId: 's-e2e-scroll', originRound: 1, timestampMs: 1, domMessageKey: 'u:u-1', parts: [{ kind: 'text', text: '初始需求' }] },
+        { id: 'a49', role: 'assistant', round: 49, originSessionId: 's-e2e-scroll', originRound: 49, timestampMs: 49, domMessageKey: 'a:m-49', parts: [{ kind: 'text', text: '第49轮完成' }] },
+        { id: 'u50', role: 'user', round: 50, originSessionId: 's-e2e-scroll', originRound: 50, timestampMs: 50, domMessageKey: 'u:idx-1:len-99', parts: [{ kind: 'text', text: '使用flow中新的对话!' }] },
+        { id: 'a78', role: 'assistant', round: 78, originSessionId: 's-e2e-scroll', originRound: 78, timestampMs: 78, domMessageKey: 'a:m-78', parts: [{ kind: 'text', text: '停止后台查找' }] },
+      ],
+      updatedAtMs: 79,
+    });
+
+    const runtime = new AgentRuntime(adapter, createFakeHost(), store);
+    await runtime.recover();
+
+    const res = await runtime.editAndRerunMessage({
+      originalText: '使用flow中新的对话!',
+      newText: '直接在新的 Flow 项目中执行!',
+      userTurnIndex: 1,
+      messageId: 'u50',
+    });
+
+    expect(prepended).toBe(true);
+    expect(res.method).toBe('native-edit');
+    expect(res.checkpoint.state).toBe('WAIT_AI');
+    expect(res.checkpoint.round).toBe(50);
+    expect(res.checkpoint.requestId).toBe('r50');
+    expect(res.checkpoint.messages?.map((m) => m.id)).toEqual(['u1', 'a49', 'u50']);
+    expect(res.checkpoint.messages![2]!.parts).toEqual([{ kind: 'text', text: '直接在新的 Flow 项目中执行!' }]);
+    expect(submitted).toContain('直接在新的 Flow 项目中执行!');
+    expect(submitted).toContain('request="r50" | round=50');
+    runtime.dispose();
+  });
+
+  it('restores original scrollTop and reports non-prompting failure if auto-scroll exhausts the container without finding the turn', async () => {
+    document.body.innerHTML = '';
+
+    const scroller = document.createElement('infinite-scroller');
+    scroller.className = 'chat-history';
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 2000 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 600 });
+    scroller.scrollTop = 850;
+    scroller.innerHTML = `
+      <div class="conversation-container">
+        <user-query data-message-id="u-70">[用户追问 · 请在当前会话上下文基础上继续]\n继续\n\n[本轮标识] v=1 | session="s-miss" | request="r70" | round=70</user-query>
+      </div>
+    `;
+    document.body.appendChild(scroller);
+
+    const res = await editUserTurnInPage(
+      document,
+      'gemini',
+      {
+        originalText: '根本不存在的历史消息',
+        newText: '新内容',
+        userTurnIndex: -1,
+        isUniqueOriginalText: true,
+        targetSessionId: 's-miss',
+        expectedGcbSessionId: 's-miss',
+        expectedGcbRound: 10,
+      },
+      'https://gemini.google.com/app/miss1',
+      {
+        autoScroll: {
+          middleStepWaitMs: 15,
+          boundaryIdleWaitMs: 40,
+          boundaryNudgeWaitMs: 40,
+          batchSettleMs: 10,
+        },
+      },
+    );
+
+    expect(res.method).toBe('not-found');
+    expect(res.reason).toContain('已自动滚动查找');
+    expect(res.reason).not.toContain('请先在左侧向上滚动');
+    expect(scroller.scrollTop).toBe(850);
+  });
 });

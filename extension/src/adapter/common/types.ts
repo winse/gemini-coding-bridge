@@ -138,6 +138,16 @@ export interface EditUserTurnParams {
   originalText: string;
   newText: string;
   userTurnIndex: number;
+  /** 0-based index of the target real user turn across all sent user turns in the conversation checkpoint. */
+  absoluteUserTurnIndex?: number;
+  /** Total count of sent real user turns in the conversation checkpoint (used to recompute shifted index as lazy history loads). */
+  totalSentUserTurns?: number;
+  /** True when `originalText` appears strictly once among all real user messages in the conversation checkpoint. */
+  isUniqueOriginalText?: boolean;
+  /** Clean text of the immediately preceding real user turn (disambiguates duplicate text in virtualized windows). */
+  prevUserText?: string;
+  /** Clean text of the immediately following real user turn (disambiguates duplicate text in virtualized windows). */
+  nextUserText?: string;
   domMessageKey?: string;
   targetSessionId?: string;
   /** Minimum monotonic Workbench round for this edited turn (upgrades stale merged-session rounds in DOM). */
@@ -146,6 +156,8 @@ export interface EditUserTurnParams {
   targetRequestId?: string;
   /** Original GCB session ID embedded in the target DOM turn before editing (may differ from `targetSessionId` in merged/forked sessions). */
   expectedGcbSessionId?: string;
+  /** All known GCB session IDs belonging to this conversation (current + merged sessions). */
+  knownGcbSessionIds?: string[];
   /** Original GCB round embedded in the target DOM turn before editing, used to disambiguate virtualized/repeated turns. */
   expectedGcbRound?: number;
   /** V9: Freshly hydrated [GCB_MENTION_CONTEXT_START]...[GCB_MENTION_CONTEXT_END] block for edited @file mentions. */

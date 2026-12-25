@@ -773,12 +773,26 @@ export class TabMessagingAdapter implements PlatformAdapter {
       originalText: params.originalText,
       newText: params.newText,
       userTurnIndex: params.userTurnIndex,
+      ...(typeof params.absoluteUserTurnIndex === 'number'
+        ? { absoluteUserTurnIndex: params.absoluteUserTurnIndex }
+        : {}),
+      ...(typeof params.totalSentUserTurns === 'number'
+        ? { totalSentUserTurns: params.totalSentUserTurns }
+        : {}),
+      ...(typeof params.isUniqueOriginalText === 'boolean'
+        ? { isUniqueOriginalText: params.isUniqueOriginalText }
+        : {}),
+      ...(params.prevUserText ? { prevUserText: params.prevUserText } : {}),
+      ...(params.nextUserText ? { nextUserText: params.nextUserText } : {}),
       ...(params.domMessageKey ? { domMessageKey: params.domMessageKey } : {}),
       ...(params.targetSessionId ? { targetSessionId: params.targetSessionId } : {}),
       ...(typeof params.targetRound === 'number' ? { targetRound: params.targetRound } : {}),
       ...(params.targetRequestId ? { targetRequestId: params.targetRequestId } : {}),
       ...(params.expectedGcbSessionId
         ? { expectedGcbSessionId: params.expectedGcbSessionId }
+        : {}),
+      ...(params.knownGcbSessionIds && params.knownGcbSessionIds.length > 0
+        ? { knownGcbSessionIds: params.knownGcbSessionIds }
         : {}),
       ...(typeof params.expectedGcbRound === 'number'
         ? { expectedGcbRound: params.expectedGcbRound }

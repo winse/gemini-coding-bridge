@@ -219,11 +219,17 @@ export type BackgroundToContentMessage =
       originalText: string;
       newText: string;
       userTurnIndex: number;
+      absoluteUserTurnIndex?: number;
+      totalSentUserTurns?: number;
+      isUniqueOriginalText?: boolean;
+      prevUserText?: string;
+      nextUserText?: string;
       domMessageKey?: string;
       targetSessionId?: string;
       targetRound?: number;
       targetRequestId?: string;
       expectedGcbSessionId?: string;
+      knownGcbSessionIds?: string[];
       expectedGcbRound?: number;
       hydratedMentionContext?: string;
       desiredModel?: PersistedModelSelection;

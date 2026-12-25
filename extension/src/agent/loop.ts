@@ -2132,7 +2132,8 @@ export class AgentRuntime {
     }
 
     let domUserTurnIndex = targetUserPos;
-    if (transcript !== null && domRealUserTurns.length > 0) {
+    let totalSentUserMsgs = Math.max(targetUserPos + 1, realUserMsgIndices.length);
+    if (transcript !== null) {
       let globalLastAssistantIdx = -1;
       for (let i = messages.length - 1; i >= 0; i -= 1) {
         if (messages[i]!.role === 'assistant') {
@@ -2147,13 +2148,29 @@ export class AgentRuntime {
         0,
         globalTailUserCount - domTailAfterLastDomAssistantCount,
       );
-      const totalSentUserMsgs = Math.max(1, realUserMsgIndices.length - unsentTailCount);
+      totalSentUserMsgs = Math.max(targetUserPos + 1, realUserMsgIndices.length - unsentTailCount);
       if (domRealUserTurns.length < totalSentUserMsgs) {
         // Keep negative shifted indices negative so scrolled-out earlier turns never silently
         // clamp to index 0 and overwrite an unrelated visible turn.
         domUserTurnIndex = domRealUserTurns.length - (totalSentUserMsgs - targetUserPos);
       }
     }
+
+    const normOriginalForUniqueness = normalizeComparablePayload(rawOriginalText);
+    const sameTextUserCount = normOriginalForUniqueness
+      ? realUserMsgIndices.filter(
+          (idx) =>
+            normalizeComparablePayload(extractPlainText(messages[idx]!)) ===
+            normOriginalForUniqueness,
+        ).length
+      : 0;
+    const isUniqueOriginalText = sameTextUserCount === 1;
+    const prevUserText =
+      targetUserPos > 0 ? extractPlainText(messages[realUserMsgIndices[targetUserPos - 1]!]!) : '';
+    const nextUserText =
+      targetUserPos + 1 < realUserMsgIndices.length
+        ? extractPlainText(messages[realUserMsgIndices[targetUserPos + 1]!]!)
+        : '';
 
     const keptPrefix = messages.slice(0, targetMsgIdx);
     const prevPrefixMaxRound = keptPrefix.reduce(
@@ -2170,11 +2187,17 @@ export class AgentRuntime {
       originalText: rawOriginalText,
       newText: trimmedNew,
       userTurnIndex: domUserTurnIndex,
+      absoluteUserTurnIndex: targetUserPos,
+      totalSentUserTurns: totalSentUserMsgs,
+      isUniqueOriginalText,
+      ...(prevUserText ? { prevUserText } : {}),
+      ...(nextUserText ? { nextUserText } : {}),
       domMessageKey: targetMsg.domMessageKey ?? input.domMessageKey,
       targetSessionId: cp.sessionId,
       targetRound: preferredTargetRound,
       targetRequestId: `r${preferredTargetRound}`,
       expectedGcbSessionId: targetMsg.originSessionId ?? cp.sessionId,
+      knownGcbSessionIds: Array.from(knownSessionIds),
       ...(targetOriginRound !== null ? { expectedGcbRound: targetOriginRound } : {}),
       ...(input.desiredModel ? { desiredModel: input.desiredModel } : {}),
       ...(input.modelChanged ? { modelChanged: true } : {}),

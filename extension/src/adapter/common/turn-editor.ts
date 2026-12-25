@@ -7,9 +7,32 @@ import { extractAssistantText, extractUserTurnBlockText } from './display';
 import { isButtonInteractable, isElementVisible, isInsideGcbUi } from './dom';
 import { dataUrlToFile } from './image-uploader';
 import { populateComposer } from './payload';
+import {
+  AutoScrollLocateOptions,
+  autoScrollToLocateTurn,
+  findConversationScrollContainer,
+  revealTurnForEditing,
+} from './turn-scroller';
 import { EditUserTurnParams, EditUserTurnResult } from './types';
 
 export type { EditUserTurnParams, EditUserTurnResult } from './types';
+
+export interface EditUserTurnInPageOptions {
+  /** Override auto-scroll budgets/timings (useful in tests). */
+  autoScroll?: Partial<
+    Pick<
+      AutoScrollLocateOptions<unknown>,
+      | 'maxTotalMs'
+      | 'maxStepsPerDirection'
+      | 'maxLazyLoadPages'
+      | 'middleStepWaitMs'
+      | 'boundaryIdleWaitMs'
+      | 'boundaryNudgeWaitMs'
+      | 'boundarySpinnerWaitMs'
+      | 'batchSettleMs'
+    >
+  >;
+}
 
 const ASSISTANT_TURN_ANCESTOR_SELECTOR = [
   'model-response',
@@ -750,16 +773,52 @@ function pickNearestByIndex<T>(
   return items[best];
 }
 
+interface MatchTurnContext {
+  initialRealTurnCount: number;
+  tailUnmounted: boolean;
+}
+
+function isPositionalDomMessageKey(key: string): boolean {
+  return /^u:idx-\d+:len-\d+$/.test(key) || /:idx-\d+$/.test(key);
+}
+
+function computeEffectiveUserTurnIndex(
+  realTurnCount: number,
+  params: EditUserTurnParams,
+  ctx: MatchTurnContext,
+): number {
+  if (
+    !ctx.tailUnmounted &&
+    typeof params.absoluteUserTurnIndex === 'number' &&
+    typeof params.totalSentUserTurns === 'number' &&
+    params.totalSentUserTurns > 0
+  ) {
+    return realTurnCount - (params.totalSentUserTurns - params.absoluteUserTurnIndex);
+  }
+  if (!ctx.tailUnmounted && realTurnCount > ctx.initialRealTurnCount) {
+    return params.userTurnIndex + (realTurnCount - ctx.initialRealTurnCount);
+  }
+  return params.userTurnIndex;
+}
+
+function textMatchesNormalized(turn: RealUserTurnEntry, targetNorm: string): boolean {
+  if (!targetNorm) return true;
+  const cn = normalizeCompare(turn.cleanPrompt);
+  if (cn === targetNorm) return true;
+  if (targetNorm.length >= 4) {
+    const rn = normalizeCompare(turn.rawText);
+    if (cn.includes(targetNorm) || rn.includes(targetNorm)) return true;
+  }
+  if (cn.length >= 12 && targetNorm.includes(cn)) return true;
+  return false;
+}
+
 function matchTargetUserTurn(
   realTurns: readonly RealUserTurnEntry[],
   params: EditUserTurnParams,
+  ctx: MatchTurnContext = { initialRealTurnCount: realTurns.length, tailUnmounted: false },
 ): RealUserTurnEntry | undefined {
   if (realTurns.length === 0) return undefined;
-
-  if (params.domMessageKey) {
-    const byKey = realTurns.find((t) => t.messageKey === params.domMessageKey);
-    if (byKey) return byKey;
-  }
 
   const targetNorm = normalizeCompare(params.originalText);
   const expectedRound =
@@ -767,42 +826,13 @@ function matchTargetUserTurn(
       ? params.expectedGcbRound
       : null;
   const expectedSessionId = params.expectedGcbSessionId?.trim() || params.targetSessionId?.trim() || null;
+  const knownSessionSet = new Set<string>(
+    (params.knownGcbSessionIds ?? []).map((s) => s.trim()).filter(Boolean),
+  );
+  if (expectedSessionId) knownSessionSet.add(expectedSessionId);
+  if (params.targetSessionId?.trim()) knownSessionSet.add(params.targetSessionId.trim());
 
-  const textMatchesTurn = (turn: RealUserTurnEntry): boolean => {
-    if (!targetNorm) return true;
-    const cn = normalizeCompare(turn.cleanPrompt);
-    return (
-      cn === targetNorm ||
-      (targetNorm.length >= 4 &&
-        (cn.includes(targetNorm) || normalizeCompare(turn.rawText).includes(targetNorm)))
-    );
-  };
-
-  if (expectedRound !== null) {
-    const gcbRoundMatches: number[] = [];
-    realTurns.forEach((t, idx) => {
-      const parsed = parseGcbPromptIdentity(t.rawText);
-      if (!parsed || parsed.round !== expectedRound) return;
-      if (expectedSessionId && parsed.sessionId !== expectedSessionId) return;
-      if (!textMatchesTurn(t)) return;
-      gcbRoundMatches.push(idx);
-    });
-    if (gcbRoundMatches.length > 0) {
-      const clampedPref = Math.max(0, Math.min(realTurns.length - 1, params.userTurnIndex));
-      return pickNearestByIndex(realTurns, gcbRoundMatches, clampedPref);
-    }
-  }
-
-  // Negative userTurnIndex signals the target turn lies above the virtualized DOM window:
-  // never overwrite a different visible turn purely because its text repeats (e.g. "继续").
-  if (params.userTurnIndex < 0) {
-    return undefined;
-  }
-
-  const hasValidIdx = params.userTurnIndex >= 0 && params.userTurnIndex < realTurns.length;
-  const preferredIdx = hasValidIdx
-    ? params.userTurnIndex
-    : Math.max(0, Math.min(realTurns.length - 1, params.userTurnIndex));
+  const effectiveIdx = computeEffectiveUserTurnIndex(realTurns.length, params, ctx);
 
   const conflictsWithExpectedRound = (turn: RealUserTurnEntry): boolean => {
     if (expectedRound === null || !expectedSessionId) return false;
@@ -812,15 +842,113 @@ function matchTargetUserTurn(
     );
   };
 
+  const textMatchesTurn = (turn: RealUserTurnEntry): boolean =>
+    textMatchesNormalized(turn, targetNorm);
+
+  // Tier 1: Match by DOM messageKey (explicit stable IDs match directly; positional `idx-` keys
+  // require text verification and never override negative/unmounted virtualized windows ambiguously).
+  if (params.domMessageKey) {
+    const isPositional = isPositionalDomMessageKey(params.domMessageKey);
+    const byKey = realTurns.find((t) => {
+      if (t.messageKey !== params.domMessageKey) return false;
+      if (conflictsWithExpectedRound(t)) return false;
+      if (!isPositional) return true;
+      if (!textMatchesTurn(t)) return false;
+      if ((effectiveIdx < 0 || ctx.tailUnmounted) && !params.isUniqueOriginalText) return false;
+      return true;
+    });
+    if (byKey) return byKey;
+  }
+
+  // Tier 2: Match by embedded GCB identity (`session` + `round`) + text.
+  if (expectedRound !== null) {
+    const exactSessionMatches: number[] = [];
+    const knownSessionMatches: number[] = [];
+    realTurns.forEach((t, idx) => {
+      const parsed = parseGcbPromptIdentity(t.rawText);
+      if (!parsed || parsed.round !== expectedRound) return;
+      if (!textMatchesTurn(t)) return;
+      if (!expectedSessionId || parsed.sessionId === expectedSessionId) {
+        exactSessionMatches.push(idx);
+      } else if (knownSessionSet.has(parsed.sessionId)) {
+        knownSessionMatches.push(idx);
+      }
+    });
+    const clampedPref = Math.max(0, Math.min(realTurns.length - 1, effectiveIdx));
+    if (exactSessionMatches.length > 0) {
+      return pickNearestByIndex(realTurns, exactSessionMatches, clampedPref);
+    }
+    if (knownSessionMatches.length > 0) {
+      return pickNearestByIndex(realTurns, knownSessionMatches, clampedPref);
+    }
+  }
+
+  // Tier 3: Unique prompt text across the whole conversation (safe even inside sliding-window
+  // virtualizers or negative shifted indices, as long as it doesn't conflict with expected round).
+  if (params.isUniqueOriginalText && targetNorm) {
+    const uniqueExactIndices: number[] = [];
+    realTurns.forEach((t, idx) => {
+      if (!conflictsWithExpectedRound(t) && normalizeCompare(t.cleanPrompt) === targetNorm) {
+        uniqueExactIndices.push(idx);
+      }
+    });
+    if (uniqueExactIndices.length === 1) {
+      return realTurns[uniqueExactIndices[0]!];
+    }
+    if (targetNorm.length >= 6) {
+      const uniqueSubIndices: number[] = [];
+      realTurns.forEach((t, idx) => {
+        if (!conflictsWithExpectedRound(t) && textMatchesTurn(t)) {
+          uniqueSubIndices.push(idx);
+        }
+      });
+      if (uniqueSubIndices.length === 1) {
+        return realTurns[uniqueSubIndices[0]!];
+      }
+    }
+  }
+
+  // Tier 4: Neighbor-anchored text match for repeated prompts (e.g. "继续") inside virtualized
+  // windows where index arithmetic alone cannot pinpoint the exact occurrence.
+  if ((effectiveIdx < 0 || ctx.tailUnmounted) && targetNorm) {
+    const prevNorm = params.prevUserText ? normalizeCompare(params.prevUserText) : '';
+    const nextNorm = params.nextUserText ? normalizeCompare(params.nextUserText) : '';
+    if (prevNorm || nextNorm) {
+      const neighborMatches: number[] = [];
+      realTurns.forEach((t, idx) => {
+        if (conflictsWithExpectedRound(t) || !textMatchesTurn(t)) return;
+        const prevOk = Boolean(
+          prevNorm && idx > 0 && textMatchesNormalized(realTurns[idx - 1]!, prevNorm),
+        );
+        const nextOk = Boolean(
+          nextNorm &&
+            idx + 1 < realTurns.length &&
+            textMatchesNormalized(realTurns[idx + 1]!, nextNorm),
+        );
+        if (prevOk || nextOk) {
+          neighborMatches.push(idx);
+        }
+      });
+      if (neighborMatches.length === 1) {
+        return realTurns[neighborMatches[0]!];
+      }
+    }
+  }
+
+  // Negative effective index or unmounted tail without a high-confidence identity match:
+  // never clamp to index 0 or overwrite an unrelated visible duplicate turn (e.g. "继续").
+  if (effectiveIdx < 0 || ctx.tailUnmounted) {
+    return undefined;
+  }
+
+  const hasValidIdx = effectiveIdx >= 0 && effectiveIdx < realTurns.length;
+  const preferredIdx = hasValidIdx
+    ? effectiveIdx
+    : Math.max(0, Math.min(realTurns.length - 1, effectiveIdx));
+
   if (hasValidIdx && targetNorm) {
-    const atIdx = realTurns[params.userTurnIndex]!;
-    const atNorm = normalizeCompare(atIdx.cleanPrompt);
-    if (
-      !conflictsWithExpectedRound(atIdx) &&
-      (atNorm === targetNorm ||
-        (targetNorm.length >= 4 &&
-          (atNorm.includes(targetNorm) || normalizeCompare(atIdx.rawText).includes(targetNorm))))
-    ) {
+    const atIdx = realTurns[effectiveIdx]!;
+    if (!conflictsWithExpectedRound(atIdx) && textMatchesTurn(atIdx)) {
       return atIdx;
     }
   }
@@ -838,10 +966,7 @@ function matchTargetUserTurn(
     if (targetNorm.length >= 4) {
       const subIndices: number[] = [];
       realTurns.forEach((t, idx) => {
-        if (conflictsWithExpectedRound(t)) return;
-        const cn = normalizeCompare(t.cleanPrompt);
-        const rn = normalizeCompare(t.rawText);
-        if (cn.includes(targetNorm) || rn.includes(targetNorm) || (cn.length >= 12 && targetNorm.includes(cn))) {
+        if (!conflictsWithExpectedRound(t) && textMatchesTurn(t)) {
           subIndices.push(idx);
         }
       });
@@ -850,8 +975,8 @@ function matchTargetUserTurn(
     }
   }
 
-  return hasValidIdx && !conflictsWithExpectedRound(realTurns[params.userTurnIndex]!)
-    ? realTurns[params.userTurnIndex]
+  return hasValidIdx && !conflictsWithExpectedRound(realTurns[effectiveIdx]!)
+    ? realTurns[effectiveIdx]
     : undefined;
 }
 
@@ -1120,28 +1245,83 @@ export async function editUserTurnInPage(
   platform: WebModelPlatform,
   params: EditUserTurnParams,
   locationHref?: string,
+  options?: EditUserTurnInPageOptions,
 ): Promise<EditUserTurnResult> {
   const desc = getPlatformDescriptor(platform);
   const driver = getPlatformDomDriver(platform);
-  const parsedTurns = driver.collectTurns(doc);
-  const realTurns = findRealUserTurns(doc, platform);
-  if (realTurns.length === 0) {
+  let parsedTurns = driver.collectTurns(doc);
+  let realTurns = findRealUserTurns(doc, platform);
+  const initialRealTurnCount = realTurns.length;
+  let matchCtx: MatchTurnContext = { initialRealTurnCount, tailUnmounted: false };
+
+  let matched = matchTargetUserTurn(realTurns, params, matchCtx);
+  let scrollContainer = findConversationScrollContainer(doc, platform);
+
+  // If the target turn is not currently mounted/matched (e.g. scroll virtualization or Gemini's
+  // lazy-loading `<infinite-scroller>`), automatically scroll the left page to load & locate it
+  // instead of asking the user to manually scroll.
+  if (
+    !matched &&
+    (parsedTurns.userEls.length > 0 || parsedTurns.assistantEls.length > 0 || scrollContainer !== null)
+  ) {
+    const initialEffectiveIdx = computeEffectiveUserTurnIndex(realTurns.length, params, matchCtx);
+    const scrollRes = await autoScrollToLocateTurn<RealUserTurnEntry>(doc, platform, {
+      ...(options?.autoScroll ?? {}),
+      expectedGcbRound: params.expectedGcbRound,
+      expectedGcbSessionId: params.expectedGcbSessionId ?? params.targetSessionId,
+      knownGcbSessionIds: params.knownGcbSessionIds,
+      initialEffectiveUserTurnIndex: initialEffectiveIdx,
+      absoluteUserTurnIndex: params.absoluteUserTurnIndex,
+      totalSentUserTurns: params.totalSentUserTurns,
+      extractRoundIdentity: parseGcbPromptIdentity,
+      tryMatch: (scrollState) => {
+        matchCtx = {
+          initialRealTurnCount,
+          tailUnmounted: scrollState.tailUnmounted,
+        };
+        const curTurns = findRealUserTurns(doc, platform);
+        return matchTargetUserTurn(curTurns, params, matchCtx);
+      },
+    });
+    if (scrollRes.scrollContainer) {
+      scrollContainer = scrollRes.scrollContainer;
+    }
+    matched = scrollRes.matched;
+    parsedTurns = driver.collectTurns(doc);
+    realTurns = findRealUserTurns(doc, platform);
+  }
+
+  if (!matched) {
+    if (realTurns.length === 0) {
+      return {
+        method: 'not-found',
+        reason:
+          parsedTurns.userEls.length > 0 || parsedTurns.assistantEls.length > 0
+            ? '已自动滚动查找，仍未在左侧页面找到该历史消息（长对话可能被滚动折叠或尚未加载完成）'
+            : '左侧页面当前没有已发送的历史用户消息',
+      };
+    }
     return {
       method: 'not-found',
-      reason:
-        parsedTurns.userEls.length > 0 || parsedTurns.assistantEls.length > 0
-          ? '未在左侧页面当前可视区域找到该历史消息（长对话可能已滚动折叠，请先在左侧向上滚动至该消息可见后再编辑重试）'
-          : '左侧页面当前没有已发送的历史用户消息',
+      reason: '已自动滚动查找，仍未在左侧页面匹配到目标用户消息（可能因页面历史尚未完全加载或会话已变更）',
     };
   }
 
-  const matched = matchTargetUserTurn(realTurns, params);
-  if (!matched) {
-    return {
-      method: 'not-found',
-      reason: '未在左侧页面匹配到目标用户消息（可能因滚动虚拟化未渲染）',
-    };
+  // Always bring the matched turn squarely into view (and clear `content-visibility: auto`
+  // offscreen compaction) so hover toolbars / edit buttons render and the user sees it on the left.
+  await revealTurnForEditing(
+    matched.el,
+    driver.findOuterTurnContainer(matched.el),
+    scrollContainer,
+  );
+  if (!matched.el.isConnected) {
+    const refreshedTurns = findRealUserTurns(doc, platform);
+    const rematched = matchTargetUserTurn(refreshedTurns, params, matchCtx);
+    if (rematched) {
+      matched = rematched;
+    }
   }
+  parsedTurns = driver.collectTurns(doc);
 
   const turnEl = matched.el;
   const closestTurnScope = turnEl.closest(TURN_SCOPE_SELECTOR) as HTMLElement | null;
@@ -1176,7 +1356,7 @@ export async function editUserTurnInPage(
     dispatchHoverReveal([turnEl, innerContent, searchScope]);
 
     let editBtn: HTMLButtonElement | null = null;
-    const btnDeadline = Date.now() + 180;
+    const btnDeadline = Date.now() + 260;
     while (Date.now() <= btnDeadline) {
       editBtn = findEditButtonInScope(turnEl) ?? findEditButtonInScope(searchScope);
       if (editBtn) break;
