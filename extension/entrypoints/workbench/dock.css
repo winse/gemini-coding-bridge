@@ -19,12 +19,17 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  flex: 0 0 auto;
   padding: 8px 12px;
-  margin: 8px 12px 0;
+  margin: 8px 12px 6px;
   border-radius: 8px;
   font-size: 12px;
   line-height: 1.45;
   border: 1px solid transparent;
+}
+
+.wb-health-banner + .wb-health-banner {
+  margin-top: 0;
 }
 
 .wb-health-banner-warn {

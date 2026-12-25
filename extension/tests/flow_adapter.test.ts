@@ -1360,5 +1360,21 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(focusBtn).not.toBeNull();
     focusBtn.click();
     expect(focusSpy).toHaveBeenCalledTimes(1);
+
+    // 4. CSS layout contract: top health banners must NEVER push `.wb-layout` / bottom composer off-screen.
+    const wbStyleCss = fs.readFileSync(
+      path.join(EXT_ROOT, 'entrypoints', 'workbench', 'style.css'),
+      'utf8',
+    );
+    const wbDockCss = fs.readFileSync(
+      path.join(EXT_ROOT, 'entrypoints', 'workbench', 'dock.css'),
+      'utf8',
+    );
+    expect(wbStyleCss).toMatch(
+      /#workbench-app\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*min-height:\s*0;/,
+    );
+    expect(wbStyleCss).toMatch(/\.wb-layout\s*\{[^}]*flex:\s*1\s+1\s+0%;[^}]*min-height:\s*0;/);
+    expect(wbStyleCss).toMatch(/#workbench-app\s*>\s*\.wb-layout\s*\{[^}]*height:\s*auto;/);
+    expect(wbDockCss).toMatch(/\.wb-health-banner\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
   });
 });

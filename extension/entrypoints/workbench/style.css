@@ -74,6 +74,12 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+#workbench-app {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .wb-layout {
   --wb-left-default: 248px;
   --wb-right-default: 396px;
@@ -85,11 +91,20 @@ body,
     0px
     var(--wb-right-width, var(--wb-right-default));
   grid-template-rows: minmax(0, 1fr);
+  flex: 1 1 0%;
   height: 100%;
   width: 100%;
   min-height: 0;
   overflow: hidden;
   background: var(--bg-root);
+}
+
+#workbench-app > .wb-layout {
+  height: auto;
+}
+
+#workbench-app > .wb-health-banner ~ .wb-layout {
+  border-top: 1px solid var(--border);
 }
 
 .wb-layout.hide-left,
