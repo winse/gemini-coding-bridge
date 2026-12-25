@@ -116,8 +116,11 @@ export async function defaultFetchLoopbackAsset(ticket: FlowLoopbackAssetTicket)
 const MODE_LABELS: Record<FlowGenerationMode, RegExp> = {
   text_to_image: /create\s*image|text\s*to\s*image|generate\s*image|文生图|创建图片|生图/i,
   frames_to_video: /frames?\s*to\s*video|first\s*frame|image\s*to\s*video|首帧|首尾帧|图生视频/i,
-  ingredients_to_video: /ingredients?\s*to\s*video|ingredients|reference|参考图生视频|素材生视频/i,
+  ingredients_to_video:
+    /ingredients?\s*to\s*video|^(?:ingredients|reference(?:\s*images?)?)$|参考图生视频|素材生视频/i,
 };
+
+const UPLOAD_ACTION_LABEL_RE = /\b(?:add\s+ingredients?|add\s+frames?|upload)\b/i;
 
 export async function switchFlowGenerationMode(
   doc: Document,
@@ -134,6 +137,7 @@ export async function switchFlowGenerationMode(
     const explicit = (el.getAttribute('data-flow-mode') ?? '').trim().toLowerCase();
     if (explicit === targetMode) return true;
     const label = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`.trim();
+    if (!explicit && UPLOAD_ACTION_LABEL_RE.test(label)) return false;
     return matcher.test(label);
   });
 

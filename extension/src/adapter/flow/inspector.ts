@@ -94,6 +94,25 @@ function isToggleActive(el: Element): boolean {
   return el.classList.contains('active') || el.classList.contains('is-active') || el.classList.contains('checked');
 }
 
+function isFlowAgentChatRouteOrSurface(doc: Document, locationHref?: string): boolean {
+  if (locationHref) {
+    try {
+      const pathname = new URL(locationHref).pathname;
+      if (/\/chat(?:\/|$)/i.test(pathname)) {
+        return true;
+      }
+    } catch {
+      if (/\/chat(?:\/|$)/i.test(locationHref)) {
+        return true;
+      }
+    }
+  }
+  const agentSettingsEls = Array.from(
+    doc.querySelectorAll('button.agent-settings-button, button[aria-label*="Agent settings" i]'),
+  );
+  return agentSettingsEls.some((el) => !isInsideGcbUi(el) && isElementVisible(el));
+}
+
 /**
  * Inspects Flow Agent conversational mode and automatically turns it off when `autoDisable` is true,
  * ensuring deterministic direct studio generation (`WeZZard/antigravity-flow` protocol).
@@ -101,10 +120,16 @@ function isToggleActive(el: Element): boolean {
 export function ensureFlowAgentModeDisabled(
   doc: Document,
   autoDisable: boolean,
+  locationHref?: string,
 ): { disabled: boolean; toggledOff: boolean } {
   const hit = queryFlowAnchor(doc, 'agentModeToggle');
   if (!hit) {
-    // When no Agent mode toggle is rendered on the route, direct generation mode is active by default.
+    // On `/project/<id>/chat/<chatId>` or when Flow's `agent-settings-button` is visible,
+    // the tab is actively inside conversational Flow Agent view rather than direct studio canvas.
+    if (isFlowAgentChatRouteOrSurface(doc, locationHref)) {
+      return { disabled: false, toggledOff: false };
+    }
+    // When no Agent mode toggle or Agent chat surface is rendered on the route, direct generation mode is active by default.
     return { disabled: true, toggledOff: false };
   }
 
@@ -239,7 +264,7 @@ export function inspectFlowPage(
   const captchaDetected = detectFlowCaptcha(doc, locationHref);
   const authenticated = detectFlowAuthenticated(doc, locationHref);
   const agentToggleRes = authenticated
-    ? ensureFlowAgentModeDisabled(doc, opts?.autoDisableAgentMode !== false)
+    ? ensureFlowAgentModeDisabled(doc, opts?.autoDisableAgentMode !== false, locationHref)
     : { disabled: false, toggledOff: false };
 
   const domHealth = probeFlowDomHealth(doc, locationHref);

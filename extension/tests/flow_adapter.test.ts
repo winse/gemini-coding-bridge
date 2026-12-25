@@ -23,6 +23,7 @@ import {
   inspectFlowPage,
   probeFlowDomHealth,
   queryFlowAnchor,
+  switchFlowGenerationMode,
   writeFlowPrompt,
 } from '../src/adapter/flow';
 import {
@@ -196,7 +197,7 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     }
   });
 
-  it('Phase 1.3: resolves 3-tier Flow selectors (Primary -> Fallback -> Semantic), records learned selectors, and applies hot selector-overrides', () => {
+  it('Phase 1.3: resolves 3-tier Flow selectors (Primary -> Fallback -> Semantic), records learned selectors, and applies hot selector-overrides', async () => {
     const persistedSnapshots: unknown[] = [];
     setLearnedSelectorsPersistor((map) => persistedSnapshots.push(map));
 
@@ -279,6 +280,53 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
 
     const textbox = writeFlowPrompt(document, '白毛浮绿水，红掌拨清波');
     expect(textbox.textContent).toBe('白毛浮绿水，红掌拨清波');
+
+    // Live `/project/<id>/chat/<chatId>` Agent chat sub-route:
+    // - `modeSwitcher` MUST NOT false-match `"Add ingredients to the prompt box"` (zero degraded anchors!),
+    //   even if a legacy learned selector `'button[aria-label*="Ingredients" i]'` was persisted.
+    // - `agentModeDisabled` MUST honestly report `false` when on `/chat/...` or `agent-settings-button` is visible.
+    clearSelectorOverrides();
+    clearLearnedSelectors();
+    applyLearnedSelectors({
+      flow: {
+        modeSwitcher: ['button[aria-label*="Ingredients" i]'],
+      },
+    });
+    document.body.innerHTML = `
+      <main>
+        <button type="button" aria-label="Add ingredients to the prompt box" class="mdc-icon-button mat-mdc-icon-button mat-mdc-button-base mat-mdc-tooltip-trigger">+</button>
+        <div role="textbox" contenteditable="true" aria-label="Describe your goal, @ to add media, / for..." class="ProseMirror"></div>
+        <button type="button" aria-label="Agent settings, Standard" class="mdc-button mat-mdc-button-base mat-mdc-tooltip-trigger agent-settings-button">Standard</button>
+        <button type="submit" aria-label="Start generation" class="mdc-icon-button mat-mdc-icon-button mat-mdc-button-base generate-icon-button">Go</button>
+      </main>
+    `;
+    const addIngrClicks = vi.fn();
+    document
+      .querySelector<HTMLButtonElement>('button[aria-label*="Add ingredients" i]')!
+      .addEventListener('click', addIngrClicks);
+
+    const chatUrl =
+      'https://flow.google.com/project/3d540b2e-be2a-4d73-b34f-5a6ed99405fe/chat/4bc5074a-50f0-476e-90d3-b39828daa9e5';
+    const chatReport = probeFlowDomHealth(document, chatUrl);
+    expect(chatReport.status).toBe('healthy');
+    expect(chatReport.failedAnchors).toEqual([]);
+    expect(chatReport.degradedAnchors).toEqual([]);
+    expect(
+      chatReport.anchors.find((a) => a.anchor === 'modeSwitcher')?.status,
+    ).toBe('inactive');
+    expect(
+      chatReport.anchors.find((a) => a.anchor === 'generateButton')?.matchedSelector,
+    ).toBe('button.generate-icon-button');
+
+    const chatSnap = inspectFlowPage(document, chatUrl, { autoDisableAgentMode: true });
+    expect(chatSnap.authenticated).toBe(true);
+    expect(chatSnap.agentModeDisabled).toBe(false);
+    expect(chatSnap.degradedAnchors).toEqual([]);
+    expect(chatSnap.brokenAnchors).toEqual([]);
+
+    // `switchFlowGenerationMode('ingredients_to_video')` MUST NOT click the upload button
+    expect(await switchFlowGenerationMode(document, 'ingredients_to_video')).toBe(false);
+    expect(addIngrClicks).not.toHaveBeenCalled();
   });
 
   it('Phase 1.4: flow_inspect detects login state, remaining AI credits, models, Captcha, and auto-disables Flow Agent mode', () => {

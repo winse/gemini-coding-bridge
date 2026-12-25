@@ -17,6 +17,7 @@ export const FLOW_TIERED_SELECTORS = {
     primary: [
       '[data-flow-anchor="prompt-input"]',
       'main [contenteditable="true"][role="textbox"]',
+      '[contenteditable="true"][role="textbox"].ProseMirror',
       'textarea[data-testid*="prompt" i]',
       '[data-testid*="flow-prompt" i] textarea',
       '[data-testid*="prompt-input" i]',
@@ -40,6 +41,8 @@ export const FLOW_TIERED_SELECTORS = {
   generateButton: {
     primary: [
       '[data-flow-anchor="generate-button"]',
+      'button.generate-icon-button',
+      'button[aria-label="Start generation" i]',
       'button[data-testid*="generate" i]',
       'button[data-testid*="create-media" i]',
       'button[data-testid*="submit-prompt" i]',
@@ -75,8 +78,8 @@ export const FLOW_TIERED_SELECTORS = {
     semantic: [
       'main [role="tablist"] [role="tab"]',
       'button[aria-label*="Text to" i]',
-      'button[aria-label*="Frames to" i]',
-      'button[aria-label*="Ingredients" i]',
+      'button[aria-label*="Frames to" i]:not([aria-label*="Add frame" i])',
+      'button[aria-label*="Ingredients to" i]:not([aria-label*="Add ingredient" i])',
       'button[aria-label*="Create image" i]',
     ],
   },
