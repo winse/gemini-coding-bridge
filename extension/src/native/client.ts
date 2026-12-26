@@ -376,6 +376,7 @@ export interface ToolClient {
     agentAllowedCommands?: string[];
     includeBootstrap?: boolean;
   }): Promise<{ projectName: string; bootstrap?: WorkspaceBootstrapSnapshot }>;
+  isSessionBound?(sessionId: string): boolean;
   closeSession(sessionId: string): Promise<void>;
   listLeases?(workspaceId: string): Promise<PathLeaseInfo[]>;
   releaseLeases?(params: {
@@ -921,10 +922,22 @@ export class NativeHostClient implements ToolClient {
     };
   }
 
+  isSessionBound(sessionId: string): boolean {
+    return this.boundSessions.has(sessionId) && !this.sessionsNeedingRebind.has(sessionId);
+  }
+
   async closeSession(sessionId: string): Promise<void> {
-    this.boundSessions.delete(sessionId);
-    this.sessionsNeedingRebind.delete(sessionId);
-    this.inFlightRebinds.delete(sessionId);
+    const toDelete = new Set<string>([sessionId]);
+    for (const [sid, saved] of this.boundSessions.entries()) {
+      if (saved.parentSessionId === sessionId) {
+        toDelete.add(sid);
+      }
+    }
+    for (const sid of toDelete) {
+      this.boundSessions.delete(sid);
+      this.sessionsNeedingRebind.delete(sid);
+      this.inFlightRebinds.delete(sid);
+    }
     await this.transport.request('session.close', { sessionId }, 10_000);
   }
 

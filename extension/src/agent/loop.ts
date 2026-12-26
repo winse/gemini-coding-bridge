@@ -750,6 +750,8 @@ export class AgentRuntime {
         this.current.state !== 'COMPLETED' && this.current.state !== 'IDLE';
       if (hadLiveSession) {
         await this.host.closeSession(this.current.sessionId).catch(() => undefined);
+        this.boundFolderSessions.clear();
+        this.needsHostRebind = true;
       }
       if (wasActive || this.current.pendingApproval || this.current.sendingOutbound) {
         this.current.pendingApproval = null;
@@ -934,6 +936,7 @@ export class AgentRuntime {
   }
 
   async startTask(input: StartTaskInput): Promise<TaskCheckpoint> {
+    this.runEpoch += 1;
     this.pendingSteerImages = [];
     const prevSessionId =
       this.current &&
@@ -1053,6 +1056,7 @@ export class AgentRuntime {
             ? { projectFolders: resolvedFolders }
             : {}),
           os: hello.os,
+          mode: input.mode,
           userTask: input.userTask,
           enableSubagents: Boolean(this.orchestrator),
           mcpTools: activeMcpTools,
@@ -1163,6 +1167,7 @@ export class AgentRuntime {
     const cp = this.current;
     if (!cp) return;
 
+    this.runEpoch += 1;
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
     this.pausedByUser = false;
@@ -1305,6 +1310,7 @@ export class AgentRuntime {
       cp.agentAllowedCommands = input.agentAllowedCommands;
     }
 
+    this.runEpoch += 1;
     const needsBootstrap = cp.protocolBootstrapped === false;
     const [bound, continueMcpSnap] = await Promise.all([
       this.host.bindSession({
@@ -1422,6 +1428,7 @@ export class AgentRuntime {
         round: nextRound,
         projectName: cp.projectName,
         os: cp.os || 'windows',
+        mode: cp.mode,
         userTask: trimmed,
         enableSubagents: Boolean(this.orchestrator),
         mcpTools: activeMcpTools,
@@ -2015,6 +2022,7 @@ export class AgentRuntime {
           round: targetRound,
           projectName: cp.projectName,
           os: cp.os || 'windows',
+          mode: cp.mode,
           userTask: trimmedNew,
           enableSubagents: Boolean(this.orchestrator),
           mcpTools: activeMcpTools,
@@ -3901,6 +3909,19 @@ export class AgentRuntime {
         cp.waitBaselineKey = snap.assistantMessageKey;
       }
 
+      if (!(await this.ensureHostSessionBound(cp))) {
+        return false;
+      }
+      if (
+        this.current !== cp ||
+        cp.state !== 'PAUSED' ||
+        this.stoppedByUser ||
+        this.pausedByUser ||
+        this.isWorkbenchRunningLocalCommands(cp)
+      ) {
+        return false;
+      }
+
       this.pauseRequested = false;
       this.pausedByRouteSwitch = false;
       this.pausedByUiDisconnect = false;
@@ -3991,6 +4012,7 @@ export class AgentRuntime {
       cp.binding.tabId = options.tabId;
     }
     cp.binding.route = snap.route;
+    this.runEpoch += 1;
     if (!(await this.ensureHostSessionBound(cp))) {
       return;
     }
@@ -4230,7 +4252,9 @@ export class AgentRuntime {
   }
 
   async stop(): Promise<void> {
-    this.runEpoch += 1;
+    const stopEpoch = ++this.runEpoch;
+    const targetCp = this.current;
+    const isStopStale = () => this.runEpoch !== stopEpoch || this.current !== targetCp;
     this.stopRequested = true;
     this.stoppedByUser = true;
     this.pauseRequested = true;
@@ -4252,42 +4276,47 @@ export class AgentRuntime {
       await this.orchestrator.stopAll().catch(() => undefined);
     }
 
-    if (this.current) {
-      this.current.state = 'STOPPING';
+    if (targetCp && !isStopStale()) {
+      targetCp.state = 'STOPPING';
       await this.persistAndEmit().catch(() => {
         this.emit();
       });
+      if (isStopStale()) return;
 
-      if (this.current.activeJobId) {
+      if (targetCp.activeJobId) {
         const jobTarget = this.activeJobTarget;
         await this.host
           .stopJob({
-            sessionId: jobTarget?.sessionId ?? this.current.sessionId,
-            workspaceId: jobTarget?.workspaceId ?? this.current.binding.workspaceId,
-            jobId: this.current.activeJobId,
+            sessionId: jobTarget?.sessionId ?? targetCp.sessionId,
+            workspaceId: jobTarget?.workspaceId ?? targetCp.binding.workspaceId,
+            jobId: targetCp.activeJobId,
           })
           .catch(() => undefined);
-        this.current.activeJobId = null;
+        if (isStopStale()) return;
+        targetCp.activeJobId = null;
         this.activeJobTarget = null;
       }
 
-      await this.host.closeSession(this.current.sessionId).catch(() => undefined);
+      await this.host.closeSession(targetCp.sessionId).catch(() => undefined);
       this.boundFolderSessions.clear();
-      this.current.pendingApproval = null;
-      this.current.pendingFileLock = null;
+      this.needsHostRebind = true;
+      if (isStopStale()) return;
+
+      targetCp.pendingApproval = null;
+      targetCp.pendingFileLock = null;
       this.pendingFileLockBatch = null;
-      this.current.pendingOutboundText = null;
-      this.current.lastSubmittedOutboundText = null;
-      this.current.sendingOutbound = false;
-      this.current.timeoutPaused = false;
-      this.current.aiQuestion = null;
-      this.current.driftPaused = false;
-      this.current.platformBlockedPaused = false;
-      this.current.routeMismatchPaused = false;
-      this.current.aiTimeoutNextRetryAtMs = null;
+      targetCp.pendingOutboundText = null;
+      targetCp.lastSubmittedOutboundText = null;
+      targetCp.sendingOutbound = false;
+      targetCp.timeoutPaused = false;
+      targetCp.aiQuestion = null;
+      targetCp.driftPaused = false;
+      targetCp.platformBlockedPaused = false;
+      targetCp.routeMismatchPaused = false;
+      targetCp.aiTimeoutNextRetryAtMs = null;
       this.streamRetryTracker.reset();
-      this.current.state = 'PAUSED';
-      this.current.pauseReason = '任务已停止，子代理、本地子进程与临时授权已回收';
+      targetCp.state = 'PAUSED';
+      targetCp.pauseReason = '任务已停止，子代理、本地子进程与临时授权已回收';
       this.appendLog('info', '停止任务，已清理会话授权、子代理与运行中进程');
       await this.persistAndEmit().catch(() => {
         this.emit();
@@ -4794,6 +4823,7 @@ export class AgentRuntime {
   private async onHostDisconnected(reason: string): Promise<void> {
     this.clearAiTimer();
     this.needsHostRebind = true;
+    this.boundFolderSessions.clear();
     if (!this.current) return;
     if (
       this.current.state === 'COMPLETED' ||
@@ -5007,7 +5037,11 @@ export class AgentRuntime {
         this.currentTurnTtftRecorded = true;
       }
       // V6 P2.2: Speculatively prefetch closed read-only gcb calls while AI finishes streaming
-      if (event.snapshot.text.includes('```')) {
+      if (
+        event.snapshot.text.includes('```') &&
+        !this.needsHostRebind &&
+        this.host.isSessionBound?.(cp.sessionId) !== false
+      ) {
         this.prefetchCache.maybePrefetchFromStreamingText(
           event.snapshot.text,
           { session: cp.sessionId, request: cp.requestId, round: cp.round },
@@ -5665,6 +5699,8 @@ export class AgentRuntime {
       });
       this.appendLog('info', `任务完成：${env.summary}`);
       await this.host.closeSession(cp.sessionId).catch(() => undefined);
+      this.boundFolderSessions.clear();
+      this.needsHostRebind = true;
       await this.persistAndEmit();
 
       // Auto-drain the next queued follow-up message once the active task finishes cleanly.
@@ -5747,7 +5783,7 @@ export class AgentRuntime {
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
-    if (this.needsHostRebind && !(await this.ensureHostSessionBound(cp))) {
+    if (!(await this.ensureHostSessionBound(cp))) {
       return;
     }
     this.activeToolBatch = true;
@@ -7468,7 +7504,8 @@ export class AgentRuntime {
   }
 
   private async ensureHostSessionBound(cp: TaskCheckpoint): Promise<boolean> {
-    if (!this.needsHostRebind) return true;
+    const clientHasBinding = this.host.isSessionBound?.(cp.sessionId);
+    if (!this.needsHostRebind && clientHasBinding !== false) return true;
     try {
       await this.host.bindSession({
         sessionId: cp.sessionId,
@@ -7480,6 +7517,7 @@ export class AgentRuntime {
         includeBootstrap: false,
       });
       this.needsHostRebind = false;
+      this.boundFolderSessions.clear();
       return true;
     } catch (err) {
       await this.transitionToPaused(

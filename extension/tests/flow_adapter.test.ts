@@ -52,7 +52,12 @@ import {
   parseBuildPlatformFlavor,
   resolveBuildFlowEnabled,
 } from '../src/platform/build-config';
-import { buildInitialTaskPrompt } from '../src/protocol/prompt';
+import {
+  buildInitialTaskPrompt,
+  buildProtocolReminderPrompt,
+  buildSubagentTaskPrompt,
+} from '../src/protocol/prompt';
+import { SUBAGENT_ROLE_PROFILES } from '../src/subagent/roles';
 import { McpCatalogRegistry } from '../src/mcp/catalog';
 import { DEFAULT_PREFERENCES } from '../src/storage/preferences';
 import { BridgeDashboardState } from '../src/runtime-messages';
@@ -3037,5 +3042,87 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     } finally {
       (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
     }
+  });
+
+  it('exposes Flow browser-tab inspection via progressive tool_lookup, preserves discoverability in protocol reminders, and lists subagent lookup meta-tools', () => {
+    const catalog = new McpCatalogRegistry();
+    // Browser / tab inspection queries must discover flow_inspect (instead of returning 0 matches)
+    const browserTabLookup = catalog.executeMetaTool(
+      'tool_lookup',
+      { query: '检查 浏览器 标签页' },
+      { enableFlowTools: true },
+    );
+    expect((browserTabLookup.tools as Array<{ name: string }>).map((t) => t.name)).toContain(
+      'flow_inspect',
+    );
+
+    const flowTabReadOnlyLookup = catalog.executeMetaTool(
+      'tool_lookup',
+      { query: 'flow 标签页' },
+      { readOnlyOnly: true, enableFlowTools: true },
+    );
+    expect((flowTabReadOnlyLookup.tools as Array<{ name: string }>).map((t) => t.name)).toEqual([
+      'flow_inspect',
+      'flow_get_status',
+    ]);
+
+    // Round-1 prompt keeps Flow signatures deferred (no full flow_init_project/flow_batch_run dump)
+    // while clearly telling the model that Flow browser-tab inspection is discoverable via tool_lookup
+    const readOnlyPrompt = buildInitialTaskPrompt({
+      session: 's-ro',
+      request: 'r1',
+      round: 1,
+      projectName: 'FlowStudio',
+      os: 'windows',
+      mode: 'ask',
+      userTask: '只读检查 FlowStudio 和 Flow 标签页状态',
+      enableFlowTools: true,
+    });
+    expect(readOnlyPrompt).toContain('tool_lookup');
+    expect(readOnlyPrompt).toContain('浏览器标签页');
+    expect(readOnlyPrompt).toContain('flow_inspect');
+    expect(readOnlyPrompt).not.toContain('- flow_init_project(');
+
+    // Protocol reminder preserves tool_lookup + deferred capability directory when Flow is enabled,
+    // and stays zero-leak when Flow is explicitly disabled
+    const reminderWithFlow = buildProtocolReminderPrompt({
+      session: 's-rem',
+      request: 'r2',
+      round: 2,
+      projectName: 'FlowStudio',
+      os: 'windows',
+      mode: 'agent',
+      enableFlowTools: true,
+    });
+    expect(reminderWithFlow).toContain('tool_lookup');
+    expect(reminderWithFlow).toContain('google_flow');
+
+    const reminderStripped = buildProtocolReminderPrompt({
+      session: 's-rem-cws',
+      request: 'r2',
+      round: 2,
+      projectName: 'demo',
+      os: 'windows',
+      mode: 'agent',
+      enableFlowTools: false,
+    });
+    expect(reminderStripped).not.toContain('google_flow');
+    expect(reminderStripped).not.toContain('flow_inspect');
+
+    // Subagent prompt exposes tool_lookup & get_tool_schema granted by SUBAGENT_ROLE_PROFILES
+    const subPrompt = buildSubagentTaskPrompt({
+      session: 's-sub',
+      request: 'r1',
+      round: 1,
+      projectName: 'FlowStudio',
+      os: 'windows',
+      subagentId: 'sub-1',
+      role: 'explore',
+      title: 'Check tools',
+      allowedTools: SUBAGENT_ROLE_PROFILES.explore.allowedTools,
+      taskPrompt: 'Inspect workspace tools',
+    });
+    expect(subPrompt).toContain('tool_lookup');
+    expect(subPrompt).toContain('get_tool_schema');
   });
 });

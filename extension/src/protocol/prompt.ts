@@ -356,6 +356,8 @@ export function buildSubagentTaskPrompt(ctx: SubagentPromptContext): string {
     'stop_job',
     'lesson_search',
     'lesson_record',
+    'tool_lookup',
+    'get_tool_schema',
   ];
   const allowedLines = builtinNames
     .filter((t) => ctx.allowedTools.has(t))
@@ -650,10 +652,27 @@ export function buildProtocolReminderPrompt(
   if (ctx.refusalSafe || isRefusalPauseReason(ctx.lastError)) {
     return buildRefusalSafeRecoveryPrompt(ctx);
   }
-  const coreTools: BuiltinToolName[] =
-    ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true
-      ? ['project_info', 'list_files', 'search', 'read_files']
-      : ['project_info', 'list_files', 'search', 'read_files', 'edit_files', 'write_file', 'run_command'];
+  const isReadOnlyMode = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
+  const enableFlow = COMPILE_INCLUDE_FLOW_CODE && (ctx.enableFlowTools ?? COMPILE_ENABLE_FLOW);
+  const deferredPacks = getActiveBuiltinCapabilityPacks({ enableFlowTools: enableFlow });
+  const coreTools: BuiltinToolName[] = isReadOnlyMode
+    ? [
+        'project_info',
+        'list_files',
+        'search',
+        'read_files',
+        ...(deferredPacks.length > 0 ? (['tool_lookup'] as BuiltinToolName[]) : []),
+      ]
+    : [
+        'project_info',
+        'list_files',
+        'search',
+        'read_files',
+        'edit_files',
+        'write_file',
+        'run_command',
+        ...(deferredPacks.length > 0 ? (['tool_lookup'] as BuiltinToolName[]) : []),
+      ];
   const selectedTools: BuiltinToolName[] = [];
   const pushTool = (t: BuiltinToolName | undefined) => {
     if (t && TOOL_SIGNATURES[t] && !selectedTools.includes(t)) {
@@ -665,6 +684,9 @@ export function buildProtocolReminderPrompt(
   for (const t of coreTools) pushTool(t);
 
   const toolLines = selectedTools.map((t) => getToolSignature(t, ctx.os));
+  const deferredCapabilityLines = buildDeferredCapabilitiesPromptSection(deferredPacks, {
+    readOnlyOnly: isReadOnlyMode,
+  });
   const taskLine = formatReminderTaskContext(ctx.taskContext);
   const progressLine = formatReminderRecentProgress(ctx.recentProgress);
   const lastErrLine = sanitizeReminderErrorLine(ctx.lastError);
@@ -682,6 +704,7 @@ export function buildProtocolReminderPrompt(
     `[本轮标识] v=${PROTOCOL_VERSION} | session="${ctx.session}" | request="${ctx.request}" | round=${ctx.round}`,
     '[内置本地工具签名]',
     ...toolLines,
+    ...deferredCapabilityLines,
     '[输出格式示例]',
     '```gcb',
     `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[${sampleCall}]}`,

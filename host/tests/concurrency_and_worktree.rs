@@ -923,3 +923,159 @@ fn journal_recovery_and_clear_preserve_other_live_host_operations() {
     assert!(j_peer.get("op-live").is_some());
     assert!(j_peer.get("op-dead").is_none());
 }
+
+#[tokio::test]
+async fn session_close_rejects_tools_with_non_retryable_session_mismatch_until_rebound_and_describes_flow_tools() {
+    let data_dir = TempDir::new().unwrap();
+    let ws_dir = TempDir::new().unwrap();
+    std::env::set_var("GCB_ALLOW_EXPLICIT_WORKSPACE_PATH", "1");
+    std::fs::write(ws_dir.path().join("README.md"), "# FlowStudio\n").unwrap();
+
+    let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+
+    // 1. Verify Host `tool.describe` exposes all 5 built-in Flow tools
+    let desc = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "desc-1".into(),
+            method: "tool.describe".into(),
+            params: json!({}),
+        })
+        .await;
+    assert!(desc.ok);
+    let described_names: Vec<String> = desc.result.unwrap()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    for flow_tool in [
+        "flow_inspect",
+        "flow_init_project",
+        "flow_batch_run",
+        "flow_get_status",
+        "flow_assemble_video",
+    ] {
+        assert!(
+            described_names.iter().any(|n| n == flow_tool),
+            "Host tool.describe missing {flow_tool}"
+        );
+    }
+
+    // 2. Authorize workspace & bind session
+    let picked = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "pick-1".into(),
+            method: "workspace.pick".into(),
+            params: json!({ "path": ws_dir.path().to_string_lossy().to_string() }),
+        })
+        .await;
+    assert!(picked.ok);
+    let ws_id = picked.result.unwrap()["workspace"]["workspaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bind1 = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "bind-1".into(),
+            method: "session.bind".into(),
+            params: json!({
+                "sessionId": "s-rebind-check",
+                "workspaceId": ws_id,
+                "mode": "agent"
+            }),
+        })
+        .await;
+    assert!(bind1.ok);
+
+    // 3. Initial list_files succeeds while bound
+    let ok_list = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "list-ok-1".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "s-rebind-check",
+                "workspaceId": ws_id,
+                "operationId": "op-list-1",
+                "name": "list_files",
+                "args": {}
+            }),
+        })
+        .await;
+    assert!(ok_list.ok);
+
+    // 4. Close session (mirrors Extension `stop()` calling `host.closeSession`)
+    let closed = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "close-1".into(),
+            method: "session.close".into(),
+            params: json!({ "sessionId": "s-rebind-check" }),
+        })
+        .await;
+    assert!(closed.ok);
+
+    // 5. Without rebinding, read-only & mutating tools all return SESSION_MISMATCH (retryable=false)
+    for (req_id, method, tool_name, args) in [
+        ("u-1", "tool.call", "list_files", json!({})),
+        ("u-2", "tool.call", "read_files", json!({ "files": [{ "path": "README.md" }] })),
+        ("u-3", "tool.call", "lesson_search", json!({ "query": "flow" })),
+        ("u-4", "tool.preview", "run_command", json!({ "program": "git", "args": ["status"] })),
+    ] {
+        let resp = server
+            .handle_request(RpcRequest {
+                v: 1,
+                id: req_id.into(),
+                method: method.into(),
+                params: json!({
+                    "sessionId": "s-rebind-check",
+                    "workspaceId": ws_id,
+                    "operationId": format!("op-{req_id}"),
+                    "name": tool_name,
+                    "args": args
+                }),
+            })
+            .await;
+        assert!(!resp.ok, "{tool_name} should fail after session.close");
+        let err = resp.error.unwrap();
+        assert_eq!(err.code, ErrorCode::SessionMismatch);
+        assert!(!err.retryable);
+        assert!(err.message.contains("is not bound"));
+    }
+
+    // 6. Re-binding the exact same sessionId restores tool execution cleanly
+    let bind2 = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "bind-2".into(),
+            method: "session.bind".into(),
+            params: json!({
+                "sessionId": "s-rebind-check",
+                "workspaceId": ws_id,
+                "mode": "agent",
+                "includeBootstrap": false
+            }),
+        })
+        .await;
+    assert!(bind2.ok);
+
+    let ok_list_after = server
+        .handle_request(RpcRequest {
+            v: 1,
+            id: "list-ok-2".into(),
+            method: "tool.call".into(),
+            params: json!({
+                "sessionId": "s-rebind-check",
+                "workspaceId": ws_id,
+                "operationId": "op-list-2",
+                "name": "list_files",
+                "args": {}
+            }),
+        })
+        .await;
+    assert!(ok_list_after.ok);
+}

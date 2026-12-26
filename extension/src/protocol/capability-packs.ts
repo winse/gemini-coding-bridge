@@ -25,7 +25,7 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
   ? {
       packId: 'google_flow',
       title: 'Google Flow',
-      summary: 'Google Flow 网页端生图/生视频与 FlowStudio 专有目录制片',
+      summary: 'Google Flow 浏览器标签页/登录态/积分探测、生图/生视频与 FlowStudio 专有目录制片',
       keywords: [
         'flow',
         'google',
@@ -39,6 +39,12 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
         'media',
         'animation',
         'flowstudio',
+        'browser',
+        'tab',
+        'inspect',
+        'check',
+        'login',
+        'credits',
         '视频',
         '动画',
         '生图',
@@ -46,6 +52,15 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
         '绘本',
         '朗读',
         '制片',
+        '浏览器',
+        '标签页',
+        '检查',
+        '检测',
+        '巡检',
+        '探测',
+        '登录',
+        '积分',
+        '状态',
       ],
       guidelines: [
         '视频与画面必须由 Google Flow 网页端（通过内置 flow_* 工具）真实生成；严禁使用本地 Python/PIL/FFmpeg 拼图、做幻灯片或剪片子来替代 Google Flow 生成视频。本地 ffmpeg/ffprobe 仅用于校验 Flow 产出文件的分辨率、时长与音画参数（仅当用户明确要求后期多段拼接、外挂朗诵或压制拼音字幕时，才按需调用 flow_assemble_video）。',
@@ -65,7 +80,24 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
           compactSignature: 'flow_inspect({ensureTabOpen?, autoDisableAgentMode?})',
           description:
             '零积分探测 Google Flow 网页登录态、剩余 AI 积分、可用模型、选择器健康度与 Downloads/FlowStudio 联接状态（自动打开/复用 https://flow.google.com/ 并关闭 Agent 对话模式）',
-          keywords: ['inspect', 'login', 'credits', 'health', 'tab', '探测', '登录', '积分', '状态'],
+          keywords: [
+            'inspect',
+            'login',
+            'credits',
+            'health',
+            'tab',
+            'browser',
+            'check',
+            '探测',
+            '检查',
+            '检测',
+            '巡检',
+            '浏览器',
+            '标签页',
+            '登录',
+            '积分',
+            '状态',
+          ],
           inputSchema: {
             type: 'object',
             properties: {
@@ -250,12 +282,12 @@ export function buildDeferredCapabilitiesPromptSection(
     return [
       '[按需扩展能力目录（先 tool_lookup 检索，再调用）]',
       `- 内置能力包：${summaryList}`,
-      '- 涉及上述专项能力只读巡检时，先调用 tool_lookup({query:"..."}) 获取可用工具与规范（1ms 返回），严禁扫描本机其他磁盘目录。',
+      '- 涉及上述专项能力只读巡检（如检查 Google Flow 浏览器标签页、登录态、积分或项目状态）时，先调用 tool_lookup({query:"..."}) 获取对应工具（如 flow_inspect / flow_get_status）与规范（1ms 返回），切勿在未调 tool_lookup 前断言缺少该能力，严禁扫描本机其他磁盘目录。',
     ];
   }
   return [
     '[按需扩展能力目录（先 tool_lookup 检索，再调用）]',
     `- 内置能力包：${summaryList}`,
-    '- 涉及上述专项能力（如 Google Flow 制作图片/视频等）时，首轮必须先调用 tool_lookup({query:"..."}) 获取对应工具清单、参数与执行规范（需完整字段时再调 get_tool_schema），严禁直接用 run_command 跨盘搜本地素材或用本地脚本/FFmpeg 替代专项能力。',
+    '- 涉及上述专项能力（如检查 Google Flow 浏览器标签页/登录态/积分、FlowStudio 制片或生图/生视频等）时，首轮必须先调用 tool_lookup({query:"..."}) 获取对应工具清单（如 flow_inspect / flow_get_status 等）、参数与执行规范（需完整字段时再调 get_tool_schema），切勿在未调 tool_lookup 前断言无可用工具，严禁直接用 run_command 跨盘搜本地素材或用本地脚本/FFmpeg 替代专项能力。',
   ];
 }

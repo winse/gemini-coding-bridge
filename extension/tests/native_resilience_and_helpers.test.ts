@@ -212,6 +212,64 @@ describe('NativeTransport & NativeHostClient disconnect resilience and session s
       }),
     ).rejects.toBeInstanceOf(NativeRpcError);
   });
+
+  it('tracks isSessionBound across bind, disconnect, and parent->child closeSession cascade', async () => {
+    let currentCtrl: ControllablePort | null = null;
+    const transport = new NativeTransport(() => {
+      currentCtrl = createControllablePort((req, ctrl) => {
+        queueMicrotask(() => {
+          if (req.method === 'session.bind') {
+            ctrl.emitMessage({ v: 1, id: req.id, ok: true, result: { projectName: 'FlowStudio' } });
+            return;
+          }
+          if (req.method === 'session.close') {
+            ctrl.emitMessage({ v: 1, id: req.id, ok: true, result: { closed: true } });
+            return;
+          }
+          ctrl.emitMessage({ v: 1, id: req.id, ok: true, result: {} });
+        });
+      });
+      return currentCtrl.port;
+    });
+
+    const client = new NativeHostClient(transport);
+    expect(client.isSessionBound('sess-parent')).toBe(false);
+
+    await client.bindSession({
+      sessionId: 'sess-parent',
+      workspaceId: 'ws-primary',
+      mode: 'agent',
+    });
+    await client.bindSession({
+      sessionId: 'sess-parent::folder::ws-extra',
+      parentSessionId: 'sess-parent',
+      workspaceId: 'ws-extra',
+      mode: 'agent',
+    });
+    expect(client.isSessionBound('sess-parent')).toBe(true);
+    expect(client.isSessionBound('sess-parent::folder::ws-extra')).toBe(true);
+
+    // Unexpected disconnect marks bound sessions as needing rebind
+    currentCtrl!.triggerUnexpectedDisconnect();
+    expect(client.isSessionBound('sess-parent')).toBe(false);
+    expect(client.isSessionBound('sess-parent::folder::ws-extra')).toBe(false);
+
+    // Re-bind both, then closeSession(parent) must cascade cleanup to child companion sessions
+    await client.bindSession({
+      sessionId: 'sess-parent',
+      workspaceId: 'ws-primary',
+      mode: 'agent',
+    });
+    await client.bindSession({
+      sessionId: 'sess-parent::folder::ws-extra',
+      parentSessionId: 'sess-parent',
+      workspaceId: 'ws-extra',
+      mode: 'agent',
+    });
+    await client.closeSession('sess-parent');
+    expect(client.isSessionBound('sess-parent')).toBe(false);
+    expect(client.isSessionBound('sess-parent::folder::ws-extra')).toBe(false);
+  });
 });
 
 describe('Extracted agent/turn-helpers module', () => {
