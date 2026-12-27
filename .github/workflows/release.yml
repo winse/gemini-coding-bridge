@@ -310,6 +310,8 @@ jobs:
     needs: [prepare, build-extension, build-host, build-windows-installer]
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Download all release assets
         uses: actions/download-artifact@v7
@@ -364,7 +366,7 @@ jobs:
           ### 可选进阶配置
           - **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 独立配置目录与防休眠启动脚本。
           - 运行 `gcb-host doctor` 检查注册状态。需要修复时加 `--fix`，需要更新 IDE 配置时再加 `--connect-agents`。
-          - 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
+          - 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，确认项目累计生图请求、每次候选和视频请求上限，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
 
           ### 官方 `google` 包的权限与使用范围
 
@@ -384,6 +386,8 @@ jobs:
           [English setup and permissions](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.md) · [中文安装与权限说明](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.zh-CN.md)
           EOF
           sed -i 's/^          //' release-notes.md
+          node --test scripts/release-summary.test.mjs
+          node scripts/release-summary.mjs >> release-notes.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -391,7 +395,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Gemini Coding Bridge ${{ needs.prepare.outputs.tag }}
           body_path: release-notes.md
-          generate_release_notes: true
+          generate_release_notes: false
           prerelease: ${{ needs.prepare.outputs.prerelease }}
           fail_on_unmatched_files: true
           files: dist/*

@@ -76,7 +76,9 @@
 
 - **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 独立小号配置目录与防休眠启动脚本（详见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)）。
 - 运行 `gcb-host doctor` 检查注册状态。需要修复时加 `--fix`，需要更新 IDE 配置时再加 `--connect-agents`。
-- 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
+- 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，确认项目累计生图请求、每次候选和视频请求上限，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
+
+[《静夜思》四镜示例](docs/recipes/V13_JING_YE_SI.md) 介绍如何设置请求上限、选择首帧、只重做一镜和回退到上次合成结果。已有旧项目先复制整个目录，用副本确认清单与历史素材一致。不要让旧 Host 写回升级后的账本。
 
 ## 权限、订阅额度与边界
 

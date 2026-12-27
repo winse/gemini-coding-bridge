@@ -145,7 +145,7 @@ jobs:
 
       - name: Verify default, isolated and Flow-disabled manifests
         run: |
-          node --test scripts/build-profile.test.mjs
+          node --test scripts/build-profile.test.mjs ../scripts/release-summary.test.mjs
           GCB_ENABLE_FLOW=0 GCB_OUT_DIR=.output/google-core node scripts/build-flavor.mjs build google
           node --input-type=module -e "
           import fs from 'node:fs';

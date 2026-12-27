@@ -73,11 +73,13 @@ Use the same version for the Host and extension. The scripts below fetch the lat
 
 * **Isolated secondary Chrome profile**: run `gcb-setup init-profile` to initialize `~/.gcb/chrome-profile` with a dedicated anti-throttling launcher (see the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)**).
 * Run `gcb-host doctor` to check registration. Add `--fix` to repair it and `--connect-agents` if you want to update IDE connections.
-* For a poetry video, ask Gemini to break the poem into shots. Sign in to Flow, check the available credits, then preview the selection and try one shot first. Check the local download folder with `gcb-setup init-flow-studio --check`.
+* For a poetry video, ask Gemini to break the poem into shots. Sign in to Flow, check the available credits, then preview the selection. Confirm cumulative image and video request limits and the number of candidates per image request before trying one shot. Check the local download folder with `gcb-setup init-flow-studio --check`.
 
 ---
 
 ## Permissions, subscription use, and boundaries
+
+The [four-shot example](docs/recipes/V13_JING_YE_SI.md) covers request limits, first-frame approval, selective retries and previous renders. For older projects, verify the manifest and existing assets on a complete copy before upgrading. Keep older Hosts from writing to the upgraded ledger.
 
 The extension uses the account signed in on each page. Check Flow for the cost of a generation or retry and the remaining balance. If a submission times out, check the project's history before submitting it again. Stopping a local task cannot recall a submission or refund credits.
 
