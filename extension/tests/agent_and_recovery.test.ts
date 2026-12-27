@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { isTrustedGeminiTabSender } from '../entrypoints/background';
 import {
   AdapterEvent,
@@ -9,6 +9,7 @@ import {
   SendReceipt,
 } from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
+import { FailureRepeatTracker } from '../src/agent/turn-gate';
 import { NativeRpcError } from '../src/native/transport';
 import {
   HostHelloInfo,
@@ -311,8 +312,82 @@ class MockHostToolClient implements ToolClient {
   }
 }
 
+function observeBatchFailures() {
+  const tracker = vi.spyOn(FailureRepeatTracker.prototype, 'recordBatchFailures');
+  onTestFinished(() => { tracker.mockRestore(); });
+  return tracker;
+}
+
 describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Security', () => {
+  it('keeps parallel MCP reads in call order and counts only the failed read', async () => {
+    const host = new MockHostToolClient();
+    const adapter = new MockPlatformAdapter();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store, { aiPollIntervalMs: 0 });
+    const tracker = observeBatchFailures();
+    const first = 'local_mcp__project__lookup';
+    const second = 'local_mcp__project__inspect';
+    runtime.getMcpCatalog().updateSnapshot({
+      servers: [], projectMcpTrusted: true,
+      tools: ['lookup', 'inspect'].map((rawName) => ({
+        qualifiedName: `local_mcp__project__${rawName}`, serverId: 'project', rawName,
+        description: rawName, enabled: true, readOnlyHint: true, effectiveReadOnly: true,
+        destructiveHint: false, inputSchema: { type: 'object', properties: {} },
+      })),
+    });
+    const success = { isError: false, text: 'Lookup succeeded' };
+    const failure = { isError: true, text: 'Inspection failed' };
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    onTestFinished(() => { runtime.dispose(); release(); });
+    const calls = vi.spyOn(host, 'callTool').mockImplementation(async ({ name }) => {
+      if (name === first) {
+        await pending;
+        return success;
+      }
+      return failure;
+    });
+    const cp = await runtime.startTask({
+      tabId: 10, workspaceId: 'ws-java', userTask: 'lookup and inspect', mode: 'agent', autoSend: true,
+    });
+    adapter.emitAssistantGcbReply({
+      v: 1, type: 'calls', session: cp.sessionId, request: 'r1', round: 1,
+      calls: [{ id: 'c1', name: first, args: {} }, { id: 'c2', name: second, args: {} }],
+    });
+    // The second call must finish while the first is still waiting.
+    await vi.waitFor(() => expect(runtime.getCheckpoint()?.operations).toMatchObject([
+      { callId: 'c1', toolName: first, status: 'IN_FLIGHT' },
+      { callId: 'c2', toolName: second, status: 'FAILED' },
+    ]));
+    expect(adapter.sentMessages).toHaveLength(1);
+    expect(tracker).not.toHaveBeenCalled();
+    release();
+    await vi.waitFor(() => expect(adapter.sentMessages).toHaveLength(2));
+    expect(calls).toHaveBeenCalledTimes(2);
+    const error = { code: 'MCP_TOOL_ERROR', message: expect.stringContaining(failure.text) };
+    expect(tracker).toHaveBeenCalledTimes(1);
+    expect(tracker).toHaveBeenCalledWith([expect.objectContaining({ toolName: second, ...error })]);
+    const saved = runtime.getCheckpoint()!;
+    expect(saved.operations).toMatchObject([
+      { callId: 'c1', status: 'SUCCEEDED', result: { id: 'c1', ok: true } },
+      { callId: 'c2', status: 'FAILED', result: { id: 'c2', ok: false, error } },
+    ]);
+    const encoded = adapter.sentMessages[1]!.split('```gcb\n')[1]!.split('\n```')[0]!;
+    expect(JSON.parse(encoded).results).toMatchObject([
+      { id: 'c1', ok: true, data: success },
+      { id: 'c2', ok: false, error },
+    ]);
+    const cards = (saved.messages ?? []).flatMap((m) => m.parts.flatMap((p) =>
+      p.kind === 'tool_chain' ? p.items : []));
+    expect(cards).toMatchObject([
+      { id: 'c1', toolName: first, status: 'ok' },
+      { id: 'c2', toolName: second, status: 'error' },
+    ]);
+  });
+
   it.each(['read', 'write', 'structured error'])('keeps MCP %s errors failed through live execution and restart', async (kind) => {
+    const tracker = observeBatchFailures();
     const host = new MockHostToolClient();
     const adapter = new MockPlatformAdapter();
     const store = new IndexedDbCheckpointStore();
@@ -347,6 +422,10 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
     const op = saved.operations.at(-1)!;
     expect(op.status).toBe('FAILED');
     expect(op.result?.error?.code).toBe('MCP_TOOL_ERROR');
+    expect(tracker).toHaveBeenCalledTimes(1);
+    expect(tracker).toHaveBeenCalledWith([expect.objectContaining({
+      toolName: name, code: error.code, message: expect.stringContaining(details.text),
+    })]);
     expect(adapter.sentMessages[1]).toContain('"ok":false');
     expect(adapter.sentMessages[1]).toContain('Server declined lookup');
     const cards = (saved.messages ?? []).flatMap((m) => m.parts.flatMap((p) =>
@@ -371,6 +450,7 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
     });
     if (kind === 'structured error') expect(recovered?.operations.at(-1)?.result?.error?.details).toEqual(details);
     expect(calls).toHaveBeenCalledTimes(1);
+    expect(tracker).toHaveBeenCalledTimes(1);
     restarted.dispose();
   });
 

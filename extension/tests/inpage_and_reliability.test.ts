@@ -14,6 +14,7 @@ import {
   PlatformAdapter,
   SendReceipt,
 } from '../src/adapter/common/types';
+import { classifySendFailure } from '../src/agent/retry-policy';
 import { AgentRuntime, isUnsentGcbDraftForRound } from '../src/agent/loop';
 import {
   INPAGE_NAV_GUARD_HOST_ID,
@@ -1393,15 +1394,18 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
       feedbackClicks += 1;
     });
 
-    // Simulate first click ignored while Angular/Quill finishes hydrating; second click submits!
+    // The browser suppresses the first activation inside a disabled fieldset.
+    const fieldset = document.createElement('fieldset');
+    fieldset.disabled = true;
+    sendBtn.replaceWith(fieldset);
+    fieldset.appendChild(sendBtn);
+    const attempts = vi.spyOn(sendBtn, 'click');
     sendBtn.addEventListener('click', () => {
       sendClicks += 1;
-      if (sendClicks >= 2) {
-        const u = document.createElement('user-query');
-        u.textContent = box.textContent ?? '';
-        document.getElementById('conv')!.appendChild(u);
-        box.textContent = '';
-      }
+      const u = document.createElement('user-query');
+      u.textContent = box.textContent ?? '';
+      document.getElementById('conv')!.appendChild(u);
+      box.textContent = '';
     });
 
     const retryReceipt = await (async () => {
@@ -1412,6 +1416,7 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
           sendBtn.style.opacity = '1';
           sendBtn.style.pointerEvents = 'auto';
         }, 40);
+        setTimeout(() => { fieldset.disabled = false; }, 90);
 
         const result = sendMessageToGemini(
           document,
@@ -1433,7 +1438,8 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     })();
     expect(retryReceipt.ok).toBe(true);
     expect(feedbackClicks).toBe(0);
-    expect(sendClicks).toBe(2);
+    expect(attempts).toHaveBeenCalledTimes(2);
+    expect(sendClicks).toBe(1);
 
     // Case 2: Click NEVER clears composer even while historical turns hydrate -> MUST return ok: false (never lie ok: true!)
     document.body.innerHTML = `
@@ -1485,9 +1491,10 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
       }
     })();
     expect(stuckReceipt.ok).toBe(false);
-    expect(stuckReceipt.error?.code).toBe('SEND_NOT_CONFIRMED');
+    expect(stuckReceipt.error?.code).toBe('UNKNOWN_OUTCOME');
+    expect(classifySendFailure(stuckReceipt.error).policy).toBe('never');
     expect(stuckReceipt.assistantBaselineCount).toBe(1);
-    expect(stuckClicks).toBe(3);
+    expect(stuckClicks).toBe(1);
 
     // Case 3: Quill splits the unsent payload into `<p>` paragraphs (removing `\n` in textContent).
     // Retrying the SAME payload must reuse it and succeed without USER_REJECTED!
@@ -1532,7 +1539,7 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     expect(foreignReceipt.error?.code).toBe('USER_REJECTED');
   });
 
-  it.each(['expired', 'new user draft', 'late confirmation', 'enter only'])('limits fallback and retries with %s', async (scenario) => {
+  it.each(['expired', 'new user draft', 'late confirmation', 'first accepted', 'no dispatch', 'enter only', 'lost enter receipt'])('limits fallback and retries with %s', async (scenario) => {
     window.history.replaceState({}, '', '/app/f724c6763504c2be');
     document.body.innerHTML = `<main>
       <div class="input-area-container">
@@ -1545,23 +1552,29 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     let clicks = 0;
     let enters = 0;
     let accepted = 0;
-    btn.disabled = scenario === 'enter only';
+    btn.disabled = scenario === 'enter only' || scenario === 'lost enter receipt';
+    const fieldset = document.createElement('fieldset');
+    fieldset.disabled = scenario === 'no dispatch' || scenario === 'late confirmation';
+    btn.replaceWith(fieldset);
+    fieldset.appendChild(btn);
+    const attempts = vi.spyOn(btn, 'click');
     box.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter') return;
       enters++;
       accepted++;
-      box.textContent = '';
+      if (scenario !== 'lost enter receipt') box.textContent = '';
     });
     btn.addEventListener('click', () => {
       clicks++;
       if (scenario === 'new user draft') box.textContent = 'my new draft';
-      if (scenario === 'late confirmation' && clicks === 3) {
+      if (scenario === 'late confirmation' || scenario === 'first accepted') {
         accepted++;
-        setTimeout(() => { box.textContent = ''; }, 65);
+        setTimeout(() => { box.textContent = ''; }, 110);
       }
     });
     vi.useFakeTimers();
     try {
+      if (scenario === 'late confirmation') setTimeout(() => { fieldset.disabled = false; }, 105);
       const result = sendMessageToGemini(
         document, 'original message',
         { documentId: 'doc-budget', conversationKey: 'conv:f724c6763504c2be' },
@@ -1573,15 +1586,26 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
       );
       await vi.advanceTimersByTimeAsync(1500);
       const receipt = await result;
-      expect(enters).toBe(scenario === 'enter only' ? 1 : 0);
-      if (scenario === 'expired' || scenario === 'new user draft') {
+      const keyboard = scenario === 'enter only' || scenario === 'lost enter receipt';
+      expect(enters).toBe(keyboard ? 1 : 0);
+      expect(attempts).toHaveBeenCalledTimes(keyboard ? 0 : ['no dispatch', 'late confirmation'].includes(scenario) ? 3 : 1);
+      if (scenario === 'lost enter receipt') {
+        expect(receipt.error?.code).toBe('UNKNOWN_OUTCOME');
+        expect(classifySendFailure(receipt.error).policy).toBe('never');
+        expect(accepted).toBe(1);
+      } else if (scenario === 'no dispatch') {
+        expect(receipt.error?.code).toBe('SEND_NOT_DISPATCHED');
+        expect(classifySendFailure(receipt.error).policy).toBe('never');
+        expect(clicks).toBe(0);
+        expect(accepted).toBe(0);
+      } else if (scenario === 'expired' || scenario === 'new user draft') {
         expect(receipt.ok).toBe(false);
         expect(clicks).toBe(1);
         expect(accepted).toBe(0);
         expect(box.textContent).toBe(scenario === 'expired' ? 'original message' : 'my new draft');
       } else {
         expect(receipt.ok).toBe(true);
-        expect(clicks).toBe(scenario === 'enter only' ? 0 : 3);
+        expect(clicks).toBe(keyboard ? 0 : 1);
         expect(accepted).toBe(1);
       }
     } finally {

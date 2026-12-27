@@ -18,7 +18,6 @@ import {
   attachTextFileToPageComposer,
   countAttachmentPreviewChips,
   isAttachmentUploadBusy,
-  removeNewlyAttachedTextChip,
 } from '../common/attachment-sender';
 import { countImagePreviews, isImageUploadBusy } from '../common/image-uploader';
 import { ConversationBinding, ConversationSnapshot, SendReceipt, TextAttachmentPayload } from '../common/types';
@@ -138,28 +137,6 @@ function findEnabledSendButton(
     if (scoped.waitingOnPrimary) return null;
   }
   return searchSendButtonInRoot(doc).button;
-}
-
-function dispatchSendButtonClick(doc: Document, btn: HTMLButtonElement, attempt: number): void {
-  if (attempt > 0) {
-    runWithTemporaryHostFocus(doc, () => {
-      btn.focus?.();
-      const init: MouseEventInit = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
-      if (typeof PointerEvent === 'function') {
-        btn.dispatchEvent(new PointerEvent('pointerdown', { ...init, pointerType: 'mouse' }));
-      }
-      btn.dispatchEvent(new MouseEvent('mousedown', init));
-      if (typeof PointerEvent === 'function') {
-        btn.dispatchEvent(
-          new PointerEvent('pointerup', { ...init, buttons: 0, pointerType: 'mouse' }),
-        );
-      }
-      btn.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }));
-      btn.click();
-    });
-    return;
-  }
-  btn.click();
 }
 
 function isSubmissionConfirmed(
@@ -389,13 +366,9 @@ export async function sendMessageToGemini(
     if (stubReceipt.ok) {
       return { ...stubReceipt, attachmentUsed: true };
     }
-    await removeNewlyAttachedTextChip(doc, att.filename, attachRes.baselineChipCount);
-    const fallbackReceipt = await sendMessageToGemini(doc, att.fallbackFullText, expected, {
-      ...opts,
-      attachment: undefined,
-      replaceDraft: true,
-    });
-    return { ...fallbackReceipt, attachmentFallbackUsed: true };
+    // Upload succeeded. A failed send may already be in flight. Keep the chip
+    // and draft for reconciliation instead of making a second plain-text send.
+    return stubReceipt;
   }
 
   const shouldReplaceExistingDraft = Boolean(before.draft.length > 0 && opts.replaceDraft);
@@ -472,6 +445,7 @@ export async function sendMessageToGemini(
 
   let baseline = before;
   let clickAttempts = 0;
+  let submissionPossible = false;
   let repopulateAttempts = 0;
   let preClickDraftRepairs = 0;
   let nudgedForDisabledButton = false;
@@ -519,7 +493,7 @@ export async function sendMessageToGemini(
     const immediate = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const immGuard = validatePreconditions(immediate, expected);
     if (immGuard) return { aborted: immGuard };
-    if (confirmed(immediate)) {
+    if (submissionPossible && confirmed(immediate)) {
       return { confirmed: immediate };
     }
 
@@ -533,9 +507,13 @@ export async function sendMessageToGemini(
       const check = readDomSnapshot(doc, opts.getHref(), opts.documentId);
       const guard = validatePreconditions(check, expected);
       if (guard) return { aborted: guard };
-      if (confirmed(check)) {
+      if (submissionPossible && confirmed(check)) {
         return { confirmed: check };
       }
+    }
+    const latest = readDomSnapshot(doc, opts.getHref(), opts.documentId);
+    if (!latest.generating && latest.assistantTurnCount > baseline.assistantTurnCount) {
+      baseline = latest;
     }
     return {};
   };
@@ -545,9 +523,6 @@ export async function sendMessageToGemini(
     const guard = validatePreconditions(cur, expected);
     if (guard) return guard;
 
-    if (clickAttempts > 0 && confirmed(cur)) {
-      return buildSuccess(cur);
-    }
     if (draftChanged(cur.draft)) return rejectDraftChange();
     if (clickAttempts > 0 && Date.now() >= deadline) break;
 
@@ -591,9 +566,6 @@ export async function sendMessageToGemini(
         const postNudge = readDomSnapshot(doc, opts.getHref(), opts.documentId);
         const postNudgeGuard = validatePreconditions(postNudge, expected);
         if (postNudgeGuard) return postNudgeGuard;
-        if (confirmed(postNudge)) {
-          return buildSuccess(postNudge);
-        }
         if (draftChanged(postNudge.draft)) return rejectDraftChange();
         if (Date.now() >= deadline) break;
         if (!postNudge.generating && postNudge.assistantTurnCount > baseline.assistantTurnCount) {
@@ -629,16 +601,25 @@ export async function sendMessageToGemini(
             }
           }
         }
-        dispatchSendButtonClick(doc, sendBtn, clickAttempts);
+        if (!activeInput || !matchesDraft(readComposerInputText(activeInput))) {
+          if (Date.now() >= deadline) break;
+          await delay(Math.min(pollIntervalMs, deadline - Date.now()));
+          continue;
+        }
+        // The disabled property misses a button disabled by its fieldset. Only
+        // native disabled activation is a known no-op. An unchanged editor or a
+        // slow DOM acknowledgement is never evidence that a click was ignored.
+        submissionPossible = !sendBtn.matches(':disabled');
+        sendBtn.click();
         clickAttempts += 1;
         await Promise.resolve();
 
         const remaining = Math.max(0, deadline - Date.now());
-        const confirmWindow = Math.min(clickConfirmTimeoutMs, remaining);
+        const confirmWindow = submissionPossible ? remaining : Math.min(clickConfirmTimeoutMs, remaining);
         const outcome = await pollUntilConfirmed(confirmWindow);
         if (outcome.aborted) return outcome.aborted;
         if (outcome.confirmed) return buildSuccess(outcome.confirmed);
-        if (Date.now() >= deadline) break;
+        if (submissionPossible || Date.now() >= deadline) break;
         continue;
       }
     }
@@ -653,13 +634,6 @@ export async function sendMessageToGemini(
     }
 
     await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
-  }
-
-  // A late click acknowledgement may still arrive. Never submit a second time via Enter.
-  if (clickAttempts > 0) {
-    const late = await pollUntilConfirmed(Math.min(ENTER_FALLBACK_WAIT_MS, deadline - Date.now()));
-    if (late.aborted) return late.aborted;
-    if (late.confirmed) return buildSuccess(late.confirmed);
   }
 
   const fallbackInput =
@@ -682,6 +656,7 @@ export async function sendMessageToGemini(
     if (!matchesDraft(fallbackDraft)) return rejectDraftChange();
     noteDraftObserved(fallbackDraft);
 
+    submissionPossible = true;
     runWithTemporaryHostFocus(doc, () => {
       fallbackInput.focus();
       const enterInit: KeyboardEventInit = {
@@ -711,11 +686,10 @@ export async function sendMessageToGemini(
     assistantBaselineKey: baseline.assistantMessageKey,
     assistantBaselineCount: baseline.assistantTurnCount,
     error: {
-      code: clickAttempts > 0 ? 'SEND_NOT_CONFIRMED' : 'INVALID_PROTOCOL',
-      message:
-        clickAttempts > 0
-          ? '消息已填入 Gemini 输入框并尝试发送，但未能确认发出（输入框未清空）；请点击重试发送或在左侧页面手动点击发送按钮'
-          : 'Send button unavailable or disabled after populating prompt',
+      code: submissionPossible ? 'UNKNOWN_OUTCOME' : 'SEND_NOT_DISPATCHED',
+      message: submissionPossible
+        ? '已尝试发送，尚未收到 Gemini 回执。已暂停自动重试，请先核对当前会话中的消息和草稿。'
+        : '发送按钮仍不可用，消息没有发出。请检查输入框和页面状态。',
     },
   };
 }

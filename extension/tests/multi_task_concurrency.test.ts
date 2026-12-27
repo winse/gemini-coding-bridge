@@ -159,7 +159,7 @@ function createFakeHost() {
       found: boolean;
       state: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN' | 'NOT_FOUND';
       cachedResult?: Record<string, unknown>;
-      error?: { code: string; message: string; retryable: boolean };
+      error?: { code: string; message: string; retryable: boolean; details?: Record<string, unknown> };
     }
   >();
   const projectNames: Record<string, string> = {
@@ -558,6 +558,44 @@ describe('Multi-Task Concurrency over Single Shared Database', () => {
     await leaseAi.release(false);
     expect(sharedPool.getStatus().activeWorkers).toBe(0);
     manager.disposeAll();
+  });
+
+  it('recovers legacy MCP errors and structured failures in every interrupted session without a second call', async () => {
+    const host = createFakeHost();
+    const details = { text: 'read failed', isError: true };
+    host.opStatuses.set('read', { found: true, state: 'SUCCEEDED', cachedResult: details });
+    host.opStatuses.set('write', {
+      found: true, state: 'FAILED',
+      error: { code: 'MCP_TOOL_ERROR', message: 'write failed', retryable: false, details: { text: 'write failed' } },
+    });
+    for (const id of ['read', 'write']) {
+      await store.saveCheckpoint(makeSampleCheckpoint({
+        sessionId: id, convKey: 'conv:' + id, state: 'EXECUTE', updatedAtMs: 1000,
+        operations: [{
+          operationId: id, callId: id, toolName: 'local_mcp__sample__' + id, status: 'IN_FLIGHT', summary: id,
+        }],
+      }));
+    }
+    const manager = new MultiTaskSessionManager<FakeTabAdapter>({
+      host: host.client, store,
+      createAdapter: (tabId, platform) => new FakeTabAdapter(tabId, platform, 'conv:new'),
+    });
+    try {
+      await manager.recoverAllInterruptedCheckpoints();
+      await manager.recoverAllInterruptedCheckpoints();
+      for (const id of ['read', 'write']) {
+        const cp = await store.loadCheckpoint(id);
+        expect(cp?.operations[0]).toMatchObject({
+          status: 'FAILED',
+          result: { id, ok: false, error: { code: 'MCP_TOOL_ERROR', details: { text: id + ' failed' } } },
+        });
+        expect(cp?.logs.some(log => log.summary.includes('已在 Host 成功完成'))).toBe(false);
+      }
+      expect(host.client.operationStatus).toHaveBeenCalledTimes(2);
+      expect(host.client.callTool).not.toHaveBeenCalled();
+    } finally {
+      manager.disposeAll();
+    }
   });
 
   it('recovers ALL interrupted active checkpoints in the shared DB on restart without zombie running dots', async () => {

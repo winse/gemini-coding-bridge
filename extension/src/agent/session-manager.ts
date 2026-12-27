@@ -1,7 +1,8 @@
+import { reconcileOperations, UNKNOWN_OPERATION_NOTICE } from './operation-recovery';
 import { AdapterEvent, PlatformAdapter } from '../adapter/common/types';
 import { McpCatalogRegistry } from '../mcp/catalog';
 import { PermissionMode, ToolClient, WorkspaceSummary } from '../native/client';
-import { ErrorCode, PROTOCOL_VERSION } from '../protocol/schemas';
+import { PROTOCOL_VERSION } from '../protocol/schemas';
 import { LiveTaskSummary } from '../runtime-messages';
 import {
   isAttentionPausedCheckpoint,
@@ -835,68 +836,17 @@ export class MultiTaskSessionManager<TAdapter extends TabAdapterLike = TabAdapte
           cp.pauseReason = hostFailureReason;
           cp.currentActivity = hostFailureReason;
         } else {
-          let foundUnknown = false;
-          for (const op of cp.operations ?? []) {
-            if (op.status !== 'IN_FLIGHT') continue;
-            try {
-              const status = await this.options.host.operationStatus(op.operationId);
-              if (status.found && status.state === 'SUCCEEDED') {
-                op.status = 'SUCCEEDED';
-                op.result = {
-                  id: op.callId,
-                  ok: true,
-                  data: status.cachedResult ?? {},
-                };
-                cp.logs.push({
-                  id: `log-rec-${Date.now().toString(36)}-${cp.logs.length + 1}`,
-                  timestampMs: Date.now(),
-                  round: cp.round,
-                  kind: 'info',
-                  summary: `对账恢复：操作 ${op.toolName} (${op.callId}) 已在 Host 成功完成`,
-                });
-              } else if (status.found && status.state === 'FAILED' && status.error) {
-                op.status = 'FAILED';
-                op.result = {
-                  id: op.callId,
-                  ok: false,
-                  error: {
-                    code: status.error.code as ErrorCode,
-                    message: status.error.message,
-                    retryable: status.error.retryable,
-                  },
-                };
-              } else {
-                op.status = 'UNKNOWN';
-                foundUnknown = true;
-                const hashComparison = status.currentHashes
-                  ? `before=${JSON.stringify(status.beforeHashes ?? {})}, current=${JSON.stringify(status.currentHashes)}`
-                  : '无文件哈希基线（Shell 操作禁止自动重跑）';
-                cp.logs.push({
-                  id: `log-rec-${Date.now().toString(36)}-${cp.logs.length + 1}`,
-                  timestampMs: Date.now(),
-                  round: cp.round,
-                  kind: 'error',
-                  summary: `未知副作用 (UNKNOWN_OUTCOME)：${op.toolName} 在断线前处于执行中`,
-                  detail: hashComparison,
-                });
-              }
-            } catch (err) {
-              op.status = 'UNKNOWN';
-              foundUnknown = true;
-              cp.logs.push({
-                id: `log-rec-${Date.now().toString(36)}-${cp.logs.length + 1}`,
-                timestampMs: Date.now(),
-                round: cp.round,
-                kind: 'error',
-                summary: `未知副作用 (UNKNOWN_OUTCOME)：查询 ${op.toolName} 状态失败`,
-                detail: err instanceof Error ? err.message : String(err),
-              });
-            }
-          }
-
+          const foundUnknown = await reconcileOperations(
+            cp.operations ?? [], this.options.host,
+            (kind, summary, detail) => cp.logs.push({
+              id: `log-rec-${Date.now().toString(36)}-${cp.logs.length + 1}`,
+              timestampMs: Date.now(), round: cp.round, kind, summary,
+              ...(detail ? { detail } : {}),
+            }),
+          );
           cp.state = 'PAUSED';
           cp.pauseReason = foundUnknown
-            ? '检测到断线前存在未确认副作用 (UNKNOWN_OUTCOME)，请先核对本地文件或日志，不会自动重跑'
+            ? UNKNOWN_OPERATION_NOTICE
             : '已从检查点恢复任务状态，请确认会话绑定后继续';
           cp.currentActivity = cp.pauseReason;
         }

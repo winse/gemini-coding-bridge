@@ -1,3 +1,6 @@
+import { reconcileOperations, UNKNOWN_OPERATION_NOTICE } from './operation-recovery';
+import { dispatchParallelReads, dispatchRead, safeArgsDigest } from './read-dispatch';
+import { isOutboundDelivered, sendRetryDelay } from './outbound-delivery';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -12,7 +15,6 @@ import { detectPlatformFromConversationKey, getPlatformDescriptor } from '../pla
 import {
   isSamePayloadText,
   normalizeComparablePayload,
-  userTurnMatchesPayload,
 } from '../adapter/common/payload';
 import { ProjectFolderRef } from '../storage/projects';
 import { PermissionMode, ToolClient, ToolPreviewInfo } from '../native/client';
@@ -100,14 +102,12 @@ import {
   formatRoundLabel,
   hasRoundLimit,
   partitionRoundExecutionPipeline,
-  READ_ONLY_CONCURRENCY,
 } from './turn-gate';
 import {
   clampRetryCount,
   ClassifiedRetryDecision,
   classifySendFailure,
   classifySnapshotError,
-  computeBackoffDelayMs,
   computeStreamActivityFingerprint,
   DEFAULT_POLL_ERROR_MAX_RETRIES,
   DEFAULT_REQUEST_RETRY_BASE_DELAY_MS,
@@ -868,63 +868,13 @@ export class AgentRuntime {
       return this.current;
     }
 
-    let foundUnknown = false;
-    for (const op of this.current.operations) {
-      if (op.status === 'IN_FLIGHT') {
-        const status = await this.host.operationStatus(op.operationId);
-        if (status.found && status.state === 'SUCCEEDED') {
-          const { item } = resolveToolResultOutcome(op.toolName, status.cachedResult ?? {}, op.callId);
-          op.status = item.ok ? 'SUCCEEDED' : 'FAILED';
-          op.result = item;
-          this.applyToolTestStatus(op.toolName, item);
-          this.appendLog(
-            item.ok ? 'info' : 'error',
-            `对账恢复：操作 ${op.toolName} (${op.callId}) ${item.ok ? '已在 Host 成功完成' : '执行失败'}`,
-          );
-        } else if (status.found && status.state === 'FAILED' && status.error) {
-          op.status = 'FAILED';
-          op.result = {
-            id: op.callId,
-            ok: false,
-            error: {
-              code: status.error.code as ErrorCode,
-              message: status.error.message,
-              retryable: status.error.retryable,
-              ...(status.error.details ? { details: status.error.details } : {}),
-            },
-          };
-          this.applyToolTestStatus(op.toolName, op.result);
-        } else if (op.toolName === 'poll_job' && !status.found) {
-          op.status = 'FAILED';
-          op.result = {
-            id: op.callId,
-            ok: false,
-            error: {
-              code: 'HOST_UNAVAILABLE',
-              message: '扩展重启或断线前正在等待后台命令完成，原轮询已中断',
-              retryable: true,
-            },
-          };
-          this.appendLog('info', `对账恢复：后台轮询 ${op.summary} 在扩展重启前已中断`);
-        } else {
-          op.status = 'UNKNOWN';
-          foundUnknown = true;
-          const hashComparison = status.currentHashes
-            ? `before=${JSON.stringify(status.beforeHashes ?? {})}, current=${JSON.stringify(status.currentHashes)}`
-            : '无文件哈希基线（Shell 操作禁止自动重跑）';
-          this.appendLog(
-            'error',
-            `未知副作用 (UNKNOWN_OUTCOME)：${op.toolName} 在断线前处于执行中`,
-            hashComparison,
-          );
-        }
-      }
-    }
-
+    const foundUnknown = await reconcileOperations(
+      this.current.operations, this.host,
+      (kind, summary, detail) => this.appendLog(kind, summary, detail),
+      (name, item) => this.applyToolTestStatus(name, item),
+    );
     if (foundUnknown) {
-      await this.transitionToPaused(
-        '检测到断线前存在未确认副作用 (UNKNOWN_OUTCOME)，请先核对本地文件或日志，不会自动重跑',
-      );
+      await this.transitionToPaused(UNKNOWN_OPERATION_NOTICE);
     } else if (this.current.state !== 'COMPLETED' && this.current.state !== 'FAILED') {
       await this.transitionToPaused('已从检查点恢复任务状态，请确认会话绑定后继续');
     }
@@ -2969,23 +2919,9 @@ export class AgentRuntime {
         this.pendingOutboundAttachment.attachment.fallbackFullText === outboundText
           ? this.pendingOutboundAttachment.stubText
           : null;
-      const matchesPendingOutboundPayload = (lastUserText: string | undefined): boolean =>
-        userTurnMatchesPayload(lastUserText, outboundText) ||
-        Boolean(pendingAttachmentStub && userTurnMatchesPayload(lastUserText, pendingAttachmentStub));
-      if (
-        !options?.forceResend &&
-        preSnap &&
-        preSnap.documentId === cp.binding.documentId &&
-        (cp.binding.conversationKey === 'conv:new' ||
-          preSnap.conversationKey === cp.binding.conversationKey) &&
-        preSnap.draft.length === 0 &&
-        matchesGcbOutboundIdentity(preSnap.lastUserText, {
-          sessionId: cp.sessionId,
-          requestId: targetRequestId,
-          round: targetRound,
-        }) &&
-        (!options?.replaceDraft || matchesPendingOutboundPayload(preSnap.lastUserText))
-      ) {
+      if (!options?.forceResend && isOutboundDelivered(
+        preSnap, cp, outboundText, pendingAttachmentStub, options?.replaceDraft,
+      )) {
         if (cp.binding.conversationKey === 'conv:new' && preSnap.conversationKey !== 'conv:new') {
           cp.binding.conversationKey = preSnap.conversationKey;
           this.awaitingInitialRouteUpgrade = false;
@@ -3168,14 +3104,10 @@ export class AgentRuntime {
         }
 
         sendRetriesUsed = attempt + 1;
-        const waitMs =
-          sendDecision.retryAfterMs !== null
-            ? Math.min(this.retryMaxDelayMs, sendDecision.retryAfterMs)
-            : computeBackoffDelayMs(sendRetriesUsed, {
-                baseDelayMs: this.sendRetryBaseDelayMs,
-                maxDelayMs: this.retryMaxDelayMs,
-                randomFn: this.retryRandomFn,
-              });
+        const waitMs = sendRetryDelay(
+          sendRetriesUsed, sendDecision.retryAfterMs, this.sendRetryBaseDelayMs,
+          this.retryMaxDelayMs, this.retryRandomFn,
+        );
         const codeLabel = receipt.error?.code ?? 'SEND_ERROR';
         cp.currentActivity = `发送未确认 (${codeLabel})，正在自动重试 (${sendRetriesUsed}/${maxSendAttempts}，${formatRetryDelayCompact(waitMs)} 后)...`;
         this.appendLog(
@@ -3195,19 +3127,7 @@ export class AgentRuntime {
         if (!options?.forceResend) {
           const checkSnap = await this.adapter.snapshot().catch(() => null);
           if (isSendStale()) return;
-          if (
-            checkSnap &&
-            checkSnap.documentId === cp.binding.documentId &&
-            (cp.binding.conversationKey === 'conv:new' ||
-              checkSnap.conversationKey === cp.binding.conversationKey) &&
-            checkSnap.draft.length === 0 &&
-            matchesGcbOutboundIdentity(checkSnap.lastUserText, {
-              sessionId: cp.sessionId,
-              requestId: targetRequestId,
-              round: targetRound,
-            }) &&
-            (!options?.replaceDraft || matchesPendingOutboundPayload(checkSnap.lastUserText))
-          ) {
+          if (isOutboundDelivered(checkSnap, cp, outboundText, pendingAttachmentStub, options?.replaceDraft)) {
             alreadySubmittedSnap = checkSnap;
             this.appendLog(
               'protocol',
@@ -5874,14 +5794,6 @@ export class AgentRuntime {
     const failuresForGate: BatchFailureEntry[] = [
       ...(resumeBatch?.state.failuresForGate ?? []),
     ];
-    const safeArgsDigest = (args: Record<string, unknown>): string => {
-      try {
-        const s = JSON.stringify(args);
-        return s.length > 240 ? s.slice(0, 240) : s;
-      } catch {
-        return '';
-      }
-    };
     const spawnedGroups: Array<{ mode: 'parallel' | 'chain'; ids: string[] }> = [
       ...(resumeBatch?.state.spawnedGroups ?? []),
     ];
@@ -5920,47 +5832,20 @@ export class AgentRuntime {
       await this.persistAndEmit();
     }
 
-    // 1. Run read-only calls with bounded concurrency (up to READ_ONLY_CONCURRENCY=8 in parallel)
-    for (let i = 0; i < readCalls.length; i += READ_ONLY_CONCURRENCY) {
+    const readContext = {
+      checkpoint: cp,
+      assistantMessageKey,
+      results: resultsById,
+      failures: failuresForGate,
+      invoke: (call: ToolCallItem, id: string) => this.invokeSingleCall(call, id, undefined),
+      aborted: isBatchAborted,
+    };
+    if (readCalls.length > 0) {
+      readCount += await dispatchParallelReads(readContext, readCalls, (more) => {
+        if (more) this.emit();
+        else if (!isPureReadBatch) return this.persistAndEmit();
+      });
       if (isBatchAborted()) return;
-      const chunk = readCalls.slice(i, i + READ_ONLY_CONCURRENCY);
-      await Promise.all(
-        chunk.map(async (call) => {
-          const opId = computeOperationId(cp.sessionId, cp.round, assistantMessageKey, call.id);
-          const tracked: TrackedOperation = {
-            operationId: opId,
-            callId: call.id,
-            toolName: call.name,
-            status: 'IN_FLIGHT',
-            summary: `${call.name}`,
-          };
-          cp.operations.push(tracked);
-          const item = await this.invokeSingleCall(call, opId, undefined);
-          if (isBatchAborted()) return;
-          tracked.status = item.ok ? 'SUCCEEDED' : 'FAILED';
-          tracked.result = compactTrackedResult(item);
-          resultsById.set(call.id, item);
-          if (item.ok) {
-            if (call.name === 'read_files' && Array.isArray((item.data as { files?: unknown[] })?.files)) {
-              readCount += ((item.data as { files: unknown[] }).files).length;
-            } else {
-              readCount += 1;
-            }
-          } else if (item.error) {
-            failuresForGate.push({
-              toolName: call.name,
-              code: item.error.code,
-              message: item.error.message,
-              argsDigest: safeArgsDigest(call.args),
-            });
-          }
-        }),
-      );
-      if (i + READ_ONLY_CONCURRENCY < readCalls.length) {
-        this.emit();
-      } else if (!isPureReadBatch) {
-        await this.persistAndEmit();
-      }
     }
 
     // 2. Run orchestration, mutating, dependent-read, and job-control calls sequentially in declared order
@@ -5972,34 +5857,8 @@ export class AgentRuntime {
 
       // V6 P1.3: Post-mutation dependent read-only calls run in declared sequential order
       if (isReadOnlyCall(call)) {
-        const readOpId = computeOperationId(cp.sessionId, cp.round, assistantMessageKey, call.id);
-        const readTracked: TrackedOperation = {
-          operationId: readOpId,
-          callId: call.id,
-          toolName: call.name,
-          status: 'IN_FLIGHT',
-          summary: `${call.name}`,
-        };
-        cp.operations.push(readTracked);
-        const item = await this.invokeSingleCall(call, readOpId, undefined);
+        readCount += await dispatchRead(readContext, call);
         if (isBatchAborted()) return;
-        readTracked.status = item.ok ? 'SUCCEEDED' : 'FAILED';
-        readTracked.result = compactTrackedResult(item);
-        resultsById.set(call.id, item);
-        if (item.ok) {
-          if (call.name === 'read_files' && Array.isArray((item.data as { files?: unknown[] })?.files)) {
-            readCount += ((item.data as { files: unknown[] }).files).length;
-          } else {
-            readCount += 1;
-          }
-        } else if (item.error) {
-          failuresForGate.push({
-            toolName: call.name,
-            code: item.error.code,
-            message: item.error.message,
-            argsDigest: safeArgsDigest(call.args),
-          });
-        }
         continue;
       }
 

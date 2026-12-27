@@ -188,6 +188,27 @@ describe('V7 P1: Adaptive .txt Attachment Transport & Fallback', () => {
     expect(submitted.files).toEqual(['user-screenshot.png', 'gcb-results-r3.txt']);
   });
 
+  it('preserves an uploaded file and never resends plain text after an unacknowledged click', async () => {
+    const { doc, dom } = createGeminiAttachmentHarness({ acceptPaste: true });
+    let accepted = 0;
+    doc.querySelector('.send-button')!.addEventListener('click', event => {
+      event.stopImmediatePropagation();
+      accepted++;
+    }, true);
+    const receipt = await sendMessageToGemini(doc, 'STUB_TEXT',
+      { documentId: 'doc_1', conversationKey: 'conv:testatt1' },
+      {
+        documentId: 'doc_1', getHref: () => dom.window.location.href,
+        attachment: { filename: 'results.txt', content: '{}', mimeType: 'text/plain', fallbackFullText: 'FULL_TEXT' },
+        sendWaitTimeoutMs: 80, clickConfirmTimeoutMs: 50, pollIntervalMs: 10,
+      });
+    expect(accepted).toBe(1);
+    expect(receipt.error?.code).toBe('UNKNOWN_OUTCOME');
+    expect(receipt.attachmentFallbackUsed).toBeUndefined();
+    expect(countAttachmentPreviewChips(doc)).toBe(1);
+    expect(doc.querySelector('[role=textbox]')!.textContent).toBe('STUB_TEXT');
+  });
+
   it('cleans up ONLY the failed .txt chip on upload timeout, preserves prewarmed image, and falls back to plain text', async () => {
     const harness = createGeminiAttachmentHarness({
       prewarmedImage: true,
