@@ -144,6 +144,11 @@ function extractExplorationKeys(call: ToolCallItem): string[] {
     case 'lesson_record':
       return [`meta:${call.name}:${stableStringify(args)}`];
     default:
+      // New project, stage, selection or assembly parameters advance a Flow
+      // workflow. Repeated polls and previews keep the same key.
+      if (call.name.startsWith('flow_')) {
+        return [`flow:${call.name}:${stableStringify(args)}`];
+      }
       if (call.name.startsWith(LOCAL_MCP_PREFIX)) {
         return [`mcp:${call.name}:${stableStringify(args)}`];
       }

@@ -42,6 +42,31 @@ describe('V2 Streaming GCB Fence Filter', () => {
 });
 
 describe('V2 Autonomous Loop Guard (Doom-Loop, No-Progress & Verification Gate)', () => {
+  it('counts distinct successful Flow steps but still stops repeated previews, failures and empty results', () => {
+    const guard = new AutonomousLoopGuard();
+    const projectId = 'v13-test-moon';
+    const steps = [
+      { name: 'flow_init_project', args: { manifest: { projectId }, autoAdvanceVideos: false } },
+      { name: 'flow_get_status', args: { projectId } },
+      { name: 'flow_batch_run', args: { projectId, stage: 'images', dryRun: true } },
+      { name: 'flow_batch_run', args: { projectId, stage: 'videos', shotIds: ['02'], dryRun: true } },
+      { name: 'flow_get_status', args: { projectId } },
+      { name: 'flow_assemble_video', args: { projectId, dryRun: true } },
+    ] as const;
+    for (const [index, step] of steps.entries()) {
+      const errors = index === 3 ? ['MISSING_APPROVED_FRAMES'] : [];
+      expect(guard.recordToolBatch([{ ...step, id: String(index) }], false, errors).tripped).toBe(false);
+    }
+    const preview = [{ ...steps[5], id: 'preview' }];
+    expect(guard.recordToolBatch(preview, false, []).tripped).toBe(false);
+    expect(guard.recordToolBatch(preview, false, []).kind).toBe('identical_calls');
+    const strict = new AutonomousLoopGuard(3, 3, 2);
+    expect(strict.recordToolBatch(preview, false, [], { failedCallIds: new Set(['preview']) }).tripped).toBe(false);
+    expect(strict.recordToolBatch([{ ...steps[1], id: 'status' }], false, [], {
+      emptyResultCallIds: new Set(['status']),
+    }).kind).toBe('no_progress');
+  });
+
   it('trips Doom-Loop after 3 identical consecutive tool call batches', () => {
     const guard = new AutonomousLoopGuard(3, 3, 6, 2);
     const call = [{ id: 'c1', name: 'read_files' as const, args: { files: [{ path: 'a.ts' }] } }];
