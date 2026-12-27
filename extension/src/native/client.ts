@@ -1,5 +1,5 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
-import { COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
+import { COMPILE_ENABLE_FLOW, COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
 import type { FlowExtensionEvent } from '../adapter/flow/types';
 import type { TaskCheckpoint } from '../storage/indexeddb';
@@ -671,7 +671,7 @@ export class NativeHostClient implements ToolClient {
   async hello(): Promise<HostHelloInfo> {
     const res = (await this.requestReadOnly(
       'hello',
-      { protocolVersion: PROTOCOL_VERSION },
+      { protocolVersion: PROTOCOL_VERSION, flowAdapterEnabled: COMPILE_ENABLE_FLOW },
       10_000,
     )) as unknown as HostHelloInfo;
     return res;

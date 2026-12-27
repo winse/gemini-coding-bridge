@@ -434,7 +434,13 @@ export const ToolArgsSchemas = ({
       projectDir: z.string().min(1).max(260).optional(),
       projectId: z.string().min(1).max(160).optional(),
       stage: z.enum(['images', 'videos']),
-      shotIds: z.array(z.string().min(1).max(32)).max(64).optional(),
+      shotIds: z.array(z.string().min(1).max(32)).min(1).max(64)
+        .refine(ids => new Set(ids).size === ids.length, 'Duplicate shot IDs').optional(),
+      budget: z.object({
+        imageRequests: z.number().int().min(0).max(4294967295),
+        candidatesPerShot: z.number().int().min(1).max(2),
+        videoRequests: z.number().int().min(0).max(4294967295),
+      }).strict().optional(),
       dryRun: z.boolean().optional(),
       force: z.boolean().optional(),
       autoAdvanceVideos: z.boolean().optional(),

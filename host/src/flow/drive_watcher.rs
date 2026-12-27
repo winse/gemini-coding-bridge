@@ -132,7 +132,7 @@ impl FlowDriveWatcher {
                 .iter()
                 .filter(|s| {
                     in_scope(s) && s.approved_frame_rel_path.is_some()
-                        && !matches!(s.video_status, ShotStageStatus::Succeeded | ShotStageStatus::Submitted)
+                        && !matches!(s.video_status, ShotStageStatus::Succeeded | ShotStageStatus::Submitted | ShotStageStatus::Stale)
                 })
                 .map(|s| s.shot_id.clone())
                 .collect();

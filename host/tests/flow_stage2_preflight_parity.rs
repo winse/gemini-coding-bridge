@@ -199,6 +199,7 @@ async fn stage2_videos_dry_run_matches_real_approval_and_completion_gates() {
             shot_ids: None,
             dry_run: true,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: Some(true),
         })
         .await
@@ -249,6 +250,7 @@ async fn stage2_videos_dry_run_matches_real_approval_and_completion_gates() {
             shot_ids: None,
             dry_run: false,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: Some(true),
         })
         .await
@@ -294,6 +296,7 @@ async fn stage2_videos_dry_run_matches_real_approval_and_completion_gates() {
             shot_ids: None,
             dry_run: true,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await
@@ -334,6 +337,7 @@ async fn stage2_videos_dry_run_matches_real_approval_and_completion_gates() {
             shot_ids: None,
             dry_run: false,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await
@@ -361,6 +365,7 @@ async fn stage2_videos_dry_run_matches_real_approval_and_completion_gates() {
             shot_ids: None,
             dry_run: true,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await
@@ -384,6 +389,7 @@ async fn stage2_videos_dry_run_matches_real_approval_and_completion_gates() {
             shot_ids: Some(vec!["01".to_string()]),
             dry_run: true,
             force: true,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await
@@ -572,6 +578,7 @@ async fn self_heal_never_restarts_or_resubmits_after_shot_submitted_timeout() {
             shot_ids: Some(vec!["01".to_string()]),
             dry_run: false,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await
@@ -610,6 +617,7 @@ async fn self_heal_never_restarts_or_resubmits_after_shot_submitted_timeout() {
                 shot_ids: Some(vec!["01".to_string()]),
                 dry_run: is_dry,
                 force: false,
+                budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
                 auto_advance_videos: None,
             })
             .await
@@ -630,6 +638,7 @@ async fn self_heal_never_restarts_or_resubmits_after_shot_submitted_timeout() {
             shot_ids: Some(vec!["01".to_string()]),
             dry_run: false,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await
@@ -648,6 +657,7 @@ async fn self_heal_never_restarts_or_resubmits_after_shot_submitted_timeout() {
             shot_ids: Some(vec!["02".to_string()]),
             dry_run: false,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await
@@ -663,6 +673,7 @@ async fn self_heal_never_restarts_or_resubmits_after_shot_submitted_timeout() {
         shot_ids: Some(vec!["02".to_string()]),
         dry_run: false,
         force: true,
+        budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
         auto_advance_videos: None,
     }).await.unwrap();
     assert_eq!(verified_retry["ok"], true);
@@ -758,6 +769,7 @@ async fn session_close_cancels_live_flow_batch_and_status_detects_stale_running_
                     shot_ids: Some(vec!["01".to_string()]),
                     dry_run: false,
                     force: false,
+                    budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
                     auto_advance_videos: Some(true),
                 },
                 Some("sess-stop-01".to_string()),

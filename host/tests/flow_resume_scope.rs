@@ -40,6 +40,11 @@ fn request(dir: &Path) -> FlowBatchRunRequest {
         shot_ids: Some(vec!["02".into()]),
         dry_run: false,
         force: false,
+        budget: Some(gcb_host::flow::revisions::FlowBudget {
+            image_requests: 6,
+            candidates_per_shot: 2,
+            video_requests: 5,
+        }),
         auto_advance_videos: None,
     }
 }
@@ -245,6 +250,9 @@ async fn preview_status_and_bad_inputs_have_no_effect_on_the_real_project() {
     assert!(flow.orchestrator.resume_queue(Some(&dir)).await.is_err());
     for extra in [
         json!({"shotIds":[]}),
+        json!({"budget":{}}),
+        json!({"budget":{"imageRequests":1,"videoRequests":1,"candidatesPerShot":3}}),
+        json!({"budget":{"imageRequests":-1,"videoRequests":1,"candidatesPerShot":1}}),
         json!({"shotIds":"02"}),
         json!({"shotIds":["02",3]}),
         json!({"shotIds":["02","missing"]}),
@@ -329,4 +337,279 @@ async fn user_pause_before_a_receipt_keeps_the_in_flight_attempt_reserved() {
     assert_eq!(again["unconfirmedSubmittedShots"], json!(["02"]));
     assert_eq!(*seen.lock().unwrap(), ["02"]);
     orch.detach_outbound_sender();
+}
+
+#[tokio::test]
+async fn offline_poem_tracks_per_shot_changes_and_project_limits_across_restarts() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut manifest: Value =
+        serde_json::from_str(include_str!("../../docs/examples/v13-jing-ye-si.json")).unwrap();
+    manifest["project_id"] = json!("moon");
+    let dir = root.join("FlowStudio/moon");
+    let (orch, calls) = mock_browser(&dir, true, false);
+    let flow = FlowSubsystem {
+        orchestrator: orch,
+        ..FlowSubsystem::new()
+    };
+    flow.execute_flow_init_project(root, &json!({"manifest":manifest}))
+        .unwrap();
+    let jobs = dir.join("jobs.json");
+    let before = fs::read(&jobs).unwrap();
+    assert!(flow.execute_flow_init_project(root, &json!({"manifest":manifest})).is_err());
+    let mut args = json!({"projectId":"moon","stage":"images","dryRun":true});
+    let preview = flow.execute_flow_batch_run(root, &args).await.unwrap();
+    assert_eq!(preview["plannedShots"], json!(["01", "02", "03", "04"]));
+    assert_eq!(preview["actualSubmissionCount"], 0);
+    args["dryRun"] = json!(false);
+    args["shotIds"] = json!(["02"]);
+    let blocked = flow.execute_flow_batch_run(root, &args).await.unwrap();
+    assert_eq!(blocked["blockedReason"], "BUDGET_REQUIRED");
+    assert_eq!(fs::read(&jobs).unwrap(), before);
+    assert!(calls.lock().unwrap().is_empty());
+    args["budget"] = json!({"imageRequests":1,"candidatesPerShot":1,"videoRequests":0});
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["submittedShots"],
+        json!(["02"])
+    );
+    args["stage"] = json!("videos");
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["missingApprovalShots"],
+        json!(["02"])
+    );
+    let approve = |id: &str| {
+        fs::copy(
+            dir.join(format!("01_candidates/{id}_v1.png")),
+            dir.join(format!("02_approved/{id}.png")),
+        )
+        .unwrap()
+    };
+    approve("02");
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["blockedReason"],
+        "BUDGET_EXCEEDED"
+    );
+    args["budget"]["videoRequests"] = json!(1);
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["submittedShots"],
+        json!(["02"])
+    );
+    assert_eq!(*calls.lock().unwrap(), ["02", "02"]);
+    flow.shutdown();
+
+    let (orch, calls) = mock_browser(&dir, true, false);
+    let flow = FlowSubsystem {
+        orchestrator: orch,
+        ..FlowSubsystem::new()
+    };
+    args = json!({"projectId":"moon","stage":"images"});
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["blockedReason"],
+        "BUDGET_EXCEEDED"
+    );
+    args["budget"] = json!({"imageRequests":4,"candidatesPerShot":1,"videoRequests":4});
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["submittedShots"],
+        json!(["01", "03", "04"])
+    );
+    for id in ["01", "03", "04"] {
+        approve(id);
+    }
+    args["stage"] = json!("videos");
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["submittedShots"],
+        json!(["01", "03", "04"])
+    );
+    let status = || {
+        flow.execute_flow_get_status(root, &json!({"projectId":"moon"}))
+            .unwrap()
+    };
+    assert_eq!(status()["summary"]["readyForAssemble"], true);
+    manifest["shots"][2]["video_prompt"] = json!("move camera");
+    flow.execute_flow_init_project(root, &json!({"manifest":manifest,"overwriteManifest":true}))
+        .unwrap();
+    let stale = flow.execute_flow_batch_run(root, &args).await.unwrap();
+    assert_eq!(stale["staleShots"], json!(["03"]));
+    assert_eq!(status()["summary"]["videosSucceeded"], 3);
+    args["shotIds"] = json!(["03"]);
+    args["force"] = json!(true);
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["blockedReason"],
+        "BUDGET_EXCEEDED"
+    );
+    args["budget"]["videoRequests"] = json!(5);
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["submittedShots"],
+        json!(["03"])
+    );
+    manifest["shots"][1]["pinyin_tokens"][0]["py"] = json!("yi");
+    write_json_atomic(&dir.join("manifest.json"), &manifest).unwrap();
+    fs::write(dir.join("04_audio_sub/02_custom.wav"), b"local recording").unwrap();
+    args = json!({"projectId":"moon","stage":"videos"});
+    for stage in ["images", "videos"] {
+        args["stage"] = json!(stage);
+        let done = flow.execute_flow_batch_run(root, &args).await.unwrap();
+        assert_eq!(
+            done["skippedCompletedShots"],
+            json!(["01", "02", "03", "04"])
+        );
+        assert_eq!(done["budgetUsage"]["imageRequests"], 4);
+        assert_eq!(done["budgetUsage"]["videoRequests"], 5);
+    }
+    fs::write(dir.join("02_approved/02.png"), b"new first frame").unwrap();
+    assert_eq!(
+        flow.execute_flow_batch_run(root, &args).await.unwrap()["staleShots"],
+        json!(["02"])
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["01", "03", "04", "01", "03", "04", "03"]
+    );
+    flow.shutdown();
+}
+
+#[test]
+fn changing_caps_or_forcing_a_redo_requires_a_matching_single_use_grant() {
+    use gcb_host::policy::{PermissionMode, PolicyEngine};
+    let mut policy = PolicyEngine::new();
+    let name = "flow_batch_run";
+    for args in [
+        json!({"stage":"images","budget":{"imageRequests":1,"candidatesPerShot":1,"videoRequests":0}}),
+        json!({"stage":"videos","force":true}),
+    ] {
+        let grant = policy.issue_approval("w", "s", "op", name, &args, vec![], None);
+        let mut authorize = |a: &Value, id: Option<&str>| {
+            policy.authorize_tool_call(PermissionMode::Agent, "w", "s", "op", name, a, &[], id)
+        };
+        assert!(authorize(&args, None).is_err());
+        assert!(authorize(&args, Some(&grant.approval_id)).is_ok());
+        assert!(authorize(&args, Some(&grant.approval_id)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn removing_shots_or_raising_candidate_count_cannot_evade_limits() {
+    let tmp = tempdir().unwrap();
+    let dir = project(tmp.path());
+    let (orch, calls) = mock_browser(&dir, true, false);
+    let mut req = request(&dir);
+    let mut budget = req.budget.take().unwrap();
+    budget.image_requests = 1;
+    budget.candidates_per_shot = 1;
+    req.budget = Some(budget);
+    assert_eq!(
+        orch.run_batch(req).await.unwrap()["submittedShots"],
+        json!(["02"])
+    );
+    let path = dir.join("manifest.json");
+    let mut m: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    m["shots"].as_array_mut().unwrap().remove(1);
+    write_json_atomic(&path, &m).unwrap();
+    for candidates in [1, 2] {
+        m["defaults"]["candidates_per_shot"] = json!(candidates);
+        write_json_atomic(&path, &m).unwrap();
+        let mut next = request(&dir);
+        next.shot_ids = Some(vec!["01".into()]);
+        next.budget = None;
+        if candidates == 2 {
+            budget.image_requests = 3;
+            next.budget = Some(budget);
+        }
+        let result = orch.run_batch(next).await.unwrap();
+        assert_eq!(result["blockedReason"], "BUDGET_EXCEEDED");
+        assert_eq!(result["budgetUsage"]["imageRequests"], 1);
+    }
+    assert_eq!(*calls.lock().unwrap(), ["02"]);
+    orch.detach_outbound_sender();
+}
+
+#[tokio::test]
+async fn hello_without_flow_blocks_online_operations_and_keeps_offline_previews_read_only() {
+    use gcb_host::{error::ErrorCode, rpc::HostServer, transport::RpcRequest};
+
+    let root = tempdir().unwrap();
+    let dir = project(root.path());
+    let jobs = dir.join("jobs.json");
+    let before = fs::read(&jobs).unwrap();
+    let lock = dir.join(".flow-batch.lock");
+    let previous_lock = fs::read(&lock).ok();
+    let server = HostServer::new(root.path().join("data")).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    server.attach_outbound_sender(tx);
+    let orch = &server.flow().orchestrator;
+    let hello = |params| {
+        server.handle_request(RpcRequest {
+            v: 1,
+            id: "hello".into(),
+            method: "hello".into(),
+            params,
+        })
+    };
+    assert!(hello(json!({"protocolVersion":1})).await.ok);
+    assert!(
+        orch.is_extension_connected(),
+        "legacy hello remains compatible"
+    );
+    assert!(
+        hello(json!({"protocolVersion":1, "flowAdapterEnabled":false}))
+            .await
+            .ok
+    );
+    assert!(server.is_extension_connected(), "Dock is still available");
+    assert!(!orch.is_extension_connected());
+    assert!(
+        hello(json!({"protocolVersion":1})).await.ok,
+        "version probe"
+    );
+    assert!(
+        !hello(json!({"protocolVersion":2,"flowAdapterEnabled":true}))
+            .await
+            .ok
+    );
+    assert!(!hello(json!({"flowAdapterEnabled":"true"})).await.ok);
+    assert!(!orch.is_extension_connected());
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for result in [
+            orch.inspect(false, false).await,
+            orch.restart_tab().await,
+            orch.pause_queue(Some(&dir), None),
+            orch.resume_queue(Some(&dir)).await,
+            orch.spawn_resume_queue(Some(&dir)),
+            orch.run_batch(request(&dir)).await,
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, ErrorCode::PlatformBlocked);
+            assert!(!err.retryable);
+            assert!(err.message.contains("Flow adapter is disabled"));
+        }
+        let mut req = request(&dir);
+        req.dry_run = true;
+        let preview = orch.run_batch(req).await.unwrap();
+        assert_eq!(preview["offline"], true);
+        assert_eq!(preview["plannedShots"], json!(["02"]));
+        assert_eq!(preview["submittedShots"], json!([]));
+        assert_eq!(preview["actualSubmissionCount"], 0);
+        let status = server
+            .flow()
+            .execute_flow_get_status(root.path(), &json!({"projectId":"moon"}))
+            .unwrap();
+        assert_eq!(status["projectId"], "moon");
+    })
+    .await
+    .expect("disabled adapter must not wait on a browser response");
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(fs::read(jobs).unwrap(), before);
+    assert_eq!(fs::read(lock).ok(), previous_lock);
+    assert!(hello(json!({"flowAdapterEnabled":true})).await.ok);
+    assert!(orch.is_extension_connected());
+    assert!(hello(json!({"flowAdapterEnabled":false})).await.ok);
+    server.detach_outbound_sender();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    server.attach_outbound_sender(tx);
+    assert!(orch.is_extension_connected(), "new legacy connection");
+    server.shutdown().await;
 }

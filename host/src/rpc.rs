@@ -427,6 +427,14 @@ impl HostServer {
                 )));
             }
         }
+        // Legacy clients and read-only version probes omit this field. A probe
+        // must not re-enable an adapter that the extension compiled out.
+        if let Some(enabled) = params.get("flowAdapterEnabled") {
+            let enabled = enabled.as_bool().ok_or_else(|| {
+                HostError::invalid_args("flowAdapterEnabled must be a boolean")
+            })?;
+            self.inner.flow.orchestrator.set_adapter_enabled(enabled);
+        }
         let selector_overrides = crate::selector_overrides::load_selector_overrides_snapshot(None);
         let current_exe = std::env::current_exe()
             .ok()
@@ -727,8 +735,8 @@ impl HostServer {
                 { "name": "lesson_search", "mutating": false, "signature": "lesson_search(query?, id?, command?, tags?, limit=5)" },
                 { "name": "lesson_record", "mutating": false, "signature": "lesson_record(title, fingerprints, rootCause, solution, id?, commands?, forbiddenAttempts?, verification?, tags?)" },
                 { "name": "flow_inspect", "mutating": false, "signature": "flow_inspect(ensureTabOpen=true, autoDisableAgentMode=true)" },
-                { "name": "flow_init_project", "mutating": true, "signature": "flow_init_project(manifest, projectDirName?, overwriteManifest=true)" },
-                { "name": "flow_batch_run", "mutating": true, "signature": "flow_batch_run(stage='images'|'videos', projectId?, shotIds?, dryRun=false, force=false)" },
+                { "name": "flow_init_project", "mutating": true, "signature": "flow_init_project(manifest, projectDirName?, overwriteManifest=false)" },
+                { "name": "flow_batch_run", "mutating": true, "signature": "flow_batch_run(stage='images'|'videos', projectId?, shotIds?, budget?, dryRun=false, force=false)" },
                 { "name": "flow_get_status", "mutating": false, "signature": "flow_get_status(projectId?, projectDir?)" },
                 { "name": "flow_assemble_video", "mutating": true, "signature": "flow_assemble_video(projectId?, outputFilename?, ttsVoice?, bgmDuckDb=-16, crossfadeSec=0.35, dryRun=false)" }
             ]
@@ -967,10 +975,18 @@ impl HostServer {
                     .or_else(|| args.get("dry_run"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let requires_approval = mode != PermissionMode::Agent;
+                let requires_approval = mode != PermissionMode::Agent
+                    || crate::policy::flow_requires_confirmation(tool_name, &args);
                 let mut risks = Vec::new();
                 if tool_name == "flow_batch_run" && !dry_run {
-                    risks.push("该操作将在浏览器中向 Google Flow 提交生成任务并消耗 AI 积分".to_string());
+                    risks.push("该操作可能消耗 Google Flow 积分，请核对平台单价和项目累计限额".to_string());
+                    if let Some(budget) = args.get("budget").or_else(||args.get("request_budget")) {
+                        risks.push(format!("项目累计请求上限 {budget}"));
+                    }
+                    if args.get("force").and_then(Value::as_bool) == Some(true) {
+                        risks.push(format!("强制重做可能重复扣费，请先核对镜头 {} 的历史回执",
+                            args.get("shotIds").or_else(||args.get("shot_ids")).unwrap_or(&Value::Null)));
+                    }
                 }
                 Ok(json!({
                     "operationId": operation_id,

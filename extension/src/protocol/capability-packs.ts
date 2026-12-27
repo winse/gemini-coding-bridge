@@ -65,7 +65,7 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
       guidelines: [
         '视频与画面必须由 Google Flow 网页端（通过内置 flow_* 工具）真实生成；严禁使用本地 Python/PIL/FFmpeg 拼图、做幻灯片或剪片子来替代 Google Flow 生成视频。本地 ffmpeg/ffprobe 仅用于校验 Flow 产出文件的分辨率、时长与音画参数（仅当用户明确要求后期多段拼接、外挂朗诵或压制拼音字幕时，才按需调用 flow_assemble_video）。',
         '严禁使用 run_command 或脚本扫描本机其他磁盘或用户常见目录（如 C/D/E/F/G/H 盘、Downloads、Videos 等）寻找现成素材或进程；仅在授权专有 FlowStudio/ 目录内通过内置 flow_* 工具推进。',
-        '标准流程：先调用 flow_inspect({ensureTabOpen:true}) 自动打开或复用 https://flow.google.com/ 并探测登录态、积分、模型、选择器健康度与 Downloads/FlowStudio 联接状态 -> 再调用 flow_init_project 在专有 FlowStudio/ 目录初始化 5 层结构与 manifest.json/jobs.json -> 按阶段调用 flow_batch_run({stage:"images"}) -> 审片确认 02_approved/ -> flow_batch_run({stage:"videos"}) 由 Google Flow 生成视频。',
+        '标准流程：先调用 flow_inspect({ensureTabOpen:true}) 自动打开或复用 https://flow.google.com/ 并探测登录态、积分、模型、选择器健康度与 Downloads/FlowStudio 联接状态 -> 再调用 flow_init_project 在专有 FlowStudio/ 目录初始化 5 层结构与 manifest.json/jobs.json -> 先预演，再按用户批准的项目累计 budget 调用 flow_batch_run({stage:"images",budget}) -> 审片确认 02_approved/ -> flow_batch_run({stage:"videos",budget}) 由 Google Flow 生成视频。',
         '若 flow_inspect 返回的 activeRoute 仍停留在首页 "/"、"/projects" 或 "/chat"（而非具体项目直出画布 "/project/<id>"），请先通过 type="ask" 引导用户在 Flow 窗口点进具体项目画布并关闭 Agent 对话模式再跑批（Flow 首页与 0 积分模式会触发前端 event.isTrusted 真实点击校验）。',
         '若 flow_inspect 或 flow_batch_run 返回未登录、验证码、积分耗尽、TRUSTED_CLICK_REQUIRED、选择器异常或 Downloads/FlowStudio 未联接，立即通过 type="ask" 向用户明确说明原因与处理方式并暂停等待，切勿擅自切回本地搜盘拼凑或用本地 FFmpeg 剪片替代。',
       ],
@@ -164,6 +164,13 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
                       properties: {
                         shot_id: { type: 'string', description: '如 "01", "02"' },
                         line_cn: { type: 'string', description: '对应文本/诗句' },
+                        pinyin_tokens: {
+                          type: 'array', description: '诗句非空时须提供逐字核对过的带调拼音',
+                          items: {
+                            type: 'object', required: ['char', 'py'],
+                            properties: { char: { type: 'string' }, py: { type: 'string' } },
+                          },
+                        },
                         target_duration_sec: { type: 'number' },
                         image_prompt: { type: 'string' },
                         video_prompt: { type: 'string' },
@@ -175,7 +182,7 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
                 },
               },
               projectDirName: { type: 'string', description: 'FlowStudio 下的项目子目录名（默认同 project_id）' },
-              overwriteManifest: { type: 'boolean' },
+              overwriteManifest: { type: 'boolean', description: '已有清单默认保留。核对受影响的镜头后显式传 true 才可覆盖。' },
               autoAdvanceVideos: { type: 'boolean' },
               folder: { type: 'string', description: '可选显式工作区名；未传时自动路由到已联接的专有 FlowStudio 目录' },
             },
@@ -186,7 +193,7 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
           packId: 'google_flow',
           readOnly: false,
           compactSignature:
-            'flow_batch_run({stage:"images"|"videos", projectDir?|projectId?, shotIds?, dryRun?, force?, autoAdvanceVideos?})',
+            'flow_batch_run({stage:"images"|"videos", projectDir?|projectId?, shotIds?, budget?, dryRun?, force?, autoAdvanceVideos?})',
           description:
             '按阶段批量驱动 Google Flow 网页端真实生首帧图（images）或生视频（videos），自动拆批抖动、白名单下载落盘并遇 429/验证码熔断暂停',
           keywords: ['batch', 'run', 'generate', 'images', 'videos', 'veo', '生图', '生视频', '批量'],
@@ -197,7 +204,18 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
               stage: { type: 'string', enum: ['images', 'videos'] },
               projectId: { type: 'string' },
               projectDir: { type: 'string' },
-              shotIds: { type: 'array', items: { type: 'string' } },
+              shotIds: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string' } },
+              budget: {
+                type: 'object',
+                description: '项目累计请求上限，可在后续批次沿用。先请用户批准生图次数、每次候选数和视频次数。未获批准的阶段填 0。禁止擅自提高上限，遇到 STALE_INPUTS 或额度不明先核对。',
+                required: ['imageRequests', 'candidatesPerShot', 'videoRequests'],
+                additionalProperties: false,
+                properties: {
+                  imageRequests: { type: 'integer', minimum: 0 },
+                  candidatesPerShot: { type: 'integer', minimum: 1, maximum: 2 },
+                  videoRequests: { type: 'integer', minimum: 0 },
+                },
+              },
               dryRun: {
                 type: 'boolean',
                 description:

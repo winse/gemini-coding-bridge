@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildCheckpointHandoffPrompt,
   isActiveAgentState,
@@ -60,6 +60,25 @@ function createControllablePort(
 }
 
 describe('NativeTransport & NativeHostClient disconnect resilience and session self-healing', () => {
+  it.each([false, true])('advertises the compiled Flow adapter flag (%s) on hello', async enabled => {
+    vi.resetModules();
+    vi.stubGlobal('__GCB_ENABLE_FLOW__', enabled);
+    try {
+      const { NativeHostClient: Client } = await import('../src/native/client');
+      const ctrl = createControllablePort((req, port) => {
+        port.emitMessage({ v: 1, id: req.id, ok: true, result: { protocolVersion: 1 } });
+      });
+      await new Client(new NativeTransport(() => ctrl.port)).hello();
+      expect(ctrl.sent).toMatchObject([{
+        method: 'hello',
+        params: { protocolVersion: 1, flowAdapterEnabled: enabled },
+      }]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
+  });
+
   it('marks unexpected port disconnect errors as retryable while explicit disconnect remains non-retryable', async () => {
     let activeCtrl: ControllablePort | null = null;
     const transport = new NativeTransport(() => {

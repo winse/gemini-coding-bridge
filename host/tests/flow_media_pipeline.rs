@@ -410,6 +410,7 @@ async fn phase4_orchestrator_splits_batches_over_4_shots_pauses_on_429_and_resum
             shot_ids: None,
             dry_run: false,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: Some(true),
         })
         .await
@@ -460,6 +461,7 @@ async fn phase4_orchestrator_splits_batches_over_4_shots_pauses_on_429_and_resum
             shot_ids: None,
             dry_run: false,
             force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: Some(false),
         })
         .await
@@ -939,6 +941,7 @@ async fn security_and_state_machine_hardening_boundaries() {
             shot_ids: Some(vec!["01".to_string(), "02".to_string()]),
             dry_run: false,
             force: true,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {image_requests: 6, candidates_per_shot: 2, video_requests: 5}),
             auto_advance_videos: None,
         })
         .await

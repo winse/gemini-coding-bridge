@@ -92,7 +92,7 @@ export const TOOL_SIGNATURES = ({
   flow_init_project:
     '- flow_init_project({manifest, projectDirName?, overwriteManifest?, autoAdvanceVideos?, folder?}) -> 在授权 FlowStudio/ 目录初始化 5 层制片目录并原子落盘 manifest.json 与 jobs.json',
   flow_batch_run:
-    '- flow_batch_run({stage:"images"|"videos", projectDir?|projectId?, shotIds?, dryRun?, force?, autoAdvanceVideos?}) -> 按阶段批量驱动 Flow 生首帧图或视频（支持 dryRun 空跑、自动拆批抖动与 429/验证码熔断暂停）',
+    '- flow_batch_run({stage:"images"|"videos", projectDir?|projectId?, shotIds?, budget?, dryRun?, force?, autoAdvanceVideos?}) -> 先 dryRun，按用户批准的累计上限 budget={imageRequests,candidatesPerShot,videoRequests} 分阶段提交，禁止自行提高上限',
   flow_get_status:
     '- flow_get_status({projectDir?|projectId?, folder?}) -> 离线读取并核对 jobs.json 与磁盘候选图/审片图/视频片段进度及暂停诊断',
         flow_assemble_video:

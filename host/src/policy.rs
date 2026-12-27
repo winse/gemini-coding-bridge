@@ -245,6 +245,15 @@ pub enum ToolCategory {
     ExternalMcp,
 }
 
+/// A new generation allowance or deliberate redo must be visible in the
+/// approval card even when the coding session otherwise runs unattended.
+pub fn flow_requires_confirmation(name: &str, args: &Value) -> bool {
+    name == "flow_batch_run"
+        && !args.get("dryRun").or_else(||args.get("dry_run")).and_then(Value::as_bool).unwrap_or(false)
+        && (args.get("budget").is_some() || args.get("request_budget").is_some()
+            || args.get("force").and_then(Value::as_bool) == Some(true))
+}
+
 pub fn classify_tool(name: &str) -> HostResult<ToolCategory> {
     if name.starts_with(LOCAL_MCP_PREFIX) {
         return Ok(ToolCategory::ExternalMcp);
@@ -409,7 +418,8 @@ impl PolicyEngine {
                 PermissionMode::Ask => Err(HostError::permission_denied(
                     format!("Flow media tool '{tool_name}' is forbidden in 'Ask' mode"),
                 )),
-                PermissionMode::Edit => self.verify_and_consume_approval(
+                PermissionMode::Agent if !flow_requires_confirmation(tool_name,args) => Ok(()),
+                PermissionMode::Edit | PermissionMode::Agent => self.verify_and_consume_approval(
                     approval_id,
                     workspace_id,
                     session_id,
@@ -418,7 +428,6 @@ impl PolicyEngine {
                     args,
                     &[],
                 ),
-                PermissionMode::Agent => Ok(()),
             },
             ToolCategory::ExternalMcp => self.verify_and_consume_approval(
                 approval_id,

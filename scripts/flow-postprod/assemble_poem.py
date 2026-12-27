@@ -675,6 +675,35 @@ def build_ffmpeg_command(
     ]
 
 
+def preflight(ffmpeg: Optional[str], ffprobe: Optional[str]) -> Dict[str, Any]:
+    """Only probe local tools. A missing encoder must not prevent an offline preview."""
+    def probe(*args: str) -> str:
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, errors="replace",
+                                    stdin=subprocess.DEVNULL, timeout=8, check=False)
+            return result.stdout if result.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    filters = probe(ffmpeg, "-hide_banner", "-filters") if ffmpeg else ""
+    has_ass = any(row.split()[1:2] == ["ass"] for row in filters.splitlines())
+    if platform.system() == "Windows":
+        fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+        cjk = any((fonts / name).is_file() for name in ("simkai.ttf", "msyh.ttc", "simsun.ttc"))
+    elif platform.system() == "Darwin":
+        cjk = Path("/System/Library/Fonts/PingFang.ttc").is_file()
+    else:
+        cjk = bool(probe("fc-list", ":lang=zh", "family").strip())
+    checks = {"ffmpeg": bool(filters), "ffprobe": bool(ffprobe and probe(ffprobe, "-version")),
+              "assFilter": has_ass, "chineseFontDetected": cjk}
+    remedies = []
+    if not all((checks["ffmpeg"], checks["ffprobe"], has_ass)):
+        remedies.append("Install FFmpeg with libass and ffprobe on PATH.")
+    if not cjk:
+        remedies.append("Verify Chinese glyphs or install a Chinese font such as Noto Sans CJK SC.")
+    return {"python": platform.python_version(), **checks, "remedies": remedies}
+
+
 def assemble_poem_project(
     project_dir: Path,
     manifest_path: Optional[Path] = None,
@@ -861,6 +890,7 @@ def assemble_poem_project(
     return {
         "ok": True,
         "dryRun": dry_run,
+        "preflight": preflight(ffmpeg_bin, ffprobe_bin),
         "projectId": manifest.get("project_id"),
         "title": title,
         "width": width,

@@ -3,6 +3,7 @@ pub mod drive_watcher;
 pub mod manifest;
 pub mod orchestrator;
 pub mod post_prod;
+pub mod revisions;
 
 use crate::error::{HostError, HostResult};
 use crate::setup::{inspect_flow_studio_link, resolve_downloads_flow_dir, same_filesystem_path};
@@ -11,8 +12,8 @@ use crate::workspace::WorkspaceRegistry;
 use asset_server::FlowAssetServer;
 use drive_watcher::FlowDriveWatcher;
 use manifest::{
-    init_flow_project_on_disk, is_safe_single_segment, load_manifest_from_dir,
-    read_jobs_ledger, write_json_atomic, FlowManifest,
+    init_project, is_safe_single_segment, load_manifest_from_dir,
+    read_jobs_ledger, FlowManifest,
     FlowQueueState, ShotStageStatus,
 };
 use orchestrator::{FlowBatchRunRequest, FlowOrchestrator};
@@ -161,29 +162,14 @@ impl FlowSubsystem {
             })?
         };
 
-        let project_dir_name = args
-            .get("projectDirName")
-            .or_else(|| args.get("project_dir_name"))
-            .and_then(Value::as_str);
-        let overwrite = args
-            .get("overwriteManifest")
-            .or_else(|| args.get("overwrite_manifest"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let project_dir_name: Option<String> = batch_option(args, "projectDirName", "project_dir_name")?;
+        let overwrite = batch_option(args,"overwriteManifest","overwrite_manifest")?.unwrap_or(false);
 
         let flow_studio_root = resolve_flow_studio_root(workspace_root);
-        let (project_dir, mut ledger) =
-            init_flow_project_on_disk(&flow_studio_root, project_dir_name, &manifest, overwrite)?;
-
-        let auto_advance = args
-            .get("autoAdvanceVideos")
-            .or_else(|| args.get("auto_advance_videos"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if ledger.auto_advance_videos != auto_advance {
-            ledger.auto_advance_videos = auto_advance;
-            write_json_atomic(&project_dir.join("jobs.json"), &ledger)?;
-        }
+        let auto_advance = batch_option(args, "autoAdvanceVideos", "auto_advance_videos")?.unwrap_or(false);
+        let (project_dir, ledger) = init_project(
+            &flow_studio_root, project_dir_name.as_deref(), &manifest, overwrite, Some(auto_advance)
+        )?;
         self.drive_watcher
             .watch_project(project_dir.clone(), auto_advance);
 
@@ -236,11 +222,12 @@ impl FlowSubsystem {
                     dry_run,
                     force,
                     auto_advance_videos,
+                    budget: batch_option(args,"budget","request_budget")?,
                 },
                 session_id,
             )
             .await?;
-        if !dry_run {
+        if !dry_run && result.get("ledger").is_some() {
             self.drive_watcher.watch_project_opt(project_dir, auto_advance_videos);
         }
         Ok(result)
@@ -310,6 +297,7 @@ impl FlowSubsystem {
             "projectDir": project_dir.to_string_lossy(),
             "queueState": ledger.queue_state,
             "liveBatchActive": live_batch_active,
+            "budgetUsage": ledger.budget_usage(),
             "staleRunningState": stale_running_state,
             "unconfirmedSubmittedShots": unconfirmed_submitted_shots,
             "staleWarning": stale_warning,
@@ -354,11 +342,7 @@ impl FlowSubsystem {
                 .get("crossfadeSec")
                 .or_else(|| args.get("crossfade_sec"))
                 .and_then(Value::as_f64),
-            dry_run: args
-                .get("dryRun")
-                .or_else(|| args.get("dry_run"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            dry_run: batch_option(args,"dryRun","dry_run")?.unwrap_or(false),
             allow_silent_tts_fallback: args
                 .get("allowSilentTtsFallback")
                 .or_else(|| args.get("allow_silent_tts_fallback"))

@@ -1,3 +1,4 @@
+use super::revisions::{FlowBudget, ShotInputs};
 use super::asset_server::{FlowAssetServer, LoopbackAssetTicket};
 use super::manifest::{
     load_manifest_from_dir, read_jobs_ledger, match_approved_frame_in_project_asset_id,
@@ -103,6 +104,7 @@ pub struct FlowBatchRunRequest {
     pub dry_run: bool,
     pub force: bool,
     pub auto_advance_videos: Option<bool>,
+    pub budget: Option<FlowBudget>,
 }
 
 enum BatchSource {
@@ -141,7 +143,7 @@ enum ShotAttemptOutcome {
 }
 
 struct ActiveShotTracker {
-    expected_variants: usize,
+    expected_paths: Vec<String>,
     dry_run: bool,
     submitted: bool,
     rpc_batch_id: Option<String>,
@@ -157,6 +159,7 @@ struct ActiveShotTracker {
 struct OrchestratorInner {
     pacing: FlowPacingConfig,
     outbound_tx: Option<mpsc::UnboundedSender<OutboundNativeFrame>>,
+    adapter_enabled: bool,
     inspect_waiters: HashMap<String, oneshot::Sender<Value>>,
     restart_waiters: HashMap<String, oneshot::Sender<Value>>,
     shot_trackers: HashMap<String, ActiveShotTracker>,
@@ -200,6 +203,7 @@ impl FlowOrchestrator {
             inner: Arc::new(Mutex::new(OrchestratorInner {
                 pacing: norm,
                 outbound_tx: None,
+                adapter_enabled: true,
                 inspect_waiters: HashMap::new(),
                 restart_waiters: HashMap::new(),
                 shot_trackers: HashMap::new(),
@@ -225,24 +229,38 @@ impl FlowOrchestrator {
     }
 
     pub fn attach_outbound_sender(&self, tx: mpsc::UnboundedSender<OutboundNativeFrame>) {
-        self.inner.lock().unwrap().outbound_tx = Some(tx);
+        let mut guard = self.inner.lock().unwrap();
+        guard.outbound_tx = Some(tx);
+        // Capability belongs to a connection. Older extensions do not advertise it.
+        guard.adapter_enabled = true;
     }
 
     pub fn detach_outbound_sender(&self) {
         self.inner.lock().unwrap().outbound_tx = None;
     }
 
+    pub(crate) fn set_adapter_enabled(&self, enabled: bool) {
+        self.inner.lock().unwrap().adapter_enabled = enabled;
+    }
+
+    fn require_adapter(&self) -> HostResult<()> {
+        if self.inner.lock().unwrap().adapter_enabled {
+            return Ok(());
+        }
+        Err(HostError::new(
+            ErrorCode::PlatformBlocked,
+            "Google Flow adapter is disabled in this extension build. Load a Flow-enabled extension for online operations. Offline previews, project status and local assembly remain available.",
+            false,
+        ))
+    }
+
     pub fn is_extension_connected(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .outbound_tx
-            .as_ref()
-            .map(|tx| !tx.is_closed())
-            .unwrap_or(false)
+        let guard = self.inner.lock().unwrap();
+        guard.adapter_enabled && guard.outbound_tx.as_ref().is_some_and(|tx| !tx.is_closed())
     }
 
     fn send_host_command(&self, method: &str, params: Value) -> HostResult<String> {
+        self.require_adapter()?;
         let cmd_id = format!("flow-cmd-{}", Uuid::new_v4());
         let frame = HostCommandFrame::new(cmd_id.clone(), method, params);
         // Enforce ADR-05 768 KiB frame cap strictly before enqueueing
@@ -368,7 +386,10 @@ impl FlowOrchestrator {
 
                 let mut guard = self.inner.lock().unwrap();
                 if let Some(tracker) = guard.shot_trackers.get_mut(req_id) {
-                    if !saved_rel.is_empty() && !tracker.saved_rel_paths.contains(&saved_rel) {
+                    if tracker.dry_run || !tracker.expected_paths.contains(&saved_rel) {
+                        return Ok(json!({"ok":true,"ignored":true}));
+                    }
+                    if !tracker.saved_rel_paths.contains(&saved_rel) {
                         tracker.saved_rel_paths.push(saved_rel.clone());
                     }
                     if let Some(id) = asset_id {
@@ -383,7 +404,7 @@ impl FlowOrchestrator {
                             }
                         }
                     }
-                    if tracker.saved_rel_paths.len() >= tracker.expected_variants {
+                    if tracker.saved_rel_paths.len() >= tracker.expected_paths.len() {
                         let n = Arc::clone(&tracker.notify);
                         drop(guard);
                         n.notify_waiters();
@@ -563,6 +584,7 @@ impl FlowOrchestrator {
         project_dir: Option<&Path>,
         reason: Option<&str>,
     ) -> HostResult<Value> {
+        self.require_adapter()?;
         let effective_reason = reason
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -607,6 +629,8 @@ impl FlowOrchestrator {
         }
 
         if let Some(dir) = resolved_dir {
+            let _lock = CrossProcessFileLock::acquire(&dir.join(".flow-batch.lock"), Duration::ZERO)
+                .map_err(|e| HostError::unknown_outcome(format!("Cannot reserve Flow project: {e}")))?;
             if let Ok(manifest) = load_manifest_from_dir(&dir) {
                 if let Ok(mut ledger) = read_jobs_ledger(&dir, &manifest) {
                     ledger.queue_state = FlowQueueState::PausedNeedsHuman;
@@ -615,7 +639,7 @@ impl FlowOrchestrator {
                         Some(format!("Flow batch paused ({effective_reason}); verify disk/Flow outputs before resuming."));
                     ledger.current_shot_id = None;
                     ledger.updated_at_ms = now_ms();
-                    let _ = write_json_atomic(&dir.join("jobs.json"), &ledger);
+                    write_json_atomic(&dir.join("jobs.json"), &ledger)?;
                     self.broadcast_batch_status(&ledger, None, true);
                     return Ok(json!({
                         "ok": true,
@@ -629,6 +653,7 @@ impl FlowOrchestrator {
     }
 
     pub async fn resume_queue(&self, project_dir: Option<&Path>) -> HostResult<Value> {
+        self.require_adapter()?;
         let (req, scope, permit) = self.prepare_resume_target(project_dir)?;
         self.run_locked(req, None, BatchSource::Resume(scope), permit).await
     }
@@ -636,6 +661,7 @@ impl FlowOrchestrator {
     /// Reserve the worker before returning to the UI. A double click cannot
     /// enqueue a second attempt behind the first one.
     pub fn spawn_resume_queue(&self, project_dir: Option<&Path>) -> HostResult<Value> {
+        self.require_adapter()?;
         if !self.is_extension_connected() {
             return Err(HostError::new(
                 ErrorCode::HostUnavailable,
@@ -703,6 +729,7 @@ impl FlowOrchestrator {
             dry_run: false,
             force: false,
             auto_advance_videos: Some(ledger.auto_advance_videos),
+            budget: None,
         }, scope, permit))
     }
 
@@ -724,6 +751,9 @@ impl FlowOrchestrator {
             )));
         }
 
+        if !req.dry_run {
+            self.require_adapter()?;
+        }
         let sem = self.concurrency_sem.clone();
         let permit = if req.force && !req.dry_run {
             // A second forced click must not sit in the queue and redo the first.
@@ -750,6 +780,7 @@ impl FlowOrchestrator {
             dry_run: false,
             force: false,
             auto_advance_videos: None,
+            budget: None,
         };
         self.run_locked(req, None, BatchSource::ApprovedFrames, permit).await
     }
@@ -761,6 +792,11 @@ impl FlowOrchestrator {
         source: BatchSource,
         _permit: OwnedSemaphorePermit,
     ) -> HostResult<Value> {
+        // Recheck after waiting for the worker, before creating a lock file or
+        // touching the ledger. Resume and watched approvals enter here as well.
+        if !req.dry_run {
+            self.require_adapter()?;
+        }
         let _project_lock = if req.dry_run {
             None
         } else {
@@ -770,6 +806,12 @@ impl FlowOrchestrator {
         };
         let manifest = load_manifest_from_dir(&req.project_dir)?;
         let mut ledger = read_jobs_ledger(&req.project_dir, &manifest)?;
+        if let Some(budget) = req.budget {
+            if !(1..=2).contains(&budget.candidates_per_shot) {
+                return Err(HostError::invalid_args("budget.candidatesPerShot must be 1 or 2"));
+            }
+            ledger.budget = Some(budget);
+        }
         let mut scope_changed = false;
         if !req.dry_run {
             if let Some(auto_adv) = req.auto_advance_videos {
@@ -815,7 +857,7 @@ impl FlowOrchestrator {
                     let in_scope = match ledger.batch_scope.as_ref() {
                         Some(scope) => scope.revision == revision && selected_shots.iter()
                             .all(|shot| scope.shot_ids.contains(&shot.shot_id)),
-                        None => ledger.active_stage.is_none(),
+                        None => false,
                     };
                     if !ledger.auto_advance_videos || !in_scope
                         || !matches!(ledger.queue_state, FlowQueueState::Idle | FlowQueueState::Completed)
@@ -845,8 +887,16 @@ impl FlowOrchestrator {
         let mut missing_approval_shots: Vec<String> = Vec::new();
         let mut runnable_shots: Vec<&FlowShotDef> = Vec::new();
 
+        let mut stale_shots = Vec::new();
         for shot in selected_shots {
             let rec_snapshot = ledger.shots.iter().find(|r| r.shot_id == shot.shot_id);
+            if let Some(record) = rec_snapshot {
+                let status = if req.stage == "images" {record.image_status} else {record.video_status};
+                if status == ShotStageStatus::Stale && !req.force {
+                    stale_shots.push(shot.shot_id.clone());
+                    continue;
+                }
+            }
             if req.stage == "images" {
                 let status = rec_snapshot.map(|r| r.image_status);
                 if !req.force && status == Some(ShotStageStatus::Succeeded) {
@@ -881,6 +931,52 @@ impl FlowOrchestrator {
         let mut submitted_shots: Vec<String> = Vec::new();
         let mut cooldowns_inserted: usize = 0;
         let mut total_jitter_slept_ms: u64 = 0;
+
+        // Allocate only under the project lock. Check the whole selection before
+        // waking the browser. Replays and watcher transitions use the same ledger.
+        let planned: Vec<_> = runnable_shots.iter().map(|s| &s.shot_id).collect();
+        let limit = ledger.budget_block(&req.stage, planned.len(), manifest.defaults.candidates_per_shot);
+        let blocked = if !stale_shots.is_empty() {
+            Some("STALE_INPUTS")
+        } else if !req.dry_run {
+            limit
+        } else { None };
+        if let Some(reason) = blocked {
+            return Ok(json!({
+                "ok":false,"blockedReason":reason,"dryRun":req.dry_run,
+                "projectId":manifest.project_id,"stage":req.stage,
+                "staleShots":stale_shots,"plannedShots":planned,"actualSubmissionCount":0,
+                "skippedCompletedShots":skipped_completed_shots,
+                "missingApprovalShots":missing_approval_shots,
+                "unconfirmedSubmittedShots":unconfirmed_submitted_shots,
+                "submittedShots":[],"budgetUsage":ledger.budget_usage(),"budget":ledger.budget,
+                "detail": if reason == "STALE_INPUTS" {
+                    "Inputs changed. Review the affected shots and explicitly select them with force=true to regenerate."
+                } else {
+                    "Confirm cumulative project limits for imageRequests, candidatesPerShot and videoRequests before submitting. No shots were sent."
+                }
+            }));
+        }
+
+        // A stripped extension cannot run the browser-side preview. Return the
+        // same disk eligibility and budget information without sending a frame.
+        if req.dry_run && !self.inner.lock().unwrap().adapter_enabled {
+            let ids: Vec<String> = planned.into_iter().cloned().collect();
+            let mut preview = build_batch_result_json(
+                &ledger,
+                &req.stage,
+                true,
+                &ids,
+                &skipped_completed_shots,
+                &missing_approval_shots,
+                &unconfirmed_submitted_shots,
+                0,
+                0,
+            );
+            preview["offline"] = json!(true);
+            preview["submittedShots"] = json!([]);
+            return Ok(preview);
+        }
 
         // If no shots are eligible to submit (e.g., all skipped, unconfirmed-submitted, or awaiting `02_approved/`),
         // return immediately without waking Flow or flashing `Running` state.
@@ -1099,7 +1195,14 @@ impl FlowOrchestrator {
                 }
             }
 
+            let mut dispatched_inputs = None;
             if !req.dry_run {
+                let current_manifest = load_manifest_from_dir(&req.project_dir)?;
+                if current_manifest != manifest {
+                    return self.persist_paused_and_return(&req.project_dir, &mut ledger, &req.stage,
+                        "MANIFEST_CHANGED","Manifest changed during batch. Review shots before continuing.",
+                        &submitted_shots,&skipped_completed_shots);
+                }
                 ledger.current_shot_id = Some(shot.shot_id.clone());
                 let scope = ledger.batch_scope.as_ref()
                     .ok_or_else(|| HostError::invalid_protocol("Flow batch scope missing"))?;
@@ -1120,6 +1223,8 @@ impl FlowOrchestrator {
                     reserved_at_ms: now_ms(),
                 };
                 if let Some(rec) = ledger.shot_mut(&shot.shot_id) {
+                    let inputs = ShotInputs::capture(&req.project_dir,&manifest,shot,rec);
+                    dispatched_inputs = Some(inputs);
                     rec.attempts.push(attempt);
                     rec.last_rpc_batch_id = None;
                     if req.stage == "images" {
@@ -1194,9 +1299,25 @@ impl FlowOrchestrator {
                     candidate_asset_ids,
                     rpc_batch_id,
                 } => {
+                    let prefix = format!("{}/", ledger.project_dir_name);
+                    let verified = saved_rel_paths.iter().all(|rel| {
+                        let path = req.project_dir.join(rel.strip_prefix(&prefix).unwrap_or(rel));
+                        std::fs::symlink_metadata(path).is_ok_and(|meta|meta.is_file() && meta.len() > 0)
+                    });
+                    if !verified || saved_rel_paths.is_empty() {
+                        return self.persist_paused_and_return_ex(
+                            &req.project_dir, &mut ledger, &req.stage, "DELIVERY_UNVERIFIED",
+                            "Saved receipt has no matching non-empty file. Inspect the output before retrying.",
+                            &submitted_shots, &skipped_completed_shots, true, rpc_batch_id.as_deref(),
+                        );
+                    }
                     submitted_shots.push(shot.shot_id.clone());
                     consecutive_submitted += 1;
                     if let Some(rec) = ledger.shot_mut(&shot.shot_id) {
+                        if let (Some(prior), Some(current)) = (rec.inputs.as_mut(), dispatched_inputs) {
+                            if req.stage == "images" { prior.image = current.image; }
+                            else { prior.video = current.video; }
+                        }
                         if req.stage == "images" {
                             rec.image_status = ShotStageStatus::Succeeded;
                             rec.candidate_rel_paths = saved_rel_paths;
@@ -1353,6 +1474,7 @@ impl FlowOrchestrator {
             "reason": reason,
             "detail": detail,
             "preserveSubmittedStatus": preserve_submitted_status,
+            "budgetUsage": ledger.budget_usage(),
             "projectId": ledger.project_id,
             "stage": stage,
             "queueState": ledger.queue_state,
@@ -1593,7 +1715,7 @@ impl FlowOrchestrator {
             guard.shot_trackers.insert(
                 request_id.clone(),
                 ActiveShotTracker {
-                    expected_variants: target_rel_paths.len(),
+                    expected_paths: target_rel_paths.clone(),
                     dry_run,
                     submitted: false,
                     rpc_batch_id: None,
@@ -1673,7 +1795,7 @@ impl FlowOrchestrator {
                         guard.shot_trackers.remove(&request_id);
                         Some(out)
                     } else if !tracker.dry_run
-                        && tracker.saved_rel_paths.len() >= tracker.expected_variants
+                        && tracker.saved_rel_paths.len() >= tracker.expected_paths.len()
                     {
                         let out = ShotWaitOutcome::Completed {
                             saved_rel_paths: tracker.saved_rel_paths.clone(),
@@ -1772,7 +1894,7 @@ fn normalize_candidate_rel_path(saved_rel: &str) -> String {
 /// Resolves a character reference image path while strictly enforcing the FlowStudio directory boundary
 /// (rejecting absolute paths, `../../` escapes, symlinks pointing outside FlowStudio, sensitive files,
 /// and non-image extensions).
-fn resolve_safe_character_ref_path(
+pub(super) fn resolve_safe_character_ref_path(
     project_dir: &Path,
     char_id: &str,
     ref_path: &str,
@@ -1841,6 +1963,11 @@ fn build_batch_result_json(
         "dryRun": dry_run,
         "queueState": ledger.queue_state,
         "autoAdvanceVideos": ledger.auto_advance_videos,
+        "budgetUsage":ledger.budget_usage(),
+        "budget":ledger.budget,
+        "plannedShots":submitted_shots,
+        "actualSubmissionCount": if dry_run {0} else {submitted_shots.len()},
+        "staleShots":[],
         "submittedShots": submitted_shots,
         "skippedCompletedShots": skipped_completed_shots,
         "missingApprovalShots": missing_approval_shots,

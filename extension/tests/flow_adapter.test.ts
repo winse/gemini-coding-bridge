@@ -112,6 +112,19 @@ function mockAllElementsVisible(doc: Document): void {
 }
 
 describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', () => {
+  it('rejects incomplete or inconsistent generation limits and shot selections', () => {
+    const args = { stage: 'images', shotIds: ['02'], budget: { imageRequests: 1, candidatesPerShot: 1, videoRequests: 0 } };
+    const schema = ToolArgsSchemas.flow_batch_run;
+    expect(schema.parse(args)).toEqual(args);
+    for (const budget of [{}, { ...args.budget, videoRequests: -1 }, { ...args.budget, candidatesPerShot: 3 },
+      { ...args.budget, imageRequests: 0.5 }, { ...args.budget, unknown: 4 }]) {
+      expect(schema.safeParse({ ...args, budget }).success).toBe(false);
+    }
+    for (const shotIds of [[], ['02', '02']]) {
+      expect(schema.safeParse({ ...args, shotIds }).success).toBe(false);
+    }
+  });
+
   beforeEach(() => {
     mockAllElementsVisible(document);
     clearSelectorOverrides();
@@ -2390,31 +2403,42 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     `;
     document.getElementById('stuck-form')!.addEventListener('submit', (e) => e.preventDefault());
     const stuckEvents: FlowExtensionEvent[] = [];
-    const stuckStarted = Date.now();
-    const stuckRes = await executeFlowShotInPage(
-      document,
-      flowHomeUrl,
-      {
-        type: 'flow.exec_shot',
-        requestId: 'req-stuck-submit',
-        projectId: 'yong-e',
-        shotId: '04',
-        stage: 'image',
-        mode: 'text_to_image',
-        composedPrompt: 'Red webbed feet paddling in clear ripples',
-        model: 'nano-banana-2',
-        aspectRatio: '16:9',
-        outputCount: 1,
-        timeoutMs: 150_000,
-        targetRelPaths: ['yong-e/01_candidates/04_v1.png'],
-      },
-      {
-        pollIntervalMs: 15,
-        submitConfirmTimeoutMs: 50,
-        onEvent: (ev) => stuckEvents.push(ev),
-      },
-    );
-    expect(Date.now() - stuckStarted).toBeLessThan(2_000);
+    // Keep the 2-second budget independent of JSDOM layout and CPU contention.
+    const stuckRes = await (async () => {
+      vi.useFakeTimers();
+      try {
+        const stuckStarted = Date.now();
+        const pending = executeFlowShotInPage(
+          document,
+          flowHomeUrl,
+          {
+            type: 'flow.exec_shot',
+            requestId: 'req-stuck-submit',
+            projectId: 'yong-e',
+            shotId: '04',
+            stage: 'image',
+            mode: 'text_to_image',
+            composedPrompt: 'Red webbed feet paddling in clear ripples',
+            model: 'nano-banana-2',
+            aspectRatio: '16:9',
+            outputCount: 1,
+            timeoutMs: 150_000,
+            targetRelPaths: ['yong-e/01_candidates/04_v1.png'],
+          },
+          {
+            pollIntervalMs: 15,
+            submitConfirmTimeoutMs: 50,
+            onEvent: (ev) => stuckEvents.push(ev),
+          },
+        );
+        await vi.runAllTimersAsync();
+        const result = await pending;
+        expect(Date.now() - stuckStarted).toBeLessThan(2_000);
+        return result;
+      } finally {
+        vi.useRealTimers();
+      }
+    })();
     expect(stuckRes.status).toBe('paused_needs_human');
     expect(stuckEvents.some((e) => e.type === 'flow.shot_submitted')).toBe(false);
     expect(stuckEvents).toContainEqual(

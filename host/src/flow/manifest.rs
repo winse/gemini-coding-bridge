@@ -1,3 +1,4 @@
+use super::revisions::{FlowBudget, ShotInputs};
 use crate::error::{HostError, HostResult};
 use crate::filesystem::persist_temp_file_atomic;
 use crate::policy::is_sensitive_relative_path;
@@ -327,6 +328,7 @@ pub enum ShotStageStatus {
     Succeeded,
     Failed,
     Skipped,
+    Stale,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -344,6 +346,10 @@ pub struct FlowShotAttempt {
 #[serde(rename_all = "camelCase")]
 pub struct FlowShotJobRecord {
     pub shot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<ShotInputs>,
+    #[serde(default)]
+    pub post_outdated: bool,
     pub image_status: ShotStageStatus,
     pub video_status: ShotStageStatus,
     pub image_attempts: u32,
@@ -414,6 +420,11 @@ pub struct FlowJobsLedger {
     pub auto_advance_videos: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<FlowBudget>,
+    /// Keep removed shots so deleting a shot cannot reset its reservations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_shots: Vec<FlowShotJobRecord>,
     pub shots: Vec<FlowShotJobRecord>,
 }
 
@@ -425,6 +436,8 @@ impl FlowJobsLedger {
             .iter()
             .map(|s| FlowShotJobRecord {
                 shot_id: s.shot_id.clone(),
+                inputs: None,
+                post_outdated: false,
                 image_status: ShotStageStatus::Pending,
                 video_status: ShotStageStatus::AwaitingApproval,
                 image_attempts: 0,
@@ -456,6 +469,8 @@ impl FlowJobsLedger {
             auto_advance_videos: false,
             created_at_ms: ts,
             updated_at_ms: ts,
+            budget: None,
+            retired_shots: Vec::new(),
             shots,
         }
     }
@@ -656,6 +671,18 @@ pub fn read_jobs_ledger(
         FlowJobsLedger::new_from_manifest(project_dir_name, manifest)
     };
 
+    if ledger.schema_version != FLOW_JOBS_SCHEMA_VERSION {
+        return Err(HostError::invalid_protocol("Unsupported Flow ledger version; review a copy before upgrading"));
+    }
+    if ledger.project_id != manifest.project_id || ledger.project_dir_name != project_dir_name {
+        return Err(HostError::invalid_args("Flow ledger belongs to a different project or directory"));
+    }
+    ledger.title.clone_from(&manifest.title);
+    ledger.shots.append(&mut ledger.retired_shots);
+    let mut ids = HashSet::new();
+    if ledger.shots.iter().any(|s| !ids.insert(s.shot_id.as_str())) {
+        return Err(HostError::invalid_protocol("Duplicate shot in Flow ledger"));
+    }
     // Ensure any newly added manifest shots are present in `ledger.shots` in manifest order
     let mut existing_by_id: HashMap<String, FlowShotJobRecord> = ledger
         .shots
@@ -668,6 +695,8 @@ pub fn read_jobs_ledger(
             .remove(&shot.shot_id)
             .unwrap_or_else(|| FlowShotJobRecord {
                 shot_id: shot.shot_id.clone(),
+                inputs: None,
+                post_outdated: false,
                 image_status: ShotStageStatus::Pending,
                 video_status: ShotStageStatus::AwaitingApproval,
                 image_attempts: 0,
@@ -685,6 +714,8 @@ pub fn read_jobs_ledger(
         ledger.shots.push(rec);
     }
 
+    ledger.retired_shots = existing_by_id.into_values().collect();
+    ledger.retired_shots.sort_by(|a,b| a.shot_id.cmp(&b.shot_id));
     reconcile_ledger_with_disk(project_dir, manifest, &mut ledger);
     Ok(ledger)
 }
@@ -762,13 +793,13 @@ pub fn reconcile_ledger_with_disk(
             changed = true;
         }
         if !replacing_images && rec.candidate_rel_paths.len() >= expected_candidates
-            && rec.image_status != ShotStageStatus::Succeeded
+            && !matches!(rec.image_status, ShotStageStatus::Succeeded | ShotStageStatus::Stale)
         {
             rec.image_status = ShotStageStatus::Succeeded;
             rec.updated_at_ms = ts;
             changed = true;
         } else if rec.candidate_rel_paths.len() < expected_candidates
-            && rec.image_status == ShotStageStatus::Succeeded
+            && matches!(rec.image_status, ShotStageStatus::Succeeded | ShotStageStatus::Stale)
         {
             // Candidate files were deleted from disk manually -> reset to Pending so user can regenerate
             rec.image_status = ShotStageStatus::Pending;
@@ -806,14 +837,14 @@ pub fn reconcile_ledger_with_disk(
             && rec.clip_rel_path.is_some();
         if !replacing_clip && is_non_empty_file(&clip_abs) {
             let rel = Some(format!("{SUBDIR_CLIPS}/{clip_filename}"));
-            if rec.clip_rel_path != rel || rec.video_status != ShotStageStatus::Succeeded {
+            if rec.clip_rel_path != rel || !matches!(rec.video_status, ShotStageStatus::Succeeded | ShotStageStatus::Stale) {
                 rec.clip_rel_path = rel;
                 rec.video_status = ShotStageStatus::Succeeded;
                 rec.last_error = None;
                 rec.updated_at_ms = ts;
                 changed = true;
             }
-        } else if rec.clip_rel_path.is_some() && rec.video_status == ShotStageStatus::Succeeded {
+        } else if rec.clip_rel_path.is_some() && matches!(rec.video_status, ShotStageStatus::Succeeded | ShotStageStatus::Stale) {
             // Clip was removed from disk manually -> reset to Pending/AwaitingApproval so user can regenerate
             rec.clip_rel_path = None;
             rec.video_status = if rec.approved_frame_rel_path.is_some() {
@@ -821,6 +852,13 @@ pub fn reconcile_ledger_with_disk(
             } else {
                 ShotStageStatus::AwaitingApproval
             };
+            rec.updated_at_ms = ts;
+            changed = true;
+        }
+    }
+
+    for (rec,shot) in ledger.shots.iter_mut().zip(&manifest.shots) {
+        if rec.reconcile_inputs(project_dir, manifest, shot) {
             rec.updated_at_ms = ts;
             changed = true;
         }
@@ -869,6 +907,16 @@ pub fn init_flow_project_on_disk(
     manifest: &FlowManifest,
     overwrite_manifest: bool,
 ) -> HostResult<(PathBuf, FlowJobsLedger)> {
+    init_project(flow_studio_root,project_dir_name,manifest,overwrite_manifest,None)
+}
+
+pub(super) fn init_project(
+    flow_studio_root: &Path,
+    project_dir_name: Option<&str>,
+    manifest: &FlowManifest,
+    overwrite_manifest: bool,
+    auto_advance: Option<bool>,
+) -> HostResult<(PathBuf, FlowJobsLedger)> {
     manifest.validate()?;
     let dir_name = project_dir_name
         .map(str::trim)
@@ -895,6 +943,9 @@ pub fn init_flow_project_on_disk(
         })?;
     }
 
+    let _lock = crate::filesystem::CrossProcessFileLock::acquire(
+        &project_dir.join(".flow-batch.lock"), std::time::Duration::ZERO,
+    ).map_err(|e| HostError::unknown_outcome(format!("Cannot reserve Flow project: {e}")))?;
     let manifest_path = project_dir.join("manifest.json");
     if manifest_path.exists() && !overwrite_manifest {
         return Err(HostError::patch_conflict(format!(
@@ -902,8 +953,22 @@ pub fn init_flow_project_on_disk(
             manifest_path.display()
         )));
     }
+    // Read the OLD manifest first. Legacy records without input hashes must
+    // never adopt new prompts for old files merely because their names match.
+    if manifest_path.exists() {
+        let old = load_manifest_from_dir(&project_dir)?;
+        if old.project_id != manifest.project_id {
+            return Err(HostError::invalid_args("Cannot change an existing Flow project ID"));
+        }
+        let mut prior = read_jobs_ledger(&project_dir,&old)?;
+        if old != *manifest {
+            prior.auto_advance_videos = false;
+            write_json_atomic(&project_dir.join("jobs.json"), &prior)?;
+        }
+    }
+    let mut ledger = read_jobs_ledger(&project_dir, manifest)?;
+    if let Some(auto) = auto_advance {ledger.auto_advance_videos = auto;}
     write_json_atomic(&manifest_path, manifest)?;
-
-    let ledger = load_or_init_jobs_ledger(&project_dir, manifest)?;
+    write_json_atomic(&project_dir.join("jobs.json"), &ledger)?;
     Ok((project_dir, ledger))
 }

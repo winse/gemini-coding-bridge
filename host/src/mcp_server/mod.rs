@@ -1028,7 +1028,7 @@ pub fn exposed_mcp_tools() -> Value {
                     "workspace_dir": { "type": "string", "description": "Optional authorized FlowStudio or parent workspace root path." },
                     "project_dir_name": { "type": "string", "description": "Optional directory name under FlowStudio/ (defaults to manifest.project_id)." },
                     "manifest": { "type": "object", "description": "Flow manifest.json v1.0 object (style_lock, negative_constraints, characters, shots with pinyin_tokens)." },
-                    "overwrite_manifest": { "type": "boolean", "description": "Allow replacing an existing manifest.json (default true)." },
+                    "overwrite_manifest": { "type": "boolean", "description": "Allow replacing an existing manifest.json (default false)." },
                     "auto_advance_videos": { "type": "boolean", "description": "Automatically trigger Stage 2 video batch once 02_approved/ has all start frames (default false)." }
                 },
                 "required": ["manifest"]
@@ -1045,7 +1045,17 @@ pub fn exposed_mcp_tools() -> Value {
                     "project_id": { "type": "string", "description": "Target Flow project_id or directory name." },
                     "project_dir": { "type": "string", "description": "Optional relative or authorized path to the Flow project folder." },
                     "stage": { "type": "string", "enum": ["images", "videos"], "description": "Pipeline generation stage ('images' or 'videos')." },
-                    "shot_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of shot_ids to run." },
+                    "shot_ids": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string" }, "description": "Optional subset of shot_ids to run." },
+                    "budget": {
+                        "type": "object", "additionalProperties": false,
+                        "description":"User-approved cumulative project request caps. Required before first real dispatch. Do not raise without approval.",
+                        "required":["imageRequests","videoRequests","candidatesPerShot"],
+                        "properties":{
+                            "imageRequests":{"type":"integer","minimum":0},
+                            "videoRequests":{"type":"integer","minimum":0},
+                            "candidatesPerShot":{"type":"integer","minimum":1,"maximum":2}
+                        }
+                    },
                     "dry_run": { "type": "boolean", "description": "Verify mode switching, asset attachment, and prompt entry without spending Flow credits." },
                     "force": { "type": "boolean", "description": "Re-run shots even if outputs already exist on disk (default false)." },
                     "auto_advance_videos": { "type": "boolean", "description": "Arm directory watcher to auto-trigger Stage 2 once 02_approved/ is complete." }

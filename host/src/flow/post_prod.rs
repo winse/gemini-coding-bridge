@@ -141,7 +141,6 @@ pub async fn run_assemble_video(
     project_dir: &Path,
     opts: AssembleVideoOptions,
 ) -> HostResult<Value> {
-    let manifest = load_manifest_from_dir(project_dir)?;
     let _project_lock = if opts.dry_run {
         None
     } else {
@@ -152,7 +151,21 @@ pub async fn run_assemble_video(
                 })?,
         )
     };
+    let manifest = load_manifest_from_dir(project_dir)?;
     let mut ledger = read_jobs_ledger(project_dir, &manifest)?;
+    if !opts.dry_run
+        && ledger.shots.iter().any(|s| {
+            matches!(
+                s.video_status,
+                super::manifest::ShotStageStatus::Stale
+                    | super::manifest::ShotStageStatus::Submitted
+            )
+        })
+    {
+        return Err(HostError::invalid_args(
+            "Resolve stale or unconfirmed clips before assembling",
+        ));
+    }
 
     if !opts.dry_run {
         let mut missing_clips = Vec::new();
@@ -208,7 +221,8 @@ pub async fn run_assemble_video(
     let staging_path = staging.path().join("render.mp4");
 
     let mut cmd = Command::new(resolve_python_binary());
-    cmd.env("PYTHONUTF8", "1")
+    cmd.stdin(std::process::Stdio::null())
+        .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
         .env("GCB_FLOW_POSTPROD_WORKDIR", staging.path())
         .kill_on_drop(true)
@@ -279,21 +293,27 @@ pub async fn run_assemble_video(
                 "Post-production report succeeded but output MP4 is missing or empty; previous output was preserved",
             ));
         }
-        let probe = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_type,width,height:format=duration",
-                "-of",
-                "json",
-            ])
-            .arg(&staging_path)
-            .output()
-            .await
-            .map_err(|e| {
-                HostError::unknown_outcome(format!("Cannot verify rendered MP4 with ffprobe: {e}"))
-            })?;
+        let probe = tokio::time::timeout(
+            Duration::from_secs(60),
+            Command::new("ffprobe")
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,width,height:format=duration",
+                    "-of",
+                    "json",
+                ])
+                .arg(&staging_path)
+                .output(),
+        )
+        .await
+        .map_err(|_| HostError::timeout("ffprobe verification timed out"))?
+        .map_err(|e| {
+            HostError::unknown_outcome(format!("Cannot verify rendered MP4 with ffprobe: {e}"))
+        })?;
         let streams: Value = serde_json::from_slice(&probe.stdout).unwrap_or(Value::Null);
         let (width, height) = if manifest.defaults.aspect_ratio == "9:16" {
             (1080, 1920)
@@ -318,6 +338,24 @@ pub async fn run_assemble_video(
                 "Rendered MP4 failed stream, dimension or duration checks; previous output was preserved",
             ));
         }
+        let decode = tokio::time::timeout(
+            Duration::from_secs(300),
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-xerror", "-i"])
+                .arg(&staging_path)
+                .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| HostError::timeout("Decode verification timed out"))?
+        .map_err(|e| HostError::unknown_outcome(format!("Cannot verify render: {e}")))?;
+        if !decode.status.success() {
+            return Err(HostError::unknown_outcome(
+                "Cannot decode the new video and audio streams",
+            ));
+        }
         let subtitle = project_dir.join(SUBDIR_AUDIO_SUB).join("subtitles.ass");
         let stage_ass = staging.path().join("subtitles.ass");
         if !std::fs::metadata(&stage_ass).is_ok_and(|file| file.is_file() && file.len() > 0) {
@@ -325,14 +363,68 @@ pub async fn run_assemble_video(
                 "Post-production did not generate subtitles",
             ));
         }
+        let ass = std::fs::read_to_string(&stage_ass).map_err(|e| {
+            HostError::unknown_outcome(format!("Cannot read generated subtitles: {e}"))
+        })?;
+        if !valid_subtitles(
+            &ass,
+            width,
+            height,
+            report["totalDurationSec"].as_f64().unwrap_or_default(),
+        ) {
+            return Err(HostError::unknown_outcome(
+                "Invalid subtitle canvas or timing",
+            ));
+        }
+        if load_manifest_from_dir(project_dir)? != manifest {
+            return Err(HostError::patch_conflict(
+                "Manifest changed during post-production",
+            ));
+        }
         reconcile_ledger_with_disk(project_dir, &manifest, &mut ledger);
+        for (rec, shot) in ledger.shots.iter_mut().zip(&manifest.shots) {
+            if rec.video_status != super::manifest::ShotStageStatus::Succeeded {
+                return Err(HostError::patch_conflict(
+                    "Clip inputs changed during post-production",
+                ));
+            }
+            rec.inputs = Some(super::revisions::ShotInputs::capture(
+                project_dir,
+                &manifest,
+                shot,
+                rec,
+            ));
+            rec.post_outdated = false;
+        }
         ledger.final_video_rel_path = Some(format!("{SUBDIR_FINAL}/{out_name}"));
         ledger.updated_at_ms = now_ms();
+        // Backups live outside the render tempdir. Retain them on success
+        // and on any rollback failure, never competing with the current MP4.
+        let previous = if output_path.exists() || subtitle.exists() {
+            let history = project_dir.join(SUBDIR_FINAL).join(".history");
+            std::fs::create_dir_all(&history).map_err(|e| {
+                HostError::unknown_outcome(format!("Cannot create render history: {e}"))
+            })?;
+            Some(
+                tempfile::Builder::new()
+                    .prefix("previous-")
+                    .tempdir_in(history)
+                    .map_err(|e| {
+                        HostError::unknown_outcome(format!("Cannot create backup: {e}"))
+                    })?,
+            )
+        } else {
+            None
+        };
         let mut published = Vec::new();
         let result = (|| -> HostResult<()> {
             for (src, dest) in [(&stage_ass, &subtitle), (&staging_path, &output_path)] {
                 let backup = if dest.exists() {
-                    let previous = staging.path().join(format!("previous-{}", published.len()));
+                    let previous = previous
+                        .as_ref()
+                        .ok_or_else(|| HostError::patch_conflict("Output appeared during render"))?
+                        .path()
+                        .join(dest.file_name().unwrap());
                     std::fs::copy(dest, &previous).map_err(|e| {
                         HostError::unknown_outcome(format!(
                             "Cannot back up {}: {e}",
@@ -351,16 +443,27 @@ pub async fn run_assemble_video(
             write_json_atomic(&project_dir.join("jobs.json"), &ledger)
         })();
         if let Err(err) = result {
+            let mut failed_restore = Vec::new();
             for (dest, backup) in published.into_iter().rev() {
                 let restored = match backup {
                     Some(previous) => std::fs::rename(previous, dest),
                     None => std::fs::remove_file(dest),
                 };
                 if let Err(e) = restored {
-                    tracing::error!("Failed restoring {}: {e}", dest.display());
+                    failed_restore.push(format!("{}: {e}", dest.display()));
                 }
             }
+            if !failed_restore.is_empty() {
+                let backup = previous.map(|d| d.keep());
+                return Err(HostError::unknown_outcome(format!(
+                    "{}; failed restoring {:?}; backups: {:?}",
+                    err.message, failed_restore, backup
+                )));
+            }
             return Err(err);
+        }
+        if let Some(dir) = previous {
+            report["previousOutputDir"] = json!(dir.keep());
         }
         report["assSubtitlePath"] = json!(subtitle);
     }
@@ -375,6 +478,37 @@ pub async fn run_assemble_video(
         "finalVideoRelPath": ledger.final_video_rel_path,
         "report": report,
     }))
+}
+
+fn valid_subtitles(ass: &str, width: u32, height: u32, duration: f64) -> bool {
+    fn seconds(time: &str) -> Option<f64> {
+        let mut parts = time.split(':');
+        let h = parts.next()?.parse::<u32>().ok()?;
+        let m = parts.next()?.parse::<u32>().ok()?;
+        let s = parts.next()?.parse::<f64>().ok()?;
+        (parts.next().is_none() && m < 60 && (0.0..60.0).contains(&s))
+            .then_some(f64::from(h) * 3600.0 + f64::from(m) * 60.0 + s)
+    }
+    let mut last = std::collections::HashMap::new();
+    for line in ass.lines().filter_map(|l| l.strip_prefix("Dialogue:")) {
+        let mut fields = line.split(',');
+        let layer = fields.next().unwrap_or_default();
+        let (Some(start), Some(end)) = (
+            fields.next().and_then(seconds),
+            fields.next().and_then(seconds),
+        ) else {
+            return false;
+        };
+        if start >= end
+            || end > duration + 0.01
+            || last.insert(layer, start).is_some_and(|old| old > start)
+        {
+            return false;
+        }
+    }
+    !last.is_empty()
+        && ass.lines().any(|l| l == format!("PlayResX: {width}"))
+        && ass.lines().any(|l| l == format!("PlayResY: {height}"))
 }
 
 fn sanitize_output_stem(title: &str) -> String {

@@ -39,6 +39,11 @@ async fn preview_keeps_all_originals_and_matches_the_ass_canvas_to_the_render() 
         assert!(fs::read(&jobs).unwrap() == before);
         let report = &result["report"];
         assert_eq!(report["dryRun"], true);
+        let checks = &report["preflight"];
+        assert!(checks["python"].is_string() && checks["remedies"].is_array());
+        for key in ["ffmpeg", "ffprobe", "assFilter", "chineseFontDetected"] {
+            assert!(checks[key].is_boolean(), "{key}");
+        }
         assert_eq!(report["shots"].as_array().unwrap().len(), 4);
         assert!(report["assSubtitlePath"].is_null());
         let text = report["assSubtitleContent"].as_str().unwrap();
@@ -128,10 +133,17 @@ async fn four_local_clips_with_custom_audio_render_in_both_orientations() {
                 .unwrap();
             assert!(result.success());
         }
+        let old_video = dir.join("05_final/静夜思_启蒙版.mp4");
+        let old_ass = dir.join("04_audio_sub/subtitles.ass");
+        fs::write(&old_video, b"previous movie").unwrap();
+        fs::write(&old_ass, b"previous subtitles").unwrap();
         let rendered = run_assemble_video(&dir, AssembleVideoOptions::default())
             .await
             .unwrap();
         let report = &rendered["report"];
+        let previous = Path::new(report["previousOutputDir"].as_str().unwrap());
+        assert_eq!(fs::read(previous.join("静夜思_启蒙版.mp4")).unwrap(), b"previous movie");
+        assert_eq!(fs::read(previous.join("subtitles.ass")).unwrap(), b"previous subtitles");
         assert_eq!(report["width"], width);
         assert_eq!(report["height"], height);
         assert_eq!(report["outputPath"], rendered["outputPath"]);
