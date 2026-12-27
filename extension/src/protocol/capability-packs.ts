@@ -198,9 +198,17 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
               projectId: { type: 'string' },
               projectDir: { type: 'string' },
               shotIds: { type: 'array', items: { type: 'string' } },
-              dryRun: { type: 'boolean', description: '仅验证填词与生成按钮就绪，不消耗积分' },
+              dryRun: {
+                type: 'boolean',
+                description:
+                  '零积分预检：执行与真实提交一致的前置门禁（含 stage="videos" 的 02_approved/ 审片图校验与已完成跳过），并验证填词与生成按钮就绪',
+              },
               force: { type: 'boolean' },
-              autoAdvanceVideos: { type: 'boolean' },
+              autoAdvanceVideos: {
+                type: 'boolean',
+                description:
+                  '启用后仅监听 02_approved/ 全部审片首帧齐备时自动触发 stage="videos"，不会自动拷贝 01_candidates/',
+              },
               folder: { type: 'string' },
             },
           },

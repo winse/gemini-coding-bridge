@@ -399,7 +399,6 @@ export async function sendMessageToGemini(
   }
 
   const shouldReplaceExistingDraft = Boolean(before.draft.length > 0 && opts.replaceDraft);
-  const hadEnabledSendBeforeWrite = Boolean(findEnabledSendButton(doc, inputEl));
   const hadAttachmentsBeforeWrite =
     countImagePreviews(doc) > 0 || countAttachmentPreviewChips(doc) > 0;
 
@@ -430,6 +429,16 @@ export async function sendMessageToGemini(
     });
   }
 
+  // Quill can turn a spaced triple hyphen into an em dash during the input event.
+  // Accept that exact synchronous conversion only. A later replacement is a new draft.
+  const initialDraft = readComposerInputText(inputEl);
+  const normalizedDash = text.replace(/(\s)---(?=\s)/g, '$1—');
+  const editorDraft =
+    normalizedDash !== text && isSamePayloadText(initialDraft, normalizedDash)
+      ? normalizedDash
+      : text;
+  const matchesDraft = (draft: string): boolean =>
+    isSamePayloadText(draft, text) || isSamePayloadText(draft, editorDraft);
   await Promise.resolve();
 
   // When an existing draft was replaced or an image/file attachment already pre-enabled Gemini's
@@ -438,7 +447,7 @@ export async function sendMessageToGemini(
   // or attachment-only content.
   if (
     (shouldReplaceExistingDraft || !alreadyPopulated) &&
-    (shouldReplaceExistingDraft || hadEnabledSendBeforeWrite || hadAttachmentsBeforeWrite)
+    (shouldReplaceExistingDraft || hadAttachmentsBeforeWrite)
   ) {
     const settleStart = Date.now();
     const minSettleMs = 150;
@@ -479,7 +488,7 @@ export async function sendMessageToGemini(
   };
   noteDraftObserved(readComposerInputText(inputEl));
   const confirmed = (check: ConversationSnapshot): boolean =>
-    isSubmissionConfirmed(check, baseline, text, sawOwnDraft);
+    isSubmissionConfirmed(check, baseline, editorDraft, sawOwnDraft);
   const startedLoopAt = Date.now();
   const deadline = startedLoopAt + sendWaitTimeoutMs;
 
@@ -489,6 +498,19 @@ export async function sendMessageToGemini(
     userMessageKey: confirmed.userMessageKey,
     assistantBaselineKey: baseline.assistantMessageKey,
     assistantBaselineCount: baseline.assistantTurnCount,
+  });
+
+  const draftChanged = (draft: string): boolean =>
+    draft.length > 0 &&
+    !matchesDraft(draft) &&
+    !(clickAttempts === 0 && opts.replaceDraft && isSamePayloadText(draft, before.draft));
+  const rejectDraftChange = (): SendReceipt => ({
+    ok: false,
+    submittedAtMs: Date.now(),
+    userMessageKey: before.userMessageKey,
+    assistantBaselineKey: before.assistantMessageKey,
+    assistantBaselineCount: before.assistantTurnCount,
+    error: { code: 'USER_REJECTED', message: 'The draft changed while waiting to send' },
   });
 
   const pollUntilConfirmed = async (
@@ -526,6 +548,8 @@ export async function sendMessageToGemini(
     if (clickAttempts > 0 && confirmed(cur)) {
       return buildSuccess(cur);
     }
+    if (draftChanged(cur.draft)) return rejectDraftChange();
+    if (clickAttempts > 0 && Date.now() >= deadline) break;
 
     if (!cur.generating && cur.assistantTurnCount > baseline.assistantTurnCount) {
       baseline = cur;
@@ -547,7 +571,7 @@ export async function sendMessageToGemini(
       clickAttempts === 0 &&
       activeInput &&
       cur.composerReady !== false &&
-      (cur.draft.length === 0 || !isSamePayloadText(cur.draft, text)) &&
+      (cur.draft.length === 0 || !matchesDraft(cur.draft)) &&
       repopulateAttempts < MAX_REPOPULATE_ATTEMPTS
     ) {
       repopulateAttempts += 1;
@@ -570,6 +594,8 @@ export async function sendMessageToGemini(
         if (confirmed(postNudge)) {
           return buildSuccess(postNudge);
         }
+        if (draftChanged(postNudge.draft)) return rejectDraftChange();
+        if (Date.now() >= deadline) break;
         if (!postNudge.generating && postNudge.assistantTurnCount > baseline.assistantTurnCount) {
           baseline = postNudge;
         }
@@ -579,16 +605,18 @@ export async function sendMessageToGemini(
       if (sendBtn) {
         if (activeInput) {
           const liveDraft = readComposerInputText(activeInput);
+          if (draftChanged(liveDraft)) return rejectDraftChange();
           noteDraftObserved(liveDraft);
           if (
             liveDraft.length > 0 &&
-            !isSamePayloadText(liveDraft, text) &&
+            !matchesDraft(liveDraft) &&
             preClickDraftRepairs < MAX_PRE_CLICK_DRAFT_REPAIRS
           ) {
             preClickDraftRepairs += 1;
             populateComposer(doc, activeInput, text);
             await Promise.resolve();
             const repairedDraft = readComposerInputText(activeInput);
+            if (draftChanged(repairedDraft)) return rejectDraftChange();
             if (
               repairedDraft.length > 0 &&
               !isSamePayloadText(repairedDraft, text) &&
@@ -606,8 +634,7 @@ export async function sendMessageToGemini(
         await Promise.resolve();
 
         const remaining = Math.max(0, deadline - Date.now());
-        const confirmWindow =
-          remaining > 0 ? Math.min(clickConfirmTimeoutMs, remaining) : clickConfirmTimeoutMs;
+        const confirmWindow = Math.min(clickConfirmTimeoutMs, remaining);
         const outcome = await pollUntilConfirmed(confirmWindow);
         if (outcome.aborted) return outcome.aborted;
         if (outcome.confirmed) return buildSuccess(outcome.confirmed);
@@ -628,6 +655,13 @@ export async function sendMessageToGemini(
     await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
   }
 
+  // A late click acknowledgement may still arrive. Never submit a second time via Enter.
+  if (clickAttempts > 0) {
+    const late = await pollUntilConfirmed(Math.min(ENTER_FALLBACK_WAIT_MS, deadline - Date.now()));
+    if (late.aborted) return late.aborted;
+    if (late.confirmed) return buildSuccess(late.confirmed);
+  }
+
   const fallbackInput =
     inputEl.isConnected && isElementVisible(inputEl)
       ? inputEl
@@ -636,28 +670,17 @@ export async function sendMessageToGemini(
           GEMINI_SELECTORS.composerInputs,
           (el) => !isInsideHostModalDialog(el),
         );
-  if (fallbackInput) {
+  if (fallbackInput && clickAttempts === 0) {
     const preFallback = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const preGuard = validatePreconditions(preFallback, expected);
     if (preGuard) return preGuard;
-    if (clickAttempts > 0 && confirmed(preFallback)) {
-      return buildSuccess(preFallback);
-    }
     if (!preFallback.generating && preFallback.assistantTurnCount > baseline.assistantTurnCount) {
       baseline = preFallback;
     }
 
     const fallbackDraft = readComposerInputText(fallbackInput);
-    if (
-      fallbackDraft.length > 0 &&
-      !isSamePayloadText(fallbackDraft, text) &&
-      (preClickDraftRepairs < MAX_PRE_CLICK_DRAFT_REPAIRS ||
-        (before.draft.length > 0 && isSamePayloadText(fallbackDraft, before.draft)))
-    ) {
-      populateComposer(doc, fallbackInput, text);
-      await Promise.resolve();
-    }
-    noteDraftObserved(readComposerInputText(fallbackInput));
+    if (!matchesDraft(fallbackDraft)) return rejectDraftChange();
+    noteDraftObserved(fallbackDraft);
 
     runWithTemporaryHostFocus(doc, () => {
       fallbackInput.focus();

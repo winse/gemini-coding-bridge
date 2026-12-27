@@ -42,12 +42,14 @@ export type NativePortFactory = (hostName: string) => NativePortLike;
 export class NativeRpcError extends Error {
   readonly code: ProtocolError['code'];
   readonly retryable: boolean;
+  readonly details?: ProtocolError['details'];
 
   constructor(err: ProtocolError) {
     super(err.message);
     this.name = 'NativeRpcError';
     this.code = err.code;
     this.retryable = err.retryable;
+    this.details = err.details;
   }
 }
 

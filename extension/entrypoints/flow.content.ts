@@ -16,6 +16,7 @@ import {
   FlowInspectSnapshot,
   FlowNetHookEvent,
   FlowNetPostMessageEnvelope,
+  FlowTrustedInputResponseMessage,
 } from '../src/adapter/flow/types';
 import { setBackgroundKeepAliveFlag } from '../src/inpage/background-keepalive';
 import {
@@ -329,6 +330,7 @@ export default defineContentScript({
     }
 
     // 3. Handle commands routed from background `FlowBackgroundCoordinator`
+    let activeShotAborted = false;
     chrome.runtime.onMessage.addListener((rawMsg: unknown, _sender, sendResponse) => {
       const msg = rawMsg as Partial<FlowContentCommandMessage> | null;
       if (!msg || msg.channel !== 'gcb:flow-cmd' || !msg.command) {
@@ -387,6 +389,7 @@ export default defineContentScript({
       }
 
       if (cmd.type === 'flow.pause_queue') {
+        activeShotAborted = true;
         badge.update(
           cmd.reason ? `GCB Flow 已暂停 (${cmd.reason})` : 'GCB Flow 已暂停',
           'paused',
@@ -396,6 +399,7 @@ export default defineContentScript({
       }
 
       if (cmd.type === 'flow.exec_shot') {
+        activeShotAborted = false;
         hasReceivedExplicitInspect = true;
         clearTimeout(passiveBootTimer);
         setBackgroundKeepAliveFlag(document, true);
@@ -419,6 +423,7 @@ export default defineContentScript({
           .then(() =>
             executeFlowShotInPage(document, window.location.href, cmd, {
               drainNetEventsSince,
+              shouldAbort: () => activeShotAborted,
               humanClickHandoffTimeoutMs: 90_000,
               onAwaitingHumanClick: ({ shotId, creditCostZero, button }) => {
                 clearHumanClickHighlight();
@@ -446,10 +451,7 @@ export default defineContentScript({
                 const resp = (await chrome.runtime.sendMessage({
                   channel: 'gcb:flow-trusted-input',
                   ...req,
-                })) as
-                  | { ok: true; action: 'nudge_prompt' | 'click' | 'nudge_and_click' }
-                  | { ok: false; error: string }
-                  | undefined;
+                })) as FlowTrustedInputResponseMessage | undefined;
                 return resp ?? { ok: false, error: 'No response from background trusted-input proxy' };
               },
               onHumanClickCaptured: () => {
@@ -487,7 +489,15 @@ export default defineContentScript({
                   ...(base64Data ? { base64Data } : {}),
                   ...(mimeType ? { mimeType } : {}),
                   ...(inProjectAssetId ? { inProjectAssetId } : {}),
-                })) as { ok: boolean; savedRelPath?: string; bytes?: number; error?: string } | undefined;
+                })) as
+                  | {
+                      ok: boolean;
+                      savedRelPath?: string;
+                      bytes?: number;
+                      error?: string;
+                      wrongMediaType?: boolean;
+                    }
+                  | undefined;
                 return resp ?? { ok: false, error: 'No response from background loopback save proxy' };
               },
               triggerDirectUrlDownload: async (url) => {
@@ -500,8 +510,16 @@ export default defineContentScript({
           )
           .then((res) => {
             clearHumanClickHighlight();
-            if (res.status !== 'paused_needs_human') {
-              badge.update(`GCB Flow 镜头 #${cmd.shotId} 完成`, 'idle');
+            if (res.status === 'dry_run_ok') {
+              badge.update(`GCB Flow 镜头 #${cmd.shotId} 预检就绪`, 'idle');
+            } else if (res.status !== 'paused_needs_human') {
+              const confirmedSaved = (res.savedSilentlyCount ?? 0) >= cmd.outputCount;
+              badge.update(
+                confirmedSaved
+                  ? `GCB Flow 镜头 #${cmd.shotId} 已落盘`
+                  : `GCB Flow 镜头 #${cmd.shotId} 已触发下载，等待落盘校验`,
+                confirmedSaved ? 'idle' : 'running',
+              );
             }
             sendResponse({ ok: true, ...res });
           })

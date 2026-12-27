@@ -39,8 +39,8 @@ export function bootstrapSetup(): ReturnType<typeof mountSetupPageApp> | null {
 
   const app = mountSetupPageApp(root, {
     detectedExtensionId,
-    async checkConnection() {
-      return sendAction({ channel: 'gcb:ui-action', action: 'checkConnection' });
+    async checkConnection(reconnect = false) {
+      return sendAction({ channel: 'gcb:ui-action', action: 'checkConnection', reconnect });
     },
     async pickHostDir() {
       const resp = await sendActionRaw<{

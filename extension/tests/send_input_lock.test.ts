@@ -533,8 +533,9 @@ describe('Bounce-free send focus guard, left composer lock, and workbench send-m
       input.replaceChildren();
     });
 
+    vi.useFakeTimers();
     const started = Date.now();
-    const receipt = await sendMessageToGemini(
+    const pending = sendMessageToGemini(
       document,
       'hello --- world',
       { documentId: 'doc-norm', conversationKey: 'conv:norm-check' },
@@ -545,8 +546,9 @@ describe('Bounce-free send focus guard, left composer lock, and workbench send-m
         clickConfirmTimeoutMs: 60,
         sendWaitTimeoutMs: 2500,
       },
-    );
-    const elapsed = Date.now() - started;
+    ).then(receipt => ({ receipt, elapsed: Date.now() - started }));
+    await vi.advanceTimersByTimeAsync(500);
+    const { receipt, elapsed } = await pending;
 
     expect(receipt.ok).toBe(true);
     expect(clicked).toBe(1);
@@ -555,6 +557,26 @@ describe('Bounce-free send focus guard, left composer lock, and workbench send-m
     expect(elapsed).toBeLessThan(500);
     // No 50ms focus storm (at most initial write + capped repair)
     expect(focusCount).toBeLessThanOrEqual(4);
+  });
+
+  it('leaves a draft changed after the input event untouched even if it resembles dash normalization', async () => {
+    window.history.replaceState({}, '', '/app/norm-check');
+    document.body.innerHTML = `<main><input-area-v2><rich-textarea>
+      <div id="ql" class="ql-editor" contenteditable="true" role="textbox"></div>
+      </rich-textarea><button class="send-button" aria-label="Send message">Send</button>
+      </input-area-v2></main>`;
+    const input = document.getElementById('ql')!;
+    input.addEventListener('input', () => {
+      queueMicrotask(() => { input.textContent = 'hello — world'; });
+    });
+    const click = vi.fn();
+    document.querySelector('button')!.addEventListener('click', click);
+    const receipt = await sendMessageToGemini(document, 'hello --- world',
+      { documentId: 'doc-norm', conversationKey: 'conv:norm-check' },
+      { documentId: 'doc-norm', getHref: () => window.location.href, pollIntervalMs: 15 });
+    expect(receipt.error?.code).toBe('USER_REJECTED');
+    expect(click).not.toHaveBeenCalled();
+    expect(readComposerInputText(input)).toBe('hello — world');
   });
 
   it('sendMessageToGemini receives browser-trusted execCommand input/beforeinput events while host composer send lock is active', async () => {

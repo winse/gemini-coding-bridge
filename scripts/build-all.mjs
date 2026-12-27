@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildProfile, verifyExtension } from '../extension/scripts/build-profile.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,6 +21,7 @@ Usage:
   node scripts/build-all.mjs [options]
 
 Options:
+  --status           Show source version, local changes, previous successful build and output directory
   --check            Verify source versions, built extension manifest, and built/installed host binaries match (no build)
   --flavor <name>    Extension build flavor: google (default, includes Flow) | chatgpt | all
   --host-only        Skip extension build; only build & sync Rust host binaries and verify
@@ -208,37 +210,12 @@ function verifyBuiltArtifacts(
   console.log(`\n[build-all] Verifying built artifacts against v${expectedVersion}:`);
 
   if (checkExt) {
-    const manifestPath = path.join(EXT_DIR, '.output', 'chrome-mv3', 'manifest.json');
-    if (!fs.existsSync(manifestPath)) {
-      console.log(`DIFF extension/.output/chrome-mv3/manifest.json: <missing>`);
-      failures.push(`Missing built extension manifest: ${manifestPath}`);
-    } else {
-      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      const manifestVer = parsed.version;
-      const perms = Array.isArray(parsed.permissions) ? parsed.permissions : [];
-      const hosts = Array.isArray(parsed.host_permissions) ? parsed.host_permissions : [];
-      const hasFlowPerms =
-        perms.includes('downloads') && hosts.includes('https://flow.google.com/*');
-      const storeBuild = ['1', 'true', 'yes', 'on'].includes(
-        String(process.env.GCB_STORE_BUILD ?? '').trim().toLowerCase(),
-      );
-      const expectFlow = !storeBuild && String(flavor).toLowerCase() !== 'chatgpt';
-      const flowMatch = expectFlow ? hasFlowPerms : !hasFlowPerms;
-      const ok = manifestVer === expectedVersion && flowMatch;
-      console.log(
-        `${ok ? 'OK  ' : 'DIFF'} extension/.output/chrome-mv3/manifest.json: ${manifestVer} (flow=${hasFlowPerms})`,
-      );
-      if (manifestVer !== expectedVersion) {
-        failures.push(`Built extension manifest version ${manifestVer} != ${expectedVersion}`);
-      }
-      if (!flowMatch) {
-        failures.push(
-          `Built extension manifest Flow capability mismatch: expected flow=${expectFlow}, got flow=${hasFlowPerms}`,
-        );
-      }
+    try {
+      verifyExtension(buildProfile(flavor), expectedVersion);
+    } catch (err) {
+      failures.push(err.message);
     }
   }
-
   if (checkHost) {
     const releaseHost = path.join(HOST_RELEASE_DIR, `gcb-host${EXE_SUFFIX}`);
     const releaseSetup = path.join(HOST_RELEASE_DIR, `gcb-setup${EXE_SUFFIX}`);
@@ -300,6 +277,48 @@ function verifyBuiltArtifacts(
   console.log(`\n[build-all] All checked artifacts are synchronized at v${expectedVersion}.`);
 }
 
+const recordFile = path.join(HOST_DIR, 'target', 'last-unified-build.json');
+
+function git(...args) {
+  const result = spawnSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8' });
+  return result.status === 0 ? result.stdout.trim() : undefined;
+}
+
+function reportBuildStatus(profile, version) {
+  const commit = git('rev-parse', 'HEAD');
+  const headCargo = git('show', 'HEAD:host/Cargo.toml');
+  const headVersion = headCargo?.match(/^version = "([^"]+)"/m)?.[1];
+  const changes = git('status', '--porcelain');
+  let previous;
+  try {
+    previous = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.warn('Could not read previous build record.', err.message);
+  }
+  console.log('[build-all] Last successful unified build', previous?.target ?? 'unknown');
+  console.log('[build-all] Source v' + version, 'HEAD', commit || 'unknown');
+  console.log('[build-all] Unpacked directory', profile.directory);
+  if (changes) console.log('[build-all] Pending changes\n' + changes);
+  if (headVersion && headVersion !== version) {
+    console.warn('[build-all] Source version already changed from v' + headVersion + '. Review the existing bump before incrementing again.');
+  }
+  // A dirty tree is not identified by HEAD. Avoid attributing local edits to a clean commit.
+  return changes === '' ? commit : undefined;
+}
+
+function saveBuildRecord(profile, version, commit) {
+  const target = 'v' + version + (commit ? '@' + commit : '');
+  const data = { target, version, commit: commit ?? null, flavor: profile.flavor, flow: profile.flow,
+    directory: profile.directory, builtAt: new Date().toISOString() };
+  const temp = recordFile + '.' + process.pid + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(data, null, 2) + '\n');
+  fs.renameSync(temp, recordFile);
+  if (commit) console.log('[build-all] Copy target', target);
+  else console.warn('[build-all] No verified commit for this build. Only the version can be compared.');
+  console.log('[build-all] Flavor', profile.flavor, 'flow=' + profile.flow);
+  console.log('[build-all] Load unpacked', profile.directory);
+}
+
 function main() {
   const args = process.argv.slice(2);
   if (args.includes('-h') || args.includes('--help')) {
@@ -325,6 +344,10 @@ function main() {
   console.log('[build-all] Step 1: Checking source version consistency...');
   runChecked(process.execPath, [path.join(REPO_ROOT, 'scripts', 'bump-version.mjs'), '--check']);
   const expectedVersion = readExpectedVersion();
+  const profile = buildProfile(flavor);
+  const commit = reportBuildStatus(profile, expectedVersion);
+  if (args.includes('--status')) return;
+  process.env.GCB_BUILD_COMMIT = commit ?? '';
 
   if (checkOnly) {
     verifyBuiltArtifacts(expectedVersion, {
@@ -379,6 +402,7 @@ function main() {
     checkHost: !extOnly,
     flavor,
   });
+  if (!extOnly && !hostOnly) saveBuildRecord(profile, expectedVersion, commit);
 }
 
 try {

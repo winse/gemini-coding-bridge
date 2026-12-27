@@ -597,7 +597,10 @@ async fn phase5_mcp_tools_and_full_qingpingle_postprod_pipeline_produce_accurate
     assert_eq!(init_res["ok"], true);
     let proj_dir = ws_root.join("01_清平乐_村居");
 
-    // 3. Dry-run post-production check generates dual-layer `.ass` with verified polyphonic pinyin (`亡 -> wú`, `剥 -> bāo`)
+    // 3. Preview returns dual-layer ASS without changing the user's subtitles.
+    let ass_path = proj_dir.join("04_audio_sub/subtitles.ass");
+    fs::write(&ass_path, b"user edited").unwrap();
+    let before = fs::read(proj_dir.join("jobs.json")).unwrap();
     let dry_res = host
         .execute_loopback_mcp_tool(
             None,
@@ -611,8 +614,9 @@ async fn phase5_mcp_tools_and_full_qingpingle_postprod_pipeline_produce_accurate
         .unwrap();
     assert_eq!(dry_res["ok"], true);
 
-    let ass_path = proj_dir.join("04_audio_sub/subtitles.ass");
-    let ass_text = fs::read_to_string(&ass_path).unwrap();
+    assert_eq!(fs::read(&ass_path).unwrap(), b"user edited");
+    assert_eq!(fs::read(proj_dir.join("jobs.json")).unwrap(), before);
+    let ass_text = dry_res["report"]["assSubtitleContent"].as_str().unwrap();
     assert!(ass_text.contains("Style: Pinyin,"));
     assert!(ass_text.contains("Style: Hanzi,"));
     assert!(ass_text.contains("《清平乐·村居》 · 辛弃疾"));
@@ -639,6 +643,11 @@ async fn phase5_mcp_tools_and_full_qingpingle_postprod_pipeline_produce_accurate
             3.0
         ));
         for (idx, sid) in ["02", "03", "04", "05"].iter().enumerate() {
+            // Every shot has a local recording. Never enter the online TTS path in CI.
+            assert!(generate_test_custom_wav(
+                &proj_dir.join("04_audio_sub").join(format!("{sid}_custom.wav")),
+                1.0,
+            ));
             assert!(generate_test_mp4_clip(
                 &proj_dir.join("03_clips").join(format!("{sid}.mp4")),
                 4.2,

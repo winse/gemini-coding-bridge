@@ -33,8 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-PLAY_RES_X = 1920
-PLAY_RES_Y = 1080
+CANVAS_SIZES = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 CUSTOM_AUDIO_EXTS = (".wav", ".m4a", ".mp3", ".flac", ".ogg")
 PUNCTUATION_CHARS = set("，。！？；：、,.!?;:·—…“”‘’（）()《》〈〉 ")
 
@@ -122,10 +121,17 @@ def split_tokens_into_visual_rows(
     return rows if rows else [tokens]
 
 
+def canvas_size(manifest: Dict[str, Any]) -> Tuple[int, int]:
+    ratio = (manifest.get("defaults") or {}).get("aspect_ratio", "16:9")
+    if ratio not in CANVAS_SIZES:
+        raise ValueError(f"Unsupported defaults.aspect_ratio: {ratio}")
+    return CANVAS_SIZES[ratio]
+
+
 def generate_dual_layer_ass_subtitles(
     manifest: Dict[str, Any],
     shot_plans: List[ShotPlan],
-    ass_path: Path,
+    ass_path: Optional[Path],
 ) -> str:
     r"""
     Generates an ASS v4.00+ subtitle script where every tone-marked `py` token from `manifest.json`
@@ -133,6 +139,7 @@ def generate_dual_layer_ass_subtitles(
     """
     title = str(manifest.get("title", "")).strip()
     author = str(manifest.get("author", "")).strip()
+    width, height = canvas_size(manifest)
 
     is_macos = platform.system() == "Darwin"
     is_windows = platform.system() == "Windows"
@@ -156,8 +163,8 @@ def generate_dual_layer_ass_subtitles(
             "ScriptType: v4.00+",
             "WrapStyle: 2",
             "ScaledBorderAndShadow: yes",
-            f"PlayResX: {PLAY_RES_X}",
-            f"PlayResY: {PLAY_RES_Y}",
+            f"PlayResX: {width}",
+            f"PlayResY: {height}",
             "",
             "[V4+ Styles]",
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
@@ -193,10 +200,11 @@ def generate_dual_layer_ass_subtitles(
         sub_start = format_ass_time(sp.start_sec + 0.08)
         sub_end = format_ass_time(max(sp.start_sec + 0.35, sp.end_sec - 0.10))
 
-        rows = split_tokens_into_visual_rows(sp.pinyin_tokens, max_chars_per_row=14)
+        row_limit = 7 if width < height else 14
+        clauses = split_tokens_into_visual_rows(sp.pinyin_tokens, max_chars_per_row=row_limit)
+        rows = [clause[i:i + row_limit] for clause in clauses for i in range(0, len(clause), row_limit)]
         total_rows = len(rows)
-        # Base Y coordinates near bottom of 1080p frame with generous picture-book breathing room
-        base_bottom_hanzi_y = 978 if total_rows == 1 else 995
+        base_bottom_hanzi_y = height - (102 if total_rows == 1 else 85)
         row_vertical_step = 128
         pinyin_offset_y = 54
 
@@ -216,12 +224,12 @@ def generate_dual_layer_ass_subtitles(
                     cell_widths.append(py_px)
 
             total_width = sum(cell_widths)
-            max_row_width = PLAY_RES_X - 160
+            max_row_width = width - 160
             if total_width > max_row_width and total_width > 0:
                 scale = max_row_width / float(total_width)
                 cell_widths = [max(32, int(round(w * scale))) for w in cell_widths]
                 total_width = sum(cell_widths)
-            cursor_x = (PLAY_RES_X - total_width) / 2.0
+            cursor_x = (width - total_width) / 2.0
 
             for tok, w in zip(row_tokens, cell_widths):
                 ch = str(tok.get("char", ""))
@@ -243,8 +251,9 @@ def generate_dual_layer_ass_subtitles(
                     )
 
     full_ass = header + "\n" + "\n".join(events) + "\n"
-    ass_path.parent.mkdir(parents=True, exist_ok=True)
-    ass_path.write_text(full_ass, encoding="utf-8-sig")
+    if ass_path is not None:
+        ass_path.parent.mkdir(parents=True, exist_ok=True)
+        ass_path.write_text(full_ass, encoding="utf-8-sig")
     return full_ass
 
 
@@ -499,15 +508,17 @@ def build_ffmpeg_command(
     crossfade_sec: float,
     bgm_duck_db: float,
     fade_io_sec: float = 0.60,
+    canvas: Tuple[int, int] = CANVAS_SIZES["16:9"],
 ) -> List[str]:
     """
     Builds the deterministic FFmpeg filter_complex command combining:
-    - Scaled 1920x1080 30fps video per shot + trim / gentle slowdown / tpad clone-freeze + 0.35s `xfade`
+    - Scaled 30fps video on the manifest canvas + trim / gentle slowdown / tpad clone-freeze + 0.35s `xfade`
     - Preserved Veo ambient audio crossfaded + `-16dB` baseline attenuation + `sidechaincompress` ducking
     - Concatenated parent/child or TTS narration track
     - Dual-layer tone-marked Pinyin `.ass` subtitle burn-in + `0.6s` global video/audio fade-in & fade-out.
     """
     n = len(shot_plans)
+    width, height = canvas
     inputs: List[str] = []
     for sp in shot_plans:
         inputs.extend(["-i", str(sp.clip_path.resolve())])
@@ -519,8 +530,8 @@ def build_ffmpeg_command(
     # 1. Per-shot visual normalization & duration alignment
     for idx, sp in enumerate(shot_plans):
         v_chain = [
-            f"[{idx}:v]scale={PLAY_RES_X}:{PLAY_RES_Y}:force_original_aspect_ratio=decrease",
-            f"pad={PLAY_RES_X}:{PLAY_RES_Y}:(ow-iw)/2:(oh-ih)/2:color=#F5EFE6",
+            f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=decrease",
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=#F5EFE6",
             "fps=30",
             "format=yuv420p",
             "setsar=1",
@@ -632,7 +643,6 @@ def build_ffmpeg_command(
     )
 
     filter_complex = ";".join(filters)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     return [
         ffmpeg_bin,
@@ -689,14 +699,19 @@ def assemble_poem_project(
     title = str(manifest.get("title") or manifest.get("project_id") or "poem").strip()
     safe_title = "".join("_" if c in r'\/:*?"<>|' else c for c in title)
 
+    width, height = canvas_size(manifest)
     clips_dir = project_dir / "03_clips"
-    audio_sub_dir = project_dir / "04_audio_sub"
+    recordings_dir = project_dir / "04_audio_sub"
+    # Host renders into a private staging directory. Source recordings are
+    # always read from the project, including when work files are elsewhere.
+    audio_sub_dir = Path(os.environ.get("GCB_FLOW_POSTPROD_WORKDIR") or recordings_dir)
     final_dir = project_dir / "05_final"
-    audio_sub_dir.mkdir(parents=True, exist_ok=True)
-    final_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_output = output_path or (final_dir / f"{safe_title}_启蒙版.mp4")
     ass_path = audio_sub_dir / "subtitles.ass"
+    if not dry_run:
+        audio_sub_dir.mkdir(parents=True, exist_ok=True)
+        resolved_output.parent.mkdir(parents=True, exist_ok=True)
 
     ffmpeg_bin = shutil.which("ffmpeg")
     ffprobe_bin = shutil.which("ffprobe")
@@ -705,6 +720,8 @@ def assemble_poem_project(
         raise RuntimeError(
             "FFmpeg executable not found on PATH. Install FFmpeg to render 05_final MP4."
         )
+    if not dry_run and not ffprobe_bin:
+        raise RuntimeError("Install ffprobe alongside FFmpeg to verify audio and video streams.")
 
     shot_plans: List[ShotPlan] = []
     cursor_sec = 0.0
@@ -733,7 +750,7 @@ def assemble_poem_project(
             clip_dur = target_dur
 
         narration_wav = audio_sub_dir / f"{shot_id}_narration.wav"
-        custom_audio = find_custom_shot_recording(audio_sub_dir, shot_id)
+        custom_audio = find_custom_shot_recording(recordings_dir, shot_id)
 
         if dry_run:
             narration_source = "custom" if custom_audio else "dry_run_estimate"
@@ -816,7 +833,7 @@ def assemble_poem_project(
             )
         )
 
-    generate_dual_layer_ass_subtitles(manifest, shot_plans, ass_path)
+    ass_text = generate_dual_layer_ass_subtitles(manifest, shot_plans, None if dry_run else ass_path)
 
     ffmpeg_cmd = build_ffmpeg_command(
         ffmpeg_bin or "ffmpeg",
@@ -825,6 +842,7 @@ def assemble_poem_project(
         resolved_output,
         crossfade_sec=crossfade_sec,
         bgm_duck_db=bgm_duck_db,
+        canvas=(width, height),
     )
 
     if not dry_run:
@@ -845,7 +863,10 @@ def assemble_poem_project(
         "dryRun": dry_run,
         "projectId": manifest.get("project_id"),
         "title": title,
-        "assSubtitlePath": str(ass_path),
+        "width": width,
+        "height": height,
+        "assSubtitlePath": None if dry_run else str(ass_path),
+        "assSubtitleContent": ass_text if dry_run else None,
         "outputPath": str(resolved_output),
         "totalDurationSec": round(cursor_sec, 3),
         "bgmDuckDb": bgm_duck_db,
@@ -894,7 +915,7 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--breath-lead-sec", type=float, default=0.25)
     parser.add_argument("--breath-tail-sec", type=float, default=0.45)
-    parser.add_argument("--dry-run", action="store_true", help="Generate .ass and alignment plan without running FFmpeg")
+    parser.add_argument("--dry-run", action="store_true", help="Preview ASS and alignment as JSON without changing project files")
     parser.add_argument(
         "--allow-silent-tts-fallback",
         action="store_true",

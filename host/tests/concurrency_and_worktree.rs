@@ -723,6 +723,25 @@ async fn isolates_parallel_edits_in_git_worktree_and_applies_patch_with_parent_r
     let diff_val = diff_resp.result.unwrap();
     assert!(diff_val["diff"].as_str().unwrap().contains("+pub fn calc(x: i32) -> i32 { x * 10 }"));
 
+    // A parent edit or a newly created untracked destination must block the entire merge.
+    for conflicting in ["lib.rs", "new_helper.rs"] {
+        let target = ws_dir.path().join(conflicting);
+        std::fs::write(&target, "parent changes").unwrap();
+        let conflict = server.handle_request(RpcRequest {
+            v: 1, id: "wt-conflict".into(), method: "worktree.apply".into(),
+            params: json!({"worktreeWorkspaceId":wt_ws_id}),
+        }).await;
+        assert_eq!(conflict.error.unwrap().code.as_str(), "FILE_CHANGED");
+        assert_eq!(std::fs::read(&target).unwrap(), b"parent changes");
+        if conflicting == "lib.rs" {
+            assert!(!ws_dir.path().join("new_helper.rs").exists());
+            std::fs::write(target, orig_main).unwrap();
+        } else {
+            assert_eq!(std::fs::read(ws_dir.path().join("lib.rs")).unwrap(), orig_main);
+            std::fs::remove_file(target).unwrap();
+        }
+    }
+
     let apply_resp = server
         .handle_request(RpcRequest {
             v: 1,

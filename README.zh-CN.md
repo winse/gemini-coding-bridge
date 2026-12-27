@@ -2,9 +2,9 @@
 
 [English](./README.md) | **简体中文**
 
-把 **Gemini 网页版**（`gemini.google.com`）与 **Google AI Studio**（`aistudio.google.com`）统一变成你的**本地三栏编码工作台**，并作为**零 API 成本的后台算力网关（`gcb-dock`）**接入 **Cursor / Claude Code / Codex / Antigravity**。
+在本地三栏编码工作台使用 **Gemini 网页版** 和 **Google AI Studio**，或通过 `gcb-dock` 接入 **Cursor、Claude Code、Codex、Antigravity**。
 
-直接复用现有网页端订阅与免费实验模型额度，无需额外购买 API Key，即可在完整本机工具链环境下查代码、改文件、跑构建测试、审阅集中 Diff、一键 `/undo` 快照回滚，或把独立开发、补测与异构模型交叉审查并发派给浏览器后台标签页处理。
+官方扩展还包含 **Google Flow**。可以用 Gemini 为古诗词写分镜，再用 Flow 生成画面和视频。使用这些网页功能无需额外 API Key，**实际生成可能消耗 Google AI 订阅中的 Flow 额度**。本机 Rust 助手（`gcb-host`）通过 Chrome Native Messaging 连接扩展。
 
 ![Gemini Coding Bridge 工作台预览](./docs/assets/workbench-preview.png)
 
@@ -17,7 +17,7 @@
 | **模型与平台覆盖** | 绑定单一官方应用 | **Gemini Web（实时联网）+ Google AI Studio（超长上下文）** | 单通道限流或需异构模型交叉验证时，一键 `/compact` 跨入口接力续跑 |
 | **主力 IDE 协同** | 仅限网页前台手动对话 | **`gcb-dock` 本地 MCP 反向算力调度** | 在 Cursor / Claude Code / Codex 中把子任务并发外包给后台浏览器标签页 |
 | **本地执行环境** | 受限沙盒（隔离 `$HOME`，联网命令需逐次审批） | **原生本机进程**（`gcb-host` 完整继承本地开发环境） | 无缝复用本机 `~/.ssh`、私有源凭证、全局工具链缓存与内网服务 |
-| **并发与回滚安全网** | 直接原地改写授权目录 | **`SnapshotStore` 一键 `/undo` + 集中 Diff + Git Worktree 隔离** | 多代理并行改码零写锁冲突，独立 Worktree 验证通过后再审阅合并 |
+| **并发与回滚** | 直接原地改写授权目录 | **`SnapshotStore` 快照 + 集中 Diff + Git Worktree 隔离** | 并行编辑时使用独立工作树，合并前核对变更与冲突 |
 | **高频编码信噪比** | 通用聊天框，长日志易撑爆上下文 | **三栏工作台 + `@路径:行号` 毫秒级检索 + 终端输出语义降噪** | 内置压缩器与 `rtk` 自动折叠冗余构建日志，跨项目共享全局经验库（`~/.gcb/lessons/`） |
 
 ## 开箱即用实战配方（`gcb-dock`）
@@ -25,16 +25,16 @@
 直接抄作业的三个高频工程场景见 [`docs/recipes/`](./docs/recipes/README.md)：
 
 1. **[异构模型交叉盲审（Second Opinion）](./docs/recipes/heterogeneous-code-review.md)**：在 Claude Code / Cursor / Codex 完成重构后，派给后台 Google AI Studio 或 Gemini Web 做独立只读审查。
-2. **[AI Studio 大上下文全仓架构审计](./docs/recipes/full-repo-architecture-audit.md)**：复用免费实验大上下文窗口做全仓库安全与架构梳理，零 API 账单。
-3. **[Git Worktree 零冲突并行补单测](./docs/recipes/worktree-parallel-tests.md)**：前台主分支继续开发，后台隔离 Worktree 自动补写并跑通单测。
+2. 用 **[AI Studio 审阅全仓架构](./docs/recipes/full-repo-architecture-audit.md)**，以只读方式梳理项目结构。
+3. 用 **[Git Worktree 并行补单测](./docs/recipes/worktree-parallel-tests.md)**，前台继续开发，后台在独立工作树中补写并运行单测。
 
 ## 核心能力
 
 - **给主力 IDE / CLI 当后台多模型帮手（`gcb-dock`）**：一条命令接入本地 MCP，即可在 Cursor、Claude Code、Codex、Antigravity 中把代码审查（Second Opinion）、联网调研、补写单测等子任务派给浏览器后台标签页并发执行；支持多账号 Chrome 数据目录隔离、离线按需唤醒与 **Git Worktree 物理隔离**。
 - **跨平台三栏工作台与无缝热切**：在模型网页旁呼出分屏或全屏工作台，同步网页端模型与 Thinking 档位；支持 `/compact` 一键打包当前上下文与改动摘要跨平台续跑，内置对话长屏截图采集与 ImageSplice 联动分享。
 - **`@` 秒选代码片段 + 终端降噪 + 全局经验库**：输入框支持 `@文件路径` 与 `@路径:起始行-结束行` 模糊检索及拖拽/粘贴报错截图与文档；终端输出自动剥离进度条噪音并保留报错堆栈；两振失败自动触发全局经验库（`~/.gcb/lessons/`）沉淀跨项目踩坑记忆。
-- **快照级安全护栏与跨进程锁**：所有本地写入均经过跨进程文件锁与 `SnapshotStore` 检查点保护，右侧「Diff」页签集中审阅变更，随时 `/undo` 原子还原；默认硬拦截 `.env`、私钥与证书等敏感路径。
-- **最小权限编译期裁剪（零多余权限）**：官方 Release 专注发布 **`google` 扩展包（仅含 Gemini Web + Google AI Studio 域名权限）**，未启用平台的适配器代码与域名权限在编译期彻底 Tree-Shaking 移除；源码同时保留 `chatgpt` / `all` 模式供本地开发按需运行。
+- **快照与文件锁**。可在右侧「Diff」页签审阅变更，用 `/undo` 恢复快照覆盖的文件。默认拦截 `.env`、私钥与证书等敏感路径。
+- **按构建选择平台**。官方 Release 仅发布包含 Gemini、AI Studio 与 Flow 的 `google` 扩展包。`chatgpt` 和 `all` 供本地开发与 CI 验证。
 - **本地 MCP Hub 与离线极速工具**：支持接入本机 `stdio` 与内网 `HTTP` MCP 服务（密钥仅留本地）；`gcb-host mcp-stdio` 内置本地索引检索、文件编辑与经验库工具在离线态下直接由 Rust 原生执行，绝不无故弹窗拉起浏览器。
 
 ## 快速上手
@@ -43,12 +43,12 @@
 
 ### 第 1 步：安装 Chrome 扩展（全平台通用）
 
-1. 前往 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载并解压 `gemini-coding-bridge-extension-v*-google-chrome.zip`（支持 Gemini Web + Google AI Studio，最小权限）。
+1. 前往 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载并解压 `gemini-coding-bridge-extension-v*-google-chrome.zip`（支持 Gemini 网页版、Google AI Studio 和 Flow）。
 2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
 
 ### 第 2 步：安装并自动绑定本地助手（按系统任选一种方式）
 
-安装程序会自动校验 `SHA256SUMS.txt`、部署 Rust Native Host，并自动绑定官方扩展 ID。
+扩展和本地助手应使用同一版本。以下脚本默认下载最新发布版，依据 `SHA256SUMS.txt` 校验助手压缩包并注册内置扩展 ID。手动下载时，请对照对应版本的校验文件核对摘要。
 
 - **Windows（二选一）**：
   - **图形向导（推荐）**：下载并运行 `GeminiCodingBridge-Host-Setup-v*.exe`（免管理员权限，扩展 ID 留空直接下一步即可）。
@@ -64,7 +64,7 @@
 
 ### 第 3 步：开始使用与接入本地 IDE
 
-1. **直接使用网页工作台**：打开 **Gemini 网页版** 或 **Google AI Studio**，确认扩展显示 **本地已连接**，添加要操作的本地项目目录即可使用。
+1. 登录 **Gemini 网页版** 或 **Google AI Studio**，在扩展设置中确认本地助手已连接，只授权要分享的项目目录。系统不支持目录选择器时，可运行 `gcb-setup authorize-dir "/项目绝对路径"`，然后重新连接。
 2. **接入外部 IDE / CLI（`gcb-dock`，可选但推荐）**：一条命令自动探测本机已安装的 Cursor / Claude Code / Codex / Antigravity 并无损写入 MCP 配置与防套娃技能说明：
    ```bash
    # 自动探测本机已安装的宿主（也可显式指定：antigravity | cursor | codex | claude | all）
@@ -75,14 +75,43 @@
 ### 可选进阶配置
 
 - **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 独立小号配置目录与防休眠启动脚本（详见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)）。
-- **环境自检与修复**：遇到连接异常时运行 `gcb-host doctor --fix --connect-agents` 一键自愈修复。
+- 运行 `gcb-host doctor` 检查注册状态。需要修复时加 `--fix`，需要更新 IDE 配置时再加 `--connect-agents`。
+- 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
+
+## 权限、订阅额度与边界
+
+扩展使用各网页当前登录的账号。生成或重试消耗多少额度、余额多少，以 Flow 显示为准。提交超时先到 Flow 项目中核对记录，再决定是否重试。停止本地任务无法撤回已提交的请求或退还额度。
+
+官方 `google` 扩展在清单中声明以下 `permissions` 与 `host_permissions`。
+
+| 权限 | 用途 |
+| :--- | :--- |
+| `nativeMessaging` | 通过有界 RPC 帧与本机 `gcb-host` 进程通信。 |
+| `storage` | 在浏览器配置中保存扩展偏好和界面状态。 |
+| `sidePanel` | 在 Chrome 侧边栏提供编码工作台。 |
+| `downloads` | 识别 Flow 媒体下载、建议文件名并跟踪下载进度。 |
+| `debugger` | 这是权限范围较广的 Chrome 调试接口。扩展在提交 Flow 提示词需要键鼠输入时使用它，先校验目标标签页，再逐个执行操作，结束后请求断开调试器。 |
+| Gemini 与 AI Studio 来源权限 | 在 `https://gemini.google.com/*`、`https://aistudio.google.com/*` 运行编码适配器。 |
+| Flow 来源权限 | 在 `https://flow.google.com/*`、`https://labs.google/fx/*` 运行媒体适配器。 |
+| 本机回环来源权限 | 扩展通过 `http://127.0.0.1/*` 上的临时地址与本地助手传输参考素材和生成结果。选定的参考素材可以上传至 Flow。 |
+
+清单没有申请 `<all_urls>`。隐藏 Flow 控件不会改变安装时的权限。如需去掉 Flow、Labs、本机回环、`downloads` 和 `debugger` 权限，可在本地构建 `google` 时设置 `GCB_ENABLE_FLOW=0`，再重新加载已解压扩展。
+
+### 额度与并发护栏
+
+`gcb-dock` 默认每个平台同时派发 1 个任务，间隔 1.5 秒并叠加最多 1.5 秒随机延迟，过去一小时达到 30 次时发出提醒。可用 `GCB_DOCK_MAX_CONCURRENT_PER_PLATFORM` 将并发上限设为 1 至 8。这个设置只影响 Dock，工作台的子代理并发单独设置。调高任一上限都不能增加平台额度或消除合并冲突。
+
+### 撤销访问
+
+- 先保存要保留的工作树改动，再到扩展设置选择「移除授权」。当前连接的助手会撤销该工作区授权，尝试停止对应会话的作业并清理关联的临时工作树。请另外检查父目录等其他授权。
+- 在 `chrome://extensions/` 移除扩展可停用浏览器集成。运行 `gcb-host unregister` 可移除 Native Messaging 注册。各 IDE 里的 `gcb-dock` 需要分别从 MCP 配置中移除。撤销授权无法收回已发送到网站的内容。
 
 ## 常用指令
 
 | 指令 | 作用 |
 | :--- | :--- |
 | `@文件路径` / `@路径:行1-行2` | 在工作台输入框模糊搜索并注入本地文件或指定行号片段（`Tab` 展开目录） |
-| `/undo` | 基于本地快照原子回滚最近一次文件修改（行首输入 `/` 可查看全部快捷指令） |
+| `/undo` | 恢复最近可用快照覆盖的文件。先核对后续编辑。命令产生的其他副作用、上传和 Flow 额度不在恢复范围内。 |
 | `/review` | 切到右侧「Diff」页签集中审阅所有未提交代码改动 |
 | `/mcp` | 切到右侧「MCP」页签，添加或管理本地 `stdio` / 内网 `HTTP` MCP 服务 |
 | `/compact` | 生成当前任务进度与变更摘要，方便开新会话或切到另一网页模型平台接力 |
@@ -90,10 +119,9 @@
 ## 安全与隐私
 
 - **纯本机通信**：Chrome 扩展与本地 `gcb-host` 通过浏览器官方 `Native Messaging`（`768 KiB` 有界帧）通信；供外部 IDE 接入的本地 `/mcp` 接口固定仅监听 `127.0.0.1` 并强制校验随机 Bearer Token，不开公网端口、无第三方中转。
-- **最小权限与编译期隔离**：扩展仅申请 `nativeMessaging`、`storage`、`sidePanel` 以及当前编译模式对应平台的精确 `host_permissions`（无 `<all_urls>`、无动态远程代码加载、无多余域名权限）。
 - **目录锁死与敏感拦截**：仅能访问手动授权的项目目录（支持父目录自动收窄至子项目作用域），本地状态文件启用宿主账户专属 ACL/权限保护，默认拦截 `.env`、私钥与证书文件；提供 **Ask（只读）/ Edit（默认）/ Agent** 三档运行模式（支持会话级记忆）。
-- **数据流向透明**：文件读写、命令执行与本地 MCP 环境变量密钥均留在你的电脑上；仅工具读取的代码片段与降噪后的命令输出摘要会发送到你当前登录的目标网页模型。
-- **风控护栏与 DOM 抗改版自救**：`gcb-dock` 默认启用每平台 `1` 并发、随机抖动冷却与每小时 `30` 次派发软告警；遇到人机验证（Captcha）、登录过期或站点限流时自动置为 `paused_needs_human` 并在工作台弹出人工接管恢复横幅；若上游网页 DOM 改版，可通过 `~/.gcb/selector-overrides.json` 在 30 秒内热覆写选择器应急自救。
+- 发送至网页的内容可能包含提示词、代码片段、差异、工具输出与附件，请核对分享范围。本地命令以当前操作系统用户的权限运行。
+- 工作台显示 `paused_needs_human` 时，先检查网站是否要求人机验证、重新登录或提示限流，再决定何时恢复。网页改版后可通过 `~/.gcb/selector-overrides.json` 调整选择器。
 - **账号使用建议**：高频使用 `gcb-dock` 后台派发时，建议运行 `gcb-setup init-profile` 初始化独立 Chrome 隔离目录（`~/.gcb/chrome-profile`）并绑定小号使用。
 
 ## 从源码构建
@@ -109,20 +137,20 @@ cd host && cargo build --release --bin gcb-host --bin gcb-setup
 ```bash
 cd extension && npm ci
 
-# 官方默认 / Release 模式：Gemini Web + Google AI Studio（输出到 .output/chrome-mv3）
+# 官方默认模式包含 Gemini Web、Google AI Studio 和 Flow（输出到 .output/chrome-mv3）
 npm run build            # 或 npm run build:google / npm run zip:google
 
 # 本地开发模式：
-npm run dev:all          # 或 npm run build:all（Gemini + AI Studio + ChatGPT）
+npm run dev:all          # 或 npm run build:all（Google 包加 ChatGPT）
 npm run dev:chatgpt      # 或 npm run build:chatgpt（仅 ChatGPT Web）
 npm run build:flavors    # CI / 本地验证全部三种编译模式的隔离与构建
 ```
 
 | 打包模式 | 用途定位 | 包含平台 | `host_permissions` | 内置固定扩展 ID |
 | :--- | :--- | :--- | :--- | :--- |
-| `google`（默认） | **官方 Release 发布包** | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | `ffhibmpikdoknekccejhjabgkmjmaplm` |
+| `google`（默认） | **官方 Release 发布包** | Gemini Web + Google AI Studio + Flow | 上方权限表中的全部 5 个来源模式 | `ffhibmpikdoknekccejhjabgkmjmaplm` |
 | `chatgpt` | 仅本地开发运行 | ChatGPT Web | `chatgpt.com/*` | `ajjkajddpkkbfknjndjgilnjgdgodlia` |
-| `all` | 仅本地开发运行 | Gemini + AI Studio + ChatGPT | 全部 3 个站点 | `iggckbceopfedelaaghgppeejbdfdolc` |
+| `all` | 仅本地开发运行 | Google 包加 ChatGPT | Google 包 5 个来源模式与 `https://chatgpt.com/*` | `iggckbceopfedelaaghgppeejbdfdolc` |
 
 在 `chrome://extensions/` 加载对应 `chrome-mv3` 目录，并运行 `gcb-host register`（零参数自动绑定官方及本地开发内置固定 ID）即可使用。
 

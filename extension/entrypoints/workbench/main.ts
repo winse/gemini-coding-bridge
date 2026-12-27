@@ -726,14 +726,28 @@ function bootstrapWorkbench(): void {
       return r.handoff;
     },
     async restoreLatestCheckpoint() {
-      const r = await sendScopedAction<{
+      type UndoReply = {
         ok: boolean;
-        restoredFiles: string[];
+        restoredFiles?: string[];
+        confirmation?: { checkpointId: string; files: string[] };
         state?: BridgeDashboardState;
-      }>({
+      };
+      let r = await sendScopedAction<UndoReply>({
         channel: 'gcb:ui-action',
         action: 'restoreLatestCheckpoint',
       });
+      if (r.confirmation) {
+        const { checkpointId, files } = r.confirmation;
+        if (!window.confirm('旧快照无法核对后续手动修改。确认恢复以下文件并覆盖当前内容？\n' + files.join('\n'))) {
+          throw new Error('已取消恢复，文件保持不变');
+        }
+        r = await sendScopedAction<UndoReply>({
+          channel: 'gcb:ui-action',
+          action: 'restoreLatestCheckpoint',
+          confirmedCheckpointId: checkpointId,
+        });
+      }
+      if (!r.restoredFiles) throw new Error('未收到完整的恢复结果，请核对文件');
       if (r.state) applyState(r.state);
       return r.restoredFiles;
     },

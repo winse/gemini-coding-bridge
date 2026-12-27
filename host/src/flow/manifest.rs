@@ -331,12 +331,26 @@ pub enum ShotStageStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct FlowShotAttempt {
+    pub request_id: String,
+    pub batch_id: String,
+    pub stage: String,
+    pub model: String,
+    pub output_count: u8,
+    pub reserved_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct FlowShotJobRecord {
     pub shot_id: String,
     pub image_status: ShotStageStatus,
     pub video_status: ShotStageStatus,
     pub image_attempts: u32,
     pub video_attempts: u32,
+    /// Local request reservations. These do not assert that Flow billed credits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<FlowShotAttempt>,
     #[serde(default)]
     pub candidate_rel_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +369,27 @@ pub struct FlowShotJobRecord {
     pub updated_at_ms: u64,
 }
 
+/// Only a real run can create a resumable scope. Freeze the resolved list even
+/// for "all", so edits to manifest.json can never silently expand a batch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowBatchScope {
+    pub batch_id: String,
+    pub stage: String,
+    pub shot_ids: Vec<String>,
+    pub revision: String,
+}
+
+impl FlowBatchScope {
+    pub fn revision(project_dir: &Path, manifest: &FlowManifest) -> HostResult<String> {
+        let root = fs::canonicalize(project_dir)
+            .map_err(|e| HostError::invalid_path(format!("Cannot resolve Flow project: {e}")))?;
+        let bytes = serde_json::to_vec(&(root, manifest))
+            .map_err(|e| HostError::invalid_protocol(format!("Cannot serialize Flow scope: {e}")))?;
+        Ok(crate::filesystem::compute_sha256_prefixed(&bytes))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowJobsLedger {
@@ -365,6 +400,8 @@ pub struct FlowJobsLedger {
     pub queue_state: FlowQueueState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_scope: Option<FlowBatchScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_shot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,6 +429,7 @@ impl FlowJobsLedger {
                 video_status: ShotStageStatus::AwaitingApproval,
                 image_attempts: 0,
                 video_attempts: 0,
+                attempts: Vec::new(),
                 candidate_rel_paths: Vec::new(),
                 approved_frame_rel_path: None,
                 clip_rel_path: None,
@@ -410,6 +448,7 @@ impl FlowJobsLedger {
             project_dir_name: project_dir_name.to_string(),
             queue_state: FlowQueueState::Idle,
             active_stage: None,
+            batch_scope: None,
             current_shot_id: None,
             pause_reason: None,
             pause_detail: None,
@@ -590,6 +629,17 @@ pub fn load_or_init_jobs_ledger(
     project_dir: &Path,
     manifest: &FlowManifest,
 ) -> HostResult<FlowJobsLedger> {
+    let ledger = read_jobs_ledger(project_dir, manifest)?;
+    write_json_atomic(&project_dir.join("jobs.json"), &ledger)?;
+    Ok(ledger)
+}
+
+/// Return a reconciled view without publishing it. Status, previews and the
+/// watcher must never overwrite a live batch's submission records.
+pub fn read_jobs_ledger(
+    project_dir: &Path,
+    manifest: &FlowManifest,
+) -> HostResult<FlowJobsLedger> {
     let project_dir_name = project_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -622,6 +672,7 @@ pub fn load_or_init_jobs_ledger(
                 video_status: ShotStageStatus::AwaitingApproval,
                 image_attempts: 0,
                 video_attempts: 0,
+                attempts: Vec::new(),
                 candidate_rel_paths: Vec::new(),
                 approved_frame_rel_path: None,
                 clip_rel_path: None,
@@ -635,7 +686,6 @@ pub fn load_or_init_jobs_ledger(
     }
 
     reconcile_ledger_with_disk(project_dir, manifest, &mut ledger);
-    write_json_atomic(&jobs_path, &ledger)?;
     Ok(ledger)
 }
 
@@ -704,12 +754,14 @@ pub fn reconcile_ledger_with_disk(
     for rec in &mut ledger.shots {
         // 1. Reconcile Stage 1 candidates (`01_candidates/{shot_id}_v*.png`)
         let disk_candidates = find_candidate_frames(&candidates_dir, &rec.shot_id);
-        if disk_candidates != rec.candidate_rel_paths {
+        let replacing_images = rec.image_status == ShotStageStatus::Submitted
+            && rec.candidate_rel_paths.len() >= expected_candidates;
+        if !replacing_images && disk_candidates != rec.candidate_rel_paths {
             rec.candidate_rel_paths = disk_candidates;
             rec.updated_at_ms = ts;
             changed = true;
         }
-        if rec.candidate_rel_paths.len() >= expected_candidates
+        if !replacing_images && rec.candidate_rel_paths.len() >= expected_candidates
             && rec.image_status != ShotStageStatus::Succeeded
         {
             rec.image_status = ShotStageStatus::Succeeded;
@@ -748,7 +800,11 @@ pub fn reconcile_ledger_with_disk(
         // 3. Reconcile Stage 2 rendered video clip (`03_clips/{shot_id}.mp4`)
         let clip_filename = format!("{}.mp4", rec.shot_id);
         let clip_abs = clips_dir.join(&clip_filename);
-        if is_non_empty_file(&clip_abs) {
+        // A forced replacement can time out while the old good clip is still
+        // on disk. Only this attempt's saved event may promote that replacement.
+        let replacing_clip = rec.video_status == ShotStageStatus::Submitted
+            && rec.clip_rel_path.is_some();
+        if !replacing_clip && is_non_empty_file(&clip_abs) {
             let rel = Some(format!("{SUBDIR_CLIPS}/{clip_filename}"));
             if rec.clip_rel_path != rel || rec.video_status != ShotStageStatus::Succeeded {
                 rec.clip_rel_path = rel;

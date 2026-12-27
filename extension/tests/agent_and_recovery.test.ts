@@ -1,5 +1,5 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isTrustedGeminiTabSender } from '../entrypoints/background';
 import {
   AdapterEvent,
@@ -9,6 +9,7 @@ import {
   SendReceipt,
 } from '../src/adapter/common/types';
 import { AgentRuntime } from '../src/agent/loop';
+import { NativeRpcError } from '../src/native/transport';
 import {
   HostHelloInfo,
   OperationStatusInfo,
@@ -233,7 +234,7 @@ class MockHostToolClient implements ToolClient {
       const argv = (params.args.args as string[] | undefined) ?? [];
       if (argv.includes('--fail-first')) {
         this.lastTestStatus = 'failed';
-        return { exitCode: 1, running: false, stdout: 'Tests run: 1, Failures: 1', stderr: '' };
+        return { testStatus: this.lastTestStatus, exitCode: 1, running: false, stdout: 'Tests run: 1, Failures: 1', stderr: '' };
       }
       if (argv.includes('--long-running')) {
         this.pollCounter = 0;
@@ -265,6 +266,7 @@ class MockHostToolClient implements ToolClient {
     }
     this.lastTestStatus = 'passed';
     return {
+      testStatus: this.lastTestStatus,
       jobId: 'job-long-90s',
       running: false,
       status: 'exited',
@@ -310,6 +312,106 @@ class MockHostToolClient implements ToolClient {
 }
 
 describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Security', () => {
+  it.each(['read', 'write', 'structured error'])('keeps MCP %s errors failed through live execution and restart', async (kind) => {
+    const host = new MockHostToolClient();
+    const adapter = new MockPlatformAdapter();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store, { aiPollIntervalMs: 0 });
+    const name = 'local_mcp__project__lookup';
+    const details = { isError: true, text: 'Server declined lookup', durationMs: 5 };
+    const error = { code: 'MCP_TOOL_ERROR' as const, message: details.text, retryable: false, details };
+    const calls = vi.spyOn(host, 'callTool').mockImplementation(async () => {
+      if (kind === 'structured error') throw new NativeRpcError(error);
+      return details;
+    });
+    const preview = host.previewTool.bind(host);
+    host.previewTool = async (args) => ({ ...await preview(args), requiresApproval: false });
+    runtime.getMcpCatalog().updateSnapshot({
+      servers: [], projectMcpTrusted: true,
+      tools: [{
+        qualifiedName: name, serverId: 'project', rawName: 'lookup', description: 'Lookup',
+        enabled: true, readOnlyHint: kind === 'read', effectiveReadOnly: kind === 'read',
+        destructiveHint: false, inputSchema: { type: 'object', properties: {} },
+      }],
+    });
+    const cp = await runtime.startTask({
+      tabId: 10, workspaceId: 'ws-java', userTask: 'lookup', mode: 'agent', autoSend: true,
+    });
+    adapter.emitAssistantGcbReply({
+      v: 1, type: 'calls', session: cp.sessionId, request: 'r1', round: 1,
+      calls: [{ id: 'c1', name, args: {} }],
+    });
+    await vi.waitFor(() => expect(runtime.getCheckpoint()?.round).toBe(2));
+    const saved = structuredClone(runtime.getCheckpoint()!);
+    const op = saved.operations.at(-1)!;
+    expect(op.status).toBe('FAILED');
+    expect(op.result?.error?.code).toBe('MCP_TOOL_ERROR');
+    expect(adapter.sentMessages[1]).toContain('"ok":false');
+    expect(adapter.sentMessages[1]).toContain('Server declined lookup');
+    const cards = (saved.messages ?? []).flatMap((m) => m.parts.flatMap((p) =>
+      p.kind === 'tool_card' ? [p.item] : p.kind === 'tool_chain' ? p.items : []));
+    expect(cards).toContainEqual(expect.objectContaining({ toolName: name, status: 'error' }));
+    runtime.dispose();
+
+    op.status = 'IN_FLIGHT';
+    delete op.result;
+    host.statusMap.set(op.operationId, {
+      operationId: op.operationId, found: true,
+      ...(kind === 'structured error'
+        ? { state: 'FAILED' as const, error }
+        : { state: 'SUCCEEDED' as const, cachedResult: details }),
+    });
+    await store.saveCheckpoint(saved);
+    const restarted = new AgentRuntime(adapter, host, store, { aiPollIntervalMs: 0 });
+    const recovered = await restarted.recover();
+    expect(recovered?.operations.at(-1)).toMatchObject({
+      status: 'FAILED',
+      result: { ok: false, error: { code: 'MCP_TOOL_ERROR', message: expect.stringContaining(details.text) } },
+    });
+    if (kind === 'structured error') expect(recovered?.operations.at(-1)?.result?.error?.details).toEqual(details);
+    expect(calls).toHaveBeenCalledTimes(1);
+    restarted.dispose();
+  });
+
+  it('uses only Host verification evidence, never a test substring in a command path', async () => {
+    const host = new MockHostToolClient();
+    const adapter = new MockPlatformAdapter();
+    const store = new IndexedDbCheckpointStore();
+    await store.clearAll();
+    const runtime = new AgentRuntime(adapter, host, store, { aiPollIntervalMs: 0 });
+    const cp = await runtime.startTask({
+      tabId: 10, workspaceId: 'ws-java', userTask: 'inspect history', mode: 'agent', autoSend: true,
+    });
+    const preview = host.previewTool.bind(host);
+    host.previewTool = async (args) => ({ ...await preview(args), requiresApproval: false });
+    const call = vi.spyOn(host, 'callTool')
+      .mockResolvedValueOnce({ exitCode: 0, running: false })
+      .mockResolvedValueOnce({ exitCode: 0, running: false, testStatus: 'passed' })
+      .mockResolvedValueOnce({ exitCode: 0, running: false, testStatus: 'pending_retest' })
+      .mockResolvedValueOnce({ exitCode: 0, running: false, testStatus: 'failed' })
+      .mockRejectedValueOnce(new NativeRpcError({
+        code: 'UNKNOWN_OUTCOME', message: 'rollback blocked', retryable: false,
+        details: { testStatus: 'pending_retest' },
+      }));
+    const statuses = ['not_run', 'passed', 'pending_retest', 'failed', 'pending_retest'];
+    for (let round = 1; round <= statuses.length; round++) {
+      adapter.emitAssistantGcbReply({
+        v: 1, type: 'calls', session: cp.sessionId, request: 'r' + round, round,
+        calls: round === 5
+          ? [{ id: 'c1', name: 'edit_files', args: { edits: [{ path: 'src/Calc.java', oldText: 'a', newText: 'b' }] } }]
+          : [{ id: 'c1', name: 'run_command', args: round === 1
+            ? { program: 'git', args: ['log', '--', 'tests'] }
+            : { program: 'verify', args: [String(round)] } }],
+      });
+      if (round < 5) await vi.waitFor(() => expect(runtime.getCheckpoint()?.round).toBe(round + 1));
+      else await vi.waitFor(() => expect(runtime.getCheckpoint()?.operations.at(-1)?.result?.error?.code).toBe('UNKNOWN_OUTCOME'));
+      expect(runtime.getCheckpoint()?.testStatus).toBe(statuses[round - 1]);
+    }
+    expect(call).toHaveBeenCalledTimes(statuses.length);
+    runtime.dispose();
+  });
+
   it('completes a full 10-round closed loop without duplicate side effects and uses Host truth on done', async () => {
     const adapter = new MockPlatformAdapter();
     const host = new MockHostToolClient();
@@ -577,11 +679,7 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
       autoSend: true,
     });
 
-    // Wait until adapter.send is actively awaiting releaseSend
-    for (let i = 0; i < 20 && !releaseSend; i += 1) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
-    expect(releaseSend).not.toBeNull();
+    await vi.waitFor(() => expect(releaseSend).not.toBeNull());
     expect(runtime.getCheckpoint()?.state).toBe('SEND_RESULT');
     expect(runtime.getCheckpoint()?.sendingOutbound).toBe(true);
     expect(runtime.getCheckpoint()?.currentActivity).toContain('正在自动发送');
@@ -609,7 +707,7 @@ describe('AgentRuntime 10-Round Loop, Session Isolation, Recovery & Sender Secur
       round: 1,
       calls: [{ id: 'c1', tool: 'list_files', args: { path: '.' } }],
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.waitFor(() => expect(runtime.getCheckpoint()?.state).toBe('PAUSED'));
     expect(sendResultSnapshots.length).toBeGreaterThan(prevSendResultCount);
     expect(sendResultSnapshots[sendResultSnapshots.length - 1]?.sendingOutbound).toBe(true);
     expect(runtime.getCheckpoint()?.state).toBe('PAUSED');

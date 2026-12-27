@@ -3,7 +3,7 @@ import { BackgroundJobRecord } from '../storage/indexeddb';
 
 export interface JobReactorCallbacks {
   onUpdate(jobs: BackgroundJobRecord[]): void;
-  onJobCompleted(job: BackgroundJobRecord, formattedNotification: string): void;
+  onJobCompleted(job: BackgroundJobRecord, formattedNotification: string, testStatus?: unknown): void;
 }
 
 export class BackgroundJobReactor {
@@ -376,7 +376,7 @@ export class BackgroundJobReactor {
               `</background_job_completed>`,
             ].join('\n');
 
-            this.callbacks.onJobCompleted(structuredClone(rec), notification);
+            this.callbacks.onJobCompleted(structuredClone(rec), notification, polled.testStatus);
             this.wakeCompletionWaiters();
             return;
           }

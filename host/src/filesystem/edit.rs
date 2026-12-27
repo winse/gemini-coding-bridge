@@ -4,9 +4,8 @@ use crate::filesystem::safe_path::{resolve_workspace_path, verify_opened_regular
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
-use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone)]
 pub struct PreparedFileEdit {
@@ -38,7 +37,7 @@ struct LoadedTextFile {
     normalized_lf: String,
 }
 
-fn load_existing_utf8_file(canonical_root: &Path, abs_path: &Path, rel: &str) -> HostResult<LoadedTextFile> {
+fn read_verified_bytes(canonical_root: &Path, abs_path: &Path, rel: &str) -> HostResult<Vec<u8>> {
     let file = fs::File::open(abs_path).map_err(|e| {
         HostError::invalid_path(format!("Target file '{rel}' does not exist or cannot be opened: {e}"))
     })?;
@@ -48,7 +47,11 @@ fn load_existing_utf8_file(canonical_root: &Path, abs_path: &Path, rel: &str) ->
     reader
         .read_to_end(&mut raw_bytes)
         .map_err(|e| HostError::invalid_path(format!("Failed reading '{rel}': {e}")))?;
+    Ok(raw_bytes)
+}
 
+fn load_existing_utf8_file(canonical_root: &Path, abs_path: &Path, rel: &str) -> HostResult<LoadedTextFile> {
+    let raw_bytes = read_verified_bytes(canonical_root, abs_path, rel)?;
     if raw_bytes.contains(&0) {
         return Err(HostError::invalid_args(format!(
             "Binary file '{rel}' cannot be edited as UTF-8 text"
@@ -573,6 +576,14 @@ pub fn prepare_edit_files(
 
         let working = working_files.get_mut(&rel_key).unwrap();
         if let Some(dest_rel) = rename_to_rel {
+            if working.rename_to.as_ref().is_some_and(|prev| prev != &dest_rel) {
+                return Err(HostError::patch_conflict(format!(
+                    "Conflicting rename destinations for '{rel_key}'"
+                )));
+            }
+            if dest_rel != rel_key {
+                before_hashes.insert(dest_rel.clone(), None);
+            }
             working.rename_to = Some(dest_rel.clone());
             if is_rename_only {
                 working.applied_strategy = "rename".to_string();
@@ -672,6 +683,7 @@ pub fn prepare_edit_files(
         });
     }
 
+    transaction::validate_layout(&prepared)?;
     let summary = format!("修改 {} 个文件", prepared.len());
     Ok((
         prepared,
@@ -783,203 +795,7 @@ pub fn prepare_write_file(
     Ok((edit, outcome))
 }
 
-fn atomic_write_and_verify(
-    canonical_root: &Path,
-    rel_path: &str,
-    expected_existing_hash: Option<&str>,
-    final_bytes: &[u8],
-) -> HostResult<String> {
-    let resolved = resolve_workspace_path(canonical_root, rel_path, false, true, true)?;
-    if let Some(exp_hash) = expected_existing_hash {
-        let current = load_existing_utf8_file(canonical_root, &resolved.absolute, &resolved.relative)?;
-        if current.hash != exp_hash {
-            return Err(HostError::file_changed(format!(
-                "Concurrent modification detected on '{}' before write commit",
-                resolved.relative
-            )));
-        }
-    } else if resolved.absolute.exists() {
-        return Err(HostError::file_changed(format!(
-            "File '{}' was created concurrently before write_file commit",
-            resolved.relative
-        )));
-    }
-
-    let parent = resolved
-        .absolute
-        .parent()
-        .ok_or_else(|| HostError::invalid_path("Invalid file parent directory"))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| HostError::permission_denied(format!("Failed creating directory: {e}")))?;
-
-    let existing_perms = fs::metadata(&resolved.absolute).ok().map(|m| m.permissions());
-
-    let mut temp = NamedTempFile::new_in(parent)
-        .map_err(|e| HostError::permission_denied(format!("Failed creating temp file: {e}")))?;
-    temp.write_all(final_bytes)
-        .map_err(|e| HostError::permission_denied(format!("Failed writing temp file: {e}")))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|e| HostError::permission_denied(format!("Failed syncing temp file: {e}")))?;
-
-    if let Some(perms) = existing_perms {
-        if !perms.readonly() {
-            let _ = temp.as_file().set_permissions(perms);
-        }
-    }
-
-    crate::filesystem::persist_temp_file_atomic(temp, &resolved.absolute).map_err(|e| {
-        HostError::permission_denied(format!(
-            "Atomic file replacement failed for '{}': {}",
-            resolved.relative, e.error
-        ))
-    })?;
-
-    let read_back = fs::read(&resolved.absolute).map_err(|e| {
-        HostError::unknown_outcome(format!(
-            "Write persisted but read-back verification failed for '{}': {e}",
-            resolved.relative
-        ))
-    })?;
-    let expected_new_hash = compute_sha256_prefixed(final_bytes);
-    let actual_new_hash = compute_sha256_prefixed(&read_back);
-    if actual_new_hash != expected_new_hash {
-        return Err(HostError::unknown_outcome(format!(
-            "Read-back SHA-256 mismatch on '{}'",
-            resolved.relative
-        )));
-    }
-
-    Ok(actual_new_hash)
-}
-
-/// V6 P1.2: Atomically roll back committed edits in memory when inline `verify` fails with `rollbackOnFail: true`.
-pub fn rollback_prepared_edits(canonical_root: &Path, edits: &[PreparedFileEdit]) -> HostResult<Vec<Value>> {
-    let mut restored = Vec::new();
-    for item in edits.iter().rev() {
-        if let Some(ref dest_rel) = item.rename_to {
-            if dest_rel != &item.relative_path {
-                if let Ok(dest_resolved) = resolve_workspace_path(canonical_root, dest_rel, false, true, true) {
-                    let _ = fs::remove_file(&dest_resolved.absolute);
-                }
-            }
-        }
-        let src_resolved = resolve_workspace_path(canonical_root, &item.relative_path, false, true, true)?;
-        if let Some(ref orig_bytes) = item.before_bytes {
-            let parent = src_resolved
-                .absolute
-                .parent()
-                .ok_or_else(|| HostError::invalid_path("Invalid parent dir during rollback"))?;
-            let _ = fs::create_dir_all(parent);
-            let mut temp = NamedTempFile::new_in(parent)
-                .map_err(|e| HostError::permission_denied(format!("Rollback temp failed: {e}")))?;
-            temp.write_all(orig_bytes)
-                .map_err(|e| HostError::permission_denied(format!("Rollback write failed: {e}")))?;
-            let _ = temp.as_file().sync_all();
-            crate::filesystem::persist_temp_file_atomic(temp, &src_resolved.absolute)
-                .map_err(|e| HostError::permission_denied(format!("Rollback persist failed: {}", e.error)))?;
-            let hash = compute_sha256_prefixed(orig_bytes);
-            restored.push(json!({
-                "path": item.relative_path,
-                "restored": true,
-                "currentHash": hash
-            }));
-        } else {
-            // Newly created file: remove it
-            let _ = fs::remove_file(&src_resolved.absolute);
-            restored.push(json!({
-                "path": item.relative_path,
-                "removed": true
-            }));
-        }
-    }
-    Ok(restored)
-}
-
-pub fn commit_prepared_edits(
-    canonical_root: &Path,
-    edits: &[PreparedFileEdit],
-) -> Result<(Value, HashMap<String, String>), (HostError, Value)> {
-    let mut completed = Vec::new();
-    let mut after_hashes = HashMap::new();
-
-    for (idx, item) in edits.iter().enumerate() {
-        let exp_opt = if item.expected_hash.is_empty() {
-            None
-        } else {
-            Some(item.expected_hash.as_str())
-        };
-        let _ = &item.diff_preview;
-
-        let write_result = if let Some(ref dest_rel) = item.rename_to {
-            if dest_rel != &item.relative_path {
-                // Verify source hash before writing destination, then remove source
-                let src_res = resolve_workspace_path(canonical_root, &item.relative_path, false, true, true);
-                match src_res.and_then(|sr| {
-                    if let Some(exp_h) = exp_opt {
-                        let cur = load_existing_utf8_file(canonical_root, &sr.absolute, &sr.relative)?;
-                        if cur.hash != exp_h {
-                            return Err(HostError::file_changed(format!(
-                                "Concurrent modification detected on '{}' before rename",
-                                sr.relative
-                            )));
-                        }
-                    }
-                    let new_hash = atomic_write_and_verify(canonical_root, dest_rel, None, &item.final_bytes)?;
-                    fs::remove_file(&sr.absolute).map_err(|e| {
-                        HostError::permission_denied(format!(
-                            "Renamed to '{dest_rel}' but failed removing old '{}': {e}",
-                            sr.relative
-                        ))
-                    })?;
-                    Ok((dest_rel.clone(), new_hash, Some(item.relative_path.clone())))
-                }) {
-                    Ok(v) => Ok(v),
-                    Err(e) => Err(e),
-                }
-            } else {
-                atomic_write_and_verify(canonical_root, &item.relative_path, exp_opt, &item.final_bytes)
-                    .map(|h| (item.relative_path.clone(), h, None))
-            }
-        } else {
-            atomic_write_and_verify(canonical_root, &item.relative_path, exp_opt, &item.final_bytes)
-                .map(|h| (item.relative_path.clone(), h, None))
-        };
-
-        match write_result {
-            Ok((final_path, new_hash, renamed_from)) => {
-                after_hashes.insert(final_path.clone(), new_hash.clone());
-                let mut entry = json!({
-                    "path": final_path,
-                    "status": "applied",
-                    "newHash": new_hash,
-                    "appliedStrategy": item.applied_strategy,
-                    "addedLines": item.added_lines,
-                    "removedLines": item.removed_lines
-                });
-                if let Some(old_p) = renamed_from {
-                    entry["renamedFrom"] = json!(old_p);
-                }
-                completed.push(entry);
-            }
-            Err(err) => {
-                let remaining: Vec<String> = edits[idx..]
-                    .iter()
-                    .map(|e| e.relative_path.clone())
-                    .collect();
-                let partial = json!({
-                    "completed": completed,
-                    "remaining": remaining
-                });
-                return Err((err, partial));
-            }
-        }
-    }
-
-    Ok((
-        json!({
-            "files": completed
-        }),
-        after_hashes,
-    ))
-}
+#[path = "edit_transaction.rs"]
+mod transaction;
+pub use transaction::{commit_prepared_edits, rollback_prepared_edits};
+pub(crate) use transaction::commit_with_receipts;

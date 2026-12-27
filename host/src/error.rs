@@ -21,6 +21,7 @@ pub enum ErrorCode {
     OutputLimit,
     UnknownOutcome,
     PlatformBlocked,
+    McpToolError,
 }
 
 impl ErrorCode {
@@ -43,6 +44,7 @@ impl ErrorCode {
             ErrorCode::OutputLimit => "OUTPUT_LIMIT",
             ErrorCode::UnknownOutcome => "UNKNOWN_OUTCOME",
             ErrorCode::PlatformBlocked => "PLATFORM_BLOCKED",
+            ErrorCode::McpToolError => "MCP_TOOL_ERROR",
         }
     }
 }
@@ -52,6 +54,8 @@ pub struct HostError {
     pub code: ErrorCode,
     pub message: String,
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 impl HostError {
@@ -60,7 +64,13 @@ impl HostError {
             code,
             message: sanitize_error_message(&message.into()),
             retryable,
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn invalid_protocol(msg: impl Into<String>) -> Self {

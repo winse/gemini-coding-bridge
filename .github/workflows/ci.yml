@@ -62,6 +62,35 @@ jobs:
       - name: Run unit, contract & integration tests
         run: cargo test
 
+      - uses: actions/setup-node@v5
+        if: runner.os == 'Linux'
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Run offline browser tests with this build of the Host
+        if: runner.os == 'Linux'
+        working-directory: extension
+        env:
+          GCB_E2E_HOST_PATH: ${{ github.workspace }}/host/target/release/gcb-host
+        run: |
+          npm ci
+          npm run typecheck:e2e
+          node --test scripts/verify-e2e.test.mjs
+          npx playwright install --with-deps chromium
+          npm run test:e2e:core
+
+      - name: Save E2E report and failure traces
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: core-e2e-report
+          path: |
+            extension/playwright-report/
+            extension/test-results/
+          retention-days: 14
+
       - name: Upload Windows binaries
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v6
@@ -99,6 +128,9 @@ jobs:
           cache: npm
           cache-dependency-path: extension/package-lock.json
 
+      - name: Check all version references
+        run: node ../scripts/bump-version.mjs --check
+
       - name: Install dependencies
         run: npm ci
 
@@ -111,67 +143,23 @@ jobs:
       - name: Build & verify google (release) + chatgpt / all (local dev) flavors
         run: npm run zip:flavors
 
-      - name: Verify manifests, fixed IDs & tree-shaking isolation (release google + local-dev flavors)
+      - name: Verify default, isolated and Flow-disabled manifests
         run: |
-          node -e "
-          const fs = require('fs');
-          const crypto = require('crypto');
-          function deriveId(b64) {
-            const hash = crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest();
-            let id = '';
-            for (let i = 0; i < 16; i++) {
-              const b = hash[i];
-              id += String.fromCharCode(97 + ((b >> 4) & 0x0f));
-              id += String.fromCharCode(97 + (b & 0x0f));
-            }
-            return id;
+          node --test scripts/build-profile.test.mjs
+          GCB_ENABLE_FLOW=0 GCB_OUT_DIR=.output/google-core node scripts/build-flavor.mjs build google
+          node --input-type=module -e "
+          import fs from 'node:fs';
+          import { buildProfile, verifyExtension } from './scripts/build-profile.mjs';
+          const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          for (const flavor of ['google', 'chatgpt', 'all']) {
+            verifyExtension(buildProfile(flavor, { GCB_OUT_DIR: '.output/' + flavor }), version);
           }
-          const checks = {
-            google: {
-              hosts: [
-                'http://127.0.0.1/*',
-                'https://aistudio.google.com/*',
-                'https://flow.google.com/*',
-                'https://gemini.google.com/*',
-                'https://labs.google/fx/*',
-              ],
-              expectedId: 'ffhibmpikdoknekccejhjabgkmjmaplm',
-            },
-            chatgpt: {
-              hosts: ['https://chatgpt.com/*'],
-              expectedId: 'ajjkajddpkkbfknjndjgilnjgdgodlia',
-            },
-            all: {
-              hosts: [
-                'http://127.0.0.1/*',
-                'https://aistudio.google.com/*',
-                'https://chatgpt.com/*',
-                'https://flow.google.com/*',
-                'https://gemini.google.com/*',
-                'https://labs.google/fx/*',
-              ],
-              expectedId: 'iggckbceopfedelaaghgppeejbdfdolc',
-            },
-          };
-          for (const [flavor, spec] of Object.entries(checks)) {
-            const m = JSON.parse(fs.readFileSync('.output/' + flavor + '/chrome-mv3/manifest.json', 'utf8'));
-            const actual = [...(m.host_permissions || [])].sort();
-            const want = [...spec.hosts].sort();
-            if (JSON.stringify(actual) !== JSON.stringify(want)) {
-              throw new Error(flavor + ' host_permissions mismatch: ' + JSON.stringify(actual));
-            }
-            if (m.optional_host_permissions) {
-              throw new Error(flavor + ' must not declare optional_host_permissions');
-            }
-            if (!m.key || deriveId(m.key) !== spec.expectedId) {
-              throw new Error(flavor + ' manifest.key derived ID mismatch: ' + (m.key ? deriveId(m.key) : 'missing'));
-            }
-          }
+          verifyExtension(buildProfile('google', { GCB_ENABLE_FLOW: '0', GCB_OUT_DIR: '.output/google-core' }), version);
           const googlePage = fs.readFileSync('.output/google/chrome-mv3/content-scripts/page.js', 'utf8');
           if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
             throw new Error('google flavor leaked ChatGPT code into page.js');
           }
-          console.log('All 3 extension flavors (permissions, fixed manifest.key IDs, tree-shaking) verified cleanly.');
+          console.log('All extension variants passed manifest checks.');
           "
 
       - name: Upload unpacked google extension (release flavor)

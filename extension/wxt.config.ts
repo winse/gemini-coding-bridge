@@ -41,11 +41,12 @@ export default defineConfig({
       __GCB_ENABLE_GOOGLE__: JSON.stringify(flavorSpec.enableGoogle),
       __GCB_ENABLE_CHATGPT__: JSON.stringify(flavorSpec.enableChatGpt),
       __GCB_ENABLE_FLOW__: JSON.stringify(flavorSpec.enableFlow),
+      __GCB_BUILD_COMMIT__: JSON.stringify(process.env.GCB_BUILD_COMMIT?.trim() || ''),
     },
   }),
   manifest: {
     name: flavorSpec.extensionName,
-    version: '0.3.29',
+    version: '0.3.30',
     description: flavorSpec.description,
     minimum_chrome_version: '116',
     permissions: ['nativeMessaging', 'storage', 'sidePanel', ...flavorSpec.extraPermissions],

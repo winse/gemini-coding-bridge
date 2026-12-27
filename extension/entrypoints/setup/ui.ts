@@ -42,7 +42,7 @@ export interface SetupPreferencesPatch {
 
 export interface SetupPageController {
   detectedExtensionId: string;
-  checkConnection(): Promise<BridgeDashboardState>;
+  checkConnection(reconnect?: boolean): Promise<BridgeDashboardState>;
   pickHostDir?(): Promise<{
     directory: string;
     hasHostExe: boolean;
@@ -491,7 +491,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           'div',
           'field-hint',
           versionMismatch
-            ? `版本不一致：当前扩展为 v${extVersion}，本地助手为 v${info.hostVersion}；请同步更新本地助手后点击「检测连接」重连`
+            ? `版本不一致：当前扩展为 v${extVersion}，本地助手为 v${info.hostVersion}；请同步更新本地助手后点击「重连 Host」`
             : '状态正常 · 文件读写与终端命令将使用当前电脑登录用户的权限运行',
         ),
       );
@@ -587,7 +587,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       el(
         'div',
         'field-hint',
-        `默认路径：${defaultHostDirDisplay}。留空或点「恢复默认」会切回 AppData；也可填写开发构建目录（如 host\\target\\release），切换后自动重连，授权目录与历史数据不受影响。`,
+        `默认路径：${defaultHostDirDisplay}。留空或点「恢复默认」会切回 AppData；也可填写开发构建目录（如 host\\target\\release），切换后自动重连。请先保存草稿，确认 Flow、Dock 和后台任务均已空闲。`,
       ),
     );
     bindCard.appendChild(hostDirGroup);
@@ -601,24 +601,32 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     pingBtn.type = 'button';
     pingBtn.dataset.testid = 'btn-verify-handshake';
     pingBtn.disabled = !idValid || hostDirBusy;
-    pingBtn.addEventListener('click', () => {
-      void (async () => {
-        try {
-          const next = await controller.checkConnection();
-          applyDashboardState(next);
-          if (next.hostConnected) {
-            stopAutoPoll();
-            setFeedback('连接成功！本地助手已准备就绪。');
-          } else {
-            setFeedback(
-              `暂未连接成功：${next.hostError ?? '请先在 gcb-setup.exe 中点击「一键绑定并初始化 Host」'}`,
-              true,
-            );
-          }
-        } catch (err) {
-          setFeedback(err instanceof Error ? err.message : String(err), true);
+    const reconnectBtn = el('button', 'btn', '重连 Host');
+    reconnectBtn.type = 'button';
+    reconnectBtn.dataset.testid = 'btn-reconnect-host';
+    reconnectBtn.disabled = !hostReady || hostDirBusy;
+    const check = async (reconnect: boolean) => {
+      try {
+        const next = await controller.checkConnection(reconnect);
+        applyDashboardState(next);
+        if (next.hostConnected) {
+          stopAutoPoll();
+          setFeedback('连接成功！本地助手已准备就绪。');
+        } else {
+          setFeedback(
+            `暂未连接成功：${next.hostError ?? '请先在 gcb-setup.exe 中点击「一键绑定并初始化 Host」'}`,
+            true,
+          );
         }
-      })();
+      } catch (err) {
+        setFeedback(err instanceof Error ? err.message : String(err), true);
+      }
+    };
+    pingBtn.addEventListener('click', () => void check(false));
+    reconnectBtn.addEventListener('click', () => {
+      if (!window.confirm('重连会断开当前 Host。请先保存草稿，确认 Flow、Dock 和后台任务均已空闲。现在重连吗？')) return;
+      reconnectBtn.disabled = true;
+      void check(true).finally(() => { reconnectBtn.disabled = false; });
     });
 
     const applyHostDirBtn = el(
@@ -701,7 +709,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       })();
     });
 
-    bindBtnRow.append(pingBtn, applyHostDirBtn, resetHostDirBtn);
+    bindBtnRow.append(pingBtn, reconnectBtn, applyHostDirBtn, resetHostDirBtn);
     bindCard.appendChild(bindBtnRow);
     leftCol.appendChild(bindCard);
 

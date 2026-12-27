@@ -52,10 +52,12 @@ pub async fn create_git_worktree(
         HostError::permission_denied(format!("Cannot create worktrees base dir: {e}"))
     })?;
 
-    let target_dir = wt_base.join(sanitize_token(subagent_id));
-    if target_dir.exists() {
-        let _ = cleanup_git_worktree(parent_root, &target_dir).await;
-    }
+    // Reusing an agent ID must never discard an earlier branch's pending work.
+    let target_dir = wt_base.join(format!(
+        "{}-{}",
+        sanitize_token(subagent_id),
+        uuid::Uuid::new_v4().simple()
+    ));
 
     let add_out = Command::new("git")
         .arg("-C")
@@ -84,7 +86,7 @@ pub async fn inspect_worktree_diff(worktree_root: &Path) -> HostResult<WorktreeD
     let status_out = Command::new("git")
         .arg("-C")
         .arg(worktree_root)
-        .args(["status", "--porcelain", "-uall"])
+        .args(["status", "--porcelain", "-z", "--no-renames", "-uall"])
         .output()
         .await
         .map_err(|e| HostError::invalid_args(format!("git status failed: {e}")))?;
@@ -97,13 +99,14 @@ pub async fn inspect_worktree_diff(worktree_root: &Path) -> HostResult<WorktreeD
     let mut deleted_files = BTreeSet::new();
     let mut untracked_files = Vec::new();
 
-    let status_str = String::from_utf8_lossy(&status_out.stdout);
-    for line in status_str.lines() {
+    let status_str = String::from_utf8(status_out.stdout)
+        .map_err(|_| HostError::invalid_path("Worktree contains a non-UTF-8 path"))?;
+    for line in status_str.split('\0') {
         if line.len() < 4 {
             continue;
         }
         let code = &line[..2];
-        let raw_path = line[3..].trim().trim_matches('"').replace('\\', "/");
+        let raw_path = line[3..].to_owned();
         if raw_path.is_empty() {
             continue;
         }
@@ -173,73 +176,114 @@ pub async fn apply_worktree_changes(
         return Ok(Vec::new());
     }
 
-    // Capture byte-for-byte pre-merge snapshot on parent workspace so /undo works seamlessly!
+    // Pin the detached baseline. Read all source and parent bytes before any mutation.
+    let base = Command::new("git")
+        .arg("-C")
+        .arg(worktree_root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .await
+        .map_err(|e| HostError::invalid_args(format!("Cannot inspect isolated HEAD: {e}")))?;
+    if !base.status.success() {
+        return Err(HostError::invalid_args("Cannot verify isolated HEAD"));
+    }
+    let base = String::from_utf8_lossy(&base.stdout).trim().to_owned();
+    let mut changes = Vec::new();
+    for rel in all_targets {
+        let bytes = if report.deleted_files.contains(&rel) {
+            None
+        } else {
+            let src = resolve_workspace_path(worktree_root, &rel, false, false, false)?;
+            Some(fs::read(&src.absolute).map_err(|e| {
+                HostError::invalid_path(format!("Failed reading worktree file '{rel}': {e}"))
+            })?)
+        };
+        let parent_path = resolve_workspace_path(parent_root, &rel, true, true, true)?.absolute;
+        let prior = match fs::read(&parent_path) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(HostError::invalid_path(format!(
+                    "Cannot inspect parent file '{rel}': {e}"
+                )))
+            }
+        };
+        if prior != bytes {
+            changes.push((rel, prior, bytes));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(vec![]);
+    }
+    let paths: Vec<_> = changes.iter().map(|(rel, _, _)| rel.as_str()).collect();
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.arg("--literal-pathspecs")
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(parent_root)
+            .args(args)
+            .arg(&base)
+            .arg("--")
+            .args(&paths);
+        cmd
+    };
+    let git_error = |e| HostError::invalid_args(format!("Cannot compare parent worktree: {e}"));
+    // git diff ignores untracked paths. Check new destinations against the base tree too.
+    let tree = git(&["ls-tree", "-r", "-z", "--name-only"])
+        .output()
+        .await
+        .map_err(git_error)?;
+    if !tree.status.success() {
+        return Err(HostError::invalid_args(
+            "Cannot verify parent worktree baseline",
+        ));
+    }
+    let names: BTreeSet<_> = tree.stdout.split(|b| *b == 0).collect();
+    for (rel, prior, _) in &changes {
+        if prior.is_some() && !names.contains(rel.as_bytes()) {
+            return Err(HostError::file_changed(format!(
+                "Parent already contains '{rel}'"
+            )));
+        }
+    }
+    for cached in [true, false] {
+        let mut args = vec!["diff", "--quiet", "--no-ext-diff"];
+        if cached {
+            args.push("--cached");
+        }
+        let diff = git(&args).output().await.map_err(git_error)?;
+        if !diff.status.success() {
+            return Err(HostError::file_changed(
+                "Parent changes overlap this worktree. Merge cancelled.",
+            ));
+        }
+    }
     let op_id = format!("wt-apply-{}", sanitize_token(subagent_id));
-    let _ = snapshots.capture_before_edit(
+    snapshots.apply_worktree(
         parent_session_id,
         parent_workspace_id,
         &op_id,
         parent_root,
-        &all_targets,
-    )?;
-
-    let mut applied = Vec::new();
-    for rel in &report.modified_files {
-        if !all_targets.contains(rel) {
-            continue;
-        }
-        let src = resolve_workspace_path(worktree_root, rel, false, false, false)?;
-        let dst = resolve_workspace_path(parent_root, rel, true, true, true)?;
-        let bytes = fs::read(&src.absolute).map_err(|e| {
-            HostError::invalid_path(format!("Failed reading worktree file '{rel}': {e}"))
-        })?;
-        if let Some(parent) = dst.absolute.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                HostError::permission_denied(format!("Failed creating parent directory: {e}"))
-            })?;
-        }
-        fs::write(&dst.absolute, bytes).map_err(|e| {
-            HostError::permission_denied(format!("Failed applying worktree file '{rel}': {e}"))
-        })?;
-        applied.push(rel.clone());
-    }
-
-    for rel in &report.deleted_files {
-        if !all_targets.contains(rel) {
-            continue;
-        }
-        let dst = resolve_workspace_path(parent_root, rel, true, true, true)?;
-        if dst.absolute.is_file() {
-            fs::remove_file(&dst.absolute).map_err(|e| {
-                HostError::permission_denied(format!(
-                    "Failed removing deleted worktree file '{rel}': {e}"
-                ))
-            })?;
-        }
-        applied.push(rel.clone());
-    }
-
-    Ok(applied)
+        changes,
+    )
 }
 
 pub async fn cleanup_git_worktree(parent_root: &Path, worktree_root: &Path) -> HostResult<()> {
-    let _ = Command::new("git")
+    let removed = Command::new("git")
         .arg("-C")
         .arg(parent_root)
         .args(["worktree", "remove", "--force"])
         .arg(worktree_root)
         .output()
-        .await;
-
-    if worktree_root.exists() {
-        let _ = fs::remove_dir_all(worktree_root);
+        .await
+        .map_err(|e| HostError::invalid_args(format!("Cannot remove isolated worktree: {e}")))?;
+    if !removed.status.success() {
+        return Err(HostError::invalid_args(format!(
+            "Git refused worktree removal: {}",
+            String::from_utf8_lossy(&removed.stderr)
+        )));
     }
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(parent_root)
-        .args(["worktree", "prune"])
-        .output()
-        .await;
     Ok(())
 }
 

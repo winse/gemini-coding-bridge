@@ -2,11 +2,38 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, Server } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import esbuild from 'esbuild';
 
 const REPO_ROOT = resolve(__dirname, '../..');
-const IMAGE_SPLICE_DIST_HTML = resolve(REPO_ROOT, '../image_splice/dist/index.html');
+const IMAGE_SPLICE_DIST_HTML = process.env.GCB_IMAGE_SPLICE_HTML || resolve(REPO_ROOT, '../image_splice/dist/index.html');
+
+// A separate origin exercises the actual ready/import/ack protocol without an external app.
+function editorFixture(origin: string): string {
+  return `<!DOCTYPE html><canvas id="mainCanvas"></canvas><script>
+    const sourceOrigin = ${JSON.stringify(origin)};
+    const protocol = 'image-splice-handoff/v1';
+    const firstId = new URL(location.href).searchParams.get('handoff');
+    const tabs = [];
+    window.__v2Tabs = { getTabsSummary: () => tabs };
+    addEventListener('message', async ({ source, origin, data }) => {
+      if (source !== opener || origin !== sourceOrigin || data.protocol !== protocol ||
+          data.type !== 'image_splice:import' || data.mimeType !== 'image/png' ||
+          data.openInNewTab !== (tabs.length > 0) || (!tabs.length && data.handoffId !== firstId)) return;
+      const image = await createImageBitmap(new Blob([data.bytes], { type: data.mimeType }));
+      const canvas = document.getElementById('mainCanvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      canvas.getContext('2d').drawImage(image, 0, 0);
+      tabs.forEach(tab => tab.active = false);
+      tabs.push({ title: data.title, active: true, hasImage: true });
+      history.replaceState(null, '', '/');
+      opener.postMessage({ protocol, type: 'image_splice:imported', handoffId: data.handoffId,
+        ok: image.width === data.width && image.height === data.height }, sourceOrigin);
+    });
+    opener.postMessage({ protocol, type: 'image_splice:ready', handoffId: firstId }, sourceOrigin);
+  </script>`;
+}
 
 function startStaticHtmlServer(htmlContent: string): Promise<{ server: Server; url: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -176,8 +203,6 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
 
   let workbenchServer: Server;
   let workbenchUrl: string;
-  let imageSpliceServer: Server | null = null;
-  let imageSpliceUrl: string | null = null;
 
   test.beforeAll(async () => {
     const cssFiles = [
@@ -259,25 +284,15 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
     workbenchServer = wb.server;
     workbenchUrl = wb.url;
 
-    if (existsSync(IMAGE_SPLICE_DIST_HTML)) {
-      const isHtml = readFileSync(IMAGE_SPLICE_DIST_HTML, 'utf8');
-      const isSrv = await startStaticHtmlServer(isHtml);
-      imageSpliceServer = isSrv.server;
-      imageSpliceUrl = isSrv.url;
-    }
   });
 
   test.afterAll(async () => {
-    await new Promise<void>((r) => workbenchServer?.close(() => r()));
-    if (imageSpliceServer) {
-      await new Promise<void>((r) => imageSpliceServer!.close(() => r()));
-    }
+    if (workbenchServer) await new Promise<void>(r => workbenchServer.close(() => r()));
   });
 
-  test('scroll-expands turns, double-click copies crisp long PNG, and links live to ImageSplice with multi-tab reuse', async ({
-    page,
-    context,
-  }) => {
+  async function openShare(page: Page, imageSpliceUrl?: string) {
+    await page.context().route('**/*', route => new URL(route.request().url()).hostname === '127.0.0.1'
+      ? route.continue() : route.abort());
     await page.goto(workbenchUrl);
 
     // Collapse sidebars so the workbench chat stream occupies the full viewport width cleanly,
@@ -356,6 +371,12 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
     });
     await expect(dimBadge).toContainText('已选 2 轮');
 
+    return { stream, overlay, dimBadge, shareBtns, widthCheck };
+  }
+
+  test('scroll-expands turns and double-click copies a crisp long PNG', async ({ page }, testInfo) => {
+    const { stream, overlay, dimBadge, widthCheck } = await openShare(page);
+
     // Scroll DOWN -> Turn 3 auto-joins while keeping Turn 1 (now 3 turns!)
     await stream.evaluate((el) => {
       el.scrollTop = el.scrollHeight;
@@ -363,7 +384,7 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
     await expect(dimBadge).toContainText('已选 3 轮');
 
     // Save a screenshot of the live Snipaste-style selection overlay for visual verification
-    const outDir = resolve(REPO_ROOT, 'extension/test-results/share-capture-e2e');
+    const outDir = testInfo.outputPath('share-capture-e2e');
     mkdirSync(outDir, { recursive: true });
     await page.screenshot({ path: resolve(outDir, 'overlay-preview.png') });
 
@@ -448,16 +469,29 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
       Buffer.from(clipInspect!.base64, 'base64'),
     );
 
-    // === Part 2: Real Cross-Origin Linkage to ImageSplice (dist/index.html) ===
-    if (!imageSpliceUrl) return;
+  });
 
-    await turn2.scrollIntoViewIfNeeded();
-    await shareBtns.nth(1).click({ force: true });
-    await expect(overlay).toBeVisible();
-    await stream.evaluate((el) => {
-      el.scrollTop = 0;
-    });
-    await expect(dimBadge).toContainText('已选 2 轮');
+  test('hands off a PNG and reuses the local mock editor window', async ({ page }) => {
+    await verifyEditor(page, editorFixture(new URL(workbenchUrl).origin));
+  });
+
+  test('imports into the real ImageSplice app and reuses its window @external', async ({ page }) => {
+    test.skip(!existsSync(IMAGE_SPLICE_DIST_HTML), 'ImageSplice not built. Set GCB_IMAGE_SPLICE_HTML to dist/index.html.');
+    await verifyEditor(page, readFileSync(IMAGE_SPLICE_DIST_HTML, 'utf8'));
+  });
+
+  async function verifyEditor(page: Page, html: string) {
+    const editor = await startStaticHtmlServer(html);
+    try {
+      await exerciseHandoff(page, editor.url);
+    } finally {
+      editor.server.close();
+    }
+  }
+
+  async function exerciseHandoff(page: Page, editorUrl: string) {
+    const { overlay, shareBtns, widthCheck } = await openShare(page, editorUrl);
+    const context = page.context();
 
     // Click Edit button -> opens ImageSplice popup & delivers PNG over cross-origin postMessage!
     const [editorPage] = await Promise.all([
@@ -481,15 +515,15 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
       };
     });
 
-    expect(editorState1.canvasW).toBe(clipInspect!.width);
-    expect(editorState1.canvasH).toBe(clipInspect!.height);
+    expect(Math.abs(editorState1.canvasW - widthCheck.streamClientW * 2)).toBeLessThanOrEqual(4);
+    expect(editorState1.canvasH).toBeGreaterThan(1200);
     // Handoff query parameters cleaned up after import
     expect(editorState1.url).not.toContain('handoff=');
     expect(editorState1.tabs.length).toBe(1);
     expect(editorState1.tabs[0]!.hasImage).toBe(true);
     expect(String(editorState1.tabs[0]!.title)).toContain('2 轮对话');
 
-    await editorPage.screenshot({ path: resolve(outDir, 'image-splice-loaded.png') });
+    await editorPage.screenshot({ path: test.info().outputPath('image-splice-loaded.png') });
 
     // Second Edit click from Workbench MUST reuse the open ImageSplice window and create Tab #2!
     const pagesBefore = context.pages().length;
@@ -522,5 +556,5 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
     expect(tabsAfterReuse[1]!.hasImage).toBe(true);
     expect(tabsAfterReuse[1]!.active).toBe(true);
     expect(String(tabsAfterReuse[1]!.title)).toContain('1 轮对话');
-  });
+  }
 });

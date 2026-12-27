@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "project_id": "v13-test-moon",
+  "title": "静夜思",
+  "author": "李白",
+  "defaults": {
+    "aspect_ratio": "9:16",
+    "candidates_per_shot": 1
+  },
+  "style_lock": "静夜，唐代木窗，月白与松青的淡彩水墨。同一位青衫诗人，发髻、衣纹和月光方向保持一致。",
+  "shots": [
+    {
+      "shot_id": "01",
+      "line_cn": "床前明月光",
+      "pinyin_tokens": [
+        { "char": "床", "py": "chuáng" },
+        { "char": "前", "py": "qián" },
+        { "char": "明", "py": "míng" },
+        { "char": "月", "py": "yuè" },
+        { "char": "光", "py": "guāng" }
+      ],
+      "target_duration_sec": 6,
+      "image_prompt": "近景，木窗投下斜影，月光铺到床前的青砖上。",
+      "video_prompt": "固定镜头，薄云移开，窗影缓缓变清晰。"
+    },
+    {
+      "shot_id": "02",
+      "line_cn": "疑是地上霜",
+      "pinyin_tokens": [
+        { "char": "疑", "py": "yí" },
+        { "char": "是", "py": "shì" },
+        { "char": "地", "py": "dì" },
+        { "char": "上", "py": "shàng" },
+        { "char": "霜", "py": "shuāng" }
+      ],
+      "target_duration_sec": 6,
+      "image_prompt": "接上一镜的青砖，地上银白如霜，窗格影子仍在。",
+      "video_prompt": "贴近地面缓慢推进，露出木纹和砖缝，保持月光质感。"
+    },
+    {
+      "shot_id": "03",
+      "line_cn": "举头望明月",
+      "pinyin_tokens": [
+        { "char": "举", "py": "jǔ" },
+        { "char": "头", "py": "tóu" },
+        { "char": "望", "py": "wàng" },
+        { "char": "明", "py": "míng" },
+        { "char": "月", "py": "yuè" }
+      ],
+      "target_duration_sec": 6,
+      "image_prompt": "青衫诗人立在同一扇窗边，侧面，窗外一轮明月。",
+      "video_prompt": "随诗人抬头轻轻上摇，最后让明月停在画面上方。"
+    },
+    {
+      "shot_id": "04",
+      "line_cn": "低头思故乡",
+      "pinyin_tokens": [
+        { "char": "低", "py": "dī" },
+        { "char": "头", "py": "tóu" },
+        { "char": "思", "py": "sī" },
+        { "char": "故", "py": "gù" },
+        { "char": "乡", "py": "xiāng" }
+      ],
+      "target_duration_sec": 6,
+      "image_prompt": "同一位诗人近侧面，案上放着一封未展开的家书。",
+      "video_prompt": "诗人缓缓低头，目光落在家书上，镜头静止片刻。"
+    }
+  ],
+  "negative_constraints": "画面不出现文字或水印，不生成朗诵。"
+}

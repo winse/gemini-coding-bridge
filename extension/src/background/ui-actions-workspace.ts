@@ -464,10 +464,27 @@ export async function handleWorkspaceAndSystemUiAction(
                 const cps = await hostClient.listCheckpoints(cp.sessionId);
                 const latest = cps[cps.length - 1];
                 if (!latest) throw new Error('当前会话暂无可回滚的文件快照');
+                if (!latest.workspaceId || typeof latest.requiresConfirmation !== 'boolean') {
+                  throw new Error('当前 Host 缺少快照归属或写后校验信息，请更新 Host 后再撤销');
+                }
+                if (msg.confirmedCheckpointId && msg.confirmedCheckpointId !== latest.checkpointId) {
+                  throw new Error('快照已更新，请重新核对要撤销的文件');
+                }
+                if (latest.requiresConfirmation && !msg.confirmedCheckpointId) {
+                  sendResponse({
+                    ok: true,
+                    confirmation: {
+                      checkpointId: latest.checkpointId,
+                      files: latest.files.map((file) => file.relPath),
+                    },
+                  });
+                  return true;
+                }
                 const res = await hostClient.restoreCheckpoint({
                   sessionId: cp.sessionId,
-                  workspaceId: cp.binding.workspaceId,
+                  workspaceId: latest.workspaceId,
                   checkpointId: latest.checkpointId,
+                  ...(msg.confirmedCheckpointId ? { confirmLegacy: true } : {}),
                 });
                 sendResponse({
                   ok: true,
@@ -477,21 +494,11 @@ export async function handleWorkspaceAndSystemUiAction(
                 return true;
               }
               case 'checkConnection': {
-                const manifestVer =
-                  typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
-                    ? chrome.runtime.getManifest()?.version
-                    : undefined;
-                const hasRunningTasks = sessionManager
-                  .getAllSlots()
-                  .some((s) => sessionManager.isTabRunning(s.tabId));
-                if (
-                  manifestVer &&
-                  env.hostInfo?.hostVersion &&
-                  env.hostInfo.hostVersion !== manifestVer &&
-                  !hasRunningTasks
-                ) {
-                  // Force-close the stale Native Host process when idle so Chrome spawns an
-                  // upgraded gcb-host binary on disk immediately upon "检测连接".
+                // Initial setup checks and polling must never tear down a running host.
+                if (msg.reconnect === true) {
+                  if (sessionManager.getAllSlots().some((s) => sessionManager.isTabRunning(s.tabId))) {
+                    throw new Error('仍有任务运行中，请在空闲时重连 Host');
+                  }
                   hostClient.disconnect?.();
                   await new Promise<void>((r) => setTimeout(r, 120));
                 }

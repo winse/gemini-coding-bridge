@@ -2,9 +2,9 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**Turn your existing Gemini Web and Google AI Studio subscriptions into a zero-API-cost background worker (`gcb-dock`) for Cursor, Claude Code, Codex, and Antigravity — plus a unified local 3-pane coding workbench.**
+**Use Gemini Web and Google AI Studio in a three-pane coding workbench or connect them to Cursor, Claude Code, Codex, and Antigravity through `gcb-dock`.**
 
-No API keys. No public ports. Powered by a minimal **Chrome MV3 extension** + native **Rust host (`gcb-host`)** over official Chrome Native Messaging, with atomic `/undo` snapshots, cross-process file locks, Git Worktree isolation, and compile-time minimal permission isolation.
+The official Chrome extension also includes Google Flow. You can draft a storyboard with Gemini, then generate images and clips with your Flow account. These web workflows need no additional API key. **Generation can spend your subscription credits.** The local Rust host (`gcb-host`) connects through Chrome Native Messaging.
 
 ![Gemini Coding Bridge Workbench Preview](./docs/assets/workbench-preview.png)
 
@@ -19,7 +19,7 @@ Official desktop apps can connect a single chat window to a local folder. **Gemi
 | **IDE / CLI Reverse Dispatch** | Foreground manual chat only | **`gcb-dock` local MCP worker pool** | Delegate independent tasks from Cursor / Claude Code / Codex to background browser tabs |
 | **Multi-Surface Coverage** | Locked to one desktop window | **Gemini Web (Live Search) + Google AI Studio (Huge Context)** | Run heterogeneous **Second Opinion** code reviews from Claude/Codex or `/compact` handoff when rate-limited |
 | **Local Environment** | Restricted sandbox | **Native Rust host (`gcb-host`)** | Reuses your real `~/.ssh`, private registries, toolchains, and local `stdio`/HTTP MCP servers |
-| **Concurrency & Rollback** | Direct in-place writes | **`SnapshotStore` `/undo` + Diff + Git Worktree** | Parallel agents never stomp on your main working tree; review all diffs before merging |
+| **Concurrency & Rollback** | Direct in-place writes | **`SnapshotStore` `/undo` + Diff + Git Worktree** | Use separate worktrees for parallel edits and check for conflicts before merging |
 | **Signal-to-Noise Ratio** | Raw logs flood context | **`@path:L1-L2` + terminal denoiser + `~/.gcb/lessons/`** | Strips progress bars, preserves stack traces, and shares debugging lessons across projects |
 
 ---
@@ -29,8 +29,8 @@ Official desktop apps can connect a single chat window to a local folder. **Gemi
 Start with the three highest-leverage workflows in [`docs/recipes/`](./docs/recipes/README.md):
 
 1. **[Heterogeneous Second-Opinion Code Review](./docs/recipes/heterogeneous-code-review.md)** — Finish a refactor in Claude Code, Cursor, or Codex, then blind-review the diff with Google AI Studio or Gemini Web in `read_only` mode.
-2. **[Full-Repo Architecture & Security Audit](./docs/recipes/full-repo-architecture-audit.md)** — Leverage AI Studio's massive context window for read-only repository audits without burning API credits.
-3. **[Zero-Conflict Parallel Test Generation (Worktree)](./docs/recipes/worktree-parallel-tests.md)** — Keep coding on your main branch while a background tab writes and verifies unit tests inside an isolated Git Worktree.
+2. **[Full-Repo Architecture & Security Audit](./docs/recipes/full-repo-architecture-audit.md)** — Use AI Studio for read-only repository reviews.
+3. **[Parallel Test Generation (Worktree)](./docs/recipes/worktree-parallel-tests.md)** — Keep coding on your main branch while a background tab writes and verifies unit tests inside an isolated Git Worktree.
 
 ---
 
@@ -40,12 +40,12 @@ Follow these **3 main steps** to install and connect (the official extension shi
 
 ### Step 1: Install the Chrome Extension (All Platforms)
 
-1. Download and unzip `gemini-coding-bridge-extension-v*-google-chrome.zip` (Gemini Web + Google AI Studio, minimal permissions) from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**.
+1. Download and unzip `gemini-coding-bridge-extension-v*-google-chrome.zip` (Gemini Web, Google AI Studio and Flow) from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**.
 2. Open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
 
 ### Step 2: Install & Auto-Bind the Local Host (Pick One Method for Your OS)
 
-The installer verifies `SHA256SUMS.txt`, deploys the Rust Native Host (`gcb-host` / `gcb-setup`), and automatically binds the official extension ID.
+Use the same version for the Host and extension. The scripts below fetch the latest release, verify its Host archive against `SHA256SUMS.txt` and register the built-in extension IDs. For a manual download, compare its checksum with the file from that release.
 
 * **Windows (choose one)**:
   * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Host-Setup-v*.exe` (no admin required; leave Extension ID blank and continue).
@@ -61,7 +61,7 @@ The installer verifies `SHA256SUMS.txt`, deploys the Rust Native Host (`gcb-host
 
 ### Step 3: Start Using & Connect Your Main IDE / CLI
 
-1. **Use the Web Workbench**: open **Gemini Web** or **Google AI Studio**, confirm **Local Connected**, and authorize a local project folder.
+1. Sign in to **Gemini Web** or **Google AI Studio** and check the Host connection in extension settings. Authorize just the project folder you intend to share. If the folder picker is unavailable, run `gcb-setup authorize-dir "/absolute/path/to/project"` and reconnect.
 2. **Connect Your IDE / CLI (`gcb-dock`, Optional & Recommended)**: auto-detect installed hosts (Cursor, Claude Code, Codex, Antigravity) with one command:
    ```bash
    # Auto-detect installed agents (or specify: antigravity | cursor | codex | claude | all)
@@ -72,7 +72,38 @@ The installer verifies `SHA256SUMS.txt`, deploys the Rust Native Host (`gcb-host
 ### Optional
 
 * **Isolated secondary Chrome profile**: run `gcb-setup init-profile` to initialize `~/.gcb/chrome-profile` with a dedicated anti-throttling launcher (see the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)**).
-* **Self-check & repair**: run `gcb-host doctor --fix --connect-agents` anytime (or pass `--extension-id <32-CHAR-ID>` during install if using a custom-built extension ID).
+* Run `gcb-host doctor` to check registration. Add `--fix` to repair it and `--connect-agents` if you want to update IDE connections.
+* For a poetry video, ask Gemini to break the poem into shots. Sign in to Flow, check the available credits, then preview the selection and try one shot first. Check the local download folder with `gcb-setup init-flow-studio --check`.
+
+---
+
+## Permissions, subscription use, and boundaries
+
+The extension uses the account signed in on each page. Check Flow for the cost of a generation or retry and the remaining balance. If a submission times out, check the project's history before submitting it again. Stopping a local task cannot recall a submission or refund credits.
+
+The official `google` package declares the following `permissions` and `host_permissions`.
+
+| Permission | Purpose |
+| :--- | :--- |
+| `nativeMessaging` | Exchange bounded RPC frames with the local `gcb-host` process. |
+| `storage` | Keep extension preferences and UI state in the browser profile. |
+| `sidePanel` | Provide the coding workbench in Chrome's side panel. |
+| `downloads` | Identify Flow media downloads, suggest file names and track their completion. |
+| `debugger` | This powerful Chrome permission lets the extension attach a debugger. GCB uses it for keyboard and mouse input when submitting a Flow prompt. It checks the destination tab, performs one action at a time and requests detachment afterwards. |
+| Gemini and AI Studio host access | Run the coding adapters on `https://gemini.google.com/*` and `https://aistudio.google.com/*`. |
+| Flow host access | Run the media adapter on `https://flow.google.com/*` and `https://labs.google/fx/*`. |
+| Loopback host access | Transfer reference files and generated media between the extension and the local Host via short-lived URLs on `http://127.0.0.1/*`. Selected references can then be uploaded to Flow. |
+
+The manifest does not request `<all_urls>`. Hiding Flow controls leaves the installed permissions unchanged. To omit Flow, Labs, loopback, `downloads` and `debugger`, build the `google` flavor locally with `GCB_ENABLE_FLOW=0` and reload the unpacked extension.
+
+### Quota and concurrency guardrails
+
+`gcb-dock` defaults to one active dispatch per platform, a 1.5-second cooldown plus up to 1.5 seconds of jitter, and a warning at 30 dispatches in a rolling hour. `GCB_DOCK_MAX_CONCURRENT_PER_PLATFORM` accepts 1 to 8. These controls apply to Dock dispatches. Workbench worker slots are separate, and increasing either setting cannot increase your provider quota or prevent merge conflicts.
+
+### Revoking access
+
+* Save any worktree changes you need, then choose **Remove authorization** (`移除授权`) in extension settings. The connected Host revokes that workspace, attempts to stop its session jobs and cleans up associated temporary worktrees. Check other authorizations, including parent folders, separately.
+* Remove the extension in `chrome://extensions/` to stop browser integration. Run `gcb-host unregister` to remove the Native Messaging registration. Remove `gcb-dock` from each IDE's MCP settings separately. Revocation cannot retract content already sent to a website.
 
 ---
 
@@ -83,7 +114,7 @@ Open Gemini Web or Google AI Studio and toggle the split/fullscreen 3-pane workb
 | Command | Action |
 | :--- | :--- |
 | `@path` / `@path:10-80` | Fuzzy-search and attach local files or exact line slices (`Tab` expands directories) |
-| `/undo` | Atomically roll back the latest local file edit via `SnapshotStore` |
+| `/undo` | Restore files covered by the latest available checkpoint. Check for newer edits first. Commands, uploads and Flow credits are outside its scope. |
 | `/review` | Open the right-hand **Diff** tab to inspect all uncommitted changes |
 | `/mcp` | Manage local `stdio` and intranet `HTTP` MCP servers (secrets stay local) |
 | `/compact` | Summarize current task state and diffs for a clean new chat or cross-platform handoff |
@@ -93,11 +124,10 @@ Open Gemini Web or Google AI Studio and toggle the split/fullscreen 3-pane workb
 ## Security & Privacy Model
 
 * **Local-Only Transport**: Extension <-> `gcb-host` communicates strictly via Chrome **Native Messaging** (bounded `768 KiB` frames). The optional `/mcp` endpoint binds strictly to `127.0.0.1` with a random Bearer token and zero public ports.
-* **Compile-Time Permission Isolation**: Each build flavor declares only its exact target domains — zero `<all_urls>`, zero remote code execution, and zero unused adapter code (tree-shaken at build time).
 * **Workspace Guardrails**: Only explicitly authorized project folders are accessible. `.env`, private keys, and certificates are hard-blocked by default. Local state uses owner-only permissions (Windows DACL / Unix `0700` & `0600`).
-* **Transparent Data Flow**: File edits, shell commands, and local MCP credentials never leave your machine. Only queried code snippets and denoised command summaries are sent to the web model you are already logged into.
+* **Data sent to websites** includes prompts and can include file excerpts, diffs, tool output and attachments. Review what you share. Local commands run with your operating system account's permissions.
 
-* **Account Safety & DOM Resilience**: `gcb-dock` enforces conservative defaults (`max_concurrent_per_platform = 1`, jittered dispatch cooldown, and a 30/hour soft warning), pauses gracefully as `paused_needs_human` with a Workbench takeover banner if a platform triggers Captcha/re-auth/rate-limit, and supports 30-second hot-patching of upstream DOM changes via `~/.gcb/selector-overrides.json`.
+* When the Workbench reports `paused_needs_human`, check the site for a CAPTCHA, an expired login or a rate limit before resuming. Site selector overrides live in `~/.gcb/selector-overrides.json`.
 
 > **Account Hygiene Note**: GCB automates your browser session on web models you already subscribe to. For heavy `gcb-dock` delegation, run `gcb-setup init-profile` to spin up an isolated secondary Chrome profile (`~/.gcb/chrome-profile`).
 
@@ -114,25 +144,25 @@ cd host && cargo build --release --bin gcb-host --bin gcb-setup
 
 ### 2. Build the Chrome MV3 Extension
 
-Official GitHub Releases ship the minimal-permission **`google`** flavor (Gemini Web + Google AI Studio). The `chatgpt` and `all` flavors remain in the repo for local development and source builds.
+GitHub Releases ship only the **`google`** flavor. The `chatgpt` and `all` flavors remain in the repo for local development and CI.
 
 ```bash
 cd extension && npm ci
 
-# Default / Release flavor: Gemini Web + Google AI Studio
+# Default release includes Gemini Web, Google AI Studio and Flow
 npm run build            # or npm run build:google / npm run zip:google
 
 # Local development flavors
-npm run dev:all          # or npm run build:all (Gemini + AI Studio + ChatGPT)
+npm run dev:all          # or npm run build:all (Google package + ChatGPT)
 npm run dev:chatgpt      # or npm run build:chatgpt (ChatGPT Web only)
 npm run build:flavors    # CI / local build verification across all flavors
 ```
 
 | Flavor | Distribution | Platforms Included | `host_permissions` | Fixed Extension ID |
 | :--- | :--- | :--- | :--- | :--- |
-| `google` (default) | **Official Release** | Gemini Web + Google AI Studio | `gemini.google.com/*`, `aistudio.google.com/*` | `ffhibmpikdoknekccejhjabgkmjmaplm` |
+| `google` (default) | **Official Release** | Gemini Web + Google AI Studio + Flow | All five patterns in the permissions table | `ffhibmpikdoknekccejhjabgkmjmaplm` |
 | `chatgpt` | Local dev only | ChatGPT Web | `chatgpt.com/*` | `ajjkajddpkkbfknjndjgilnjgdgodlia` |
-| `all` | Local dev only | Gemini + AI Studio + ChatGPT | All 3 origins | `iggckbceopfedelaaghgppeejbdfdolc` |
+| `all` | Local dev only | Google package + ChatGPT | All five Google package patterns plus `https://chatgpt.com/*` | `iggckbceopfedelaaghgppeejbdfdolc` |
 
 </details>
 

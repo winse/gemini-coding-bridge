@@ -1,57 +1,10 @@
-import { execFileSync, spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 import esbuild from 'esbuild';
-
-class StdioNativeHostBridge {
-  private proc: ChildProcessWithoutNullStreams;
-  private buffer = Buffer.alloc(0);
-  private pending = new Map<string, (resp: unknown) => void>();
-
-  constructor(exePath: string, dataDir: string, pickerTargetDir: string) {
-    this.proc = spawn(exePath, [], {
-      env: {
-        ...process.env,
-        GCB_DATA_DIR: dataDir,
-        GCB_TEST_PICKER_PATH: pickerTargetDir,
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    this.proc.stdout.on('data', (chunk: Buffer) => {
-      this.buffer = Buffer.concat([this.buffer, chunk]);
-      while (this.buffer.length >= 4) {
-        const frameLen = this.buffer.readUInt32LE(0);
-        if (this.buffer.length < 4 + frameLen) break;
-        const jsonBytes = this.buffer.subarray(4, 4 + frameLen);
-        this.buffer = this.buffer.subarray(4 + frameLen);
-        const msg = JSON.parse(jsonBytes.toString('utf-8')) as { id: string };
-        const resolver = this.pending.get(msg.id);
-        if (resolver) {
-          this.pending.delete(msg.id);
-          resolver(msg);
-        }
-      }
-    });
-  }
-
-  sendFrame(req: { v: number; id: string; method: string; params?: Record<string, unknown> }): Promise<unknown> {
-    const payload = Buffer.from(JSON.stringify(req), 'utf-8');
-    const header = Buffer.alloc(4);
-    header.writeUInt32LE(payload.length, 0);
-    return new Promise((resolvePromise) => {
-      this.pending.set(req.id, resolvePromise);
-      this.proc.stdin.write(Buffer.concat([header, payload]));
-    });
-  }
-
-  close(): void {
-    this.proc.stdin.end();
-    this.proc.kill();
-  }
-}
+import { hostEnv, resolveHostBinary, StdioNativeHostBridge } from './native-host';
 
 test.describe('One-Page Initialization & Registration Configurator E2E', () => {
   test.use({ viewport: { width: 1240, height: 840 } });
@@ -78,7 +31,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     mkdirSync(workspaceDir, { recursive: true });
     writeFileSync(join(workspaceDir, 'pom.xml'), '<project><artifactId>order-service</artifactId></project>\n');
 
-    hostBinary = resolve(repoRoot, 'host/target/debug/gcb-host');
+    hostBinary = resolveHostBinary(repoRoot);
     setupCss = readFileSync(resolve(repoRoot, 'extension/entrypoints/setup/style.css'), 'utf-8');
 
     const entryCode = `
@@ -169,8 +122,8 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     setupBundleJs = built.outputFiles[0]!.text;
   });
 
-  test.afterAll(() => {
-    hostBridge?.close();
+  test.afterAll(async () => {
+    await hostBridge?.close();
     if (tempRoot) {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -212,6 +165,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
       </html>
     `;
 
+    await page.context().route('**/*', route => route.abort());
     await page.route('https://gemini.google.com/gcb-setup-preview', async (route) => {
       await route.fulfill({
         status: 200,
@@ -248,7 +202,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
       ],
       {
         encoding: 'utf-8',
-        env: { ...process.env, GCB_SKIP_WIN_REG_CHECK: '1' },
+        env: hostEnv(hostDataDir, workspaceDir),
       },
     );
     const registerReport = JSON.parse(registerStdout) as {
@@ -265,7 +219,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
       ['doctor', '--install-dir', installDir, '--data-dir', hostDataDir],
       {
         encoding: 'utf-8',
-        env: { ...process.env, GCB_SKIP_WIN_REG_CHECK: '1' },
+        env: hostEnv(hostDataDir, workspaceDir),
       },
     );
     const doctorReport = JSON.parse(doctorStdout) as {
@@ -281,12 +235,11 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
 
     // 3. Downstream actions stay locked until the handshake succeeds
     await expect(page.getByTestId('btn-setup-pick-workspace')).toBeDisabled();
-    await expect(page.getByTestId('btn-save-preferences')).toBeDisabled();
     await expect(page.getByTestId('btn-save-and-open-gemini')).toBeDisabled();
 
     // Click "检测连接" on the same page -> verify all 3 header pills turn green!
     await page.getByTestId('btn-verify-handshake').click();
-    await expect(page.getByTestId('verify-status-box')).toContainText('本地助手已连接 · v0.3.29');
+    await expect(page.getByTestId('verify-status-box')).toContainText('本地助手已连接 · v0.3.30');
     await expect(page.getByTestId('card-live-verify')).toContainText('order-service');
     await expect(page.locator('.setup-steps')).toContainText('✓ 1. 复制扩展 ID');
     await expect(page.locator('.setup-steps')).toContainText('✓ 2. 连接本地助手');
@@ -294,8 +247,11 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
 
     // Downstream buttons unlock only after the handshake + workspace authorization succeeded
     await expect(page.getByTestId('btn-setup-pick-workspace')).toBeEnabled();
-    await expect(page.getByTestId('btn-save-preferences')).toBeEnabled();
     await expect(page.getByTestId('btn-save-and-open-gemini')).toBeEnabled();
+    await page.getByTestId('btn-save-and-open-gemini').click();
+    await expect.poll(() => page.evaluate(() =>
+      (window as unknown as { __openedGeminiWeb?: boolean }).__openedGeminiWeb,
+    )).toBe(true);
 
     // Capture Screenshot 2: All 4 Steps Ready & Verified with Live Rust Host!
     await page.screenshot({ path: join(screenshotDir, 'setup-02-verified-ready.png') });

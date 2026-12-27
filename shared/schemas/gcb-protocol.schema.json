@@ -93,11 +93,13 @@
             "TIMEOUT",
             "OUTPUT_LIMIT",
             "UNKNOWN_OUTCOME",
-            "PLATFORM_BLOCKED"
+            "PLATFORM_BLOCKED",
+            "MCP_TOOL_ERROR"
           ]
         },
         "message": { "type": "string", "minLength": 1 },
-        "retryable": { "type": "boolean" }
+        "retryable": { "type": "boolean" },
+        "details": { "type": "object" }
       }
     },
     "ToolResultItem": {

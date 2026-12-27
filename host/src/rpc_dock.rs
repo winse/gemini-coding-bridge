@@ -307,20 +307,11 @@ impl HostServer {
                         &rel_paths,
                         None,
                     )?;
-                    let checkpoint_id = srv
-                        .inner
-                        .snapshots
-                        .capture_before_edit(
-                            "mcp-loopback",
-                            &ws_id_owned,
-                            &format!("loopback-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-                            &root,
-                            &rel_paths,
-                        )
-                        .ok()
-                        .map(|cp| cp.checkpoint_id);
-                    let (committed, _) =
-                        commit_prepared_edits(&root, &prepared).map_err(|(e, _)| e)?;
+                    let operation = format!("loopback-{}", uuid::Uuid::new_v4().simple());
+                    let (committed, _) = srv.inner.snapshots.commit_batch(
+                        "mcp-loopback", "mcp-loopback", &ws_id_owned, &operation, &root, &prepared,
+                    ).inspect_err(|_| srv.inner.search_index.invalidate(&root))?;
+                    let checkpoint_id = committed["checkpointId"].clone();
                     for pe in &prepared {
                         if let Some(ref dest) = pe.rename_to {
                             if dest != &pe.relative_path {
@@ -338,9 +329,7 @@ impl HostServer {
                         "workspaceId": ws_id_owned,
                         "files": committed.get("files").cloned().unwrap_or(committed)
                     });
-                    if let Some(cp_id) = checkpoint_id {
-                        out["checkpointId"] = Value::String(cp_id);
-                    }
+                    out["checkpointId"] = checkpoint_id;
                     Ok(out)
                 })
                 .await
@@ -489,6 +478,7 @@ impl HostServer {
 
         let session = BoundSession {
             session_id: session_id.to_string(),
+            isolated_worktree: false,
             parent_session_id: None,
             workspace_id: workspace_id.to_string(),
             effective_root: Some(effective_root.clone()),
@@ -1026,28 +1016,25 @@ impl HostServer {
             self.inner.leases.lock().unwrap().release_session(&sid);
             self.inner.sessions.write().unwrap().remove(&sid);
         }
-        let child_wts: Vec<(PathBuf, PathBuf, String)> = {
+        // Revoke access to isolated directories without deleting unpublished files.
+        let children = {
             let mut wts = self.inner.worktrees.write().unwrap();
-            let ws = self.inner.workspaces.read().unwrap();
-            let p_root = ws.get_authorized(workspace_id).ok().map(|p| p.root_path.clone());
-            let keys: Vec<String> = wts
-                .values()
-                .filter(|r| r.parent_workspace_id == workspace_id)
-                .map(|r| r.worktree_workspace_id.clone())
-                .collect();
-            let mut out = Vec::new();
-            for k in keys {
-                if let Some(rec) = wts.remove(&k) {
-                    if let Some(ref pr) = p_root {
-                        out.push((pr.clone(), rec.root_path, k));
-                    }
-                }
+            let ids: Vec<_> = wts.values()
+                .filter(|wt| wt.parent_workspace_id == workspace_id)
+                .map(|wt| wt.worktree_workspace_id.clone()).collect();
+            for id in &ids {
+                wts.remove(id);
             }
-            out
+            ids
         };
-        for (p_root, wt_root, wt_id) in child_wts {
-            self.inner.workspaces.write().unwrap().remove_ephemeral(&wt_id);
-            let _ = cleanup_git_worktree(&p_root, &wt_root).await;
+        for id in children {
+            self.inner.workspaces.write().unwrap().remove_ephemeral(&id);
+            self.inner.leases.lock().unwrap().release_workspace(&id);
+            let sessions: Vec<_> = self.inner.sessions.read().unwrap().values()
+                .filter(|s| s.workspace_id == id).map(|s| s.session_id.clone()).collect();
+            for sid in sessions {
+                self.handle_session_close(&json!({"sessionId":sid})).await?;
+            }
         }
         self.inner
             .leases

@@ -16,6 +16,9 @@ export type FlowPauseReason =
   | 'RATE_LIMITED_429'
   | 'SELECTOR_BROKEN'
   | 'TRUSTED_CLICK_REQUIRED'
+  | 'SUBMISSION_UNCONFIRMED'
+  | 'SUBMITTED_DELIVERY_TIMEOUT'
+  | 'START_FRAME_ATTACH_FAILED'
   | 'USER_PAUSED';
 
 export interface FlowLoopbackAssetTicket {
@@ -244,13 +247,21 @@ export type FlowLoopbackSaveMediaResponseMessage =
   | {
       ok: false;
       error: string;
+      wrongMediaType?: boolean;
     };
+
+export type FlowTrustedInputAction =
+  | 'nudge_prompt'
+  | 'click'
+  | 'nudge_and_click'
+  | 'replace_prompt_and_click';
 
 export interface FlowTrustedInputRequestMessage {
   channel: 'gcb:flow-trusted-input';
-  action: 'nudge_prompt' | 'click' | 'nudge_and_click';
+  action: FlowTrustedInputAction;
   promptX?: number;
   promptY?: number;
+  promptText?: string;
   buttonX?: number;
   buttonY?: number;
 }
@@ -258,9 +269,11 @@ export interface FlowTrustedInputRequestMessage {
 export type FlowTrustedInputResponseMessage =
   | {
       ok: true;
-      action: 'nudge_prompt' | 'click' | 'nudge_and_click';
+      action: FlowTrustedInputAction;
     }
   | {
       ok: false;
       error: string;
+      /** Set only when the background knows it never reached the Generate click. */
+      clickNotDispatched?: true;
     };

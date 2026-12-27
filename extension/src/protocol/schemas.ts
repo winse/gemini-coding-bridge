@@ -51,6 +51,7 @@ export const ERROR_CODES = [
   'OUTPUT_LIMIT',
   'UNKNOWN_OUTCOME',
   'PLATFORM_BLOCKED',
+  'MCP_TOOL_ERROR',
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -62,6 +63,7 @@ export const ProtocolErrorSchema = z
     code: ErrorCodeSchema,
     message: z.string().min(1),
     retryable: z.boolean(),
+    details: z.record(z.unknown()).optional(),
   })
   .strict();
 

@@ -701,6 +701,8 @@ async fn handle_connection(
                 .await
             {
                 Ok(data) => {
+                    let is_err = data.get("ok") == Some(&Value::Bool(false))
+                        || data.get("pausedNeedsHuman") == Some(&Value::Bool(true));
                     let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
                     json!({
                         "jsonrpc": "2.0",
@@ -708,7 +710,7 @@ async fn handle_connection(
                         "result": {
                             "content": [{ "type": "text", "text": text }],
                             "structuredContent": data,
-                            "isError": false
+                            "isError": is_err
                         }
                     })
                 }
@@ -718,6 +720,7 @@ async fn handle_connection(
                         "id": id,
                         "result": {
                             "content": [{ "type": "text", "text": format!("[{}] {}", err.code.as_str(), err.message) }],
+                            "structuredContent": { "error": err },
                             "isError": true
                         }
                     })

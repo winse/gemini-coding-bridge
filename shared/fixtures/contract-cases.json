@@ -20,7 +20,8 @@
     "TIMEOUT",
     "OUTPUT_LIMIT",
     "UNKNOWN_OUTCOME",
-    "PLATFORM_BLOCKED"
+    "PLATFORM_BLOCKED",
+    "MCP_TOOL_ERROR"
   ],
   "validEnvelopes": [
     {

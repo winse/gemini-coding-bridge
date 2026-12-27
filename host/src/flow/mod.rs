@@ -12,8 +12,8 @@ use asset_server::FlowAssetServer;
 use drive_watcher::FlowDriveWatcher;
 use manifest::{
     init_flow_project_on_disk, is_safe_single_segment, load_manifest_from_dir,
-    load_or_init_jobs_ledger, reconcile_ledger_with_disk, write_json_atomic, FlowManifest,
-    ShotStageStatus,
+    read_jobs_ledger, write_json_atomic, FlowManifest,
+    FlowQueueState, ShotStageStatus,
 };
 use orchestrator::{FlowBatchRunRequest, FlowOrchestrator};
 use post_prod::{run_assemble_video, AssembleVideoOptions};
@@ -23,6 +23,23 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub const DEFAULT_DRIVE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Invalid values must not be treated as omitted options: the defaults are
+/// real execution and every shot in the project.
+fn batch_option<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    name: &str,
+    alias: &str,
+) -> HostResult<Option<T>> {
+    let (primary, other) = (args.get(name), args.get(alias));
+    if primary.is_some() && other.is_some() && primary != other {
+        return Err(HostError::invalid_args(format!("Conflicting {name} and {alias}")));
+    }
+    primary.or(other).map(|value| {
+        serde_json::from_value(value.clone())
+            .map_err(|_| HostError::invalid_args(format!("Invalid Flow option '{name}'")))
+    }).transpose()
+}
 
 #[derive(Clone)]
 pub struct FlowSubsystem {
@@ -155,7 +172,7 @@ impl FlowSubsystem {
             .unwrap_or(true);
 
         let flow_studio_root = resolve_flow_studio_root(workspace_root);
-        let (project_dir, ledger) =
+        let (project_dir, mut ledger) =
             init_flow_project_on_disk(&flow_studio_root, project_dir_name, &manifest, overwrite)?;
 
         let auto_advance = args
@@ -163,6 +180,10 @@ impl FlowSubsystem {
             .or_else(|| args.get("auto_advance_videos"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if ledger.auto_advance_videos != auto_advance {
+            ledger.auto_advance_videos = auto_advance;
+            write_json_atomic(&project_dir.join("jobs.json"), &ledger)?;
+        }
         self.drive_watcher
             .watch_project(project_dir.clone(), auto_advance);
 
@@ -183,6 +204,16 @@ impl FlowSubsystem {
         workspace_root: &Path,
         args: &Value,
     ) -> HostResult<Value> {
+        self.execute_flow_batch_run_for_session(workspace_root, args, None)
+            .await
+    }
+
+    pub async fn execute_flow_batch_run_for_session(
+        &self,
+        workspace_root: &Path,
+        args: &Value,
+        session_id: Option<String>,
+    ) -> HostResult<Value> {
         let stage = args
             .get("stage")
             .and_then(Value::as_str)
@@ -191,40 +222,28 @@ impl FlowSubsystem {
             })?
             .to_string();
         let project_dir = resolve_target_project_dir(workspace_root, args)?;
-        let shot_ids: Option<Vec<String>> = args
-            .get("shotIds")
-            .or_else(|| args.get("shot_ids"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            });
-        let dry_run = args
-            .get("dryRun")
-            .or_else(|| args.get("dry_run"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-        let auto_advance_videos = args
-            .get("autoAdvanceVideos")
-            .or_else(|| args.get("auto_advance_videos"))
-            .and_then(Value::as_bool);
+        let shot_ids = batch_option(args, "shotIds", "shot_ids")?;
+        let dry_run = batch_option(args, "dryRun", "dry_run")?.unwrap_or(false);
+        let force = batch_option(args, "force", "force")?.unwrap_or(false);
+        let auto_advance_videos = batch_option(args, "autoAdvanceVideos", "auto_advance_videos")?;
 
-        self.drive_watcher
-            .watch_project_opt(project_dir.clone(), auto_advance_videos);
-
-        self.orchestrator
-            .run_batch(FlowBatchRunRequest {
-                project_dir,
-                stage,
-                shot_ids,
-                dry_run,
-                force,
-                auto_advance_videos,
-            })
-            .await
+        let result = self.orchestrator
+            .run_batch_for_session(
+                FlowBatchRunRequest {
+                    project_dir: project_dir.clone(),
+                    stage,
+                    shot_ids,
+                    dry_run,
+                    force,
+                    auto_advance_videos,
+                },
+                session_id,
+            )
+            .await?;
+        if !dry_run {
+            self.drive_watcher.watch_project_opt(project_dir, auto_advance_videos);
+        }
+        Ok(result)
     }
 
     /// Tool 4: `flow_get_status` (pure offline Rust ledger & disk reconciliation)
@@ -235,10 +254,27 @@ impl FlowSubsystem {
     ) -> HostResult<Value> {
         let project_dir = resolve_target_project_dir(workspace_root, args)?;
         let manifest = load_manifest_from_dir(&project_dir)?;
-        let mut ledger = load_or_init_jobs_ledger(&project_dir, &manifest)?;
-        if reconcile_ledger_with_disk(&project_dir, &manifest, &mut ledger) {
-            write_json_atomic(&project_dir.join("jobs.json"), &ledger)?;
-        }
+        let ledger = read_jobs_ledger(&project_dir, &manifest)?;
+
+        let live_batch_active = self.orchestrator.is_batch_active_for_project(&project_dir);
+        let stale_running_state = !live_batch_active
+            && matches!(
+                ledger.queue_state,
+                FlowQueueState::Running | FlowQueueState::CoolingDown
+            );
+        let unconfirmed_submitted_shots: Vec<String> = if live_batch_active {
+            Vec::new()
+        } else {
+            ledger
+                .shots
+                .iter()
+                .filter(|s| {
+                    s.image_status == ShotStageStatus::Submitted
+                        || s.video_status == ShotStageStatus::Submitted
+                })
+                .map(|s| s.shot_id.clone())
+                .collect()
+        };
 
         let total = ledger.shots.len();
         let images_done = ledger
@@ -257,12 +293,26 @@ impl FlowSubsystem {
             .filter(|s| s.video_status == ShotStageStatus::Succeeded)
             .count();
 
+        let stale_warning = if stale_running_state || !unconfirmed_submitted_shots.is_empty() {
+            Some(format!(
+                "No live Flow batch is running in gcb-host (jobs.json queueState='{}', unconfirmedSubmittedShots={:?}). Inspect Google Flow & local folders before resuming or forcing re-submission.",
+                ledger.queue_state.as_str(),
+                unconfirmed_submitted_shots
+            ))
+        } else {
+            None
+        };
+
         Ok(json!({
             "ok": true,
             "projectId": ledger.project_id,
             "title": ledger.title,
             "projectDir": project_dir.to_string_lossy(),
             "queueState": ledger.queue_state,
+            "liveBatchActive": live_batch_active,
+            "staleRunningState": stale_running_state,
+            "unconfirmedSubmittedShots": unconfirmed_submitted_shots,
+            "staleWarning": stale_warning,
             "activeStage": ledger.active_stage,
             "pauseReason": ledger.pause_reason,
             "pauseDetail": ledger.pause_detail,
@@ -498,14 +548,21 @@ pub fn resolve_target_project_dir(workspace_root: &Path, args: &Value) -> HostRe
         HostError::invalid_path(format!("Cannot canonicalize workspace root: {e}"))
     })?;
     let studio_root = resolve_flow_studio_root(workspace_root);
-    let selector = args
-        .get("projectDir")
-        .or_else(|| args.get("project_dir"))
-        .or_else(|| args.get("projectId"))
-        .or_else(|| args.get("project_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let project_dir = batch_option::<String>(args, "projectDir", "project_dir")?;
+    let project_id = batch_option::<String>(args, "projectId", "project_id")?;
+    if [project_dir.as_deref(), project_id.as_deref()]
+        .into_iter().flatten().any(|s| s.trim().is_empty())
+    {
+        return Err(HostError::invalid_args("Empty Flow project selector"));
+    }
+    if let (Some(dir), Some(id)) = (&project_dir, &project_id) {
+        let dir = resolve_target_project_dir(workspace_root, &json!({"projectDir": dir}))?;
+        if load_manifest_from_dir(&dir)?.project_id != id.trim() {
+            return Err(HostError::invalid_args("Flow projectDir and projectId do not match"));
+        }
+        return Ok(dir);
+    }
+    let selector = project_dir.as_deref().or(project_id.as_deref()).map(str::trim);
 
     let verify_inside_workspace = |p: &Path| -> HostResult<PathBuf> {
         let canon = std::fs::canonicalize(p).map_err(|e| {

@@ -452,6 +452,7 @@ export class AgentRuntime {
   private pendingFileLockBatch: PendingFileLockBatchState | null = null;
   private unsubscribeAdapter: (() => void) | null = null;
   private unsubscribeHostDisconnect: (() => void) | null = null;
+  private activeFlowBatchInFlight = false;
 
   constructor(
     private readonly adapter: PlatformAdapter,
@@ -531,19 +532,10 @@ export class AgentRuntime {
             this.emit();
           }
         },
-        onJobCompleted: (job, notification) => {
+        onJobCompleted: (job, notification, testStatus) => {
           this.mailboxQueue.push(notification);
           if (this.current) {
-            const lower = job.commandLine.toLowerCase();
-            if (
-              lower.includes('test') ||
-              lower.includes('vitest') ||
-              lower.includes('pytest') ||
-              lower.includes('jest') ||
-              lower.includes('cargo check')
-            ) {
-              this.current.testStatus = job.exitCode === 0 ? 'passed' : 'failed';
-            }
+            this.applyHostTestStatus(testStatus);
             this.appendLog(
               'tool',
               `后台作业完成 (${job.jobId})：${job.commandLine} [exit ${job.exitCode ?? -1}]`,
@@ -879,13 +871,14 @@ export class AgentRuntime {
       if (op.status === 'IN_FLIGHT') {
         const status = await this.host.operationStatus(op.operationId);
         if (status.found && status.state === 'SUCCEEDED') {
-          op.status = 'SUCCEEDED';
-          op.result = {
-            id: op.callId,
-            ok: true,
-            data: status.cachedResult ?? {},
-          };
-          this.appendLog('info', `对账恢复：操作 ${op.toolName} (${op.callId}) 已在 Host 成功完成`);
+          const { item } = resolveToolResultOutcome(op.toolName, status.cachedResult ?? {}, op.callId);
+          op.status = item.ok ? 'SUCCEEDED' : 'FAILED';
+          op.result = item;
+          this.applyToolTestStatus(op.toolName, item);
+          this.appendLog(
+            item.ok ? 'info' : 'error',
+            `对账恢复：操作 ${op.toolName} (${op.callId}) ${item.ok ? '已在 Host 成功完成' : '执行失败'}`,
+          );
         } else if (status.found && status.state === 'FAILED' && status.error) {
           op.status = 'FAILED';
           op.result = {
@@ -895,8 +888,10 @@ export class AgentRuntime {
               code: status.error.code as ErrorCode,
               message: status.error.message,
               retryable: status.error.retryable,
+              ...(status.error.details ? { details: status.error.details } : {}),
             },
           };
+          this.applyToolTestStatus(op.toolName, op.result);
         } else if (op.toolName === 'poll_job' && !status.found) {
           op.status = 'FAILED';
           op.result = {
@@ -1233,12 +1228,18 @@ export class AgentRuntime {
    * Continues an existing root session (after `COMPLETED` or `PAUSED`) inside the same
    * conversation thread without clearing chat history, diff logs, or re-sending the full system prompt.
    */
-  async continueUserConversation(input: ContinueConversationInput): Promise<TaskCheckpoint> {
+  async continueUserConversation(
+    input: ContinueConversationInput,
+    queued?: QueuedFollowUpMessage,
+  ): Promise<TaskCheckpoint> {
     const cp = this.current;
     if (!cp) {
       throw new Error('当前无历史会话可继续，请直接发起新任务');
     }
 
+    if (cp.pendingFollowUp) {
+      throw new Error('请先核对并处理待发的排队消息，或停止当前任务');
+    }
     const trimmed = input.userMessage.trim();
     if (!trimmed) {
       throw new Error('请输入要发送的消息内容');
@@ -1259,7 +1260,9 @@ export class AgentRuntime {
     this.consecutivePollErrors = 0;
     this.ignoredPreEditSignatures.clear();
 
+    const previousEpoch = this.runEpoch;
     const snap = input.initialSnapshot ?? (await this.adapter.snapshot());
+    if (this.current !== cp || this.runEpoch !== previousEpoch) return cp;
     if (
       cp.binding.conversationKey === 'conv:new' &&
       snap.documentId === cp.binding.documentId &&
@@ -1310,7 +1313,7 @@ export class AgentRuntime {
       cp.agentAllowedCommands = input.agentAllowedCommands;
     }
 
-    this.runEpoch += 1;
+    const continuationEpoch = ++this.runEpoch;
     const needsBootstrap = cp.protocolBootstrapped === false;
     const [bound, continueMcpSnap] = await Promise.all([
       this.host.bindSession({
@@ -1326,6 +1329,8 @@ export class AgentRuntime {
         ? this.host.listMcpServers(cp.binding.workspaceId).catch(() => null)
         : Promise.resolve(null),
     ]);
+    if (this.current !== cp || this.runEpoch !== continuationEpoch) return cp;
+    if (queued && (cp.followUpQueue?.[0] !== queued || queued.text !== trimmed)) return cp;
     if (continueMcpSnap) {
       this.mcpCatalog.updateSnapshot(continueMcpSnap);
     }
@@ -1521,8 +1526,16 @@ export class AgentRuntime {
       parts: [{ kind: 'text', text: trimmed }],
     });
     this.adapter.markTurnBaseline(snap);
+    if (queued) {
+      // Move the item and its attachments into the outbound record in a single checkpoint.
+      cp.followUpQueue!.shift();
+      cp.pendingFollowUp = {
+        ...queued, state: 'ready', attachmentCount: queued.images?.length ?? 0,
+      };
+    }
     await this.persistAndEmit();
 
+    if (this.current !== cp || this.runEpoch !== continuationEpoch) return cp;
     if (shouldSendNow && !input.deferOutboundSend) {
       await this.confirmAndSendPending({ initialSnapshot: snap });
     }
@@ -2987,6 +3000,7 @@ export class AgentRuntime {
         cp.round = targetRound;
         cp.requestId = targetRequestId;
         cp.pendingOutboundText = null;
+        delete cp.pendingFollowUp;
         cp.pendingNextRequestId = null;
         cp.pendingNextRound = null;
         cp.lastSubmittedOutboundText = outboundText;
@@ -3031,20 +3045,38 @@ export class AgentRuntime {
       this.pausedByUser = false;
       this.stoppedByUser = false;
       this.pausedByUiDisconnect = false;
-      if (this.pendingSteerImages.length > 0) {
-        const steerImages = this.pendingSteerImages;
+      const pending = cp.pendingFollowUp;
+      if (pending?.state === 'submitting' && !options?.forceResend) {
+        await this.transitionToPaused('排队消息送达未确认，请核对网页记录，不会自动重发');
+        return;
+      }
+      const steerImages = pending ? pending.images ?? [] : this.pendingSteerImages;
+      if (pending && (steerImages.length !== pending.attachmentCount ||
+          steerImages.some((file) => !file.dataUrl && !file.sourcePath))) {
+        await this.transitionToPaused('排队消息附件缺失，请重新添加后发送');
+        return;
+      }
+      if (steerImages.length > 0) {
+        if (!preSnap || preSnap.documentId !== cp.binding.documentId ||
+            preSnap.conversationKey !== cp.binding.conversationKey) {
+          await this.transitionToPaused('请切回绑定会话后再上传附件');
+          return;
+        }
         if (this.adapter.syncComposerImages) {
           try {
             await this.adapter.syncComposerImages({ images: steerImages, replaceAll: true });
+            if (isSendStale()) return;
             this.pendingSteerImages = [];
           } catch (err) {
+            if (isSendStale()) return;
             await this.transitionToPaused(
               `图片上传到 ${platformLabel} 失败：${err instanceof Error ? err.message : String(err)}`,
             );
             return;
           }
         } else {
-          this.pendingSteerImages = [];
+          await this.transitionToPaused('当前页面不支持上传附件，消息尚未发送');
+          return;
         }
       }
       const wasNewConversation = cp.binding.conversationKey === 'conv:new';
@@ -3055,7 +3087,7 @@ export class AgentRuntime {
       let receipt: SendReceipt | null = null;
       let sendRetriesUsed = 0;
       let alreadySubmittedSnap: ConversationSnapshot | null = null;
-      const maxSendAttempts = this.sendMaxRetries;
+      const maxSendAttempts = pending ? 0 : this.sendMaxRetries;
 
       for (let attempt = 0; attempt <= maxSendAttempts; attempt += 1) {
         if (this.pauseRequested || this.stopRequested || isSendStale()) {
@@ -3075,6 +3107,11 @@ export class AgentRuntime {
             ...(options?.desiredModel ? { desiredModel: options.desiredModel } : {}),
             ...(activeAttachment ? { attachment: activeAttachment.attachment } : {}),
           };
+          if (pending) {
+            pending.state = 'submitting';
+            await this.persistAndEmit();
+            if (isSendStale() || this.pauseRequested || this.stopRequested) return;
+          }
           receipt = await this.adapter.send(
             sendText,
             {
@@ -3113,6 +3150,7 @@ export class AgentRuntime {
         }
 
         const sendDecision = classifySendFailure(receipt.error);
+        if (pending && receipt.error?.code === 'USER_REJECTED') pending.state = 'ready';
         if (sendDecision.category === 'platform_blocked') {
           cp.platformBlockedPaused = true;
           this.subagentContext?.onPlatformBlocked?.();
@@ -3214,6 +3252,7 @@ export class AgentRuntime {
       cp.round = targetRound;
       cp.requestId = targetRequestId;
       cp.pendingOutboundText = null;
+      delete cp.pendingFollowUp;
       cp.pendingNextRequestId = null;
       cp.pendingNextRound = null;
       cp.lastSubmittedOutboundText = outboundText;
@@ -3704,7 +3743,7 @@ export class AgentRuntime {
 
   private isStaleRecoverableOutbound(cp: TaskCheckpoint): boolean {
     const text = cp.pendingOutboundText;
-    if (!text) return false;
+    if (!text || cp.pendingFollowUp) return false;
     // Never silently discard real unsubmitted local tool results, job wakeups, or file-lock confirmations.
     if (
       text.includes('以下为本地工具执行结果（GCB/1') ||
@@ -3850,6 +3889,7 @@ export class AgentRuntime {
           cp.requestId = targetRequestId;
           cp.lastSubmittedOutboundText = cp.pendingOutboundText;
           cp.pendingOutboundText = null;
+          delete cp.pendingFollowUp;
           cp.pendingNextRound = null;
           cp.pendingNextRequestId = null;
           promotedPendingOutbound = true;
@@ -3969,7 +4009,9 @@ export class AgentRuntime {
     this.missingEnvelopeBudget.noteExplicitUserAction();
     this.loopGuard.acknowledgeUserContinue();
     this.failureTracker.reset();
+    const resumeEpoch = this.runEpoch;
     const snap = await this.adapter.snapshot();
+    if (this.current !== cp || this.runEpoch !== resumeEpoch) return;
 
     if (
       cp.binding.conversationKey === 'conv:new' &&
@@ -4012,10 +4054,11 @@ export class AgentRuntime {
       cp.binding.tabId = options.tabId;
     }
     cp.binding.route = snap.route;
-    this.runEpoch += 1;
-    if (!(await this.ensureHostSessionBound(cp))) {
-      return;
-    }
+    // Returning to the same batch must not invalidate the promises delivering its results.
+    if (!this.activeToolBatch && !this.activeJobWait) this.runEpoch += 1;
+    const boundEpoch = this.runEpoch;
+    if (!(await this.ensureHostSessionBound(cp))) return;
+    if (this.current !== cp || this.runEpoch !== boundEpoch) return;
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
     this.pausedByUser = false;
@@ -4067,9 +4110,13 @@ export class AgentRuntime {
         cp.requestId = targetRequestId;
         cp.lastSubmittedOutboundText = cp.pendingOutboundText;
         cp.pendingOutboundText = null;
+        delete cp.pendingFollowUp;
         cp.pendingNextRound = null;
         cp.pendingNextRequestId = null;
         cp.lastProcessedTurnSignature = null;
+      } else if (cp.pendingFollowUp?.state === 'submitting') {
+        await this.transitionToPaused('排队消息送达未确认，请核对网页记录，不会自动重发');
+        return;
       } else if (leftGenerating && this.isStaleRecoverableOutbound(cp)) {
         cp.pendingOutboundText = null;
         cp.pendingNextRound = null;
@@ -4256,6 +4303,9 @@ export class AgentRuntime {
     const targetCp = this.current;
     const isStopStale = () => this.runEpoch !== stopEpoch || this.current !== targetCp;
     this.stopRequested = true;
+    this.activeToolBatch = false;
+    this.activeSubagentWait = false;
+    this.activeJobWait = false;
     this.stoppedByUser = true;
     this.pauseRequested = true;
     this.pausedByUser = false;
@@ -4270,7 +4320,17 @@ export class AgentRuntime {
     }
 
     await this.adapter.stopGeneration().catch(() => undefined);
+    if (isStopStale()) return;
     await this.jobReactor.stopAll().catch(() => undefined);
+    if (isStopStale()) return;
+
+    if (this.activeFlowBatchInFlight) {
+      this.activeFlowBatchInFlight = false;
+      await this.host
+        .pauseFlowBatch?.({ reason: 'USER_STOPPED_TASK' })
+        .catch(() => undefined);
+      if (isStopStale()) return;
+    }
 
     if (!this.subagentContext && this.orchestrator) {
       await this.orchestrator.stopAll().catch(() => undefined);
@@ -4298,14 +4358,15 @@ export class AgentRuntime {
       }
 
       await this.host.closeSession(targetCp.sessionId).catch(() => undefined);
+      if (isStopStale()) return;
       this.boundFolderSessions.clear();
       this.needsHostRebind = true;
-      if (isStopStale()) return;
 
       targetCp.pendingApproval = null;
       targetCp.pendingFileLock = null;
       this.pendingFileLockBatch = null;
       targetCp.pendingOutboundText = null;
+      delete targetCp.pendingFollowUp;
       targetCp.lastSubmittedOutboundText = null;
       targetCp.sendingOutbound = false;
       targetCp.timeoutPaused = false;
@@ -5349,14 +5410,14 @@ export class AgentRuntime {
         cp.phaseStartedAtMs = Date.now();
         cp.currentActivity = '后台异步命令仍在运行，等待退出后自动唤醒主代理...';
         this.appendLog('info', '进入 WAIT_JOBS 零轮询挂起态，等待后台作业退出自动唤醒');
-        await this.persistAndEmit();
-
         const jobWaitEpoch = this.runEpoch;
         this.activeJobWait = true;
         try {
+          await this.persistAndEmit();
+          if (this.current !== cp || this.runEpoch !== jobWaitEpoch) return;
           await this.jobReactor.waitForJobOrActivity();
         } finally {
-          this.activeJobWait = false;
+          if (this.current === cp && this.runEpoch === jobWaitEpoch) this.activeJobWait = false;
         }
         if (this.stopRequested || this.runEpoch !== jobWaitEpoch || this.current !== cp) return;
 
@@ -5383,6 +5444,10 @@ export class AgentRuntime {
         ]
           .filter(Boolean)
           .join('\n');
+        if (this.pauseRequested || this.pausedByRouteSwitch) {
+          await this.transitionToPaused(cp.pauseReason ?? '后台作业已完成，结果待发送');
+          return;
+        }
         const platformLabel = resolvePlatformStatusLabel(cp.platform);
         const willAutoSend =
           cp.autoSend && (this.uiPanelConnected || Boolean(this.subagentContext));
@@ -5587,10 +5652,7 @@ export class AgentRuntime {
               cp.modifiedFiles.push(f);
             }
           }
-          const exportedTest = this.normalizeTestStatus(exported.session.lastTestStatus);
-          if (exportedTest !== 'unknown' && exportedTest !== 'not_run') {
-            cp.testStatus = exportedTest;
-          }
+          if (this.current === cp) this.applyHostTestStatus(exported.session.lastTestStatus);
         }
       } catch {
         // Keep tracked local status if export unavailable
@@ -5712,29 +5774,21 @@ export class AgentRuntime {
         !this.pauseRequested &&
         this.current === cp
       ) {
-        const nextQueued = cp.followUpQueue.shift()!;
+        const nextQueued = cp.followUpQueue[0]!;
         this.appendLog('info', `自动开始执行下一条排队消息：${nextQueued.text.slice(0, 80)}`);
-        await this.persistAndEmit();
         try {
-          // Queued images are uploaded together with the text right before this message is sent.
-          this.pendingSteerImages =
-            nextQueued.images && nextQueued.images.length > 0 ? [...nextQueued.images] : [];
           await this.continueUserConversation({
             userMessage: nextQueued.text,
             mode: cp.mode,
             approvalPolicy: this.approvalPolicy,
             autoSend: cp.autoSend,
             agentAllowedCommands: cp.agentAllowedCommands,
-          });
+          }, nextQueued);
         } catch (err) {
-          this.pendingSteerImages = [];
-          if (this.current === cp) {
-            cp.followUpQueue = [nextQueued, ...(cp.followUpQueue ?? [])];
-            this.appendLog(
-              'error',
-              `自动发送排队消息失败（已保留在队列中）：${err instanceof Error ? err.message : String(err)}`,
-            );
-            await this.persistAndEmit();
+          if (this.current === cp && (cp.pendingFollowUp?.id === nextQueued.id || cp.followUpQueue?.includes(nextQueued))) {
+            const reason = `自动发送排队消息失败（已保留）：${err instanceof Error ? err.message : String(err)}`;
+            this.appendLog('error', reason);
+            await this.transitionToPaused(reason);
           }
         }
       }
@@ -5783,11 +5837,11 @@ export class AgentRuntime {
   ): Promise<void> {
     if (!this.current) return;
     const cp = this.current;
-    if (!(await this.ensureHostSessionBound(cp))) {
-      return;
-    }
+    const executionEpoch = this.runEpoch;
     this.activeToolBatch = true;
     try {
+      if (!(await this.ensureHostSessionBound(cp))) return;
+      if (this.current !== cp || this.runEpoch !== executionEpoch || this.stopRequested) return;
       await this.executeToolBatchInner(
         cp,
         calls,
@@ -5796,7 +5850,7 @@ export class AgentRuntime {
         resumeBatch,
       );
     } finally {
-      this.activeToolBatch = false;
+      if (this.current === cp && this.runEpoch === executionEpoch) this.activeToolBatch = false;
     }
   }
 
@@ -5880,6 +5934,7 @@ export class AgentRuntime {
           };
           cp.operations.push(tracked);
           const item = await this.invokeSingleCall(call, opId, undefined);
+          if (isBatchAborted()) return;
           tracked.status = item.ok ? 'SUCCEEDED' : 'FAILED';
           tracked.result = compactTrackedResult(item);
           resultsById.set(call.id, item);
@@ -5925,6 +5980,7 @@ export class AgentRuntime {
         };
         cp.operations.push(readTracked);
         const item = await this.invokeSingleCall(call, readOpId, undefined);
+        if (isBatchAborted()) return;
         readTracked.status = item.ok ? 'SUCCEEDED' : 'FAILED';
         readTracked.result = compactTrackedResult(item);
         resultsById.set(call.id, item);
@@ -5982,16 +6038,14 @@ export class AgentRuntime {
           cp.phaseStartedAtMs = Date.now();
         }
         cp.currentActivity = describeToolCallActivity(call);
-        await this.persistAndEmit();
-
-        if (willWaitSubagents) {
-          this.activeSubagentWait = true;
-        }
+        if (willWaitSubagents) this.activeSubagentWait = true;
         let orchRes: Awaited<ReturnType<SubagentOrchestratorDelegate['handleOrchestrationCall']>>;
         try {
+          await this.persistAndEmit();
+          if (isBatchAborted()) return;
           orchRes = await this.orchestrator.handleOrchestrationCall(cp, call);
         } finally {
-          this.activeSubagentWait = false;
+          if (!isBatchAborted()) this.activeSubagentWait = false;
         }
         if (isBatchAborted()) return;
         if (cp.state === 'WAIT_SUBAGENTS') {
@@ -6262,6 +6316,7 @@ export class AgentRuntime {
       };
       cp.operations.push(tracked);
       await this.persistAndEmit();
+      if (isBatchAborted()) return;
 
       let resultItem: ToolResultItem;
       if (reactorTargetJob) {
@@ -6270,7 +6325,7 @@ export class AgentRuntime {
         try {
           waited = await this.jobReactor.waitForJobOrActivity(reactorTargetJob.jobId);
         } finally {
-          this.activeJobWait = false;
+          if (!isBatchAborted()) this.activeJobWait = false;
         }
         if (isBatchAborted()) return;
         const snapJob = waited.job ?? this.jobReactor.getJob(reactorTargetJob.jobId) ?? reactorTargetJob;
@@ -6309,6 +6364,7 @@ export class AgentRuntime {
           : 'FAILED';
       tracked.result = compactTrackedResult(resultItem);
       resultsById.set(call.id, resultItem);
+      this.applyToolTestStatus(call.name, resultItem);
 
       if (resultItem.ok && resultItem.data) {
         if (call.name === 'edit_files' || call.name === 'write_file') {
@@ -6327,7 +6383,6 @@ export class AgentRuntime {
                 cp.modifiedFiles.push(labelPath);
               }
             }
-            cp.testStatus = 'pending_retest';
           }
         } else if (call.name === 'start_job') {
           cmdCount += 1;
@@ -6392,8 +6447,6 @@ export class AgentRuntime {
               resultItem.data.note =
                 'Command still running in background; completion will be auto-delivered to mailbox (no need to poll unless streaming logs needed)';
             }
-          } else {
-            this.updateTestStatusFromCommand(call, resultItem.data);
           }
         }
       } else if (resultItem.error) {
@@ -7056,6 +7109,12 @@ export class AgentRuntime {
       };
     }
     const cp = this.current;
+    const invocationEpoch = this.runEpoch;
+    const isStale = () => this.current !== cp || this.runEpoch !== invocationEpoch;
+    const staleResult: ToolResultItem = {
+      id: call.id, ok: false,
+      error: { code: 'SESSION_MISMATCH', message: '任务已切换或停止', retryable: false },
+    };
 
     if (!fromPrefetch) {
       const prefetched = this.prefetchCache.consume(cp.sessionId, cp.requestId, cp.round, call);
@@ -7113,18 +7172,31 @@ export class AgentRuntime {
 
     try {
       const effectiveTarget = target ?? (await this.resolveToolExecutionTarget(cp, call));
+      if (isStale()) return staleResult;
       const execSessionId = effectiveTarget.sessionId;
       const execWorkspaceId = effectiveTarget.workspaceId;
       const execArgs = effectiveTarget.forwardedArgs;
 
-      let data = await this.host.callTool({
-        sessionId: execSessionId,
-        workspaceId: execWorkspaceId,
-        operationId,
-        name: call.name,
-        args: execArgs,
-        approvalId,
-      });
+      let data: Record<string, unknown>;
+      const isFlowBatchCall = call.name === 'flow_batch_run';
+      if (isFlowBatchCall) {
+        this.activeFlowBatchInFlight = true;
+      }
+      try {
+        data = await this.host.callTool({
+          sessionId: execSessionId,
+          workspaceId: execWorkspaceId,
+          operationId,
+          name: call.name,
+          args: execArgs,
+          approvalId,
+        });
+      } finally {
+        if (isFlowBatchCall && !isStale()) {
+          this.activeFlowBatchInFlight = false;
+        }
+      }
+      if (isStale()) return staleResult;
 
       if (
         call.name === 'run_command' &&
@@ -7143,6 +7215,7 @@ export class AgentRuntime {
         );
       }
 
+      if (isStale()) return staleResult;
       const durationMs =
         typeof data.durationMs === 'number' ? data.durationMs : Date.now() - startedAtMs;
       const exitCode = typeof data.exitCode === 'number' ? data.exitCode : null;
@@ -7191,8 +7264,16 @@ export class AgentRuntime {
         data = cleaned;
       }
 
+      if (call.name.startsWith(LOCAL_MCP_PREFIX) && data.isError === true && typeof data.text === 'string') {
+        data = {
+          ...data,
+          text: this.mcpCatalog.enrichErrorWithSchema(call.name, data.text),
+        };
+      }
+
       const rawOutputJson = buildCompactLogOutputPreview(call.name, data);
       const isCmdFailed = exitCode !== null && exitCode !== 0;
+      const resolvedOutcome = resolveToolResultOutcome(call.name, data, call.id);
 
       this.appendLog(
         'tool',
@@ -7200,7 +7281,7 @@ export class AgentRuntime {
         rawOutputJson.slice(0, 1200),
         {
           toolName: call.name,
-          status: isCmdFailed ? 'error' : 'ok',
+          status: isCmdFailed || resolvedOutcome.isInnerFailure ? 'error' : 'ok',
           durationMs,
           exitCode,
           commandLine,
@@ -7215,20 +7296,10 @@ export class AgentRuntime {
         },
       );
 
-      if (call.name.startsWith(LOCAL_MCP_PREFIX) && data.isError === true && typeof data.text === 'string') {
-        data = {
-          ...data,
-          text: this.mcpCatalog.enrichErrorWithSchema(call.name, data.text),
-        };
-      }
-
-      return {
-        id: call.id,
-        ok: true,
-        data,
-      };
+      return resolvedOutcome.item;
     } catch (err) {
       const durationMs = Date.now() - startedAtMs;
+      if (isStale()) return staleResult;
       const rawProtoErr = this.toProtocolError(err);
       const protoErr = call.name.startsWith(LOCAL_MCP_PREFIX)
         ? {
@@ -7264,6 +7335,8 @@ export class AgentRuntime {
     target?: { sessionId: string; workspaceId: string },
   ): Promise<Record<string, unknown>> {
     const cp = this.current!;
+    const pollEpoch = this.runEpoch;
+    const isCurrent = () => this.current === cp && this.runEpoch === pollEpoch;
     const pollSessionId = target?.sessionId ?? cp.sessionId;
     const pollWorkspaceId = target?.workspaceId ?? cp.binding.workspaceId;
     cp.activeJobId = jobId;
@@ -7275,7 +7348,7 @@ export class AgentRuntime {
     let outCursor = initialOutCursor;
     let errCursor = initialErrCursor;
 
-    while (!this.stopRequested) {
+    while (!this.stopRequested && isCurrent()) {
       const polled = await this.host.pollJob({
         sessionId: pollSessionId,
         workspaceId: pollWorkspaceId,
@@ -7284,6 +7357,7 @@ export class AgentRuntime {
         stderrCursor: errCursor,
         waitMs: this.jobPollIntervalMs,
       });
+      if (!isCurrent()) break;
 
       if (typeof polled.stdout === 'string' && polled.stdout.length > 0) {
         outChunks = (outChunks + polled.stdout).slice(-32_768);
@@ -7309,7 +7383,7 @@ export class AgentRuntime {
       }
     }
 
-    cp.activeJobId = null;
+    if (isCurrent()) cp.activeJobId = null;
     throw new NativeRpcError({
       code: 'USER_REJECTED',
       message: 'Job stopped by user',
@@ -7445,28 +7519,19 @@ export class AgentRuntime {
     }
   }
 
-  private updateTestStatusFromCommand(
-    call: ToolCallItem,
-    data: Record<string, unknown>,
-  ): void {
-    if (!this.current) return;
-    const label = `${String(call.args.program ?? '')} ${Array.isArray(call.args.args) ? call.args.args.join(' ') : ''} ${String(call.args.script ?? '')}`.toLowerCase();
-    if (
-      label.includes('test') ||
-      label.includes('vitest') ||
-      label.includes('pytest') ||
-      label.includes('jest')
-    ) {
-      const code = typeof data.exitCode === 'number' ? data.exitCode : -1;
-      this.current.testStatus = code === 0 ? 'passed' : 'failed';
+  private applyToolTestStatus(toolName: string, result: ToolResultItem): void {
+    const edit = toolName === 'edit_files' || toolName === 'write_file';
+    if (!edit && !['run_command', 'start_job', 'poll_job'].includes(toolName)) return;
+    if (this.current && edit && result.ok && result.data?.rolledBack !== true) {
+      this.current.testStatus = 'pending_retest';
     }
+    this.applyHostTestStatus(result.ok ? result.data?.testStatus : result.error?.details?.testStatus);
   }
 
-  private normalizeTestStatus(raw: string): TaskCheckpoint['testStatus'] {
-    if (raw === 'passed' || raw === 'failed' || raw === 'pending_retest' || raw === 'not_run') {
-      return raw;
+  private applyHostTestStatus(raw: unknown): void {
+    if (this.current && (raw === 'passed' || raw === 'failed' || raw === 'pending_retest')) {
+      this.current.testStatus = raw;
     }
-    return 'unknown';
   }
 
   private waitForUserApproval(): Promise<'allow_once' | 'reject'> {
@@ -8700,12 +8765,13 @@ export class AgentRuntime {
     });
   }
 
-  private toProtocolError(err: unknown): { code: ErrorCode; message: string; retryable: boolean } {
+  private toProtocolError(err: unknown): NonNullable<ToolResultItem['error']> {
     if (err instanceof NativeRpcError) {
       return {
         code: err.code,
         message: err.message,
         retryable: err.retryable,
+        ...(err.details ? { details: err.details } : {}),
       };
     }
     return {
@@ -8727,4 +8793,71 @@ export class AgentRuntime {
       cb(this.current ? structuredClone(this.current) : null);
     }
   }
+}
+
+/**
+ * Normalizes inner tool result payloads (`pausedNeedsHuman: true` or `data.ok === false`, such as
+ * `flow_batch_run` pauses or missing-approval blocks) so they are NEVER masked by an outer `ok: true`,
+ * while preserving the complete structured `data` payload alongside a protocol `error`.
+ */
+export function resolveToolResultOutcome(
+  callName: string,
+  data: Record<string, unknown>,
+  callId: string,
+): { item: ToolResultItem; isInnerFailure: boolean } {
+  if (callName.startsWith(LOCAL_MCP_PREFIX) && data.isError === true) {
+    const message = typeof data.text === 'string' && data.text.trim() ? data.text : 'MCP 工具执行失败';
+    return {
+      item: {
+        id: callId,
+        ok: false,
+        error: { code: 'MCP_TOOL_ERROR', message: message.slice(0, 2000), retryable: false, details: data },
+      },
+      isInnerFailure: true,
+    };
+  }
+  const innerPaused = data.pausedNeedsHuman === true;
+  const innerFailed = innerPaused || data.ok === false;
+  if (!innerFailed) {
+    return {
+      item: {
+        id: callId,
+        ok: true,
+        data,
+      },
+      isInnerFailure: false,
+    };
+  }
+
+  const reason =
+    typeof data.reason === 'string' && data.reason.trim()
+      ? data.reason.trim()
+      : typeof data.blockedReason === 'string' && data.blockedReason.trim()
+        ? data.blockedReason.trim()
+        : 'TOOL_REPORTED_FAILURE';
+  const detail =
+    typeof data.detail === 'string' && data.detail.trim()
+      ? data.detail.trim()
+      : typeof data.message === 'string' && data.message.trim()
+        ? data.message.trim()
+        : `${callName} reported ok=false (${reason})`;
+  const code: ErrorCode =
+    reason === 'MISSING_APPROVED_FRAMES' ||
+    (data.approvalRequired === true && !innerPaused)
+      ? 'APPROVAL_REQUIRED'
+      : 'PLATFORM_BLOCKED';
+
+  return {
+    item: {
+      id: callId,
+      ok: false,
+      error: {
+        code,
+        message: `[${reason}] ${detail}`,
+        retryable: false,
+      },
+      data,
+    },
+    isInnerFailure: true,
+  };
 }

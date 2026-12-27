@@ -27,6 +27,8 @@ import {
   FlowLoopbackAssetTicket,
   FlowLoopbackUploadTicket,
   FlowNetHookEvent,
+  FlowTrustedInputAction,
+  FlowTrustedInputResponseMessage,
 } from './types';
 
 export type ExecShotCommand = Extract<FlowHostCommand, { type: 'flow.exec_shot' }>;
@@ -45,7 +47,13 @@ export interface FlowControllerDeps {
   /** Saves generated Flow media directly to `gcb-host` via single-use loopback PUT (zero "Save As" dialog). */
   saveMediaToLoopback?: (
     params: FlowLoopbackSaveParams,
-  ) => Promise<{ ok: boolean; savedRelPath?: string; bytes?: number; error?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    savedRelPath?: string;
+    bytes?: number;
+    error?: string;
+    wrongMediaType?: boolean;
+  }>;
   /** Reads buffered MAIN-world read-only RPC events observed since `sinceMs`. */
   drainNetEventsSince?: (sinceMs: number) => FlowNetHookEvent[];
   /** Emits intermediate `FlowExtensionEvent` frames (`flow.shot_submitted`, `flow.paused_needs_human`). */
@@ -54,17 +62,17 @@ export interface FlowControllerDeps {
   onDiscoveredAssetIds?: (assetIds: string[]) => Promise<void> | void;
   /** Optional fallback download trigger via background `chrome.downloads.download` if loopback save is unavailable. */
   triggerDirectUrlDownload?: (url: string) => Promise<void>;
+  /** Optional cooperative abort hook invoked when `flow.pause_queue` arrives while a shot is active. */
+  shouldAbort?: () => boolean;
   /** Dispatches genuine browser-level `isTrusted: true` CDP mouse/keyboard events via background `chrome.debugger`. */
   dispatchTrustedInput?: (req: {
-    action: 'nudge_prompt' | 'click' | 'nudge_and_click';
+    action: FlowTrustedInputAction;
     promptX?: number;
     promptY?: number;
+    promptText?: string;
     buttonX?: number;
     buttonY?: number;
-  }) => Promise<
-    | { ok: true; action: 'nudge_prompt' | 'click' | 'nudge_and_click' }
-    | { ok: false; error: string }
-  >;
+  }) => Promise<FlowTrustedInputResponseMessage>;
   /** Called when Flow enforces `event.isTrusted` (0-credit action) and controller waits for a genuine physical click. */
   onAwaitingHumanClick?: (info: {
     shotId: string;
@@ -98,6 +106,9 @@ const DEFAULT_VIDEO_TIMEOUT_MS = 240_000;
 const DEFAULT_GENERATE_READY_TIMEOUT_MS = 2_000;
 const DEFAULT_PREFLIGHT_HYDRATION_TIMEOUT_MS = 6_000;
 const DEFAULT_SUBMIT_CONFIRM_TIMEOUT_MS = 1_500;
+const DEFAULT_TRUSTED_SUBMIT_CONFIRM_TIMEOUT_MS = 3_500;
+const EMPTY_PROMPT_VALIDATION_RE =
+  /prompt\s+must\s+be\s+provided|please\s+enter\s+(?:a\s+)?prompt|enter\s+a\s+prompt|请输入提示词|提示词不能为空/i;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -660,16 +671,65 @@ async function waitForFlowUploadSettle(doc: Document, timeoutMs = 8_000): Promis
   }
 }
 
+const IMAGE_THUMBNAIL_URL_HOST_RE = /^lh\d+\.googleusercontent\.com$/i;
+const IMAGE_URL_EXT_RE = /\.(?:jpe?g|png|webp|gif|avif|svg)(?:$|[?#])/i;
+const GOOGLE_IMAGE_RESIZE_PARAM_RE = /=(?:[ws]\d+|rw|rj|rp)(?:-[a-z0-9]+)*(?:$|[?#])/i;
+
 /**
- * Fallback 2 (Section 4.1): Mounts `File` objects fetched from `gcb-host`'s loopback one-time token stream
- * into Flow's frame / ingredient upload slots via `DataTransfer` + upload settle barrier.
+ * Returns `true` when `rawUrl` is clearly a static image / video cover thumbnail URL
+ * (such as `lh3.googleusercontent.com/...` 512x288 posters) that MUST NOT be treated
+ * as a rendered Stage-2 video clip.
  */
-export async function attachFilesToFlowUploadSlot(
+export function isLikelyImageThumbnailUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('blob:')) return false;
+  if (IMAGE_URL_EXT_RE.test(trimmed)) return true;
+  if (GOOGLE_IMAGE_RESIZE_PARAM_RE.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (IMAGE_THUMBNAIL_URL_HOST_RE.test(parsed.hostname)) {
+      return true;
+    }
+  } catch {
+    // ignore malformed URLs
+  }
+  return false;
+}
+
+export function isAcceptableMediaUrlForStage(
+  stage: 'image' | 'video',
+  rawUrl: string | undefined,
+): boolean {
+  if (!rawUrl || !rawUrl.trim()) return false;
+  if (stage === 'video') {
+    return !isLikelyImageThumbnailUrl(rawUrl);
+  }
+  return !/\.(?:mp4|webm|mov)(?:$|[?#])/i.test(rawUrl.trim());
+}
+
+function countFlowComposerAttachmentIndicators(doc: Document): number {
+  const nodes = doc.querySelectorAll(
+    'flow-creative-agent-prompt-box img[src^="blob:"], flow-creative-agent-prompt-box img[src^="data:image/"], flow-prompt-box img[src^="blob:"], flow-prompt-box img[src^="data:image/"], [data-flow-attachment], [data-testid*="attachment" i], [data-testid*="frame-preview" i], [data-testid*="start-frame" i], flow-media-chip, .attachment-chip, .frame-chip, button[aria-label*="Remove frame" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove media" i]',
+  );
+  let count = 0;
+  for (const el of Array.from(nodes)) {
+    if (!isInsideGcbUi(el) && isElementVisible(el)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+async function attachFilesToFlowUploadSlotWithVerification(
   doc: Document,
   files: File[],
-): Promise<'file-input' | 'drop' | 'paste'> {
-  if (files.length === 0) return 'file-input';
+): Promise<{ method: 'file-input' | 'drop' | 'paste'; verified: boolean; detail: string }> {
+  if (files.length === 0) {
+    return { method: 'file-input', verified: true, detail: 'no-files' };
+  }
 
+  const baselineAttachments = countFlowComposerAttachmentIndicators(doc);
   const fileInputs = Array.from(doc.querySelectorAll<HTMLInputElement>('input[type="file"]')).filter(
     (input) => !isInsideGcbUi(input) && !input.disabled && (!input.accept || /image|\*/i.test(input.accept)),
   );
@@ -696,7 +756,11 @@ export async function attachFilesToFlowUploadSlot(
     input.dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(40);
     await waitForFlowUploadSettle(doc);
-    return 'file-input';
+    return {
+      method: 'file-input',
+      verified: (input.files?.length ?? 0) >= files.length,
+      detail: `input[type=file] assigned ${input.files?.length ?? 0}/${files.length} file(s)`,
+    };
   }
 
   const slotHit = queryFlowAnchor(doc, 'frameUploadSlot', { visibleOnly: false });
@@ -721,9 +785,37 @@ export async function attachFilesToFlowUploadSlot(
     }
   }
   dropTarget.dispatchEvent(dropEvt);
+  const sawBusyRightAfterDrop = isFlowUploadBusy(doc);
   await sleep(40);
   await waitForFlowUploadSettle(doc);
-  return 'drop';
+  const attachmentsAfter = countFlowComposerAttachmentIndicators(doc);
+  const mountedFileInput = Array.from(
+    doc.querySelectorAll<HTMLInputElement>('input[type="file"]'),
+  ).some((inp) => !isInsideGcbUi(inp) && (inp.files?.length ?? 0) >= files.length);
+  const verified =
+    dropEvt.defaultPrevented ||
+    sawBusyRightAfterDrop ||
+    attachmentsAfter > baselineAttachments ||
+    mountedFileInput;
+  return {
+    method: 'drop',
+    verified,
+    detail: verified
+      ? `drop acknowledged (defaultPrevented=${dropEvt.defaultPrevented}, attachments=${baselineAttachments}->${attachmentsAfter})`
+      : `no input[type=file] found and synthetic drop on <${dropTarget.tagName.toLowerCase()}> was unacknowledged (defaultPrevented=false, attachments=${baselineAttachments}->${attachmentsAfter})`,
+  };
+}
+
+/**
+ * Fallback 2 (Section 4.1): Mounts `File` objects fetched from `gcb-host`'s loopback one-time token stream
+ * into Flow's frame / ingredient upload slots via `DataTransfer` + upload settle barrier.
+ */
+export async function attachFilesToFlowUploadSlot(
+  doc: Document,
+  files: File[],
+): Promise<'file-input' | 'drop' | 'paste'> {
+  const res = await attachFilesToFlowUploadSlotWithVerification(doc, files);
+  return res.method;
 }
 
 function selectFlowEditable(doc: Document, input: HTMLElement, collapseIntoFirstBlock: boolean): void {
@@ -1096,11 +1188,40 @@ function findFlowGenerateButtonCandidate(
 
 function countFlowBusyIndicators(doc: Document): number {
   const nodes = doc.querySelectorAll(
-    'main [role="progressbar"], main [aria-busy="true"], main [data-generating="true"], main mat-spinner, main mat-progress-bar, [data-flow-generating="true"]',
+    'main [role="progressbar"], main [aria-busy="true"], main [data-generating="true"], main mat-spinner, main mat-progress-spinner, main mat-progress-bar, flow-grid-tile-container mat-spinner, flow-grid-tile-container mat-progress-spinner, flow-grid-tile-container [role="progressbar"], [data-flow-generating="true"]',
   );
   let count = 0;
   for (const el of Array.from(nodes)) {
     if (!isInsideGcbUi(el) && isElementVisible(el)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function countFlowGalleryTiles(doc: Document): number {
+  const tiles = queryAllFlowAnchors(doc, 'assetCard', { visibleOnly: false });
+  const accepted: HTMLElement[] = [];
+  for (const tile of tiles) {
+    if (tile.closest(NON_GALLERY_CARD_ANCESTOR_SELECTOR)) continue;
+    if (accepted.some((parent) => parent.contains(tile))) continue;
+    accepted.push(tile);
+  }
+  return accepted.length;
+}
+
+function countFlowEmptyPromptAlerts(doc: Document): number {
+  const nodes = doc.querySelectorAll(
+    '[role="alert"], [role="status"], mat-snack-bar-container, .mat-mdc-snack-bar-container, .mat-mdc-snack-bar-label, .cdk-overlay-container simple-snack-bar',
+  );
+  const seen = new Set<Element>();
+  let count = 0;
+  for (const el of Array.from(nodes)) {
+    if (isInsideGcbUi(el) || !isElementVisible(el)) continue;
+    if (Array.from(seen).some((parent) => parent.contains(el))) continue;
+    const txt = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (txt && EMPTY_PROMPT_VALIDATION_RE.test(txt)) {
+      seen.add(el);
       count += 1;
     }
   }
@@ -1351,15 +1472,41 @@ function collectReadyAssetCards(doc: Document, stage: 'image' | 'video'): AssetC
 
     const mediaEl =
       stage === 'video'
-        ? card.querySelector<HTMLVideoElement>('video[src], video source[src]')
+        ? card.querySelector<HTMLVideoElement>('video[src], video') ??
+          card.querySelector<HTMLSourceElement>('video source[src]')
         : card.querySelector<HTMLImageElement>('img[data-media-id][src], img[src]');
     if (!mediaEl && !card.hasAttribute('data-ready')) continue;
 
-    const rawUrl =
-      mediaEl?.getAttribute('src') ??
-      card.querySelector<HTMLAnchorElement>('a[download]')?.href ??
-      undefined;
-    if (rawUrl && /^data:image\/svg/i.test(rawUrl.trim())) continue;
+    let rawUrl: string | undefined;
+    if (stage === 'video') {
+      if (mediaEl && mediaEl.tagName === 'VIDEO') {
+        const videoEl = mediaEl as HTMLVideoElement;
+        rawUrl =
+          videoEl.currentSrc ||
+          videoEl.getAttribute('src') ||
+          videoEl.querySelector<HTMLSourceElement>('source[src]')?.getAttribute('src') ||
+          undefined;
+      } else {
+        rawUrl = mediaEl?.getAttribute('src') ?? undefined;
+      }
+      if (!rawUrl) {
+        const dlAnchor = card.querySelector<HTMLAnchorElement>('a[download]');
+        if (dlAnchor?.href && isAcceptableMediaUrlForStage('video', dlAnchor.href)) {
+          rawUrl = dlAnchor.href;
+        }
+      }
+      // Require an actual <video> element or non-thumbnail video URL for stage='video'
+      if (rawUrl && !isAcceptableMediaUrlForStage('video', rawUrl)) {
+        rawUrl = undefined;
+      }
+      if (!mediaEl && !rawUrl) continue;
+    } else {
+      rawUrl =
+        mediaEl?.getAttribute('src') ??
+        card.querySelector<HTMLAnchorElement>('a[download]')?.href ??
+        undefined;
+      if (rawUrl && /^data:image\/svg/i.test(rawUrl.trim())) continue;
+    }
 
     const mediaUrl = rawUrl?.trim() || undefined;
     const assetId =
@@ -1393,10 +1540,22 @@ export async function executeFlowShotInPage(
 ): Promise<{
   status: 'submitted_and_triggered' | 'dry_run_ok' | 'paused_needs_human';
   discoveredAssetIds: string[];
+  savedSilentlyCount?: number;
 }> {
   const emit = (ev: FlowExtensionEvent): void => {
     deps?.onEvent?.(ev);
   };
+
+  // 0. Guard empty / whitespace-only prompt BEFORE touching Flow DOM or spending credits
+  if (typeof cmd.composedPrompt !== 'string' || cmd.composedPrompt.trim().length === 0) {
+    emit({
+      type: 'flow.paused_needs_human',
+      requestId: cmd.requestId,
+      reason: 'SELECTOR_BROKEN',
+      detail: `Refusing to submit empty prompt for Flow shot #${cmd.shotId} (composedPrompt is empty).`,
+    });
+    return { status: 'paused_needs_human', discoveredAssetIds: [] };
+  }
 
   // 1. Zero-credit pre-flight safety & selector gate (waits briefly if Flow SPA is still hydrating)
   const initialDocHref = doc.location?.href;
@@ -1496,6 +1655,7 @@ export async function executeFlowShotInPage(
     return true;
   });
 
+  const requiresStartFrameUpload = ticketsToUpload.some((t) => t.role === 'start_frame');
   if (ticketsToUpload.length > 0) {
     const fetcher = deps?.fetchLoopbackAsset ?? defaultFetchLoopbackAsset;
     const files: File[] = [];
@@ -1504,7 +1664,19 @@ export async function executeFlowShotInPage(
       files.push(file);
       uploadedAssets.push(ticket.filename);
     }
-    await attachFilesToFlowUploadSlot(doc, files);
+    const attachRes = await attachFilesToFlowUploadSlotWithVerification(doc, files);
+    if (cmd.stage === 'video' && requiresStartFrameUpload && !attachRes.verified) {
+      emit({
+        type: 'flow.paused_needs_human',
+        requestId: cmd.requestId,
+        reason: 'START_FRAME_ATTACH_FAILED',
+        detail: `Approved start frame (${ticketsToUpload
+          .filter((t) => t.role === 'start_frame')
+          .map((t) => t.filename)
+          .join(', ')}) could not be verified as attached in Google Flow composer (${attachRes.detail}). Refusing to submit unanchored text-to-video for shot #${cmd.shotId}.`,
+      });
+      return { status: 'paused_needs_human', discoveredAssetIds: [] };
+    }
   }
 
   // 4. Write composed prompt into Flow input under host composer send-lock protection
@@ -1514,6 +1686,7 @@ export async function executeFlowShotInPage(
   let readyGenButton: HTMLButtonElement | null = null;
   let matchedGenSelector: string | undefined;
   let finalWriteMethod: FlowPromptWriteMethod = 'paste';
+  let trustedInputError: string | null = null;
   try {
     const initialPromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
     const initialDraft = initialPromptEl ? readComposerInputText(initialPromptEl) : '';
@@ -1567,7 +1740,10 @@ export async function executeFlowShotInPage(
             : {};
         const nudgeRes = await deps
           .dispatchTrustedInput({ action: 'nudge_prompt', ...promptCoords })
-          .catch(() => ({ ok: false as const, error: 'trusted nudge failed' }));
+          .catch((err) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : 'trusted nudge failed',
+          }));
         if (nudgeRes.ok) {
           const afterNudge = await waitForFlowGenerateButtonReady(
             doc,
@@ -1581,6 +1757,8 @@ export async function executeFlowShotInPage(
           readyGenButton = afterNudge.button;
           if (afterNudge.matchedSelector) matchedGenSelector = afterNudge.matchedSelector;
           finalWriteMethod = afterNudge.writeMethod;
+        } else if (nudgeRes.error) {
+          trustedInputError = nudgeRes.error;
         }
       }
     }
@@ -1633,14 +1811,30 @@ export async function executeFlowShotInPage(
   }
   const beforeClickHref = doc.location?.href ?? '';
   const baselineBusyCount = countFlowBusyIndicators(doc);
+  const baselineTileCount = countFlowGalleryTiles(doc);
+  const baselineEmptyPromptAlerts = countFlowEmptyPromptAlerts(doc);
   const preClickPromptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
   const promptLenBefore = preClickPromptEl ? readComposerInputText(preClickPromptEl).length : 0;
+
+  if (promptLenBefore === 0) {
+    emit({
+      type: 'flow.paused_needs_human',
+      requestId: cmd.requestId,
+      reason: 'SELECTOR_BROKEN',
+      detail: `Flow prompt composer is empty before submit for shot #${cmd.shotId} (writeMethod=${finalWriteMethod}); refusing to click Generate with an empty prompt.`,
+    });
+    return { status: 'paused_needs_human', discoveredAssetIds: [] };
+  }
 
   const pollMs = deps?.pollIntervalMs ?? 250;
   const confirmStepTimeoutMs = Math.max(
     40,
     deps?.submitConfirmTimeoutMs ?? DEFAULT_SUBMIT_CONFIRM_TIMEOUT_MS,
   );
+  const trustedConfirmTimeoutMs =
+    deps?.submitConfirmTimeoutMs !== undefined
+      ? confirmStepTimeoutMs
+      : Math.max(confirmStepTimeoutMs, DEFAULT_TRUSTED_SUBMIT_CONFIRM_TIMEOUT_MS);
   const submitStartedAt = Date.now();
 
   let rpcBatchId: string | undefined;
@@ -1705,7 +1899,12 @@ export async function executeFlowShotInPage(
       }
       if (ev.mediaUrls) {
         for (const u of ev.mediaUrls) {
-          if (!netDiscoveredMediaUrls.includes(u)) netDiscoveredMediaUrls.push(u);
+          if (
+            isAcceptableMediaUrlForStage(cmd.stage, u) &&
+            !netDiscoveredMediaUrls.includes(u)
+          ) {
+            netDiscoveredMediaUrls.push(u);
+          }
         }
       }
       if (ev.inProjectAssetIds) {
@@ -1759,6 +1958,10 @@ export async function executeFlowShotInPage(
       return { state: 'confirmed', signal: 'new_asset_card' };
     }
 
+    if (countFlowGalleryTiles(doc) > baselineTileCount) {
+      return { state: 'confirmed', signal: 'new_pending_tile' };
+    }
+
     const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
     if (!livePrompt) {
       return { state: 'confirmed', signal: 'prompt_unmounted' };
@@ -1788,9 +1991,12 @@ export async function executeFlowShotInPage(
     return { state: 'pending' };
   };
 
+  let sawEmptyPromptAlert = false;
+
   const waitForSubmitConfirmation = async (
     clickedBtn: HTMLButtonElement,
     windowMs: number,
+    opts?: { breakOnEmptyPromptAlert?: boolean },
   ): Promise<SubmitProbeResult> => {
     await Promise.resolve();
     const immediate = probeSubmissionAccepted(clickedBtn);
@@ -1802,21 +2008,52 @@ export async function executeFlowShotInPage(
       await sleep(Math.min(confirmStepMs, Math.max(1, confirmDeadline - Date.now())));
       const probe = probeSubmissionAccepted(clickedBtn);
       if (probe.state !== 'pending') return probe;
+      if (
+        opts?.breakOnEmptyPromptAlert &&
+        countFlowEmptyPromptAlerts(doc) > baselineEmptyPromptAlerts
+      ) {
+        sawEmptyPromptAlert = true;
+        return { state: 'pending' };
+      }
     }
-    return probeSubmissionAccepted(clickedBtn);
+    const finalProbe = probeSubmissionAccepted(clickedBtn);
+    if (
+      finalProbe.state === 'pending' &&
+      countFlowEmptyPromptAlerts(doc) > baselineEmptyPromptAlerts
+    ) {
+      sawEmptyPromptAlert = true;
+    }
+    return finalProbe;
+  };
+
+  // Single-submit & non-empty-prompt invariant checked right before EVERY attempt so a slow-confirming
+  // earlier click can never race into a duplicate submission or fire on an already-cleared composer.
+  const canDispatchAnotherSubmitAttempt = (btn: HTMLButtonElement): boolean => {
+    if (submitResult.state !== 'pending') return false;
+    const preProbe = probeSubmissionAccepted(btn);
+    if (preProbe.state !== 'pending') {
+      submitResult = preProbe;
+      return false;
+    }
+    const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+    const liveDraft = livePrompt ? readComposerInputText(livePrompt).trim() : '';
+    if (liveDraft.length === 0) {
+      if (promptLenBefore > 0) {
+        submitResult = { state: 'confirmed', signal: 'prompt_cleared' };
+      }
+      return false;
+    }
+    return true;
   };
 
   const attemptsTried: string[] = [];
   let submitResult: SubmitProbeResult = { state: 'pending' };
   let activeBtn: HTMLButtonElement = readyGenButton;
+  let trustedAttemptDispatched = false;
 
-  // Attempt 1: Full pointer + mouse + native click sequence on the located Generate button
-  attemptsTried.push('pointer-click');
-  dispatchFlowPointerAndClick(doc, activeBtn);
-  submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
-
-  // Attempt 1b: Genuine browser-level CDP trusted click via chrome.debugger (bypasses Flow event.isTrusted gate)
-  if (submitResult.state === 'pending' && deps?.dispatchTrustedInput) {
+  // Attempt 1 (Preferred when chrome.debugger is available): Single genuine browser-level CDP click FIRST.
+  // Avoids firing a synthetic pointer-click beforehand (preventing synthetic+CDP double-submit races).
+  if (deps?.dispatchTrustedInput && canDispatchAnotherSubmitAttempt(activeBtn)) {
     const liveBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
     if (liveBtn && liveBtn.isConnected) {
       activeBtn = liveBtn;
@@ -1826,96 +2063,135 @@ export async function executeFlowShotInPage(
         const buttonX = bRect.left + bRect.width / 2;
         const buttonY = bRect.top + bRect.height / 2;
         attemptsTried.push('debugger-click');
-        const clickRes = await deps
+        const clickRes: FlowTrustedInputResponseMessage = await deps
           .dispatchTrustedInput({ action: 'click', buttonX, buttonY })
-          .catch(() => ({ ok: false as const, error: 'trusted click failed' }));
-        if (clickRes.ok) {
-          submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
-        }
-        // If ProseMirror/Angular state still needed a genuine keystroke to commit the draft, nudge + click in one CDP session
-        if (submitResult.state === 'pending') {
-          const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
-          const pRect = livePrompt?.isConnected ? livePrompt.getBoundingClientRect?.() : undefined;
-          const promptCoords =
-            pRect && pRect.width > 0 && pRect.height > 0
-              ? { promptX: pRect.left + pRect.width / 2, promptY: pRect.top + pRect.height / 2 }
-              : {};
-          const refreshedBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
-          refreshedBtn.scrollIntoView?.({ block: 'center', inline: 'center' });
-          const rbRect = refreshedBtn.getBoundingClientRect?.();
-          if (rbRect && rbRect.width > 0 && rbRect.height > 0) {
-            activeBtn = refreshedBtn;
-            attemptsTried.push('debugger-nudge-click');
-            const nudgeClickRes = await deps
-              .dispatchTrustedInput({
-                action: 'nudge_and_click',
-                ...promptCoords,
-                buttonX: rbRect.left + rbRect.width / 2,
-                buttonY: rbRect.top + rbRect.height / 2,
-              })
-              .catch(() => ({ ok: false as const, error: 'trusted nudge_and_click failed' }));
-            if (nudgeClickRes.ok) {
-              submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+          .catch((err) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : 'trusted click failed',
+          }));
+        if (clickRes.ok || !clickRes.clickNotDispatched) {
+          // A lost response can follow a successful click. Never infer rejection from silence.
+          if (!clickRes.ok) trustedInputError = clickRes.error;
+          trustedAttemptDispatched = true;
+          submitResult = await waitForSubmitConfirmation(activeBtn, 2 * trustedConfirmTimeoutMs, {
+            breakOnEmptyPromptAlert: true,
+          });
+
+          // If Flow accepted the click yet showed "Prompt must be provided" while DOM text is visibly present,
+          // ProseMirror's internal EditorState was still empty -> commit real text via CDP Input.insertText + click ONCE.
+          if (sawEmptyPromptAlert && canDispatchAnotherSubmitAttempt(activeBtn)) {
+            const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+            const pRect = livePrompt?.isConnected ? livePrompt.getBoundingClientRect?.() : undefined;
+            const promptCoords =
+              pRect && pRect.width > 0 && pRect.height > 0
+                ? { promptX: pRect.left + pRect.width / 2, promptY: pRect.top + pRect.height / 2 }
+                : {};
+            const refreshedBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
+            refreshedBtn.scrollIntoView?.({ block: 'center', inline: 'center' });
+            const rbRect = refreshedBtn.getBoundingClientRect?.();
+            if (rbRect && rbRect.width > 0 && rbRect.height > 0) {
+              activeBtn = refreshedBtn;
+              attemptsTried.push('debugger-replace-click');
+              const replaceRes = await deps
+                .dispatchTrustedInput({
+                  action: 'replace_prompt_and_click',
+                  ...promptCoords,
+                  promptText: cmd.composedPrompt,
+                  buttonX: rbRect.left + rbRect.width / 2,
+                  buttonY: rbRect.top + rbRect.height / 2,
+                })
+                .catch((err) => ({
+                  ok: false as const,
+                  error: err instanceof Error ? err.message : 'trusted replace_prompt_and_click failed',
+                }));
+              if (replaceRes.ok) {
+                submitResult = await waitForSubmitConfirmation(activeBtn, trustedConfirmTimeoutMs);
+              } else if (replaceRes.error) {
+                trustedInputError = replaceRes.error;
+              }
             }
           }
+        } else if (clickRes.error) {
+          trustedInputError = clickRes.error;
         }
       }
     }
   }
 
-  // Attempt 2: Native HTMLFormElement.requestSubmit() if the button belongs to a <form>
-  if (submitResult.state === 'pending') {
-    const liveBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
-    if (liveBtn && liveBtn.isConnected && (liveBtn.form || liveBtn.closest('form'))) {
-      activeBtn = liveBtn;
-      attemptsTried.push('form-requestSubmit');
-      dispatchFlowFormRequestSubmit(doc, activeBtn);
+  // Only legacy callers without the trusted-input channel use DOM fallback.
+  // When attachment fails before dispatch, the content script can request a manual click.
+  if (!deps?.dispatchTrustedInput) {
+    // Attempt 1 (Synthetic): Full pointer + mouse + native click sequence on the located Generate button
+    if (canDispatchAnotherSubmitAttempt(activeBtn)) {
+      attemptsTried.push('pointer-click');
+      dispatchFlowPointerAndClick(doc, activeBtn);
       submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
     }
-  }
 
-  // Attempt 3: ProseMirror / composer Enter keydown fallback
-  if (submitResult.state === 'pending') {
-    const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element;
-    if (livePrompt && livePrompt.isConnected) {
-      attemptsTried.push('enter-key');
-      dispatchFlowEnterSubmit(doc, livePrompt);
-      submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
-    }
-  }
-
-  // Attempt 4: Re-sync composer editor state with an alternate write path, settle, then click once more
-  if (submitResult.state === 'pending') {
-    const resyncPrompt = queryFlowAnchor(doc, 'promptInput')?.element;
-    if (resyncPrompt && resyncPrompt.isConnected) {
-      const releaseResyncLock = acquireHostComposerSendLock(doc, {
-        findComposer: (d) => queryFlowAnchor(d, 'promptInput')?.element ?? null,
-      });
-      try {
-        finalWriteMethod = writeFlowPromptWithMethod(doc, cmd.composedPrompt, {
-          skipPaste: finalWriteMethod === 'paste',
-        }).method;
-      } finally {
-        releaseResyncLock();
-      }
-      await sleep(Math.min(150, Math.max(25, pollMs)));
-      const refreshed = await waitForFlowGenerateButtonReady(
-        doc,
-        cmd.composedPrompt,
-        finalWriteMethod,
-        {
-          timeoutMs: Math.min(800, deps?.generateReadyTimeoutMs ?? DEFAULT_GENERATE_READY_TIMEOUT_MS),
-          pollIntervalMs: deps?.pollIntervalMs,
-        },
-      );
-      if (refreshed.button) {
-        activeBtn = refreshed.button;
-        if (refreshed.matchedSelector) matchedGenSelector = refreshed.matchedSelector;
-        attemptsTried.push('resync-click');
-        dispatchFlowPointerAndClick(doc, activeBtn);
+    // Attempt 2: Native HTMLFormElement.requestSubmit() if the button belongs to a <form>
+    if (canDispatchAnotherSubmitAttempt(activeBtn)) {
+      const liveBtn = findFlowGenerateButtonCandidate(doc).enabledButton ?? activeBtn;
+      if (liveBtn && liveBtn.isConnected && (liveBtn.form || liveBtn.closest('form'))) {
+        activeBtn = liveBtn;
+        attemptsTried.push('form-requestSubmit');
+        dispatchFlowFormRequestSubmit(doc, activeBtn);
         submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
       }
     }
+
+    // Attempt 3: ProseMirror / composer Enter keydown fallback
+    if (canDispatchAnotherSubmitAttempt(activeBtn)) {
+      const livePrompt = queryFlowAnchor(doc, 'promptInput')?.element;
+      if (livePrompt && livePrompt.isConnected) {
+        attemptsTried.push('enter-key');
+        dispatchFlowEnterSubmit(doc, livePrompt);
+        submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+      }
+    }
+
+    // Attempt 4: Re-sync composer editor state with an alternate write path, settle, then click once more
+    if (canDispatchAnotherSubmitAttempt(activeBtn)) {
+      const resyncPrompt = queryFlowAnchor(doc, 'promptInput')?.element;
+      if (resyncPrompt && resyncPrompt.isConnected) {
+        const releaseResyncLock = acquireHostComposerSendLock(doc, {
+          findComposer: (d) => queryFlowAnchor(d, 'promptInput')?.element ?? null,
+        });
+        try {
+          finalWriteMethod = writeFlowPromptWithMethod(doc, cmd.composedPrompt, {
+            skipPaste: finalWriteMethod === 'paste',
+          }).method;
+        } finally {
+          releaseResyncLock();
+        }
+        await sleep(Math.min(150, Math.max(25, pollMs)));
+        const refreshed = await waitForFlowGenerateButtonReady(
+          doc,
+          cmd.composedPrompt,
+          finalWriteMethod,
+          {
+            timeoutMs: Math.min(800, deps?.generateReadyTimeoutMs ?? DEFAULT_GENERATE_READY_TIMEOUT_MS),
+            pollIntervalMs: deps?.pollIntervalMs,
+          },
+        );
+        if (refreshed.button && canDispatchAnotherSubmitAttempt(refreshed.button)) {
+          activeBtn = refreshed.button;
+          if (refreshed.matchedSelector) matchedGenSelector = refreshed.matchedSelector;
+          attemptsTried.push('resync-click');
+          dispatchFlowPointerAndClick(doc, activeBtn);
+          submitResult = await waitForSubmitConfirmation(activeBtn, confirmStepTimeoutMs);
+        }
+      }
+    }
+  }
+
+  if (submitResult.state === 'pending' && trustedAttemptDispatched) {
+    emit({
+      type: 'flow.paused_needs_human',
+      requestId: cmd.requestId,
+      reason: 'SUBMISSION_UNCONFIRMED',
+      detail: `Shot ${cmd.shotId} may already have been submitted. Check the Flow project and local files before retrying.${trustedInputError ? ` Input error: ${trustedInputError}` : ''}`,
+    });
+    return { status: 'paused_needs_human', discoveredAssetIds: [] };
   }
 
   if (submitResult.state === 'pending' && (deps?.humanClickHandoffTimeoutMs ?? 0) > 0) {
@@ -1965,6 +2241,9 @@ export async function executeFlowShotInPage(
       const handoffDeadline = Date.now() + handoffMs;
       const handoffStepMs = Math.max(40, Math.min(120, pollMs));
       while (Date.now() < handoffDeadline) {
+        if (deps?.shouldAbort?.()) {
+          return { status: 'paused_needs_human', discoveredAssetIds: [] };
+        }
         await sleep(Math.min(handoffStepMs, Math.max(1, handoffDeadline - Date.now())));
         const handoffProbe = probeSubmissionAccepted(activeBtn);
         if (handoffProbe.state !== 'pending') {
@@ -2015,6 +2294,8 @@ export async function executeFlowShotInPage(
       `writeMethod=${finalWriteMethod}`,
       `promptLen=${promptLenBefore}->${promptLenAfter}`,
       `attempts=${attemptsTried.join(',')}`,
+      ...(trustedInputError ? [`debuggerError=${trustedInputError}`] : []),
+      ...(sawEmptyPromptAlert ? ['emptyPromptAlert=true'] : []),
       `netEvents=${totalNetEventsSeen}`,
     ].join(', ');
     const guidance = isDirectProjectRoute
@@ -2042,23 +2323,36 @@ export async function executeFlowShotInPage(
 
   // Helper: zero-popup silent save via `gcb-host` single-use loopback PUT upload ticket.
   // Never opens Chrome's "Save As" dialog even when "Ask where to save each file" is enabled.
+  const rejectedNonStageUrls = new Set<string>();
   const trySilentLoopbackSave = async (
     variantIdx: number,
     mediaUrl: string | undefined,
     inProjectAssetId: string | undefined,
-  ): Promise<boolean> => {
+  ): Promise<{ ok: boolean; wrongMediaType?: boolean }> => {
     const ticket = cmd.outputUploadTickets?.[variantIdx];
     if (!ticket || !mediaUrl || !deps?.saveMediaToLoopback) {
-      return false;
+      return { ok: false };
+    }
+    if (!isAcceptableMediaUrlForStage(cmd.stage, mediaUrl) || rejectedNonStageUrls.has(mediaUrl)) {
+      return { ok: false, wrongMediaType: true };
     }
     try {
-      let saveRes: { ok: boolean; savedRelPath?: string; error?: string };
+      let saveRes: {
+        ok: boolean;
+        savedRelPath?: string;
+        error?: string;
+        wrongMediaType?: boolean;
+      };
       if (mediaUrl.startsWith('blob:')) {
         const blobResp = await fetch(mediaUrl);
-        if (!blobResp.ok) return false;
+        if (!blobResp.ok) return { ok: false };
         const mimeType = blobResp.headers.get('content-type') || undefined;
+        if (cmd.stage === 'video' && mimeType && /^image\//i.test(mimeType.trim())) {
+          rejectedNonStageUrls.add(mediaUrl);
+          return { ok: false, wrongMediaType: true };
+        }
         const buf = await blobResp.arrayBuffer();
-        if (buf.byteLength === 0) return false;
+        if (buf.byteLength === 0) return { ok: false };
         saveRes = await deps.saveMediaToLoopback({
           ticket,
           base64Data: arrayBufferToBase64InPage(buf),
@@ -2072,9 +2366,13 @@ export async function executeFlowShotInPage(
           inProjectAssetId,
         });
       }
-      return Boolean(saveRes?.ok);
+      if (saveRes?.wrongMediaType) {
+        rejectedNonStageUrls.add(mediaUrl);
+        return { ok: false, wrongMediaType: true };
+      }
+      return { ok: Boolean(saveRes?.ok) };
     } catch {
-      return false;
+      return { ok: false };
     }
   };
 
@@ -2084,6 +2382,10 @@ export async function executeFlowShotInPage(
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() <= deadline) {
+    if (deps?.shouldAbort?.()) {
+      return { status: 'paused_needs_human', discoveredAssetIds: [] };
+    }
+
     const midCaptcha = inspectFlowCaptcha(doc, doc.location?.href || locationHref);
     if (midCaptcha.detected) {
       emit({
@@ -2100,10 +2402,15 @@ export async function executeFlowShotInPage(
       return { status: 'paused_needs_human', discoveredAssetIds: [] };
     }
 
+    const eligibleNetUrls = netDiscoveredMediaUrls.filter(
+      (u) => isAcceptableMediaUrlForStage(cmd.stage, u) && !rejectedNonStageUrls.has(u),
+    );
+
     const newCards = collectReadyAssetCards(doc, cmd.stage).filter((c) => {
       if (baselineCards.has(c.element)) return false;
       if (c.assetId && baselineKeys.has(`id:${c.assetId}`)) return false;
       if (c.mediaUrl && baselineKeys.has(`url:${c.mediaUrl}`)) return false;
+      if (c.mediaUrl && rejectedNonStageUrls.has(c.mediaUrl)) return false;
       return true;
     });
     if (newCards.length >= cmd.outputCount) {
@@ -2121,12 +2428,16 @@ export async function executeFlowShotInPage(
         await deps.onDiscoveredAssetIds(discoveredAssetIds);
       }
 
+      let savedSilentlyCount = 0;
+      let triggeredAny = 0;
       for (let idx = 0; idx < selected.length; idx += 1) {
         const card = selected[idx]!;
-        const candidateUrl = card.mediaUrl ?? netDiscoveredMediaUrls[idx];
+        const candidateUrl = card.mediaUrl ?? eligibleNetUrls[idx];
         const candidateAssetId = card.assetId ?? discoveredAssetIds[idx];
-        const savedSilently = await trySilentLoopbackSave(idx, candidateUrl, candidateAssetId);
-        if (savedSilently) {
+        const saveAttempt = await trySilentLoopbackSave(idx, candidateUrl, candidateAssetId);
+        if (saveAttempt.ok) {
+          savedSilentlyCount += 1;
+          triggeredAny += 1;
           await sleep(40);
           continue;
         }
@@ -2136,46 +2447,68 @@ export async function executeFlowShotInPage(
         });
         if (dlMatch) {
           dlMatch.element.click();
-        } else if (candidateUrl && deps?.triggerDirectUrlDownload) {
+          triggeredAny += 1;
+        } else if (
+          !saveAttempt.wrongMediaType &&
+          candidateUrl &&
+          isAcceptableMediaUrlForStage(cmd.stage, candidateUrl) &&
+          deps?.triggerDirectUrlDownload
+        ) {
           await deps.triggerDirectUrlDownload(candidateUrl);
+          triggeredAny += 1;
         }
         await sleep(80);
       }
 
-      return {
-        status: 'submitted_and_triggered',
-        discoveredAssetIds,
-      };
+      if (triggeredAny >= cmd.outputCount) {
+        return {
+          status: 'submitted_and_triggered',
+          discoveredAssetIds,
+          savedSilentlyCount,
+        };
+      }
     }
 
     if (
-      netDiscoveredMediaUrls.length >= cmd.outputCount &&
+      eligibleNetUrls.length >= cmd.outputCount &&
       (deps?.saveMediaToLoopback || deps?.triggerDirectUrlDownload)
     ) {
       if (netDiscoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
         await deps.onDiscoveredAssetIds(netDiscoveredAssetIds);
       }
-      const chosenUrls = netDiscoveredMediaUrls.slice(0, cmd.outputCount);
+      const chosenUrls = eligibleNetUrls.slice(0, cmd.outputCount);
+      let savedSilentlyCount = 0;
+      let triggeredAny = 0;
       for (let idx = 0; idx < chosenUrls.length; idx += 1) {
         const mediaUrl = chosenUrls[idx]!;
-        const savedSilently = await trySilentLoopbackSave(
+        const saveAttempt = await trySilentLoopbackSave(
           idx,
           mediaUrl,
           netDiscoveredAssetIds[idx],
         );
-        if (savedSilently) {
+        if (saveAttempt.ok) {
+          savedSilentlyCount += 1;
+          triggeredAny += 1;
           await sleep(40);
           continue;
         }
-        if (deps?.triggerDirectUrlDownload) {
+        if (
+          !saveAttempt.wrongMediaType &&
+          isAcceptableMediaUrlForStage(cmd.stage, mediaUrl) &&
+          deps?.triggerDirectUrlDownload
+        ) {
           await deps.triggerDirectUrlDownload(mediaUrl);
+          triggeredAny += 1;
         }
         await sleep(80);
       }
-      return {
-        status: 'submitted_and_triggered',
-        discoveredAssetIds: netDiscoveredAssetIds,
-      };
+      if (triggeredAny >= cmd.outputCount) {
+        return {
+          status: 'submitted_and_triggered',
+          discoveredAssetIds: netDiscoveredAssetIds,
+          savedSilentlyCount,
+        };
+      }
     }
 
     await sleep(pollMs);

@@ -4,7 +4,7 @@ use super::browser_launcher::{
 use super::daemon_state::{read_daemon_record, read_daemon_record_at, DaemonRecord};
 use super::{exposed_mcp_tools, MCP_PROTOCOL_VERSION};
 use crate::error::{HostError, HostResult};
-use crate::filesystem::edit::{commit_prepared_edits, prepare_edit_files, prepare_write_file};
+use crate::filesystem::edit::{prepare_edit_files, prepare_write_file};
 use crate::filesystem::index::WorkspaceIndexManager;
 use crate::filesystem::read::{
     execute_list_files_with_index, execute_project_info, execute_read_files,
@@ -396,6 +396,8 @@ fn write_tool_result<W: Write>(
 ) -> io::Result<()> {
     let resp = match res {
         Ok(data) => {
+            let is_err = data.get("ok") == Some(&Value::Bool(false))
+                || data.get("pausedNeedsHuman") == Some(&Value::Bool(true));
             let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string());
             json!({
                 "jsonrpc": "2.0",
@@ -403,7 +405,7 @@ fn write_tool_result<W: Write>(
                 "result": {
                     "content": [{ "type": "text", "text": text }],
                     "structuredContent": data,
-                    "isError": false
+                    "isError": is_err
                 }
             })
         }
@@ -412,6 +414,7 @@ fn write_tool_result<W: Write>(
             "id": id,
             "result": {
                 "content": [{ "type": "text", "text": format!("[{}] {}", err.code.as_str(), err.message) }],
+                "structuredContent": { "error": err },
                 "isError": true
             }
         }),
@@ -830,27 +833,12 @@ fn execute_offline_local_fs_tool(
                 let (single, prev) = prepare_write_file(&root, args)?;
                 (vec![single], prev)
             };
-            let mut rel_paths: Vec<String> = Vec::with_capacity(prepared.len());
-            for e in &prepared {
-                if !rel_paths.contains(&e.relative_path) {
-                    rel_paths.push(e.relative_path.clone());
-                }
-                if let Some(ref dest) = e.rename_to {
-                    if !rel_paths.contains(dest) {
-                        rel_paths.push(dest.clone());
-                    }
-                }
-            }
-            let checkpoint_id = crate::snapshots::SnapshotStore::new(&data_dir)
-                .and_then(|store| {
-                    let op_id = format!("offline-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-                    store.capture_before_edit("mcp-stdio", &workspace_id, &op_id, &root, &rel_paths)
-                })
-                .ok()
-                .map(|cp| cp.checkpoint_id);
-
-            let (committed, _after_hashes) =
-                commit_prepared_edits(&root, &prepared).map_err(|(e, _)| e)?;
+            let snapshots = crate::snapshots::SnapshotStore::new(&data_dir)?;
+            let operation = format!("offline-{}", uuid::Uuid::new_v4().simple());
+            let (committed, _) = snapshots.commit_batch(
+                "mcp-stdio", "mcp-stdio", &workspace_id, &operation, &root, &prepared,
+            ).inspect_err(|_| state.offline_search_index.invalidate(&root))?;
+            let checkpoint_id = committed["checkpointId"].clone();
             for pe in &prepared {
                 if let Some(ref dest) = pe.rename_to {
                     if dest != &pe.relative_path {
@@ -871,9 +859,7 @@ fn execute_offline_local_fs_tool(
             if out["files"].is_null() {
                 out["files"] = committed;
             }
-            if let Some(cp_id) = checkpoint_id {
-                out["checkpointId"] = Value::String(cp_id);
-            }
+            out["checkpointId"] = checkpoint_id;
             Ok(out)
         }
         other => Err(HostError::tool_not_found(format!(

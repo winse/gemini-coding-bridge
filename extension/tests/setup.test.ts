@@ -284,6 +284,19 @@ describe('Organized 4-Section Setup Control Center UI', () => {
       expect(root.textContent).toContain('子项目自动隔离 ✓');
     });
 
+    expect(checkConnection).toHaveBeenCalledWith(false);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      const reconnect = root.querySelector<HTMLButtonElement>('[data-testid="btn-reconnect-host"]')!;
+      reconnect.click();
+      expect(checkConnection).not.toHaveBeenCalledWith(true);
+      reconnect.click();
+      expect(checkConnection).toHaveBeenCalledWith(true);
+      await Promise.resolve();
+    } finally {
+      confirm.mockRestore();
+    }
+
     // Toggle Round-1 Git status and persistent Rule 3.1 off -> auto-saves immediately with top-right toast
     const gitBootstrapChk = root.querySelector<HTMLInputElement>(
       '[data-testid="check-bootstrap-git"]',

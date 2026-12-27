@@ -97,6 +97,16 @@ for raw_line in sys.stdin:
                     "id": req_id,
                     "error": {"code": -32602, "message": "Missing required parameter 'sql'"}
                 }), flush=True)
+            elif sql == "simulate tool error":
+                failures = globals().get("failures", 0) + 1
+                print(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"tool failure #{failures}"}],
+                        "isError": True
+                    }
+                }), flush=True)
             else:
                 env_val = os.environ.get("INJECTED_KEY", "")
                 print(json.dumps({
@@ -241,6 +251,26 @@ for raw_line in sys.stdin:
         .as_str()
         .unwrap()
         .contains("env=expanded_secret_42"));
+
+    let failed = json!({
+        "sessionId": "s-mcp-1",
+        "workspaceId": ws_id,
+        "operationId": "op-failed",
+        "name": "local_mcp__proj_db__read_query",
+        "args": { "sql": "simulate tool error" }
+    });
+    for _ in 0..2 {
+        let res = host.handle_request(rpc("tool.call", failed.clone())).await;
+        let err = res.error.expect("MCP isError must be a failed operation");
+        assert_eq!(err.code.as_str(), "MCP_TOOL_ERROR");
+        assert_eq!(err.details.unwrap()["isError"], true);
+        assert!(err.message.contains("tool failure #1"));
+        let status = host.handle_request(rpc(
+            "operation.status", json!({"operationId": "op-failed"})
+        )).await.result.unwrap();
+        assert_eq!(status["state"], "FAILED");
+        assert_eq!(status["error"]["details"]["isError"], true);
+    }
 
     // Missing param triggers JSON-RPC -32602 -> mapped to INVALID_ARGS
     let bad_call = host

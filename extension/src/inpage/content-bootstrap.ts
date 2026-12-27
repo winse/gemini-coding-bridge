@@ -1,4 +1,5 @@
 import type { ContentScriptContext } from 'wxt/client';
+import { compiledBuild } from '../build-info';
 import { readAccountIdentity } from '../adapter/common/account';
 import {
   attachMixedFilesToPageComposer,
@@ -501,7 +502,9 @@ export function bootstrapPlatformContentScript(
 
     void (async () => {
       try {
-        if (msg.cmd === 'snapshot') {
+        if (msg.cmd === 'getRuntimeInfo') {
+          sendResponse({ ok: true, runtimeInfo: compiledBuild });
+        } else if (msg.cmd === 'snapshot') {
           const snapshot = await adapter.snapshot();
           const conversationTitle = readActiveConversationTitle(doc, platform, win.location.href);
           sendResponse({

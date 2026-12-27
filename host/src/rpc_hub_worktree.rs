@@ -233,6 +233,7 @@ impl HostServer {
 
         if !applied.is_empty() {
             self.inner.search_index.invalidate(&parent_root);
+            self.inner.verification.lock().unwrap().changed(&wt_rec.parent_session_id, &parent_root);
             let mut sessions = self.inner.sessions.write().unwrap();
             if let Some(parent_sess) = sessions.get_mut(&wt_rec.parent_session_id) {
                 for p in &applied {
@@ -249,15 +250,10 @@ impl HostServer {
 
     pub(super) async fn handle_worktree_cleanup(&self, params: &Value) -> HostResult<Value> {
         let wt_ws_id = required_str(params, "worktreeWorkspaceId")?;
-        let removed = self.inner.worktrees.write().unwrap().remove(wt_ws_id);
-        let Some(wt_rec) = removed else {
+        let record = self.inner.worktrees.read().unwrap().get(wt_ws_id).cloned();
+        let Some(wt_rec) = record else {
             return Ok(json!({ "cleaned": false }));
         };
-        self.inner
-            .workspaces
-            .write()
-            .unwrap()
-            .remove_ephemeral(wt_ws_id);
 
         let parent_root = {
             let ws = self.inner.workspaces.read().unwrap();
@@ -265,9 +261,10 @@ impl HostServer {
                 .map(|p| p.root_path.clone())
                 .ok()
         };
-        if let Some(p_root) = parent_root {
-            cleanup_git_worktree(&p_root, &wt_rec.root_path).await?;
-        }
+        let p_root = parent_root.ok_or_else(|| HostError::permission_denied("Parent unavailable"))?;
+        cleanup_git_worktree(&p_root, &wt_rec.root_path).await?;
+        self.inner.worktrees.write().unwrap().remove(wt_ws_id);
+        self.inner.workspaces.write().unwrap().remove_ephemeral(wt_ws_id);
         Ok(json!({ "cleaned": true, "worktreeWorkspaceId": wt_ws_id }))
     }
 
@@ -294,19 +291,32 @@ impl HostServer {
             .unwrap()
             .get_authorized(&rec.workspace_id)
         {
-            for rel in rec.before_hashes.keys() {
-                if let Ok(resolved) =
-                    resolve_workspace_path(&ws.root_path, rel, false, false, false)
-                {
-                    if let Ok(bytes) = fs::read(&resolved.absolute) {
-                        current_hashes.insert(rel.clone(), Some(compute_sha256_prefixed(&bytes)));
-                    } else {
-                        current_hashes.insert(rel.clone(), None);
+            let root = match &rec.edit {
+                Some(link) => self.inner.snapshots.lookup(&link.task, &link.checkpoint_id)
+                    .ok().and_then(|cp| cp.effective_root)
+                    .filter(|r| fs::canonicalize(&ws.root_path).is_ok_and(|p| r.starts_with(p))
+                        && fs::canonicalize(r).is_ok_and(|p| p == *r)),
+                None => Some(ws.root_path.clone()),
+            };
+            if let Some(root) = root {
+                for rel in rec.before_hashes.keys().chain(rec.after_hashes.keys()) {
+                    if current_hashes.contains_key(rel) {
+                        continue;
                     }
+                    let Ok(resolved) = resolve_workspace_path(&root, rel, false, true, true) else {
+                        continue;
+                    };
+                    let hash = match fs::read(&resolved.absolute) {
+                        Ok(bytes) => Some(compute_sha256_prefixed(&bytes)),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => continue,
+                    };
+                    current_hashes.insert(rel.clone(), hash);
                 }
             }
         }
 
+        let tracker = self.inner.verification.lock().unwrap();
         let session_summary = self
             .inner
             .sessions
@@ -316,7 +326,8 @@ impl HostServer {
             .map(|s| {
                 json!({
                     "modifiedFiles": s.modified_files,
-                    "lastTestStatus": s.last_test_status
+                    "lastTestStatus": tracker.status(s.task_id())
+                        .unwrap_or(&s.last_test_status)
                 })
             });
 
@@ -348,8 +359,14 @@ impl HostServer {
         } else {
             Vec::new()
         };
-        let sess_info =
+        let mut sess_info =
             session_id.and_then(|sid| self.inner.sessions.read().unwrap().get(sid).cloned());
+        if let Some(session) = &mut sess_info {
+            let task = session.task_id();
+            if let Some(status) = self.inner.verification.lock().unwrap().status(task) {
+                session.last_test_status = status.into();
+            }
+        }
         Ok(json!({
             "dataDirHint": self.inner.data_dir.file_name().and_then(|s| s.to_str()).unwrap_or("GeminiCodingBridge"),
             "session": sess_info,
@@ -359,7 +376,13 @@ impl HostServer {
 
     pub(super) fn handle_list_checkpoints(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
-        let checkpoints = self.inner.snapshots.list_session_checkpoints(session_id)?;
+        let checkpoints: Vec<Value> = self.inner.snapshots.list_session_checkpoints(session_id)?
+            .into_iter().map(|cp| json!({
+                "checkpointId":cp.checkpoint_id, "sessionId":cp.session_id,
+                "workspaceId":cp.workspace_id, "operationId":cp.operation_id,
+                "createdAtMs":cp.created_at_ms, "files":cp.files,
+                "requiresConfirmation":cp.needs_confirmation()
+            })).collect();
         Ok(json!({ "checkpoints": checkpoints }))
     }
 
@@ -367,16 +390,39 @@ impl HostServer {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let checkpoint_id = required_str(params, "checkpointId")?;
+        let cp = self.inner.snapshots.lookup(session_id, checkpoint_id)?;
+        if cp.workspace_id != workspace_id {
+            return Err(HostError::session_mismatch("Snapshot belongs to another workspace"));
+        }
+        if cp.needs_confirmation() && params.get("confirmLegacy").and_then(Value::as_bool) != Some(true) {
+            return Err(HostError::approval_required("Legacy snapshot has no post-edit hashes. Confirm files before restoring."));
+        }
+        self.sync_workspaces_from_disk();
         let root = {
             let ws = self.inner.workspaces.read().unwrap();
-            ws.get_authorized(workspace_id)?.root_path.clone()
+            let authorized = &ws.get_authorized(workspace_id)?.root_path;
+            let root = cp.effective_root.as_ref().unwrap_or(authorized);
+            let resolved = fs::canonicalize(root)
+                .map_err(|_| HostError::invalid_path("Original checkpoint workspace is unavailable"))?;
+            if !resolved.starts_with(fs::canonicalize(authorized)
+                .map_err(|_| HostError::invalid_path("Original authorized directory is unavailable"))?) {
+                return Err(HostError::session_mismatch("Original checkpoint workspace has changed"));
+            }
+            resolved
         };
         let restored = self
             .inner
             .snapshots
             .restore_checkpoint(session_id, checkpoint_id, &root)?;
-        if !restored.is_empty() {
+        if !restored.is_empty() && !cp.is_restored() {
             self.inner.search_index.invalidate(&root);
+            self.inner.verification.lock().unwrap().changed(session_id, &root);
+            let mut sessions = self.inner.sessions.write().unwrap();
+            for s in sessions.values_mut() {
+                if s.session_id == session_id || s.effective_root.as_deref() == Some(root.as_path()) {
+                    s.last_test_status = "pending_retest".into();
+                }
+            }
         }
         Ok(json!({ "ok": true, "restoredFiles": restored }))
     }

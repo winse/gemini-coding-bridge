@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildProfile } from './build-profile.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -38,20 +39,8 @@ function normalizeFlavor(raw) {
 }
 
 function buildFlavorEnv(flavor, extra = {}) {
-  const storeBuild = ['1', 'true', 'yes', 'on'].includes(
-    String(process.env.GCB_STORE_BUILD ?? '').trim().toLowerCase(),
-  );
-  const explicitlyDisabled = ['0', 'false', 'no', 'off'].includes(
-    String(process.env.GCB_ENABLE_FLOW ?? '').trim().toLowerCase(),
-  );
-  const enableFlow = !storeBuild && !explicitlyDisabled && flavor !== 'chatgpt';
-  return {
-    GCB_PLATFORMS: flavor === 'google-flow' ? 'google' : flavor,
-    GCB_ENABLE_FLOW: enableFlow ? '1' : '0',
-    ...extra,
-  };
+  return buildProfile(flavor, { ...process.env, ...extra }).env;
 }
-
 function renameFlavorZip(outDir, flavor, suffix = '') {
   const absOut = path.resolve(EXT_ROOT, outDir);
   const defaultZip = path.join(absOut, `${PKG.name}-${VERSION}-chrome.zip`);
@@ -77,7 +66,7 @@ if (action === 'dev') {
   runWxt([], buildFlavorEnv(flavor));
 } else if (action === 'build') {
   const flavor = normalizeFlavor(flavorArg);
-  const customOutDir = process.env.GCB_OUT_DIR?.trim() || '.output';
+  const customOutDir = buildProfile(flavor).env.GCB_OUT_DIR;
   console.log(`[build-flavor] Building flavor="${flavor}" -> ${customOutDir}/chrome-mv3`);
   runWxt(['build'], buildFlavorEnv(flavor, { GCB_OUT_DIR: customOutDir }));
 } else if (action === 'zip') {

@@ -306,7 +306,8 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
       throw new Error('当前 Host 版本不支持 worktree.cleanup');
     }
     const wtId = inst.record.worktreeWorkspaceId;
-    await this.host.cleanupWorktree(wtId);
+    const result = await this.host.cleanupWorktree(wtId);
+    if (!result.cleaned) throw new Error('Host 未确认清理，请使用 git worktree list 核对保留的副本');
     inst.record.worktreeDiscarded = true;
     inst.record.worktreeWorkspaceId = undefined;
     inst.record.currentActivity = '已丢弃并清理独立 Git Worktree 副本';
@@ -372,8 +373,9 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
           await inst.destroyParkedTab().catch(() => undefined);
           inst.destroyParkedTab = null;
         }
-        if (inst.record.worktreeWorkspaceId && this.host.cleanupWorktree) {
-          await this.host.cleanupWorktree(inst.record.worktreeWorkspaceId).catch(() => undefined);
+        // Keep unpublished edits available for review until an explicit discard.
+        if (inst.record.worktreeWorkspaceId && !inst.record.worktreeApplied) {
+          inst.record.currentActivity = '独立 Git Worktree 已保留，可检查差异后合入或丢弃';
         }
         if (
           inst.record.status === 'running' ||

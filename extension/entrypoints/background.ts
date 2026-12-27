@@ -1,4 +1,5 @@
 import { defineBackground } from 'wxt/sandbox';
+import { collectRuntimeVersions, type ComponentRuntimeInfo } from '../src/build-info';
 import {
   AccountIdentity,
   accountIndexFromUrl,
@@ -108,7 +109,10 @@ import {
 } from '../src/storage/projects';
 import { NativeSidebarConversation } from '../src/workbench/sidebar-model';
 import { COMPILE_ENABLE_FLOW } from '../src/platform/build-config';
-import { FlowBackgroundCoordinator } from '../src/background/flow-coordinator';
+import {
+  FlowBackgroundCoordinator,
+  isFlowRuntimeMessageChannel,
+} from '../src/background/flow-coordinator';
 import { DockDispatcher } from '../src/subagent/dock-dispatcher';
 import { SubagentOrchestrator } from '../src/subagent/orchestrator';
 import { DEFAULT_WORKER_CONCURRENCY } from '../src/subagent/roles';
@@ -2354,15 +2358,8 @@ export default defineBackground({
         return false;
       }
 
-      if (COMPILE_ENABLE_FLOW && flowCoordinator) {
-        if (
-          channel === 'gcb:flow-event' ||
-          channel === 'gcb:flow-slot-assets' ||
-          channel === 'gcb:flow-fetch-loopback' ||
-          channel === 'gcb:flow-direct-download'
-        ) {
-          return flowCoordinator.handleRuntimeMessage(raw, sender, sendResponse);
-        }
+      if (COMPILE_ENABLE_FLOW && flowCoordinator && isFlowRuntimeMessageChannel(channel)) {
+        return flowCoordinator.handleRuntimeMessage(raw, sender, sendResponse);
       }
 
       if (channel === 'gcb:workbench-mode-changed') {
@@ -2568,6 +2565,17 @@ export default defineBackground({
         }
 
         const msg = raw as SidePanelActionMessage;
+        if (msg.action === 'inspectRuntimeVersions') {
+          void collectRuntimeVersions(transport, async () => {
+            const target = await resolveSenderTargetTab(sender, msg.targetTabId, { fallbackAnyTab: false });
+            if (!target) return null;
+            const reply = await sendTopFrameContentCmd<{ ok: boolean; runtimeInfo?: ComponentRuntimeInfo }>(
+              target.tabId, { channel: 'gcb:content-cmd', cmd: 'getRuntimeInfo' },
+            );
+            return reply?.ok ? reply.runtimeInfo ?? null : null;
+          }).then(sendResponse, () => sendResponse(null));
+          return true;
+        }
         const senderHostTab = resolveEmbeddedHostModelTab(sender);
         const isEmbedded = Boolean(senderHostTab && !workerAdaptersByTabId.has(senderHostTab.tabId));
         const isStandaloneWorkbench = !isEmbedded && typeof sender.tab?.id === 'number';

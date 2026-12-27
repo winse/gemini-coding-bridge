@@ -21,6 +21,23 @@ export const FLOW_TAB_QUERY_PATTERNS: readonly string[] = [
   'https://flow.google.com/*',
   'https://labs.google/fx/*',
 ];
+export const FLOW_RUNTIME_MESSAGE_CHANNELS = [
+  'gcb:flow-event',
+  'gcb:flow-slot-assets',
+  'gcb:flow-fetch-loopback',
+  'gcb:flow-save-media-loopback',
+  'gcb:flow-focus-window',
+  'gcb:flow-trusted-input',
+  'gcb:flow-direct-download',
+] as const;
+
+const FLOW_RUNTIME_MESSAGE_CHANNEL_SET: ReadonlySet<string> = new Set(
+  FLOW_RUNTIME_MESSAGE_CHANNELS,
+);
+
+export function isFlowRuntimeMessageChannel(channel: unknown): boolean {
+  return typeof channel === 'string' && FLOW_RUNTIME_MESSAGE_CHANNEL_SET.has(channel);
+}
 const COMPACT_FLOW_WINDOW_WIDTH = 960;
 const COMPACT_FLOW_WINDOW_HEIGHT = 720;
 const STRICT_LOOPBACK_ASSET_PATH_RE = /^\/flow-asset\/[0-9a-f]{32,128}\/[^/?#]+$/i;
@@ -129,6 +146,51 @@ function isSameOriginCookieMediaUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase();
     return host === 'flow.google.com' || host === 'labs.google';
+  } catch {
+    return false;
+  }
+}
+
+function isImageMagicBytes(bytes: Uint8Array): boolean {
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return true; // JPEG
+  }
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return true; // PNG
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return true; // WEBP
+  }
+  return false;
+}
+
+function isVideoThumbnailHostOrImageUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (/\.(?:jpe?g|png|webp|gif|svg)(?:$|[?#])/i.test(trimmed)) return true;
+  if (/=(?:[ws]\d+|rw|rj|rp)(?:-[a-z0-9]+)*(?:$|[?#])/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return /^lh\d+\.googleusercontent\.com$/i.test(parsed.hostname);
   } catch {
     return false;
   }
@@ -982,6 +1044,23 @@ export class FlowBackgroundCoordinator {
           throw new Error('Fetched Flow media payload was empty (0 bytes)');
         }
 
+        const lowerCt = contentType.trim().toLowerCase();
+        if (
+          ticket.stage === 'video' &&
+          (lowerCt.startsWith('image/') ||
+            lowerCt.startsWith('text/') ||
+            lowerCt.includes('json') ||
+            isImageMagicBytes(bodyBytes))
+        ) {
+          const wrongTypeResp: FlowLoopbackSaveMediaResponseMessage = {
+            ok: false,
+            wrongMediaType: true,
+            error: `Rejected non-video payload (${contentType}) for stage=video loopback save`,
+          };
+          sendResponse(wrongTypeResp);
+          return;
+        }
+
         const putResp = await fetch(`http://127.0.0.1:${ticket.port}${ticket.path}`, {
           method: 'PUT',
           cache: 'no-store',
@@ -992,6 +1071,15 @@ export class FlowBackgroundCoordinator {
           body: bodyBytes.buffer as ArrayBuffer,
         });
         if (!putResp.ok) {
+          if (putResp.status === 415) {
+            const wrongTypeResp: FlowLoopbackSaveMediaResponseMessage = {
+              ok: false,
+              wrongMediaType: true,
+              error: `Loopback upload server rejected wrong media type (HTTP 415)`,
+            };
+            sendResponse(wrongTypeResp);
+            return;
+          }
           throw new Error(`Loopback upload server returned HTTP ${putResp.status}`);
         }
         const putJson = (await putResp.json().catch(() => ({}))) as {
@@ -1038,6 +1126,14 @@ export class FlowBackgroundCoordinator {
         sendResponse({ ok: false, error: 'Rejected untrusted Flow media download URL' });
         return false;
       }
+      const activeSlot = this.downloadRouter.getActiveSlotSnapshot();
+      if (activeSlot?.stage === 'video' && isVideoThumbnailHostOrImageUrl(url)) {
+        sendResponse({
+          ok: false,
+          error: 'Rejected image thumbnail URL during active stage=video download slot',
+        });
+        return false;
+      }
       void chrome.downloads
         .download({ url, conflictAction: 'overwrite', saveAs: false })
         .then((downloadId) => sendResponse({ ok: true, downloadId }))
@@ -1062,11 +1158,16 @@ export class FlowBackgroundCoordinator {
     req: FlowTrustedInputRequestMessage,
   ): Promise<FlowTrustedInputResponseMessage> {
     const action = req.action;
-    if (action !== 'nudge_prompt' && action !== 'click' && action !== 'nudge_and_click') {
+    if (
+      action !== 'nudge_prompt' &&
+      action !== 'click' &&
+      action !== 'nudge_and_click' &&
+      action !== 'replace_prompt_and_click'
+    ) {
       return { ok: false, error: `Unsupported trusted input action: ${String(action)}` };
     }
     if (
-      (action === 'click' || action === 'nudge_and_click') &&
+      (action === 'click' || action === 'nudge_and_click' || action === 'replace_prompt_and_click') &&
       (typeof req.buttonX !== 'number' ||
         !Number.isFinite(req.buttonX) ||
         typeof req.buttonY !== 'number' ||
@@ -1074,9 +1175,15 @@ export class FlowBackgroundCoordinator {
     ) {
       return { ok: false, error: 'Invalid button coordinates for trusted click' };
     }
+    if (
+      action === 'replace_prompt_and_click' &&
+      (typeof req.promptText !== 'string' || req.promptText.trim().length === 0)
+    ) {
+      return { ok: false, error: 'Refusing to dispatch replace_prompt_and_click with empty promptText' };
+    }
     const dbg = typeof chrome !== 'undefined' ? chrome.debugger : undefined;
     if (!dbg?.attach || !dbg?.sendCommand || !dbg?.detach) {
-      return { ok: false, error: 'chrome.debugger API unavailable in current extension context' };
+      return { ok: false, clickNotDispatched: true, error: 'chrome.debugger API unavailable in current extension context' };
     }
 
     const runTask = async (): Promise<FlowTrustedInputResponseMessage> => {
@@ -1114,10 +1221,29 @@ export class FlowBackgroundCoordinator {
         });
       };
 
+      // Ensure Flow tab is active and its window is not minimized so Chromium's compositor
+      // delivers CDP mouse/keyboard events cleanly even when Flow runs in a compact background window.
+      if (typeof chrome !== 'undefined' && chrome.tabs?.get) {
+        const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+        if (tabInfo && typeof tabInfo.windowId === 'number' && chrome.windows?.get) {
+          const win = await chrome.windows.get(tabInfo.windowId).catch(() => null);
+          if (win?.state === 'minimized' && chrome.windows?.update) {
+            await chrome.windows
+              .update(tabInfo.windowId, { state: 'normal' })
+              .catch(() => undefined);
+          }
+        }
+        if (tabInfo && tabInfo.active === false && chrome.tabs?.update) {
+          await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+        }
+      }
+
       let attached = false;
+      let startedGenerateClick = false;
       try {
         await dbg.attach(target, '1.3');
         attached = true;
+        await Promise.resolve(dbg.sendCommand(target, 'Page.bringToFront')).catch(() => undefined);
 
         if (action === 'nudge_prompt' || action === 'nudge_and_click') {
           if (
@@ -1161,15 +1287,68 @@ export class FlowBackgroundCoordinator {
             nativeVirtualKeyCode: 8,
           });
           await sleepMs(60);
+        } else if (action === 'replace_prompt_and_click') {
+          if (
+            typeof req.promptX === 'number' &&
+            Number.isFinite(req.promptX) &&
+            typeof req.promptY === 'number' &&
+            Number.isFinite(req.promptY)
+          ) {
+            await dispatchMouseClick(req.promptX, req.promptY);
+            await sleepMs(30);
+          }
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyDown',
+            key: 'a',
+            code: 'KeyA',
+            modifiers: 2,
+            windowsVirtualKeyCode: 65,
+            nativeVirtualKeyCode: 65,
+            commands: ['selectAll'],
+          });
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyUp',
+            key: 'a',
+            code: 'KeyA',
+            modifiers: 2,
+            windowsVirtualKeyCode: 65,
+            nativeVirtualKeyCode: 65,
+          });
+          await sleepMs(25);
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyDown',
+            key: 'Backspace',
+            code: 'Backspace',
+            windowsVirtualKeyCode: 8,
+            nativeVirtualKeyCode: 8,
+          });
+          await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
+            type: 'keyUp',
+            key: 'Backspace',
+            code: 'Backspace',
+            windowsVirtualKeyCode: 8,
+            nativeVirtualKeyCode: 8,
+          });
+          await sleepMs(30);
+          await dbg.sendCommand(target, 'Input.insertText', {
+            text: req.promptText!,
+          });
+          await sleepMs(120);
         }
 
-        if (action === 'click' || action === 'nudge_and_click') {
+        if (
+          action === 'click' ||
+          action === 'nudge_and_click' ||
+          action === 'replace_prompt_and_click'
+        ) {
+          startedGenerateClick = true;
           await dispatchMouseClick(req.buttonX!, req.buttonY!);
         }
         return { ok: true, action };
       } catch (err) {
         return {
           ok: false,
+          ...(!startedGenerateClick ? { clickNotDispatched: true as const } : {}),
           error: err instanceof Error ? err.message : String(err),
         };
       } finally {

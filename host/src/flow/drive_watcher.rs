@@ -1,8 +1,7 @@
 use super::manifest::{
-    load_manifest_from_dir, load_or_init_jobs_ledger, reconcile_ledger_with_disk,
-    write_json_atomic, FlowQueueState, ShotStageStatus,
+    load_manifest_from_dir, read_jobs_ledger, FlowBatchScope, FlowQueueState, ShotStageStatus,
 };
-use super::orchestrator::{FlowBatchRunRequest, FlowOrchestrator};
+use super::orchestrator::FlowOrchestrator;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -76,6 +75,11 @@ impl FlowDriveWatcher {
                 notified_clips_complete: false,
             });
         if let Some(flag) = auto_trigger_videos {
+            if flag && !entry.auto_trigger_videos {
+                // Re-arm transition detection so frames placed in `02_approved/` while disarmed
+                // are not permanently swallowed by the dedup cache.
+                entry.last_triggered_approved_set.clear();
+            }
             entry.auto_trigger_videos = flag;
         }
     }
@@ -97,12 +101,9 @@ impl FlowDriveWatcher {
             let Ok(manifest) = load_manifest_from_dir(&dir) else {
                 continue;
             };
-            let Ok(mut ledger) = load_or_init_jobs_ledger(&dir, &manifest) else {
+            let Ok(ledger) = read_jobs_ledger(&dir, &manifest) else {
                 continue;
             };
-            if reconcile_ledger_with_disk(&dir, &manifest, &mut ledger) {
-                let _ = write_json_atomic(&dir.join("jobs.json"), &ledger);
-            }
 
             // Skip auto-transitions while an active batch is running or paused awaiting human resolution
             if matches!(
@@ -114,19 +115,31 @@ impl FlowDriveWatcher {
                 continue;
             }
 
+            let scope = ledger.batch_scope.as_ref();
+            if let Some(batch) = scope {
+                if FlowBatchScope::revision(&dir, &manifest).ok().as_ref() != Some(&batch.revision) {
+                    continue;
+                }
+            } else if ledger.active_stage.is_some() {
+                // No reliable scope for a legacy batch. Require a fresh selection.
+                continue;
+            }
+            let in_scope = |s: &super::manifest::FlowShotJobRecord| {
+                scope.map(|b| b.shot_ids.contains(&s.shot_id)).unwrap_or(true)
+            };
             let mut ready_video_shots: Vec<String> = ledger
                 .shots
                 .iter()
                 .filter(|s| {
-                    s.approved_frame_rel_path.is_some()
-                        && s.video_status != ShotStageStatus::Succeeded
+                    in_scope(s) && s.approved_frame_rel_path.is_some()
+                        && !matches!(s.video_status, ShotStageStatus::Succeeded | ShotStageStatus::Submitted)
                 })
                 .map(|s| s.shot_id.clone())
                 .collect();
             ready_video_shots.sort();
 
             let all_approved_or_done = ledger.shots.iter().all(|s| {
-                s.approved_frame_rel_path.is_some() || s.video_status == ShotStageStatus::Succeeded
+                !in_scope(s) || s.approved_frame_rel_path.is_some() || s.video_status == ShotStageStatus::Succeeded
             });
 
             let all_clips_done = !ledger.shots.is_empty()
@@ -210,14 +223,7 @@ impl FlowDriveWatcher {
                                     let orch = orchestrator.clone();
                                     tokio::spawn(async move {
                                         let _ = orch
-                                            .run_batch(FlowBatchRunRequest {
-                                                project_dir,
-                                                stage: "videos".to_string(),
-                                                shot_ids: Some(ready_shot_ids),
-                                                dry_run: false,
-                                                force: false,
-                                                auto_advance_videos: Some(true),
-                                            })
+                                            .run_approved_frames(project_dir, ready_shot_ids)
                                             .await;
                                     });
                                 }

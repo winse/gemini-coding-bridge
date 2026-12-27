@@ -1,3 +1,46 @@
+.wb-runtime-versions {
+  width: min(600px, 90vw);
+  max-height: 85vh;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 20px;
+  color: var(--text-main);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 12px 48px #0002;
+  font: inherit;
+  font-size: 13px;
+}
+.wb-runtime-versions::backdrop { background: #12131647; }
+.wb-runtime-versions header, .wb-runtime-versions footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wb-runtime-versions header { font-size: 16px; margin-bottom: 16px; }
+.wb-runtime-versions footer { justify-content: flex-end; margin-top: 18px; }
+.wb-runtime-versions input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px;
+  margin-top: 6px;
+  background: var(--bg-surface);
+  color: inherit;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+.wb-runtime-versions pre {
+  padding: 12px;
+  background: var(--bg-subtle);
+  line-height: 1.8;
+  user-select: text;
+  border-radius: 8px;
+}
+.wb-runtime-versions pre, .wb-runtime-advice { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 :root {
   /* Calm, studio-grade neutral light palette inspired by Codex Desktop & Antigravity */
   --bg-root: #ffffff;

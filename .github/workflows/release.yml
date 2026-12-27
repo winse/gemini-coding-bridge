@@ -35,6 +35,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Check all version references
+        run: node scripts/bump-version.mjs --check
+
       - name: Resolve and validate version
         id: meta
         shell: bash
@@ -114,40 +117,10 @@ jobs:
 
       - name: Verify google release manifest, fixed ID & tree-shaking isolation
         run: |
-          node -e "
-          const fs = require('fs');
-          const crypto = require('crypto');
-          function deriveId(b64) {
-            const hash = crypto.createHash('sha256').update(Buffer.from(b64, 'base64')).digest();
-            let id = '';
-            for (let i = 0; i < 16; i++) {
-              const b = hash[i];
-              id += String.fromCharCode(97 + ((b >> 4) & 0x0f));
-              id += String.fromCharCode(97 + (b & 0x0f));
-            }
-            return id;
-          }
-          const expectedHosts = [
-            'http://127.0.0.1/*',
-            'https://aistudio.google.com/*',
-            'https://flow.google.com/*',
-            'https://gemini.google.com/*',
-            'https://labs.google/fx/*',
-          ];
-          const expectedGoogleId = 'ffhibmpikdoknekccejhjabgkmjmaplm';
-
-          const googleManifest = JSON.parse(fs.readFileSync('.output/chrome-mv3/manifest.json', 'utf8'));
-          const actualHosts = [...(googleManifest.host_permissions || [])].sort();
-          if (JSON.stringify(actualHosts) !== JSON.stringify(expectedHosts)) {
-            throw new Error('google host_permissions mismatch: ' + JSON.stringify(actualHosts));
-          }
-          if (googleManifest.optional_host_permissions) {
-            throw new Error('google must not declare optional_host_permissions');
-          }
-          if (!googleManifest.key || deriveId(googleManifest.key) !== expectedGoogleId) {
-            throw new Error('google manifest.key derived ID mismatch: ' + (googleManifest.key ? deriveId(googleManifest.key) : 'missing'));
-          }
-
+          node --input-type=module -e "
+          import fs from 'node:fs';
+          import { buildProfile, verifyExtension } from './scripts/build-profile.mjs';
+          verifyExtension(buildProfile('google', {}), JSON.parse(fs.readFileSync('package.json', 'utf8')).version);
           const googlePage = fs.readFileSync('.output/chrome-mv3/content-scripts/page.js', 'utf8');
           if (googlePage.includes('chatgpt.com') || googlePage.includes('chatgpt-doc-')) {
             throw new Error('.output/chrome-mv3/content-scripts/page.js leaked ChatGPT code');
@@ -214,6 +187,35 @@ jobs:
         run: |
           cargo build --release --bin gcb-host --bin gcb-setup
           cargo test
+
+      - uses: actions/setup-node@v5
+        if: runner.os == 'Linux'
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Run offline browser tests with this build of the Host
+        if: runner.os == 'Linux'
+        working-directory: extension
+        env:
+          GCB_E2E_HOST_PATH: ${{ github.workspace }}/host/target/release/gcb-host
+        run: |
+          npm ci
+          npm run typecheck:e2e
+          node --test scripts/verify-e2e.test.mjs
+          npx playwright install --with-deps chromium
+          npm run test:e2e:core
+
+      - name: Save E2E report and failure traces
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: core-e2e-report
+          path: |
+            extension/playwright-report/
+            extension/test-results/
+          retention-days: 14
 
       - name: Package Windows portable zip
         if: runner.os == 'Windows'
@@ -334,11 +336,11 @@ jobs:
           按以下 **3 步主线** 完成安装与绑定（官方扩展已内置固定 ID，无需手动复制扩展 ID）：
 
           ### 第 1 步：安装 Chrome 扩展（全平台通用）
-          1. 下载并解压 `gemini-coding-bridge-extension-v__VERSION__-google-chrome.zip`（支持 Gemini Web + Google AI Studio，最小权限）。
+          1. 下载并解压 `gemini-coding-bridge-extension-v__VERSION__-google-chrome.zip`（支持 Gemini 网页版、Google AI Studio 和 Flow）。
           2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
 
           ### 第 2 步：安装并自动绑定本地助手（按系统任选一种方式）
-          安装程序会自动校验 `SHA256SUMS.txt`、部署 Rust Native Host，并自动绑定官方扩展 ID。
+          扩展和本地助手应使用同一版本。以下脚本默认下载最新发布版，依据 `SHA256SUMS.txt` 校验助手压缩包并注册内置扩展 ID。手动下载时，请对照对应版本的校验文件核对摘要。
 
           - **Windows（二选一）**：
             - **图形向导（推荐）**：下载并运行 `GeminiCodingBridge-Host-Setup-v__VERSION__.exe`（免管理员权限，扩展 ID 留空直接下一步即可）。
@@ -353,7 +355,7 @@ jobs:
               ```
 
           ### 第 3 步：开始使用与接入本地 IDE
-          1. **直接使用网页工作台**：打开 [Gemini](https://gemini.google.com/) 或 [Google AI Studio](https://aistudio.google.com/)，确认扩展显示 **本地已连接**，添加本地项目目录即可使用。
+          1. 登录 [Gemini](https://gemini.google.com/) 或 [Google AI Studio](https://aistudio.google.com/)，在扩展设置中确认本地助手已连接，只授权要分享的项目目录。系统不支持目录选择器时，可运行 `gcb-setup authorize-dir "/项目绝对路径"`，然后重新连接。
           2. **接入外部 IDE / CLI（`gcb-dock`，可选但推荐）**：自动探测并接入 Cursor / Claude Code / Codex / Antigravity：
              ```bash
              gcb-setup install-agent auto
@@ -361,7 +363,25 @@ jobs:
 
           ### 可选进阶配置
           - **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 独立配置目录与防休眠启动脚本。
-          - **环境自检与修复**：遇到连接异常时运行 `gcb-host doctor --fix --connect-agents`。
+          - 运行 `gcb-host doctor` 检查注册状态。需要修复时加 `--fix`，需要更新 IDE 配置时再加 `--connect-agents`。
+          - 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
+
+          ### 官方 `google` 包的权限与使用范围
+
+          | 清单项 | 用途 |
+          | --- | --- |
+          | `nativeMessaging`、`storage`、`sidePanel` | 连接本地助手、保存偏好、显示 Chrome 侧边栏 |
+          | `downloads` | 识别 Flow 媒体下载、建议文件名并跟踪进度 |
+          | `debugger` | 这是权限范围较广的调试接口。提交 Flow 提示词需要键鼠输入时，扩展校验目标标签页、逐个执行操作，结束后请求断开调试器 |
+          | `https://gemini.google.com/*`、`https://aistudio.google.com/*` | 在模型网页中运行编码工作台 |
+          | `https://flow.google.com/*`、`https://labs.google/fx/*` | 在 Flow 中生成图片和视频 |
+          | `http://127.0.0.1/*` | 通过临时地址与本机助手传输媒体，选定的参考素材可以上传至 Flow |
+
+          - 使用网页账号无需额外 API Key，实际生成和重试可能消耗订阅中的 Flow 额度。超时先核对项目记录。停止任务或 `/undo` 无法撤回提交或退款，`/undo` 仅恢复快照覆盖的本地文件。
+          - `gcb-dock` 默认每个平台并发 1 个任务，过去一小时达到 30 次时提醒。工作台子代理并发单独设置，均无法增加平台额度或消除合并冲突。
+          - 隐藏 Flow 控件不会减少安装权限。先保存工作树改动，再在扩展设置中「移除授权」。当前助手会尝试停止该工作区的会话作业并清理关联临时工作树，无法收回已发送的内容。另行核对父目录授权。移除扩展、运行 `gcb-host unregister` 和删除 IDE 中的 `gcb-dock` 配置分别停用对应集成。
+
+          [English setup and permissions](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.md) · [中文安装与权限说明](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.zh-CN.md)
           EOF
           sed -i 's/^          //' release-notes.md
 

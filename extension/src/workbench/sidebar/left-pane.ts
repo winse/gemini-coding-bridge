@@ -3,6 +3,7 @@ import { BridgeDashboardState } from '../../runtime-messages';
 import { resolveTaskStatusVisual } from '../../sidepanel/feedback-model';
 import { SubagentSummaryRecord, TaskCheckpoint } from '../../storage/indexeddb';
 import { createWorkbenchIcon } from '../icons';
+import { inspectRuntimeVersions, openRuntimeVersions } from '../runtime-versions';
 import { el, formatSubagentStatus } from '../inspector/dom-helpers';
 import {
   buildSidebarTreeModel,
@@ -188,13 +189,18 @@ export function renderLeftSidebarPane(
       ? chrome.runtime.getManifest()?.version
       : undefined;
   const hostVersion = state?.hostInfo?.hostVersion;
-  const appVersionLabel = `v${manifestVersion ?? hostVersion ?? '0.3.29'}`;
+  const appVersionLabel = `v${manifestVersion ?? hostVersion ?? '0.3.30'}`;
   const versionMismatch = Boolean(manifestVersion && hostVersion && manifestVersion !== hostVersion);
   const brandBar = el('div', 'wb-brand-bar');
-  const brandVersionPill = el('span', 'wb-pill', appVersionLabel);
-  if (versionMismatch) {
-    brandVersionPill.title = `扩展 v${manifestVersion} · 本地助手 v${hostVersion}（版本不一致，请同步更新本地助手后点击「检测连接」）`;
-  }
+  const brandVersionPill = el('button', 'wb-pill clickable', appVersionLabel);
+  brandVersionPill.type = 'button';
+  brandVersionPill.dataset.testid = 'wb-check-versions';
+  brandVersionPill.title = versionMismatch
+    ? `扩展 v${manifestVersion} 与 Host v${hostVersion} 版本不一致，点击核对运行版本`
+    : '核对工作台、扩展后台、当前页与 Host 的运行版本';
+  brandVersionPill.addEventListener('click', () => {
+    openRuntimeVersions(() => inspectRuntimeVersions(state?.activeTabGemini?.tabId));
+  });
   brandBar.append(
     el('span', 'wb-brand-title', 'Gemini Coding Bridge'),
     brandVersionPill,
@@ -859,7 +865,7 @@ export function renderLeftSidebarPane(
     state?.hostInfo ? `v${state.hostInfo.hostVersion}` : '',
   );
   if (versionMismatch) {
-    hostVersionEl.title = `本地助手 v${hostVersion} 与扩展 v${manifestVersion} 版本不一致，请更新本地助手后点击「检测连接」重连`;
+    hostVersionEl.title = `本地助手 v${hostVersion} 与扩展 v${manifestVersion} 版本不一致，请在完整设置中核对安装路径，空闲时点击「重连 Host」`;
   }
   hostLine.append(hostStatus, hostVersionEl);
   if (state?.account?.accountKey) {

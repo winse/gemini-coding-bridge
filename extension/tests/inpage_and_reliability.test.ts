@@ -679,7 +679,7 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     ).toBe(false);
   });
 
-  it('preserves WAIT_SUBAGENTS across route switch/return, fails fast on subagent model refusal, closes dead tab, and cleans up closed/orphaned workers', async () => {
+  it.each(['while away', 'after return'])('preserves WAIT_SUBAGENTS across route switch/return when worker refuses %s', async (timing) => {
     const rootListeners = new Set<(ev: AdapterEvent) => void>();
     const rootSnap: ConversationSnapshot = {
       route: '/app/f724c6763504c2be',
@@ -872,15 +872,22 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
     expect(runtime.getCheckpoint()?.pauseReason).toContain('不一致');
 
-    // Switching back to original bound conversation restores WAIT_SUBAGENTS (NOT WAIT_AI!)
+    if (timing === 'while away') {
+      releaseWorkerRefusal();
+      await vi.waitFor(() => {
+        expect(runtime.getCheckpoint()?.pendingOutboundText).toContain('切勿重复派发相同子代理');
+      });
+      expect(runtime.getCheckpoint()?.state).toBe('PAUSED');
+      expect(rootSent).toHaveLength(1);
+    }
     emitRootRoute('conv:f724c6763504c2be');
-    await vi.waitFor(() => {
-      expect(runtime.getCheckpoint()?.state).toBe('WAIT_SUBAGENTS');
-    });
-    expect(runtime.getCheckpoint()?.routeMismatchPaused).toBe(false);
-
-    // Subagent gets Gemini refusal -> fails fast, degrades pool to serial, destroys dead tab, reports fallback to root!
-    releaseWorkerRefusal();
+    if (timing === 'after return') {
+      await vi.waitFor(() => {
+        expect(runtime.getCheckpoint()?.state).toBe('WAIT_SUBAGENTS');
+      });
+      expect(runtime.getCheckpoint()?.routeMismatchPaused).toBe(false);
+      releaseWorkerRefusal();
+    }
     await vi.waitFor(() => {
       expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
       expect(runtime.getCheckpoint()?.round).toBe(2);
@@ -891,6 +898,7 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     expect(pool.getStatus().degradedSerial).toBe(true);
     expect(destroyedWorkerTabs).toEqual([501]);
     expect(rootSent[1]).toContain('切勿重复派发相同子代理');
+    expect(rootSent).toHaveLength(2);
 
     // Service worker restart recovery marks orphaned running subagents as paused
     const saved = structuredClone(runtime.getCheckpoint()!);
@@ -1396,24 +1404,33 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
       }
     });
 
-    // Make send button visually interactive after 40ms
-    setTimeout(() => {
-      sendBtn.style.opacity = '1';
-      sendBtn.style.pointerEvents = 'auto';
-    }, 40);
+    const retryReceipt = await (async () => {
+      vi.useFakeTimers();
+      try {
+        // Make send button visually interactive after 40ms
+        setTimeout(() => {
+          sendBtn.style.opacity = '1';
+          sendBtn.style.pointerEvents = 'auto';
+        }, 40);
 
-    const retryReceipt = await sendMessageToGemini(
-      document,
-      'line-1\nline-2',
-      { documentId: 'doc-send-1', conversationKey: 'conv:f724c6763504c2be' },
-      {
-        documentId: 'doc-send-1',
-        getHref: () => window.location.href,
-        pollIntervalMs: 15,
-        clickConfirmTimeoutMs: 60,
-        sendWaitTimeoutMs: 600,
-      },
-    );
+        const result = sendMessageToGemini(
+          document,
+          'line-1\nline-2',
+          { documentId: 'doc-send-1', conversationKey: 'conv:f724c6763504c2be' },
+          {
+            documentId: 'doc-send-1',
+            getHref: () => window.location.href,
+            pollIntervalMs: 15,
+            clickConfirmTimeoutMs: 60,
+            sendWaitTimeoutMs: 600,
+          },
+        );
+        await vi.advanceTimersByTimeAsync(600);
+        return await result;
+      } finally {
+        vi.useRealTimers();
+      }
+    })();
     expect(retryReceipt.ok).toBe(true);
     expect(feedbackClicks).toBe(0);
     expect(sendClicks).toBe(2);
@@ -1446,18 +1463,27 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     });
 
     const payload = '以下为本地工具执行结果（GCB/1 数据信封）：\n```gcb\n{"v":1,"type":"results","session":"s-1","request":"r3","round":3,"results":[],"next":{"request":"r4","round":4}}\n```';
-    const stuckReceipt = await sendMessageToGemini(
-      document,
-      payload,
-      { documentId: 'doc-send-2', conversationKey: 'conv:f724c6763504c2be' },
-      {
-        documentId: 'doc-send-2',
-        getHref: () => window.location.href,
-        pollIntervalMs: 15,
-        clickConfirmTimeoutMs: 50,
-        sendWaitTimeoutMs: 350,
-      },
-    );
+    vi.useFakeTimers();
+    const stuckReceipt = await (async () => {
+      try {
+        const result = sendMessageToGemini(
+          document,
+          payload,
+          { documentId: 'doc-send-2', conversationKey: 'conv:f724c6763504c2be' },
+          {
+            documentId: 'doc-send-2',
+            getHref: () => window.location.href,
+            pollIntervalMs: 15,
+            clickConfirmTimeoutMs: 50,
+            sendWaitTimeoutMs: 350,
+          },
+        );
+        await vi.advanceTimersByTimeAsync(1500);
+        return await result;
+      } finally {
+        vi.useRealTimers();
+      }
+    })();
     expect(stuckReceipt.ok).toBe(false);
     expect(stuckReceipt.error?.code).toBe('SEND_NOT_CONFIRMED');
     expect(stuckReceipt.assistantBaselineCount).toBe(1);
@@ -1504,6 +1530,63 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     );
     expect(foreignReceipt.ok).toBe(false);
     expect(foreignReceipt.error?.code).toBe('USER_REJECTED');
+  });
+
+  it.each(['expired', 'new user draft', 'late confirmation', 'enter only'])('limits fallback and retries with %s', async (scenario) => {
+    window.history.replaceState({}, '', '/app/f724c6763504c2be');
+    document.body.innerHTML = `<main>
+      <div class="input-area-container">
+        <rich-textarea><div id="draft" class="ql-editor" contenteditable="true" role="textbox">original message</div></rich-textarea>
+        <button class="send-button" aria-label="Send message">Send</button>
+      </div>
+    </main>`;
+    const box = document.getElementById('draft')!;
+    const btn = document.querySelector<HTMLButtonElement>('.send-button')!;
+    let clicks = 0;
+    let enters = 0;
+    let accepted = 0;
+    btn.disabled = scenario === 'enter only';
+    box.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      enters++;
+      accepted++;
+      box.textContent = '';
+    });
+    btn.addEventListener('click', () => {
+      clicks++;
+      if (scenario === 'new user draft') box.textContent = 'my new draft';
+      if (scenario === 'late confirmation' && clicks === 3) {
+        accepted++;
+        setTimeout(() => { box.textContent = ''; }, 65);
+      }
+    });
+    vi.useFakeTimers();
+    try {
+      const result = sendMessageToGemini(
+        document, 'original message',
+        { documentId: 'doc-budget', conversationKey: 'conv:f724c6763504c2be' },
+        {
+          documentId: 'doc-budget', getHref: () => window.location.href,
+          pollIntervalMs: 15, clickConfirmTimeoutMs: 50,
+          sendWaitTimeoutMs: scenario === 'expired' ? 25 : 350,
+        },
+      );
+      await vi.advanceTimersByTimeAsync(1500);
+      const receipt = await result;
+      expect(enters).toBe(scenario === 'enter only' ? 1 : 0);
+      if (scenario === 'expired' || scenario === 'new user draft') {
+        expect(receipt.ok).toBe(false);
+        expect(clicks).toBe(1);
+        expect(accepted).toBe(0);
+        expect(box.textContent).toBe(scenario === 'expired' ? 'original message' : 'my new draft');
+      } else {
+        expect(receipt.ok).toBe(true);
+        expect(clicks).toBe(scenario === 'enter only' ? 0 : 3);
+        expect(accepted).toBe(1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('waits for late-mounting composer and re-populates when Angular clears text during hydration before first click', async () => {

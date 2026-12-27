@@ -300,6 +300,11 @@ export interface TaskCheckpoint {
   nativeConfirmationPending?: string | null;
   steeringQueue?: string[];
   followUpQueue?: QueuedFollowUpMessage[];
+  /** Persisted with pendingOutboundText until the page confirms this queued message. */
+  pendingFollowUp?: QueuedFollowUpMessage & {
+    state: 'ready' | 'submitting';
+    attachmentCount: number;
+  };
   waitBaselineCount?: number;
   waitBaselineKey?: string | null;
   lastProcessedTurnSignature?: string | null;

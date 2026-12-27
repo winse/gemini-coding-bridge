@@ -441,6 +441,34 @@ fn detect_image_extension(magic: &[u8], content_type: Option<&str>) -> Option<&'
     None
 }
 
+fn detect_video_extension(magic: &[u8], content_type: Option<&str>) -> Option<&'static str> {
+    // Reject obvious image / HTML / JSON payloads masquerading as video (e.g., 512x288 JPEG cover posters)
+    if detect_image_extension(magic, content_type).is_some() {
+        return None;
+    }
+    if magic.starts_with(b"<!DOCTYPE") || magic.starts_with(b"<html") || magic.starts_with(b"{") {
+        return None;
+    }
+    // ISO BMFF (MP4/MOV): bytes 4..8 == "ftyp"
+    if magic.len() >= 8 && &magic[4..8] == b"ftyp" {
+        return Some("mp4");
+    }
+    // Matroska / WebM EBML header: 0x1A 0x45 0xDF 0xA3
+    if magic.len() >= 4 && &magic[..4] == b"\x1A\x45\xDF\xA3" {
+        return Some("webm");
+    }
+    if let Some(ct) = content_type {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("video/mp4") {
+            return Some("mp4");
+        }
+        if lower.contains("video/webm") {
+            return Some("webm");
+        }
+    }
+    None
+}
+
 fn replace_path_extension(path: &Path, new_ext: &str) -> PathBuf {
     let mut next = path.to_path_buf();
     next.set_extension(new_ext);
@@ -716,6 +744,8 @@ async fn handle_asset_http_conn(
         }
         drop(tmp_file);
 
+        // Validate stage vs media magic bytes & MIME type BEFORE committing so a video cover JPEG
+        // can NEVER overwrite or masquerade as `03_clips/{shot_id}.mp4`!
         let (final_dest, final_saved_rel) = if ticket.stage == "image" {
             if let Some(ext) = detect_image_extension(&magic, content_type_header.as_deref()) {
                 (
@@ -723,10 +753,39 @@ async fn handle_asset_http_conn(
                     replace_rel_extension(&ticket.saved_rel_path, ext),
                 )
             } else {
-                (ticket.dest_path.clone(), ticket.saved_rel_path.clone())
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                if Instant::now() <= ticket.expires_at {
+                    state.lock().unwrap().upload_tickets.insert(token.to_string(), ticket);
+                }
+                return write_asset_response(
+                    reader.into_inner(),
+                    415,
+                    "Unsupported Media Type",
+                    "application/json",
+                    cors_origin,
+                    br#"{"error":"Rejected non-image payload for stage=image Flow upload ticket"}"#,
+                )
+                .await;
             }
+        } else if let Some(ext) = detect_video_extension(&magic, content_type_header.as_deref()) {
+            (
+                replace_path_extension(&ticket.dest_path, ext),
+                replace_rel_extension(&ticket.saved_rel_path, ext),
+            )
         } else {
-            (ticket.dest_path.clone(), ticket.saved_rel_path.clone())
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            if Instant::now() <= ticket.expires_at {
+                state.lock().unwrap().upload_tickets.insert(token.to_string(), ticket);
+            }
+            return write_asset_response(
+                reader.into_inner(),
+                415,
+                "Unsupported Media Type",
+                "application/json",
+                cors_origin,
+                br#"{"error":"Rejected non-video payload (e.g. image thumbnail/poster) for stage=video Flow upload ticket"}"#,
+            )
+            .await;
         };
 
         // Atomic swap into final destination (on Windows remove existing file first if present)

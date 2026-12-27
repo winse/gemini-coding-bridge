@@ -1,6 +1,6 @@
 {
   "name": "gemini-coding-bridge-extension",
-  "version": "0.3.29",
+  "version": "0.3.30",
   "private": true,
   "type": "module",
   "description": "Minimalist Chrome MV3 extension bridging Gemini Web & Google AI Studio with local Rust Coding Host",
@@ -23,7 +23,9 @@
     "zip:flavors": "node scripts/build-flavor.mjs zip-flavors",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "NODE_PATH=./node_modules playwright test"
+    "typecheck:e2e": "tsc --noEmit -p tsconfig.e2e.json",
+    "test:e2e": "node scripts/run-e2e.mjs",
+    "test:e2e:core": "node scripts/run-e2e.mjs --core"
   },
   "dependencies": {
     "zod": "^3.23.8"

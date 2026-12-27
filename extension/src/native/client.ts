@@ -73,6 +73,7 @@ export interface SelectorOverridesSnapshot {
 export interface HostHelloInfo {
   hostName: string;
   hostVersion: string;
+  buildCommit?: string | null;
   protocolVersion: number;
   os: string;
   arch: string;
@@ -210,7 +211,7 @@ export interface OperationStatusInfo {
   afterHashes?: Record<string, string>;
   currentHashes?: Record<string, string | null>;
   cachedResult?: Record<string, unknown>;
-  error?: { code: string; message: string; retryable: boolean };
+  error?: { code: string; message: string; retryable: boolean; details?: Record<string, unknown> };
   sessionSummary?: {
     modifiedFiles: string[];
     lastTestStatus: string;
@@ -1054,7 +1055,7 @@ export class NativeHostClient implements ToolClient {
 
   async listCheckpoints(
     sessionId: string,
-  ): Promise<Array<{ checkpointId: string; createdAtMs: number; files: Array<{ relPath: string }> }>> {
+  ): Promise<Array<{ checkpointId: string; workspaceId?: string; requiresConfirmation?: boolean; createdAtMs: number; files: Array<{ relPath: string }> }>> {
     const res = (await this.requestReadOnly('workspace.list_checkpoints', { sessionId })) as {
       checkpoints?: Array<{ checkpointId: string; createdAtMs: number; files: Array<{ relPath: string }> }>;
     };
@@ -1065,6 +1066,7 @@ export class NativeHostClient implements ToolClient {
     sessionId: string;
     workspaceId: string;
     checkpointId: string;
+    confirmLegacy?: boolean;
   }): Promise<{ ok: boolean; restoredFiles: string[] }> {
     return (await this.transport.request('workspace.restore_checkpoint', params)) as {
       ok: boolean;

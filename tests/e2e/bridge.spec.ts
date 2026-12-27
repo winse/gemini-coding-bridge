@@ -1,57 +1,9 @@
-import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 import esbuild from 'esbuild';
-
-class StdioNativeHostBridge {
-  private proc: ChildProcessWithoutNullStreams;
-  private buffer = Buffer.alloc(0);
-  private pending = new Map<string, (resp: unknown) => void>();
-
-  constructor(exePath: string, dataDir: string, pickerTargetDir: string) {
-    this.proc = spawn(exePath, [], {
-      env: {
-        ...process.env,
-        GCB_DATA_DIR: dataDir,
-        GCB_TEST_PICKER_PATH: pickerTargetDir,
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    this.proc.stdout.on('data', (chunk: Buffer) => {
-      this.buffer = Buffer.concat([this.buffer, chunk]);
-      while (this.buffer.length >= 4) {
-        const frameLen = this.buffer.readUInt32LE(0);
-        if (this.buffer.length < 4 + frameLen) break;
-        const jsonBytes = this.buffer.subarray(4, 4 + frameLen);
-        this.buffer = this.buffer.subarray(4 + frameLen);
-        const msg = JSON.parse(jsonBytes.toString('utf-8')) as { id: string };
-        const resolver = this.pending.get(msg.id);
-        if (resolver) {
-          this.pending.delete(msg.id);
-          resolver(msg);
-        }
-      }
-    });
-  }
-
-  sendFrame(req: { v: number; id: string; method: string; params?: Record<string, unknown> }): Promise<unknown> {
-    const payload = Buffer.from(JSON.stringify(req), 'utf-8');
-    const header = Buffer.alloc(4);
-    header.writeUInt32LE(payload.length, 0);
-    return new Promise((resolvePromise) => {
-      this.pending.set(req.id, resolvePromise);
-      this.proc.stdin.write(Buffer.concat([header, payload]));
-    });
-  }
-
-  close(): void {
-    this.proc.stdin.end();
-    this.proc.kill();
-  }
-}
+import { resolveHostBinary, StdioNativeHostBridge } from './native-host';
 
 test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-host', () => {
   let tempRoot: string;
@@ -82,7 +34,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
       "import assert from 'node:assert/strict';\nimport { add } from './calculator.mjs';\nassert.equal(add(2, 3), 5, '2 + 3 must equal 5');\nconsole.log('PASS: calculator.test.mjs');\n",
     );
 
-    const hostBinary = resolve(repoRoot, 'host/target/debug/gcb-host');
+    const hostBinary = resolveHostBinary(repoRoot);
     hostBridge = new StdioNativeHostBridge(hostBinary, hostDataDir, workspaceDir);
 
     sidePanelCss = readFileSync(
@@ -243,8 +195,8 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
     harnessBundleJs = built.outputFiles[0]!.text;
   });
 
-  test.afterAll(() => {
-    hostBridge?.close();
+  test.afterAll(async () => {
+    await hostBridge?.close();
     if (tempRoot) {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -358,6 +310,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
       </html>
     `;
 
+    await page.context().route('**/*', route => route.abort());
     await page.route('https://gemini.google.com/**', async (route) => {
       await route.fulfill({
         status: 200,
@@ -454,7 +407,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
         {
           id: 'c1',
           name: 'run_command',
-          args: { program: nodeBin, args: ['src/calculator.test.mjs'] },
+          args: { program: nodeBin, args: ['--test', 'src/calculator.test.mjs'] },
         },
       ],
     });
@@ -508,7 +461,7 @@ test.describe('Full-Stack E2E: Mock Gemini Web + Side Panel UI + Real Rust gcb-h
         {
           id: 'c1',
           name: 'run_command',
-          args: { program: nodeBin, args: ['src/calculator.test.mjs'] },
+          args: { program: nodeBin, args: ['--test', 'src/calculator.test.mjs'] },
         },
       ],
     });

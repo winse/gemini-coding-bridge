@@ -37,9 +37,16 @@ import {
   sanitizeFlowStudioRelativePath,
 } from '../src/background/flow-download-router';
 import {
+  isAcceptableMediaUrlForStage,
+  isLikelyImageThumbnailUrl,
+} from '../src/adapter/flow/controller';
+import { resolveToolResultOutcome } from '../src/agent/loop';
+import {
   DEFAULT_FLOW_ENTRY_URL,
+  FLOW_RUNTIME_MESSAGE_CHANNELS,
   FLOW_TAB_QUERY_PATTERNS,
   FlowBackgroundCoordinator,
+  isFlowRuntimeMessageChannel,
   isTrustedFlowTabUrl,
   scoreFlowTabUrl,
 } from '../src/background/flow-coordinator';
@@ -3124,5 +3131,765 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     });
     expect(subPrompt).toContain('tool_lookup');
     expect(subPrompt).toContain('get_tool_schema');
+  });
+
+  it('routes all Flow runtime channels in background.ts including gcb:flow-trusted-input, gcb:flow-save-media-loopback, and gcb:flow-focus-window', () => {
+    const expectedChannels = [
+      'gcb:flow-event',
+      'gcb:flow-slot-assets',
+      'gcb:flow-fetch-loopback',
+      'gcb:flow-save-media-loopback',
+      'gcb:flow-focus-window',
+      'gcb:flow-trusted-input',
+      'gcb:flow-direct-download',
+    ];
+    for (const ch of expectedChannels) {
+      expect(FLOW_RUNTIME_MESSAGE_CHANNELS).toContain(ch);
+      expect(isFlowRuntimeMessageChannel(ch)).toBe(true);
+    }
+    expect(isFlowRuntimeMessageChannel('gcb:unrelated')).toBe(false);
+
+    const bgSrc = fs.readFileSync(path.join(EXT_ROOT, 'entrypoints', 'background.ts'), 'utf8');
+    expect(bgSrc).toContain('isFlowRuntimeMessageChannel');
+  });
+
+  it('guards empty composedPrompt upfront, performs single CDP click without synthetic double-submit race, confirms new pending gallery tiles, and recovers from "Prompt must be provided" ProseMirror desync', async () => {
+    const projectUrl = 'https://flow.google.com/project/single-submit-test';
+
+    // 1. Empty / whitespace-only composedPrompt must fail fast BEFORE touching DOM or clicking Generate
+    document.body.innerHTML = `
+      <main>
+        <div class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+        <button type="submit" class="generate-icon-button" aria-label="Start generation">Go</button>
+      </main>
+    `;
+    const emptyClickSpy = vi.fn();
+    document.querySelector('button.generate-icon-button')!.addEventListener('click', emptyClickSpy);
+    const emptyTrustedSpy = vi.fn(async () => ({ ok: true as const, action: 'click' as const }));
+    const emptyEvents: FlowExtensionEvent[] = [];
+    const emptyRes = await executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-empty-prompt',
+        projectId: 'yong-e',
+        shotId: '02',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: '   \n\t  ',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        targetRelPaths: ['yong-e/01_candidates/02_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        dispatchTrustedInput: emptyTrustedSpy,
+        onEvent: (ev) => emptyEvents.push(ev),
+      },
+    );
+    expect(emptyRes.status).toBe('paused_needs_human');
+    expect(emptyClickSpy).not.toHaveBeenCalled();
+    expect(emptyTrustedSpy).not.toHaveBeenCalled();
+    expect(emptyEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'flow.paused_needs_human',
+        detail: expect.stringMatching(/empty prompt/i),
+      }),
+    );
+
+    // 2. Single-submit via CDP FIRST (no synthetic pointer-click race!) + confirmation via new pending gallery tile
+    document.body.innerHTML = `
+      <main>
+        <div id="grid">
+          <flow-grid-tile-container data-tile-id="existing-01">
+            <flow-image-tile><img data-media-id="existing-01" src="https://flow.google.com/asb/existing-01=s1600-rw" /></flow-image-tile>
+          </flow-grid-tile-container>
+        </div>
+        <div class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+        <button type="submit" class="generate-icon-button" aria-label="Start generation">Go</button>
+      </main>
+    `;
+    const pm2 = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn2 = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    Object.defineProperty(pm2, 'getBoundingClientRect', {
+      value: () => ({ left: 100, top: 600, width: 400, height: 60, right: 500, bottom: 660 }),
+    });
+    Object.defineProperty(genBtn2, 'getBoundingClientRect', {
+      value: () => ({ left: 520, top: 610, width: 40, height: 40, right: 560, bottom: 650 }),
+    });
+    const syntheticClicks = vi.fn((e: Event) => e.preventDefault());
+    genBtn2.addEventListener('click', syntheticClicks);
+    const cdpCalls2: Array<{ action: string; promptText?: string }> = [];
+    const handoffSpy2 = vi.fn();
+
+    const singleCdpRes = await executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-single-cdp-tile',
+        projectId: 'yong-e',
+        shotId: '02',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Ink-wash white goose gliding across misty celadon pond',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        outputUploadTickets: [
+          {
+            port: 54321,
+            path: '/flow-upload/1111111111111111111111111111111111111111111111111111111111111111/02_v1.png',
+            filename: '02_v1.png',
+            savedRelPath: 'yong-e/01_candidates/02_v1.png',
+            variantIndex: 1,
+            stage: 'image',
+          },
+        ],
+        targetRelPaths: ['yong-e/01_candidates/02_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 120,
+        humanClickHandoffTimeoutMs: 200,
+        onAwaitingHumanClick: handoffSpy2,
+        dispatchTrustedInput: async (req) => {
+          cdpCalls2.push({ action: req.action, promptText: req.promptText });
+          if (req.action === 'click') {
+            // Flow mounts a new pending tile container (without clearing prompt immediately and with button still enabled)
+            const pendingTile = document.createElement('flow-grid-tile-container');
+            pendingTile.setAttribute('data-tile-id', 'pending-02');
+            const spinner = document.createElement('mat-progress-spinner');
+            pendingTile.appendChild(spinner);
+            document.getElementById('grid')!.appendChild(pendingTile);
+            setTimeout(() => {
+              pendingTile.innerHTML =
+                '<flow-image-tile><img data-media-id="media-shot-02" src="https://flow.google.com/asb/media-shot-02=s1600-rw" /></flow-image-tile>';
+            }, 30);
+          }
+          return { ok: true, action: req.action };
+        },
+        saveMediaToLoopback: async () => ({
+          ok: true,
+          savedRelPath: 'yong-e/01_candidates/02_v1.png',
+          bytes: 2048,
+        }),
+      },
+    );
+    expect(singleCdpRes.status).toBe('submitted_and_triggered');
+    expect(singleCdpRes.discoveredAssetIds).toEqual(['media-shot-02']);
+    expect(syntheticClicks).not.toHaveBeenCalled();
+    expect(cdpCalls2.map((c) => c.action)).toEqual(['click']);
+    expect(handoffSpy2).not.toHaveBeenCalled();
+
+    // 3. ProseMirror desync ("Prompt must be provided" toast while DOM prompt is visibly filled):
+    //    Controller detects the alert and recovers with ONE CDP `replace_prompt_and_click` (Input.insertText + click),
+    //    never falling back to synthetic spam or manual click!
+    document.body.innerHTML = `
+      <main>
+        <div id="grid"></div>
+        <div class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+        <button type="submit" class="generate-icon-button" aria-label="Start generation">Go</button>
+      </main>
+    `;
+    const pm3 = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn3 = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    Object.defineProperty(pm3, 'getBoundingClientRect', {
+      value: () => ({ left: 100, top: 600, width: 400, height: 60, right: 500, bottom: 660 }),
+    });
+    Object.defineProperty(genBtn3, 'getBoundingClientRect', {
+      value: () => ({ left: 520, top: 610, width: 40, height: 40, right: 560, bottom: 650 }),
+    });
+    const cdpCalls3: Array<{ action: string; promptText?: string }> = [];
+    const desyncPrompt = 'Second shot prompt that needs CDP Input.insertText commit';
+    const desyncRes = await executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-desync-recover',
+        projectId: 'yong-e',
+        shotId: '02',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: desyncPrompt,
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        outputUploadTickets: [
+          {
+            port: 54321,
+            path: '/flow-upload/2222222222222222222222222222222222222222222222222222222222222222/02_v1.png',
+            filename: '02_v1.png',
+            savedRelPath: 'yong-e/01_candidates/02_v1.png',
+            variantIndex: 1,
+            stage: 'image',
+          },
+        ],
+        targetRelPaths: ['yong-e/01_candidates/02_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 80,
+        dispatchTrustedInput: async (req) => {
+          cdpCalls3.push({ action: req.action, promptText: req.promptText });
+          if (req.action === 'click') {
+            // Simulate Angular/ProseMirror internal model still empty -> Flow shows "Prompt must be provided" toast
+            const toast = document.createElement('div');
+            toast.setAttribute('role', 'alert');
+            toast.textContent = 'Prompt must be provided';
+            document.body.appendChild(toast);
+          } else if (req.action === 'replace_prompt_and_click') {
+            document.querySelector('[role="alert"]')?.remove();
+            pm3.innerHTML = '<p><br></p>';
+            setTimeout(() => {
+              const outer = document.createElement('flow-grid-tile-container');
+              outer.innerHTML =
+                '<flow-image-tile><img data-media-id="desync-recovered-02" src="https://flow.google.com/asb/desync-recovered-02=s1600-rw" /></flow-image-tile>';
+              document.getElementById('grid')!.appendChild(outer);
+            }, 20);
+          }
+          return { ok: true, action: req.action };
+        },
+        saveMediaToLoopback: async () => ({
+          ok: true,
+          savedRelPath: 'yong-e/01_candidates/02_v1.png',
+          bytes: 2048,
+        }),
+      },
+    );
+    expect(desyncRes.status).toBe('submitted_and_triggered');
+    expect(desyncRes.discoveredAssetIds).toEqual(['desync-recovered-02']);
+    expect(cdpCalls3).toEqual([
+      { action: 'click', promptText: undefined },
+      { action: 'replace_prompt_and_click', promptText: desyncPrompt },
+    ]);
+
+    // 4. The prompt stays intact beyond the first confirmation window. Wait without a second click.
+    document.body.innerHTML = `
+      <main>
+        <div id="grid"></div>
+        <div class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+        <button type="submit" class="generate-icon-button" aria-label="Start generation">Go</button>
+      </main>
+    `;
+    const pm4 = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn4 = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    Object.defineProperty(pm4, 'getBoundingClientRect', {
+      value: () => ({ left: 100, top: 600, width: 400, height: 60, right: 500, bottom: 660 }),
+    });
+    Object.defineProperty(genBtn4, 'getBoundingClientRect', {
+      value: () => ({ left: 520, top: 610, width: 40, height: 40, right: 560, bottom: 650 }),
+    });
+    let cdpClickCount4 = 0;
+    vi.useFakeTimers();
+    const racePending = executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-no-empty-resubmit',
+        projectId: 'yong-e',
+        shotId: '02',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Avoid duplicate click after delayed prompt clear',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        outputUploadTickets: [
+          {
+            port: 54321,
+            path: '/flow-upload/3333333333333333333333333333333333333333333333333333333333333333/02_v1.png',
+            filename: '02_v1.png',
+            savedRelPath: 'yong-e/01_candidates/02_v1.png',
+            variantIndex: 1,
+            stage: 'image',
+          },
+        ],
+        targetRelPaths: ['yong-e/01_candidates/02_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 50,
+        dispatchTrustedInput: async (req) => {
+          cdpClickCount4 += 1;
+          if (req.action === 'click') {
+            // The 75ms acknowledgement used to race a second click at 50ms.
+            setTimeout(() => {
+              pm4.innerHTML = '<p><br></p>';
+              const outer = document.createElement('flow-grid-tile-container');
+              outer.innerHTML =
+                '<flow-image-tile><img data-media-id="race-safe-02" src="https://flow.google.com/asb/race-safe-02=s1600-rw" /></flow-image-tile>';
+              document.getElementById('grid')!.appendChild(outer);
+            }, 75);
+          }
+          return { ok: true, action: req.action };
+        },
+        saveMediaToLoopback: async () => ({
+          ok: true,
+          savedRelPath: 'yong-e/01_candidates/02_v1.png',
+          bytes: 2048,
+        }),
+      },
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(2_000);
+      const raceRes = await racePending;
+      expect(raceRes.status).toBe('submitted_and_triggered');
+      expect(raceRes.discoveredAssetIds).toEqual(['race-safe-02']);
+      expect(cdpClickCount4).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 5. FlowBackgroundCoordinator CDP `replace_prompt_and_click` brings tab to front, selects all,
+    //    inserts text via Input.insertText, clicks once, detaches in finally, and rejects empty promptText.
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    const attachMock = vi.fn(async () => undefined);
+    const sendCommandMock = vi.fn(async () => ({}));
+    const detachMock = vi.fn(async () => undefined);
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async () => ({ id: 77, windowId: 1, active: true })),
+        query: vi.fn(async () => []),
+        update: vi.fn(async () => ({})),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+      },
+      windows: {
+        get: vi.fn(async () => ({ id: 1, state: 'normal' })),
+        update: vi.fn(async () => ({})),
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+      debugger: {
+        attach: attachMock,
+        sendCommand: sendCommandMock,
+        detach: detachMock,
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({} as never);
+      const replaceResp = await new Promise<Record<string, unknown>>((resolve) => {
+        coord.handleRuntimeMessage(
+          {
+            channel: 'gcb:flow-trusted-input',
+            action: 'replace_prompt_and_click',
+            promptX: 300,
+            promptY: 630,
+            promptText: 'Committed via CDP Input.insertText',
+            buttonX: 540,
+            buttonY: 630,
+          },
+          {
+            id: 'test-ext-id',
+            tab: { id: 77, url: projectUrl },
+          } as chrome.runtime.MessageSender,
+          (r) => resolve(r as Record<string, unknown>),
+        );
+      });
+      expect(replaceResp).toEqual({ ok: true, action: 'replace_prompt_and_click' });
+      expect(sendCommandMock).toHaveBeenCalledWith({ tabId: 77 }, 'Page.bringToFront');
+      expect(sendCommandMock).toHaveBeenCalledWith(
+        { tabId: 77 },
+        'Input.insertText',
+        { text: 'Committed via CDP Input.insertText' },
+      );
+      expect(sendCommandMock).toHaveBeenCalledWith(
+        { tabId: 77 },
+        'Input.dispatchMouseEvent',
+        expect.objectContaining({ type: 'mousePressed', x: 540, y: 630, button: 'left' }),
+      );
+      expect(detachMock).toHaveBeenCalledWith({ tabId: 77 });
+
+      // Rejects blank promptText without touching chrome.debugger
+      attachMock.mockClear();
+      const emptyReplaceResp = await new Promise<Record<string, unknown>>((resolve) => {
+        coord.handleRuntimeMessage(
+          {
+            channel: 'gcb:flow-trusted-input',
+            action: 'replace_prompt_and_click',
+            promptX: 300,
+            promptY: 630,
+            promptText: '   ',
+            buttonX: 540,
+            buttonY: 630,
+          },
+          {
+            id: 'test-ext-id',
+            tab: { id: 77, url: projectUrl },
+          } as chrome.runtime.MessageSender,
+          (r) => resolve(r as Record<string, unknown>),
+        );
+      });
+      expect(emptyReplaceResp).toMatchObject({ ok: false });
+      expect(attachMock).not.toHaveBeenCalled();
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+
+    // 6. Platform limitation surfacing: if chrome.debugger fails (e.g. DevTools already attached),
+    //    diagnostics clearly surface `debuggerError=...` instead of swallowing it silently.
+    document.body.innerHTML = `
+      <main>
+        <div class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+        <button type="submit" class="generate-icon-button" aria-label="Start generation">Go</button>
+      </main>
+    `;
+    const pm6 = document.querySelector<HTMLElement>('.ProseMirror')!;
+    const genBtn6 = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    Object.defineProperty(pm6, 'getBoundingClientRect', {
+      value: () => ({ left: 100, top: 600, width: 400, height: 60, right: 500, bottom: 660 }),
+    });
+    Object.defineProperty(genBtn6, 'getBoundingClientRect', {
+      value: () => ({ left: 520, top: 610, width: 40, height: 40, right: 560, bottom: 650 }),
+    });
+    const diagEvents6: FlowExtensionEvent[] = [];
+    const blockedDbgRes = await executeFlowShotInPage(
+      document,
+      projectUrl,
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-debugger-attached',
+        projectId: 'yong-e',
+        shotId: '03',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Test debugger conflict diagnostic',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        targetRelPaths: ['yong-e/01_candidates/03_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 40,
+        dispatchTrustedInput: async () => ({
+          ok: false,
+          clickNotDispatched: true,
+          error: 'Another debugger is already attached to the tab',
+        }),
+        onEvent: (ev) => diagEvents6.push(ev),
+      },
+    );
+    expect(blockedDbgRes.status).toBe('paused_needs_human');
+    expect(diagEvents6).toContainEqual(
+      expect.objectContaining({
+        type: 'flow.paused_needs_human',
+        reason: 'TRUSTED_CLICK_REQUIRED',
+        detail: expect.stringContaining('debuggerError=Another debugger is already attached'),
+      }),
+    );
+  });
+
+  it.each(['delivered', 'lost-response', 'disconnected'])(
+    'pauses on unconfirmed Flow submission (%s) without re-clicking or asking for another click',
+    async (delivery) => {
+      document.body.innerHTML = `
+        <main>
+          <div class="ProseMirror" contenteditable="true" role="textbox"><p><br></p></div>
+          <button type="submit" class="generate-icon-button" aria-label="Start generation">Go</button>
+        </main>
+      `;
+      const onAwaitingHumanClick = vi.fn();
+      const fallbackClick = vi.fn();
+      document.querySelector('button')!.addEventListener('click', fallbackClick);
+      const events: FlowExtensionEvent[] = [];
+      const dispatchTrustedInput = vi.fn(async () => {
+        if (delivery === 'disconnected') throw new Error('Port disconnected');
+        if (delivery === 'lost-response') return { ok: false as const, error: 'No response' };
+        return { ok: true as const, action: 'click' as const };
+      });
+      vi.useFakeTimers();
+      try {
+        const pending = executeFlowShotInPage(document, 'https://flow.google.com/project/no-ack', {
+          type: 'flow.exec_shot', requestId: 'uncertain', projectId: 'no-ack', shotId: '02',
+          stage: 'image', mode: 'text_to_image', composedPrompt: 'Moonlight on the floor',
+          model: 'nano-banana-2', aspectRatio: '16:9', outputCount: 1,
+          targetRelPaths: ['no-ack/01_candidates/02_v1.png'],
+        }, {
+          pollIntervalMs: 15, submitConfirmTimeoutMs: 50, humanClickHandoffTimeoutMs: 300,
+          dispatchTrustedInput, onAwaitingHumanClick, onEvent: (event) => events.push(event),
+        });
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect((await pending).status).toBe('paused_needs_human');
+        expect(dispatchTrustedInput).toHaveBeenCalledTimes(1);
+        expect(dispatchTrustedInput).toHaveBeenCalledWith(expect.objectContaining({ action: 'click' }));
+        expect(fallbackClick).not.toHaveBeenCalled();
+        expect(onAwaitingHumanClick).not.toHaveBeenCalled();
+        expect(events.some((event) => event.type === 'flow.shot_submitted')).toBe(false);
+        expect(events).toContainEqual(expect.objectContaining({
+          type: 'flow.paused_needs_human', reason: 'SUBMISSION_UNCONFIRMED',
+        }));
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('Stage-2 video capture ignores JPEG cover thumbnails, verifies start_frame binding, honors abort on pause, and never masks pausedNeedsHuman/ok=false with outer ok=true', async () => {
+    // 1. URL stage classification: lh3.googleusercontent.com / .jpg / =w512 are thumbnails, NEVER video clips
+    expect(isLikelyImageThumbnailUrl('https://lh3.googleusercontent.com/abc123-cover')).toBe(true);
+    expect(isLikelyImageThumbnailUrl('https://storage.googleapis.com/aisandbox/poster.jpg')).toBe(true);
+    expect(isAcceptableMediaUrlForStage('video', 'https://lh3.googleusercontent.com/abc123')).toBe(false);
+    expect(isAcceptableMediaUrlForStage('video', 'https://storage.googleapis.com/aisandbox/clip_01.mp4')).toBe(true);
+
+    // 2. Unverified start_frame attachment (no <input type="file"> and unacknowledged drop) MUST fail closed
+    document.body.innerHTML = `
+      <main>
+        <div role="tablist" aria-label="Generation mode">
+          <button role="tab" data-flow-mode="frames_to_video" aria-selected="true">Frames to Video</button>
+        </div>
+        <textarea data-flow-anchor="prompt-input"></textarea>
+        <button data-flow-anchor="generate-button">Generate</button>
+      </main>
+    `;
+    let genClicks = 0;
+    document
+      .querySelector<HTMLButtonElement>('[data-flow-anchor="generate-button"]')!
+      .addEventListener('click', () => {
+        genClicks += 1;
+      });
+    const attachFailEvents: FlowExtensionEvent[] = [];
+    const attachFailRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-vid-no-attach',
+        projectId: 'yong-e',
+        shotId: '01',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'Goose gliding on tranquil celadon pond',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/01.jpg',
+            filename: '01.jpg',
+            role: 'start_frame',
+            mimeType: 'image/jpeg',
+          },
+        ],
+        targetRelPaths: ['yong-e/03_clips/01.mp4'],
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['jpg'], '01.jpg', { type: 'image/jpeg' }),
+        onEvent: (ev) => attachFailEvents.push(ev),
+        pollIntervalMs: 15,
+      },
+    );
+    expect(attachFailRes.status).toBe('paused_needs_human');
+    expect(genClicks).toBe(0);
+    expect(attachFailEvents).toContainEqual(
+      expect.objectContaining({
+        type: 'flow.paused_needs_human',
+        reason: 'START_FRAME_ATTACH_FAILED',
+      }),
+    );
+
+    // 3. Stage-2 video wait loop ignores `lh3.googleusercontent.com` JPEG cover URL in net events
+    //    and waits until the real `<video src="...mp4">` mounts before silent loopback save
+    document.body.innerHTML = `
+      <main>
+        <div role="tablist" aria-label="Generation mode">
+          <button role="tab" data-flow-mode="frames_to_video" aria-selected="true">Frames to Video</button>
+        </div>
+        <input type="file" accept="image/*" />
+        <textarea data-flow-anchor="prompt-input"></textarea>
+        <button data-flow-anchor="generate-button">Generate</button>
+        <div id="gallery"></div>
+      </main>
+    `;
+    const videoGenBtn = document.querySelector<HTMLButtonElement>('[data-flow-anchor="generate-button"]')!;
+    let pollCalls = 0;
+    let videoSubmitClicked = false;
+    videoGenBtn.addEventListener('click', () => {
+      videoSubmitClicked = true;
+      // Mount actual <video> element after a short delay (after thumbnail net event has already fired)
+      setTimeout(() => {
+        const gallery = document.getElementById('gallery')!;
+        const card = document.createElement('article');
+        card.setAttribute('data-flow-asset-id', 'video_card_01');
+        const vid = document.createElement('video');
+        vid.setAttribute('src', 'https://storage.googleapis.com/aisandbox/real_clip_01.mp4');
+        card.appendChild(vid);
+        gallery.appendChild(card);
+      }, 60);
+    });
+    const directDlSpy = vi.fn(async () => undefined);
+    const loopbackSaveSpy = vi.fn(async (params: { mediaUrl?: string }) => ({
+      ok: true,
+      savedRelPath: 'yong-e/03_clips/01.mp4',
+      bytes: 123456,
+      mediaUrl: params.mediaUrl,
+    }));
+    const vidOkRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-vid-ignore-thumb',
+        projectId: 'yong-e',
+        shotId: '01',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'Goose gliding on tranquil celadon pond',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/01.jpg',
+            filename: '01.jpg',
+            role: 'start_frame',
+            mimeType: 'image/jpeg',
+          },
+        ],
+        outputUploadTickets: [
+          {
+            port: 51234,
+            path: '/flow-upload/0123456789abcdef0123456789abcdef/01.mp4',
+            filename: '01.mp4',
+            savedRelPath: 'yong-e/03_clips/01.mp4',
+            variantIndex: 1,
+            stage: 'video',
+          },
+        ],
+        targetRelPaths: ['yong-e/03_clips/01.mp4'],
+        timeoutMs: 2_000,
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['jpg'], '01.jpg', { type: 'image/jpeg' }),
+        drainNetEventsSince: () => {
+          if (!videoSubmitClicked) return [];
+          pollCalls += 1;
+          return [
+            {
+              kind: 'generation_completed',
+              status: 200,
+              endpoint: 'https://aisandbox-pa.googleapis.com/v1/video:generate',
+              rpcBatchId: 'rpc_vid_01',
+              mediaUrls: ['https://lh3.googleusercontent.com/video-poster-512x288'],
+              timestampMs: Date.now(),
+            },
+          ];
+        },
+        saveMediaToLoopback: loopbackSaveSpy,
+        triggerDirectUrlDownload: directDlSpy,
+        pollIntervalMs: 15,
+      },
+    );
+    expect(pollCalls).toBeGreaterThanOrEqual(1);
+    expect(vidOkRes.status).toBe('submitted_and_triggered');
+    expect(vidOkRes.savedSilentlyCount).toBe(1);
+    expect(directDlSpy).not.toHaveBeenCalled();
+    expect(loopbackSaveSpy).toHaveBeenCalledTimes(1);
+    expect(loopbackSaveSpy.mock.calls[0]?.[0].mediaUrl).toBe(
+      'https://storage.googleapis.com/aisandbox/real_clip_01.mp4',
+    );
+
+    // 4. Cooperative `shouldAbort` (wired to `flow.pause_queue`) exits render wait promptly
+    document.getElementById('gallery')!.innerHTML = '';
+    let abortFlag = false;
+    setTimeout(() => {
+      abortFlag = true;
+    }, 50);
+    const abortedStart = Date.now();
+    const abortedRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-vid-abort',
+        projectId: 'yong-e',
+        shotId: '02',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Aborted wait test',
+        model: 'nano-banana-2',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        targetRelPaths: ['yong-e/01_candidates/02_v1.png'],
+        timeoutMs: 10_000,
+      },
+      {
+        shouldAbort: () => abortFlag,
+        drainNetEventsSince: () => [
+          {
+            kind: 'rpc_request_started',
+            status: 0,
+            endpoint: 'https://aisandbox-pa.googleapis.com/v1/image:generate',
+            timestampMs: Date.now(),
+          },
+        ],
+        pollIntervalMs: 15,
+      },
+    );
+    expect(abortedRes.status).toBe('paused_needs_human');
+    expect(Date.now() - abortedStart).toBeLessThan(1_500);
+
+    // 5. Outer ToolResultItem MUST NOT mask `pausedNeedsHuman: true` or `data.ok === false` with `ok: true`
+    const pausedOutcome = resolveToolResultOutcome(
+      'flow_batch_run',
+      {
+        ok: false,
+        pausedNeedsHuman: true,
+        reason: 'SUBMITTED_DELIVERY_TIMEOUT',
+        detail: 'Shot 01 was already submitted; refusing automatic re-submission.',
+        submittedShots: [],
+      },
+      'call_flow_1',
+    );
+    expect(pausedOutcome.isInnerFailure).toBe(true);
+    expect(pausedOutcome.item.ok).toBe(false);
+    expect(pausedOutcome.item.error).toEqual({
+      code: 'PLATFORM_BLOCKED',
+      message:
+        '[SUBMITTED_DELIVERY_TIMEOUT] Shot 01 was already submitted; refusing automatic re-submission.',
+      retryable: false,
+    });
+    expect(pausedOutcome.item.data?.pausedNeedsHuman).toBe(true);
+
+    const missingApprovalOutcome = resolveToolResultOutcome(
+      'flow_batch_run',
+      {
+        ok: false,
+        approvalRequired: true,
+        blockedReason: 'MISSING_APPROVED_FRAMES',
+        detail: 'Stage 2 requires 02_approved/ frames.',
+        missingApprovalShots: ['01', '02', '03', '04'],
+      },
+      'call_flow_2',
+    );
+    expect(missingApprovalOutcome.isInnerFailure).toBe(true);
+    expect(missingApprovalOutcome.item.ok).toBe(false);
+    expect(missingApprovalOutcome.item.error?.code).toBe('APPROVAL_REQUIRED');
+    expect(missingApprovalOutcome.item.data?.missingApprovalShots).toEqual([
+      '01',
+      '02',
+      '03',
+      '04',
+    ]);
+
+    const okOutcome = resolveToolResultOutcome(
+      'flow_batch_run',
+      { ok: true, submittedShots: ['01'] },
+      'call_flow_3',
+    );
+    expect(okOutcome.isInnerFailure).toBe(false);
+    expect(okOutcome.item.ok).toBe(true);
+    expect(okOutcome.item.error).toBeUndefined();
   });
 });

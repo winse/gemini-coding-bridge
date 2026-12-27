@@ -136,6 +136,7 @@ export interface ComposerImageAttachment {
 }
 
 export type BackgroundToContentMessage =
+  | { channel: 'gcb:content-cmd'; cmd: 'getRuntimeInfo' }
   | { channel: 'gcb:content-cmd'; cmd: 'snapshot' }
   | { channel: 'gcb:content-cmd'; cmd: 'readTranscript' }
   | {
@@ -393,8 +394,9 @@ export type SidePanelActionPayload =
   | { channel: 'gcb:ui-action'; action: 'discardSubagentWorktree'; subagentId: string }
   | { channel: 'gcb:ui-action'; action: 'stopBackgroundJob'; jobId: string }
   | { channel: 'gcb:ui-action'; action: 'requestCompaction' }
-  | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint' }
-  | { channel: 'gcb:ui-action'; action: 'checkConnection' }
+  | { channel: 'gcb:ui-action'; action: 'restoreLatestCheckpoint'; confirmedCheckpointId?: string }
+  | { channel: 'gcb:ui-action'; action: 'inspectRuntimeVersions' }
+  | { channel: 'gcb:ui-action'; action: 'checkConnection'; reconnect?: boolean }
   | { channel: 'gcb:ui-action'; action: 'pickHostDir' }
   | { channel: 'gcb:ui-action'; action: 'setHostDir'; hostDir?: string | null; extensionId?: string }
   | { channel: 'gcb:ui-action'; action: 'reloadSelectorOverrides' }
@@ -604,6 +606,7 @@ export type SidePanelActionMessage = SidePanelActionPayload & {
 };
 
 export type ContentCommandResponse =
+  | { ok: true; runtimeInfo: import('./build-info').ComponentRuntimeInfo }
   | { ok: true; snapshot: ConversationSnapshot }
   | { ok: true; transcript: ConversationTranscript }
   | { ok: true; receipt: SendReceipt }

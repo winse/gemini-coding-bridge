@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@playwright/test": ["./node_modules/@playwright/test"],
+      "esbuild": ["./node_modules/esbuild"]
+    }
+  },
+  "include": ["playwright.config.ts", "../tests/e2e/**/*.ts"]
+}

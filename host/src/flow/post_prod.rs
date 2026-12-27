@@ -1,12 +1,15 @@
 use super::manifest::{
-    is_safe_single_segment, load_manifest_from_dir, load_or_init_jobs_ledger,
-    reconcile_ledger_with_disk, write_json_atomic, SUBDIR_CLIPS, SUBDIR_FINAL,
+    is_safe_single_segment, load_manifest_from_dir, read_jobs_ledger, reconcile_ledger_with_disk,
+    write_json_atomic, SUBDIR_AUDIO_SUB, SUBDIR_CLIPS, SUBDIR_FINAL,
 };
 use crate::error::{HostError, HostResult};
+use crate::filesystem::CrossProcessFileLock;
 use crate::workspace::now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -19,6 +22,44 @@ pub struct AssembleVideoOptions {
     pub dry_run: bool,
     pub allow_silent_tts_fallback: bool,
     pub script_override: Option<PathBuf>,
+}
+
+const EMBEDDED_ASSEMBLER: &[u8] = include_bytes!("../../../scripts/flow-postprod/assemble_poem.py");
+
+fn install_embedded_assembler(data_dir: &Path) -> HostResult<PathBuf> {
+    let digest = crate::filesystem::compute_sha256_prefixed(EMBEDDED_ASSEMBLER);
+    let dir = data_dir
+        .join("flow-postprod")
+        .join(env!("CARGO_PKG_VERSION"))
+        .join(digest.trim_start_matches("sha256:"));
+    let script = dir.join("assemble_poem.py");
+    if std::fs::read(&script).is_ok_and(|bytes| bytes == EMBEDDED_ASSEMBLER) {
+        return Ok(script);
+    }
+    let install = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        tmp.write_all(EMBEDDED_ASSEMBLER)?;
+        tmp.flush()?;
+        crate::filesystem::persist_temp_file_atomic(tmp, &script).map_err(|e| e.error)?;
+        Ok(())
+    };
+    install().map_err(|e| {
+        HostError::unknown_outcome(format!("Cannot install embedded Flow assembler: {e}"))
+    })?;
+    Ok(script)
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_assembler_supports_a_clean_install_and_repairs_partial_scripts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("安装 目录");
+    let script = install_embedded_assembler(&data).unwrap();
+    assert_eq!(std::fs::read(&script).unwrap(), EMBEDDED_ASSEMBLER);
+    std::fs::write(&script, b"partial").unwrap();
+    assert_eq!(install_embedded_assembler(&data).unwrap(), script);
+    assert_eq!(std::fs::read(&script).unwrap(), EMBEDDED_ASSEMBLER);
 }
 
 pub fn discover_assemble_poem_script(explicit: Option<&Path>) -> HostResult<PathBuf> {
@@ -34,6 +75,9 @@ pub fn discover_assemble_poem_script(explicit: Option<&Path>) -> HostResult<Path
         }
     }
 
+    if !cfg!(debug_assertions) {
+        return install_embedded_assembler(&crate::resolve_default_data_dir());
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     // Compile-time repo root (works reliably during `cargo test` and local source builds)
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -80,9 +124,7 @@ pub fn discover_assemble_poem_script(explicit: Option<&Path>) -> HostResult<Path
         }
     }
 
-    Err(HostError::tool_not_found(
-        "Could not locate scripts/flow-postprod/assemble_poem.py (set GCB_FLOW_POSTPROD_SCRIPT to override)",
-    ))
+    install_embedded_assembler(&crate::resolve_default_data_dir())
 }
 
 fn resolve_python_binary() -> &'static str {
@@ -100,8 +142,17 @@ pub async fn run_assemble_video(
     opts: AssembleVideoOptions,
 ) -> HostResult<Value> {
     let manifest = load_manifest_from_dir(project_dir)?;
-    let mut ledger = load_or_init_jobs_ledger(project_dir, &manifest)?;
-    reconcile_ledger_with_disk(project_dir, &manifest, &mut ledger);
+    let _project_lock = if opts.dry_run {
+        None
+    } else {
+        Some(
+            CrossProcessFileLock::acquire(&project_dir.join(".flow-batch.lock"), Duration::ZERO)
+                .map_err(|e| {
+                    HostError::unknown_outcome(format!("Cannot reserve Flow project: {e}"))
+                })?,
+        )
+    };
+    let mut ledger = read_jobs_ledger(project_dir, &manifest)?;
 
     if !opts.dry_run {
         let mut missing_clips = Vec::new();
@@ -146,15 +197,26 @@ pub async fn run_assemble_video(
         None => default_out_name.as_str(),
     };
     let output_path = project_dir.join(SUBDIR_FINAL).join(out_name);
+    let staging = if opts.dry_run {
+        tempfile::tempdir()
+    } else {
+        tempfile::Builder::new()
+            .prefix(".flow-assemble-")
+            .tempdir_in(project_dir)
+    }
+    .map_err(|e| HostError::unknown_outcome(format!("Cannot create render directory: {e}")))?;
+    let staging_path = staging.path().join("render.mp4");
 
     let mut cmd = Command::new(resolve_python_binary());
     cmd.env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
+        .env("GCB_FLOW_POSTPROD_WORKDIR", staging.path())
+        .kill_on_drop(true)
         .arg(&script_path)
         .arg("--project-dir")
         .arg(project_dir)
         .arg("--output")
-        .arg(&output_path)
+        .arg(&staging_path)
         .arg("--json-report");
 
     if let Some(ref voice) = opts.tts_voice {
@@ -175,12 +237,15 @@ pub async fn run_assemble_video(
         cmd.arg("--allow-silent-tts-fallback");
     }
 
-    let output = cmd.output().await.map_err(|e| {
-        HostError::unknown_outcome(format!(
-            "Failed launching Python post-production script '{}': {e}",
-            script_path.display()
-        ))
-    })?;
+    let output = tokio::time::timeout(Duration::from_secs(1800), cmd.output())
+        .await
+        .map_err(|_| HostError::timeout("Post-production exceeded its 30 minute limit"))?
+        .map_err(|e| {
+            HostError::unknown_outcome(format!(
+                "Failed launching Python post-production script '{}': {e}",
+                script_path.display()
+            ))
+        })?;
 
     let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -193,20 +258,113 @@ pub async fn run_assemble_video(
         )));
     }
 
-    let report: Value = extract_last_json_object(&stdout_str).unwrap_or_else(|| {
-        json!({
-            "ok": true,
-            "outputPath": output_path.to_string_lossy(),
-            "rawStdout": stdout_str,
-        })
-    });
-
-    reconcile_ledger_with_disk(project_dir, &manifest, &mut ledger);
-    if !opts.dry_run && output_path.is_file() {
-        ledger.final_video_rel_path = Some(format!("{SUBDIR_FINAL}/{out_name}"));
+    let mut report = extract_last_json_object(&stdout_str).ok_or_else(|| {
+        HostError::unknown_outcome(
+            "Post-production returned no JSON report; previous output was preserved",
+        )
+    })?;
+    if report.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(HostError::unknown_outcome(format!(
+            "Post-production report did not confirm success; previous output was preserved: {}",
+            report
+        )));
     }
-    ledger.updated_at_ms = now_ms();
-    write_json_atomic(&project_dir.join("jobs.json"), &ledger)?;
+    if !opts.dry_run {
+        let valid_output = staging_path.is_file()
+            && std::fs::metadata(&staging_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        if !valid_output {
+            return Err(HostError::unknown_outcome(
+                "Post-production report succeeded but output MP4 is missing or empty; previous output was preserved",
+            ));
+        }
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height:format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(&staging_path)
+            .output()
+            .await
+            .map_err(|e| {
+                HostError::unknown_outcome(format!("Cannot verify rendered MP4 with ffprobe: {e}"))
+            })?;
+        let streams: Value = serde_json::from_slice(&probe.stdout).unwrap_or(Value::Null);
+        let (width, height) = if manifest.defaults.aspect_ratio == "9:16" {
+            (1080, 1920)
+        } else {
+            (1920, 1080)
+        };
+        let has_video = streams["streams"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["codec_type"] == "video" && item["width"] == width && item["height"] == height
+            })
+        });
+        let has_audio = streams["streams"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["codec_type"] == "audio"));
+        let duration_ok = streams["format"]["duration"]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .zip(report["totalDurationSec"].as_f64())
+            .is_some_and(|(actual, expected)| expected > 0.0 && (actual - expected).abs() <= 0.25);
+        if !probe.status.success() || !has_video || !has_audio || !duration_ok {
+            return Err(HostError::unknown_outcome(
+                "Rendered MP4 failed stream, dimension or duration checks; previous output was preserved",
+            ));
+        }
+        let subtitle = project_dir.join(SUBDIR_AUDIO_SUB).join("subtitles.ass");
+        let stage_ass = staging.path().join("subtitles.ass");
+        if !std::fs::metadata(&stage_ass).is_ok_and(|file| file.is_file() && file.len() > 0) {
+            return Err(HostError::unknown_outcome(
+                "Post-production did not generate subtitles",
+            ));
+        }
+        reconcile_ledger_with_disk(project_dir, &manifest, &mut ledger);
+        ledger.final_video_rel_path = Some(format!("{SUBDIR_FINAL}/{out_name}"));
+        ledger.updated_at_ms = now_ms();
+        let mut published = Vec::new();
+        let result = (|| -> HostResult<()> {
+            for (src, dest) in [(&stage_ass, &subtitle), (&staging_path, &output_path)] {
+                let backup = if dest.exists() {
+                    let previous = staging.path().join(format!("previous-{}", published.len()));
+                    std::fs::copy(dest, &previous).map_err(|e| {
+                        HostError::unknown_outcome(format!(
+                            "Cannot back up {}: {e}",
+                            dest.display()
+                        ))
+                    })?;
+                    Some(previous)
+                } else {
+                    None
+                };
+                std::fs::rename(src, dest).map_err(|e| {
+                    HostError::unknown_outcome(format!("Cannot publish {}: {e}", dest.display()))
+                })?;
+                published.push((dest, backup));
+            }
+            write_json_atomic(&project_dir.join("jobs.json"), &ledger)
+        })();
+        if let Err(err) = result {
+            for (dest, backup) in published.into_iter().rev() {
+                let restored = match backup {
+                    Some(previous) => std::fs::rename(previous, dest),
+                    None => std::fs::remove_file(dest),
+                };
+                if let Err(e) = restored {
+                    tracing::error!("Failed restoring {}: {e}", dest.display());
+                }
+            }
+            return Err(err);
+        }
+        report["assSubtitlePath"] = json!(subtitle);
+    }
+    report["outputPath"] = json!(output_path);
 
     Ok(json!({
         "ok": true,

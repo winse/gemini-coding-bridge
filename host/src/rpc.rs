@@ -1,7 +1,7 @@
 use crate::error::{HostError, HostResult};
 use crate::filesystem::compute_sha256_prefixed;
 use crate::filesystem::edit::{
-    commit_prepared_edits, prepare_edit_files, prepare_write_file, rollback_prepared_edits,
+    prepare_edit_files, prepare_write_file,
 };
 use crate::filesystem::index::WorkspaceIndexManager;
 use crate::filesystem::read::{
@@ -59,6 +59,18 @@ pub struct BoundSession {
     pub bound_at_ms: u64,
     pub modified_files: Vec<String>,
     pub last_test_status: String,
+    #[serde(skip)]
+    isolated_worktree: bool,
+}
+
+impl BoundSession {
+    fn task_id(&self) -> &str {
+        if self.isolated_worktree {
+            &self.session_id
+        } else {
+            self.parent_session_id.as_deref().unwrap_or(&self.session_id)
+        }
+    }
 }
 
 struct HostInner {
@@ -81,6 +93,7 @@ struct HostInner {
     output_filter: OutputFilterManager,
     search_index: WorkspaceIndexManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
+    verification: Mutex<crate::verification::VerificationTracker>,
     started_at_ms: u64,
 }
 
@@ -99,8 +112,12 @@ impl HostServer {
         lessons_dir_override: Option<PathBuf>,
     ) -> HostResult<Self> {
         let workspaces = WorkspaceRegistry::load(&data_dir)?;
-        let journal = OperationJournal::load(&data_dir)?;
+        let mut journal = OperationJournal::load(&data_dir)?;
         let snapshots = SnapshotStore::new(&data_dir)?;
+        for rec in journal.interrupted_edits() {
+            let Ok(ws) = workspaces.get_authorized(&rec.workspace_id) else { continue };
+            snapshots.reconcile_edit(&rec, &ws.root_path, &mut journal)?;
+        }
         let history = AccountHistoryStore::new(data_dir.join("accounts"));
         let mcp = McpHubManager::new(data_dir.clone())?;
         let output_filter = OutputFilterManager::new(data_dir.clone());
@@ -125,6 +142,7 @@ impl HostServer {
                 output_filter,
                 search_index: WorkspaceIndexManager::new(),
                 sessions: RwLock::new(HashMap::new()),
+                verification: Mutex::new(crate::verification::VerificationTracker::default()),
                 started_at_ms: now_ms(),
             }),
         })
@@ -178,20 +196,8 @@ impl HostServer {
         self.inner.mcp.shutdown_all().await;
         self.inner.flow.shutdown();
         self.inner.loopback_mcp.shutdown();
-        let active_wts: Vec<(PathBuf, PathBuf)> = {
-            let wts = self.inner.worktrees.read().unwrap();
-            let ws = self.inner.workspaces.read().unwrap();
-            wts.values()
-                .filter_map(|wt| {
-                    ws.get_authorized(&wt.parent_workspace_id)
-                        .ok()
-                        .map(|p| (p.root_path.clone(), wt.root_path.clone()))
-                })
-                .collect()
-        };
-        for (parent_root, wt_root) in active_wts {
-            let _ = cleanup_git_worktree(&parent_root, &wt_root).await;
-        }
+        // A browser disconnect is not consent to discard an isolated checkout.
+        // The directory remains recoverable with "git worktree list".
     }
 
     pub async fn handle_request(&self, req: RpcRequest) -> RpcResponse {
@@ -384,14 +390,14 @@ impl HostServer {
                 self.inner.flow.execute_flow_assemble_video(&root, params).await
             }
             "flow.pause" => {
-                let target_dir = self.try_resolve_flow_project_dir_for_control(params);
+                let target_dir = self.try_resolve_flow_project_dir_for_control(params)?;
                 self.inner.flow.orchestrator.pause_queue(
                     target_dir.as_deref(),
                     params.get("reason").and_then(Value::as_str),
                 )
             }
             "flow.resume" => {
-                let target_dir = self.try_resolve_flow_project_dir_for_control(params);
+                let target_dir = self.try_resolve_flow_project_dir_for_control(params)?;
                 let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
                 if wait {
                     self.inner
@@ -438,6 +444,7 @@ impl HostServer {
         Ok(json!({
             "hostName": "com.geminicoding.bridge",
             "hostVersion": HOST_VERSION,
+            "buildCommit": option_env!("GCB_BUILD_COMMIT").or(option_env!("GITHUB_SHA")),
             "protocolVersion": PROTOCOL_VERSION,
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
@@ -560,26 +567,29 @@ impl HostServer {
 
         // Preserve any pre-bound Dock session effective_root if re-binding the same session_id & workspace_id,
         // otherwise lock irreversibly to this workspace's canonical_root.
-        let locked_root = self
+        let previous = self
             .inner
             .sessions
             .read()
             .unwrap()
             .get(session_id)
             .filter(|prev| prev.workspace_id == workspace_id)
+            .cloned();
+        let locked_root = previous.as_ref()
             .and_then(|prev| prev.effective_root.clone())
             .unwrap_or_else(|| canonical_root.clone());
 
         let session = BoundSession {
             session_id: session_id.to_string(),
+            isolated_worktree: self.inner.worktrees.read().unwrap().contains_key(workspace_id),
             parent_session_id,
             workspace_id: workspace_id.to_string(),
             effective_root: Some(locked_root.clone()),
             mode: requested_mode,
             scope_paths,
             bound_at_ms: now_ms(),
-            modified_files: Vec::new(),
-            last_test_status: "not_run".to_string(),
+            modified_files: previous.as_ref().map(|s| s.modified_files.clone()).unwrap_or_default(),
+            last_test_status: previous.map(|s| s.last_test_status).unwrap_or_else(|| "not_run".into()),
         };
         self.inner
             .sessions
@@ -617,9 +627,15 @@ impl HostServer {
         let mut closed_any = false;
         for sid in to_close {
             let _ = self.inner.jobs.stop_all_for_session(&sid).await;
+            let _ = self
+                .inner
+                .flow
+                .orchestrator
+                .pause_if_running_for_session(&sid, "SESSION_CLOSED");
             self.inner.policy.lock().unwrap().revoke_session(&sid);
             self.inner.leases.lock().unwrap().release_session(&sid);
             self.inner.failure_tracker.lock().unwrap().clear_session(&sid);
+            self.inner.verification.lock().unwrap().close(&sid);
             if self.inner.sessions.write().unwrap().remove(&sid).is_some() {
                 closed_any = true;
             }
@@ -760,7 +776,7 @@ impl HostServer {
             .journal
             .lock()
             .unwrap()
-            .check_replay(operation_id, session_id, workspace_id, &args_digest)?;
+            .check_replay(operation_id, session_id, workspace_id, tool_name, &args_digest)?;
 
         let category = classify_tool(tool_name)?;
         if category == ToolCategory::ExternalMcp {
@@ -1054,7 +1070,7 @@ impl HostServer {
             .journal
             .lock()
             .unwrap()
-            .check_replay(operation_id, session_id, workspace_id, &args_digest)?
+            .check_replay(operation_id, session_id, workspace_id, tool_name, &args_digest)?
             .cloned();
 
         if let Some(cached) = cached {
@@ -1148,6 +1164,16 @@ impl HostServer {
                     .execute_tool_call(tool_name, &args, operation_id, &root)
                     .await
                 {
+                    Ok(outcome) if outcome.is_error => {
+                        let err = HostError::new(
+                            crate::error::ErrorCode::McpToolError,
+                            outcome.payload.get("text").and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty()).unwrap_or("MCP tool reported an error"),
+                            false,
+                        ).with_details(outcome.payload);
+                        self.inner.journal.lock().unwrap().record_failed(operation_id, err.clone())?;
+                        Err(err)
+                    }
                     Ok(outcome) => {
                         self.inner.journal.lock().unwrap().record_succeeded(
                             operation_id,
@@ -1285,7 +1311,11 @@ impl HostServer {
                     "flow_batch_run" => {
                         self.inner
                             .flow
-                            .execute_flow_batch_run(&eff_root, &args)
+                            .execute_flow_batch_run_for_session(
+                                &eff_root,
+                                &args,
+                                Some(session_id.to_string()),
+                            )
                             .await
                     }
                     "flow_assemble_video" => {
@@ -1318,64 +1348,17 @@ impl HostServer {
                     }
                 }
             }
-            ToolCategory::JobControl => match tool_name {
-                "poll_job" => {
-                    let job_id = required_str(&args, "jobId")?;
-                    let stdout_cursor = args
-                        .get("stdoutCursor")
-                        .or_else(|| args.get("cursor"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    let stderr_cursor = args
-                        .get("stderrCursor")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    let limit_bytes = args
-                        .get("limitBytes")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(SHELL_RETURN_BUDGET_BYTES as u64)
-                        as usize;
-                    let wait_ms = args.get("waitMs").and_then(|v| v.as_u64()).unwrap_or(1_500);
-                    let mut polled = self
-                        .inner
-                        .jobs
-                        .poll_job(
-                            session_id,
-                            workspace_id,
-                            job_id,
-                            stdout_cursor,
-                            stderr_cursor,
-                            limit_bytes,
-                            wait_ms,
-                        )
-                        .await?;
-                    if !polled.get("running").and_then(Value::as_bool).unwrap_or(false) {
-                        let cmd_lbl = polled
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or("job")
-                            .to_string();
-                        let lessons_dir = self.effective_lessons_dir();
-                        let mut tracker = self.inner.failure_tracker.lock().unwrap();
-                        polled = enrich_command_output_with_lessons(
-                            &mut tracker,
-                            lessons_dir.as_deref(),
-                            session_id,
-                            &cmd_lbl,
-                            polled,
-                        );
-                    }
-                    Ok(polled)
+            ToolCategory::JobControl => {
+                let mut request = args;
+                required_str(&request, "jobId")?;
+                request["sessionId"] = json!(session_id);
+                request["workspaceId"] = json!(workspace_id);
+                match tool_name {
+                    "poll_job" => self.handle_job_poll(&request).await,
+                    "stop_job" => self.handle_job_stop(&request).await,
+                    _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_name}'"))),
                 }
-                "stop_job" => {
-                    let job_id = required_str(&args, "jobId")?;
-                    self.inner
-                        .jobs
-                        .stop_job(session_id, workspace_id, job_id)
-                        .await
-                }
-                _ => Err(HostError::tool_not_found(format!("Unknown tool '{tool_name}'"))),
-            },
+            }
             ToolCategory::FileMutate => {
                 let (prepared_edits, preview) = if tool_name == "edit_files" {
                     prepare_edit_files(&root, &args)?
@@ -1461,16 +1444,14 @@ impl HostServer {
                     j.record_started(operation_id)?;
                 }
 
-                let _ = self.inner.snapshots.capture_before_edit(
-                    session_id,
-                    workspace_id,
-                    operation_id,
-                    &root,
-                    &rel_paths,
-                );
-
-                match commit_prepared_edits(&root, &prepared_edits) {
-                    Ok((mut res_val, after_hashes)) => {
+                let task = sess.task_id();
+                let verify_requested = verify_spec_and_rollback.is_some();
+                match self.inner.snapshots.commit_tracked(
+                    task, session_id, workspace_id, operation_id, &root, &prepared_edits,
+                    |cp| self.inner.journal.lock().unwrap()
+                        .link_edit(operation_id, task, cp, verify_requested),
+                ) {
+                    Ok((mut res_val, mut after_hashes)) => {
                         // Write-through search index update
                         for pe in &prepared_edits {
                             if let Some(ref dest) = pe.rename_to {
@@ -1485,10 +1466,13 @@ impl HostServer {
                             }
                         }
 
-                        let mut final_test_status = "pending_retest".to_string();
+                        self.inner.verification.lock().unwrap().changed(task, &root);
                         let mut rolled_back = false;
 
-                        if let Some((verify_spec, rollback_on_fail)) = verify_spec_and_rollback {
+                        if let Some((mut verify_spec, rollback_on_fail)) = verify_spec_and_rollback {
+                            // Inline verification must not roll back on the short UI wait threshold.
+                            verify_spec.wait_ms = verify_spec.timeout_ms.unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
+                            let attempt = self.inner.verification.lock().unwrap().start(task, &root, &verify_spec);
                             let filter_opts = JobFilterOptions {
                                 operation_id: Some(format!("{operation_id}:verify")),
                                 enable_builtin_compactor: self
@@ -1511,6 +1495,7 @@ impl HostServer {
                                 .await
                             {
                                 Ok(verify_res) => {
+                                    self.inner.verification.lock().unwrap().note(attempt, &verify_res);
                                     let exit_code =
                                         verify_res.get("exitCode").and_then(|v| v.as_i64());
                                     let passed = exit_code == Some(0);
@@ -1533,56 +1518,56 @@ impl HostServer {
                                     };
                                     verify_obj["passed"] = json!(passed);
                                     res_val["verify"] = verify_obj;
-                                    if passed {
-                                        final_test_status = "passed".to_string();
-                                    } else {
-                                        final_test_status = "failed".to_string();
-                                        if rollback_on_fail {
-                                            if let Ok(restored) =
-                                                rollback_prepared_edits(&root, &prepared_edits)
-                                            {
-                                                rolled_back = true;
-                                                res_val["rolledBack"] = json!(true);
-                                                res_val["restoredFiles"] = json!(restored);
-                                                for pe in &prepared_edits {
-                                                    if let Some(ref dest) = pe.rename_to {
-                                                        if dest != &pe.relative_path {
-                                                            self.inner
-                                                                .search_index
-                                                                .remove_path(&root, dest);
-                                                        }
-                                                    }
-                                                    self.inner.search_index.record_access(
-                                                        &root,
-                                                        &pe.relative_path,
-                                                        1.0,
-                                                        true,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                                 Err(verr) => {
-                                    final_test_status = "failed".to_string();
                                     res_val["verify"] = json!({
                                         "ok": false,
+                                        "passed": false,
                                         "error": verr.message
                                     });
-                                    if rollback_on_fail {
-                                        if let Ok(restored) =
-                                            rollback_prepared_edits(&root, &prepared_edits)
-                                        {
-                                            rolled_back = true;
-                                            res_val["rolledBack"] = json!(true);
-                                            res_val["restoredFiles"] = json!(restored);
-                                        }
+                                }
+                            }
+                            if rollback_on_fail
+                                && res_val["verify"]["passed"] == false
+                                && res_val["verify"]["running"] != true
+                            {
+                                let cp = res_val["checkpointId"].as_str().ok_or_else(|| {
+                                    HostError::unknown_outcome("Missing checkpoint after edit")
+                                })?.to_owned();
+                                match self.inner.snapshots.restore_checkpoint(task, &cp, &root) {
+                                    Ok(restored) => {
+                                        rolled_back = true;
+                                        res_val["rolledBack"] = json!(true);
+                                        res_val["restoredFiles"] = json!(restored);
+                                    }
+                                    Err(mut err) => {
+                                        self.inner.search_index.invalidate(&root);
+                                        let mut tracker = self.inner.verification.lock().unwrap();
+                                        tracker.changed(task, &root);
+                                        self.sync_test_status(&sess, tracker.status(task), &mut res_val);
+                                        drop(tracker);
+                                        let mut details = err.details.take().unwrap_or_else(|| json!({}));
+                                        details["checkpointId"] = res_val["checkpointId"].clone();
+                                        details["verify"] = res_val["verify"].clone();
+                                        details["rolledBack"] = json!(false);
+                                        details["testStatus"] = res_val["testStatus"].clone();
+                                        details["editedPaths"] = json!(after_hashes.keys().collect::<Vec<_>>());
+                                        err.message = format!("Verification failed and rollback was blocked ({}): {}", cp, err.message);
+                                        err.retryable = false;
+                                        err.details = Some(details);
+                                        self.inner.journal.lock().unwrap().record_failed(operation_id, err.clone())?;
+                                        return Err(err);
                                     }
                                 }
                             }
                         }
-
                         {
+                            let mut tracker = self.inner.verification.lock().unwrap();
+                            if rolled_back {
+                                tracker.changed(task, &root);
+                            }
+                            let final_test_status = tracker.status(task).unwrap_or("pending_retest").to_owned();
+                            res_val["testStatus"] = json!(final_test_status);
                             let mut sessions = self.inner.sessions.write().unwrap();
                             if let Some(sess_mut) = sessions.get_mut(session_id) {
                                 if !rolled_back {
@@ -1594,8 +1579,8 @@ impl HostServer {
                                 }
                                 sess_mut.last_test_status = final_test_status.clone();
                             }
-                            if let Some(ref pid) = sess.parent_session_id {
-                                if let Some(parent_mut) = sessions.get_mut(pid) {
+                            if task != session_id {
+                                if let Some(parent_mut) = sessions.get_mut(task) {
                                     if !rolled_back {
                                         for path in after_hashes.keys() {
                                             if !parent_mut.modified_files.contains(path) {
@@ -1606,6 +1591,13 @@ impl HostServer {
                                     parent_mut.last_test_status = final_test_status;
                                 }
                             }
+                        }
+                        if rolled_back {
+                            self.inner.search_index.invalidate(&root);
+                            res_val["files"] = json!([]);
+                            after_hashes = prepared_edits.iter().filter_map(|pe| {
+                                pe.before_bytes.as_ref().map(|bytes| (pe.relative_path.clone(), compute_sha256_prefixed(bytes)))
+                            }).collect();
                         }
                         if !rolled_back && !preview.diff.is_empty() {
                             res_val["uiDiff"] =
@@ -1618,13 +1610,22 @@ impl HostServer {
                         )?;
                         Ok(res_val)
                     }
-                    Err((err, _partial)) => {
-                        let _ = self
-                            .inner
-                            .journal
-                            .lock()
-                            .unwrap()
-                            .record_failed(operation_id, err.clone());
+                    Err(mut err) => {
+                        self.inner.search_index.invalidate(&root);
+                        let uncertain = err.code == crate::error::ErrorCode::UnknownOutcome;
+                        if uncertain {
+                            let mut details = err.details.take().unwrap_or_else(|| json!({}));
+                            let mut tracker = self.inner.verification.lock().unwrap();
+                            tracker.changed(task, &root);
+                            self.sync_test_status(&sess, tracker.status(task), &mut details);
+                            err.details = Some(details);
+                        }
+                        let mut journal = self.inner.journal.lock().unwrap();
+                        if uncertain {
+                            journal.record_unknown(operation_id, err.clone())?;
+                        } else {
+                            journal.record_failed(operation_id, err.clone())?;
+                        }
                         Err(err)
                     }
                 }
@@ -1668,6 +1669,8 @@ impl HostServer {
                 }
 
                 let wait_for_completion = tool_name == "run_command";
+                let task = sess.task_id();
+                let attempt = self.inner.verification.lock().unwrap().start(task, &root, &spec);
                 let filter_opts = JobFilterOptions {
                     operation_id: Some(operation_id.to_string()),
                     enable_builtin_compactor: self.inner.output_filter.builtin_compactor_enabled(),
@@ -1703,23 +1706,10 @@ impl HostServer {
                                 res_val,
                             );
                         }
-                        if is_test_command_label(&spec.label) {
-                            if !running {
-                                let code = res_val
-                                    .get("exitCode")
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(-1);
-                                let status_str = if code == 0 { "passed" } else { "failed" };
-                                let mut sessions = self.inner.sessions.write().unwrap();
-                                if let Some(sess_mut) = sessions.get_mut(session_id) {
-                                    sess_mut.last_test_status = status_str.to_string();
-                                }
-                                if let Some(ref pid) = sess.parent_session_id {
-                                    if let Some(parent_mut) = sessions.get_mut(pid) {
-                                        parent_mut.last_test_status = status_str.to_string();
-                                    }
-                                }
-                            }
+                        {
+                            let mut tracker = self.inner.verification.lock().unwrap();
+                            tracker.note(attempt, &res_val);
+                            self.sync_test_status(&sess, tracker.status(task), &mut res_val);
                         }
                         self.inner.journal.lock().unwrap().record_succeeded(
                             operation_id,
@@ -1742,11 +1732,20 @@ impl HostServer {
         }
     }
 
+    fn sync_test_status(&self, session: &BoundSession, status: Option<&str>, result: &mut Value) {
+        let Some(status) = status else { return };
+        result["testStatus"] = json!(status);
+        let mut sessions = self.inner.sessions.write().unwrap();
+        for entry in sessions.values_mut().filter(|s| s.task_id() == session.task_id()) {
+            entry.last_test_status = status.to_owned();
+        }
+    }
+
     async fn handle_job_poll(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let job_id = required_str(params, "jobId")?;
-        let _ = self.verify_bound_session(session_id, workspace_id)?;
+        let (session, _, _) = self.verify_bound_session(session_id, workspace_id)?;
 
         let stdout_cursor = params
             .get("stdoutCursor")
@@ -1813,22 +1812,10 @@ impl HostServer {
             }) {
                 self.inner.search_index.invalidate(&root);
             }
-            if let Some(code) = res.get("exitCode").and_then(|v| v.as_i64()) {
-                let cmd_label = res.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                let mut sessions = self.inner.sessions.write().unwrap();
-                if let Some(sess_mut) = sessions.get_mut(session_id) {
-                    if is_test_command_label(cmd_label)
-                        || sess_mut.last_test_status == "not_run"
-                        || sess_mut.last_test_status == "pending_retest"
-                    {
-                        sess_mut.last_test_status = if code == 0 {
-                            "passed".to_string()
-                        } else {
-                            "failed".to_string()
-                        };
-                    }
-                }
-            }
+            let task = session.task_id();
+            let mut tracker = self.inner.verification.lock().unwrap();
+            tracker.poll(job_id, &res);
+            self.sync_test_status(&session, tracker.status(task), &mut res);
         }
 
         Ok(res)
@@ -1839,41 +1826,45 @@ impl HostServer {
         let workspace_id = required_str(params, "workspaceId")?;
         let job_id = required_str(params, "jobId")?;
         let _ = self.verify_bound_session(session_id, workspace_id)?;
-        self.inner
+        let result = self.inner
             .jobs
             .stop_job(session_id, workspace_id, job_id)
-            .await
+            .await?;
+        self.inner.verification.lock().unwrap().cancel(job_id);
+        Ok(result)
     }
 
-    /// Best-effort lookup of a Flow project directory across authorized workspaces when `projectId`
-    /// or `projectDir` is supplied to `flow.pause` / `flow.resume` (survives host restarts).
-    fn try_resolve_flow_project_dir_for_control(&self, params: &Value) -> Option<PathBuf> {
-        let has_selector = params
-            .get("projectId")
-            .or_else(|| params.get("project_id"))
-            .or_else(|| params.get("projectDir"))
-            .or_else(|| params.get("project_dir"))
-            .and_then(Value::as_str)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        if !has_selector {
-            return None;
-        }
-        if let Ok(root) = self.resolve_flow_rpc_workspace_root(params) {
-            if let Ok(dir) = crate::flow::resolve_target_project_dir(&root, params) {
-                return Some(dir);
+    /// An invalid explicit selector must not fall back to the last live batch.
+    fn try_resolve_flow_project_dir_for_control(&self, params: &Value) -> HostResult<Option<PathBuf>> {
+        let has_selector = ["projectId", "project_id", "projectDir", "project_dir"]
+            .iter().any(|key| params.get(*key).is_some());
+        if let Some(workspace) = params.get("workspaceId").or_else(|| params.get("folder")) {
+            if !workspace.as_str().is_some_and(|v| !v.trim().is_empty()) {
+                return Err(HostError::invalid_args("Invalid Flow workspace selector"));
             }
+            let root = self.resolve_flow_rpc_workspace_root(params)?;
+            return crate::flow::resolve_target_project_dir(&root, params).map(Some);
+        }
+        if !has_selector {
+            return Ok(None);
         }
         self.sync_workspaces_from_disk();
         let ws_guard = self.inner.workspaces.read().unwrap();
+        let mut selected = None;
         for summary in ws_guard.list_active() {
             if let Ok(rec) = ws_guard.get_authorized(&summary.workspace_id) {
                 if let Ok(dir) = crate::flow::resolve_target_project_dir(&rec.root_path, params) {
-                    return Some(dir);
+                    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+                    if selected.as_ref().is_some_and(|previous| previous != &canonical) {
+                        return Err(HostError::invalid_args("Ambiguous Flow project; specify workspaceId"));
+                    }
+                    selected = Some(canonical);
                 }
             }
         }
-        None
+        selected.map(Some).ok_or_else(|| HostError::invalid_args(
+            "Cannot resolve the selected Flow project; select a valid project before continuing",
+        ))
     }
 
     /// Overrides the `Downloads/FlowStudio` path inspected for dedicated Flow workspace routing (tests).
@@ -1975,15 +1966,6 @@ fn truncate_ui_diff(diff: &str, max_bytes: usize) -> String {
     let mut out = diff[..cut].to_string();
     out.push_str("\n... (diff truncated)");
     out
-}
-
-fn is_test_command_label(label: &str) -> bool {
-    let lower = label.to_ascii_lowercase();
-    lower.contains("test")
-        || lower.contains("pytest")
-        || lower.contains("vitest")
-        || lower.contains("jest")
-        || lower.contains("cargo check")
 }
 
 #[path = "rpc_dock.rs"]

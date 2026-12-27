@@ -1744,6 +1744,75 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     rt.dispose();
   });
 
+  it.each(['ready', 'manual', 'missing', 'unconfirmed', 'landed'])(
+    'recovers a queued attachment after restart (%s)',
+    async (scenario) => {
+      const fa = makeFakeAdapter();
+      const fh = makeFakeHost();
+      const store = new MemoryStore();
+      const rt = new AgentRuntime(fa.adapter, fh.host, store, { aiPollIntervalMs: 0 });
+      const cp = await rt.startTask({
+        tabId: 1, workspaceId: 'ws-1', userTask: '第一步', mode: 'agent', autoSend: true,
+      });
+      const image = { id: 'pic1', name: 'a.png', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AAAA' };
+      const queued = await rt.enqueueFollowUp('带图追问', { images: [image] });
+      if (scenario === 'manual' || scenario === 'missing') await rt.setPreferences({ autoSend: false });
+      const attempted = scenario === 'unconfirmed' || scenario === 'landed';
+      let beforeSend: TaskCheckpoint | null = null;
+      const origSend = fa.adapter.send.bind(fa.adapter);
+      fa.adapter.syncComposerImages = async () => {
+        if (scenario === 'ready') throw new Error('offline before upload');
+      };
+      fa.adapter.send = async () => {
+        beforeSend = await store.loadLatestCheckpoint();
+        throw new Error('lost receipt');
+      };
+      const done = { v: 1, type: 'done', session: cp.sessionId, request: 'r1', round: 1, summary: 'ok' };
+      fa.emitCompleted('```gcb\n' + JSON.stringify(done) + '\n```', 'a-1');
+      await vi.waitFor(() => {
+        expect(rt.getCheckpoint()?.pendingOutboundText).toContain('带图追问');
+        expect(rt.getCheckpoint()?.state).toBe(scenario === 'manual' || scenario === 'missing' ? 'SEND_RESULT' : 'PAUSED');
+      });
+      rt.dispose();
+
+      const saved = (beforeSend as TaskCheckpoint | null) ?? (await store.loadLatestCheckpoint())!;
+      expect(saved.followUpQueue).toEqual([]);
+      expect(saved.pendingFollowUp).toMatchObject({
+        id: queued!.id, images: [image], text: queued!.text, state: attempted ? 'submitting' : 'ready',
+      });
+      if (scenario === 'missing') saved.pendingFollowUp!.images = [];
+      await store.saveCheckpoint(saved);
+      const uploaded = vi.fn(async () => undefined);
+      fa.adapter.syncComposerImages = uploaded;
+      fa.adapter.send = origSend;
+      if (scenario === 'landed') {
+        const snap = await fa.adapter.snapshot();
+        fa.adapter.snapshot = async () => ({ ...snap, generating: true, lastUserText: saved.pendingOutboundText! });
+      }
+      const restarted = new AgentRuntime(fa.adapter, fh.host, store, { aiPollIntervalMs: 0 });
+      await restarted.recover();
+      await restarted.resume();
+      if (scenario === 'manual' || scenario === 'missing') await restarted.confirmAndSendPending();
+      if (scenario === 'missing' || scenario === 'unconfirmed') {
+        expect(restarted.getCheckpoint()?.state).toBe('PAUSED');
+        expect(restarted.getCheckpoint()?.pauseReason).toContain(scenario === 'missing' ? '附件' : '未确认');
+        expect(restarted.getCheckpoint()?.pendingOutboundText).toContain('带图追问');
+        expect(fa.sentTexts).toHaveLength(1);
+        expect(uploaded).not.toHaveBeenCalled();
+      } else {
+        expect(restarted.getCheckpoint()?.round).toBe(2);
+        expect(restarted.getCheckpoint()?.pendingFollowUp).toBeUndefined();
+        expect(fa.sentTexts).toHaveLength(scenario === 'landed' ? 1 : 2);
+        if (scenario === 'landed') expect(uploaded).not.toHaveBeenCalled();
+        else {
+          expect(uploaded).toHaveBeenCalledWith({ images: [image], replaceAll: true });
+          expect(fa.sentTexts[1]).toContain('带图追问');
+        }
+      }
+      restarted.dispose();
+    },
+  );
+
   it('interrupts active WAIT_AI generation when directly steering or promoting a queued message', async () => {
 
     const fa = makeFakeAdapter();

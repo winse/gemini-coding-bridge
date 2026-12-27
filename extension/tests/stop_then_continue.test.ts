@@ -596,9 +596,11 @@ describe('Stop then continue (no response regression)', () => {
       expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
       expect(boundHostSessions.has(cp.sessionId)).toBe(true);
 
-      // Now stale stop() finishes awaiting stopGeneration: it must NOT close the rebound session or clobber state
+      // A stale stop must leave the resumed session's background workers untouched.
+      const stopJobs = vi.spyOn(runtime['jobReactor'], 'stopAll');
       releaseStopGeneration!();
       await stopPromise;
+      expect(stopJobs).not.toHaveBeenCalled();
 
       expect(runtime.getCheckpoint()?.state).toBe('WAIT_AI');
       expect(boundHostSessions.has(cp.sessionId)).toBe(true);

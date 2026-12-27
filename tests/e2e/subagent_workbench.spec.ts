@@ -1,7 +1,46 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 import esbuild from 'esbuild';
+import { resolveHostBinary, StdioNativeHostBridge } from './native-host';
+
+test('resumes a waiting subagent after switching conversations and delivers its result once', async ({ page }) => {
+  const built = await esbuild.build({
+    entryPoints: [resolve(__dirname, 'subagent-session.ts')],
+    bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022',
+  });
+  const hostBinary = resolveHostBinary(resolve(__dirname, '../..'));
+  const root = mkdtempSync(join(tmpdir(), 'gcb-session-'));
+  const workspace = join(root, 'project');
+  const data = join(root, 'data');
+  mkdirSync(workspace);
+  mkdirSync(data);
+  const host = new StdioNativeHostBridge(hostBinary, data, workspace);
+  try {
+    await page.exposeFunction('__sessionRpc', host.sendFrame.bind(host));
+    await page.context().route('**/*', route => route.abort());
+    await page.route('https://gemini.google.com/app/primary', route => route.fulfill({ body: '<!DOCTYPE html>' }));
+    await page.goto('https://gemini.google.com/app/primary');
+    await page.addScriptTag({ content: built.outputFiles[0]!.text });
+    await page.evaluate(() => window.sessionTest.start());
+    const state = () => page.evaluate(() => window.sessionTest.state());
+    await expect.poll(state).toMatchObject({ state: 'WAIT_SUBAGENTS', workerMessages: 1 });
+    await page.evaluate(() => window.sessionTest.switchTo('other'));
+    await expect.poll(state).toMatchObject({ state: 'PAUSED', sentTo: ['conv:primary'] });
+    await page.evaluate(() => window.sessionTest.switchTo('primary'));
+    await expect.poll(state).toMatchObject({ state: 'WAIT_SUBAGENTS', sentTo: ['conv:primary'] });
+    await page.evaluate(() => window.sessionTest.finishWorker());
+    await expect.poll(state).toMatchObject({
+      state: 'WAIT_AI', round: 2, persistedRound: 2, workerStatus: 'completed', delivered: 1,
+      sentTo: ['conv:primary', 'conv:primary'],
+    });
+    await page.evaluate(() => window.sessionTest.dispose());
+  } finally {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test.describe('V3 Parallel Subagents, Consolidated Approval & Git Worktree Inspector E2E', () => {
   test.use({ viewport: { width: 1420, height: 880 } });
@@ -102,6 +141,7 @@ test.describe('V3 Parallel Subagents, Consolidated Approval & Git Worktree Inspe
       </html>
     `;
 
+    await page.context().route('**/*', route => route.abort());
     await page.route('https://gemini.google.com/gcb-v3-workbench-preview', async (route) => {
       await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
     });
@@ -410,7 +450,8 @@ test.describe('V3 Parallel Subagents, Consolidated Approval & Git Worktree Inspe
     );
     await expect(page.getByTestId('wb-inline-approval')).toContainText('队列 1/2');
 
-    // 2. Verify Right Inspector automatically opened on `并行与后台 (4)` overview
+    // 2. The inspector is user-controlled. Open the task view from the toolbar.
+    await page.getByTestId('wb-topbar-fleet-pill').click();
     await expect(page.getByTestId('wb-fleet-summary')).toContainText('并发槽位 2/3');
     await expect(page.getByTestId('wb-concurrency-slider')).toHaveValue('3');
     await expect(page.getByTestId('wb-concurrency-slider')).toHaveAttribute('max', '16');

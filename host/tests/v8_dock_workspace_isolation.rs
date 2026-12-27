@@ -154,7 +154,7 @@ async fn concurrent_dock_sessions_isolate_workspaces_and_reject_followup_cross_r
                             "operationId": format!("op-cmd-{task_id}"),
                             "name": "run_command",
                             "args": {
-                                "program": "python3",
+                                "program": if cfg!(windows) { "python" } else { "python3" },
                                 "args": ["-c", "import os, pathlib; pathlib.Path('cwd_marker.txt').write_text(os.getcwd())"]
                             }
                         }),
@@ -401,6 +401,8 @@ async fn dock_dispatch_with_use_worktree_isolates_main_working_tree() {
 
     worker.abort();
     server.shutdown().await;
+    assert!(fs::read_to_string(std::path::Path::new(wt_path).join("lib.rs"))
+        .unwrap().contains("42"), "shutdown discarded unpublished worktree edits");
 }
 
 #[tokio::test]

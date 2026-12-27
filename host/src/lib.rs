@@ -16,6 +16,7 @@ pub mod selector_overrides;
 pub mod setup;
 pub mod snapshots;
 pub mod transport;
+mod verification;
 pub mod workspace;
 pub mod workspace_prompt;
 pub mod workspace_resolver;

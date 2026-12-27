@@ -276,7 +276,7 @@ export function mountWorkbenchComposerCapabilities(
       typeof chrome !== 'undefined' && typeof chrome.runtime?.getManifest === 'function'
         ? chrome.runtime.getManifest()?.version
         : undefined;
-    const raw = manifestVer ?? latestState?.hostInfo?.hostVersion ?? '0.3.29';
+    const raw = manifestVer ?? latestState?.hostInfo?.hostVersion ?? '0.3.30';
     return raw.startsWith('v') ? raw : `v${raw}`;
   }
 

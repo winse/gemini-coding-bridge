@@ -225,8 +225,9 @@ async fn l2_command_failure_auto_attaches_lesson_hints_and_triggers_2_strike_cir
     )
     .unwrap();
 
+    let python = if cfg!(windows) { "python" } else { "python3" };
     let py_args = json!({
-        "program": "python3",
+        "program": python,
         "args": ["-c", "import sys; sys.stderr.write('SSH_EXIT=255\\n'); sys.exit(255)"]
     });
     let bind = server
@@ -238,8 +239,8 @@ async fn l2_command_failure_auto_attaches_lesson_hints_and_triggers_2_strike_cir
                 "workspaceId": ws.workspace_id,
                 "mode": "agent",
                 "agentAllowedCommands": [
-                    "python3\u{1f}-c\u{1f}import sys; sys.stderr.write('SSH_EXIT=255\\n'); sys.exit(255)",
-                    "python3\u{1f}-c\u{1f}import sys; sys.exit(0)"
+                    format!("{python}\u{1f}-c\u{1f}import sys; sys.stderr.write('SSH_EXIT=255\\n'); sys.exit(255)"),
+                    format!("{python}\u{1f}-c\u{1f}import sys; sys.exit(0)")
                 ]
             }),
         ))
