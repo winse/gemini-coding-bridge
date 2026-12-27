@@ -399,6 +399,19 @@ test.describe('V2 Primary 3-Pane AI Coding Workbench E2E', () => {
       summary: '等待模型回复超时（180 秒），已暂停任务。',
       currentActivity: '已初始化任务与会话基线',
     }));
+    const recentSessions = Array.from({ length: 16 }, (_, idx) => ({
+      sessionId: `s-overflow-history-${idx}`,
+      platform: 'gemini' as const,
+      conversationKey: `conv:overflow-history-${idx}`,
+      workspaceId: 'ws-overflow',
+      projectName: 'AgentVault',
+      title: `历史会话 ${idx + 1}`,
+      round: 1,
+      state: 'PAUSED' as const,
+      summary: '历史会话已暂停，等待继续。',
+      startedAtMs: now - (idx + 2) * 60_000,
+      updatedAtMs: now - (idx + 2) * 30_000,
+    }));
 
     await page.evaluate(
       (st) => (window as unknown as { __bootWorkbenchE2E: (s: unknown) => void }).__bootWorkbenchE2E(st),
@@ -424,6 +437,7 @@ test.describe('V2 Primary 3-Pane AI Coding Workbench E2E', () => {
             lastUsedAtMs: now,
           },
         ],
+        recentSessions,
         preferences: {
           mode: 'edit',
           autoSend: true,
@@ -462,13 +476,13 @@ test.describe('V2 Primary 3-Pane AI Coding Workbench E2E', () => {
           currentActivity: '已从检查点恢复任务状态，请确认是否继续完成闭环',
           phaseStartedAtMs: now - 3000,
           recentSummary: '待确认发送下一轮',
-          modifiedFiles: [],
+          modifiedFiles: Array.from({ length: 16 }, (_, idx) => 'src/overflow-' + idx + '.ts'),
           testStatus: 'not_run',
           pauseReason: null,
           aiQuestion: null,
           finalSummary: null,
           subagents: manySubagents,
-          logs: [],
+          logs: Array.from({ length: 16 }, (_, idx) => ({ id: 'l-overflow-' + idx, timestampMs: now - (idx + 1) * 10_000, round: idx + 1, kind: 'tool' as const, toolName: 'edit_files', status: 'ok' as const, summary: '写入溢出测试文件 ' + (idx + 1), targetPaths: ['src/overflow-' + idx + '.ts'], diff: '--- a/src/overflow-' + idx + '.ts\\n+++ b/src/overflow-' + idx + '.ts\\n@@\\n-const before = ' + idx + ';\\n+const after = ' + (idx + 1) + ';\\n' })),
           messages: longMessages,
           streamingText: null,
           streamingInFence: false,
@@ -478,6 +492,8 @@ test.describe('V2 Primary 3-Pane AI Coding Workbench E2E', () => {
       },
     );
 
+    await page.getByTestId('wb-btn-toggle-right').click();
+    await expect(page.locator('.wb-right')).toBeVisible();
     const metrics = await page.evaluate(() => {
       const rect = (sel: string) => {
         const el = document.querySelector<HTMLElement>(sel);
