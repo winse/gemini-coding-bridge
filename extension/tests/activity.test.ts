@@ -7,7 +7,35 @@ import {
   filterActivityEntries,
   formatDurationMs,
 } from '../src/activity/model';
-import { ActivityLogEntry } from '../src/storage/indexeddb';
+import { ActivityLogEntry, type ChatMessage } from '../src/storage/indexeddb';
+import { renderArtifactFooter } from '../src/workbench/chat-stream/activity-cards';
+import { getTurnWalkthroughMeta, type TurnWalkthroughMeta } from '../src/workbench/timeline';
+
+describe('Completion card test evidence', () => {
+  const message = (round: number, testStatus: TurnWalkthroughMeta['testStatus']): ChatMessage => ({
+    id: String(round),
+    role: 'assistant',
+    round,
+    timestampMs: round,
+    parts: [{ kind: 'walkthrough', summary: 'Updated', modifiedFiles: ['a.ts'], testStatus, rounds: round }],
+  });
+
+  it.each(['not_run', 'pending_retest', 'unknown', 'failed', 'passed'] as const)(
+    'shows only the latest status after another edit (%s)',
+    (status) => {
+      const meta = getTurnWalkthroughMeta([message(1, 'passed'), message(2, status)]);
+      expect(meta?.testStatus).toBe(status);
+      const bar = renderArtifactFooter([{ path: 'a.ts', label: 'a.ts', icon: 'code' }], meta?.testStatus, vi.fn());
+      expect(bar?.querySelector('.wb-artifact-link')?.textContent).toContain('a.ts');
+      expect(bar?.querySelector('.wb-verify-inline.ok')?.textContent).toBe(
+        status === 'passed' ? '测试已通过' : undefined,
+      );
+      expect(bar?.querySelector('.wb-verify-inline.err')?.textContent).toBe(
+        status === 'failed' ? '测试未通过' : undefined,
+      );
+    },
+  );
+});
 
 const SAMPLE_LOGS: ActivityLogEntry[] = [
   {

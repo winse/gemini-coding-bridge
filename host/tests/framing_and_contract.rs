@@ -77,7 +77,9 @@ async fn binary_stdio_handshake_workspace_pick_and_git_status_e2e() {
     let exe_path = env!("CARGO_BIN_EXE_gcb-host");
     let mut child = Command::new(exe_path)
         .env("GCB_DATA_DIR", data_dir.path())
+        .env("GCB_DISABLE_AUTO_DOCK_DAEMON", "1")
         .env("GCB_TEST_PICKER_PATH", project_dir.path())
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -95,10 +97,12 @@ async fn binary_stdio_handshake_workspace_pick_and_git_status_e2e() {
         let bytes = serde_json::to_vec(&req).unwrap();
         stdin.write_all(&frame_bytes(&bytes)).await.unwrap();
         stdin.flush().await.unwrap();
-        let resp_bytes = read_raw_frame(stdout)
-            .await
-            .expect("valid frame")
-            .expect("non-eof");
+        let resp_bytes =
+            tokio::time::timeout(std::time::Duration::from_secs(20), read_raw_frame(stdout))
+                .await
+                .expect("RPC must complete without another native message")
+                .expect("valid frame")
+                .expect("non-eof");
         serde_json::from_slice(&resp_bytes).unwrap()
     }
 
@@ -206,6 +210,50 @@ async fn binary_stdio_handshake_workspace_pick_and_git_status_e2e() {
         .as_str()
         .unwrap()
         .contains("README.md"));
+
+    // Keep the native input pipe open and idle while the host runs Git.
+    // A child inheriting this pipe can stall until an unrelated frame arrives.
+    let commit = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ])
+        .current_dir(project_dir.path())
+        .status()
+        .unwrap();
+    assert!(commit.success());
+    let created = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        json!({"v":1, "id":"rpc-7", "method":"worktree.create", "params":{
+            "parentWorkspaceId":ws_id, "parentSessionId":"sess-poc", "subagentId":"isolated"
+        }}),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let wt = &created["result"]["worktreeWorkspaceId"];
+    let diff = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        json!({"v":1, "id":"rpc-8", "method":"worktree.diff", "params":{"worktreeWorkspaceId":wt}}),
+    )
+    .await;
+    assert_eq!(diff["result"]["diff"], "", "{diff}");
+    let removed = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        json!({"v":1, "id":"rpc-9", "method":"worktree.cleanup", "params":{"worktreeWorkspaceId":wt}}),
+    )
+    .await;
+    assert_eq!(removed["result"]["cleaned"], true, "{removed}");
 
     drop(stdin);
     let status = child.wait().await.unwrap();

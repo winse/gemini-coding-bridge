@@ -6,7 +6,7 @@ use crate::filesystem::persist_temp_file_atomic;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
@@ -116,7 +116,7 @@ impl Step<'_> {
         Ok(target)
     }
 
-    fn stage(&self, root: &Path, new_dirs: &mut Vec<PathBuf>) -> HostResult<Option<NamedTempFile>> {
+    fn stage(&self, root: &Path, new_dirs: &mut Vec<PathBuf>) -> HostResult<Option<fs::File>> {
         let target = self.check(root, self.before)?;
         let Some(bytes) = self.after else {
             return Ok(None);
@@ -138,24 +138,49 @@ impl Step<'_> {
                 Err(e) => return Err(stage_error(e)),
             }
         }
-        let mut temp = NamedTempFile::new_in(parent).map_err(stage_error)?;
+        // Hold the entire batch as anonymous files. The OS reclaims unpublished
+        // data on process death too. Never scan or unlink .tmp* paths at startup:
+        // even a byte-identical file may belong to someone else.
+        let mut temp = tempfile::tempfile_in(parent).map_err(stage_error)?;
         temp.write_all(bytes).map_err(stage_error)?;
-        temp.as_file().sync_all().map_err(stage_error)?;
-        if let Ok(meta) = fs::metadata(&target) {
-            if !meta.permissions().readonly() {
-                temp.as_file()
-                    .set_permissions(meta.permissions())
-                    .map_err(stage_error)?;
-            }
-        }
+        temp.sync_all().map_err(stage_error)?;
+        temp.rewind().map_err(stage_error)?;
         Ok(Some(temp))
     }
 
-    fn publish(&self, root: &Path, staged: Option<NamedTempFile>) -> HostResult<()> {
+    fn publish(&self, root: &Path, staged: Option<fs::File>) -> HostResult<()> {
         // Re-check after staging the entire batch, including before removing a
         // rename source. Creating a new file must never replace a late arrival.
         let target = self.check(root, self.before)?;
-        if let Some(temp) = staged {
+        if let Some(mut staged) = staged {
+            // Only the active atomic replacement needs a name. Resolve the
+            // destination again after copying, before replacing anything.
+            let parent = target
+                .parent()
+                .ok_or_else(|| HostError::invalid_path("Invalid file parent"))?;
+            let publish_error = |e: io::Error| {
+                HostError::permission_denied(format!("Failed publishing '{}': {e}", self.path))
+            };
+            let mut temp = NamedTempFile::new_in(parent).map_err(publish_error)?;
+            let copied = io::copy(&mut staged, temp.as_file_mut()).map_err(publish_error)?;
+            if self.after.map(|b| b.len() as u64) != Some(copied) {
+                return Err(HostError::file_changed("Staged file length changed"));
+            }
+            drop(staged);
+            if let Ok(meta) = fs::metadata(&target) {
+                if !meta.permissions().readonly() {
+                    temp.as_file()
+                        .set_permissions(meta.permissions())
+                        .map_err(publish_error)?;
+                }
+            }
+            temp.as_file().sync_all().map_err(publish_error)?;
+            if self.check(root, self.before)? != target {
+                return Err(HostError::file_changed(
+                    "Edit destination changed during publication",
+                ));
+            }
+            super::verify_opened_regular_file(temp.as_file(), temp.path(), root)?;
             let result = if self.before.is_none() {
                 temp.persist_noclobber(&target)
             } else {
@@ -356,6 +381,53 @@ pub(crate) fn commit_with_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exiting_after_first_receipt_leaves_no_unpublished_files() {
+        const DIR: &str = "GCB_TRANSACTION_CRASH_FIXTURE";
+        const INTERRUPTED: i32 = 87;
+        if let Some(dir) = std::env::var_os(DIR) {
+            let root = PathBuf::from(dir);
+            let steps = [
+                Step {
+                    index: 0,
+                    path: "one",
+                    before: Some(b"old"),
+                    after: Some(b"new"),
+                },
+                Step {
+                    index: 1,
+                    path: "nested/two",
+                    before: Some(b"old"),
+                    after: Some(b"unpublished"),
+                },
+            ];
+            let _ = execute(&root, &steps, |path| {
+                assert_eq!(path, "one");
+                // Simulate a killed host. No Rust destructors will be called.
+                std::process::exit(INTERRUPTED)
+            });
+            panic!("fixture never reached the first receipt");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let sub = root.join("nested");
+        fs::create_dir(&sub).unwrap();
+        fs::write(root.join("one"), "old").unwrap();
+        fs::write(sub.join("two"), "old").unwrap();
+        fs::write(sub.join(".tmpABCDEF"), "unpublished").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("exiting_after_first_receipt_leaves_no_unpublished_files")
+            .env(DIR, &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(INTERRUPTED));
+        assert_eq!(fs::read(root.join("one")).unwrap(), b"new");
+        assert_eq!(fs::read(sub.join("two")).unwrap(), b"old");
+        assert_eq!(fs::read(sub.join(".tmpABCDEF")).unwrap(), b"unpublished");
+        assert_eq!(fs::read_dir(&sub).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
 
     #[test]
     fn compensation_keeps_a_rename_target_when_source_has_been_recreated() {

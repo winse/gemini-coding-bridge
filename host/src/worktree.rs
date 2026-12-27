@@ -5,7 +5,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::process::Command;
+
+// The host owns stdin for Native Messaging. On Windows even a noninteractive
+// Git command can block inspecting an inherited pipe with a pending read.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.stdin(Stdio::null());
+    cmd
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +40,7 @@ pub async fn create_git_worktree(
     parent_session_id: &str,
     subagent_id: &str,
 ) -> HostResult<PathBuf> {
-    let check = Command::new("git")
+    let check = git_command()
         .arg("-C")
         .arg(parent_root)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -59,7 +68,7 @@ pub async fn create_git_worktree(
         uuid::Uuid::new_v4().simple()
     ));
 
-    let add_out = Command::new("git")
+    let add_out = git_command()
         .arg("-C")
         .arg(parent_root)
         .args(["worktree", "add", "--detach"])
@@ -83,7 +92,7 @@ pub async fn create_git_worktree(
 }
 
 pub async fn inspect_worktree_diff(worktree_root: &Path) -> HostResult<WorktreeDiffReport> {
-    let status_out = Command::new("git")
+    let status_out = git_command()
         .arg("-C")
         .arg(worktree_root)
         .args(["status", "--porcelain", "-z", "--no-renames", "-uall"])
@@ -120,7 +129,7 @@ pub async fn inspect_worktree_diff(worktree_root: &Path) -> HostResult<WorktreeD
         }
     }
 
-    let diff_out = Command::new("git")
+    let diff_out = git_command()
         .arg("-C")
         .arg(worktree_root)
         .args(["diff", "HEAD"])
@@ -177,7 +186,7 @@ pub async fn apply_worktree_changes(
     }
 
     // Pin the detached baseline. Read all source and parent bytes before any mutation.
-    let base = Command::new("git")
+    let base = git_command()
         .arg("-C")
         .arg(worktree_root)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -217,7 +226,7 @@ pub async fn apply_worktree_changes(
     }
     let paths: Vec<_> = changes.iter().map(|(rel, _, _)| rel.as_str()).collect();
     let git = |args: &[&str]| {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         cmd.arg("--literal-pathspecs")
             .arg("--no-optional-locks")
             .arg("-C")
@@ -270,7 +279,7 @@ pub async fn apply_worktree_changes(
 }
 
 pub async fn cleanup_git_worktree(parent_root: &Path, worktree_root: &Path) -> HostResult<()> {
-    let removed = Command::new("git")
+    let removed = git_command()
         .arg("-C")
         .arg(parent_root)
         .args(["worktree", "remove", "--force"])

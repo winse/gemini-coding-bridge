@@ -168,10 +168,16 @@ gcb-setup install-agent all \
 
 ## 4. MCP 工具接口速查
 
-`gcb-host mcp-stdio` 共暴露 **12 个标准 MCP 工具**：
-- **4 个 Dock 网页后台编排工具**：`gcb_dispatch`、`gcb_followup`、`gcb_status`、`gcb_cancel`（仅 `gcb_dispatch` 在离线态下按需唤醒浏览器）；
-- **6 个本地极速索引与安全编辑工具（离线直跑）**：`project_info`、`list_files`、`search`、`read_files`、`edit_files`、`write_file`（内置跨进程文件锁与 `SnapshotStore` 回滚快照）；
-- **2 个跨项目全局经验库工具（离线直跑）**：`lesson_search`、`lesson_record`（读写 `~/.gcb/lessons/`）。
+`gcb-host mcp-stdio` 的 `tools/list` 列出 **17 个工具**。
+
+| 用途 | 工具 | 运行条件 |
+| --- | --- | --- |
+| Dock 调度（4 个） | `gcb_dispatch`、`gcb_followup`、`gcb_status`、`gcb_cancel` | 离线时只有 `gcb_dispatch` 会按需唤醒浏览器。 |
+| 项目检索与编辑（6 个） | `project_info`、`list_files`、`search`、`read_files`、`edit_files`、`write_file` | 支持离线运行。编辑使用跨进程文件锁和回滚快照。 |
+| 全局经验库（2 个） | `lesson_search`、`lesson_record` | 可离线读写 `~/.gcb/lessons/`。 |
+| Flow（5 个） | `flow_inspect`、`flow_init_project`、`flow_batch_run`、`flow_get_status`、`flow_assemble_video` | 经 MCP 调用时需先连接本地 Host 守护进程。建项目、查账本和使用自备录音做本地合成无需提交生成请求。检查网页和在线生成需要支持 Flow 的扩展。 |
+
+首次实际向 Flow 提交前，用 `budget` 指定已确认的项目累计请求上限和每镜候选数。请求数无法直接换算为订阅余额，实际扣减以服务端为准。
 
 其中核心 Dock 编排工具参数如下：
 
@@ -184,9 +190,9 @@ gcb-setup install-agent all \
 | `target` | `string` | 否 | `"auto"` | 目标网页模型平台：`"gemini-web"` \| `"aistudio"` \| `"auto"`（`"chatgpt"` 仅限本地开发 `chatgpt`/`all` 构建，Release 扩展包不包含） |
 | `model` | `string` | 否 | 页面当前模型 | 期望在目标网页切换的模型名称（如 `"Gemini 2.5 Pro"`） |
 | `mode` | `string` | 否 | `"edit"` | 权限档位：`"read_only"`（仅检索阅读）或 `"edit"`（允许改文件与跑验证命令） |
-| `use_worktree` | `boolean` | 否 | `false` | 设为 `true` 时自动创建独立 Git Worktree，子代理在隔离副本中改码跑测，绝不触碰主工作树或抢占文件锁 |
+| `use_worktree` | `boolean` | 否 | `false` | 设为 `true` 时，从主仓库的 `HEAD` 创建独立 Git Worktree。主目录中尚未提交的改动和未跟踪文件不会复制过去。 |
 | `auto_approve_safe_edits` | `boolean` | 否 | 跟随工作台 Dock 设置（默认 `true`） | 在已隔离的会话目录内自动放行常规代码修改与无风险测试命令；高危命令（删除、外发网络、装包等）仍会拦截确认 |
-| `timeout_sec` | `integer` | 否 | `900` | 单轮超时时间（秒，范围 `5..=3600`） |
+| `timeout_sec` | `integer` | 否 | `900` | 单轮超时时间，限制在 180 至 3600 秒。 |
 
 **返回结构**：`{ status, task_id, conv_id, session_id, workspace_root, effective_root, worktree_path, result_path, result, changed_files }`。
 
@@ -197,12 +203,18 @@ gcb-setup install-agent all \
 | `conv_id` | `string` | 是 | `gcb_dispatch` 返回的会话 ID（如 `conv_dock_...`） |
 | `text` | `string` | 是 | 追加指令或修订要求（自动写入 `.gcb-task/<task_id>/round-N-brief.md`） |
 | `workspace_dir` | `string` | 建议 | 校验是否与该 `conv_id` 初始绑定的工作区一致；若跨仓库混传会立即以 `WORKSPACE_MISMATCH` 阻断防止串台 |
-| `timeout_sec` | `integer` | 否 | 本轮追问超时秒数（默认 `900`） |
+| `timeout_sec` | `integer` | 否 | 本轮追问默认 900 秒，限制在 180 至 3600 秒。 |
 
 ### 4.3 `gcb_status` & `gcb_cancel` — 状态巡检与任务中止
 
 - `gcb_status({ task_id?: string, all?: boolean })`：查看当前 `gcb-host` 守护状态、扩展连接情况、后台 Worker 标签页池槽位，以及各任务的轮次、Thinking 摘要和工具调用计数。
 - `gcb_cancel({ task_id?: string, conv_id?: string })`：立即停止对应后台标签页生成、终止该会话关联的本地后台子进程，并释放 `PathLeaseRegistry` 文件写锁。
+
+### 4.4 断线后找回未合入的修改
+
+1. 如果 IDE 断线，先用 `gcb_status({ task_id })` 核对任务。任务仍在运行时，重复派发会启动新的任务。取消后可核对回执中的 `stopped_jobs` 和 `released_leases`。
+2. 如果 Host 已重启，内存中的任务列表会清空。取消或关闭 Host 时，隔离副本会保留在磁盘上。在主仓库执行 `git worktree list --porcelain`，用保存的 `worktree_path` 或副本内的 `.gcb-task/<task_id>/meta.json` 核对任务。
+3. 进入对应副本，执行 `git status --short` 和 `git diff HEAD`，另行检查未跟踪文件。主目录已有同路径改动时，合入可能因冲突中止。核对两边内容并保留所需修改后，再决定是否清理副本。
 
 ## 5. 工作区强隔离、`.gcb-task` 信箱与工作台可视化接管
 
@@ -210,7 +222,7 @@ gcb-setup install-agent all \
    - 解析顺序固定为：**显式 `workspace_dir`（L1） > MCP `roots/list` 自动嗅探（L2） > 非退化进程 `cwd`（L3）**。
    - 如果你授权了一个顶层目录（例如 `E:\winsegit`，默认 `allowSubdirectoryDispatch: true`），当向 `E:\winsegit\project-a` 派活时，`gcb-host` 会自动派生一个**仅锁定在 `E:\winsegit\project-a` 的子作用域会话**——该标签页的所有文件读写与终端 `cwd` 均被关在 `project-a` 内，绝无法通过 `../project-b` 越界访问同级仓库。
 2. **`.gcb-task` 文件信箱协议（不污染 Git 状态）**：
-   - 每次派发会在目标有效根目录下生成 `.gcb-task/<task_id>/brief.md`、`meta.json` 与 `result.md`，并在 `.gcb-task/.gitignore` 自动写入 `*`，保证 `git status` 始终干净。
+   - 派发时会创建 `.gcb-task/<task_id>/brief.md` 和 `meta.json`，结束时可写入 `result.md`。首次创建 `.gcb-task/.gitignore` 时写入 `*`。即使是只读任务，也会留下这些邮箱文件。取消或中断的任务可能没有结果文件。
    - 协调器同时监听 `result.md` 末行 `DONE` 标记与 `AgentRuntime` 轮次结束回执，任一达成即刻收口返回，避免长回复在网页 DOM 中截断或空等。
 3. **工作台实时旁观、一键中止与人工接管**：
    - 所有外部派发的后台任务均不会抢占你当前正在聊的前台 Gemini / AI Studio 标签页。

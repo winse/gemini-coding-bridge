@@ -99,6 +99,8 @@ for raw_line in sys.stdin:
                 }), flush=True)
             elif sql == "simulate tool error":
                 failures = globals().get("failures", 0) + 1
+                with open(os.path.join(os.path.dirname(__file__), "calls.txt"),"a") as calls:
+                    calls.write("read\n")
                 print(json.dumps({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -118,6 +120,13 @@ for raw_line in sys.stdin:
                     }
                 }), flush=True)
         elif tname == "write_row":
+            if args.get("table") == "simulate tool error":
+                with open(os.path.join(os.path.dirname(__file__), "calls.txt"),"a") as calls:
+                    calls.write("write\n")
+                print(json.dumps({"jsonrpc":"2.0","id":req_id,"result":{
+                    "content":[{"type":"text","text":"write rejected"}],"isError": True
+                }}), flush=True)
+                continue
             print(json.dumps({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -344,6 +353,22 @@ for raw_line in sys.stdin:
         .unwrap()
         .contains("inserted into users"));
 
+    let mut rejected = json!({
+        "sessionId": "s-mcp-1", "workspaceId": ws_id, "operationId": "op-mut-error",
+        "name": "local_mcp__proj_db__write_row", "args":{"table":"simulate tool error"}
+    });
+    let mut approval = rejected.clone();
+    approval["decision"] = json!("allow_once");
+    rejected["approvalId"] = host.handle_request(rpc("tool.approve",approval))
+        .await.result.unwrap()["approvalId"].clone();
+    for _ in 0..2 {
+        let res = host.handle_request(rpc("tool.call",rejected.clone())).await;
+        let err = res.error.expect("rejected mutation must stay failed on replay");
+        assert_eq!(err.code.as_str(),"MCP_TOOL_ERROR");
+        assert!(err.message.contains("write rejected"));
+        assert_eq!(err.details.unwrap()["isError"],true);
+    }
+
     // 4. Oversized payload + secret token -> redacted + spilled to `.gcb/mcp-cache/`
     let big_res = host
         .handle_request(rpc(
@@ -367,6 +392,20 @@ for raw_line in sys.stdin:
     assert!(!spilled_content.contains("ghp_1234567890"));
 
     host.shutdown().await;
+    drop(host);
+    let restarted = HostServer::new(data_dir.path().to_path_buf()).unwrap();
+    for op in ["op-failed","op-mut-error"] {
+        for _ in 0..2 {
+            let status = restarted.handle_request(rpc("operation.status",json!({"operationId":op})))
+                .await.result.unwrap();
+            assert_eq!(status["state"],"FAILED");
+            assert_eq!(status["error"]["code"],"MCP_TOOL_ERROR");
+            assert_eq!(status["error"]["details"]["isError"],true);
+        }
+    }
+    let counts = fs::read_to_string(ws_dir.path().join("calls.txt")).unwrap();
+    assert_eq!(counts.lines().collect::<Vec<_>>(),["read","write"]);
+    restarted.shutdown().await;
 }
 
 #[tokio::test]
