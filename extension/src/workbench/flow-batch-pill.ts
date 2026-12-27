@@ -1,12 +1,33 @@
-import { FlowBatchStatusSnapshot } from '../adapter/flow/types';
-import { BridgeDashboardState } from '../runtime-messages';
-import { StateUpdatableApp } from './responsiveness';
+import type { FlowBatchStatusSnapshot } from '../adapter/flow/types';
+import type { BridgeDashboardState, SidePanelActionMessage } from '../runtime-messages';
+import type { StateUpdatableApp } from './responsiveness';
 
 export interface FlowBatchPillController {
   pauseFlowBatch?(): Promise<void>;
   resumeFlowBatch?(): Promise<void>;
   focusFlowTab?(): Promise<void>;
   reInspectFlow?(): Promise<void>;
+}
+
+export function createFlowBatchPillController(opts: {
+  getState: () => BridgeDashboardState | null | undefined;
+  sendScopedAction: (msg: SidePanelActionMessage) => Promise<{ state?: BridgeDashboardState }>;
+  applyState: (state: BridgeDashboardState) => void;
+}): Required<FlowBatchPillController> {
+  async function send(msg: SidePanelActionMessage) {
+    const { state } = await opts.sendScopedAction(msg);
+    if (state) opts.applyState(state);
+  }
+  function sendBatchAction(action: 'pauseFlowBatch' | 'resumeFlowBatch') {
+    const projectId = opts.getState()?.flowBatchStatus?.projectId;
+    return send({ channel: 'gcb:ui-action', action, ...(projectId ? { projectId } : {}) });
+  }
+  return {
+    pauseFlowBatch: () => sendBatchAction('pauseFlowBatch'),
+    resumeFlowBatch: () => sendBatchAction('resumeFlowBatch'),
+    focusFlowTab: () => send({ channel: 'gcb:ui-action', action: 'focusFlowTab' }),
+    reInspectFlow: () => send({ channel: 'gcb:ui-action', action: 'reInspectFlow' }),
+  };
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(

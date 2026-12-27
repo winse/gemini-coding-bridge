@@ -35,7 +35,7 @@ import {
 } from '../../src/workbench/workbench-state';
 import { COMPILE_ENABLE_FLOW } from '../../src/platform/build-config';
 import { DockUiController, enhanceWorkbenchWithDockUi } from '../../src/workbench/dock-workbench-ui';
-import { enhanceWorkbenchWithFlowBatchPill, FlowBatchPillController } from '../../src/workbench/flow-batch-pill';
+import { createFlowBatchPillController, enhanceWorkbenchWithFlowBatchPill } from '../../src/workbench/flow-batch-pill';
 import { GeminiComposerToolsSnapshot } from '../../src/adapter/gemini/composer-tools';
 import { WORKBENCH_HANDOFF_STORAGE_KEY } from '../../src/background/composer-bridge';
 import { WorkspaceFileSuggestItem } from '../../src/native/client';
@@ -126,7 +126,7 @@ function bootstrapWorkbench(): void {
   const isLatestExternalConversation = (): boolean =>
     Boolean(sessionSync.getLatestState()?.activeTabGemini?.isExternalConversation);
 
-  const workbenchController: WorkbenchController & DockUiController & FlowBatchPillController = {
+  const workbenchController: WorkbenchController & DockUiController = {
       async openSetupPage() {
         await sendScopedAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
       },
@@ -751,51 +751,24 @@ function bootstrapWorkbench(): void {
       if (r.state) applyState(r.state);
       return r.restoredFiles;
     },
-    ...(COMPILE_ENABLE_FLOW
-      ? {
-          async pauseFlowBatch() {
-            const projectId = sessionSync.getLatestState()?.flowBatchStatus?.projectId;
-            const r = await sendScopedAction({
-              channel: 'gcb:ui-action',
-              action: 'pauseFlowBatch',
-              ...(projectId ? { projectId } : {}),
-            });
-            if (r.state) applyState(r.state);
-          },
-          async resumeFlowBatch() {
-            const projectId = sessionSync.getLatestState()?.flowBatchStatus?.projectId;
-            const r = await sendScopedAction({
-              channel: 'gcb:ui-action',
-              action: 'resumeFlowBatch',
-              ...(projectId ? { projectId } : {}),
-            });
-            if (r.state) applyState(r.state);
-          },
-          async focusFlowTab() {
-            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'focusFlowTab' });
-            if (r.state) applyState(r.state);
-          },
-          async reInspectFlow() {
-            const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'reInspectFlow' });
-            if (r.state) applyState(r.state);
-          },
-        }
-      : {}),
   };
 
   const baseWorkbenchApp = mountWorkbenchApp(root, workbenchController, { embedded });
+  const dockApp = enhanceWorkbenchWithDockUi(root, workbenchController, baseWorkbenchApp);
+  const workbenchApp = COMPILE_ENABLE_FLOW
+    ? enhanceWorkbenchWithFlowBatchPill(
+        root,
+        createFlowBatchPillController({
+          getState: () => sessionSync.getLatestState(),
+          sendScopedAction,
+          applyState: (state) => applyState(state),
+        }),
+        dockApp,
+      )
+    : dockApp;
   const app = enhanceUiResponsiveness(
     root,
-    enhanceWorkbenchTimelineAndTooltips(
-      root,
-      COMPILE_ENABLE_FLOW
-        ? enhanceWorkbenchWithFlowBatchPill(
-            root,
-            workbenchController,
-            enhanceWorkbenchWithDockUi(root, workbenchController, baseWorkbenchApp),
-          )
-        : enhanceWorkbenchWithDockUi(root, workbenchController, baseWorkbenchApp),
-    ),
+    enhanceWorkbenchTimelineAndTooltips(root, workbenchApp),
   );
 
   let reconnectDelayMs = 400;

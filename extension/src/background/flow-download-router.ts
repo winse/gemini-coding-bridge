@@ -330,6 +330,10 @@ export class FlowDownloadRouter {
   }
 
   attachToChromeDownloads(): () => void {
+    return FlowDownloadRouter.listenForDownloads(() => this);
+  }
+
+  static listenForDownloads(current: () => FlowDownloadRouter | undefined): () => void {
     if (typeof chrome === 'undefined' || !chrome.downloads) {
       return () => undefined;
     }
@@ -337,10 +341,10 @@ export class FlowDownloadRouter {
       item: chrome.downloads.DownloadItem,
       suggest: (suggestion?: chrome.downloads.DownloadFilenameSuggestion) => void,
     ): void => {
-      this.handleDeterminingFilename(item, suggest);
+      current()?.handleDeterminingFilename(item, suggest);
     };
     const onChg = (delta: chrome.downloads.DownloadDelta): void => {
-      this.handleDownloadChanged(delta);
+      current()?.handleDownloadChanged(delta);
     };
     chrome.downloads.onDeterminingFilename.addListener(onDet);
     chrome.downloads.onChanged.addListener(onChg);

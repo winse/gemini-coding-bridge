@@ -31,12 +31,8 @@ export const FLOW_RUNTIME_MESSAGE_CHANNELS = [
   'gcb:flow-direct-download',
 ] as const;
 
-const FLOW_RUNTIME_MESSAGE_CHANNEL_SET: ReadonlySet<string> = new Set(
-  FLOW_RUNTIME_MESSAGE_CHANNELS,
-);
-
 export function isFlowRuntimeMessageChannel(channel: unknown): boolean {
-  return typeof channel === 'string' && FLOW_RUNTIME_MESSAGE_CHANNEL_SET.has(channel);
+  return typeof channel === 'string' && FLOW_RUNTIME_MESSAGE_CHANNELS.some((name) => name === channel);
 }
 const COMPACT_FLOW_WINDOW_WIDTH = 960;
 const COMPACT_FLOW_WINDOW_HEIGHT = 720;
@@ -201,6 +197,17 @@ export interface FlowBackgroundCoordinatorOptions {
   onBatchStatusChanged?: (status: FlowBatchStatusSnapshot) => void;
 }
 
+function idleFlowStatus(): FlowBatchStatusSnapshot {
+  return {
+    active: false,
+    state: 'idle',
+    completedShots: 0,
+    totalShots: 0,
+    managedTabId: null,
+    updatedAtMs: Date.now(),
+  };
+}
+
 /**
  * Background Service Worker coordinator for Google Flow (`flow-coordinator.ts`, Section 4.4).
  * Instantiated ONLY in builds where `COMPILE_ENABLE_FLOW` is `true`.
@@ -212,15 +219,8 @@ export class FlowBackgroundCoordinator {
   private managedFlowTabId: number | null = null;
   private managedFlowWindowId: number | null = null;
   private readonly downloadRouter: FlowDownloadRouter;
-  private detachDownloads: (() => void) | null = null;
-  private unsubHostCmd: (() => void) | null = null;
-  private batchStatus: FlowBatchStatusSnapshot = {
-    active: false,
-    state: 'idle',
-    completedShots: 0,
-    totalShots: 0,
-    updatedAtMs: Date.now(),
-  };
+  private detachListeners?: () => void;
+  private batchStatus = idleFlowStatus();
 
   constructor(private readonly opts: FlowBackgroundCoordinatorOptions) {
     this.downloadRouter = new FlowDownloadRouter({
@@ -238,35 +238,57 @@ export class FlowBackgroundCoordinator {
     });
   }
 
-  start(): void {
-    this.detachDownloads = this.downloadRouter.attachToChromeDownloads();
-    if (this.opts.host.onHostCommand) {
-      this.unsubHostCmd = this.opts.host.onHostCommand((cmd) => {
-        void this.handleHostCommand(cmd);
-      });
-    }
+  // MV3 requires listeners during worker startup. Chrome events without a managed
+  // tab/slot and idle dashboard reads must not create the coordinator.
+  static register(opts: FlowBackgroundCoordinatorOptions) {
+    const idle = idleFlowStatus();
+    let instance: FlowBackgroundCoordinator | undefined;
+    const ensure = () => (instance ??= new FlowBackgroundCoordinator(opts));
+    const dispose = this.subscribe(opts.host, () => instance, ensure);
+    return {
+      ensure,
+      getBatchStatusSnapshot: () => instance?.getBatchStatusSnapshot() ?? { ...idle },
+      dispose,
+    };
+  }
 
-    if (typeof chrome !== 'undefined' && chrome.tabs?.onRemoved) {
-      chrome.tabs.onRemoved.addListener((tabId) => {
-        if (this.managedFlowTabId === tabId) {
-          this.managedFlowTabId = null;
-          this.managedFlowWindowId = null;
-          this.downloadRouter.clearSlot();
-          this.updateBatchStatus({
-            degradedAnchors: [],
-            brokenAnchors: [],
-            sanitizedDomSummary: null,
-          });
-        }
+  private static subscribe(
+    host: ToolClient,
+    current: () => FlowBackgroundCoordinator | undefined,
+    ensure: () => FlowBackgroundCoordinator,
+  ): () => void {
+    const detachDownloads = FlowDownloadRouter.listenForDownloads(() => current()?.downloadRouter);
+    const unsubscribe = host.onHostCommand?.((cmd) => {
+      if (cmd.method.startsWith('flow.')) void ensure().handleHostCommand(cmd);
+    });
+    const removed = typeof chrome !== 'undefined' ? chrome.tabs?.onRemoved : undefined;
+    const onRemoved = (tabId: number) => {
+      const coordinator = current();
+      if (!coordinator || coordinator.managedFlowTabId !== tabId) return;
+      coordinator.managedFlowTabId = null;
+      coordinator.managedFlowWindowId = null;
+      coordinator.downloadRouter.clearSlot();
+      coordinator.updateBatchStatus({
+        degradedAnchors: [],
+        brokenAnchors: [],
+        sanitizedDomSummary: null,
       });
-    }
+    };
+    removed?.addListener(onRemoved);
+    return () => {
+      detachDownloads();
+      unsubscribe?.();
+      removed?.removeListener(onRemoved);
+    };
+  }
+
+  start(): void {
+    this.detachListeners ??= FlowBackgroundCoordinator.subscribe(this.opts.host, () => this, () => this);
   }
 
   dispose(): void {
-    this.detachDownloads?.();
-    this.detachDownloads = null;
-    this.unsubHostCmd?.();
-    this.unsubHostCmd = null;
+    this.detachListeners?.();
+    this.detachListeners = undefined;
   }
 
   getBatchStatusSnapshot(): FlowBatchStatusSnapshot {

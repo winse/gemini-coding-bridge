@@ -528,14 +528,13 @@ export default defineBackground({
     });
 
     const flowCoordinator = COMPILE_ENABLE_FLOW
-      ? new FlowBackgroundCoordinator({
+      ? FlowBackgroundCoordinator.register({
           host: hostClient,
           onBatchStatusChanged: () => {
             void broadcastDashboardState();
           },
         })
       : null;
-    flowCoordinator?.start();
 
     void loadPreferences().then((prefs) => {
       const effectivePoolConcurrency = Math.max(
@@ -2359,7 +2358,7 @@ export default defineBackground({
       }
 
       if (COMPILE_ENABLE_FLOW && flowCoordinator && isFlowRuntimeMessageChannel(channel)) {
-        return flowCoordinator.handleRuntimeMessage(raw, sender, sendResponse);
+        return flowCoordinator.ensure().handleRuntimeMessage(raw, sender, sendResponse);
       }
 
       if (channel === 'gcb:workbench-mode-changed') {
@@ -2730,12 +2729,12 @@ export default defineBackground({
                 return;
               }
               if (msg.action === 'focusFlowTab') {
-                await flowCoordinator.focusManagedFlowTab();
+                await flowCoordinator.ensure().focusManagedFlowTab();
                 sendResponse({ ok: true, state: await stateFor() });
                 return;
               }
               if (msg.action === 'reInspectFlow') {
-                await flowCoordinator.inspectManagedFlowTab({
+                await flowCoordinator.ensure().inspectManagedFlowTab({
                   ensureTabOpen: true,
                   autoDisableAgentMode: false,
                 });
