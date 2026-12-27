@@ -306,30 +306,18 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
         if (editorUrl) {
           window.localStorage.setItem('gcb_image_splice_url_override', editorUrl);
         }
-        (window as unknown as Record<string, unknown>).__capturedClipboardPngs = [];
-        const captured = (window as unknown as Record<string, unknown>).__capturedClipboardPngs as Array<{
-          byteLength: number;
-          base64: string;
-          magic: number[];
-        }>;
+        // Resolve on the actual ClipboardItem write, independent of how many
+        // animation frames Chromium spends rasterizing the selected turns.
+        const clipboard = window as unknown as { __pngWritten: Promise<Blob> };
+        let pngWritten!: (blob: Blob) => void;
+        clipboard.__pngWritten = new Promise<Blob>(resolve => { pngWritten = resolve; });
         Object.defineProperty(navigator, 'clipboard', {
           configurable: true,
           value: {
             write: async (items: ClipboardItem[]) => {
               for (const item of items) {
                 if (item.types.includes('image/png')) {
-                  const blob = await item.getType('image/png');
-                  const buf = await blob.arrayBuffer();
-                  const bytes = new Uint8Array(buf);
-                  let binary = '';
-                  for (let i = 0; i < bytes.length; i += 1) {
-                    binary += String.fromCharCode(bytes[i]!);
-                  }
-                  captured.push({
-                    byteLength: bytes.length,
-                    base64: btoa(binary),
-                    magic: Array.from(bytes.slice(0, 8)),
-                  });
+                  pngWritten(await item.getType('image/png'));
                 }
               }
             },
@@ -404,24 +392,28 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
     });
     await page.mouse.dblclick(clickPt.x, clickPt.y);
 
-    // Overlay closes after copying to clipboard
+    // Wait for the actual public clipboard operation before checking its UI
+    // consequence. Still require exactly one double click, no retries or sleeps.
+    await page.evaluate(async () => {
+      const png = await (window as unknown as { __pngWritten: Promise<Blob> }).__pngWritten;
+      if (png.type !== 'image/png' || !png.size) throw new Error('Expected a nonempty clipboard PNG');
+    });
     await expect(overlay).toHaveCount(0);
 
-    // Inspect the real PNG bytes written to clipboard + verify real rasterized pixels!
     const clipInspect = await page.evaluate(async () => {
-      const list = (window as unknown as Record<string, unknown>).__capturedClipboardPngs as Array<{
-        byteLength: number;
-        base64: string;
-        magic: number[];
-      }>;
-      const latest = list[list.length - 1];
-      if (!latest) return null;
-
+      const blob = await (window as unknown as { __pngWritten: Promise<Blob> }).__pngWritten;
+      const magic = Array.from(new Uint8Array(await blob.slice(0, 8).arrayBuffer()));
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
       const img = new Image();
       await new Promise<void>((res, rej) => {
         img.onload = () => res();
         img.onerror = () => rej(new Error('PNG decode failed'));
-        img.src = `data:image/png;base64,${latest.base64}`;
+        img.src = dataUrl;
       });
 
       const c = document.createElement('canvas');
@@ -442,14 +434,14 @@ test.describe('Workbench Long-Screenshot Share + ImageSplice Joint E2E', () => {
         else midPixels += 1;
       }
       return {
-        byteLength: latest.byteLength,
-        magic: latest.magic,
+        byteLength: blob.size,
+        magic,
         width: img.naturalWidth,
         height: img.naturalHeight,
         darkPixels,
         whitePixels,
         midPixels,
-        base64: latest.base64,
+        base64: dataUrl.split(',')[1]!,
       };
     });
 

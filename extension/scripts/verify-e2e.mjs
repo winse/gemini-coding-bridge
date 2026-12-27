@@ -8,6 +8,7 @@ export const coreTests = {
   'subagent_workbench.spec.ts': [
     'renders V3 parallel subagent fleet card, consolidated subagent approval badge, background job stream, and worktree merge drill-down',
     'resumes a waiting subagent after switching conversations and delivers its result once',
+    'holds a completed subagent result while away and delivers it only to the original conversation',
   ],
 };
 

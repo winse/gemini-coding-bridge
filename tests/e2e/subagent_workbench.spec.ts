@@ -5,42 +5,55 @@ import { expect, test } from '@playwright/test';
 import esbuild from 'esbuild';
 import { resolveHostBinary, StdioNativeHostBridge } from './native-host';
 
-test('resumes a waiting subagent after switching conversations and delivers its result once', async ({ page }) => {
-  const built = await esbuild.build({
-    entryPoints: [resolve(__dirname, 'subagent-session.ts')],
-    bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022',
-  });
-  const hostBinary = resolveHostBinary(resolve(__dirname, '../..'));
-  const root = mkdtempSync(join(tmpdir(), 'gcb-session-'));
-  const workspace = join(root, 'project');
-  const data = join(root, 'data');
-  mkdirSync(workspace);
-  mkdirSync(data);
-  const host = new StdioNativeHostBridge(hostBinary, data, workspace);
-  try {
-    await page.exposeFunction('__sessionRpc', host.sendFrame.bind(host));
-    await page.context().route('**/*', route => route.abort());
-    await page.route('https://gemini.google.com/app/primary', route => route.fulfill({ body: '<!DOCTYPE html>' }));
-    await page.goto('https://gemini.google.com/app/primary');
-    await page.addScriptTag({ content: built.outputFiles[0]!.text });
-    await page.evaluate(() => window.sessionTest.start());
-    const state = () => page.evaluate(() => window.sessionTest.state());
-    await expect.poll(state).toMatchObject({ state: 'WAIT_SUBAGENTS', workerMessages: 1 });
-    await page.evaluate(() => window.sessionTest.switchTo('other'));
-    await expect.poll(state).toMatchObject({ state: 'PAUSED', sentTo: ['conv:primary'] });
-    await page.evaluate(() => window.sessionTest.switchTo('primary'));
-    await expect.poll(state).toMatchObject({ state: 'WAIT_SUBAGENTS', sentTo: ['conv:primary'] });
-    await page.evaluate(() => window.sessionTest.finishWorker());
-    await expect.poll(state).toMatchObject({
-      state: 'WAIT_AI', round: 2, persistedRound: 2, workerStatus: 'completed', delivered: 1,
-      sentTo: ['conv:primary', 'conv:primary'],
+for (const whileAway of [false, true]) {
+  const title = whileAway
+    ? 'holds a completed subagent result while away and delivers it only to the original conversation'
+    : 'resumes a waiting subagent after switching conversations and delivers its result once';
+  test(title, async ({ page }) => {
+    const built = await esbuild.build({
+      entryPoints: [resolve(__dirname, 'subagent-session.ts')],
+      bundle: true, write: false, format: 'iife', platform: 'browser', target: 'es2022',
     });
-    await page.evaluate(() => window.sessionTest.dispose());
-  } finally {
-    await host.close();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+    const hostBinary = resolveHostBinary(resolve(__dirname, '../..'));
+    const root = mkdtempSync(join(tmpdir(), 'gcb-session-'));
+    const workspace = join(root, 'project');
+    const data = join(root, 'data');
+    mkdirSync(workspace);
+    mkdirSync(data);
+    const host = new StdioNativeHostBridge(hostBinary, data, workspace);
+    try {
+      await page.exposeFunction('__sessionRpc', host.sendFrame.bind(host));
+      await page.context().route('**/*', route => route.abort());
+      await page.route('https://gemini.google.com/app/primary', route => route.fulfill({ body: '<!DOCTYPE html>' }));
+      await page.goto('https://gemini.google.com/app/primary');
+      await page.addScriptTag({ content: built.outputFiles[0]!.text });
+      await page.evaluate(() => window.sessionTest.start());
+      const state = () => page.evaluate(() => window.sessionTest.state());
+      await expect.poll(state).toMatchObject({ state: 'WAIT_SUBAGENTS', workerMessages: 1 });
+      await page.evaluate(() => window.sessionTest.switchTo('other'));
+      await expect.poll(state).toMatchObject({ state: 'PAUSED', sentTo: ['conv:primary'] });
+      if (whileAway) {
+        await page.evaluate(() => window.sessionTest.finishWorker());
+        await expect.poll(state).toMatchObject({
+          state: 'PAUSED', workerStatus: 'completed', delivered: 0, sentTo: ['conv:primary'],
+        });
+      }
+      await page.evaluate(() => window.sessionTest.switchTo('primary'));
+      if (!whileAway) {
+        await expect.poll(state).toMatchObject({ state: 'WAIT_SUBAGENTS', sentTo: ['conv:primary'] });
+        await page.evaluate(() => window.sessionTest.finishWorker());
+      }
+      await expect.poll(state).toMatchObject({
+        state: 'WAIT_AI', round: 2, persistedRound: 2, workerStatus: 'completed', delivered: 1,
+        sentTo: ['conv:primary', 'conv:primary'],
+      });
+      await page.evaluate(() => window.sessionTest.dispose());
+    } finally {
+      await host.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test.describe('V3 Parallel Subagents, Consolidated Approval & Git Worktree Inspector E2E', () => {
   test.use({ viewport: { width: 1420, height: 880 } });
