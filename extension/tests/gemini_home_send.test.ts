@@ -93,6 +93,36 @@ describe('Gemini home controlled editor', () => {
     expect(received).toEqual([prompt]);
   });
 
+  it('falls back when Gemini acknowledges paste without committing the draft', async () => {
+    const { input, received, send } = home();
+    vi.stubGlobal('DataTransfer', class {
+      text = '';
+      setData(_type: string, value: string) { this.text = value; }
+      getData(type: string) { return type === 'text/plain' ? this.text : ''; }
+    });
+    vi.stubGlobal('ClipboardEvent', class extends Event {
+      clipboardData: DataTransfer | null;
+      constructor(name: string, init: ClipboardEventInit) {
+        super(name, init);
+        this.clipboardData = init.clipboardData ?? null;
+      }
+    });
+    input.addEventListener('paste', (event) => {
+      event.preventDefault();
+      // The real controlled composer can acknowledge paste while dropping the
+      // untrusted event. The sender must still reach its native fallback.
+    });
+    const insert = vi.fn((_command: string, _ui: boolean, value?: string | null) => {
+      if (value) input.textContent = value;
+      return true;
+    });
+    document.execCommand = insert;
+
+    expect((await send()).ok).toBe(true);
+    expect(insert).toHaveBeenCalledWith('insertText', false, prompt);
+    expect(received).toEqual([prompt]);
+  });
+
   it('keeps a new draft intact even when the user initially authorized replacement', async () => {
     const { input, received, send } = home();
     input.textContent = '已授权替换';
@@ -180,6 +210,34 @@ describe('Gemini home controlled editor', () => {
     const result = await send(true);
     expect(result.ok).toBe(true);
     expect(pastes).toEqual([prompt]);
+    expect(received).toEqual([prompt]);
+  });
+
+  it('falls back to insertText after a replacement paste is ignored', async () => {
+    const { input, received, send } = home();
+    input.textContent = '上一轮未发送的草稿';
+    vi.stubGlobal('DataTransfer', class {
+      text = '';
+      setData(_type: string, value: string) { this.text = value; }
+      getData(type: string) { return type === 'text/plain' ? this.text : ''; }
+    });
+    vi.stubGlobal('ClipboardEvent', class extends Event {
+      clipboardData: DataTransfer | null;
+      constructor(name: string, init: ClipboardEventInit) {
+        super(name, init);
+        this.clipboardData = init.clipboardData ?? null;
+      }
+    });
+    const commands: string[] = [];
+    document.execCommand = vi.fn((command, _ui, value) => {
+      commands.push(command);
+      if (command === 'delete') input.replaceChildren();
+      if (command === 'insertText') input.textContent = value!;
+      return true;
+    });
+
+    expect((await send(true)).ok).toBe(true);
+    expect(commands).toContain('insertText');
     expect(received).toEqual([prompt]);
   });
 

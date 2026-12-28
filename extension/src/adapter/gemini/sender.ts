@@ -406,6 +406,10 @@ export async function sendMessageToGemini(
   };
 
   let nativeInsertPending = false;
+  // Gemini's home composer may acknowledge a synthetic paste before its
+  // controlled state is committed to the DOM. Give that commit one render
+  // window before falling back to execCommand('insertText').
+  let homePastePendingSince: number | null = null;
   if (shouldReplaceExistingDraft) {
     // Explicitly clear existing composer text first and yield a microtask so Quill's
     // MutationObserver + Angular ControlValueAccessor flush the empty state cleanly
@@ -426,13 +430,19 @@ export async function sendMessageToGemini(
     if (homeInput) {
       const homeWrite = writeHomeReplacement(inputEl);
       if (homeWrite === 'changed') return rejectDraftChange(true);
+      const liveDraft = readComposerInputText(inputEl);
+      nativeInsertPending =
+        homeWrite === 'ignored' || liveDraft === before.draft || liveDraft.length === 0;
+      homePastePendingSince = nativeInsertPending ? Date.now() : null;
     } else {
       populateComposer(doc, inputEl, text);
     }
   } else if (homeInput && !alreadyPopulated) {
     const paste = writeHomePrompt(doc, homeInput, before.draft, text, 'paste');
     if (paste === 'changed') return rejectDraftChange();
-    nativeInsertPending = paste === 'ignored';
+    const liveDraft = readComposerInputText(homeInput);
+    nativeInsertPending = paste === 'ignored' || liveDraft === before.draft;
+    homePastePendingSince = nativeInsertPending ? Date.now() : null;
   } else if (!alreadyPopulated) {
     populateComposer(doc, inputEl, text);
   } else {
@@ -633,9 +643,25 @@ export async function sendMessageToGemini(
     if (homeInput) {
       const matches = activeInput && matchesDraft(cur.draft);
       if (nativeInsertPending && !matches) {
-        if (activeInput !== homeInput || cur.draft !== before.draft) return rejectDraftChange();
-        const inserted = writeHomePrompt(doc, homeInput, before.draft, text, 'insertText');
+        // A replacement clears the old controlled draft before trying paste. If
+        // that paste is ignored, the editor is expected to be blank here, so
+        // comparing against the pre-clear draft would misclassify the normal
+        // fallback as a user edit and return USER_REJECTED.
+        const clearedReplacement = shouldReplaceExistingDraft && cur.draft.length === 0;
+        if (activeInput !== homeInput || (!clearedReplacement && cur.draft !== before.draft)) {
+          return rejectDraftChange();
+        }
+        if (
+          homePastePendingSince !== null &&
+          Date.now() - homePastePendingSince < HOME_DRAFT_STABLE_MS
+        ) {
+          if (Date.now() >= deadline) return rejectDraftChange(true);
+          await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+          continue;
+        }
+        const inserted = writeHomePrompt(doc, homeInput, cur.draft, text, 'insertText');
         if (inserted !== 'handled') return rejectDraftChange(inserted === 'ignored');
+        homePastePendingSince = null;
       }
       nativeInsertPending = false;
       homeDraftSince = matches ? (homeDraftSince ?? Date.now()) : null;
