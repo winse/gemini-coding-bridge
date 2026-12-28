@@ -62,9 +62,8 @@ describe('Gemini home controlled editor', () => {
     expect(received).toEqual([prompt]);
   });
 
-  it.each([false, true])('lets one handled paste settle, including replacement of a doubled draft (%s)', async (replace) => {
+  it('lets one handled paste settle before sending', async () => {
     const { input, button, received, send } = home();
-    if (replace) input.textContent = prompt.replace(/\n/g, '') + prompt.replace(/\n/g, ' ');
     button.disabled = true;
     const pastes: string[] = [];
     vi.stubGlobal('DataTransfer', class {
@@ -88,7 +87,7 @@ describe('Gemini home controlled editor', () => {
       setTimeout(() => { button.disabled = false; }, 520);
     });
     document.execCommand = vi.fn(() => false);
-    expect((await send(replace)).ok).toBe(true);
+    expect((await send()).ok).toBe(true);
     expect(pastes).toEqual([prompt]);
     expect(document.execCommand).not.toHaveBeenCalled();
     expect(received).toEqual([prompt]);
@@ -118,6 +117,31 @@ describe('Gemini home controlled editor', () => {
     setTimeout(() => { button.disabled = false; }, 460);
     expect((await send(true)).ok).toBe(true);
     expect(document.execCommand).not.toHaveBeenCalled();
+    expect(received).toEqual([prompt]);
+  });
+
+  it('replaces an old home draft after the controlled editor replays it', async () => {
+    const { input, received, send } = home();
+    const oldDraft = '上一轮未发送的草稿';
+    input.textContent = oldDraft;
+    let insertCount = 0;
+    document.execCommand = vi.fn((command, _ui, value) => {
+      if (command === 'delete') {
+        input.replaceChildren();
+      }
+      if (command === 'insertText') {
+        insertCount += 1;
+        input.textContent = value!;
+        if (insertCount === 1) {
+          setTimeout(() => { input.textContent = oldDraft; }, 80);
+        }
+      }
+      return true;
+    });
+
+    const result = await send(true);
+    expect(result.ok).toBe(true);
+    expect(insertCount).toBeGreaterThanOrEqual(2);
     expect(received).toEqual([prompt]);
   });
 

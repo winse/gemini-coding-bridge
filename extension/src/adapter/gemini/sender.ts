@@ -48,6 +48,7 @@ const ENTER_FALLBACK_WAIT_MS = 500;
 const MAX_CLICK_ATTEMPTS = 3;
 const MAX_REPOPULATE_ATTEMPTS = 2;
 const MAX_PRE_CLICK_DRAFT_REPAIRS = 1;
+const MAX_HOME_REPLACEMENT_REPLAYS = 2;
 const HOME_DRAFT_STABLE_MS = 180;
 
 const COMPOSER_SCOPE_SELECTOR =
@@ -392,11 +393,7 @@ export async function sendMessageToGemini(
   });
 
   let nativeInsertPending = false;
-  if (homeInput && !alreadyPopulated) {
-    const paste = writeHomePrompt(doc, homeInput, before.draft, text, 'paste');
-    if (paste === 'changed') return rejectDraftChange();
-    nativeInsertPending = paste === 'ignored';
-  } else if (shouldReplaceExistingDraft) {
+  if (shouldReplaceExistingDraft) {
     // Explicitly clear existing composer text first and yield a microtask so Quill's
     // MutationObserver + Angular ControlValueAccessor flush the empty state cleanly
     // before populating the new payload.
@@ -414,6 +411,10 @@ export async function sendMessageToGemini(
       inputEl = refreshedInput;
     }
     populateComposer(doc, inputEl, text);
+  } else if (homeInput && !alreadyPopulated) {
+    const paste = writeHomePrompt(doc, homeInput, before.draft, text, 'paste');
+    if (paste === 'changed') return rejectDraftChange();
+    nativeInsertPending = paste === 'ignored';
   } else if (!alreadyPopulated) {
     populateComposer(doc, inputEl, text);
   } else {
@@ -466,6 +467,7 @@ export async function sendMessageToGemini(
   let submissionPossible = false;
   let repopulateAttempts = 0;
   let preClickDraftRepairs = 0;
+  let homeReplacementReplayAttempts = 0;
   let nudgedForDisabledButton = false;
   let homeDraftSince: number | null = null;
   let sawOwnDraft = alreadyPopulated;
@@ -497,6 +499,49 @@ export async function sendMessageToGemini(
     draft.length > 0 &&
     !matchesDraft(draft) &&
     !(clickAttempts === 0 && opts.replaceDraft && isSamePayloadText(draft, before.draft));
+
+  const isHomeReplacementReplay = (draft: string): boolean => {
+    if (
+      !homeInput ||
+      !opts.replaceDraft ||
+      clickAttempts !== 0 ||
+      !draft ||
+      !before.draft ||
+      matchesDraft(draft)
+    ) {
+      return false;
+    }
+    const normalizedDraft = normalizeComparablePayload(draft);
+    const normalizedBefore = normalizeComparablePayload(before.draft);
+    const normalizedText = normalizeComparablePayload(text);
+    return (
+      normalizedDraft === normalizedBefore ||
+      normalizedDraft === normalizedBefore + normalizedText ||
+      normalizedDraft === normalizedText + normalizedBefore ||
+      normalizedDraft === normalizedText + normalizedText
+    );
+  };
+
+  const repopulateHomeReplacement = async (): Promise<void> => {
+    homeReplacementReplayAttempts += 1;
+    const currentInput = inputEl;
+    if (!currentInput) return;
+    clearComposer(doc, currentInput);
+    await Promise.resolve();
+    const refreshedInput =
+      currentInput.isConnected && isElementVisible(currentInput)
+        ? currentInput
+        : queryFirstVisible<HTMLElement>(
+            doc,
+            GEMINI_SELECTORS.composerInputs,
+            (el) => !isInsideHostModalDialog(el),
+          );
+    const targetInput = refreshedInput ?? currentInput;
+    inputEl = targetInput;
+    populateComposer(doc, targetInput, text);
+    homeDraftSince = null;
+    await Promise.resolve();
+  };
 
   const pollUntilConfirmed = async (
     maxWaitMs: number,
@@ -533,6 +578,14 @@ export async function sendMessageToGemini(
     const cur = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const guard = validatePreconditions(cur, expected);
     if (guard) return guard;
+
+    if (isHomeReplacementReplay(cur.draft)) {
+      if (homeReplacementReplayAttempts < MAX_HOME_REPLACEMENT_REPLAYS) {
+        await repopulateHomeReplacement();
+        continue;
+      }
+      return rejectDraftChange(true);
+    }
 
     if (draftChanged(cur.draft)) {
       const normalized = normalizeComparablePayload(text);
