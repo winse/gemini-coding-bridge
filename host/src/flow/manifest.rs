@@ -857,6 +857,54 @@ pub fn reconcile_ledger_with_disk(
         }
     }
 
+    // 3b. Safely reclaim legacy unsubmitted reservations from guaranteed pre-click pauses
+    // (strictly when paused on START_FRAME_ATTACH_FAILED / SELECTOR_BROKEN with no RPC batch ID and no disk output).
+    if ledger.queue_state == FlowQueueState::PausedNeedsHuman {
+        if let Some(pause_reason) = ledger.pause_reason.as_deref() {
+            if matches!(pause_reason, "START_FRAME_ATTACH_FAILED" | "SELECTOR_BROKEN") {
+                let err_prefix = format!("[{pause_reason}]");
+                let active_stage = ledger.active_stage.as_deref();
+                for rec in &mut ledger.shots {
+                    if rec.last_rpc_batch_id.is_some() {
+                        continue;
+                    }
+                    let has_matching_error = rec
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with(&err_prefix));
+                    if !has_matching_error {
+                        continue;
+                    }
+                    if active_stage == Some("videos")
+                        && rec.video_status == ShotStageStatus::Submitted
+                        && rec.clip_rel_path.is_none()
+                        && rec.attempts.last().is_some_and(|a| a.stage == "videos")
+                    {
+                        rec.video_status = if rec.approved_frame_rel_path.is_some() {
+                            ShotStageStatus::Pending
+                        } else {
+                            ShotStageStatus::AwaitingApproval
+                        };
+                        rec.video_attempts = rec.video_attempts.saturating_sub(1);
+                        rec.attempts.pop();
+                        rec.updated_at_ms = ts;
+                        changed = true;
+                    } else if active_stage == Some("images")
+                        && rec.image_status == ShotStageStatus::Submitted
+                        && rec.candidate_rel_paths.is_empty()
+                        && rec.attempts.last().is_some_and(|a| a.stage == "images")
+                    {
+                        rec.image_status = ShotStageStatus::Pending;
+                        rec.image_attempts = rec.image_attempts.saturating_sub(1);
+                        rec.attempts.pop();
+                        rec.updated_at_ms = ts;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
     for (rec,shot) in ledger.shots.iter_mut().zip(&manifest.shots) {
         if rec.reconcile_inputs(project_dir, manifest, shot) {
             rec.updated_at_ms = ts;

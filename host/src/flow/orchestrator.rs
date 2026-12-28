@@ -1456,8 +1456,20 @@ impl FlowOrchestrator {
                 if !preserve_submitted_status {
                     if stage == "images" && rec.image_status == ShotStageStatus::Submitted {
                         rec.image_status = ShotStageStatus::Pending;
+                        if rec.attempts.last().is_some_and(|a| a.stage == "images") {
+                            rec.attempts.pop();
+                            rec.image_attempts = rec.image_attempts.saturating_sub(1);
+                        }
                     } else if stage == "videos" && rec.video_status == ShotStageStatus::Submitted {
-                        rec.video_status = ShotStageStatus::Pending;
+                        rec.video_status = if rec.approved_frame_rel_path.is_some() {
+                            ShotStageStatus::Pending
+                        } else {
+                            ShotStageStatus::AwaitingApproval
+                        };
+                        if rec.attempts.last().is_some_and(|a| a.stage == "videos") {
+                            rec.attempts.pop();
+                            rec.video_attempts = rec.video_attempts.saturating_sub(1);
+                        }
                     }
                 }
                 if let Some(batch_id) = rpc_batch_id {
@@ -1782,9 +1794,18 @@ impl FlowOrchestrator {
                             reason: reason.clone(),
                             detail: detail.clone(),
                             // Pausing the local worker cannot retract a click.
-                            // Only a confirmed rejection permits automatic retry.
+                            // Only a confirmed pre-submission rejection (before `flow.shot_submitted`,
+                            // with no RPC batch ID and no saved files) permits releasing the reservation.
                             preserve_submitted_status: !tracker.dry_run
-                                && (reason != "RATE_LIMITED_429"
+                                && (!matches!(
+                                    reason.as_str(),
+                                    "START_FRAME_ATTACH_FAILED"
+                                        | "SELECTOR_BROKEN"
+                                        | "RATE_LIMITED_429"
+                                        | "AUTH_REQUIRED"
+                                        | "QUOTA_EXHAUSTED"
+                                        | "CAPTCHA_DETECTED"
+                                )
                                     || tracker.submitted
                                     || tracker.rpc_batch_id.is_some()
                                     || !tracker.saved_rel_paths.is_empty()),

@@ -5,6 +5,7 @@ import {
   DomHealthReport,
   recordLearnedSelector,
   resolveEffectiveSelectorChain,
+  querySelectorAllDeep,
   runDomSelectorHealthProbe,
   SelectorTier,
   TieredSelectorChain,
@@ -18,15 +19,27 @@ export const FLOW_TIERED_SELECTORS = {
       '[data-flow-anchor="prompt-input"]',
       'main [contenteditable="true"][role="textbox"]',
       '[contenteditable="true"][role="textbox"].ProseMirror',
+      '[contenteditable="true"][aria-label*="Describe" i]',
+      '[contenteditable="true"][aria-label*="prompt" i]',
+      '[contenteditable="true"][aria-label*="video" i]',
+      'flow-creative-agent-prompt-box [contenteditable="true"]',
+      'flow-base-prompt-box [contenteditable="true"]',
+      'flow-prompt-box [contenteditable="true"]',
       'textarea[data-testid*="prompt" i]',
       '[data-testid*="flow-prompt" i] textarea',
       '[data-testid*="prompt-input" i]',
     ],
     fallback: [
+      'flow-creative-agent-prompt-box textarea',
+      'flow-base-prompt-box textarea',
+      'flow-prompt-box textarea',
       'textarea[placeholder*="Describe" i]',
       'textarea[placeholder*="prompt" i]',
       'textarea[placeholder*="generate" i]',
       'textarea[placeholder*="scene" i]',
+      'textarea[aria-label*="Describe" i]',
+      'textarea[aria-label*="prompt" i]',
+      'textarea[aria-label*="video" i]',
       'textarea[placeholder*="输入"]',
       'textarea[placeholder*="描述"]',
       'main form textarea',
@@ -46,7 +59,13 @@ export const FLOW_TIERED_SELECTORS = {
       '[data-flow-anchor="generate-button"]',
       'button.generate-icon-button',
       'button[aria-label="Start generation" i]',
+      'button[aria-label*="Start generation" i]',
+      'button[title*="Start generation" i]',
       'button[aria-label="开始生成"]',
+      'button[aria-label*="开始生成"]',
+      'flow-creative-agent-prompt-box button[type="submit"]',
+      'flow-base-prompt-box button[type="submit"]',
+      'flow-prompt-box button[type="submit"]',
       'button[data-testid*="generate" i]',
       'button[data-testid*="create-media" i]',
       'button[data-testid*="submit-prompt" i]',
@@ -57,6 +76,7 @@ export const FLOW_TIERED_SELECTORS = {
       'button[aria-label*="Generate" i]',
       'button[aria-label*="Create image" i]',
       'button[aria-label*="Create video" i]',
+      'button[title*="Generate" i]',
       'button[aria-label*="生成"]',
       'main form button[type="submit"]',
     ],
@@ -175,6 +195,8 @@ export const FLOW_TIERED_SELECTORS = {
       '[data-testid*="start-frame" i]',
       '[data-testid*="ingredient-upload" i]',
       'button[aria-label*="Add ingredient" i]',
+      'button[aria-label="Upload" i]',
+      'button[aria-label*="Add media" i]',
     ],
     fallback: [
       'input[type="file"][accept*="image" i]',
@@ -182,6 +204,8 @@ export const FLOW_TIERED_SELECTORS = {
       'button[aria-label*="First frame" i]',
       'button[aria-label*="Add frame" i]',
       '[aria-label*="首帧"]',
+      '[aria-label*="添加素材"]',
+      '[aria-label*="上传"]',
     ],
     semantic: [
       'input[type="file"]',
@@ -344,7 +368,7 @@ export function queryFlowAnchor<T extends Element = HTMLElement>(
     for (const sel of selectors) {
       let nodes: Element[] = [];
       try {
-        nodes = Array.from(scope.querySelectorAll(sel));
+        nodes = querySelectorAllDeep(scope, sel);
       } catch {
         continue;
       }
@@ -379,7 +403,7 @@ export function queryAllFlowAnchors<T extends Element = HTMLElement>(
   for (const sel of selectors) {
     let nodes: Element[] = [];
     try {
-      nodes = Array.from(scope.querySelectorAll(sel));
+      nodes = querySelectorAllDeep(scope, sel);
     } catch {
       continue;
     }
@@ -413,7 +437,7 @@ export function probeFlowDomHealth(doc: Document, locationHref: string): DomHeal
     const eff = resolveEffectiveSelectorChain(FLOW_PLATFORM_ID, entry.anchor, spec.chain);
     const hasPrimaryHit = [...eff.override, ...eff.primary].some((sel) => {
       try {
-        return Array.from(doc.querySelectorAll(sel)).some(
+        return querySelectorAllDeep(doc, sel).some(
           (el) => !isInsideGcbUi(el) && (spec.visibleOnly === false || isElementVisible(el)),
         );
       } catch {

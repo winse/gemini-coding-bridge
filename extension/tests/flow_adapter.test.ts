@@ -9,6 +9,7 @@ import {
   clearLearnedSelectors,
   clearSelectorOverrides,
   getLearnedSelectors,
+  querySelectorAllDeep,
   setLearnedSelectorsPersistor,
 } from '../src/adapter/common/selector-health';
 import {
@@ -489,6 +490,29 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     );
     expect(await switchFlowGenerationMode(document, 'ingredients_to_video')).toBe(false);
     expect(modeTablistClicks).not.toHaveBeenCalled();
+  });
+
+  it('finds Flow composer anchors inside open Shadow DOM and via aria-label semantics', () => {
+    const host = document.createElement('flow-creative-agent-prompt-box');
+    const shadow = host.attachShadow({ mode: 'open' });
+    const composer = document.createElement('div');
+    composer.setAttribute('contenteditable', 'true');
+    composer.setAttribute('role', 'textbox');
+    composer.setAttribute('aria-label', 'Describe the video');
+    const generate = document.createElement('button');
+    generate.type = 'button';
+    generate.setAttribute('aria-label', 'Start generation for this prompt');
+    shadow.append(composer, generate);
+    document.body.appendChild(host);
+
+    expect(querySelectorAllDeep(document, '[contenteditable="true"][role="textbox"]')).toEqual([
+      composer,
+    ]);
+    expect(queryFlowAnchor(document, 'promptInput')?.element).toBe(composer);
+    expect(queryFlowAnchor(document, 'generateButton')?.element).toBe(generate);
+    const report = probeFlowDomHealth(document, 'https://flow.google.com/project/shadow');
+    expect(report.status).toBe('healthy');
+    expect(report.failedAnchors).toEqual([]);
   });
 
   it('Phase 1.4: flow_inspect detects login state, remaining AI credits, models, Captcha, and auto-disables Flow Agent mode', () => {
@@ -3916,4 +3940,199 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(okOutcome.item.ok).toBe(true);
     expect(okOutcome.item.error).toBeUndefined();
   });
+
+  it(
+    'Stage-2 start_frame attachment activates dynamic file input via Add ingredient button/menu and falls back to composer paste or full drag-drop',
+    async () => {
+    // 1. Clicking `Add ingredient` opens a CDK menu whose `Upload image` item dynamically mounts `<input type="file">`
+    document.body.innerHTML = `
+      <main>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <button type="button" aria-label="Add ingredient">+</button>
+            <div contenteditable="true" role="textbox" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    const addBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add ingredient"]')!;
+    let uploadedName = '';
+    let menuOpened = 0;
+    addBtn.addEventListener('click', () => {
+      menuOpened += 1;
+      const overlay = document.createElement('div');
+      overlay.className = 'cdk-overlay-pane';
+      overlay.innerHTML = `<div role="menu"><button role="menuitem" type="button">Upload image</button></div>`;
+      document.body.appendChild(overlay);
+      overlay.querySelector<HTMLButtonElement>('button')!.addEventListener('click', () => {
+        const inp = document.createElement('input');
+        inp.type = 'file';
+        inp.accept = 'image/*';
+        inp.addEventListener('change', () => {
+          uploadedName = inp.files?.[0]?.name ?? '';
+          const chip = document.createElement('div');
+          chip.className = 'attachment-chip';
+          chip.textContent = uploadedName;
+          document.querySelector('flow-base-prompt-box')!.appendChild(chip);
+        });
+        document.querySelector('flow-base-prompt-box')!.appendChild(inp);
+      });
+    });
+
+    const dynEvents: FlowExtensionEvent[] = [];
+    const dynRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-vid-dynamic-input',
+        projectId: 'jing-ye-si-shot02',
+        shotId: '02',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'Moonlight frost across classical chamber floor.',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/02.webp',
+            filename: '02.webp',
+            role: 'start_frame',
+            mimeType: 'image/webp',
+          },
+        ],
+        targetRelPaths: ['jing-ye-si-shot02/03_clips/02.mp4'],
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['webp'], '02.webp', { type: 'image/webp' }),
+        onEvent: (ev) => dynEvents.push(ev),
+        pollIntervalMs: 15,
+      },
+    );
+    expect(dynRes.status).toBe('dry_run_ok');
+    expect(menuOpened).toBe(1);
+    expect(uploadedName).toBe('02.webp');
+    expect(dynEvents.some((e) => e.type === 'flow.paused_needs_human')).toBe(false);
+
+    // 2. When clicking `Add ingredient` mounts no `<input type="file">`, composer paste is attempted and verified
+    document.body.innerHTML = `
+      <main>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <button type="button" aria-label="Add ingredient">+</button>
+            <div contenteditable="true" role="textbox" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    let pastedFileCount = 0;
+    const pasteBox = document.querySelector<HTMLElement>('.ProseMirror')!;
+    pasteBox.addEventListener('paste', (ev) => {
+      const files = (ev as ClipboardEvent).clipboardData?.files;
+      if (files && files.length > 0) {
+        pastedFileCount = files.length;
+        ev.preventDefault();
+        const preview = document.createElement('img');
+        preview.src = 'blob:https://flow.google.com/preview-02';
+        document.querySelector('flow-base-prompt-box')!.appendChild(preview);
+      }
+    });
+    const pasteRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-vid-paste-fallback',
+        projectId: 'jing-ye-si-shot02',
+        shotId: '02',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'Moonlight frost across classical chamber floor.',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/02.webp',
+            filename: '02.webp',
+            role: 'start_frame',
+            mimeType: 'image/webp',
+          },
+        ],
+        targetRelPaths: ['jing-ye-si-shot02/03_clips/02.mp4'],
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['webp'], '02.webp', { type: 'image/webp' }),
+        pollIntervalMs: 15,
+      },
+    );
+    expect(pasteRes.status).toBe('dry_run_ok');
+    expect(pastedFileCount).toBe(1);
+
+    // 3. When neither dynamic input nor paste handles files, dragenter -> dragover -> drop on prompt box succeeds
+    document.body.innerHTML = `
+      <main>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <button type="button" aria-label="Add ingredient">+</button>
+            <div contenteditable="true" role="textbox" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    const dragSequence: string[] = [];
+    const promptBoxContainer = document.querySelector<HTMLElement>('flow-creative-agent-prompt-box')!;
+    promptBoxContainer.addEventListener('dragenter', () => dragSequence.push('dragenter'));
+    promptBoxContainer.addEventListener('dragover', (ev) => {
+      dragSequence.push('dragover');
+      ev.preventDefault();
+    });
+    promptBoxContainer.addEventListener('drop', (ev) => {
+      dragSequence.push('drop');
+      ev.preventDefault();
+    });
+    const dropRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-vid-drop-fallback',
+        projectId: 'jing-ye-si-shot02',
+        shotId: '02',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'Moonlight frost across classical chamber floor.',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        dryRun: true,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/02.webp',
+            filename: '02.webp',
+            role: 'start_frame',
+            mimeType: 'image/webp',
+          },
+        ],
+        targetRelPaths: ['jing-ye-si-shot02/03_clips/02.mp4'],
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['webp'], '02.webp', { type: 'image/webp' }),
+        pollIntervalMs: 15,
+      },
+    );
+    expect(dropRes.status).toBe('dry_run_ok');
+    expect(dragSequence).toEqual(['dragenter', 'dragover', 'drop']);
+    },
+    15_000,
+  );
 });

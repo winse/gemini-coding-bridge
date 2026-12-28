@@ -28,6 +28,7 @@ const MAX_BUFFERED_NET_EVENTS = 128;
 const INSPECT_HYDRATION_TIMEOUT_MS = 8_000;
 const RECOVERY_OBSERVER_TTL_MS = 60_000;
 const RECOVERY_DEBOUNCE_MS = 500;
+const ROUTE_RECHECK_INTERVAL_MS = 900;
 
 function generateRandomHexNonce(): string {
   const bytes = new Uint8Array(16);
@@ -253,6 +254,57 @@ export default defineContentScript({
       }
     };
 
+    // Flow is an SPA. The content script survives project/chat route changes, so a
+    // one-time inspect can leave the Workbench showing a broken-anchor result from the
+    // previous route. Re-check after every URL change and publish the settled snapshot
+    // (including a broken result) so the banner tracks the current Flow page.
+    let observedHref = window.location.href;
+    let routeProbeSequence = 0;
+    setInterval(() => {
+      const nextHref = window.location.href;
+      if (nextHref === observedHref) return;
+      observedHref = nextHref;
+      const sequence = ++routeProbeSequence;
+      void storageReady
+        .then(() =>
+          waitForFlowPageReady(document, () => window.location.href, {
+            autoDisableAgentMode: false,
+            timeoutMs: INSPECT_HYDRATION_TIMEOUT_MS,
+          }),
+        )
+        .then((snap) => {
+          if (sequence !== routeProbeSequence) return;
+          updateBadgeForInspect(snap);
+          if (
+            snap.authenticated &&
+            !snap.captchaDetected &&
+            snap.brokenAnchors.length === 0 &&
+            snap.degradedAnchors.length === 0
+          ) {
+            disarmRecoveryObserver();
+          } else {
+            armRecoveryObserver();
+          }
+          forwardEvent({
+            type: 'flow.inspect_result',
+            requestId: '',
+            authenticated: snap.authenticated,
+            activeRoute: snap.activeRoute,
+            agentModeDisabled: snap.agentModeDisabled,
+            captchaDetected: snap.captchaDetected,
+            ...(snap.captchaDetail ? { captchaDetail: snap.captchaDetail } : {}),
+            ...(snap.creditsRemaining !== undefined
+              ? { creditsRemaining: snap.creditsRemaining }
+              : {}),
+            availableModels: snap.availableModels,
+            degradedAnchors: snap.degradedAnchors,
+            brokenAnchors: snap.brokenAnchors,
+            sanitizedSummary: snap.sanitizedSummary,
+          });
+        })
+        .catch(() => undefined);
+    }, ROUTE_RECHECK_INTERVAL_MS);
+
     // Passive healthy-only boot sync: if the user manually refreshes a Flow tab after a broken/stale
     // banner, clear the Workbench banner automatically once Angular finishes hydrating (never pops new errors).
     const passiveBootTimer = setTimeout(() => {
@@ -266,6 +318,16 @@ export default defineContentScript({
         )
         .then((snap) => {
           if (hasReceivedExplicitInspect) return;
+          if (
+            !snap.authenticated ||
+            snap.captchaDetected ||
+            snap.brokenAnchors.length > 0 ||
+            snap.degradedAnchors.length > 0
+          ) {
+            // Keep watching so a stale banner is cleared once Angular finishes mounting.
+            armRecoveryObserver();
+            return;
+          }
           if (
             snap.authenticated &&
             !snap.captchaDetected &&

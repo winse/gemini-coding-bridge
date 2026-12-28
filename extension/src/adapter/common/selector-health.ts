@@ -343,13 +343,72 @@ export function createLiveSelectorTable<K extends string>(
   return obj;
 }
 
+/**
+ * Queries an ordinary document and any open Shadow DOM roots below it.
+ *
+ * Flow has progressively moved parts of its Angular composer into custom elements. A
+ * light-DOM-only query can therefore report a required anchor as broken while the
+ * controls are visible and interactive in an open shadow root. Keep this helper
+ * deliberately limited to open roots. Closed roots cannot be inspected by a content
+ * script and should remain diagnosable as unavailable.
+ */
+export function querySelectorAllDeep(root: ParentNode, selector: string): Element[] {
+  const out: Element[] = [];
+  const seen = new Set<Element>();
+  const roots: ParentNode[] = [root];
+  const visitedRoots = new Set<ParentNode>();
+
+  while (roots.length > 0) {
+    const current = roots.pop()!;
+    if (visitedRoots.has(current)) continue;
+    visitedRoots.add(current);
+
+    let matches: Element[] = [];
+    try {
+      matches = Array.from(current.querySelectorAll(selector));
+    } catch {
+      // A malformed local override must never abort the remaining selector tiers.
+      matches = [];
+    }
+    for (const el of matches) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        out.push(el);
+      }
+    }
+
+    // The vast majority of Flow anchors remain in the light DOM. Avoid walking every
+    // host element on every selector when the current root already produced a match.
+    // If there is no light-DOM hit, inspect open roots where a custom element may own
+    // the composer. This keeps the deep fallback resilient without adding a noticeable
+    // cost to the normal path.
+    if (matches.length > 0) continue;
+
+    let hosts: Element[] = [];
+    try {
+      hosts = Array.from(current.querySelectorAll('*'));
+    } catch {
+      hosts = [];
+    }
+    for (const host of hosts) {
+      const shadow = (host as HTMLElement).shadowRoot;
+      if (shadow && !visitedRoots.has(shadow)) roots.push(shadow);
+    }
+    if (current instanceof Element) {
+      const ownShadow = (current as HTMLElement).shadowRoot;
+      if (ownShadow && !visitedRoots.has(ownShadow)) roots.push(ownShadow);
+    }
+  }
+  return out;
+}
+
 function safeQueryMatches(
   doc: Document,
   selector: string,
   visibleOnly: boolean,
 ): Element[] {
   try {
-    const all = Array.from(doc.querySelectorAll(selector));
+    const all = querySelectorAllDeep(doc, selector);
     return all.filter((el) => {
       if (isInsideGcbUi(el)) return false;
       return visibleOnly ? isElementVisible(el) : true;

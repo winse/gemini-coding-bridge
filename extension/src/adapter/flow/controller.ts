@@ -6,7 +6,7 @@ import {
   populateComposer,
   readComposerInputText,
 } from '../common/payload';
-import { resolveEffectiveSelectorChain } from '../common/selector-health';
+import { querySelectorAllDeep, resolveEffectiveSelectorChain } from '../common/selector-health';
 import {
   acquireHostComposerSendLock,
   runAllowingProgrammaticComposerWrite,
@@ -708,17 +708,201 @@ export function isAcceptableMediaUrlForStage(
   return !/\.(?:mp4|webm|mov)(?:$|[?#])/i.test(rawUrl.trim());
 }
 
-function countFlowComposerAttachmentIndicators(doc: Document): number {
-  const nodes = doc.querySelectorAll(
-    'flow-creative-agent-prompt-box img[src^="blob:"], flow-creative-agent-prompt-box img[src^="data:image/"], flow-prompt-box img[src^="blob:"], flow-prompt-box img[src^="data:image/"], [data-flow-attachment], [data-testid*="attachment" i], [data-testid*="frame-preview" i], [data-testid*="start-frame" i], flow-media-chip, .attachment-chip, .frame-chip, button[aria-label*="Remove frame" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove media" i]',
+const FLOW_UPLOAD_MENU_ITEM_RE =
+  /\b(?:upload(?:\s+(?:image|photo|file|frame|media))?|from\s+(?:computer|device|local)|choose\s+file|add\s+(?:image|frame|start\s+frame|first\s+frame|photo))\b|上传|本地|选择文件|首帧/i;
+const FLOW_UPLOAD_MENU_EXCLUDE_RE =
+  /\b(?:remove|delete|clear|cancel|close|library|gallery|generated|stock)\b|移除|删除|清除|取消|关闭/i;
+
+function findFlowImageFileInputs(doc: Document): HTMLInputElement[] {
+  const isAcceptable = (input: HTMLInputElement): boolean =>
+    !isInsideGcbUi(input) &&
+    !input.disabled &&
+    (!input.accept || /image|\*|\.png|\.jpe?g|\.webp/i.test(input.accept));
+
+  const promptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+  const composerScope =
+    promptEl?.closest<HTMLElement>('flow-creative-agent-prompt-box, flow-base-prompt-box, flow-prompt-box') ??
+    resolveFlowComposerScope(doc, promptEl);
+  const scoped = composerScope
+    ? querySelectorAllDeep(composerScope, 'input[type="file"]').filter(
+        (el): el is HTMLInputElement => el instanceof HTMLInputElement && isAcceptable(el),
+      )
+    : [];
+  const all = querySelectorAllDeep(doc, 'input[type="file"]').filter(
+    (el): el is HTMLInputElement => el instanceof HTMLInputElement && isAcceptable(el),
   );
-  let count = 0;
-  for (const el of Array.from(nodes)) {
-    if (!isInsideGcbUi(el) && isElementVisible(el)) {
-      count += 1;
+  const seen = new Set<HTMLInputElement>(scoped);
+  for (const inp of all) {
+    if (!seen.has(inp)) {
+      scoped.push(inp);
+      seen.add(inp);
     }
   }
-  return count;
+  return scoped;
+}
+
+function hasMountedFlowFileInputWithFiles(doc: Document, minFiles: number): boolean {
+  return querySelectorAllDeep(doc, 'input[type="file"]').some(
+    (el) => el instanceof HTMLInputElement && !isInsideGcbUi(el) && (el.files?.length ?? 0) >= minFiles,
+  );
+}
+
+function countFlowComposerAttachmentIndicators(doc: Document): number {
+  const seen = new Set<Element>();
+  const nodes = doc.querySelectorAll(
+    [
+      'flow-creative-agent-prompt-box img[src^="blob:"]',
+      'flow-creative-agent-prompt-box img[src^="data:image/"]',
+      'flow-creative-agent-prompt-box img[src^="https://"]',
+      'flow-base-prompt-box img[src^="blob:"]',
+      'flow-base-prompt-box img[src^="data:image/"]',
+      'flow-base-prompt-box img[src^="https://"]',
+      'flow-prompt-box img[src^="blob:"]',
+      'flow-prompt-box img[src^="data:image/"]',
+      'flow-prompt-box img[src^="https://"]',
+      '[data-flow-attachment]',
+      '[data-testid*="attachment" i]',
+      '[data-testid*="frame-preview" i]',
+      '[data-testid*="start-frame" i]',
+      'flow-media-chip',
+      'flow-ingredient-chip',
+      'flow-frame-chip',
+      '.attachment-chip',
+      '.frame-chip',
+      '.ingredient-chip',
+      'button[aria-label*="Remove frame" i]',
+      'button[aria-label*="Remove ingredient" i]',
+      'button[aria-label*="Remove attachment" i]',
+      'button[aria-label*="Remove media" i]',
+      'button[aria-label*="移除首帧"]',
+      'button[aria-label*="移除参考"]',
+    ].join(', '),
+  );
+  for (const el of Array.from(nodes)) {
+    if (!isInsideGcbUi(el) && isElementVisible(el)) {
+      seen.add(el);
+    }
+  }
+  const promptEl = queryFlowAnchor(doc, 'promptInput')?.element ?? null;
+  const composerScope = resolveFlowComposerScope(doc, promptEl);
+  if (composerScope) {
+    const scopedNodes = composerScope.querySelectorAll(
+      'img[src^="blob:"], img[src^="data:image/"], img[src^="https://"], button[aria-label*="Remove" i], button[aria-label*="Clear frame" i]',
+    );
+    for (const el of Array.from(scopedNodes)) {
+      if (isInsideGcbUi(el) || !isElementVisible(el)) continue;
+      if (el.closest('flow-direct-command-chip')) continue;
+      seen.add(el);
+    }
+  }
+  return seen.size;
+}
+
+async function assignFilesToFlowFileInput(
+  doc: Document,
+  input: HTMLInputElement,
+  files: File[],
+  baselineAttachments: number,
+  originLabel: string,
+): Promise<{ method: 'file-input'; verified: boolean; detail: string }> {
+  const dt = buildDataTransfer(files);
+  let assigned = false;
+  if (typeof DataTransfer === 'function' && dt instanceof DataTransfer) {
+    try {
+      input.files = dt.files;
+      assigned = input.files?.length === files.length;
+    } catch {
+      assigned = false;
+    }
+  }
+  if (!assigned) {
+    Object.defineProperty(input, 'files', {
+      value: dt.files,
+      configurable: true,
+    });
+  }
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  const sawBusy = isFlowUploadBusy(doc);
+  await sleep(40);
+  await waitForFlowUploadSettle(doc);
+  const attachmentsAfter = countFlowComposerAttachmentIndicators(doc);
+  const fileCount = input.files?.length ?? 0;
+  const verified = fileCount >= files.length || sawBusy || attachmentsAfter > baselineAttachments;
+  return {
+    method: 'file-input',
+    verified,
+    detail: `${originLabel} assigned ${fileCount}/${files.length} file(s) (attachments=${baselineAttachments}->${attachmentsAfter})`,
+  };
+}
+
+async function waitForDynamicFlowFileInput(
+  doc: Document,
+  timeoutMs: number,
+): Promise<HTMLInputElement | null> {
+  const immediate = findFlowImageFileInputs(doc)[0];
+  if (immediate) return immediate;
+  const deadline = Date.now() + Math.max(40, timeoutMs);
+  while (Date.now() < deadline) {
+    await sleep(30);
+    const hit = findFlowImageFileInputs(doc)[0];
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findFlowUploadMenuOption(doc: Document): HTMLElement | null {
+  const items = Array.from(
+    doc.querySelectorAll<HTMLElement>(
+      '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, [role="menu"] [role="menuitem"], [role="menu"] button, flow-menu-item button',
+    ),
+  ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
+  for (const el of items) {
+    if (el instanceof HTMLButtonElement && el.disabled) continue;
+    const label = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`.replace(/\s+/g, ' ').trim();
+    if (!label || FLOW_UPLOAD_MENU_EXCLUDE_RE.test(label)) continue;
+    if (FLOW_UPLOAD_MENU_ITEM_RE.test(label)) {
+      return el;
+    }
+  }
+  return null;
+}
+
+function dismissOpenFlowUploadMenu(doc: Document, triggerEl?: HTMLElement | null): void {
+  const hasOpenMenu = Array.from(
+    doc.querySelectorAll('.cdk-overlay-pane [role="menu"], [role="menu"]'),
+  ).some((el) => !isInsideGcbUi(el) && isElementVisible(el));
+  if (!hasOpenMenu) return;
+  doc.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }),
+  );
+  if (triggerEl && triggerEl.getAttribute('aria-expanded') === 'true') {
+    triggerEl.click();
+  }
+}
+
+function createFlowDragEvent(
+  type: 'dragenter' | 'dragover' | 'drop',
+  dt: DataTransfer | { files: File[]; items: Array<{ kind: string; type: string; getAsFile: () => File }> },
+): Event {
+  let evt: Event;
+  if (typeof DragEvent === 'function') {
+    try {
+      evt = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt as DataTransfer });
+    } catch {
+      evt = new Event(type, { bubbles: true, cancelable: true });
+    }
+  } else {
+    evt = new Event(type, { bubbles: true, cancelable: true });
+  }
+  if (!('dataTransfer' in evt) || !(evt as DragEvent).dataTransfer?.files?.length) {
+    try {
+      Object.defineProperty(evt, 'dataTransfer', { value: dt, configurable: true });
+    } catch {
+      // ignore
+    }
+  }
+  return evt;
 }
 
 async function attachFilesToFlowUploadSlotWithVerification(
@@ -730,79 +914,147 @@ async function attachFilesToFlowUploadSlotWithVerification(
   }
 
   const baselineAttachments = countFlowComposerAttachmentIndicators(doc);
-  const fileInputs = Array.from(doc.querySelectorAll<HTMLInputElement>('input[type="file"]')).filter(
-    (input) => !isInsideGcbUi(input) && !input.disabled && (!input.accept || /image|\*/i.test(input.accept)),
-  );
+  const existingInput = findFlowImageFileInputs(doc)[0];
+  if (existingInput) {
+    return assignFilesToFlowFileInput(doc, existingInput, files, baselineAttachments, 'input[type=file]');
+  }
 
-  if (fileInputs[0]) {
-    const input = fileInputs[0];
-    const dt = buildDataTransfer(files);
-    let assigned = false;
-    if (typeof DataTransfer === 'function' && dt instanceof DataTransfer) {
-      try {
-        input.files = dt.files;
-        assigned = input.files?.length === files.length;
-      } catch {
-        assigned = false;
+  // 1. Trigger Flow's dynamic file input via `frameUploadSlot` (e.g. `Add ingredient` / `Start frame` button
+  //    and optional upload submenu item) before falling back to paste/drop.
+  const slotHit =
+    queryFlowAnchor(doc, 'frameUploadSlot', { visibleOnly: true }) ??
+    queryFlowAnchor(doc, 'frameUploadSlot', { visibleOnly: false });
+  const slotEl = slotHit?.element ?? null;
+  let triggeredUploadSlot = false;
+  if (
+    slotEl &&
+    slotEl.tagName !== 'INPUT' &&
+    !(slotEl instanceof HTMLButtonElement && slotEl.disabled) &&
+    slotEl.getAttribute('aria-disabled') !== 'true'
+  ) {
+    triggeredUploadSlot = true;
+    slotEl.click();
+    let dynamicInput = await waitForDynamicFlowFileInput(doc, 260);
+    if (!dynamicInput) {
+      const uploadOption = findFlowUploadMenuOption(doc);
+      if (uploadOption) {
+        uploadOption.click();
+        dynamicInput = await waitForDynamicFlowFileInput(doc, 260);
       }
     }
-    if (!assigned) {
-      Object.defineProperty(input, 'files', {
-        value: dt.files,
-        configurable: true,
-      });
+    if (dynamicInput) {
+      const res = await assignFilesToFlowFileInput(
+        doc,
+        dynamicInput,
+        files,
+        baselineAttachments,
+        'dynamic input[type=file]',
+      );
+      dismissOpenFlowUploadMenu(doc, slotEl);
+      return res;
     }
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.dispatchEvent(new Event('change', { bubbles: true }));
+    dismissOpenFlowUploadMenu(doc, slotEl);
+  }
+
+  // 2. Try pasting image files directly into Flow's prompt composer (supported by ProseMirror/Angular prompt boxes)
+  const promptHit = queryFlowAnchor(doc, 'promptInput');
+  const promptEl = promptHit?.element ?? null;
+  if (promptEl) {
+    const pasteDt = buildDataTransfer(files);
+    let pasteEvt: Event;
+    if (typeof ClipboardEvent === 'function') {
+      try {
+        pasteEvt = new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: pasteDt as DataTransfer,
+        });
+      } catch {
+        pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
+      }
+    } else {
+      pasteEvt = new Event('paste', { bubbles: true, cancelable: true });
+    }
+    if (!('clipboardData' in pasteEvt) || !(pasteEvt as ClipboardEvent).clipboardData?.files?.length) {
+      try {
+        Object.defineProperty(pasteEvt, 'clipboardData', { value: pasteDt, configurable: true });
+      } catch {
+        // ignore
+      }
+    }
+    runWithTemporaryHostFocus(doc, () =>
+      runAllowingProgrammaticComposerWrite(doc, () => {
+        promptEl.focus();
+        promptEl.dispatchEvent(pasteEvt);
+      }),
+    );
+    const sawBusyAfterPaste = isFlowUploadBusy(doc);
     await sleep(40);
     await waitForFlowUploadSettle(doc);
-    return {
-      method: 'file-input',
-      verified: (input.files?.length ?? 0) >= files.length,
-      detail: `input[type=file] assigned ${input.files?.length ?? 0}/${files.length} file(s)`,
-    };
-  }
-
-  const slotHit = queryFlowAnchor(doc, 'frameUploadSlot', { visibleOnly: false });
-  const dropTarget = slotHit?.element ?? queryFlowAnchor(doc, 'promptInput')?.element ?? doc.body;
-  const dt = buildDataTransfer(files);
-
-  let dropEvt: Event;
-  if (typeof DragEvent === 'function') {
-    try {
-      dropEvt = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt as DataTransfer });
-    } catch {
-      dropEvt = new Event('drop', { bubbles: true, cancelable: true });
-    }
-  } else {
-    dropEvt = new Event('drop', { bubbles: true, cancelable: true });
-  }
-  if (!('dataTransfer' in dropEvt) || !(dropEvt as DragEvent).dataTransfer?.files?.length) {
-    try {
-      Object.defineProperty(dropEvt, 'dataTransfer', { value: dt, configurable: true });
-    } catch {
-      // ignore
+    const attachmentsAfterPaste = countFlowComposerAttachmentIndicators(doc);
+    const mountedAfterPaste = hasMountedFlowFileInputWithFiles(doc, files.length);
+    if (
+      pasteEvt.defaultPrevented ||
+      sawBusyAfterPaste ||
+      attachmentsAfterPaste > baselineAttachments ||
+      mountedAfterPaste
+    ) {
+      return {
+        method: 'paste',
+        verified: true,
+        detail: `paste acknowledged (defaultPrevented=${pasteEvt.defaultPrevented}, attachments=${baselineAttachments}->${attachmentsAfterPaste})`,
+      };
     }
   }
-  dropTarget.dispatchEvent(dropEvt);
-  const sawBusyRightAfterDrop = isFlowUploadBusy(doc);
-  await sleep(40);
-  await waitForFlowUploadSettle(doc);
-  const attachmentsAfter = countFlowComposerAttachmentIndicators(doc);
-  const mountedFileInput = Array.from(
-    doc.querySelectorAll<HTMLInputElement>('input[type="file"]'),
-  ).some((inp) => !isInsideGcbUi(inp) && (inp.files?.length ?? 0) >= files.length);
-  const verified =
-    dropEvt.defaultPrevented ||
-    sawBusyRightAfterDrop ||
-    attachmentsAfter > baselineAttachments ||
-    mountedFileInput;
+
+  // 3. Try full drag-and-drop sequence (`dragenter` -> `dragover` -> `drop`) across composer container,
+  //    upload slot, and prompt input so Angular/CDK dropzones activate cleanly.
+  const composerContainer =
+    promptEl?.closest<HTMLElement>('flow-creative-agent-prompt-box, flow-base-prompt-box, flow-prompt-box') ??
+    resolveFlowComposerScope(doc, promptEl);
+  const dropCandidates: HTMLElement[] = [];
+  for (const el of [composerContainer, slotEl, promptEl]) {
+    if (el && !dropCandidates.includes(el)) {
+      dropCandidates.push(el);
+    }
+  }
+  if (dropCandidates.length === 0) {
+    dropCandidates.push(doc.body);
+  }
+
+  let lastTargetTag = dropCandidates[0]!.tagName.toLowerCase();
+  let lastAttachmentsAfter = baselineAttachments;
+  for (const dropTarget of dropCandidates) {
+    lastTargetTag = dropTarget.tagName.toLowerCase();
+    const dt = buildDataTransfer(files);
+    dropTarget.dispatchEvent(createFlowDragEvent('dragenter', dt));
+    dropTarget.dispatchEvent(createFlowDragEvent('dragover', dt));
+    const dropEvt = createFlowDragEvent('drop', dt);
+    dropTarget.dispatchEvent(dropEvt);
+    const sawBusyRightAfterDrop = isFlowUploadBusy(doc);
+    await sleep(40);
+    await waitForFlowUploadSettle(doc);
+    const attachmentsAfter = countFlowComposerAttachmentIndicators(doc);
+    lastAttachmentsAfter = attachmentsAfter;
+    const mountedFileInput = hasMountedFlowFileInputWithFiles(doc, files.length);
+    const verified =
+      dropEvt.defaultPrevented ||
+      sawBusyRightAfterDrop ||
+      attachmentsAfter > baselineAttachments ||
+      mountedFileInput;
+    if (verified) {
+      return {
+        method: 'drop',
+        verified: true,
+        detail: `drop acknowledged on <${lastTargetTag}> (defaultPrevented=${dropEvt.defaultPrevented}, attachments=${baselineAttachments}->${attachmentsAfter})`,
+      };
+    }
+  }
+
   return {
     method: 'drop',
-    verified,
-    detail: verified
-      ? `drop acknowledged (defaultPrevented=${dropEvt.defaultPrevented}, attachments=${baselineAttachments}->${attachmentsAfter})`
-      : `no input[type=file] found and synthetic drop on <${dropTarget.tagName.toLowerCase()}> was unacknowledged (defaultPrevented=false, attachments=${baselineAttachments}->${attachmentsAfter})`,
+    verified: false,
+    detail: `no input[type=file] found (slotClicked=${triggeredUploadSlot}) and synthetic paste/drop on <${lastTargetTag}> was unacknowledged (defaultPrevented=false, attachments=${baselineAttachments}->${lastAttachmentsAfter})`,
   };
 }
 
@@ -1094,7 +1346,9 @@ function findFlowGenerateButtonCandidate(
     for (const sel of prioritySelectors) {
       let nodes: HTMLButtonElement[] = [];
       try {
-        nodes = Array.from(scope.querySelectorAll<HTMLButtonElement>(sel));
+        nodes = querySelectorAllDeep(scope, sel).filter(
+          (node): node is HTMLButtonElement => node instanceof HTMLButtonElement,
+        );
       } catch {
         continue;
       }

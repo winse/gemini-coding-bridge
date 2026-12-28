@@ -901,3 +901,198 @@ async fn video_upload_ticket_rejects_jpeg_cover_poster_with_415_and_preserves_ti
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn pre_submit_start_frame_attach_failure_releases_reservation_and_legacy_ledger_reclaims_safely() {
+    let tmp = tempdir().unwrap();
+    let data_dir = tmp.path().join("gcb_data");
+    let studio_root = tmp.path().join("FlowStudio");
+    fs::create_dir_all(&studio_root).unwrap();
+    let _ = run_authorize_dir(&data_dir, &studio_root, true).unwrap();
+
+    let manifest: FlowManifest = serde_json::from_value(four_shot_manifest_json()).unwrap();
+    let (proj_dir, _) =
+        init_flow_project_on_disk(&studio_root, Some("jing_ye_si_reclaim"), &manifest, true)
+            .unwrap();
+    fs::write(proj_dir.join("01_candidates/02_v1.png"), b"CAND").unwrap();
+    fs::write(proj_dir.join("01_candidates/02_v2.png"), b"CAND").unwrap();
+    fs::write(proj_dir.join("02_approved/02.webp"), b"APPROVED_WEBP").unwrap();
+
+    let asset_server = FlowAssetServer::default();
+    let mut pacing = FlowPacingConfig::default();
+    pacing.shot_jitter_min_ms = 0;
+    pacing.shot_jitter_max_ms = 0;
+    pacing.video_render_timeout_ms = 500;
+    pacing.inspect_timeout_ms = 500;
+    let orchestrator = FlowOrchestrator::with_pacing(asset_server.clone(), pacing);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    orchestrator.attach_outbound_sender(tx);
+
+    let attempt_no = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempt_bg = std::sync::Arc::clone(&attempt_no);
+    let orch_bg = orchestrator.clone();
+    let studio_bg = studio_root.clone();
+    let ext_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            let OutboundNativeFrame::Command(cmd) = frame else {
+                continue;
+            };
+            let req_id = cmd.params["requestId"].as_str().unwrap_or("").to_string();
+            match cmd.method.as_str() {
+                "flow.inspect" => {
+                    let _ = orch_bg.handle_extension_event(&json!({
+                        "type": "flow.inspect_result",
+                        "requestId": req_id,
+                        "authenticated": true,
+                        "activeRoute": "/project/p2",
+                        "agentModeDisabled": true,
+                        "creditsRemaining": 100,
+                        "availableModels": ["veo-3.1-fast"],
+                        "degradedAnchors": [],
+                        "brokenAnchors": []
+                    }));
+                }
+                "flow.exec_shot" => {
+                    let n = attempt_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        // Pre-submission failure: NO flow.shot_submitted emitted
+                        let _ = orch_bg.handle_extension_event(&json!({
+                            "type": "flow.paused_needs_human",
+                            "requestId": req_id,
+                            "reason": "START_FRAME_ATTACH_FAILED",
+                            "detail": "Approved start frame (02.webp) could not be verified as attached"
+                        }));
+                    } else {
+                        let _ = orch_bg.handle_extension_event(&json!({
+                            "type": "flow.shot_submitted",
+                            "requestId": req_id,
+                            "shotId": "02",
+                            "rpcBatchId": "rpc_vid_02_ok"
+                        }));
+                        let rel = cmd.params["targetRelPaths"][0].as_str().unwrap();
+                        let abs = studio_bg.join(rel);
+                        fs::create_dir_all(abs.parent().unwrap()).unwrap();
+                        fs::write(&abs, b"\x00\x00\x00\x18ftypmp42VIDEO02_OK").unwrap();
+                        let _ = orch_bg.handle_extension_event(&json!({
+                            "type": "flow.asset_saved",
+                            "requestId": req_id,
+                            "shotId": "02",
+                            "variantIndex": 1,
+                            "savedRelPath": rel
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // 1. First run fails with START_FRAME_ATTACH_FAILED before submission -> reservation is cleanly released
+    let res1 = orchestrator
+        .run_batch(FlowBatchRunRequest {
+            project_dir: proj_dir.clone(),
+            stage: "videos".to_string(),
+            shot_ids: Some(vec!["02".to_string()]),
+            dry_run: false,
+            force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {
+                image_requests: 1,
+                candidates_per_shot: 2,
+                video_requests: 1,
+            }),
+            auto_advance_videos: Some(false),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res1["ok"], false);
+    assert_eq!(res1["pausedNeedsHuman"], true);
+    assert_eq!(res1["reason"], "START_FRAME_ATTACH_FAILED");
+    assert_eq!(res1["preserveSubmittedStatus"], false);
+    assert_eq!(res1["budgetUsage"]["videoRequests"], 0);
+
+    let ledger_after_pause = load_or_init_jobs_ledger(&proj_dir, &manifest).unwrap();
+    let shot2 = ledger_after_pause.shots.iter().find(|s| s.shot_id == "02").unwrap();
+    assert_eq!(shot2.video_status, ShotStageStatus::Pending);
+    assert_eq!(shot2.video_attempts, 0);
+    assert!(shot2.attempts.is_empty());
+
+    // 2. Retrying with tight budget (videoRequests=1, force=false) succeeds without BUDGET_EXCEEDED or UNCONFIRMED_SUBMITTED_SHOTS
+    let res2 = orchestrator
+        .run_batch(FlowBatchRunRequest {
+            project_dir: proj_dir.clone(),
+            stage: "videos".to_string(),
+            shot_ids: Some(vec!["02".to_string()]),
+            dry_run: false,
+            force: false,
+            budget: Some(gcb_host::flow::revisions::FlowBudget {
+                image_requests: 1,
+                candidates_per_shot: 2,
+                video_requests: 1,
+            }),
+            auto_advance_videos: Some(false),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2["ok"], true);
+    assert_eq!(res2["submittedShots"], json!(["02"]));
+    assert_eq!(res2["budgetUsage"]["videoRequests"], 1);
+
+    // 3. Legacy ledger saved by an older host (paused on START_FRAME_ATTACH_FAILED with videoStatus=submitted & no rpcBatchId)
+    //    is safely reclaimed on read, while a submitted shot with lastRpcBatchId is NEVER reclaimed.
+    let (legacy_dir, mut legacy_ledger) =
+        init_flow_project_on_disk(&studio_root, Some("jing_ye_si_legacy"), &manifest, true)
+            .unwrap();
+    fs::write(legacy_dir.join("02_approved/02.webp"), b"APPROVED_WEBP").unwrap();
+    fs::write(legacy_dir.join("02_approved/03.webp"), b"APPROVED_WEBP").unwrap();
+    legacy_ledger.queue_state = FlowQueueState::PausedNeedsHuman;
+    legacy_ledger.active_stage = Some("videos".to_string());
+    legacy_ledger.pause_reason = Some("START_FRAME_ATTACH_FAILED".to_string());
+    legacy_ledger.pause_detail = Some("Approved start frame could not be verified".to_string());
+    if let Some(s2) = legacy_ledger.shots.iter_mut().find(|s| s.shot_id == "02") {
+        s2.approved_frame_rel_path = Some("02_approved/02.webp".to_string());
+        s2.video_status = ShotStageStatus::Submitted;
+        s2.video_attempts = 1;
+        s2.last_rpc_batch_id = None;
+        s2.last_error = Some("[START_FRAME_ATTACH_FAILED] Approved start frame could not be verified".to_string());
+        s2.attempts.push(gcb_host::flow::manifest::FlowShotAttempt {
+            request_id: "legacy-req-02".to_string(),
+            batch_id: "legacy-batch".to_string(),
+            stage: "videos".to_string(),
+            model: "veo-3.1-fast".to_string(),
+            output_count: 1,
+            reserved_at_ms: 1,
+        });
+    }
+    if let Some(s3) = legacy_ledger.shots.iter_mut().find(|s| s.shot_id == "03") {
+        s3.approved_frame_rel_path = Some("02_approved/03.webp".to_string());
+        s3.video_status = ShotStageStatus::Submitted;
+        s3.video_attempts = 1;
+        s3.last_rpc_batch_id = Some("rpc_already_billed".to_string());
+        s3.last_error = Some("[START_FRAME_ATTACH_FAILED] should not reclaim when rpc exists".to_string());
+        s3.attempts.push(gcb_host::flow::manifest::FlowShotAttempt {
+            request_id: "legacy-req-03".to_string(),
+            batch_id: "legacy-batch".to_string(),
+            stage: "videos".to_string(),
+            model: "veo-3.1-fast".to_string(),
+            output_count: 1,
+            reserved_at_ms: 1,
+        });
+    }
+    gcb_host::flow::manifest::write_json_atomic(&legacy_dir.join("jobs.json"), &legacy_ledger)
+        .unwrap();
+
+    let reclaimed = load_or_init_jobs_ledger(&legacy_dir, &manifest).unwrap();
+    let rs2 = reclaimed.shots.iter().find(|s| s.shot_id == "02").unwrap();
+    assert_eq!(rs2.video_status, ShotStageStatus::Pending);
+    assert_eq!(rs2.video_attempts, 0);
+    assert!(rs2.attempts.is_empty());
+    let rs3 = reclaimed.shots.iter().find(|s| s.shot_id == "03").unwrap();
+    assert_eq!(rs3.video_status, ShotStageStatus::Submitted);
+    assert_eq!(rs3.video_attempts, 1);
+    assert_eq!(rs3.attempts.len(), 1);
+
+    orchestrator.detach_outbound_sender();
+    asset_server.shutdown();
+    ext_task.abort();
+}
