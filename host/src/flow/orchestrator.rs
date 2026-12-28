@@ -386,7 +386,12 @@ impl FlowOrchestrator {
 
                 let mut guard = self.inner.lock().unwrap();
                 if let Some(tracker) = guard.shot_trackers.get_mut(req_id) {
-                    if tracker.dry_run || !tracker.expected_paths.contains(&saved_rel) {
+                    let expected_rel = tracker
+                        .expected_paths
+                        .iter()
+                        .find(|expected| flow_saved_path_matches(expected, &saved_rel))
+                        .cloned();
+                    if tracker.dry_run || expected_rel.is_none() {
                         return Ok(json!({"ok":true,"ignored":true}));
                     }
                     if !tracker.saved_rel_paths.contains(&saved_rel) {
@@ -1891,6 +1896,41 @@ fn normalize_candidate_rel_path(saved_rel: &str) -> String {
     norm
 }
 
+fn flow_saved_path_matches(expected: &str, saved: &str) -> bool {
+    let expected = expected.trim().replace('\\', "/");
+    let saved = saved.trim().replace('\\', "/");
+    if expected == saved {
+        return true;
+    }
+
+    let expected_path = Path::new(&expected);
+    let saved_path = Path::new(&saved);
+    let Some(expected_parent) = expected_path.parent() else {
+        return false;
+    };
+    let Some(saved_parent) = saved_path.parent() else {
+        return false;
+    };
+    if expected_parent != saved_parent
+        || expected_path.file_stem() != saved_path.file_stem()
+        || flow_media_extension_kind(expected_path.extension())
+            != flow_media_extension_kind(saved_path.extension())
+        || flow_media_extension_kind(expected_path.extension()).is_none()
+    {
+        return false;
+    }
+    true
+}
+
+fn flow_media_extension_kind(ext: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    ext.and_then(|value| value.to_str())
+        .and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "png" | "jpg" | "jpeg" | "webp" => Some("image"),
+            "mp4" | "webm" => Some("video"),
+            _ => None,
+        })
+}
+
 /// Resolves a character reference image path while strictly enforcing the FlowStudio directory boundary
 /// (rejecting absolute paths, `../../` escapes, symlinks pointing outside FlowStudio, sensitive files,
 /// and non-image extensions).
@@ -2022,5 +2062,86 @@ fn count_completed_shots(ledger: &FlowJobsLedger, stage: Option<&str>) -> usize 
             .iter()
             .filter(|s| s.image_status == ShotStageStatus::Succeeded)
             .count(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{flow_saved_path_matches, ActiveShotTracker, FlowAssetServer, FlowOrchestrator};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[test]
+    fn accepts_actual_flow_image_extension_change_for_same_variant() {
+        assert!(flow_saved_path_matches(
+            "jing-ye-si-shot02/01_candidates/02_v1.png",
+            "jing-ye-si-shot02/01_candidates/02_v1.webp",
+        ));
+        assert!(flow_saved_path_matches(
+            "jing-ye-si-shot02\\01_candidates\\02_v1.png",
+            "jing-ye-si-shot02/01_candidates/02_v1.JPG",
+        ));
+        assert!(flow_saved_path_matches(
+            "jing-ye-si-shot02/03_clips/02.mp4",
+            "jing-ye-si-shot02/03_clips/02.webm",
+        ));
+    }
+
+    #[test]
+    fn does_not_match_a_different_variant_or_stage() {
+        assert!(!flow_saved_path_matches(
+            "jing-ye-si-shot02/01_candidates/02_v1.png",
+            "jing-ye-si-shot02/01_candidates/02_v2.webp",
+        ));
+        assert!(!flow_saved_path_matches(
+            "jing-ye-si-shot02/01_candidates/02_v1.png",
+            "jing-ye-si-shot02/03_clips/02_v1.mp4",
+        ));
+        assert!(!flow_saved_path_matches(
+            "jing-ye-si-shot02/01_candidates/02_v1.png",
+            "other-project/01_candidates/02_v1.webp",
+        ));
+    }
+
+    #[test]
+    fn asset_saved_event_completes_tracker_with_actual_webp_path() {
+        let orchestrator = FlowOrchestrator::new(FlowAssetServer::new(Duration::from_secs(30)));
+        let request_id = "flow-shot-02-test";
+        orchestrator.inner.lock().unwrap().shot_trackers.insert(
+            request_id.to_string(),
+            ActiveShotTracker {
+                expected_paths: vec!["jing-ye-si-shot02/01_candidates/02_v1.png".to_string()],
+                dry_run: false,
+                submitted: true,
+                rpc_batch_id: None,
+                reused_assets: Vec::new(),
+                uploaded_assets: Vec::new(),
+                saved_rel_paths: Vec::new(),
+                in_project_asset_ids: Vec::new(),
+                candidate_asset_ids: std::collections::HashMap::new(),
+                paused: None,
+                notify: Arc::new(Notify::new()),
+            },
+        );
+
+        let response = orchestrator
+            .handle_extension_event(&json!({
+                "type": "flow.asset_saved",
+                "requestId": request_id,
+                "shotId": "02",
+                "variantIndex": 1,
+                "savedRelPath": "jing-ye-si-shot02/01_candidates/02_v1.webp"
+            }))
+            .unwrap();
+
+        assert_eq!(response["receivedType"], "flow.asset_saved");
+        let guard = orchestrator.inner.lock().unwrap();
+        let tracker = guard.shot_trackers.get(request_id).unwrap();
+        assert_eq!(
+            tracker.saved_rel_paths,
+            vec!["jing-ye-si-shot02/01_candidates/02_v1.webp"]
+        );
     }
 }
