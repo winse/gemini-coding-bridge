@@ -3088,7 +3088,9 @@ export class AgentRuntime {
         }
 
         const sendDecision = classifySendFailure(receipt.error);
-        if (pending && receipt.error?.code === 'USER_REJECTED') pending.state = 'ready';
+        if (pending && (receipt.error?.code === 'USER_REJECTED' || receipt.error?.code === 'SEND_NOT_DISPATCHED')) {
+          pending.state = 'ready';
+        }
         if (sendDecision.category === 'platform_blocked') {
           cp.platformBlockedPaused = true;
           this.subagentContext?.onPlatformBlocked?.();

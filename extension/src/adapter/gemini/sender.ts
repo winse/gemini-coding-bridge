@@ -21,6 +21,7 @@ import {
 } from '../common/attachment-sender';
 import { countImagePreviews, isImageUploadBusy } from '../common/image-uploader';
 import { ConversationBinding, ConversationSnapshot, SendReceipt, TextAttachmentPayload } from '../common/types';
+import { isGeminiHomeComposer, writeHomePrompt } from './home-composer';
 import { readDomSnapshot } from './reader';
 import { GEMINI_SELECTORS } from './selectors';
 
@@ -47,6 +48,7 @@ const ENTER_FALLBACK_WAIT_MS = 500;
 const MAX_CLICK_ATTEMPTS = 3;
 const MAX_REPOPULATE_ATTEMPTS = 2;
 const MAX_PRE_CLICK_DRAFT_REPAIRS = 1;
+const HOME_DRAFT_STABLE_MS = 180;
 
 const COMPOSER_SCOPE_SELECTOR =
   'input-area-v2, input-container, .input-area-container, .text-input-field, chat-input, .gemini-composer, form, footer';
@@ -371,11 +373,30 @@ export async function sendMessageToGemini(
     return stubReceipt;
   }
 
-  const shouldReplaceExistingDraft = Boolean(before.draft.length > 0 && opts.replaceDraft);
+  const homeInput = isGeminiHomeComposer(inputEl) ? inputEl : null;
+  const shouldReplaceExistingDraft = Boolean(
+    before.draft.length > 0 && opts.replaceDraft && !(homeInput && alreadyPopulated),
+  );
   const hadAttachmentsBeforeWrite =
     countImagePreviews(doc) > 0 || countAttachmentPreviewChips(doc) > 0;
 
-  if (shouldReplaceExistingDraft) {
+  const rejectDraftChange = (writeFailed = false): SendReceipt => ({
+    ok: false,
+    submittedAtMs: Date.now(),
+    userMessageKey: before.userMessageKey,
+    assistantBaselineKey: before.assistantMessageKey,
+    assistantBaselineCount: before.assistantTurnCount,
+    error: writeFailed
+      ? { code: 'SEND_NOT_DISPATCHED', message: 'Gemini 输入框未能稳定显示待发消息，本轮未发送。请检查网页草稿。' }
+      : { code: 'USER_REJECTED', message: 'Gemini 输入框内容与待发消息不一致，已保留草稿，本轮未发送。' },
+  });
+
+  let nativeInsertPending = false;
+  if (homeInput && !alreadyPopulated) {
+    const paste = writeHomePrompt(doc, homeInput, before.draft, text, 'paste');
+    if (paste === 'changed') return rejectDraftChange();
+    nativeInsertPending = paste === 'ignored';
+  } else if (shouldReplaceExistingDraft) {
     // Explicitly clear existing composer text first and yield a microtask so Quill's
     // MutationObserver + Angular ControlValueAccessor flush the empty state cleanly
     // before populating the new payload.
@@ -414,13 +435,10 @@ export async function sendMessageToGemini(
     isSamePayloadText(draft, text) || isSamePayloadText(draft, editorDraft);
   await Promise.resolve();
 
-  // When an existing draft was replaced or an image/file attachment already pre-enabled Gemini's
-  // Send button before text was written, wait for Quill's MutationObserver + Angular
-  // ControlValueAccessor + upload state to settle before clicking so Gemini never submits stale
-  // or attachment-only content.
+  // Give an unclaimed paste a render window before considering native insertion.
+  // Also allow the old draft and any attachment upload state to settle.
   if (
-    (shouldReplaceExistingDraft || !alreadyPopulated) &&
-    (shouldReplaceExistingDraft || hadAttachmentsBeforeWrite)
+    nativeInsertPending || shouldReplaceExistingDraft || (!alreadyPopulated && hadAttachmentsBeforeWrite)
   ) {
     const settleStart = Date.now();
     const minSettleMs = 150;
@@ -449,6 +467,7 @@ export async function sendMessageToGemini(
   let repopulateAttempts = 0;
   let preClickDraftRepairs = 0;
   let nudgedForDisabledButton = false;
+  let homeDraftSince: number | null = null;
   let sawOwnDraft = alreadyPopulated;
   const noteDraftObserved = (draft: string): void => {
     if (sawOwnDraft || draft.length === 0) return;
@@ -478,14 +497,6 @@ export async function sendMessageToGemini(
     draft.length > 0 &&
     !matchesDraft(draft) &&
     !(clickAttempts === 0 && opts.replaceDraft && isSamePayloadText(draft, before.draft));
-  const rejectDraftChange = (): SendReceipt => ({
-    ok: false,
-    submittedAtMs: Date.now(),
-    userMessageKey: before.userMessageKey,
-    assistantBaselineKey: before.assistantMessageKey,
-    assistantBaselineCount: before.assistantTurnCount,
-    error: { code: 'USER_REJECTED', message: 'The draft changed while waiting to send' },
-  });
 
   const pollUntilConfirmed = async (
     maxWaitMs: number,
@@ -523,7 +534,10 @@ export async function sendMessageToGemini(
     const guard = validatePreconditions(cur, expected);
     if (guard) return guard;
 
-    if (draftChanged(cur.draft)) return rejectDraftChange();
+    if (draftChanged(cur.draft)) {
+      const normalized = normalizeComparablePayload(text);
+      return rejectDraftChange(normalizeComparablePayload(cur.draft) === normalized + normalized);
+    }
     if (clickAttempts > 0 && Date.now() >= deadline) break;
 
     if (!cur.generating && cur.assistantTurnCount > baseline.assistantTurnCount) {
@@ -542,7 +556,27 @@ export async function sendMessageToGemini(
       inputEl = activeInput;
     }
 
+    // An ignored paste has no native default action. After the render window
+    // use insertText once, only on the unchanged original editor. Subsequent
+    // polls are read-only, including while the send button is still disabled.
+    if (homeInput) {
+      const matches = activeInput && matchesDraft(cur.draft);
+      if (nativeInsertPending && !matches) {
+        if (activeInput !== homeInput || cur.draft !== before.draft) return rejectDraftChange();
+        const inserted = writeHomePrompt(doc, homeInput, before.draft, text, 'insertText');
+        if (inserted !== 'handled') return rejectDraftChange(inserted === 'ignored');
+      }
+      nativeInsertPending = false;
+      homeDraftSince = matches ? (homeDraftSince ?? Date.now()) : null;
+      if (homeDraftSince === null || Date.now() - homeDraftSince < HOME_DRAFT_STABLE_MS) {
+        if (Date.now() >= deadline) return rejectDraftChange(true);
+        await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+        continue;
+      }
+    }
+
     if (
+      !homeInput &&
       clickAttempts === 0 &&
       activeInput &&
       cur.composerReady !== false &&
@@ -557,7 +591,7 @@ export async function sendMessageToGemini(
 
     let sendBtn = findEnabledSendButton(doc, activeInput);
     if (sendBtn) {
-      if (clickAttempts > 0 && activeInput) {
+      if (!homeInput && clickAttempts > 0 && activeInput) {
         nudgeComposerInput(doc, activeInput, text);
         const nudgeWait = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
         if (nudgeWait > 0) {
@@ -580,6 +614,7 @@ export async function sendMessageToGemini(
           if (draftChanged(liveDraft)) return rejectDraftChange();
           noteDraftObserved(liveDraft);
           if (
+            !homeInput &&
             liveDraft.length > 0 &&
             !matchesDraft(liveDraft) &&
             preClickDraftRepairs < MAX_PRE_CLICK_DRAFT_REPAIRS
@@ -628,7 +663,7 @@ export async function sendMessageToGemini(
       break;
     }
 
-    if (!nudgedForDisabledButton && Date.now() - startedLoopAt >= 300 && activeInput) {
+    if (!homeInput && !nudgedForDisabledButton && Date.now() - startedLoopAt >= 300 && activeInput) {
       nudgedForDisabledButton = true;
       nudgeComposerInput(doc, activeInput, text);
     }

@@ -1744,7 +1744,7 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
     rt.dispose();
   });
 
-  it.each(['ready', 'manual', 'missing', 'unconfirmed', 'landed'])(
+  it.each(['ready', 'manual', 'missing', 'not dispatched', 'unconfirmed', 'landed'])(
     'recovers a queued attachment after restart (%s)',
     async (scenario) => {
       const fa = makeFakeAdapter();
@@ -1764,6 +1764,13 @@ describe('3. Follow-up Message Queue & Direct Steer (Codex-style)', () => {
         if (scenario === 'ready') throw new Error('offline before upload');
       };
       fa.adapter.send = async () => {
+        if (scenario === 'not dispatched') {
+          return {
+            ok: false, submittedAtMs: Date.now(), userMessageKey: null, assistantBaselineKey: null,
+            assistantBaselineCount: 0,
+            error: { code: 'SEND_NOT_DISPATCHED', message: 'Gemini did not accept the draft' },
+          };
+        }
         beforeSend = await store.loadLatestCheckpoint();
         throw new Error('lost receipt');
       };

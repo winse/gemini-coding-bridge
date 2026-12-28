@@ -127,7 +127,7 @@ export function readComposerInputText(inputEl: HTMLElement): string {
     .trim();
 }
 
-function selectAllInContentEditable(doc: Document, inputEl: HTMLElement): void {
+export function selectAllInContentEditable(doc: Document, inputEl: HTMLElement): void {
   const sel = doc.getSelection?.();
   if (!sel) return;
   const range = doc.createRange();

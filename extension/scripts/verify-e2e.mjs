@@ -1,4 +1,5 @@
 export const coreTests = {
+  'gemini_home_send.spec.ts': ['sends the first multiline workbench task exactly once on the Gemini home page'],
   'workbench_share_and_image_splice.spec.ts': [
     'scroll-expands turns and double-click copies a crisp long PNG',
     'hands off a PNG and reuses the local mock editor window',
