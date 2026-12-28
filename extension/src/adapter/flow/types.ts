@@ -38,6 +38,17 @@ export interface FlowLoopbackUploadTicket {
   stage: FlowStage;
 }
 
+/** Sanitized metadata for a media card currently rendered by the Flow canvas. */
+export interface FlowAssetCardSnapshot {
+  stage: FlowStage;
+  assetId?: string;
+  tileId?: string;
+  mediaUrl?: string;
+  downloadUrl?: string;
+  label?: string;
+  ready: boolean;
+}
+
 /** Host -> Extension control frames (strictly <= 768 KiB JSON, zero Base64 media). */
 export type FlowHostCommand =
   | {
@@ -91,6 +102,7 @@ export type FlowExtensionEvent =
       availableModels: string[];
       degradedAnchors: string[];
       brokenAnchors: string[];
+      readyAssets?: FlowAssetCardSnapshot[];
       sanitizedSummary?: string;
     }
   | {
@@ -135,6 +147,7 @@ export interface FlowInspectSnapshot {
   currentMode?: FlowGenerationMode | null;
   degradedAnchors: string[];
   brokenAnchors: string[];
+  readyAssets?: FlowAssetCardSnapshot[];
   sanitizedSummary: string;
 }
 

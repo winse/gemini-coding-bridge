@@ -4,7 +4,7 @@ import {
   isPassiveInvisibleRecaptchaIframe,
 } from '../common/dom';
 import { probeFlowDomHealth, queryAllFlowAnchors, queryFlowAnchor } from './selectors';
-import { FlowGenerationMode, FlowInspectSnapshot } from './types';
+import { FlowAssetCardSnapshot, FlowGenerationMode, FlowInspectSnapshot } from './types';
 
 export interface InspectFlowOptions {
   autoDisableAgentMode?: boolean;
@@ -470,6 +470,62 @@ export function detectActiveFlowMode(doc: Document): FlowGenerationMode | null {
   return null;
 }
 
+const NON_GALLERY_CARD_ANCESTOR_SELECTOR =
+  'nav, header, flow-agent-centric-nav-rail, flow-agent-session-thumbnail, flow-header-user-icon';
+
+/**
+ * Reads only metadata already present in the Flow DOM. This is deliberately read-only and does
+ * not click cards or trigger downloads. It gives the Host a way to reconcile outputs that were
+ * generated before a submission acknowledgement was lost.
+ */
+export function discoverFlowAssetCards(doc: Document): FlowAssetCardSnapshot[] {
+  const cards = queryAllFlowAnchors(doc, 'assetCard', { visibleOnly: false });
+  const out: FlowAssetCardSnapshot[] = [];
+  const seen = new Set<string>();
+  const accepted: HTMLElement[] = [];
+  for (const card of cards) {
+    if (card.closest(NON_GALLERY_CARD_ANCESTOR_SELECTOR)) continue;
+    if (accepted.some((parent) => parent.contains(card))) continue;
+    const element = card as HTMLElement;
+    const video = card.querySelector<HTMLVideoElement>('video[src], video');
+    const source = card.querySelector<HTMLSourceElement>('video source[src]');
+    const image = card.querySelector<HTMLImageElement>('img[src]');
+    const download = card.querySelector<HTMLAnchorElement>('a[download], a[aria-label*="download" i]');
+    const mediaUrl =
+      video?.currentSrc || video?.getAttribute('src') || source?.getAttribute('src') ||
+      image?.getAttribute('src') || undefined;
+    const downloadUrl = download?.href || download?.getAttribute('href') || undefined;
+    const assetId =
+      video?.getAttribute('data-media-id') ||
+      image?.getAttribute('data-media-id') ||
+      element.getAttribute('data-flow-asset-id') ||
+      element.getAttribute('data-asset-id') ||
+      element.getAttribute('data-id') ||
+      undefined;
+    const tileId = element.getAttribute('data-tile-id') || undefined;
+    const key = assetId || tileId || mediaUrl || downloadUrl;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    accepted.push(element);
+    const ready = Boolean(mediaUrl || downloadUrl || element.hasAttribute('data-ready'));
+    const stage = video || source ? 'video' : 'image';
+    const label = `${element.getAttribute('aria-label') ?? ''} ${element.getAttribute('title') ?? ''}`
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 160);
+    out.push({
+      stage,
+      ...(assetId ? { assetId } : {}),
+      ...(tileId ? { tileId } : {}),
+      ...(mediaUrl ? { mediaUrl } : {}),
+      ...(downloadUrl ? { downloadUrl } : {}),
+      ...(label ? { label } : {}),
+      ready,
+    });
+  }
+  return out;
+}
+
 /**
  * Zero-credit read-only health & session inspector (`flow_inspect`).
  */
@@ -496,6 +552,7 @@ export function inspectFlowPage(
   const creditsRemaining = parseFlowCreditsRemaining(doc);
   const availableModels = discoverAvailableFlowModels(doc);
   const currentMode = detectActiveFlowMode(doc);
+  const readyAssets = discoverFlowAssetCards(doc);
 
   return {
     authenticated,
@@ -509,6 +566,7 @@ export function inspectFlowPage(
     currentMode,
     degradedAnchors: domHealth.degradedAnchors,
     brokenAnchors: authenticated ? domHealth.failedAnchors : [],
+    ...(readyAssets.length > 0 ? { readyAssets } : {}),
     sanitizedSummary: domHealth.sanitizedSummary,
   };
 }

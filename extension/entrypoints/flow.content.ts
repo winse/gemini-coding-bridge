@@ -225,6 +225,7 @@ export default defineContentScript({
             availableModels: snap.availableModels,
             degradedAnchors: snap.degradedAnchors,
             brokenAnchors: snap.brokenAnchors,
+            ...(snap.readyAssets ? { readyAssets: snap.readyAssets } : {}),
             sanitizedSummary: snap.sanitizedSummary,
           });
         }
@@ -299,6 +300,7 @@ export default defineContentScript({
             availableModels: snap.availableModels,
             degradedAnchors: snap.degradedAnchors,
             brokenAnchors: snap.brokenAnchors,
+            ...(snap.readyAssets ? { readyAssets: snap.readyAssets } : {}),
             sanitizedSummary: snap.sanitizedSummary,
           });
         })
@@ -347,6 +349,7 @@ export default defineContentScript({
               availableModels: snap.availableModels,
               degradedAnchors: snap.degradedAnchors,
               brokenAnchors: snap.brokenAnchors,
+              ...(snap.readyAssets ? { readyAssets: snap.readyAssets } : {}),
               sanitizedSummary: snap.sanitizedSummary,
             });
           }
@@ -385,6 +388,7 @@ export default defineContentScript({
             availableModels: snap.availableModels,
             degradedAnchors: snap.degradedAnchors,
             brokenAnchors: snap.brokenAnchors,
+            ...(snap.readyAssets ? { readyAssets: snap.readyAssets } : {}),
             sanitizedSummary: snap.sanitizedSummary,
           });
         }
@@ -426,6 +430,7 @@ export default defineContentScript({
               availableModels: snap.availableModels,
               degradedAnchors: snap.degradedAnchors,
               brokenAnchors: snap.brokenAnchors,
+              ...(snap.readyAssets ? { readyAssets: snap.readyAssets } : {}),
               sanitizedSummary: snap.sanitizedSummary,
             };
             updateBadgeForInspect(snap);
