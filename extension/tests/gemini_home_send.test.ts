@@ -145,6 +145,44 @@ describe('Gemini home controlled editor', () => {
     expect(received).toEqual([prompt]);
   });
 
+  it('uses the controlled home paste path when replacing a draft that replays after generic writes', async () => {
+    const { input, received, send } = home();
+    const oldDraft = '上一轮未发送的草稿';
+    input.textContent = oldDraft;
+    const pastes: string[] = [];
+    vi.stubGlobal('DataTransfer', class {
+      text = '';
+      setData(_type: string, value: string) { this.text = value; }
+      getData(type: string) { return type === 'text/plain' ? this.text : ''; }
+    });
+    vi.stubGlobal('ClipboardEvent', class extends Event {
+      clipboardData: DataTransfer | null;
+      constructor(name: string, init: ClipboardEventInit) {
+        super(name, init);
+        this.clipboardData = init.clipboardData ?? null;
+      }
+    });
+    input.addEventListener('paste', (event) => {
+      event.preventDefault();
+      pastes.push(event.clipboardData!.getData('text/plain'));
+      setTimeout(() => { input.textContent = prompt; }, 80);
+    });
+    document.execCommand = vi.fn((command, _ui, value) => {
+      if (command === 'delete') input.replaceChildren();
+      if (command === 'insertText') {
+        // Generic DOM insertion is only a transient write in the real controlled editor.
+        input.textContent = value!;
+        setTimeout(() => { input.textContent = oldDraft; }, 50);
+      }
+      return true;
+    });
+
+    const result = await send(true);
+    expect(result.ok).toBe(true);
+    expect(pastes).toEqual([prompt]);
+    expect(received).toEqual([prompt]);
+  });
+
   it('does not send or retry an insertion that never lands', async () => {
     const { input, received, send } = home();
     const enter = vi.fn();

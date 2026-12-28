@@ -392,6 +392,19 @@ export async function sendMessageToGemini(
       : { code: 'USER_REJECTED', message: 'Gemini 输入框内容与待发消息不一致，已保留草稿，本轮未发送。' },
   });
 
+  const writeHomeReplacement = (targetInput: HTMLElement): 'handled' | 'ignored' | 'changed' => {
+    // Gemini's redesigned home composer is controlled by the page framework.
+    // Prefer its paste path after clearing, then fall back to one native insert
+    // only when no paste handler accepts the synthetic clipboard event.
+    let previousDraft = readComposerInputText(targetInput);
+    let result = writeHomePrompt(doc, targetInput, previousDraft, text, 'paste');
+    if (result === 'ignored') {
+      previousDraft = readComposerInputText(targetInput);
+      result = writeHomePrompt(doc, targetInput, previousDraft, text, 'insertText');
+    }
+    return result;
+  };
+
   let nativeInsertPending = false;
   if (shouldReplaceExistingDraft) {
     // Explicitly clear existing composer text first and yield a microtask so Quill's
@@ -410,7 +423,12 @@ export async function sendMessageToGemini(
     if (refreshedInput) {
       inputEl = refreshedInput;
     }
-    populateComposer(doc, inputEl, text);
+    if (homeInput) {
+      const homeWrite = writeHomeReplacement(inputEl);
+      if (homeWrite === 'changed') return rejectDraftChange(true);
+    } else {
+      populateComposer(doc, inputEl, text);
+    }
   } else if (homeInput && !alreadyPopulated) {
     const paste = writeHomePrompt(doc, homeInput, before.draft, text, 'paste');
     if (paste === 'changed') return rejectDraftChange();
@@ -538,7 +556,7 @@ export async function sendMessageToGemini(
           );
     const targetInput = refreshedInput ?? currentInput;
     inputEl = targetInput;
-    populateComposer(doc, targetInput, text);
+    writeHomeReplacement(targetInput);
     homeDraftSince = null;
     await Promise.resolve();
   };
