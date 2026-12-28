@@ -1627,6 +1627,19 @@ describe('V2 Primary 3-Pane Workbench UI', () => {
     expect(listDir.label).toBe('已列出目录');
     expect(listDir.detail).toBe('extension/src');
 
+    expect(
+      formatActivityGroupSummary([
+        { id: 'flow-1', toolName: 'flow_inspect', summary: '正在检查 Flow 页面、登录态与选择器', status: 'ok' },
+        { id: 'flow-2', toolName: 'flow_get_status', summary: '正在核对 Flow 项目台账与生成进度', status: 'ok' },
+      ]).label,
+    ).toBe('已调用 2 项工具');
+    expect(
+      formatActivityGroupSummary([
+        { id: 'read-1', toolName: 'read_files', summary: '读取文件 package.json', status: 'ok' },
+        { id: 'flow-3', toolName: 'flow_inspect', summary: '正在检查 Flow 页面、登录态与选择器', status: 'ok' },
+      ]).label,
+    ).toBe('已探索 1 项并调用 1 项工具');
+
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
     const styleCss = readFileSync(

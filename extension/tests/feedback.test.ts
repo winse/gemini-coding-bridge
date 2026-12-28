@@ -143,6 +143,19 @@ describe('SidePanel Turn Feedback Model (Auto Running vs Need User Intervention)
     expect(fb.roundSteps[2]).toMatchObject({ key: 'exec', status: 'active' });
   });
 
+  it('uses actionable descriptions for Flow tools instead of the generic local-tool label', () => {
+    expect(
+      describeToolCallActivity({ id: 'flow-inspect', name: 'flow_inspect', args: {} }),
+    ).toBe('正在检查 Flow 页面、登录态与选择器');
+    expect(
+      describeToolCallActivity({
+        id: 'flow-videos',
+        name: 'flow_batch_run',
+        args: { stage: 'videos' },
+      }),
+    ).toBe('正在提交 Flow 生视频批次');
+  });
+
   it('unmistakably flags SEND_RESULT (autoSend=false) as need_user with amber badge and reply step waiting', () => {
     const fb = deriveTurnFeedback(
       makeState(

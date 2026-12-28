@@ -872,6 +872,11 @@ export function formatActivityGroupSummary(items: readonly ToolCallCardItem[]): 
   } else if (editCount === items.length) {
     label = `已修改 ${editCount} 处文件`;
     clauses.push(label);
+  } else if (otherCount === items.length) {
+    // Keep generic/Flow tools understandable in the collapsed process rail. The
+    // previous "已2项工具" wording hid whether a tool had actually run.
+    label = `已调用 ${otherCount} 项工具`;
+    clauses.push(label);
   } else if (mcpCount === items.length) {
     const onlySrv = mcpServers.size === 1 ? Array.from(mcpServers)[0] : null;
     label = onlySrv ? `已调用 ${onlySrv} (${mcpCount})` : `已调用 ${mcpCount} 次 MCP 工具`;
@@ -881,7 +886,7 @@ export function formatActivityGroupSummary(items: readonly ToolCallCardItem[]): 
     if (editCount > 0) clauses.push(`修改 ${editCount} 处`);
     if (cmdCount > 0) clauses.push(`执行 ${cmdCount} 条命令`);
     if (mcpCount > 0) clauses.push(`调用 ${mcpCount} 次 MCP`);
-    if (otherCount > 0) clauses.push(`${otherCount} 项工具`);
+    if (otherCount > 0) clauses.push(`调用 ${otherCount} 项工具`);
     label =
       clauses.length === 1
         ? `已${clauses[0]!}`

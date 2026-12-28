@@ -96,6 +96,19 @@ function describeToolCallActivityBase(call: ToolCallItem): string {
       return `正在等待后台命令完成 (${String(call.args.jobId ?? '')})`;
     case 'stop_job':
       return '正在停止运行中的本地进程';
+    case 'flow_inspect':
+      return '正在检查 Flow 页面、登录态与选择器';
+    case 'flow_get_status':
+      return '正在核对 Flow 项目台账与生成进度';
+    case 'flow_init_project':
+      return '正在初始化 FlowStudio 项目';
+    case 'flow_batch_run': {
+      const stage = String(call.args.stage ?? '').trim().toLowerCase();
+      const stageLabel = stage === 'videos' ? '生视频' : stage === 'images' ? '生图' : '媒体';
+      return `正在提交 Flow ${stageLabel}批次`;
+    }
+    case 'flow_assemble_video':
+      return '正在合成 Flow 视频';
     case 'spawn_subagents': {
       const tasks = Array.isArray(call.args.tasks) ? call.args.tasks : [];
       const mode = call.args.mode === 'chain' ? '串联流水线' : '并行协作';
