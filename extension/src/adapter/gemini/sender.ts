@@ -21,7 +21,7 @@ import {
 } from '../common/attachment-sender';
 import { countImagePreviews, isImageUploadBusy } from '../common/image-uploader';
 import { ConversationBinding, ConversationSnapshot, SendReceipt, TextAttachmentPayload } from '../common/types';
-import { isGeminiHomeComposer, writeHomePrompt } from './home-composer';
+import { HomePromptWriteResult, isGeminiHomeComposer, writeHomePrompt } from './home-composer';
 import { readDomSnapshot } from './reader';
 import { GEMINI_SELECTORS } from './selectors';
 
@@ -50,6 +50,8 @@ const MAX_REPOPULATE_ATTEMPTS = 2;
 const MAX_PRE_CLICK_DRAFT_REPAIRS = 1;
 const MAX_HOME_REPLACEMENT_REPLAYS = 2;
 const HOME_DRAFT_STABLE_MS = 180;
+const MIN_TRUNCATION_PREFIX_CHARS = 120;
+const TRUNCATION_SETTLE_MS = 220;
 
 const COMPOSER_SCOPE_SELECTOR =
   'input-area-v2, input-container, .input-area-container, .text-input-field, chat-input, .gemini-composer, form, footer';
@@ -374,7 +376,7 @@ export async function sendMessageToGemini(
     return stubReceipt;
   }
 
-  const homeInput = isGeminiHomeComposer(inputEl) ? inputEl : null;
+  let homeInput = isGeminiHomeComposer(inputEl) ? inputEl : null;
   const shouldReplaceExistingDraft = Boolean(
     before.draft.length > 0 && opts.replaceDraft && !(homeInput && alreadyPopulated),
   );
@@ -392,7 +394,9 @@ export async function sendMessageToGemini(
       : { code: 'USER_REJECTED', message: 'Gemini 输入框内容与待发消息不一致，已保留草稿，本轮未发送。' },
   });
 
-  const writeHomeReplacement = (targetInput: HTMLElement): 'handled' | 'ignored' | 'changed' => {
+  const writeHomeReplacement = (
+    targetInput: HTMLElement,
+  ): { status: HomePromptWriteResult; usedInsertText: boolean } => {
     // Gemini's redesigned home composer is controlled by the page framework.
     // Prefer its paste path after clearing, then fall back to one native insert
     // only when no paste handler accepts the synthetic clipboard event.
@@ -401,11 +405,14 @@ export async function sendMessageToGemini(
     if (result === 'ignored') {
       previousDraft = readComposerInputText(targetInput);
       result = writeHomePrompt(doc, targetInput, previousDraft, text, 'insertText');
+      return { status: result, usedInsertText: result === 'handled' };
     }
-    return result;
+    return { status: result, usedInsertText: false };
   };
 
   let nativeInsertPending = false;
+  let usedNativeInsertText = false;
+  let triedInsertTextForTruncation = false;
   // Gemini's home composer may acknowledge a synthetic paste before its
   // controlled state is committed to the DOM. Give that commit one render
   // window before falling back to execCommand('insertText').
@@ -426,13 +433,20 @@ export async function sendMessageToGemini(
           );
     if (refreshedInput) {
       inputEl = refreshedInput;
+      if (homeInput && isGeminiHomeComposer(refreshedInput)) {
+        homeInput = refreshedInput;
+      }
     }
     if (homeInput) {
       const homeWrite = writeHomeReplacement(inputEl);
-      if (homeWrite === 'changed') return rejectDraftChange(true);
+      if (homeWrite.status === 'changed' || homeWrite.status === 'unfocused') {
+        return rejectDraftChange(true);
+      }
+      usedNativeInsertText = homeWrite.usedInsertText;
       const liveDraft = readComposerInputText(inputEl);
       nativeInsertPending =
-        homeWrite === 'ignored' || liveDraft === before.draft || liveDraft.length === 0;
+        !usedNativeInsertText &&
+        (homeWrite.status === 'ignored' || liveDraft === before.draft || liveDraft.length === 0);
       homePastePendingSince = nativeInsertPending ? Date.now() : null;
     } else {
       populateComposer(doc, inputEl, text);
@@ -440,9 +454,16 @@ export async function sendMessageToGemini(
   } else if (homeInput && !alreadyPopulated) {
     const paste = writeHomePrompt(doc, homeInput, before.draft, text, 'paste');
     if (paste === 'changed') return rejectDraftChange();
-    const liveDraft = readComposerInputText(homeInput);
-    nativeInsertPending = paste === 'ignored' || liveDraft === before.draft;
-    homePastePendingSince = nativeInsertPending ? Date.now() : null;
+    if (paste === 'unfocused') {
+      // Focus transfer from the split workbench iframe can need a render tick;
+      // defer to the loop fallback instead of misreporting an empty composer as USER_REJECTED.
+      nativeInsertPending = true;
+      homePastePendingSince = Date.now();
+    } else {
+      const liveDraft = readComposerInputText(homeInput);
+      nativeInsertPending = paste === 'ignored' || liveDraft === before.draft;
+      homePastePendingSince = nativeInsertPending ? Date.now() : null;
+    }
   } else if (!alreadyPopulated) {
     populateComposer(doc, inputEl, text);
   } else {
@@ -498,6 +519,8 @@ export async function sendMessageToGemini(
   let homeReplacementReplayAttempts = 0;
   let nudgedForDisabledButton = false;
   let homeDraftSince: number | null = null;
+  let truncationObservedDraft = '';
+  let truncationObservedSince: number | null = null;
   let sawOwnDraft = alreadyPopulated;
   const noteDraftObserved = (draft: string): void => {
     if (sawOwnDraft || draft.length === 0) return;
@@ -527,6 +550,55 @@ export async function sendMessageToGemini(
     draft.length > 0 &&
     !matchesDraft(draft) &&
     !(clickAttempts === 0 && opts.replaceDraft && isSamePayloadText(draft, before.draft));
+
+  const isComposerPrefixTruncation = (
+    draft: string,
+    allowMatchingBefore = false,
+  ): boolean => {
+    if (clickAttempts !== 0 || alreadyPopulated || !draft) return false;
+    if (!allowMatchingBefore && before.draft.length > 0 && isSamePayloadText(draft, before.draft)) {
+      return false;
+    }
+    const normDraft = normalizeComparablePayload(draft);
+    if (normDraft.length < MIN_TRUNCATION_PREFIX_CHARS) return false;
+    const normText = normalizeComparablePayload(text);
+    if (normDraft.length < normText.length && normText.startsWith(normDraft)) {
+      return true;
+    }
+    if (editorDraft !== text) {
+      const normEditor = normalizeComparablePayload(editorDraft);
+      if (normDraft.length < normEditor.length && normEditor.startsWith(normDraft)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const rejectComposerTruncated = (
+    targetInput: HTMLElement | null,
+    draft: string,
+  ): SendReceipt => {
+    const observedMaxChars = draft.length;
+    if (targetInput && targetInput.isConnected && (before.draft.length === 0 || opts.replaceDraft)) {
+      try {
+        clearComposer(doc, targetInput);
+      } catch {
+        // Best-effort cleanup of our truncated draft fragment
+      }
+    }
+    return {
+      ok: false,
+      submittedAtMs: Date.now(),
+      userMessageKey: before.userMessageKey,
+      assistantBaselineKey: before.assistantMessageKey,
+      assistantBaselineCount: before.assistantTurnCount,
+      composerMaxChars: observedMaxChars,
+      error: {
+        code: 'COMPOSER_TRUNCATED',
+        message: `Gemini 输入框仅保留了前 ${observedMaxChars} 个字符（待发消息共 ${text.length} 个字符），内容已被网页截断，本轮未发送。`,
+      },
+    };
+  };
 
   const isHomeReplacementReplay = (draft: string): boolean => {
     if (
@@ -566,8 +638,16 @@ export async function sendMessageToGemini(
           );
     const targetInput = refreshedInput ?? currentInput;
     inputEl = targetInput;
-    writeHomeReplacement(targetInput);
+    if (homeInput && isGeminiHomeComposer(targetInput)) {
+      homeInput = targetInput;
+    }
+    const write = writeHomeReplacement(targetInput);
+    if (write.usedInsertText) {
+      usedNativeInsertText = true;
+    }
     homeDraftSince = null;
+    truncationObservedSince = null;
+    truncationObservedDraft = '';
     await Promise.resolve();
   };
 
@@ -607,24 +687,6 @@ export async function sendMessageToGemini(
     const guard = validatePreconditions(cur, expected);
     if (guard) return guard;
 
-    if (isHomeReplacementReplay(cur.draft)) {
-      if (homeReplacementReplayAttempts < MAX_HOME_REPLACEMENT_REPLAYS) {
-        await repopulateHomeReplacement();
-        continue;
-      }
-      return rejectDraftChange(true);
-    }
-
-    if (draftChanged(cur.draft)) {
-      const normalized = normalizeComparablePayload(text);
-      return rejectDraftChange(normalizeComparablePayload(cur.draft) === normalized + normalized);
-    }
-    if (clickAttempts > 0 && Date.now() >= deadline) break;
-
-    if (!cur.generating && cur.assistantTurnCount > baseline.assistantTurnCount) {
-      baseline = cur;
-    }
-
     const activeInput: HTMLElement | null =
       inputEl.isConnected && isElementVisible(inputEl)
         ? inputEl
@@ -635,6 +697,70 @@ export async function sendMessageToGemini(
           );
     if (activeInput) {
       inputEl = activeInput;
+    }
+
+    if (isHomeReplacementReplay(cur.draft)) {
+      if (homeReplacementReplayAttempts < MAX_HOME_REPLACEMENT_REPLAYS) {
+        await repopulateHomeReplacement();
+        continue;
+      }
+      if (isComposerPrefixTruncation(cur.draft, true)) {
+        return rejectComposerTruncated(activeInput, cur.draft);
+      }
+      return rejectDraftChange(true);
+    }
+
+    if (draftChanged(cur.draft)) {
+      if (isComposerPrefixTruncation(cur.draft)) {
+        if (truncationObservedSince === null || cur.draft.length > truncationObservedDraft.length) {
+          truncationObservedDraft = cur.draft;
+          truncationObservedSince = Date.now();
+        }
+        const stableForMs = Date.now() - truncationObservedSince;
+        if (stableForMs < TRUNCATION_SETTLE_MS && Date.now() < deadline) {
+          const waitStep = Math.min(
+            pollIntervalMs,
+            Math.max(1, Math.min(TRUNCATION_SETTLE_MS - stableForMs, deadline - Date.now())),
+          );
+          await delay(waitStep);
+          continue;
+        }
+        // If only synthetic paste ran on the redesigned React composer and truncated the draft,
+        // try native insertText once before declaring a hard composer character cap.
+        if (
+          homeInput &&
+          !usedNativeInsertText &&
+          !triedInsertTextForTruncation &&
+          activeInput &&
+          Date.now() < deadline
+        ) {
+          triedInsertTextForTruncation = true;
+          usedNativeInsertText = true;
+          nativeInsertPending = false;
+          homePastePendingSince = null;
+          truncationObservedSince = null;
+          truncationObservedDraft = '';
+          clearComposer(doc, activeInput);
+          await Promise.resolve();
+          const prevAfterClear = readComposerInputText(activeInput);
+          const fallbackInsert = writeHomePrompt(doc, activeInput, prevAfterClear, text, 'insertText');
+          if (fallbackInsert === 'handled') {
+            homeDraftSince = null;
+            await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
+            continue;
+          }
+        }
+        return rejectComposerTruncated(activeInput, cur.draft);
+      }
+      const normalized = normalizeComparablePayload(text);
+      return rejectDraftChange(normalizeComparablePayload(cur.draft) === normalized + normalized);
+    }
+    truncationObservedSince = null;
+    truncationObservedDraft = '';
+    if (clickAttempts > 0 && Date.now() >= deadline) break;
+
+    if (!cur.generating && cur.assistantTurnCount > baseline.assistantTurnCount) {
+      baseline = cur;
     }
 
     // An ignored paste has no native default action. After the render window
@@ -648,7 +774,22 @@ export async function sendMessageToGemini(
         // comparing against the pre-clear draft would misclassify the normal
         // fallback as a user edit and return USER_REJECTED.
         const clearedReplacement = shouldReplaceExistingDraft && cur.draft.length === 0;
-        if (activeInput !== homeInput || (!clearedReplacement && cur.draft !== before.draft)) {
+        const sameAsBefore =
+          cur.draft === before.draft ||
+          (cur.draft.length > 0 && before.draft.length > 0 && isSamePayloadText(cur.draft, before.draft));
+        if (activeInput !== homeInput) {
+          if (
+            activeInput &&
+            isGeminiHomeComposer(activeInput) &&
+            cur.draft.length === 0 &&
+            (before.draft.length === 0 || shouldReplaceExistingDraft)
+          ) {
+            homeInput = activeInput;
+          } else {
+            return rejectDraftChange(cur.draft.length === 0 || clearedReplacement);
+          }
+        }
+        if (!clearedReplacement && !sameAsBefore) {
           return rejectDraftChange();
         }
         if (
@@ -659,8 +800,11 @@ export async function sendMessageToGemini(
           await delay(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
           continue;
         }
+        usedNativeInsertText = true;
         const inserted = writeHomePrompt(doc, homeInput, cur.draft, text, 'insertText');
-        if (inserted !== 'handled') return rejectDraftChange(inserted === 'ignored');
+        if (inserted !== 'handled') {
+          return rejectDraftChange(inserted === 'ignored' || inserted === 'unfocused');
+        }
         homePastePendingSince = null;
       }
       nativeInsertPending = false;
@@ -684,6 +828,13 @@ export async function sendMessageToGemini(
       populateComposer(doc, activeInput, text);
       await Promise.resolve();
       noteDraftObserved(readComposerInputText(activeInput));
+    } else if (
+      !homeInput &&
+      clickAttempts === 0 &&
+      repopulateAttempts >= MAX_REPOPULATE_ATTEMPTS &&
+      isComposerPrefixTruncation(cur.draft, Boolean(opts.replaceDraft))
+    ) {
+      return rejectComposerTruncated(activeInput, cur.draft);
     }
 
     let sendBtn = findEnabledSendButton(doc, activeInput);
@@ -697,7 +848,11 @@ export async function sendMessageToGemini(
         const postNudge = readDomSnapshot(doc, opts.getHref(), opts.documentId);
         const postNudgeGuard = validatePreconditions(postNudge, expected);
         if (postNudgeGuard) return postNudgeGuard;
-        if (draftChanged(postNudge.draft)) return rejectDraftChange();
+        if (draftChanged(postNudge.draft)) {
+          return isComposerPrefixTruncation(postNudge.draft)
+            ? rejectComposerTruncated(activeInput, postNudge.draft)
+            : rejectDraftChange();
+        }
         if (Date.now() >= deadline) break;
         if (!postNudge.generating && postNudge.assistantTurnCount > baseline.assistantTurnCount) {
           baseline = postNudge;
@@ -708,7 +863,11 @@ export async function sendMessageToGemini(
       if (sendBtn) {
         if (activeInput) {
           const liveDraft = readComposerInputText(activeInput);
-          if (draftChanged(liveDraft)) return rejectDraftChange();
+          if (draftChanged(liveDraft)) {
+            return isComposerPrefixTruncation(liveDraft)
+              ? rejectComposerTruncated(activeInput, liveDraft)
+              : rejectDraftChange();
+          }
           noteDraftObserved(liveDraft);
           if (
             !homeInput &&
@@ -720,7 +879,11 @@ export async function sendMessageToGemini(
             populateComposer(doc, activeInput, text);
             await Promise.resolve();
             const repairedDraft = readComposerInputText(activeInput);
-            if (draftChanged(repairedDraft)) return rejectDraftChange();
+            if (draftChanged(repairedDraft)) {
+              return isComposerPrefixTruncation(repairedDraft)
+                ? rejectComposerTruncated(activeInput, repairedDraft)
+                : rejectDraftChange();
+            }
             if (
               repairedDraft.length > 0 &&
               !isSamePayloadText(repairedDraft, text) &&
@@ -785,7 +948,12 @@ export async function sendMessageToGemini(
     }
 
     const fallbackDraft = readComposerInputText(fallbackInput);
-    if (!matchesDraft(fallbackDraft)) return rejectDraftChange();
+    if (!matchesDraft(fallbackDraft)) {
+      if (isComposerPrefixTruncation(fallbackDraft, Boolean(opts.replaceDraft))) {
+        return rejectComposerTruncated(fallbackInput, fallbackDraft);
+      }
+      return rejectDraftChange(fallbackDraft.length === 0);
+    }
     noteDraftObserved(fallbackDraft);
 
     submissionPossible = true;

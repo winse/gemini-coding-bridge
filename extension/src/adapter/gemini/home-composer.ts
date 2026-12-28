@@ -1,10 +1,31 @@
 import { runAllowingProgrammaticComposerWrite } from '../../inpage/composer-send-lock';
 import { runWithTemporaryHostFocus } from '../../inpage/focus-guard';
-import { readComposerInputText, selectAllInContentEditable } from '../common/payload';
+import {
+  isSamePayloadText,
+  readComposerInputText,
+  selectAllInContentEditable,
+} from '../common/payload';
+
+export type HomePromptWriteResult = 'handled' | 'ignored' | 'changed' | 'unfocused';
 
 export function isGeminiHomeComposer(input: HTMLElement): boolean {
   return input.matches('[contenteditable="true"]:is([data-testid="prompt-input"], [aria-label="Ask Gemini" i])') &&
     !input.closest('rich-textarea, .ql-editor');
+}
+
+function isFocusWithin(doc: Document, input: HTMLElement): boolean {
+  const active = doc.activeElement;
+  return (
+    active === input ||
+    (active !== null &&
+      typeof (active as Node).nodeType === 'number' &&
+      input.contains(active as Node))
+  );
+}
+
+function isUnchangedDraft(actual: string, previous: string): boolean {
+  if (actual === previous) return true;
+  return actual.length > 0 && previous.length > 0 && isSamePayloadText(actual, previous);
 }
 
 /**
@@ -18,11 +39,14 @@ export function writeHomePrompt(
   previous: string,
   text: string,
   method: 'paste' | 'insertText',
-): 'handled' | 'ignored' | 'changed' {
+): HomePromptWriteResult {
   return runWithTemporaryHostFocus(doc, () =>
     runAllowingProgrammaticComposerWrite(doc, () => {
       input.focus();
-      if (!input.isConnected || doc.activeElement !== input || readComposerInputText(input) !== previous) {
+      if (!input.isConnected || !isFocusWithin(doc, input)) {
+        return 'unfocused';
+      }
+      if (!isUnchangedDraft(readComposerInputText(input), previous)) {
         return 'changed';
       }
       selectAllInContentEditable(doc, input);
@@ -48,7 +72,9 @@ export function writeHomePrompt(
         bubbles: true, cancelable: true, clipboardData,
       } as ClipboardEventInit);
       input.dispatchEvent(paste);
-      return paste.defaultPrevented || readComposerInputText(input) !== previous ? 'handled' : 'ignored';
+      return paste.defaultPrevented || !isUnchangedDraft(readComposerInputText(input), previous)
+        ? 'handled'
+        : 'ignored';
     }),
   );
 }

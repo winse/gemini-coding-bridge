@@ -29,7 +29,13 @@ import {
   inferHintedToolsFromProse,
   isLikelyPlainTextQuestion,
 } from '../protocol/drift-detector';
-import { encodeResultsAttachmentStub, encodeResultsEnvelope, utf8ByteLength } from '../protocol/encoder';
+import {
+  buildAttachmentFromOutboundResults,
+  encodeResultsAttachmentStub,
+  encodeResultsEnvelope,
+  recompactOutboundResultsMessage,
+  utf8ByteLength,
+} from '../protocol/encoder';
 import { ATTACHMENT_THRESHOLD_BYTES } from '../adapter/common/attachment-sender';
 import { SpeculativePrefetchCache } from './prefetch-cache';
 import { parseGcbMessage } from '../protocol/parser';
@@ -440,6 +446,7 @@ export class AgentRuntime {
   private largePayloadAsAttachment = true;
   private attachmentThresholdBytes = ATTACHMENT_THRESHOLD_BYTES;
   private attachmentTransportDisabled = false;
+  private observedComposerMaxChars: number | null = null;
   private pendingOutboundAttachment: { stubText: string; attachment: TextAttachmentPayload } | null = null;
   /**
    * Images attached to a steering/follow-up message. They are uploaded into the page composer
@@ -2847,7 +2854,7 @@ export class AgentRuntime {
       return;
     }
     const cp = this.current;
-    const outboundText = cp?.pendingOutboundText;
+    let outboundText = cp?.pendingOutboundText;
     if (!cp || !outboundText) {
       return;
     }
@@ -3024,6 +3031,9 @@ export class AgentRuntime {
 
       let receipt: SendReceipt | null = null;
       let sendRetriesUsed = 0;
+      let truncationRecoveries = 0;
+      let triedTruncationAttachment = false;
+      let forceReplaceDraft = Boolean(options?.replaceDraft);
       let alreadySubmittedSnap: ConversationSnapshot | null = null;
       const maxSendAttempts = pending ? 0 : this.sendMaxRetries;
 
@@ -3032,16 +3042,16 @@ export class AgentRuntime {
           this.awaitingInitialRouteUpgrade = false;
           return;
         }
+        const activeAttachment =
+          this.pendingOutboundAttachment &&
+          !this.attachmentTransportDisabled &&
+          this.pendingOutboundAttachment.attachment.fallbackFullText === outboundText
+            ? this.pendingOutboundAttachment
+            : null;
         try {
-          const activeAttachment =
-            this.pendingOutboundAttachment &&
-            !this.attachmentTransportDisabled &&
-            this.pendingOutboundAttachment.attachment.fallbackFullText === outboundText
-              ? this.pendingOutboundAttachment
-              : null;
           const sendText = activeAttachment ? activeAttachment.stubText : outboundText;
           const sendOpts = {
-            ...(options?.replaceDraft ? { replaceDraft: true } : {}),
+            ...(forceReplaceDraft ? { replaceDraft: true } : {}),
             ...(options?.desiredModel ? { desiredModel: options.desiredModel } : {}),
             ...(activeAttachment ? { attachment: activeAttachment.attachment } : {}),
           };
@@ -3087,8 +3097,75 @@ export class AgentRuntime {
           break;
         }
 
+        if (receipt.error?.code === 'COMPOSER_TRUNCATED') {
+          if (pending) {
+            pending.state = 'ready';
+          }
+          const observedCap =
+            typeof receipt.composerMaxChars === 'number' &&
+            Number.isFinite(receipt.composerMaxChars) &&
+            receipt.composerMaxChars > 0
+              ? Math.floor(receipt.composerMaxChars)
+              : null;
+          if (observedCap !== null) {
+            this.observedComposerMaxChars =
+              this.observedComposerMaxChars === null
+                ? observedCap
+                : Math.min(this.observedComposerMaxChars, observedCap);
+          }
+          if (
+            !triedTruncationAttachment &&
+            !activeAttachment &&
+            !this.attachmentTransportDisabled &&
+            this.largePayloadAsAttachment
+          ) {
+            const upgraded = buildAttachmentFromOutboundResults(outboundText);
+            if (upgraded) {
+              triedTruncationAttachment = true;
+              this.pendingOutboundAttachment = upgraded;
+              forceReplaceDraft = true;
+              cp.currentActivity = `${platformLabel} 输入框超长截断，正在切换 .txt 附件发送...`;
+              this.appendLog(
+                'protocol',
+                `检测到 ${platformLabel} 输入框截断（约 ${observedCap ?? '?'} 字符），自动切换 .txt 附件重试发送`,
+              );
+              await this.persistAndEmit();
+              attempt -= 1;
+              continue;
+            }
+          }
+          if (observedCap !== null && truncationRecoveries < 2) {
+            const compacted = recompactOutboundResultsMessage(
+              outboundText,
+              observedCap,
+              cp.platform,
+            );
+            if (compacted && compacted.length < outboundText.length) {
+              truncationRecoveries += 1;
+              const prevLen = outboundText.length;
+              outboundText = compacted;
+              cp.pendingOutboundText = compacted;
+              this.pendingOutboundAttachment = null;
+              forceReplaceDraft = true;
+              cp.currentActivity = `${platformLabel} 输入框上限约 ${observedCap} 字符，已自动压缩工具结果至 ${compacted.length} 字符并重新发送...`;
+              this.appendLog(
+                'protocol',
+                `检测到 ${platformLabel} 输入框字符上限约 ${observedCap} 字符（原待发 ${prevLen} 字符被截断），已自动压缩工具结果信封至 ${compacted.length} 字符并重新发送`,
+              );
+              await this.persistAndEmit();
+              attempt -= 1;
+              continue;
+            }
+          }
+        }
+
         const sendDecision = classifySendFailure(receipt.error);
-        if (pending && (receipt.error?.code === 'USER_REJECTED' || receipt.error?.code === 'SEND_NOT_DISPATCHED')) {
+        if (
+          pending &&
+          (receipt.error?.code === 'USER_REJECTED' ||
+            receipt.error?.code === 'SEND_NOT_DISPATCHED' ||
+            receipt.error?.code === 'COMPOSER_TRUNCATED')
+        ) {
           pending.state = 'ready';
         }
         if (sendDecision.category === 'platform_blocked') {
@@ -7277,6 +7354,19 @@ export class AgentRuntime {
       results[0]?.ok === true &&
       Array.isArray((results[0].data as { files?: unknown[] } | undefined)?.files) &&
       ((results[0].data as { files: unknown[] }).files.length === 1);
+    const budgetMode = isSingleFileRead ? 'hard' : 'soft';
+    const platformCaps = getPlatformDescriptor(cp.platform ?? 'gemini').capabilities;
+    const defaultBudgetBytes =
+      budgetMode === 'hard' ? platformCaps.maxTurnPayloadBytes : platformCaps.softTurnPayloadBytes;
+    const observedInlineBudgetBytes =
+      this.observedComposerMaxChars !== null
+        ? Math.max(1024, Math.floor(this.observedComposerMaxChars * 0.82))
+        : null;
+    const inlineOnlyBudgetBytes =
+      observedInlineBudgetBytes !== null &&
+      (this.attachmentTransportDisabled || !this.largePayloadAsAttachment)
+        ? Math.min(defaultBudgetBytes, observedInlineBudgetBytes)
+        : undefined;
     const encoded = encodeResultsEnvelope({
       session: cp.sessionId,
       request: cp.requestId,
@@ -7285,7 +7375,8 @@ export class AgentRuntime {
       nextRequest,
       nextRound,
       platform: cp.platform,
-      budgetMode: isSingleFileRead ? 'hard' : 'soft',
+      budgetMode,
+      ...(inlineOnlyBudgetBytes !== undefined ? { maxPayloadBytes: inlineOnlyBudgetBytes } : {}),
       nudge: nudgeMessage,
     });
 
@@ -7311,10 +7402,14 @@ export class AgentRuntime {
     this.currentTurnWaitStartedAtMs = Date.now();
     this.currentTurnTtftRecorded = false;
     cp.pendingOutboundText = outbound;
+    const effectiveAttachmentThreshold =
+      observedInlineBudgetBytes !== null
+        ? Math.min(this.attachmentThresholdBytes, observedInlineBudgetBytes)
+        : this.attachmentThresholdBytes;
     if (
       this.largePayloadAsAttachment &&
       !this.attachmentTransportDisabled &&
-      outboundBytes > this.attachmentThresholdBytes
+      outboundBytes > effectiveAttachmentThreshold
     ) {
       this.pendingOutboundAttachment = encodeResultsAttachmentStub({
         session: cp.sessionId,

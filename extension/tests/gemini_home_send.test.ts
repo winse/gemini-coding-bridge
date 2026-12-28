@@ -276,4 +276,84 @@ describe('Gemini home controlled editor', () => {
     expect(input.textContent).toBe(modified);
     expect(received).toEqual([]);
   });
+
+  it('detects hard composer truncation, clears the truncated fragment, and reports COMPOSER_TRUNCATED instead of USER_REJECTED', async () => {
+    const { input, received, send } = home();
+    const cap = 420;
+    expect(prompt.length).toBeGreaterThan(cap);
+    document.execCommand = vi.fn((command, _ui, value) => {
+      if (command === 'delete') input.replaceChildren();
+      if (command === 'insertText' && value) {
+        input.textContent = value.slice(0, cap);
+      }
+      return true;
+    });
+
+    const result = await send();
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('COMPOSER_TRUNCATED');
+    expect(result.composerMaxChars).toBe(cap);
+    expect(readComposerInputText(input)).toBe('');
+    expect(received).toEqual([]);
+  });
+
+  it('recovers via insertText when synthetic paste truncates the prompt on the home composer', async () => {
+    const { input, received, send } = home();
+    const cap = 420;
+    vi.stubGlobal('DataTransfer', class {
+      text = '';
+      setData(_type: string, value: string) { this.text = value; }
+      getData(type: string) { return type === 'text/plain' ? this.text : ''; }
+    });
+    vi.stubGlobal('ClipboardEvent', class extends Event {
+      clipboardData: DataTransfer | null;
+      constructor(name: string, init: ClipboardEventInit) {
+        super(name, init);
+        this.clipboardData = init.clipboardData ?? null;
+      }
+    });
+    input.addEventListener('paste', (event) => {
+      event.preventDefault();
+      input.textContent = event.clipboardData!.getData('text/plain').slice(0, cap);
+    });
+    document.execCommand = vi.fn((command, _ui, value) => {
+      if (command === 'delete') input.replaceChildren();
+      if (command === 'insertText' && value) input.textContent = value;
+      return true;
+    });
+
+    const result = await send();
+    expect(result.ok).toBe(true);
+    expect(received).toEqual([prompt]);
+  });
+
+  it('reports COMPOSER_TRUNCATED even when confirm-send replaces an already-truncated draft', async () => {
+    const { input, received, send } = home();
+    const cap = 420;
+    input.textContent = prompt.slice(0, cap);
+    document.execCommand = vi.fn((command, _ui, value) => {
+      if (command === 'delete') input.replaceChildren();
+      if (command === 'insertText' && value) {
+        input.textContent = value.slice(0, cap);
+      }
+      return true;
+    });
+
+    const result = await send(true);
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('COMPOSER_TRUNCATED');
+    expect(result.composerMaxChars).toBe(cap);
+    expect(received).toEqual([]);
+  });
+
+  it('never misreports focus failure on an empty home composer as USER_REJECTED', async () => {
+    const { input, received, send } = home();
+    input.focus = vi.fn(); // focus fails to move activeElement to input
+    document.execCommand = vi.fn(() => true);
+
+    const result = await send();
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe('SEND_NOT_DISPATCHED');
+    expect(received).toEqual([]);
+  });
 });

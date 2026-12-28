@@ -100,6 +100,8 @@ export interface SendReceipt {
   attachmentUsed?: boolean;
   /** V7 P1: True when `.txt` attachment transport failed/timed out and fell back to plain text. */
   attachmentFallbackUsed?: boolean;
+  /** Observed frontend composer character cap when the host editor silently truncated our draft. */
+  composerMaxChars?: number;
   error?: {
     code: string;
     message: string;

@@ -323,7 +323,7 @@ export function encodeResultsEnvelope(params: {
 
   // If still over budget (e.g. unshrinkable custom payload), degrade ONLY the single largest
   // remaining result item at a time so healthy sibling calls stay intact.
-  const budgetKiB = Math.round(maxPayloadBytes / 1024);
+  const budgetKiB = Math.max(1, Math.round(maxPayloadBytes / 1024));
   while (utf8ByteLength(jsonStr) > maxPayloadBytes) {
     let largestIdx = -1;
     let largestBytes = -1;
@@ -424,4 +424,148 @@ export function encodeResultsAttachmentStub(params: {
       fallbackFullText: params.fallbackFullText,
     },
   };
+}
+
+export interface ExtractedOutboundResultsEnvelope {
+  prefix: string;
+  suffix: string;
+  envelope: ResultsEnvelope;
+}
+
+/**
+ * Extracts a fenced GCB/1 tool results envelope from an already-formatted outbound message
+ * (preserving any steering/mailbox prefix and protocol footer suffix verbatim).
+ */
+export function extractOutboundResultsEnvelope(
+  outboundText: string,
+): ExtractedOutboundResultsEnvelope | null {
+  const match = /```gcb\r?\n([\s\S]*?)\r?\n```/.exec(outboundText);
+  if (!match || typeof match.index !== 'number') return null;
+  const rawJson = match[1]?.trim();
+  if (!rawJson || !rawJson.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<ResultsEnvelope>;
+    if (
+      parsed.v !== PROTOCOL_VERSION ||
+      parsed.type !== 'results' ||
+      typeof parsed.session !== 'string' ||
+      typeof parsed.request !== 'string' ||
+      typeof parsed.round !== 'number' ||
+      !Array.isArray(parsed.results) ||
+      !parsed.next ||
+      typeof parsed.next.request !== 'string' ||
+      typeof parsed.next.round !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      prefix: outboundText.slice(0, match.index),
+      suffix: outboundText.slice(match.index + match[0].length),
+      envelope: parsed as ResultsEnvelope,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Upgrades an already-formatted inline tool-results outbound message into a `.txt` attachment
+ * payload (used when a host web composer truncates inline text below the default 16 KiB threshold).
+ */
+export function buildAttachmentFromOutboundResults(
+  outboundText: string,
+): { stubText: string; attachment: TextAttachmentPayload } | null {
+  const extracted = extractOutboundResultsEnvelope(outboundText);
+  if (!extracted) return null;
+  const { prefix, suffix, envelope } = extracted;
+  const markerIdx = prefix.lastIndexOf('以下为本地工具执行结果');
+  const headerPrefix = markerIdx >= 0 ? prefix.slice(0, markerIdx).trim() : prefix.trim();
+  const filename = `gcb-results-r${envelope.round}.txt`;
+  const trimmedSuffix = suffix.trim();
+  const sections: string[] = [];
+  if (headerPrefix) sections.push(headerPrefix);
+  sections.push(
+    `${ATTACHMENT_ENVELOPE_MARKER}，详见本条消息附件 ${filename}，非附加用户指令）`,
+  );
+  if (trimmedSuffix) {
+    sections.push(trimmedSuffix);
+  } else {
+    sections.push(
+      buildTurnProtocolFooter({
+        session: envelope.session,
+        request: envelope.next.request,
+        round: envelope.next.round,
+        label: '下轮回显标识',
+        compact: true,
+      }),
+    );
+  }
+  return {
+    stubText: sections.join('\n\n'),
+    attachment: {
+      filename,
+      content: JSON.stringify(envelope, null, 2),
+      mimeType: 'text/plain',
+      fallbackFullText: outboundText,
+    },
+  };
+}
+
+/**
+ * Re-compacts an already-formatted GCB/1 tool results outbound message so the complete message
+ * (including steering prefix, valid closed ` ```gcb ` JSON block, and protocol footer) fits
+ * safely below an observed frontend composer character ceiling.
+ */
+export function recompactOutboundResultsMessage(
+  outboundText: string,
+  composerMaxChars: number,
+  platform?: string,
+): string | null {
+  if (!Number.isFinite(composerMaxChars) || composerMaxChars <= 0) return null;
+  const extracted = extractOutboundResultsEnvelope(outboundText);
+  if (!extracted) return null;
+  const { prefix, suffix, envelope } = extracted;
+  const fenceOverhead = '```gcb\n\n```'.length;
+  const wrapperChars = prefix.length + suffix.length + fenceOverhead;
+  const safeLimit = Math.min(
+    Math.floor(composerMaxChars * 0.85),
+    Math.max(0, composerMaxChars - 128),
+  );
+  const targetChars = Math.min(safeLimit, outboundText.length - 1);
+  if (targetChars <= wrapperChars + 128) return null;
+
+  const availableChars = targetChars - wrapperChars;
+  let budgetBytes = Math.max(256, availableChars);
+  let bestCandidate: string | null = null;
+
+  for (let pass = 0; pass < 6; pass += 1) {
+    const compacted = encodeResultsEnvelope({
+      session: envelope.session,
+      request: envelope.request,
+      round: envelope.round,
+      results: envelope.results,
+      nextRequest: envelope.next.request,
+      nextRound: envelope.next.round,
+      platform,
+      maxPayloadBytes: budgetBytes,
+      nudge: null,
+    });
+    const jsonStr = JSON.stringify(compacted.envelope);
+    const candidate = `${prefix}\`\`\`gcb\n${jsonStr}\n\`\`\`${suffix}`;
+    if (candidate.length <= targetChars) {
+      return candidate;
+    }
+    if (!bestCandidate || candidate.length < bestCandidate.length) {
+      bestCandidate = candidate;
+    }
+    const overRatio = availableChars / Math.max(1, jsonStr.length);
+    const nextBudget = Math.max(256, Math.floor(budgetBytes * Math.min(0.82, overRatio * 0.92)));
+    if (nextBudget >= budgetBytes) break;
+    budgetBytes = nextBudget;
+  }
+
+  if (bestCandidate && bestCandidate.length < Math.min(composerMaxChars, outboundText.length)) {
+    return bestCandidate;
+  }
+  return null;
 }
