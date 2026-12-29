@@ -188,7 +188,7 @@ export function renderProgressSettingsInspectorPane(
   );
   const minimizeButtonChk = document.createElement('input');
   minimizeButtonChk.type = 'checkbox';
-  minimizeButtonChk.checked = ctx.showInPageMinimizeButton !== false;
+  minimizeButtonChk.checked = ctx.showInPageMinimizeButton === true;
   minimizeButtonChk.dataset.testid = 'wb-toggle-inpage-minimize-button';
   minimizeButtonChk.addEventListener('change', () => {
     void ctx

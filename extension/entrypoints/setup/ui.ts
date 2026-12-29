@@ -101,7 +101,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     mode: 'agent' as PermissionMode,
     approvalPolicy: 'smart' as ApprovalPolicy,
     workbenchModeScope: 'per_conversation' as WorkbenchModeScope,
-    showInPageMinimizeButton: true,
+    showInPageMinimizeButton: false,
     autoSend: true,
     agentAllowedCommandsText: '',
     compactNativePageHistory: true,
@@ -1626,7 +1626,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       setField('workbenchModeScope', normalizeWorkbenchModeScope(p.workbenchModeScope));
     }
     if (p.showInPageMinimizeButton !== undefined || isInitial) {
-      setField('showInPageMinimizeButton', p.showInPageMinimizeButton !== false);
+      setField('showInPageMinimizeButton', p.showInPageMinimizeButton === true);
     }
     if (typeof p.autoSend === 'boolean') {
       setField('autoSend', p.autoSend);

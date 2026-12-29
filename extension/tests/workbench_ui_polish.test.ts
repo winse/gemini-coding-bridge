@@ -1711,6 +1711,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     ui.updateState(
       makeState({
         inPageWorkbenchMode: 'split',
+        preferences: { ...makeState().preferences, showInPageMinimizeButton: true },
         outputFilter: {
           enableBuiltinCompactor: true,
           enableRtk: false,
@@ -1735,8 +1736,8 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(splitBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('fullscreen');
     const collapseBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-collapse-inpage"]')!;
     expect(collapseBtn).not.toBeNull();
-    expect(collapseBtn.closest('.wb-topbar-left')).not.toBeNull();
-    expect(root.querySelector('.wb-topbar-left')?.firstElementChild).toBe(collapseBtn);
+    expect(collapseBtn.closest('.wb-topbar-right')).not.toBeNull();
+    expect(collapseBtn.nextElementSibling).toBe(splitBtn);
     collapseBtn.click();
     expect(controller.setInPageWorkbenchMode).toHaveBeenCalledWith('hidden');
     expect(splitBtn.nextElementSibling).toBe(rightBtn);
@@ -1747,6 +1748,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     ui.updateState(
       makeState({
         inPageWorkbenchMode: 'full',
+        preferences: { ...makeState().preferences, showInPageMinimizeButton: true },
         outputFilter: {
           enableBuiltinCompactor: false,
           enableRtk: false,
@@ -1787,14 +1789,12 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     const collapsedLeftBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-left"]')!;
     const collapsedRightBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!;
     expect(collapsedLeftBtn.closest('.wb-topbar-left')).not.toBeNull();
-    expect(root.querySelector('.wb-topbar-left')?.firstElementChild?.getAttribute('data-testid')).toBe(
-      'wb-btn-collapse-inpage',
-    );
-    expect(collapsedLeftBtn.previousElementSibling?.getAttribute('data-testid')).toBe(
-      'wb-btn-collapse-inpage',
-    );
+    expect(root.querySelector('.wb-topbar-left')?.firstElementChild).toBe(collapsedLeftBtn);
     expect(collapsedRightBtn.closest('.wb-topbar-right')).not.toBeNull();
     expect(collapsedRightBtn.previousElementSibling?.getAttribute('data-testid')).toBe('wb-btn-toggle-split');
+    expect(collapsedRightBtn.previousElementSibling?.previousElementSibling?.getAttribute('data-testid')).toBe(
+      'wb-btn-collapse-inpage',
+    );
     expect(collapsedRightBtn.nextElementSibling).toBeNull();
 
     root.remove();
@@ -2858,7 +2858,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(DEFAULT_PREFERENCES.mode).toBe('agent');
     expect(DEFAULT_PREFERENCES.approvalPolicy).toBe('smart');
     expect(DEFAULT_PREFERENCES.autoSend).toBe(true);
-    expect(DEFAULT_PREFERENCES.showInPageMinimizeButton).toBe(true);
+    expect(DEFAULT_PREFERENCES.showInPageMinimizeButton).toBe(false);
 
     const prevChrome = (globalThis as { chrome?: unknown }).chrome;
     (globalThis as { chrome?: unknown }).chrome = {
@@ -2872,7 +2872,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     try {
       const loaded = await loadPreferences();
       expect(loaded.mode).toBe('agent');
-      expect(loaded.showInPageMinimizeButton).toBe(true);
+      expect(loaded.showInPageMinimizeButton).toBe(false);
       expect(loaded.approvalPolicy).toBe('smart');
       expect(loaded.autoSend).toBe(true);
     } finally {

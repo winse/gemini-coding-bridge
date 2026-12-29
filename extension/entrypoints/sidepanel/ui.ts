@@ -533,7 +533,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       minimizeButtonRow.appendChild(el('span', 'gcb-muted', '显示页内工作台最小化按钮（Alt+Shift+G 仍可用）'));
       const minimizeButtonCheck = document.createElement('input');
       minimizeButtonCheck.type = 'checkbox';
-      minimizeButtonCheck.checked = state.preferences.showInPageMinimizeButton !== false;
+      minimizeButtonCheck.checked = state.preferences.showInPageMinimizeButton === true;
       minimizeButtonCheck.dataset.testid = 'toggle-inpage-minimize-button';
       minimizeButtonCheck.addEventListener('change', () => {
         void runAction(() =>
