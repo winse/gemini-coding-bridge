@@ -128,6 +128,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
       documentId: this.documentId,
       getHref: () => this.win.location.href,
       replaceDraft: options?.replaceDraft,
+      dedicatedWorker: options?.dedicatedWorker,
       attachment: options?.attachment,
       attachmentSettleTimeoutMs: options?.attachmentSettleTimeoutMs,
     });

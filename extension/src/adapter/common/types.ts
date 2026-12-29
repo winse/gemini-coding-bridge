@@ -119,6 +119,8 @@ export type AdapterEvent =
 export interface SendMessageOptions {
   /** Allow replacing an existing draft inside the composer (used when editing an unsent turn). */
   replaceDraft?: boolean;
+  /** Dedicated Dock worker tab may recover a stale controlled-editor value from a prior task. */
+  dedicatedWorker?: boolean;
   /** V7 P1: Optional `.txt` attachment payload for large tool results (>16 KiB). */
   attachment?: TextAttachmentPayload;
   /** Optional override for attachment upload settle timeout (default 6000ms, mainly for tests). */

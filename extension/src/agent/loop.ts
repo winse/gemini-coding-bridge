@@ -3063,6 +3063,7 @@ export class AgentRuntime {
           const sendText = activeAttachment ? activeAttachment.stubText : outboundText;
           const sendOpts = {
             ...(forceReplaceDraft || replaceDraft ? { replaceDraft: true } : {}),
+            ...(this.dedicatedWorker ? { dedicatedWorker: true } : {}),
             ...(options?.desiredModel ? { desiredModel: options.desiredModel } : {}),
             ...(activeAttachment ? { attachment: activeAttachment.attachment } : {}),
           };

@@ -34,6 +34,7 @@ export interface SendOptions {
   pollIntervalMs?: number;
   /** When true, overwrite an existing text draft in the composer instead of rejecting with USER_REJECTED. */
   replaceDraft?: boolean;
+  dedicatedWorker?: boolean;
   /** V7 P1: Optional `.txt` attachment payload for large tool results. */
   attachment?: TextAttachmentPayload;
   /** Optional settle timeout override for `.txt` attachment uploads. */
@@ -521,6 +522,7 @@ export async function sendMessageToGemini(
   let homeDraftSince: number | null = null;
   let truncationObservedDraft = '';
   let truncationObservedSince: number | null = null;
+  let forcedDomReplacement = false;
   let sawOwnDraft = alreadyPopulated;
   const noteDraftObserved = (draft: string): void => {
     if (sawOwnDraft || draft.length === 0) return;
@@ -714,7 +716,7 @@ export async function sendMessageToGemini(
       // A dedicated Dock tab may still replay the previous controlled-editor value
       // after clear+write. With explicit replacement authority, overwrite that value
       // a bounded number of times before treating it as a real user edit.
-      if (opts.replaceDraft && clickAttempts === 0 && activeInput && Date.now() < deadline) {
+      if (opts.dedicatedWorker && clickAttempts === 0 && activeInput && Date.now() < deadline) {
         if (homeInput && homeReplacementReplayAttempts < MAX_HOME_REPLACEMENT_REPLAYS) {
           await repopulateHomeReplacement();
           continue;
@@ -724,6 +726,33 @@ export async function sendMessageToGemini(
           clearComposer(doc, activeInput);
           await Promise.resolve();
           populateComposer(doc, activeInput, text);
+          await Promise.resolve();
+          continue;
+        }
+        if (opts.dedicatedWorker && !forcedDomReplacement) {
+          forcedDomReplacement = true;
+          clearComposer(doc, activeInput);
+          if (activeInput instanceof HTMLTextAreaElement || activeInput instanceof HTMLInputElement) {
+            const proto = activeInput instanceof HTMLTextAreaElement
+              ? HTMLTextAreaElement.prototype
+              : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            setter?.call(activeInput, text);
+            activeInput.dispatchEvent(new InputEvent('input', {
+              bubbles: true,
+              inputType: 'insertText',
+              data: text,
+            }));
+          } else {
+            activeInput.replaceChildren();
+            activeInput.textContent = text;
+            activeInput.dispatchEvent(new InputEvent('input', {
+              bubbles: true,
+              inputType: 'insertText',
+              data: text,
+            }));
+          }
+          activeInput.dispatchEvent(new Event('change', { bubbles: true }));
           await Promise.resolve();
           continue;
         }
