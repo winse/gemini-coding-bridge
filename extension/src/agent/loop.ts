@@ -266,6 +266,8 @@ export interface AgentRuntimeConfig {
   largePayloadAsAttachment?: boolean;
   /** V7 P1: Byte threshold above which tool results switch to `.txt` attachment transport (default `16384`). */
   attachmentThresholdBytes?: number;
+  /** Dedicated background worker tabs may replace a stale composer draft from a prior task. */
+  dedicatedWorker?: boolean;
 }
 
 export interface ContinueConversationInput {
@@ -401,6 +403,7 @@ export class AgentRuntime {
   private readonly aiPollIntervalMs: number;
   private readonly jobPollIntervalMs: number;
   private readonly subagentContext?: SubagentRuntimeContext;
+  private readonly dedicatedWorker: boolean;
   private mcpCatalog: McpCatalogRegistry;
   private readonly jobReactor: BackgroundJobReactor;
   private orchestrator: SubagentOrchestratorDelegate | null = null;
@@ -518,6 +521,7 @@ export class AgentRuntime {
     this.jobPollIntervalMs = config.jobPollIntervalMs ?? 800;
     this.enforceVerificationBeforeDone = config.enforceVerificationBeforeDone ?? false;
     this.subagentContext = config.subagentContext;
+    this.dedicatedWorker = config.dedicatedWorker === true;
     this.mcpCatalog = config.mcpCatalog ?? new McpCatalogRegistry();
     this.largePayloadAsAttachment = config.largePayloadAsAttachment !== false;
     this.attachmentThresholdBytes =
@@ -2863,6 +2867,7 @@ export class AgentRuntime {
     if (!cp || !outboundText) {
       return;
     }
+    const replaceDraft = Boolean(options?.replaceDraft || this.dedicatedWorker);
 
     const sendEpoch = this.runEpoch;
     const isSendStale = () => this.runEpoch !== sendEpoch || this.current !== cp;
@@ -2932,7 +2937,7 @@ export class AgentRuntime {
           ? this.pendingOutboundAttachment.stubText
           : null;
       if (!options?.forceResend && isOutboundDelivered(
-        preSnap, cp, outboundText, pendingAttachmentStub, options?.replaceDraft,
+        preSnap, cp, outboundText, pendingAttachmentStub, replaceDraft,
       )) {
         if (cp.binding.conversationKey === 'conv:new' && preSnap.conversationKey !== 'conv:new') {
           cp.binding.conversationKey = preSnap.conversationKey;
@@ -3057,7 +3062,7 @@ export class AgentRuntime {
         try {
           const sendText = activeAttachment ? activeAttachment.stubText : outboundText;
           const sendOpts = {
-            ...(forceReplaceDraft ? { replaceDraft: true } : {}),
+            ...(forceReplaceDraft || replaceDraft ? { replaceDraft: true } : {}),
             ...(options?.desiredModel ? { desiredModel: options.desiredModel } : {}),
             ...(activeAttachment ? { attachment: activeAttachment.attachment } : {}),
           };
@@ -3178,7 +3183,7 @@ export class AgentRuntime {
         ) {
           const auditSnap = await this.adapter.snapshot().catch(() => null);
           if (isSendStale()) return;
-          if (isOutboundDelivered(auditSnap, cp, outboundText, pendingAttachmentStub, options?.replaceDraft)) {
+          if (isOutboundDelivered(auditSnap, cp, outboundText, pendingAttachmentStub, replaceDraft)) {
             alreadySubmittedSnap = auditSnap;
             break;
           }
@@ -3244,7 +3249,7 @@ export class AgentRuntime {
         if (!options?.forceResend) {
           const checkSnap = await this.adapter.snapshot().catch(() => null);
           if (isSendStale()) return;
-          if (isOutboundDelivered(checkSnap, cp, outboundText, pendingAttachmentStub, options?.replaceDraft)) {
+          if (isOutboundDelivered(checkSnap, cp, outboundText, pendingAttachmentStub, replaceDraft)) {
             alreadySubmittedSnap = checkSnap;
             this.appendLog(
               'protocol',

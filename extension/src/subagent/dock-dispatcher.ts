@@ -555,6 +555,7 @@ export class DockDispatcher {
           aiTimeoutMs: prefs.aiTimeoutMs,
           aiTimeoutMaxRetries: prefs.aiTimeoutMaxRetries,
           mcpCatalog: this.opts.mcpCatalog,
+          dedicatedWorker: true,
         },
       );
       run.runtime = runtime;
@@ -691,6 +692,7 @@ export class DockDispatcher {
             aiTimeoutMs: prefs.aiTimeoutMs,
             aiTimeoutMaxRetries: prefs.aiTimeoutMaxRetries,
             mcpCatalog: this.opts.mcpCatalog,
+            dedicatedWorker: true,
           },
         );
         run.runtime = freshRuntime;
