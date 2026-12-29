@@ -784,6 +784,13 @@ export class FlowBackgroundCoordinator {
       // The route is supplied by the local Flow ledger and is validated as a same-origin
       // `/project/...` path before navigation.
       if (cmd.routeHint && /^\/project\/[^/]+(?:\/chat(?:\/|$)|$)/i.test(cmd.routeHint)) {
+        // Always land on the project canvas first. Reusing an old `/chat/<id>` route can retain
+        // stale image ingredients and an agent-mode state from a previous run, which makes a
+        // video retry look submitted while Flow never starts the requested render.
+        const projectCanvasPath = cmd.routeHint
+          .split(/[?#]/, 1)[0]!
+          .replace(/\/chat(?:\/.*)?$/i, '')
+          .replace(/\/$/, '');
         const currentTab = await chrome.tabs.get(tabId).catch(() => null);
         const currentUrl = currentTab?.url || currentTab?.pendingUrl || '';
         const currentPath = (() => {
@@ -793,8 +800,8 @@ export class FlowBackgroundCoordinator {
             return '';
           }
         })();
-        if (!/^\/project\/[^/]+(?:\/chat(?:\/|$)|$)/i.test(currentPath)) {
-          const routeUrl = new URL(cmd.routeHint, 'https://flow.google.com/').href;
+        if (currentPath !== projectCanvasPath) {
+          const routeUrl = new URL(projectCanvasPath, 'https://flow.google.com/').href;
           await chrome.tabs
             .update(tabId, { url: routeUrl, autoDiscardable: false })
             .catch(() => undefined);
