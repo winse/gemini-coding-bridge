@@ -11,7 +11,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-pub const DEFAULT_ASSET_TICKET_TTL: Duration = Duration::from_secs(60);
+// Flow can spend well over a minute hydrating the video composer before it
+// consumes a start-frame ticket. Keep the one-shot reference ticket alive for
+// the same practical window as upload tickets so a slow real run does not
+// turn into a misleading HTTP 410 selector failure.
+pub const DEFAULT_ASSET_TICKET_TTL: Duration = Duration::from_secs(600);
 pub const DEFAULT_UPLOAD_TICKET_TTL: Duration = Duration::from_secs(600);
 pub const MAX_FLOW_ASSET_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB cap for local reference frame images
 pub const MAX_FLOW_UPLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB cap for generated Flow images/videos
