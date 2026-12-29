@@ -939,7 +939,11 @@ export async function sendMessageToGemini(
           GEMINI_SELECTORS.composerInputs,
           (el) => !isInsideHostModalDialog(el),
         );
-  if (fallbackInput && clickAttempts === 0) {
+  // A visible send button can accept a synthetic `.click()` without dispatching the
+  // page's controlled submit handler. Give the same exact draft one final Enter path
+  // after click attempts too. The draft-match guard below prevents a second submission
+  // when the page already cleared the composer.
+  if (fallbackInput) {
     const preFallback = readDomSnapshot(doc, opts.getHref(), opts.documentId);
     const preGuard = validatePreconditions(preFallback, expected);
     if (preGuard) return preGuard;
