@@ -4,6 +4,7 @@ import {
   isPassiveInvisibleRecaptchaIframe,
 } from '../common/dom';
 import { probeFlowDomHealth, queryAllFlowAnchors, queryFlowAnchor } from './selectors';
+import { querySelectorAllDeep } from '../common/selector-health';
 import { FlowAssetCardSnapshot, FlowGenerationMode, FlowInspectSnapshot } from './types';
 
 export interface InspectFlowOptions {
@@ -505,6 +506,76 @@ export function detectActiveFlowMode(doc: Document): FlowGenerationMode | null {
 const NON_GALLERY_CARD_ANCESTOR_SELECTOR =
   'nav, header, flow-agent-centric-nav-rail, flow-agent-session-thumbnail, flow-header-user-icon';
 
+function firstDeepMatch<T extends Element>(root: ParentNode, selector: string): T | undefined {
+  return querySelectorAllDeep(root, selector)[0] as T | undefined;
+}
+
+function isExplicitFlowVideoCard(card: HTMLElement): boolean {
+  if (
+    card.matches(
+      'flow-video-tile, flow-generated-video, flow-video-card, [data-flow-media-type="video" i], [data-media-type="video" i], [data-kind="video" i], [data-stage="video" i], [data-testid*="video" i]',
+    )
+  ) {
+    return true;
+  }
+  const marker = [
+    card.getAttribute('aria-label'),
+    card.getAttribute('title'),
+    card.getAttribute('data-type'),
+    card.getAttribute('data-media-type'),
+    card.getAttribute('data-flow-media-type'),
+    card.getAttribute('data-stage'),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return /\bvideo\b|视频/i.test(marker);
+}
+
+function isLikelyImageThumbnailUrl(rawUrl: string): boolean {
+  if (/\.(?:jpe?g|png|webp|gif|avif|svg)(?:$|[?#])/i.test(rawUrl)) return true;
+  if (/=(?:[ws]\d+|rw|rj|rp)(?:-[a-z0-9]+)*(?:$|[?#])/i.test(rawUrl)) return true;
+  try {
+    return /^lh\d+\.googleusercontent\.com$/i.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function collectFlowCardUrls(card: HTMLElement): { mediaUrl?: string; downloadUrl?: string } {
+  const mediaCandidates: string[] = [];
+  const downloadCandidates: string[] = [];
+  const pushUnique = (target: string[], value: string | null | undefined): void => {
+    const trimmed = value?.trim();
+    if (trimmed && !target.includes(trimmed)) target.push(trimmed);
+  };
+  const video = firstDeepMatch<HTMLVideoElement>(card, 'video');
+  pushUnique(mediaCandidates, video?.currentSrc);
+  pushUnique(mediaCandidates, video?.getAttribute('src'));
+  pushUnique(mediaCandidates, firstDeepMatch<HTMLSourceElement>(card, 'video source')?.getAttribute('src'));
+  const attrElements = [card, ...querySelectorAllDeep(
+    card,
+    '[data-video-url], [data-media-url], [data-download-url], [data-video-src], [data-src], [data-url]',
+  )];
+  for (const el of attrElements) {
+    for (const attribute of ['data-video-url', 'data-media-url', 'data-download-url', 'data-video-src', 'data-src', 'data-url']) {
+      pushUnique(mediaCandidates, el.getAttribute(attribute));
+    }
+  }
+  for (const el of querySelectorAllDeep(
+    card,
+    'a[download], a[aria-label*="download" i], a[href*=".mp4" i], a[href*=".webm" i], a[href*=".mov" i]',
+  )) {
+    pushUnique(downloadCandidates, el.getAttribute('href'));
+    pushUnique(downloadCandidates, el.getAttribute('download-url'));
+    pushUnique(downloadCandidates, el.getAttribute('data-download-url'));
+  }
+  const videoUrl = mediaCandidates.find((url) => !isLikelyImageThumbnailUrl(url));
+  return {
+    ...(videoUrl ? { mediaUrl: videoUrl } : {}),
+    ...(downloadCandidates[0] ? { downloadUrl: downloadCandidates[0] } : {}),
+  };
+}
+
 /**
  * Reads only metadata already present in the Flow DOM. This is deliberately read-only and does
  * not click cards or trigger downloads. It gives the Host a way to reconcile outputs that were
@@ -519,14 +590,13 @@ export function discoverFlowAssetCards(doc: Document): FlowAssetCardSnapshot[] {
     if (card.closest(NON_GALLERY_CARD_ANCESTOR_SELECTOR)) continue;
     if (accepted.some((parent) => parent.contains(card))) continue;
     const element = card as HTMLElement;
-    const video = card.querySelector<HTMLVideoElement>('video[src], video');
-    const source = card.querySelector<HTMLSourceElement>('video source[src]');
-    const image = card.querySelector<HTMLImageElement>('img[src]');
-    const download = card.querySelector<HTMLAnchorElement>('a[download], a[aria-label*="download" i]');
-    const mediaUrl =
-      video?.currentSrc || video?.getAttribute('src') || source?.getAttribute('src') ||
-      image?.getAttribute('src') || undefined;
-    const downloadUrl = download?.href || download?.getAttribute('href') || undefined;
+    const video = firstDeepMatch<HTMLVideoElement>(card, 'video[src], video');
+    const source = firstDeepMatch<HTMLSourceElement>(card, 'video source[src]');
+    const image = firstDeepMatch<HTMLImageElement>(card, 'img[src]');
+    const cardUrls = collectFlowCardUrls(element);
+    const explicitVideo = isExplicitFlowVideoCard(element);
+    const mediaUrl = cardUrls.mediaUrl || (!video && !source && !explicitVideo ? image?.getAttribute('src') : undefined);
+    const downloadUrl = cardUrls.downloadUrl;
     const assetId =
       video?.getAttribute('data-media-id') ||
       image?.getAttribute('data-media-id') ||
@@ -540,7 +610,7 @@ export function discoverFlowAssetCards(doc: Document): FlowAssetCardSnapshot[] {
     seen.add(key);
     accepted.push(element);
     const ready = Boolean(mediaUrl || downloadUrl || element.hasAttribute('data-ready'));
-    const stage = video || source ? 'video' : 'image';
+    const stage = video || source || explicitVideo ? 'video' : 'image';
     const label = `${element.getAttribute('aria-label') ?? ''} ${element.getAttribute('title') ?? ''}`
       .replace(/\s+/g, ' ')
       .trim()

@@ -19,6 +19,7 @@ import {
 } from '../entrypoints/flow-net-hook.content';
 import {
   detectFlowCaptcha,
+  discoverFlowAssetCards,
   executeFlowShotInPage,
   FlowExtensionEvent,
   FLOW_NET_HANDSHAKE_EVENT,
@@ -3976,6 +3977,30 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(okOutcome.isInnerFailure).toBe(false);
     expect(okOutcome.item.ok).toBe(true);
     expect(okOutcome.item.error).toBeUndefined();
+  });
+
+  it('discovers a Flow video tile when the playable URL is exposed only by a deep download anchor', () => {
+    document.body.innerHTML = `
+      <main>
+        <flow-video-tile data-flow-asset-id="video_deep_01"></flow-video-tile>
+      </main>
+    `;
+    const tile = document.querySelector('flow-video-tile')!;
+    const shadow = tile.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <img src="https://flow.google.com/asb/poster=s1600-rw" />
+      <a download="01.mp4" href="https://storage.googleapis.com/aisandbox/clip_01.mp4">Download</a>
+    `;
+
+    const assets = discoverFlowAssetCards(document);
+    expect(assets).toContainEqual(
+      expect.objectContaining({
+        stage: 'video',
+        assetId: 'video_deep_01',
+        downloadUrl: 'https://storage.googleapis.com/aisandbox/clip_01.mp4',
+      }),
+    );
+    expect(assets.find((asset) => asset.assetId === 'video_deep_01')?.mediaUrl).toBeUndefined();
   });
 
   it(
