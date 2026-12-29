@@ -25,6 +25,12 @@ export const FLOW_TIERED_SELECTORS = {
       'flow-creative-agent-prompt-box [contenteditable="true"]',
       'flow-base-prompt-box [contenteditable="true"]',
       'flow-prompt-box [contenteditable="true"]',
+      'flow-creative-agent-prompt-box input',
+      'flow-base-prompt-box input',
+      'flow-prompt-box input',
+      'flow-creative-agent-prompt-box [role="textbox"]',
+      'flow-base-prompt-box [role="textbox"]',
+      'flow-prompt-box [role="textbox"]',
       'textarea[data-testid*="prompt" i]',
       '[data-testid*="flow-prompt" i] textarea',
       '[data-testid*="prompt-input" i]',
@@ -57,6 +63,10 @@ export const FLOW_TIERED_SELECTORS = {
   generateButton: {
     primary: [
       '[data-flow-anchor="generate-button"]',
+      'flow-generate-icon-button',
+      'flow-base-prompt-box flow-generate-icon-button',
+      'flow-creative-agent-prompt-box flow-generate-icon-button',
+      'flow-prompt-box flow-generate-icon-button',
       'button.generate-icon-button',
       'button[aria-label="Start generation" i]',
       'button[aria-label*="Start generation" i]',

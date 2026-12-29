@@ -19,6 +19,38 @@ export interface WaitForFlowPageReadyOptions extends InspectFlowOptions {
 
 const DEFAULT_FLOW_HYDRATION_TIMEOUT_MS = 8_000;
 const DEFAULT_FLOW_HYDRATION_POLL_MS = 200;
+const FLOW_COMPOSER_OPEN_TIMEOUT_MS = 3_000;
+
+function isFlowProjectRoute(locationHref: string): boolean {
+  try {
+    return /\/project\/[^/]+(?:\/|$)/i.test(new URL(locationHref).pathname);
+  } catch {
+    return /\/project\/[^/]+(?:\/|$)/i.test(locationHref);
+  }
+}
+
+async function ensureFlowComposerSurface(doc: Document, locationHref: string): Promise<void> {
+  if (!isFlowProjectRoute(locationHref) || queryFlowAnchor(doc, 'promptInput')) return;
+
+  const newChat = Array.from(
+    doc.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="New chat" i], button[title="New chat" i], [role="button"][aria-label="New chat" i]',
+    ),
+  ).find((el) => !isInsideGcbUi(el) && isElementVisible(el));
+  if (!newChat) return;
+
+  try {
+    newChat.click();
+  } catch {
+    return;
+  }
+
+  const deadline = Date.now() + FLOW_COMPOSER_OPEN_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (queryFlowAnchor(doc, 'promptInput')) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+  }
+}
 
 const KNOWN_FLOW_MODEL_PATTERNS: ReadonlyArray<{ pattern: RegExp; canonical: string }> = [
   { pattern: /\bnano\s*banana\s*3\b/i, canonical: 'nano-banana-3' },
@@ -587,6 +619,7 @@ export async function waitForFlowPageReady(
 ): Promise<FlowInspectSnapshot> {
   const resolveHref =
     typeof getLocationHref === 'function' ? getLocationHref : () => getLocationHref;
+  await ensureFlowComposerSurface(doc, resolveHref());
   const firstSnap = inspectFlowPage(doc, resolveHref(), opts);
   if (isFlowInspectTerminal(firstSnap)) {
     return firstSnap;

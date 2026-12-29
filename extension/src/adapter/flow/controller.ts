@@ -1292,6 +1292,10 @@ export function writeFlowPrompt(doc: Document, promptText: string): HTMLElement 
 
 const HIGH_PRIORITY_GENERATE_BUTTON_SELECTORS: readonly string[] = [
   '[data-flow-anchor="generate-button"]',
+  'flow-generate-icon-button',
+  'flow-base-prompt-box flow-generate-icon-button',
+  'flow-creative-agent-prompt-box flow-generate-icon-button',
+  'flow-prompt-box flow-generate-icon-button',
   'button.generate-icon-button',
   'button[aria-label="Start generation" i]',
   'button[aria-label="开始生成"]',
@@ -1303,7 +1307,7 @@ const HIGH_PRIORITY_GENERATE_BUTTON_SELECTORS: readonly string[] = [
 const NON_GENERATE_BUTTON_LABEL_RE =
   /\b(?:stop|cancel|abort|feedback|search|clear|close|dismiss|upload|attach|settings?|menu|sort|more\s+options|download|share)\b|停止|取消|反馈|搜索|清除|关闭|上传|设置|菜单|下载|分享/i;
 
-function isFlowGenerateButtonCandidateElement(btn: HTMLButtonElement): boolean {
+function isFlowGenerateButtonCandidateElement(btn: HTMLElement): boolean {
   if (btn.getAttribute('data-flow-anchor') === 'generate-button') {
     return true;
   }
@@ -1321,11 +1325,29 @@ function isFlowGenerateButtonCandidateElement(btn: HTMLButtonElement): boolean {
 }
 
 function isFlowGenerateButtonInteractable(
-  btn: HTMLButtonElement | null | undefined,
+  btn: HTMLElement | null | undefined,
 ): btn is HTMLButtonElement {
   if (!btn || !btn.isConnected) return false;
   if (!isFlowGenerateButtonCandidateElement(btn)) return false;
-  return isButtonInteractable(btn);
+  if (btn instanceof HTMLButtonElement) return isButtonInteractable(btn);
+  if (!isElementVisible(btn)) return false;
+  if (
+    btn.getAttribute('aria-disabled') === 'true' ||
+    btn.classList.contains('disabled') ||
+    btn.classList.contains('mat-mdc-button-disabled') ||
+    btn.classList.contains('mdc-icon-button--disabled')
+  ) {
+    return false;
+  }
+  const view = btn.ownerDocument?.defaultView;
+  if (view && typeof view.getComputedStyle === 'function') {
+    try {
+      if (view.getComputedStyle(btn).pointerEvents === 'none') return false;
+    } catch {
+      // Ignore detached node style lookup errors.
+    }
+  }
+  return true;
 }
 
 function resolveFlowComposerScope(
@@ -1397,7 +1419,8 @@ function findFlowGenerateButtonCandidate(
       let nodes: HTMLButtonElement[] = [];
       try {
         nodes = querySelectorAllDeep(scope, sel).filter(
-          (node): node is HTMLButtonElement => node instanceof HTMLButtonElement,
+          (node): node is HTMLButtonElement =>
+            node instanceof HTMLButtonElement || node.matches('flow-generate-icon-button'),
         );
       } catch {
         continue;
