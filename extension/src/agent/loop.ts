@@ -3165,7 +3165,39 @@ export class AgentRuntime {
           }
         }
 
-        const sendDecision = classifySendFailure(receipt.error);
+        // `UNKNOWN_OUTCOME` is normally terminal because a click may already have landed.
+        // When the exact payload is still present in the composer, however, the page has
+        // not accepted this attempt. Audit the live snapshot before deciding to pause so
+        // Dock can recover from a transient Gemini send acknowledgement without risking a
+        // duplicate prompt.
+        let retryableUnknownOutcome = false;
+        if (
+          receipt.error?.code === 'UNKNOWN_OUTCOME' &&
+          !options?.forceResend &&
+          attempt < maxSendAttempts
+        ) {
+          const auditSnap = await this.adapter.snapshot().catch(() => null);
+          if (isSendStale()) return;
+          if (isOutboundDelivered(auditSnap, cp, outboundText, pendingAttachmentStub, options?.replaceDraft)) {
+            alreadySubmittedSnap = auditSnap;
+            break;
+          }
+          const expectedDraft = activeAttachment ? activeAttachment.stubText : outboundText;
+          const auditDraft = (auditSnap as ConversationSnapshot | null)?.draft ?? '';
+          retryableUnknownOutcome = auditDraft.length > 0 && isSamePayloadText(auditDraft, expectedDraft);
+          if (retryableUnknownOutcome) {
+            this.appendLog(
+              'protocol',
+              '发送回执未确认，但输入框仍保留原消息且网页未记录该消息，准备安全重试',
+            );
+          }
+        }
+        const sendDecision = retryableUnknownOutcome
+          ? classifySendFailure({
+              ...receipt.error,
+              code: 'SEND_NOT_CONFIRMED',
+            })
+          : classifySendFailure(receipt.error);
         if (
           pending &&
           (receipt.error?.code === 'USER_REJECTED' ||
