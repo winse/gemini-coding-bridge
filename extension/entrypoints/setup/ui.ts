@@ -550,7 +550,16 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     const pickHostDirBtn = el('button', 'btn', '浏览…');
     pickHostDirBtn.type = 'button';
     pickHostDirBtn.dataset.testid = 'btn-pick-host-dir';
-    pickHostDirBtn.disabled = !hostReady || !controller.pickHostDir || hostDirBusy;
+    // Keep this recovery control available while the Host is disconnected.  The
+    // selected directory is what lets users repair a stale/missing native-host
+    // installation, so gating the picker on `hostReady` made that recovery path
+    // impossible.  The RPC still reports a clear error when the native host is
+    // unavailable, while a connected Host can open the native folder picker.
+    pickHostDirBtn.disabled = !idValid || !controller.pickHostDir || hostDirBusy;
+    if (!hostReady) {
+      pickHostDirBtn.title =
+        '当前未连接本地助手。请先运行 gcb-setup.exe；连接恢复后可在此浏览目录。';
+    }
     pickHostDirBtn.addEventListener('click', () => {
       if (!controller.pickHostDir || hostDirBusy) return;
       hostDirBusy = true;
@@ -576,7 +585,12 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           render();
           const msg = err instanceof Error ? err.message : String(err);
           if (!/cancel/i.test(msg)) {
-            showToast(msg, { kind: 'error' });
+            showToast(
+              /native messaging host|native host|host not found|host disconnected/i.test(msg)
+                ? `${msg} 请先运行 gcb-setup.exe 完成绑定并初始化 Host。`
+                : msg,
+              { kind: 'error' },
+            );
           }
         }
       })();

@@ -955,6 +955,41 @@ describe('SidePanel Settings Management Panel (Migrated Metadata)', () => {
     root.remove();
   });
 
+  it('keeps the Host directory browser available during connection recovery', async () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const disconnectedState = makeDashboardState({
+      hostConnected: false,
+      hostError: 'Native Host disconnected while awaiting response: Specified native messaging host not found.',
+    });
+    const pickHostDir = vi.fn(async () => {
+      throw new Error(disconnectedState.hostError!);
+    });
+
+    mountSetupPageApp(root, {
+      detectedExtensionId: VALID_EXT_ID,
+      checkConnection: vi.fn(async () => disconnectedState),
+      pickHostDir,
+      pickWorkspace: vi.fn(async () => disconnectedState),
+      savePreferences: vi.fn(async () => disconnectedState),
+      openGeminiWeb: vi.fn(async () => undefined),
+    }).updateDashboard(disconnectedState);
+
+    const browseButton = root.querySelector<HTMLButtonElement>('[data-testid="btn-pick-host-dir"]')!;
+    expect(browseButton.disabled).toBe(false);
+    browseButton.click();
+
+    await vi.waitFor(() => {
+      expect(pickHostDir).toHaveBeenCalledTimes(1);
+      expect(root.querySelector('[data-testid="setup-toast"]')?.textContent).toContain(
+        '请先运行 gcb-setup.exe 完成绑定并初始化 Host',
+      );
+    });
+
+    root.remove();
+  });
+
   it('surfaces version mismatch hint in SidePanel and Setup when extension manifest version differs from hostVersion', async () => {
     const prevChrome = (globalThis as { chrome?: unknown }).chrome;
     (globalThis as { chrome?: unknown }).chrome = {
