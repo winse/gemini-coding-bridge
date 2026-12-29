@@ -2951,22 +2951,10 @@ export function mountWorkbenchApp(
         void controller.setInPageWorkbenchMode?.(nextMode);
       });
 
-      const collapseBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
-        icon: createWorkbenchIcon('bp-drawer-right-filled', 'wb-svg-icon wb-bp-icon'),
-        label: '收起',
-        tip: '收起页内工作台，返回原网页（Alt+Shift+G 可随时呼出）',
-        testid: 'wb-btn-collapse-inpage',
-        tier: 1,
-        iconOnly: true,
-      });
-      collapseBtn.addEventListener('click', () => {
-        void controller.setInPageWorkbenchMode?.('hidden');
-      });
-
       if (rightEffectivelyOpen) {
-        topRight.append(geminiPill, splitBtn, collapseBtn);
+        topRight.append(geminiPill, splitBtn);
       } else {
-        topRight.append(geminiPill, createToggleRightBtn(true), splitBtn, collapseBtn);
+        topRight.append(geminiPill, splitBtn, createToggleRightBtn(true));
       }
     } else {
       if (rightEffectivelyOpen) {

@@ -505,6 +505,8 @@ export const DoneEnvelopeSchema = BaseHeaderSchema.extend({
 export const AskEnvelopeSchema = BaseHeaderSchema.extend({
   type: z.literal('ask'),
   question: z.string().min(1),
+  /** Optional choices for a human decision card. The first option is the recommended choice. */
+  options: z.array(z.string().trim().min(1).max(240)).min(2).max(4).optional(),
 }).strict();
 
 export const ToolResultItemSchema = z

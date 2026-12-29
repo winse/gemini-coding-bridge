@@ -8,6 +8,8 @@ import {
   appendStreamDecisionCardDescriptors,
   createDecisionCardsStore,
   DecisionCardsRenderContext,
+  extractDecisionOptions,
+  resolveDecisionChoices,
   resolveDecisionContinueAction,
 } from '../src/workbench/decision-cards';
 import {
@@ -163,6 +165,89 @@ describe('Extracted Decision Cards Module', () => {
     );
     expect(resolveDecisionContinueAction('是否需要我顺便清理旧缓存？').label).toBe('确认并继续');
     expect(resolveDecisionContinueAction('补充说明一下目标目录结构').label).toBe('按建议继续');
+  });
+
+  it('extracts explicit text alternatives and keeps the first option recommended', () => {
+    expect(extractDecisionOptions('请选择推进方式：① 修复上传链路 ② 网页手动生成 ③ 新会话接续')).toEqual([
+      '修复上传链路',
+      '网页手动生成',
+      '新会话接续',
+    ]);
+    expect(extractDecisionOptions('请选择：1）保留现状 2）切换通道')).toEqual([
+      '保留现状',
+      '切换通道',
+    ]);
+    expect(resolveDecisionChoices('请选择', ['推荐方案', '备用方案'])).toEqual([
+      { label: '推荐方案', recommended: true },
+      { label: '备用方案', recommended: false },
+    ]);
+  });
+
+  it('renders a popup for structured ask choices and sends the selected option', async () => {
+    const store = createDecisionCardsStore();
+    const controller = makeControllerStub();
+    const onSimpleContinueClick = vi.fn(async () => undefined);
+    const pausedState = makeBaseState({
+      checkpoint: makeBaseCheckpoint({
+        state: 'PAUSED',
+        aiQuestion: '请选择实现方向',
+        aiQuestionOptions: ['增量修复（推荐）', '重构后迁移'],
+        pauseReason: '等待用户选择',
+      }),
+    });
+    const descriptors: KeyedChildDescriptor[] = [];
+    appendStreamDecisionCardDescriptors(descriptors, {
+      store,
+      controller,
+      state: pausedState,
+      getState: () => pausedState,
+      checkpoint: pausedState.checkpoint!,
+      subagents: [],
+      currentPlatform: 'gemini',
+      isAutoSending: false,
+      isBoundConversationMismatch: false,
+      boundConvKey: 'gemini:abc12345',
+      activeConvKey: 'gemini:abc12345',
+      viewingSubagent: null,
+      formatConvShort: (k) => k,
+      render: vi.fn(),
+      showToast: vi.fn(),
+      hideTip: vi.fn(),
+      onInspectSubagent: vi.fn(),
+      onRequestCompact: vi.fn(),
+      onSimpleContinueClick,
+      onFailoverTo: vi.fn(async () => undefined),
+    });
+    const card = descriptors[0]!.build()!;
+    expect(card.querySelector<HTMLButtonElement>('[data-testid="wb-btn-send-continue"]')?.textContent).toBe(
+      '按推荐方案继续',
+    );
+    const trigger = card.querySelector<HTMLButtonElement>('[data-testid="wb-btn-select-decision"]')!;
+    expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger.getAttribute('aria-pressed')).toBe('false');
+    trigger.click();
+    const popover = document.querySelector<HTMLElement>('[data-testid="wb-decision-choice-popover"]')!;
+    expect(popover.hidden).toBe(false);
+    expect(popover.parentElement).toBe(document.body);
+    expect(popover.style.position).toBe('fixed');
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(trigger.getAttribute('aria-pressed')).toBe('true');
+    expect(popover.querySelector('[data-testid="wb-decision-choice-option-0"]')?.textContent).toContain(
+      '增量修复（推荐）',
+    );
+    expect(popover.querySelector('[data-testid="wb-decision-choice-option-0"]')?.textContent).toContain(
+      '推荐',
+    );
+    trigger.click();
+    expect(popover.hidden).toBe(true);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger.getAttribute('aria-pressed')).toBe('false');
+    trigger.click();
+    expect(popover.hidden).toBe(false);
+    popover.querySelector<HTMLButtonElement>('[data-testid="wb-decision-choice-option-1"]')!.click();
+    await Promise.resolve();
+    expect(onSimpleContinueClick).toHaveBeenCalledWith('重构后迁移', '「重构后迁移」');
   });
 
   it('renders cloud connector, safety approval, and file-lock conflict cards with full actions', async () => {

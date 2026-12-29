@@ -50,6 +50,65 @@ export function resolveDecisionContinueAction(question: string): DecisionContinu
   };
 }
 
+export interface DecisionChoice {
+  label: string;
+  recommended: boolean;
+}
+
+const DECISION_OPTION_MARKER =
+  '(?:[①②③④⑤⑥⑦⑧⑨⑩]|\\d{1,2}[.)、．）]|[A-Da-d][.)、．）]|方案\\s*[A-Da-d1-4][：:])';
+
+/**
+ * Extract explicit numbered / lettered alternatives from a plain-text ask.
+ * Deliberately requires at least two alternatives so ordinary prose is left
+ * on the existing single-action path.
+ */
+export function extractDecisionOptions(question: string): string[] {
+  const text = question.replace(/\r/g, '').trim();
+  if (!text) return [];
+  const optionRe = new RegExp(
+    `(?:^|[\\s。；;：:])\\s*${DECISION_OPTION_MARKER}\\s*([\\s\\S]*?)(?=(?:[\\s。；;：:])${DECISION_OPTION_MARKER}\\s*|$)`,
+    'gi',
+  );
+  const values: string[] = [];
+  for (const match of text.matchAll(optionRe)) {
+    const value = (match[1] ?? '')
+      .replace(/^[\s:：、.)）-]+/, '')
+      .replace(/[\s]+/g, ' ')
+      .trim()
+      .replace(/[。；;]+$/, '')
+      .trim();
+    if (value.length >= 2 && !values.includes(value)) values.push(value);
+    if (values.length >= 4) break;
+  }
+  return values.length >= 2 ? values : [];
+}
+
+/** Structured ask options take precedence. The protocol guarantees the first is recommended. */
+export function resolveDecisionChoices(
+  question: string,
+  structuredOptions?: readonly string[] | null,
+): DecisionChoice[] {
+  const normalized = (structuredOptions ?? [])
+    .filter((option): option is string => typeof option === 'string')
+    .map((option) => option.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .slice(0, 4);
+  const labels = normalized.length >= 2 ? normalized : extractDecisionOptions(question);
+  const markedRecommended = labels.findIndex((label) =>
+    /推荐|首选|recommended|preferred/i.test(label),
+  );
+  const orderedLabels =
+    markedRecommended > 0
+      ? [
+          labels[markedRecommended]!,
+          ...labels.slice(0, markedRecommended),
+          ...labels.slice(markedRecommended + 1),
+        ]
+      : labels;
+  return orderedLabels.map((label, index) => ({ label, recommended: index === 0 }));
+}
+
 export async function executeDecisionResume(
   ctx: Pick<
     DecisionCardsRenderContext,
@@ -235,6 +294,7 @@ export function buildPausedDecisionCardDescriptor(
       round: cp.round,
       platform: cp.platform ?? ctx.currentPlatform,
       aiQuestion: cp.aiQuestion ?? null,
+      aiQuestionOptions: cp.aiQuestionOptions ?? null,
       pauseReason: cp.pauseReason ?? null,
       driftPaused: Boolean(cp.driftPaused),
       refusalPaused: Boolean(cp.refusalPaused),
@@ -499,9 +559,174 @@ export function buildPausedDecisionCardDescriptor(
       btns.appendChild(compactBtn);
 
       if (!ctx.isBoundConversationMismatch) {
-        const decisionAction = cp.aiQuestion
+        const decisionChoices = cp.aiQuestion
+          ? resolveDecisionChoices(cp.aiQuestion, cp.aiQuestionOptions)
+          : [];
+        const inferredDecisionAction = cp.aiQuestion
           ? resolveDecisionContinueAction(cp.aiQuestion)
           : null;
+        const decisionAction =
+          decisionChoices.length >= 2
+            ? {
+                label: '按推荐方案继续',
+                message: decisionChoices[0]!.label,
+                tip: '直接采用选择列表中的推荐方案继续推进任务，也可以打开列表改选其他方案',
+              }
+            : inferredDecisionAction;
+        let decisionPicker: HTMLDivElement | null = null;
+        if (decisionChoices.length >= 2) {
+          const picker = el('div', 'wb-decision-choice-picker') as HTMLDivElement;
+          const choiceBtn = el(
+            'button',
+            'wb-btn wb-btn-primary',
+            store.simpleContinueInFlight ? '正在发送...' : '选择方案 ▾',
+          ) as HTMLButtonElement;
+          choiceBtn.type = 'button';
+          choiceBtn.disabled = store.simpleContinueInFlight;
+          choiceBtn.dataset.testid = 'wb-btn-select-decision';
+          choiceBtn.setAttribute('aria-haspopup', 'listbox');
+          choiceBtn.setAttribute('aria-expanded', 'false');
+          choiceBtn.setAttribute('aria-pressed', 'false');
+          choiceBtn.dataset.tip =
+            '打开或关闭 AI 提供的决策选项，推荐方案会置于第一项；也可直接在下方输入框手动回复';
+          choiceBtn.setAttribute('aria-description', choiceBtn.dataset.tip);
+
+          const popover = el('div', 'wb-decision-choice-popover') as HTMLDivElement;
+          popover.dataset.testid = 'wb-decision-choice-popover';
+          popover.setAttribute('role', 'listbox');
+          popover.setAttribute('aria-label', '选择 AI 建议的方案');
+          popover.hidden = true;
+          let isOpen = false;
+          let onDocumentPointerDown: ((event: PointerEvent) => void) | null = null;
+          let onDocumentKeyDown: ((event: KeyboardEvent) => void) | null = null;
+          let onViewportChange: (() => void) | null = null;
+          let portalObserver: MutationObserver | null = null;
+
+          const positionPopover = () => {
+            if (!isOpen || !choiceBtn.isConnected || !popover.isConnected) return;
+            const anchorRect = choiceBtn.getBoundingClientRect();
+            const viewportWidth = window.innerWidth || document.documentElement?.clientWidth || 1280;
+            const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 800;
+            const popoverWidth = popover.offsetWidth || Math.min(380, viewportWidth - 32);
+            const popoverHeight = popover.offsetHeight || Math.min(360, viewportHeight - 32);
+            const left = Math.max(8, Math.min(anchorRect.left, viewportWidth - popoverWidth - 8));
+            const top = Math.max(8, anchorRect.top - popoverHeight - 8);
+            popover.style.left = `${Math.round(left)}px`;
+            popover.style.top = `${Math.round(top)}px`;
+            popover.style.right = 'auto';
+            popover.style.bottom = 'auto';
+          };
+
+          const clearPortalListeners = () => {
+            if (onDocumentPointerDown) {
+              document.removeEventListener('pointerdown', onDocumentPointerDown, true);
+              onDocumentPointerDown = null;
+            }
+            if (onDocumentKeyDown) {
+              document.removeEventListener('keydown', onDocumentKeyDown, true);
+              onDocumentKeyDown = null;
+            }
+            if (onViewportChange) {
+              window.removeEventListener('resize', onViewportChange);
+              window.removeEventListener('scroll', onViewportChange, true);
+              onViewportChange = null;
+            }
+            portalObserver?.disconnect();
+            portalObserver = null;
+          };
+
+          const setOpen = (next: boolean) => {
+            if (next === isOpen) return;
+            isOpen = next;
+            if (isOpen) {
+              popover.hidden = false;
+              popover.style.position = 'fixed';
+              document.body.appendChild(popover);
+              onDocumentPointerDown = (event) => {
+                const target = event.target as Node | null;
+                if (target && !picker.contains(target) && !popover.contains(target)) {
+                  setOpen(false);
+                }
+              };
+              onDocumentKeyDown = (event) => {
+                if (event.key !== 'Escape') return;
+                event.preventDefault();
+                setOpen(false);
+                choiceBtn.focus();
+              };
+              onViewportChange = positionPopover;
+              document.addEventListener('pointerdown', onDocumentPointerDown, true);
+              document.addEventListener('keydown', onDocumentKeyDown, true);
+              window.addEventListener('resize', onViewportChange);
+              window.addEventListener('scroll', onViewportChange, true);
+              if (typeof MutationObserver !== 'undefined') {
+                portalObserver = new MutationObserver(() => {
+                  if (!choiceBtn.isConnected) setOpen(false);
+                });
+                portalObserver.observe(document.body, { childList: true, subtree: true });
+              }
+              positionPopover();
+            } else {
+              clearPortalListeners();
+              popover.hidden = true;
+              picker.appendChild(popover);
+              popover.style.position = '';
+              popover.style.left = '';
+              popover.style.top = '';
+              popover.style.right = '';
+              popover.style.bottom = '';
+            }
+            choiceBtn.setAttribute('aria-expanded', String(isOpen));
+            choiceBtn.setAttribute('aria-pressed', String(isOpen));
+            choiceBtn.classList.toggle('open', isOpen);
+          };
+
+          decisionChoices.forEach((choice, index) => {
+            const option = el(
+              'button',
+              `wb-decision-choice-option ${choice.recommended ? 'recommended' : ''}`.trim(),
+            ) as HTMLButtonElement;
+            option.type = 'button';
+            option.disabled = store.simpleContinueInFlight;
+            option.dataset.testid = `wb-decision-choice-option-${index}`;
+            option.dataset.choiceIndex = String(index);
+            option.dataset.recommended = String(choice.recommended);
+            option.setAttribute('role', 'option');
+            option.setAttribute('aria-selected', 'false');
+            option.setAttribute(
+              'aria-label',
+              choice.recommended ? `${choice.label}（推荐）` : choice.label,
+            );
+            const indexEl = el('span', 'wb-decision-choice-index', String(index + 1));
+            const body = el('span', 'wb-decision-choice-body');
+            body.appendChild(el('span', 'wb-decision-choice-label', choice.label));
+            if (choice.recommended) {
+              body.appendChild(el('span', 'wb-decision-choice-badge', '推荐'));
+            }
+            option.append(indexEl, body);
+            option.addEventListener('click', (event) => {
+              event.stopPropagation();
+              if (store.simpleContinueInFlight) return;
+              ctx.hideTip();
+              setOpen(false);
+              void ctx.onSimpleContinueClick(choice.label, `「${choice.label}」`);
+            });
+            popover.appendChild(option);
+          });
+
+          choiceBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (store.simpleContinueInFlight) return;
+            ctx.hideTip();
+            setOpen(!isOpen);
+          });
+          picker.append(choiceBtn, popover);
+          decisionPicker = picker;
+        }
+
+        // Keep the one-click recommended action first. The adjacent picker gives users
+        // the complete set of choices while preserving the established keyboard and
+        // automation affordance for the recommended path.
         const simpleContinueBtn = el(
           'button',
           'wb-btn',
@@ -526,6 +751,9 @@ export function buildPausedDecisionCardDescriptor(
           }
         });
         btns.appendChild(simpleContinueBtn);
+        if (decisionPicker) {
+          btns.appendChild(decisionPicker);
+        }
       }
 
       if (cp.timeoutPaused) {

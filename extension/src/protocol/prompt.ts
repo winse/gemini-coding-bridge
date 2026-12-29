@@ -321,6 +321,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     ...mcpLines,
     '[输出协议（每轮必带）]',
     '- 每一轮最终可见回复末尾必须且仅输出 1 个完整闭合的 ```gcb JSON 代码块，按当前状态三选一：继续调用工具用 type="calls"，任务全部完成用 type="done"，需要用户决策/补充信息用 type="ask"。',
+    '- type="ask" 需要用户在多个方案中选择时，附带 options 数组（2–4 个简短选项），第一个必须是你推荐的方案；没有明确选项时省略 options。',
     `- 必须严格回显本轮标识：v=${PROTOCOL_VERSION}、session="${ctx.session}"、request="${ctx.request}"、round=${ctx.round}（round 为 JSON 整数，不可加引号；每轮回传结果尾部都会给出下一轮最新标识）。`,
     '- 切勿调用 Canvas / Artifacts / Code Interpreter 承载 gcb 代码块（须直接在可见对话回复末尾内联输出）；切勿仅输出纯文本（如“接下来读取/继续检查…”行动预告或无 done 块的总结）；切勿只在思考过程（Thoughts）中写调用而让可见回复为空或缺少 ```gcb 块；切勿使用 ```json、裸 JSON 或输出多个 ```gcb 块。',
     '[输出格式示例]',
@@ -328,7 +329,7 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
     `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[{"id":"c1","name":"project_info","args":{}}]}`,
     '```',
     `完成示例：{"v":${PROTOCOL_VERSION},"type":"done","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
-    `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"..."}`,
+    `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"请选择实现方向","options":["推荐方案：保留现有接口并增量修复","方案 B：重构接口后迁移调用方"]}`,
     '',
     '[用户需求]',
     ctx.userTask.trim(),
@@ -633,7 +634,7 @@ export function buildRefusalSafeRecoveryPrompt(
     `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[${sampleCall}]}`,
     '```',
     `完成示例：{"v":${PROTOCOL_VERSION},"type":"done","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
-    `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"..."}`,
+    `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"请选择实现方向","options":["推荐方案：保留现有接口并增量修复","方案 B：重构接口后迁移调用方"]}`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -710,7 +711,7 @@ export function buildProtocolReminderPrompt(
     `{"v":${PROTOCOL_VERSION},"type":"calls","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"calls":[${sampleCall}]}`,
     '```',
     `完成示例：{"v":${PROTOCOL_VERSION},"type":"done","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"summary":"...","tests":"passed"|"failed"|"not_run"}`,
-    `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"..."}`,
+    `确认示例：{"v":${PROTOCOL_VERSION},"type":"ask","session":"${ctx.session}","request":"${ctx.request}","round":${ctx.round},"question":"请选择实现方向","options":["推荐方案：保留现有接口并增量修复","方案 B：重构接口后迁移调用方"]}`,
   ]
     .filter(Boolean)
     .join('\n');

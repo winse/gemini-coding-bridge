@@ -84,6 +84,45 @@ describe('GCB/1 Protocol Parser & Shared Contract Fixtures', () => {
     expect(res.kind).toBe('plain_text');
   });
 
+  it('parses optional ask choices and preserves their recommended-first order', () => {
+    const res = parseGcbMessage(
+      '```gcb\n' +
+        JSON.stringify({
+          v: 1,
+          type: 'ask',
+          session: 's1',
+          request: 'r1',
+          round: 1,
+          question: '请选择实现方向',
+          options: ['推荐方案：增量修复', '方案 B：重构迁移'],
+        }) +
+        '\n```',
+      { session: 's1', request: 'r1', round: 1 },
+    );
+    expect(res.kind).toBe('envelope');
+    if (res.kind === 'envelope' && res.envelope.type === 'ask') {
+      expect(res.envelope.options).toEqual(['推荐方案：增量修复', '方案 B：重构迁移']);
+    }
+  });
+
+  it('rejects ask choices outside the 2-4 item range', () => {
+    const res = parseGcbMessage(
+      '```gcb\n' +
+        JSON.stringify({
+          v: 1,
+          type: 'ask',
+          session: 's1',
+          request: 'r1',
+          round: 1,
+          question: '请选择',
+          options: ['仅一个选项'],
+        }) +
+        '\n```',
+      { session: 's1', request: 'r1', round: 1 },
+    );
+    expect(res.kind).toBe('error');
+  });
+
   it('enforces the single-turn budget with water-filling compaction and high utilization without truncating JSON syntax', () => {
     const hugeLines = Array.from({ length: 4500 }, (_, i) => `const line_${i} = "${'x'.repeat(40)}";`).join('\n');
     const smallFileText = 'export const small = true;\nexport const intact = 42;';

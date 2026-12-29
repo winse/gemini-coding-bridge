@@ -457,7 +457,7 @@ function inspectEnvelopeBodyIssues(
     const askRes = AskEnvelopeSchema.safeParse(identityFixed);
     if (!askRes.success) {
       pushIssue(
-        `Invalid 'ask' envelope: ${formatZodIssues(askRes.error.issues)}（ask 仅允许 v, type, session, request, round, question）`,
+        `Invalid 'ask' envelope: ${formatZodIssues(askRes.error.issues)}（ask 仅允许 v, type, session, request, round, question，可选 options 数组且为 2–4 个字符串）`,
       );
     }
   } else {

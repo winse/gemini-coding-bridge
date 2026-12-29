@@ -7,8 +7,11 @@ import {
 import {
   buildOutboundConfirmCardDescriptor,
   buildPausedDecisionCardDescriptor,
+  type DecisionChoice,
   executeDecisionResume,
+  extractDecisionOptions,
   resolveDecisionContinueAction,
+  resolveDecisionChoices,
 } from './pause-outbound-cards';
 import {
   createDecisionCardsStore,
@@ -56,7 +59,10 @@ export {
   type DecisionCardsControllerCallbacks,
   type DecisionCardsRenderContext,
   type DecisionCardsStore,
+  type DecisionChoice,
   type DecisionContinueAction,
   executeDecisionResume,
+  extractDecisionOptions,
   resolveDecisionContinueAction,
+  resolveDecisionChoices,
 };

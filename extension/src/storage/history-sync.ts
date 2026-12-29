@@ -105,6 +105,7 @@ interface ParsedGcbBlockMeta {
   type: 'calls' | 'ask' | 'done';
   summary?: string;
   question?: string;
+  options?: string[];
   tests?: 'not_run' | 'pending_retest' | 'passed' | 'failed' | 'unknown';
   calls?: Array<{ id: string; name: string; args: Record<string, unknown> }>;
 }
@@ -144,12 +145,20 @@ function parseFirstGcbBlock(blocks: readonly string[] | undefined): ParsedGcbBlo
         };
       }
       if (type === 'ask') {
+        const options = Array.isArray(obj.options)
+          ? obj.options
+              .filter((item): item is string => typeof item === 'string')
+              .map((item) => item.trim())
+              .filter(Boolean)
+              .slice(0, 4)
+          : undefined;
         return {
           session,
           request,
           round,
           type,
           question: typeof obj.question === 'string' ? obj.question.trim() : undefined,
+          ...(options && options.length > 0 ? { options } : {}),
         };
       }
       const calls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
@@ -1371,6 +1380,7 @@ export function forkCheckpointForBranchedConversation(
     aiTimeoutNextRetryAtMs: null,
     lastSubmittedOutboundText: null,
     aiQuestion: null,
+    aiQuestionOptions: null,
     finalSummary: null,
     logs: compactPersistedLogs(keptLogs, 500),
     messages: keptMessages,

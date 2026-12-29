@@ -1069,6 +1069,7 @@ export class AgentRuntime {
       consecutiveCapabilityRefusals: 0,
       platformBlockedPaused: false,
       aiQuestion: null,
+      aiQuestionOptions: null,
       finalSummary: null,
       logs: [
         {
@@ -1154,6 +1155,7 @@ export class AgentRuntime {
     cp.platformBlockedPaused = false;
     cp.platformBlockKind = null;
     cp.aiQuestion = null;
+    cp.aiQuestionOptions = null;
     cp.pendingNextRound = nextRound;
     cp.pendingNextRequestId = nextReq;
     cp.pendingOutboundText = [
@@ -1344,6 +1346,7 @@ export class AgentRuntime {
     cp.platformBlockedPaused = false;
     cp.platformBlockKind = null;
     cp.aiQuestion = null;
+    cp.aiQuestionOptions = null;
     cp.pendingApproval = null;
     cp.pendingFileLock = null;
     delete cp.domSynthesized;
@@ -2063,6 +2066,7 @@ export class AgentRuntime {
       cp.steeringQueue = [];
       cp.finalSummary = null;
       cp.aiQuestion = null;
+      cp.aiQuestionOptions = null;
       cp.pauseReason = null;
       cp.routeMismatchPaused = false;
       cp.driftPaused = false;
@@ -2303,6 +2307,7 @@ export class AgentRuntime {
     cp.steeringQueue = [];
     cp.finalSummary = null;
     cp.aiQuestion = null;
+    cp.aiQuestionOptions = null;
     cp.pauseReason = null;
     cp.routeMismatchPaused = false;
     cp.driftPaused = false;
@@ -2957,6 +2962,7 @@ export class AgentRuntime {
         cp.platformBlockedPaused = false;
     cp.platformBlockKind = null;
         cp.aiQuestion = null;
+        cp.aiQuestionOptions = null;
         this.resetAiRetryState(cp);
         this.clearStreamingPreview(cp);
         if (this.isStaleHistoricalSnapshot(preSnap, cp)) {
@@ -3265,6 +3271,7 @@ export class AgentRuntime {
       cp.platformBlockedPaused = false;
     cp.platformBlockKind = null;
       cp.aiQuestion = null;
+      cp.aiQuestionOptions = null;
       cp.pendingFileLock = null;
       this.resetAiRetryState(cp);
       this.clearStreamingPreview(cp);
@@ -3357,6 +3364,7 @@ export class AgentRuntime {
     cp.platformBlockedPaused = false;
     cp.platformBlockKind = null;
     cp.aiQuestion = null;
+    cp.aiQuestionOptions = null;
     cp.pendingFileLock = null;
     this.pendingFileLockBatch = null;
     const platformLabel = resolvePlatformStatusLabel(cp.platform);
@@ -3978,6 +3986,7 @@ export class AgentRuntime {
       cp.platformBlockedPaused = false;
     cp.platformBlockKind = null;
       cp.aiQuestion = null;
+      cp.aiQuestionOptions = null;
       cp.sendingOutbound = false;
       cp.pauseReason = null;
       cp.nativeConfirmationPending = snap.nativeConfirmationPending ?? null;
@@ -4372,6 +4381,7 @@ export class AgentRuntime {
       targetCp.sendingOutbound = false;
       targetCp.timeoutPaused = false;
       targetCp.aiQuestion = null;
+      targetCp.aiQuestionOptions = null;
       targetCp.driftPaused = false;
       targetCp.platformBlockedPaused = false;
       targetCp.routeMismatchPaused = false;
@@ -5634,11 +5644,13 @@ export class AgentRuntime {
       }
       if (this.subagentContext) {
         cp.aiQuestion = env.question;
+        cp.aiQuestionOptions = env.options ?? null;
         cp.finalSummary = `[需要主代理补充决策] ${env.question}`;
         await this.transitionToPaused(`子代理请求决策：${env.question}`);
         return;
       }
       cp.aiQuestion = env.question;
+      cp.aiQuestionOptions = env.options ?? null;
       this.appendLog('info', `AI 请求用户确认：${env.question}`);
       await this.transitionToPaused(`AI 需要你的确认：${env.question}`);
       return;

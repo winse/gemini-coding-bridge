@@ -1703,7 +1703,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     root.remove();
   });
 
-  it('renders BlueprintJS 16px SVG icons for topbar drawer, output filter, split/full, and collapse controls', () => {
+  it('renders BlueprintJS 16px SVG icons for topbar drawer, output filter, split/full, and right-pane controls', () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
     const controller = makeController();
@@ -1723,7 +1723,6 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     const filterPill = root.querySelector<HTMLButtonElement>('[data-testid="wb-topbar-output-filter-pill"]')!;
     const rightBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!;
     const splitBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-split"]')!;
-    const collapseBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-collapse-inpage"]')!;
 
     expect(leftBtn.classList.contains('wb-tool-icon-only')).toBe(true);
     expect(leftBtn.closest('.wb-topbar-left')).not.toBeNull();
@@ -1734,8 +1733,8 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(rightBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('double-chevron-right');
     expect(splitBtn.classList.contains('wb-tool-icon-only')).toBe(true);
     expect(splitBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('fullscreen');
-    expect(collapseBtn.classList.contains('wb-tool-icon-only')).toBe(true);
-    expect(collapseBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('drawer-right-filled');
+    expect(root.querySelector('[data-testid="wb-btn-collapse-inpage"]')).toBeNull();
+    expect(splitBtn.nextElementSibling).toBe(rightBtn);
 
     // Toggle left/right panes and switch to full mode + disabled filter -> icons reflect state and buttons move to panel left
     leftBtn.click();
@@ -1777,7 +1776,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       root.querySelector('[data-testid="wb-btn-toggle-split"] svg[data-bp-icon]')?.getAttribute('data-bp-icon'),
     ).toBe('split-columns');
 
-    // Collapse both panes again -> buttons return to their original center topbar slots
+    // Collapse both panes again -> the right-pane toggle occupies the trailing topbar slot
     expandedLeftBtn.click();
     root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!.click();
     const collapsedLeftBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-left"]')!;
@@ -1785,7 +1784,8 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(collapsedLeftBtn.closest('.wb-topbar-left')).not.toBeNull();
     expect(root.querySelector('.wb-topbar-left')?.firstElementChild).toBe(collapsedLeftBtn);
     expect(collapsedRightBtn.closest('.wb-topbar-right')).not.toBeNull();
-    expect(collapsedRightBtn.nextElementSibling?.getAttribute('data-testid')).toBe('wb-btn-toggle-split');
+    expect(collapsedRightBtn.previousElementSibling?.getAttribute('data-testid')).toBe('wb-btn-toggle-split');
+    expect(collapsedRightBtn.nextElementSibling).toBeNull();
 
     root.remove();
   });

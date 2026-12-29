@@ -281,6 +281,8 @@ export interface TaskCheckpoint {
   lastSubmittedOutboundText?: string | null;
   lastCompactionSavedPercent?: number;
   aiQuestion: string | null;
+  /** Structured options supplied by an AI `ask` envelope. The first option is recommended. */
+  aiQuestionOptions?: string[] | null;
   finalSummary: string | null;
   logs: ActivityLogEntry[];
   messages?: ChatMessage[];
