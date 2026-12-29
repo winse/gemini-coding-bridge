@@ -1990,6 +1990,43 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     );
     expect(hydratedDry.status).toBe('dry_run_ok');
 
+    // 5b. A direct project canvas may show only the media gallery until `New chat` is opened.
+    //     The adapter should open that composer automatically before applying the selector gate.
+    document.body.innerHTML = `
+      <main>
+        <button type="button" aria-label="New chat">New chat</button>
+      </main>
+    `;
+    const newChat = document.querySelector<HTMLButtonElement>('button[aria-label="New chat"]')!;
+    newChat.addEventListener('click', () => {
+      document.body.innerHTML = `
+        <main>
+          <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+          <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+        </main>
+      `;
+    });
+    const openedComposerDry = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/7296aaf3-ab97-41fb-bafd-f13e1237a32c',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-open-new-chat',
+        projectId: 'jing-ye-si-8s',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Moonlight over a Tang dynasty bedroom',
+        model: 'nano-banana-2',
+        aspectRatio: '9:16',
+        outputCount: 1,
+        dryRun: true,
+        targetRelPaths: ['jing-ye-si-8s/01_candidates/01_v1.webp'],
+      },
+      { pollIntervalMs: 20, hydrationTimeoutMs: 600 },
+    );
+    expect(openedComposerDry.status).toBe('dry_run_ok');
+
     // 6. FlowBackgroundCoordinator: un-minimizes reused Flow window, clears stale banner on tab close,
     //    recognizes mid-redirect `pendingUrl` login, and supports manual `inspectManagedFlowTab()`
     const reportedEvents: FlowExtensionEvent[] = [];

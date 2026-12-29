@@ -291,6 +291,56 @@ async function ensureDirectStudioCanvasRoute(
   return route;
 }
 
+/**
+ * Opens Flow's composer when a project canvas is showing only the media gallery.
+ *
+ * The current Flow UI keeps the prompt composer behind a visible `New chat` toolbar
+ * button on direct project routes. This is a normal navigation action, but use the
+ * trusted-input channel when it is available so the operation remains fully
+ * browser-automated and does not depend on a synthetic click being accepted.
+ */
+async function ensureFlowComposerReady(
+  doc: Document,
+  deps?: FlowControllerDeps,
+  opts?: { pollIntervalMs?: number; timeoutMs?: number },
+): Promise<boolean> {
+  if (queryFlowAnchor(doc, 'promptInput')) return true;
+
+  const newChat = Array.from(
+    doc.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="New chat" i], button[title="New chat" i], button[aria-label*="New chat" i]',
+    ),
+  ).find((el) => !isInsideGcbUi(el) && isElementVisible(el) && !el.disabled);
+  if (!newChat) return false;
+
+  const rect = newChat.getBoundingClientRect?.();
+  let dispatched = false;
+  if (
+    deps?.dispatchTrustedInput &&
+    rect &&
+    rect.width > 0 &&
+    rect.height > 0
+  ) {
+    const result = await deps.dispatchTrustedInput({
+      action: 'click',
+      buttonX: rect.left + rect.width / 2,
+      buttonY: rect.top + rect.height / 2,
+    }).catch(() => ({ ok: false as const }));
+    dispatched = result.ok;
+  }
+  if (!dispatched) {
+    newChat.click();
+  }
+
+  const pollMs = Math.max(20, Math.min(250, opts?.pollIntervalMs ?? 60));
+  const deadline = Date.now() + Math.max(250, opts?.timeoutMs ?? 5_000);
+  while (Date.now() < deadline) {
+    if (queryFlowAnchor(doc, 'promptInput')) return true;
+    await sleep(pollMs);
+  }
+  return Boolean(queryFlowAnchor(doc, 'promptInput'));
+}
+
 async function trySwitchFlowDirectSlashCommand(
   doc: Document,
   targetMode: FlowGenerationMode,
@@ -1813,7 +1863,7 @@ export async function executeFlowShotInPage(
 
   // 1. Zero-credit pre-flight safety & selector gate (waits briefly if Flow SPA is still hydrating)
   const initialDocHref = doc.location?.href;
-  const preflight = await waitForFlowPageReady(
+  let preflight = await waitForFlowPageReady(
     doc,
     () =>
       doc.location?.href && doc.location.href !== initialDocHref
@@ -1854,6 +1904,30 @@ export async function executeFlowShotInPage(
     });
     return { status: 'paused_needs_human', discoveredAssetIds: [] };
   }
+
+  // Flow's current direct project canvas can render the media gallery without a composer.
+  // Open its visible `New chat` surface before enforcing the required prompt/generate anchors.
+  // This keeps the operation fully automatic while avoiding blind selector guesses.
+  if (preflight.brokenAnchors.length > 0) {
+    const openedComposer = await ensureFlowComposerReady(doc, deps, {
+      pollIntervalMs: deps?.pollIntervalMs,
+      timeoutMs: deps?.hydrationTimeoutMs ?? DEFAULT_PREFLIGHT_HYDRATION_TIMEOUT_MS,
+    });
+    if (openedComposer) {
+      preflight = await waitForFlowPageReady(
+        doc,
+        () =>
+          doc.location?.href && doc.location.href !== initialDocHref
+            ? doc.location.href
+            : locationHref,
+        {
+          autoDisableAgentMode: true,
+          timeoutMs: deps?.hydrationTimeoutMs ?? DEFAULT_PREFLIGHT_HYDRATION_TIMEOUT_MS,
+          pollIntervalMs: deps?.pollIntervalMs,
+        },
+      );
+    }
+  }
   if (preflight.brokenAnchors.length > 0) {
     emit({
       type: 'flow.paused_needs_human',
@@ -1867,7 +1941,7 @@ export async function executeFlowShotInPage(
   // 1b. Auto-enter Direct Studio Media Grid (`/project/<id>`, non-chat) when running a real shot
   //     from `/` homepage, `/projects`, or `/project/<id>/chat/...` using Flow's normal navigation buttons.
   let activeRoute = preflight.activeRoute;
-  if (!cmd.dryRun) {
+  if (!cmd.dryRun && !/\/chat(?:\/|$)/i.test(preflight.activeRoute)) {
     const navigatedRoute = await ensureDirectStudioCanvasRoute(doc, activeRoute, {
       pollIntervalMs: deps?.pollIntervalMs,
     });
