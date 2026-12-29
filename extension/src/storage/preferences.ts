@@ -110,6 +110,8 @@ export interface BridgePreferences {
    * the global state acts as the default for new conversations; set `'shared'` to share one state globally.
    */
   workbenchModeScope?: WorkbenchModeScope;
+  /** Show the in-page workbench minimize button. The Alt+Shift+G shortcut remains available when hidden. */
+  showInPageMinimizeButton?: boolean;
   /**
    * Default is `true` (automatically continue turns by sending tool results back to the web model).
    */
@@ -196,6 +198,7 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   approvalPolicy: 'smart',
   followUpBehavior: 'queue',
   workbenchModeScope: 'per_conversation',
+  showInPageMinimizeButton: true,
   autoSend: true,
   selectedWorkspaceId: null,
   agentAllowedCommands: [],
@@ -260,6 +263,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     );
     merged.followUpBehavior = normalizeFollowUpBehavior(merged.followUpBehavior);
     merged.workbenchModeScope = normalizeWorkbenchModeScope(merged.workbenchModeScope);
+    merged.showInPageMinimizeButton = merged.showInPageMinimizeButton !== false;
     merged.maxConcurrentWorkers = clampConcurrency(merged.maxConcurrentWorkers);
     merged.preferredPlatform = normalizePlatform(merged.preferredPlatform);
     merged.aiTimeoutMs = clampPreferenceAiTimeoutMs(merged.aiTimeoutMs);
@@ -322,6 +326,7 @@ async function savePreferencesInternal(
   );
   next.followUpBehavior = normalizeFollowUpBehavior(next.followUpBehavior);
   next.workbenchModeScope = normalizeWorkbenchModeScope(next.workbenchModeScope);
+  next.showInPageMinimizeButton = next.showInPageMinimizeButton !== false;
   next.maxConcurrentWorkers = clampConcurrency(next.maxConcurrentWorkers);
   next.preferredPlatform = normalizePlatform(next.preferredPlatform);
   next.aiTimeoutMs = clampPreferenceAiTimeoutMs(next.aiTimeoutMs);

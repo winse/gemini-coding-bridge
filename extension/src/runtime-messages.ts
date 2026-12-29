@@ -456,6 +456,7 @@ export type SidePanelActionPayload =
         approvalPolicy?: ApprovalPolicy;
         followUpBehavior?: FollowUpBehavior;
         workbenchModeScope?: WorkbenchModeScope;
+        showInPageMinimizeButton?: boolean;
         autoSend?: boolean;
         agentAllowedCommands?: string[];
         selectedWorkspaceId?: string | null;

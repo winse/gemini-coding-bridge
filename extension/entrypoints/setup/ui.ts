@@ -23,6 +23,7 @@ export interface SetupPreferencesPatch {
   mode?: PermissionMode;
   approvalPolicy?: ApprovalPolicy;
   workbenchModeScope?: WorkbenchModeScope;
+  showInPageMinimizeButton?: boolean;
   autoSend?: boolean;
   agentAllowedCommands?: string[];
   selectedWorkspaceId?: string | null;
@@ -100,6 +101,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     mode: 'agent' as PermissionMode,
     approvalPolicy: 'smart' as ApprovalPolicy,
     workbenchModeScope: 'per_conversation' as WorkbenchModeScope,
+    showInPageMinimizeButton: true,
     autoSend: true,
     agentAllowedCommandsText: '',
     compactNativePageHistory: true,
@@ -132,6 +134,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       mode: form.mode,
       approvalPolicy: form.approvalPolicy,
       workbenchModeScope: form.workbenchModeScope,
+      showInPageMinimizeButton: form.showInPageMinimizeButton,
       autoSend: form.autoSend,
       agentAllowedCommands: parseAllowedCommandSignatures(form.agentAllowedCommandsText),
       compactNativePageHistory: form.compactNativePageHistory,
@@ -942,6 +945,27 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     wbScopeGroup.appendChild(wbScopeCards);
     prefCard.appendChild(wbScopeGroup);
 
+    const minimizeButtonRow = el('label', 'check-row');
+    const minimizeButtonBox = document.createElement('input');
+    minimizeButtonBox.type = 'checkbox';
+    minimizeButtonBox.checked = form.showInPageMinimizeButton;
+    minimizeButtonBox.dataset.testid = 'check-inpage-minimize-button';
+    minimizeButtonBox.addEventListener('change', () => {
+      form.showInPageMinimizeButton = minimizeButtonBox.checked;
+      autoSavePreferences(
+        form.showInPageMinimizeButton
+          ? '已自动保存：显示页内工作台最小化按钮'
+          : '已自动保存：隐藏页内工作台最小化按钮（Alt+Shift+G 快捷键仍可用）',
+        { showInPageMinimizeButton: form.showInPageMinimizeButton },
+        ['showInPageMinimizeButton'],
+      );
+    });
+    minimizeButtonRow.append(
+      minimizeButtonBox,
+      el('span', undefined, '显示页内工作台最小化按钮（隐藏按钮不会关闭最小化功能，仍可按 Alt+Shift+G）'),
+    );
+    prefCard.appendChild(minimizeButtonRow);
+
     if (form.mode === 'agent') {
       const cmdGroup = el('div', 'field-group');
       cmdGroup.append(
@@ -1600,6 +1624,9 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     }
     if (p.workbenchModeScope !== undefined || isInitial) {
       setField('workbenchModeScope', normalizeWorkbenchModeScope(p.workbenchModeScope));
+    }
+    if (p.showInPageMinimizeButton !== undefined || isInitial) {
+      setField('showInPageMinimizeButton', p.showInPageMinimizeButton !== false);
     }
     if (typeof p.autoSend === 'boolean') {
       setField('autoSend', p.autoSend);

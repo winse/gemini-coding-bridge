@@ -307,6 +307,7 @@ export interface RightInspectorSignatureParams {
   expandedMcpServers: ReadonlySet<string>;
   followUpBehavior: FollowUpBehavior;
   workbenchModeScope: WorkbenchModeScope | undefined;
+  showInPageMinimizeButton?: boolean;
   compactNativePageHistory: boolean;
   currentApprovalPolicy: ApprovalPolicy;
   bootstrapIncludeLessonDisciplineRule: boolean;
@@ -322,6 +323,7 @@ export interface RightInspectorSignatureParams {
 export function computeProgressStructuralSignature(params: {
   followUpBehavior: FollowUpBehavior;
   workbenchModeScope: WorkbenchModeScope | undefined;
+  showInPageMinimizeButton?: boolean;
   compactNativePageHistory: boolean;
   currentApprovalPolicy: ApprovalPolicy;
   bootstrapIncludeLessonDisciplineRule: boolean;
@@ -337,6 +339,7 @@ export function computeProgressStructuralSignature(params: {
       tab: 'progress',
       followUpBehavior: params.followUpBehavior,
       workbenchModeScope: normalizeWorkbenchModeScope(params.workbenchModeScope),
+      showInPageMinimizeButton: params.showInPageMinimizeButton,
       compactNativePageHistory: params.compactNativePageHistory,
       currentApprovalPolicy: params.currentApprovalPolicy,
       bootstrapIncludeLessonDisciplineRule: params.bootstrapIncludeLessonDisciplineRule,

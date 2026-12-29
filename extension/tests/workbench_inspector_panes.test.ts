@@ -499,6 +499,13 @@ describe('Extracted Right-Hand Inspector View Modules', () => {
       showToast: vi.fn(),
     });
 
+    const minimizeButton = progressPane.querySelector<HTMLInputElement>(
+      '[data-testid="wb-toggle-inpage-minimize-button"]',
+    )!;
+    minimizeButton.checked = false;
+    minimizeButton.dispatchEvent(new Event('change'));
+    expect(updatePreferences).toHaveBeenCalledWith({ showInPageMinimizeButton: false });
+
     progressPane.querySelector<HTMLButtonElement>('[data-testid="wb-pref-followup-steer"]')!.click();
     expect(updatePreferences).toHaveBeenCalledWith({ followUpBehavior: 'steer' });
 

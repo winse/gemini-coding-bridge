@@ -21,6 +21,7 @@ export interface ProgressSettingsInspectorPaneContext {
   followUpBehavior: FollowUpBehavior;
   currentApprovalPolicy: ApprovalPolicy;
   workbenchModeScope: WorkbenchModeScope | undefined;
+  showInPageMinimizeButton?: boolean;
   compactNativePageHistory: boolean;
   currentPlatformShort: string;
   activeSessionPlatform: WebModelPlatform | undefined;
@@ -32,6 +33,7 @@ export interface ProgressSettingsInspectorPaneContext {
   updatePreferences: (patch: {
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
+    showInPageMinimizeButton?: boolean;
     compactNativePageHistory?: boolean;
     bootstrapIncludeLessonDisciplineRule?: boolean;
     bootstrapIncludeGlobalLessons?: boolean;
@@ -176,6 +178,32 @@ export function renderProgressSettingsInspectorPane(
   }
   wbScopeRow.append(wbScopeInfo, wbScopeSeg);
   composerPrefCard.appendChild(wbScopeRow);
+
+  const minimizeButtonRow = el('label', 'wb-pref-row');
+  minimizeButtonRow.style.cursor = 'pointer';
+  const minimizeButtonInfo = el('div', 'wb-pref-info');
+  minimizeButtonInfo.append(
+    el('div', 'wb-pref-title', '显示页内工作台最小化按钮'),
+    el('div', 'wb-muted', '关闭后只隐藏按钮，最小化功能仍可通过 Alt+Shift+G 快捷键使用。'),
+  );
+  const minimizeButtonChk = document.createElement('input');
+  minimizeButtonChk.type = 'checkbox';
+  minimizeButtonChk.checked = ctx.showInPageMinimizeButton !== false;
+  minimizeButtonChk.dataset.testid = 'wb-toggle-inpage-minimize-button';
+  minimizeButtonChk.addEventListener('change', () => {
+    void ctx
+      .updatePreferences({ showInPageMinimizeButton: minimizeButtonChk.checked })
+      .then(() =>
+        ctx.showToast(
+          minimizeButtonChk.checked
+            ? '已显示页内工作台最小化按钮。'
+            : '已隐藏最小化按钮，Alt+Shift+G 快捷键仍可用。',
+        ),
+      )
+      .catch((err) => ctx.showToast(err instanceof Error ? err.message : String(err)));
+  });
+  minimizeButtonRow.append(minimizeButtonInfo, minimizeButtonChk);
+  composerPrefCard.appendChild(minimizeButtonRow);
 
   const compactNativePageHistory = ctx.compactNativePageHistory;
   const nativeDisplayRow = el('div', 'wb-pref-row');

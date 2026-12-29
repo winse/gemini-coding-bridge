@@ -1733,7 +1733,12 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(rightBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('double-chevron-right');
     expect(splitBtn.classList.contains('wb-tool-icon-only')).toBe(true);
     expect(splitBtn.querySelector('svg[data-bp-icon]')?.getAttribute('data-bp-icon')).toBe('fullscreen');
-    expect(root.querySelector('[data-testid="wb-btn-collapse-inpage"]')).toBeNull();
+    const collapseBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-collapse-inpage"]')!;
+    expect(collapseBtn).not.toBeNull();
+    expect(collapseBtn.closest('.wb-topbar-left')).not.toBeNull();
+    expect(root.querySelector('.wb-topbar-left')?.firstElementChild).toBe(collapseBtn);
+    collapseBtn.click();
+    expect(controller.setInPageWorkbenchMode).toHaveBeenCalledWith('hidden');
     expect(splitBtn.nextElementSibling).toBe(rightBtn);
 
     // Toggle left/right panes and switch to full mode + disabled filter -> icons reflect state and buttons move to panel left
@@ -1782,7 +1787,12 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     const collapsedLeftBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-left"]')!;
     const collapsedRightBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-toggle-right"]')!;
     expect(collapsedLeftBtn.closest('.wb-topbar-left')).not.toBeNull();
-    expect(root.querySelector('.wb-topbar-left')?.firstElementChild).toBe(collapsedLeftBtn);
+    expect(root.querySelector('.wb-topbar-left')?.firstElementChild?.getAttribute('data-testid')).toBe(
+      'wb-btn-collapse-inpage',
+    );
+    expect(collapsedLeftBtn.previousElementSibling?.getAttribute('data-testid')).toBe(
+      'wb-btn-collapse-inpage',
+    );
     expect(collapsedRightBtn.closest('.wb-topbar-right')).not.toBeNull();
     expect(collapsedRightBtn.previousElementSibling?.getAttribute('data-testid')).toBe('wb-btn-toggle-split');
     expect(collapsedRightBtn.nextElementSibling).toBeNull();
@@ -1790,6 +1800,23 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     root.remove();
   });
 
+  it('keeps the minimize shortcut affordance independent from the visible button preference', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const controller = makeController();
+    const ui = mountWorkbenchApp(root, controller, { embedded: true });
+
+    ui.updateState(
+      makeState({
+        inPageWorkbenchMode: 'full',
+        preferences: { ...makeState().preferences, showInPageMinimizeButton: false },
+      }),
+    );
+
+    expect(root.querySelector('[data-testid="wb-btn-collapse-inpage"]')).toBeNull();
+    expect(root.querySelector('[data-testid="wb-btn-toggle-split"]')).not.toBeNull();
+    root.remove();
+  });
   it('keeps chat stream pinned to bottom across async layout growth while respecting user upward scroll', async () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
@@ -2831,6 +2858,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(DEFAULT_PREFERENCES.mode).toBe('agent');
     expect(DEFAULT_PREFERENCES.approvalPolicy).toBe('smart');
     expect(DEFAULT_PREFERENCES.autoSend).toBe(true);
+    expect(DEFAULT_PREFERENCES.showInPageMinimizeButton).toBe(true);
 
     const prevChrome = (globalThis as { chrome?: unknown }).chrome;
     (globalThis as { chrome?: unknown }).chrome = {
@@ -2844,6 +2872,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     try {
       const loaded = await loadPreferences();
       expect(loaded.mode).toBe('agent');
+      expect(loaded.showInPageMinimizeButton).toBe(true);
       expect(loaded.approvalPolicy).toBe('smart');
       expect(loaded.autoSend).toBe(true);
     } finally {

@@ -214,6 +214,7 @@ export interface WorkbenchController {
     approvalPolicy?: ApprovalPolicy;
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
+    showInPageMinimizeButton?: boolean;
     compactNativePageHistory?: boolean;
     autoSend?: boolean;
     maxConcurrentWorkers?: number;
@@ -2582,6 +2583,8 @@ export function mountWorkbenchApp(
       rightEffectivelyOpen,
       isEmbedded,
       inPageMode,
+      showInPageMinimizeButton:
+        state?.preferences.showInPageMinimizeButton !== false,
       hostConnected: Boolean(state?.hostConnected),
       feedback: feedback
         ? [feedback.actor, feedback.actorLabel, feedback.isAnimating]
@@ -2630,6 +2633,28 @@ export function mountWorkbenchApp(
     const shouldRebuildTopbar = layoutFreshlyMounted || topbarSignature !== lastTopbarSignature;
     if (shouldRebuildTopbar) {
     const topLeft = el('div', 'wb-topbar-left');
+
+    // Keep the minimize action at the far left of the embedded workbench. The
+    // preference only controls this visible affordance. Alt+Shift+G remains a
+    // separate host-level shortcut and continues to work when the button is hidden.
+    if (
+      isEmbedded &&
+      inPageMode !== 'hidden' &&
+      state?.preferences.showInPageMinimizeButton !== false
+    ) {
+      const collapseBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
+        icon: createWorkbenchIcon('bp-drawer-right-filled', 'wb-svg-icon wb-bp-icon'),
+        label: '收起',
+        tip: '收起页内工作台，返回原网页（Alt+Shift+G 可随时呼出）',
+        testid: 'wb-btn-collapse-inpage',
+        tier: 1,
+        iconOnly: true,
+      }) as HTMLButtonElement;
+      collapseBtn.addEventListener('click', () => {
+        void controller.setInPageWorkbenchMode?.('hidden');
+      });
+      topLeft.appendChild(collapseBtn);
+    }
 
     if (!leftEffectivelyOpen) {
       topLeft.appendChild(createToggleLeftBtn());
@@ -3546,6 +3571,7 @@ export function mountWorkbenchApp(
         expandedMcpServers,
         followUpBehavior,
         workbenchModeScope: state?.preferences.workbenchModeScope,
+        showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton !== false,
         compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
         currentApprovalPolicy,
         bootstrapIncludeLessonDisciplineRule:
@@ -3584,6 +3610,7 @@ export function mountWorkbenchApp(
           ? computeProgressStructuralSignature({
               followUpBehavior,
               workbenchModeScope: state?.preferences.workbenchModeScope,
+              showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton !== false,
               compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
               currentApprovalPolicy,
               bootstrapIncludeLessonDisciplineRule:
@@ -3785,6 +3812,7 @@ export function mountWorkbenchApp(
             followUpBehavior,
             currentApprovalPolicy,
             workbenchModeScope: state?.preferences.workbenchModeScope,
+            showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton !== false,
             compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
             currentPlatformShort,
             activeSessionPlatform: cp?.platform ?? currentPlatform,

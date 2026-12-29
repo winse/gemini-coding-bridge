@@ -43,6 +43,7 @@ export interface SidePanelActions {
     approvalPolicy?: ApprovalPolicy;
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
+    showInPageMinimizeButton?: boolean;
     compactNativePageHistory?: boolean;
     autoSend?: boolean;
     agentAllowedCommands?: string[];
@@ -527,6 +528,20 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       });
       wbScopeRow.appendChild(wbScopeSelect);
       prefSection.appendChild(wbScopeRow);
+
+      const minimizeButtonRow = el('label', 'gcb-row');
+      minimizeButtonRow.appendChild(el('span', 'gcb-muted', '显示页内工作台最小化按钮（Alt+Shift+G 仍可用）'));
+      const minimizeButtonCheck = document.createElement('input');
+      minimizeButtonCheck.type = 'checkbox';
+      minimizeButtonCheck.checked = state.preferences.showInPageMinimizeButton !== false;
+      minimizeButtonCheck.dataset.testid = 'toggle-inpage-minimize-button';
+      minimizeButtonCheck.addEventListener('change', () => {
+        void runAction(() =>
+          actions.updatePreferences({ showInPageMinimizeButton: minimizeButtonCheck.checked }),
+        );
+      });
+      minimizeButtonRow.appendChild(minimizeButtonCheck);
+      prefSection.appendChild(minimizeButtonRow);
 
       const compactNativeRow = el('label', 'gcb-row');
       compactNativeRow.appendChild(
