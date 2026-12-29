@@ -1750,7 +1750,11 @@ impl FlowOrchestrator {
         let route_hint = ledger
             .pause_detail
             .as_deref()
-            .and_then(extract_flow_route_hint);
+            .and_then(extract_flow_route_hint)
+            .or_else(|| {
+                rec.and_then(|record| record.last_error.as_deref())
+                    .and_then(extract_flow_route_hint)
+            });
 
         let notify = Arc::new(Notify::new());
         {
