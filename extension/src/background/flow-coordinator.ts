@@ -737,6 +737,9 @@ export class FlowBackgroundCoordinator {
             ? p.mode
             : 'text_to_image',
         composedPrompt: String(p.composedPrompt ?? ''),
+        ...(typeof p.routeHint === 'string' && p.routeHint.trim()
+          ? { routeHint: p.routeHint.trim() }
+          : {}),
         model: String(p.model ?? ''),
         aspectRatio: p.aspectRatio === '9:16' ? '9:16' : '16:9',
         outputCount: p.outputCount === 2 ? 2 : 1,
@@ -773,6 +776,30 @@ export class FlowBackgroundCoordinator {
           detail: 'Could not open Google Flow browser tab.',
         });
         return;
+      }
+
+      // A browser restart can leave the managed Flow tab on the public home page even though
+      // the project ledger still contains the last known project canvas route. Reopen that
+      // trusted route before sending the shot command so the page adapter can find the composer.
+      // The route is supplied by the local Flow ledger and is validated as a same-origin
+      // `/project/...` path before navigation.
+      if (cmd.routeHint && /^\/project\/[^/]+(?:\/chat(?:\/|$)|$)/i.test(cmd.routeHint)) {
+        const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+        const currentUrl = currentTab?.url || currentTab?.pendingUrl || '';
+        const currentPath = (() => {
+          try {
+            return new URL(currentUrl).pathname;
+          } catch {
+            return '';
+          }
+        })();
+        if (!/^\/project\/[^/]+(?:\/chat(?:\/|$)|$)/i.test(currentPath)) {
+          const routeUrl = new URL(cmd.routeHint, 'https://flow.google.com/').href;
+          await chrome.tabs
+            .update(tabId, { url: routeUrl, autoDiscardable: false })
+            .catch(() => undefined);
+          await this.waitForTabComplete(tabId, 20_000).catch(() => undefined);
+        }
       }
 
       if (!cmd.dryRun && cmd.targetRelPaths.length > 0) {

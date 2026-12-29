@@ -65,6 +65,8 @@ export type FlowHostCommand =
       stage: FlowStage;
       mode: FlowGenerationMode;
       composedPrompt: string;
+      /** Optional previously observed Flow project/chat route used to recover from the home page. */
+      routeHint?: string;
       model: string;
       aspectRatio: FlowAspectRatio;
       outputCount: 1 | 2;

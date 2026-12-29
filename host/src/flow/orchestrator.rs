@@ -20,6 +20,27 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+/// Recover the last observed Flow project/chat route from a paused generation detail.
+/// The route is only used as a same-origin navigation hint after the browser returns to Flow's
+/// home page. Keep parsing deliberately strict so arbitrary detail text cannot become a URL.
+fn extract_flow_route_hint(detail: &str) -> Option<String> {
+    let route = detail
+        .split("route=")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| c == ')' || c == ',' || c == ';');
+    if route.starts_with("/project/")
+        && route
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_-?=&.%".contains(c))
+    {
+        Some(route.to_string())
+    } else {
+        None
+    }
+}
+
 pub const DEFAULT_MAX_CONCURRENT_FLOW_TASKS: usize = 1;
 /// Hard-locked to 1 because the Chrome extension operates a single managed Flow tab and
 /// single active `FlowDownloadRouter` expectation slot at a time.
@@ -1726,6 +1747,11 @@ impl FlowOrchestrator {
             }
         }
 
+        let route_hint = ledger
+            .pause_detail
+            .as_deref()
+            .and_then(extract_flow_route_hint);
+
         let notify = Arc::new(Notify::new());
         {
             let mut guard = self.inner.lock().unwrap();
@@ -1756,6 +1782,7 @@ impl FlowOrchestrator {
                 "stage": flow_stage,
                 "mode": mode,
                 "composedPrompt": composed_prompt,
+                "routeHint": route_hint,
                 "model": model,
                 "aspectRatio": manifest.defaults.aspect_ratio,
                 "outputCount": output_count,
