@@ -711,6 +711,23 @@ export async function sendMessageToGemini(
     }
 
     if (draftChanged(cur.draft)) {
+      // A dedicated Dock tab may still replay the previous controlled-editor value
+      // after clear+write. With explicit replacement authority, overwrite that value
+      // a bounded number of times before treating it as a real user edit.
+      if (opts.replaceDraft && clickAttempts === 0 && activeInput && Date.now() < deadline) {
+        if (homeInput && homeReplacementReplayAttempts < MAX_HOME_REPLACEMENT_REPLAYS) {
+          await repopulateHomeReplacement();
+          continue;
+        }
+        if (!homeInput && repopulateAttempts < MAX_REPOPULATE_ATTEMPTS) {
+          repopulateAttempts += 1;
+          clearComposer(doc, activeInput);
+          await Promise.resolve();
+          populateComposer(doc, activeInput, text);
+          await Promise.resolve();
+          continue;
+        }
+      }
       if (isComposerPrefixTruncation(cur.draft)) {
         if (truncationObservedSince === null || cur.draft.length > truncationObservedDraft.length) {
           truncationObservedDraft = cur.draft;
