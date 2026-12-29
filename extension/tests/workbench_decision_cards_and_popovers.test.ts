@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mountWorkbenchApp, WorkbenchController } from '../entrypoints/workbench/ui';
 import { BridgeDashboardState } from '../src/runtime-messages';
@@ -219,6 +221,7 @@ describe('Extracted Decision Cards Module', () => {
       onFailoverTo: vi.fn(async () => undefined),
     });
     const card = descriptors[0]!.build()!;
+    document.body.appendChild(card);
     expect(card.querySelector<HTMLButtonElement>('[data-testid="wb-btn-send-continue"]')?.textContent).toBe(
       '按推荐方案继续',
     );
@@ -226,6 +229,15 @@ describe('Extracted Decision Cards Module', () => {
     expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     expect(trigger.getAttribute('aria-pressed')).toBe('false');
+    // Collapsed state must not mount a fixed popover inside the stream container
+    expect(document.querySelector('[data-testid="wb-decision-choice-popover"]')).toBeNull();
+    const workbenchCss = readFileSync(
+      resolve(__dirname, '../entrypoints/workbench/style.css'),
+      'utf8',
+    );
+    expect(workbenchCss).toMatch(
+      /\.wb-decision-choice-popover\[hidden\]\s*\{[^}]*display:\s*none\s*!important;/,
+    );
     trigger.click();
     const popover = document.querySelector<HTMLElement>('[data-testid="wb-decision-choice-popover"]')!;
     expect(popover.hidden).toBe(false);
@@ -241,12 +253,17 @@ describe('Extracted Decision Cards Module', () => {
     );
     trigger.click();
     expect(popover.hidden).toBe(true);
+    expect(popover.isConnected).toBe(false);
+    expect(document.querySelector('[data-testid="wb-decision-choice-popover"]')).toBeNull();
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     expect(trigger.getAttribute('aria-pressed')).toBe('false');
     trigger.click();
     expect(popover.hidden).toBe(false);
+    expect(popover.isConnected).toBe(true);
     popover.querySelector<HTMLButtonElement>('[data-testid="wb-decision-choice-option-1"]')!.click();
     await Promise.resolve();
+    expect(popover.hidden).toBe(true);
+    expect(popover.isConnected).toBe(false);
     expect(onSimpleContinueClick).toHaveBeenCalledWith('重构后迁移', '「重构后迁移」');
   });
 

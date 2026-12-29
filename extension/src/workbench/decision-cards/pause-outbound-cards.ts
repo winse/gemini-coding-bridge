@@ -607,10 +607,22 @@ export function buildPausedDecisionCardDescriptor(
             const anchorRect = choiceBtn.getBoundingClientRect();
             const viewportWidth = window.innerWidth || document.documentElement?.clientWidth || 1280;
             const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 800;
+            const margin = 8;
+            const gap = 8;
             const popoverWidth = popover.offsetWidth || Math.min(380, viewportWidth - 32);
             const popoverHeight = popover.offsetHeight || Math.min(360, viewportHeight - 32);
-            const left = Math.max(8, Math.min(anchorRect.left, viewportWidth - popoverWidth - 8));
-            const top = Math.max(8, anchorRect.top - popoverHeight - 8);
+            const left = Math.max(
+              margin,
+              Math.min(anchorRect.left, viewportWidth - popoverWidth - margin),
+            );
+            const spaceAbove = anchorRect.top - margin;
+            const spaceBelow = viewportHeight - anchorRect.bottom - margin;
+            const openBelow = spaceAbove < popoverHeight + gap && spaceBelow > spaceAbove;
+            const rawTop = openBelow
+              ? anchorRect.bottom + gap
+              : anchorRect.top - popoverHeight - gap;
+            const maxTop = Math.max(margin, viewportHeight - popoverHeight - margin);
+            const top = Math.max(margin, Math.min(rawTop, maxTop));
             popover.style.left = `${Math.round(left)}px`;
             popover.style.top = `${Math.round(top)}px`;
             popover.style.right = 'auto';
@@ -669,7 +681,7 @@ export function buildPausedDecisionCardDescriptor(
             } else {
               clearPortalListeners();
               popover.hidden = true;
-              picker.appendChild(popover);
+              popover.remove();
               popover.style.position = '';
               popover.style.left = '';
               popover.style.top = '';
@@ -720,7 +732,7 @@ export function buildPausedDecisionCardDescriptor(
             ctx.hideTip();
             setOpen(!isOpen);
           });
-          picker.append(choiceBtn, popover);
+          picker.appendChild(choiceBtn);
           decisionPicker = picker;
         }
 

@@ -2264,6 +2264,10 @@ ul.md-list-nested ul.md-list-nested {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16), 0 2px 7px rgba(0, 0, 0, 0.06);
 }
 
+.wb-decision-choice-popover[hidden] {
+  display: none !important;
+}
+
 .wb-decision-choice-option {
   appearance: none;
   width: 100%;
