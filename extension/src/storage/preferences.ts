@@ -110,7 +110,7 @@ export interface BridgePreferences {
    * the global state acts as the default for new conversations; set `'shared'` to share one state globally.
    */
   workbenchModeScope?: WorkbenchModeScope;
-  /** Show the in-page workbench minimize button (default `false`). The Alt+Shift+G shortcut remains available when hidden. */
+  /** Show the in-page workbench minimize button (default `false`). The Alt+Shift+F shortcut remains available when hidden. */
   showInPageMinimizeButton?: boolean;
   /**
    * Default is `true` (automatically continue turns by sending tool results back to the web model).

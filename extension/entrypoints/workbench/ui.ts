@@ -2956,11 +2956,11 @@ export function mountWorkbenchApp(
       const embeddedTopbarButtons: HTMLElement[] = [geminiPill];
       if (inPageMode !== 'hidden' && state?.preferences.showInPageMinimizeButton === true) {
         // Keep the minimize action immediately to the left of the full-page/split button.
-        // Alt+Shift+G remains available when this optional button is hidden.
+        // Alt+Shift+F remains available when this optional button is hidden.
         const collapseBtn = toolItem('button', 'wb-btn wb-btn-ghost', {
           icon: createWorkbenchIcon('bp-drawer-right-filled', 'wb-svg-icon wb-bp-icon'),
           label: '收起',
-          tip: '收起页内工作台，返回原网页（Alt+Shift+G 可随时呼出）',
+          tip: '收起页内工作台，返回原网页（Alt+Shift+F 可随时呼出）',
           testid: 'wb-btn-collapse-inpage',
           tier: 1,
           iconOnly: true,

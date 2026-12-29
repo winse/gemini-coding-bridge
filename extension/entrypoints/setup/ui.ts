@@ -955,14 +955,14 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       autoSavePreferences(
         form.showInPageMinimizeButton
           ? '已自动保存：显示页内工作台最小化按钮'
-          : '已自动保存：隐藏页内工作台最小化按钮（Alt+Shift+G 快捷键仍可用）',
+          : '已自动保存：隐藏页内工作台最小化按钮（Alt+Shift+F 快捷键仍可用）',
         { showInPageMinimizeButton: form.showInPageMinimizeButton },
         ['showInPageMinimizeButton'],
       );
     });
     minimizeButtonRow.append(
       minimizeButtonBox,
-      el('span', undefined, '显示页内工作台最小化按钮（隐藏按钮不会关闭最小化功能，仍可按 Alt+Shift+G）'),
+      el('span', undefined, '显示页内工作台最小化按钮（隐藏按钮不会关闭最小化功能，仍可按 Alt+Shift+F）'),
     );
     prefCard.appendChild(minimizeButtonRow);
 

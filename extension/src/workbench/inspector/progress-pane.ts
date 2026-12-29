@@ -184,7 +184,7 @@ export function renderProgressSettingsInspectorPane(
   const minimizeButtonInfo = el('div', 'wb-pref-info');
   minimizeButtonInfo.append(
     el('div', 'wb-pref-title', '显示页内工作台最小化按钮'),
-    el('div', 'wb-muted', '关闭后只隐藏按钮，最小化功能仍可通过 Alt+Shift+G 快捷键使用。'),
+    el('div', 'wb-muted', '关闭后只隐藏按钮，最小化功能仍可通过 Alt+Shift+F 快捷键使用。'),
   );
   const minimizeButtonChk = document.createElement('input');
   minimizeButtonChk.type = 'checkbox';
@@ -197,7 +197,7 @@ export function renderProgressSettingsInspectorPane(
         ctx.showToast(
           minimizeButtonChk.checked
             ? '已显示页内工作台最小化按钮。'
-            : '已隐藏最小化按钮，Alt+Shift+G 快捷键仍可用。',
+            : '已隐藏最小化按钮，Alt+Shift+F 快捷键仍可用。',
         ),
       )
       .catch((err) => ctx.showToast(err instanceof Error ? err.message : String(err)));

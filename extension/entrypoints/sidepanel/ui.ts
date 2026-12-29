@@ -132,7 +132,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
     if (actions.openWorkbenchPage) {
       const wbBtn = el('button', 'gcb-btn gcb-btn-primary', '主工作台');
       wbBtn.dataset.testid = 'btn-open-workbench';
-      wbBtn.title = '在当前 Gemini / AI Studio 页面内直接打开主工作台（Alt+Shift+G）';
+      wbBtn.title = '在当前 Gemini / AI Studio 页面内直接打开主工作台（Alt+Shift+F）';
       wbBtn.addEventListener('click', () => {
         void runAction(() => actions.openWorkbenchPage!());
       });
@@ -530,7 +530,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       prefSection.appendChild(wbScopeRow);
 
       const minimizeButtonRow = el('label', 'gcb-row');
-      minimizeButtonRow.appendChild(el('span', 'gcb-muted', '显示页内工作台最小化按钮（Alt+Shift+G 仍可用）'));
+      minimizeButtonRow.appendChild(el('span', 'gcb-muted', '显示页内工作台最小化按钮（Alt+Shift+F 仍可用）'));
       const minimizeButtonCheck = document.createElement('input');
       minimizeButtonCheck.type = 'checkbox';
       minimizeButtonCheck.checked = state.preferences.showInPageMinimizeButton === true;

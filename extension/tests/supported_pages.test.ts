@@ -206,7 +206,7 @@ describe('strict supported model page detection', () => {
     expect(shadow.querySelector('iframe')).toBeNull();
 
     // Shortcut and programmatic open are blocked while unsupported
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'G', altKey: true, shiftKey: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', altKey: true, shiftKey: true }));
     expect(host.getMode()).toBe('hidden');
     expect(host.setMode('full')).toBe('hidden');
 

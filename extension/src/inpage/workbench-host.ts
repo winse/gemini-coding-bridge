@@ -317,7 +317,7 @@ export function mountInPageWorkbenchHost(
   launcherBtn.type = 'button';
   launcherBtn.className = 'gcb-launcher';
   launcherBtn.dataset.testid = 'gcb-inpage-launcher';
-  launcherBtn.title = '打开页内主工作台（Alt+Shift+G，可上下拖动）';
+  launcherBtn.title = '打开页内主工作台（Alt+Shift+F，可上下拖动）';
 
   const statusDot = doc.createElement('span');
   statusDot.className = 'gcb-launcher-dot';
@@ -1212,10 +1212,10 @@ export function mountInPageWorkbenchHost(
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.altKey && e.shiftKey && (e.key === 'G' || e.key === 'g')) {
+    if (e.altKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) {
       if (!isHostInteractive()) return;
       e.preventDefault();
-      setMode('toggle');
+      setMode(mode === 'hidden' ? 'full' : 'hidden');
     }
   };
 

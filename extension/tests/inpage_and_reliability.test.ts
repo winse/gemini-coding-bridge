@@ -528,6 +528,15 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     // Iframe stays preserved across hide/show!
     expect(shadow.querySelector('iframe')).toBe(iframe);
 
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'G', altKey: true, shiftKey: true }));
+    expect(handle.getMode()).toBe('hidden');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', altKey: true, shiftKey: true }));
+    expect(handle.getMode()).toBe('full');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'G', altKey: true, shiftKey: true }));
+    expect(handle.getMode()).toBe('full');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', altKey: true, shiftKey: true }));
+    expect(handle.getMode()).toBe('hidden');
+
     handle.dispose();
     expect(document.getElementById(INPAGE_WORKBENCH_HOST_ID)).toBeNull();
   });
