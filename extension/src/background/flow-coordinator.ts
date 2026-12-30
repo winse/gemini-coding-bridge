@@ -783,23 +783,29 @@ export class FlowBackgroundCoordinator {
       // trusted route before sending the shot command so the page adapter can find the composer.
       // The route is supplied by the local Flow ledger and is validated as a same-origin
       // `/project/...` path before navigation.
-      if (cmd.routeHint && /^\/project\/[^/]+(?:\/chat(?:\/|$)|$)/i.test(cmd.routeHint)) {
-        // Always land on the project canvas first. Reusing an old `/chat/<id>` route can retain
-        // stale image ingredients and an agent-mode state from a previous run, which makes a
-        // video retry look submitted while Flow never starts the requested render.
-        const projectCanvasPath = cmd.routeHint
+      const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+      const currentUrl = currentTab?.url || currentTab?.pendingUrl || '';
+      const currentPath = (() => {
+        try {
+          return new URL(currentUrl).pathname;
+        } catch {
+          return '';
+        }
+      })();
+      const routeSource =
+        cmd.routeHint && /^\/project\/[^/]+(?:\/(?:chat|edit)(?:\/|$)|$)/i.test(cmd.routeHint)
+          ? cmd.routeHint
+          : /^\/project\/[^/]+\/(?:chat|edit)(?:\/|$)/i.test(currentPath)
+            ? currentPath
+            : null;
+      if (routeSource) {
+        // Always land on the project canvas first. Reusing an old `/chat/<id>` or `/edit/<id>` route
+        // can retain stale image ingredients or stay trapped inside a media detail viewer, even when
+        // the ledger did not record a routeHint.
+        const projectCanvasPath = routeSource
           .split(/[?#]/, 1)[0]!
-          .replace(/\/chat(?:\/.*)?$/i, '')
+          .replace(/\/(?:chat|edit)(?:\/.*)?$/i, '')
           .replace(/\/$/, '');
-        const currentTab = await chrome.tabs.get(tabId).catch(() => null);
-        const currentUrl = currentTab?.url || currentTab?.pendingUrl || '';
-        const currentPath = (() => {
-          try {
-            return new URL(currentUrl).pathname;
-          } catch {
-            return '';
-          }
-        })();
         if (currentPath !== projectCanvasPath) {
           const routeUrl = new URL(projectCanvasPath, 'https://flow.google.com/').href;
           await chrome.tabs

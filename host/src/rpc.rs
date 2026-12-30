@@ -21,6 +21,7 @@ use crate::jobs::{
 use crate::journal::{OperationJournal, OperationState};
 use crate::leases::PathLeaseRegistry;
 use crate::mcp::{McpHubManager, McpServerConfig, LOCAL_MCP_PREFIX};
+use crate::browser::{preview_browser_mutation, BrowserCoordinator};
 use crate::dock::coordinator::DockCoordinator;
 use crate::flow::FlowSubsystem;
 use crate::mcp_server::LoopbackMcpManager;
@@ -90,6 +91,7 @@ struct HostInner {
     loopback_mcp: LoopbackMcpManager,
     dock: DockCoordinator,
     flow: FlowSubsystem,
+    browser: BrowserCoordinator,
     output_filter: OutputFilterManager,
     search_index: WorkspaceIndexManager,
     sessions: RwLock<HashMap<String, BoundSession>>,
@@ -139,6 +141,7 @@ impl HostServer {
                 loopback_mcp: LoopbackMcpManager::new(),
                 dock: DockCoordinator::new(),
                 flow: FlowSubsystem::new(),
+                browser: BrowserCoordinator::new(),
                 output_filter,
                 search_index: WorkspaceIndexManager::new(),
                 sessions: RwLock::new(HashMap::new()),
@@ -156,18 +159,24 @@ impl HostServer {
         &self.inner.flow
     }
 
+    pub fn browser(&self) -> &BrowserCoordinator {
+        &self.inner.browser
+    }
+
     pub fn attach_outbound_sender(
         &self,
         tx: tokio::sync::mpsc::UnboundedSender<OutboundNativeFrame>,
     ) {
         self.inner.dock.attach_outbound_sender(tx.clone());
-        self.inner.flow.attach_outbound_sender(tx);
+        self.inner.flow.attach_outbound_sender(tx.clone());
+        self.inner.browser.attach_outbound_sender(tx);
         self.inner.loopback_mcp.sync_daemon_extension_state(true);
     }
 
     pub fn detach_outbound_sender(&self) {
         self.inner.dock.detach_outbound_sender();
         self.inner.flow.detach_outbound_sender();
+        self.inner.browser.detach_outbound_sender();
         self.inner.loopback_mcp.sync_daemon_extension_state(false);
     }
 
@@ -347,6 +356,7 @@ impl HostServer {
             }
             "dock.resume" => self.handle_dock_resume(params),
             "dock.set_rate_limit_policy" => self.handle_dock_set_rate_limit_policy(params),
+            "browser.result" => self.inner.browser.handle_extension_result(params),
             m if m.starts_with("flow.") => self.dispatch_flow_rpc(m, params).await,
             other => Err(HostError::invalid_protocol(format!(
                 "Unknown RPC method '{other}'"
@@ -369,6 +379,12 @@ impl HostServer {
                 HostError::invalid_args("flowAdapterEnabled must be a boolean")
             })?;
             self.inner.flow.orchestrator.set_adapter_enabled(enabled);
+        }
+        if let Some(enabled) = params.get("browserControlEnabled") {
+            let enabled = enabled.as_bool().ok_or_else(|| {
+                HostError::invalid_args("browserControlEnabled must be a boolean")
+            })?;
+            self.inner.browser.set_enabled(enabled);
         }
         let selector_overrides = crate::selector_overrides::load_selector_overrides_snapshot(None);
         let current_exe = std::env::current_exe()
@@ -422,7 +438,8 @@ impl HostServer {
                 "policy.threeTier",
                 "lessons.globalCircuitBreaker",
                 "workspace.suggestFiles",
-                "workspace.mentionHydration"
+                "workspace.mentionHydration",
+                "browser.visionControl"
             ]
         }))
     }
@@ -673,7 +690,12 @@ impl HostServer {
                 { "name": "flow_init_project", "mutating": true, "signature": "flow_init_project(manifest, projectDirName?, overwriteManifest=false)" },
                 { "name": "flow_batch_run", "mutating": true, "signature": "flow_batch_run(stage='images'|'videos', projectId?, shotIds?, budget?, dryRun=false, force=false)" },
                 { "name": "flow_get_status", "mutating": false, "signature": "flow_get_status(projectId?, projectDir?)" },
-                { "name": "flow_assemble_video", "mutating": true, "signature": "flow_assemble_video(projectId?, outputFilename?, ttsVoice?, bgmDuckDb=-16, crossfadeSec=0.35, dryRun=false)" }
+                { "name": "flow_assemble_video", "mutating": true, "signature": "flow_assemble_video(projectId?, outputFilename?, ttsVoice?, bgmDuckDb=-16, crossfadeSec=0.35, dryRun=false)" },
+                { "name": "browser_list_tabs", "mutating": false, "signature": "browser_list_tabs(urlContains?, includeInternal=false)" },
+                { "name": "browser_screenshot", "mutating": false, "signature": "browser_screenshot(tabId?, urlMatch?, selector?, fullPage=false, annotate=false, format='jpeg'|'png', quality=72, maxWidth=1280, savePath?)" },
+                { "name": "browser_read_page", "mutating": false, "signature": "browser_read_page(tabId?, urlMatch?, selector?, includeText=true, includeInteractive=true, includeHtml=false, includeConsole=true, maxElements=80, maxTextChars=8000)" },
+                { "name": "browser_act", "mutating": true, "signature": "browser_act(action, tabId?, urlMatch?, ref?, selector?, x?, y?, text?, clearFirst?, key?, modifiers?, deltaX?, deltaY?, url?, openNewTab?, waitMs?, timeoutMs?)" },
+                { "name": "browser_eval", "mutating": true, "signature": "browser_eval(expression, tabId?, urlMatch?, awaitPromise=true)" }
             ]
         })
     }
@@ -906,6 +928,17 @@ impl HostServer {
                     HashMap::new(),
                 )?;
                 Ok(Self::preview_flow_mutation(operation_id, mode, tool_name, &args))
+            }
+            "browser_act" | "browser_eval" => {
+                self.inner.journal.lock().unwrap().record_prepared(
+                    operation_id,
+                    session_id,
+                    workspace_id,
+                    tool_name,
+                    &args_digest,
+                    HashMap::new(),
+                )?;
+                Ok(preview_browser_mutation(operation_id, mode, tool_name, &args))
             }
             _ => Ok(json!({
                 "operationId": operation_id,
@@ -1179,6 +1212,73 @@ impl HostServer {
                 }
             }
             ToolCategory::FlowRead => self.execute_flow_read(&root, tool_name, &args).await,
+            ToolCategory::BrowserRead => {
+                let wants_save = tool_name == "browser_screenshot"
+                    && args
+                        .get("savePath")
+                        .or_else(|| args.get("save_path"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                if wants_save && mode == PermissionMode::Ask {
+                    return Err(HostError::permission_denied(
+                        "Saving screenshots to workspace via 'savePath' is forbidden in 'Ask' mode",
+                    ));
+                }
+                self.inner
+                    .browser
+                    .execute_tool(tool_name, &args, Some(&root))
+                    .await
+            }
+            ToolCategory::BrowserMutate => {
+                self.inner.policy.lock().unwrap().authorize_tool_call(
+                    mode,
+                    workspace_id,
+                    session_id,
+                    operation_id,
+                    tool_name,
+                    &args,
+                    &[],
+                    approval_id,
+                )?;
+                {
+                    let mut j = self.inner.journal.lock().unwrap();
+                    if j.get(operation_id).is_none() {
+                        j.record_prepared(
+                            operation_id,
+                            session_id,
+                            workspace_id,
+                            tool_name,
+                            &args_digest,
+                            HashMap::new(),
+                        )?;
+                    }
+                    j.record_started(operation_id)?;
+                }
+                let outcome = self
+                    .inner
+                    .browser
+                    .execute_tool(tool_name, &args, Some(&root))
+                    .await;
+                match outcome {
+                    Ok(res_val) => {
+                        self.inner.journal.lock().unwrap().record_succeeded(
+                            operation_id,
+                            HashMap::new(),
+                            res_val.clone(),
+                        )?;
+                        Ok(res_val)
+                    }
+                    Err(err) => {
+                        let _ = self
+                            .inner
+                            .journal
+                            .lock()
+                            .unwrap()
+                            .record_failed(operation_id, err.clone());
+                        Err(err)
+                    }
+                }
+            }
             ToolCategory::FlowMutate => {
                 self.inner.policy.lock().unwrap().authorize_tool_call(
                     mode,

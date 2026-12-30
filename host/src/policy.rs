@@ -242,6 +242,8 @@ pub enum ToolCategory {
     LessonWrite,
     FlowRead,
     FlowMutate,
+    BrowserRead,
+    BrowserMutate,
     ExternalMcp,
 }
 
@@ -252,6 +254,11 @@ pub fn flow_requires_confirmation(name: &str, args: &Value) -> bool {
         && !args.get("dryRun").or_else(||args.get("dry_run")).and_then(Value::as_bool).unwrap_or(false)
         && (args.get("budget").is_some() || args.get("request_budget").is_some()
             || args.get("force").and_then(Value::as_bool) == Some(true))
+}
+
+/// Custom JS evaluation inside live browser tabs always requires explicit user approval.
+pub fn browser_requires_confirmation(name: &str, _args: &Value) -> bool {
+    name == "browser_eval"
 }
 
 pub fn classify_tool(name: &str) -> HostResult<ToolCategory> {
@@ -270,6 +277,10 @@ pub fn classify_tool(name: &str) -> HostResult<ToolCategory> {
         "flow_init_project" | "flow_batch_run" | "flow_assemble_video" => {
             Ok(ToolCategory::FlowMutate)
         }
+        "browser_list_tabs" | "browser_screenshot" | "browser_read_page" => {
+            Ok(ToolCategory::BrowserRead)
+        }
+        "browser_act" | "browser_eval" => Ok(ToolCategory::BrowserMutate),
         _ => Err(HostError::tool_not_found(format!("Unknown tool '{name}'"))),
     }
 }
@@ -407,7 +418,25 @@ impl PolicyEngine {
     ) -> HostResult<()> {
         let category = classify_tool(tool_name)?;
         match category {
-            ToolCategory::ReadSearch | ToolCategory::JobControl | ToolCategory::FlowRead => Ok(()),
+            ToolCategory::ReadSearch
+            | ToolCategory::JobControl
+            | ToolCategory::FlowRead
+            | ToolCategory::BrowserRead => Ok(()),
+            ToolCategory::BrowserMutate => match mode {
+                PermissionMode::Ask => Err(HostError::permission_denied(format!(
+                    "Browser control tool '{tool_name}' is forbidden in 'Ask' mode"
+                ))),
+                PermissionMode::Agent if !browser_requires_confirmation(tool_name, args) => Ok(()),
+                PermissionMode::Edit | PermissionMode::Agent => self.verify_and_consume_approval(
+                    approval_id,
+                    workspace_id,
+                    session_id,
+                    operation_id,
+                    tool_name,
+                    args,
+                    &[],
+                ),
+            },
             ToolCategory::LessonWrite => match mode {
                 PermissionMode::Ask => Err(HostError::permission_denied(
                     "Tool 'lesson_record' is forbidden in 'Ask' mode",

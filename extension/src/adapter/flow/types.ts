@@ -276,9 +276,13 @@ export interface FlowTrustedInputRequestMessage {
   action: FlowTrustedInputAction;
   promptX?: number;
   promptY?: number;
+  /** Temporary `data-gcb-trusted-target` token on the prompt element so CDP re-measures coordinates after debugger infobar reflow. */
+  promptMarker?: string;
   promptText?: string;
   buttonX?: number;
   buttonY?: number;
+  /** Temporary `data-gcb-trusted-target` token on the target button so CDP re-measures coordinates after debugger infobar reflow. */
+  buttonMarker?: string;
 }
 
 export type FlowTrustedInputResponseMessage =

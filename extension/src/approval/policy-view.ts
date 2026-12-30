@@ -4,6 +4,8 @@ import { ApprovalPolicy } from '../storage/preferences';
 
 export type { ApprovalPolicy };
 
+export type ApprovalDecision = 'allow_once' | 'allow_session' | 'reject';
+
 export interface ApprovalCardModel {
   operationId: string;
   headline: string;

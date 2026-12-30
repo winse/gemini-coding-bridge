@@ -329,6 +329,7 @@ describe('Extracted Decision Cards Module', () => {
     expect(controller.focusGeminiTab).toHaveBeenCalledTimes(1);
 
     const approvalEl = descriptors[1]!.build()!;
+    document.body.appendChild(approvalEl);
     expect(approvalEl.dataset.testid).toBe('wb-inline-approval');
     expect(
       approvalEl.querySelector('[data-testid="wb-approval-source-pill"]')?.textContent,
@@ -340,6 +341,36 @@ describe('Extracted Decision Cards Module', () => {
     expect(controller.decideApproval).toHaveBeenCalledWith('allow_once', {
       setApprovalPolicy: 'full_access',
     });
+
+    // Split-button dropdown offers session-wide allow without changing global policy
+    const menuBtn = approvalEl.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-btn-approve-menu"]',
+    )!;
+    expect(menuBtn).not.toBeNull();
+    expect(document.querySelector('[data-testid="wb-approve-dropdown-menu"]')).toBeNull();
+    menuBtn.click();
+    const dropdown = document.querySelector<HTMLElement>(
+      '[data-testid="wb-approve-dropdown-menu"]',
+    )!;
+    expect(dropdown).not.toBeNull();
+    expect(dropdown.hidden).toBe(false);
+    expect(dropdown.textContent).toContain('允许一次并继续');
+    expect(dropdown.textContent).toContain('本次会话内都允许');
+
+    // Escape closes the menu cleanly
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(document.querySelector('[data-testid="wb-approve-dropdown-menu"]')).toBeNull();
+
+    // Re-open and pick "本次会话内都允许"
+    menuBtn.click();
+    const sessionOpt = document.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-btn-approve-opt-session"]',
+    )!;
+    expect(sessionOpt).not.toBeNull();
+    sessionOpt.click();
+    expect(controller.decideApproval).toHaveBeenCalledWith('allow_session');
+    expect(document.querySelector('[data-testid="wb-approve-dropdown-menu"]')).toBeNull();
+    approvalEl.remove();
 
     // Now test File-Lock Conflict Decision card when pendingApproval is cleared
     const lockState = makeBaseState({

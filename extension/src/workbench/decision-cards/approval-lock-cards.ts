@@ -128,11 +128,172 @@ export function buildSafetyApprovalCardDescriptor(
       }
       const btns = el('div', 'wb-composer-left');
       btns.style.flexWrap = 'wrap';
-      const allowBtn = el('button', 'wb-btn wb-btn-attention', '允许一次并继续 →');
+      const allowGroup = el('div', 'wb-approval-split-group') as HTMLDivElement;
+      const allowBtn = el(
+        'button',
+        'wb-btn wb-btn-attention wb-split-btn-main',
+        '允许一次并继续 →',
+      ) as HTMLButtonElement;
       allowBtn.type = 'button';
       allowBtn.dataset.testid = 'wb-btn-approve';
       allowBtn.addEventListener('click', () => void ctx.controller.decideApproval('allow_once'));
-      btns.appendChild(allowBtn);
+
+      const menuBtn = el(
+        'button',
+        'wb-btn wb-btn-attention wb-split-btn-toggle',
+      ) as HTMLButtonElement;
+      menuBtn.type = 'button';
+      menuBtn.dataset.testid = 'wb-btn-approve-menu';
+      menuBtn.title = '更多允许选项（如：本次会话内都允许）';
+      menuBtn.setAttribute('aria-label', '更多允许选项');
+      menuBtn.setAttribute('aria-haspopup', 'menu');
+      menuBtn.setAttribute('aria-expanded', 'false');
+      menuBtn.appendChild(createWorkbenchIcon('chevron-down', 'wb-svg-icon'));
+
+      const dropdown = el('div', 'wb-approval-split-menu') as HTMLDivElement;
+      dropdown.dataset.testid = 'wb-approve-dropdown-menu';
+      dropdown.setAttribute('role', 'menu');
+      dropdown.setAttribute('aria-label', '允许选项');
+      dropdown.hidden = true;
+      let menuOpen = false;
+      let onDocPointerDown: ((event: PointerEvent) => void) | null = null;
+      let onDocKeyDown: ((event: KeyboardEvent) => void) | null = null;
+      let onViewportChange: (() => void) | null = null;
+      let portalObserver: MutationObserver | null = null;
+
+      const positionDropdown = () => {
+        if (!menuOpen || !allowGroup.isConnected || !dropdown.isConnected) return;
+        const anchorRect = allowGroup.getBoundingClientRect();
+        const viewportWidth = window.innerWidth || document.documentElement?.clientWidth || 1280;
+        const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 800;
+        const margin = 8;
+        const gap = 6;
+        const menuWidth = dropdown.offsetWidth || Math.min(288, viewportWidth - 24);
+        const menuHeight = dropdown.offsetHeight || 126;
+        const left = Math.max(
+          margin,
+          Math.min(anchorRect.left, viewportWidth - menuWidth - margin),
+        );
+        const spaceBelow = viewportHeight - anchorRect.bottom - margin;
+        const spaceAbove = anchorRect.top - margin;
+        const openBelow = spaceBelow >= menuHeight + gap || spaceBelow >= spaceAbove;
+        const rawTop = openBelow
+          ? anchorRect.bottom + gap
+          : anchorRect.top - menuHeight - gap;
+        const maxTop = Math.max(margin, viewportHeight - menuHeight - margin);
+        const top = Math.max(margin, Math.min(rawTop, maxTop));
+        dropdown.style.left = `${Math.round(left)}px`;
+        dropdown.style.top = `${Math.round(top)}px`;
+        dropdown.style.right = 'auto';
+        dropdown.style.bottom = 'auto';
+      };
+
+      const clearMenuListeners = () => {
+        if (onDocPointerDown) {
+          document.removeEventListener('pointerdown', onDocPointerDown, true);
+          onDocPointerDown = null;
+        }
+        if (onDocKeyDown) {
+          document.removeEventListener('keydown', onDocKeyDown, true);
+          onDocKeyDown = null;
+        }
+        if (onViewportChange) {
+          window.removeEventListener('resize', onViewportChange);
+          window.removeEventListener('scroll', onViewportChange, true);
+          onViewportChange = null;
+        }
+        portalObserver?.disconnect();
+        portalObserver = null;
+      };
+
+      const setMenuOpen = (next: boolean) => {
+        if (next === menuOpen) return;
+        menuOpen = next;
+        if (menuOpen) {
+          dropdown.hidden = false;
+          dropdown.style.position = 'fixed';
+          document.body.appendChild(dropdown);
+          onDocPointerDown = (event) => {
+            const target = event.target as Node | null;
+            if (target && !allowGroup.contains(target) && !dropdown.contains(target)) {
+              setMenuOpen(false);
+            }
+          };
+          onDocKeyDown = (event) => {
+            if (event.key !== 'Escape') return;
+            event.preventDefault();
+            setMenuOpen(false);
+            menuBtn.focus();
+          };
+          onViewportChange = positionDropdown;
+          document.addEventListener('pointerdown', onDocPointerDown, true);
+          document.addEventListener('keydown', onDocKeyDown, true);
+          window.addEventListener('resize', onViewportChange);
+          window.addEventListener('scroll', onViewportChange, true);
+          if (typeof MutationObserver !== 'undefined') {
+            portalObserver = new MutationObserver(() => {
+              if (!allowGroup.isConnected) setMenuOpen(false);
+            });
+            portalObserver.observe(document.body, { childList: true, subtree: true });
+          }
+          positionDropdown();
+        } else {
+          clearMenuListeners();
+          dropdown.hidden = true;
+          dropdown.remove();
+          dropdown.style.position = '';
+          dropdown.style.left = '';
+          dropdown.style.top = '';
+          dropdown.style.right = '';
+          dropdown.style.bottom = '';
+        }
+        menuBtn.setAttribute('aria-expanded', String(menuOpen));
+        menuBtn.classList.toggle('open', menuOpen);
+      };
+
+      const onceOpt = el('button', 'wb-approval-split-opt') as HTMLButtonElement;
+      onceOpt.type = 'button';
+      onceOpt.dataset.testid = 'wb-btn-approve-opt-once';
+      onceOpt.setAttribute('role', 'menuitem');
+      onceOpt.append(
+        el('span', 'wb-approval-split-opt-title', '允许一次并继续'),
+        el('span', 'wb-approval-split-opt-desc', '仅批准本次操作，后续仍按当前策略确认'),
+      );
+      onceOpt.addEventListener('click', (event) => {
+        event.stopPropagation();
+        setMenuOpen(false);
+        void ctx.controller.decideApproval('allow_once');
+      });
+
+      const sessionOpt = el('button', 'wb-approval-split-opt is-session') as HTMLButtonElement;
+      sessionOpt.type = 'button';
+      sessionOpt.dataset.testid = 'wb-btn-approve-opt-session';
+      sessionOpt.setAttribute('role', 'menuitem');
+      sessionOpt.append(
+        el('span', 'wb-approval-split-opt-title', '本次会话内都允许'),
+        el(
+          'span',
+          'wb-approval-split-opt-desc',
+          '批准本次并在当前会话内自动放行后续审批（不影响其他会话）',
+        ),
+      );
+      sessionOpt.addEventListener('click', (event) => {
+        event.stopPropagation();
+        setMenuOpen(false);
+        void ctx.controller
+          .decideApproval('allow_session')
+          .then(() => ctx.showToast('已批准，并在本次会话内自动放行后续审批。'))
+          .catch((err) => ctx.showToast(err instanceof Error ? err.message : String(err)));
+      });
+
+      dropdown.append(onceOpt, sessionOpt);
+      menuBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        ctx.hideTip();
+        setMenuOpen(!menuOpen);
+      });
+      allowGroup.append(allowBtn, menuBtn);
+      btns.appendChild(allowGroup);
       if (approvalPolicy !== 'full_access') {
         const fullBtn = el('button', 'wb-btn wb-btn-full-access', '允许并开启 Full access');
         fullBtn.type = 'button';

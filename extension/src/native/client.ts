@@ -514,6 +514,7 @@ export interface ToolClient {
   }): Promise<void>;
   getSelectorOverrides?(): Promise<SelectorOverridesSnapshot>;
   reportFlowEvent?(event: FlowExtensionEvent): Promise<Record<string, unknown>>;
+  reportBrowserResult?(requestId: string, result: Record<string, unknown>): Promise<Record<string, unknown>>;
   pauseFlowBatch?(params?: { projectId?: string; reason?: string }): Promise<Record<string, unknown>>;
   resumeFlowBatch?(params?: { projectId?: string }): Promise<Record<string, unknown>>;
 }
@@ -671,7 +672,11 @@ export class NativeHostClient implements ToolClient {
   async hello(): Promise<HostHelloInfo> {
     const res = (await this.requestReadOnly(
       'hello',
-      { protocolVersion: PROTOCOL_VERSION, flowAdapterEnabled: COMPILE_ENABLE_FLOW },
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        flowAdapterEnabled: COMPILE_ENABLE_FLOW,
+        browserControlEnabled: COMPILE_ENABLE_FLOW,
+      },
       10_000,
     )) as unknown as HostHelloInfo;
     return res;
@@ -1236,6 +1241,13 @@ export class NativeHostClient implements ToolClient {
 
   async reportFlowEvent(event: FlowExtensionEvent): Promise<Record<string, unknown>> {
     return this.transport.request('flow.event', { event }, 15_000);
+  }
+
+  async reportBrowserResult(
+    requestId: string,
+    result: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.transport.request('browser.result', { requestId, result }, 20_000);
   }
 
   async pauseFlowBatch(params?: { projectId?: string; reason?: string }): Promise<Record<string, unknown>> {

@@ -28,7 +28,7 @@ export interface DecisionContinueAction {
 export interface DecisionCardsControllerCallbacks {
   focusGeminiTab(tabId?: number, platform?: WebModelPlatform): Promise<void>;
   decideApproval(
-    decision: 'allow_once' | 'reject',
+    decision: 'allow_once' | 'allow_session' | 'reject',
     opts?: { setApprovalPolicy?: ApprovalPolicy },
   ): Promise<void>;
   resolveFileLock?(decision: FileLockDecisionAction): Promise<ResolveFileLockResult | void>;

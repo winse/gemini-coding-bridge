@@ -24,6 +24,7 @@ test('all flavors use their fixed IDs and correctly isolate Flow privileges', ()
       assert.equal(p.flow, flavor !== 'chatgpt' && flag === '1');
       assert.equal(p.env.GCB_ENABLE_FLOW, p.flow ? '1' : '0');
       assert.equal(p.permissions.includes('debugger'), p.flow);
+      assert.equal(p.permissions.includes('tabs'), p.flow);
       const m = fixture(p);
       validateManifest(p, m, '1.2.3');
       m.key = 'bad';

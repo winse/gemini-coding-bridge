@@ -98,6 +98,11 @@ export const TOOL_NAMES = [
         'flow_batch_run',
         'flow_get_status',
         'flow_assemble_video',
+        'browser_list_tabs',
+        'browser_screenshot',
+        'browser_read_page',
+        'browser_act',
+        'browser_eval',
       ] as const)
     : ([] as const)),
 ] as const;
@@ -109,9 +114,17 @@ export type FlowBuiltinToolName =
   | 'flow_get_status'
   | 'flow_assemble_video';
 
+export type BrowserBuiltinToolName =
+  | 'browser_list_tabs'
+  | 'browser_screenshot'
+  | 'browser_read_page'
+  | 'browser_act'
+  | 'browser_eval';
+
 export type BuiltinToolName =
   | Exclude<(typeof TOOL_NAMES)[number], never>
-  | FlowBuiltinToolName;
+  | FlowBuiltinToolName
+  | BrowserBuiltinToolName;
 export type LocalMcpToolName = `local_mcp__${string}`;
 export type ToolName = BuiltinToolName | LocalMcpToolName;
 
@@ -133,7 +146,9 @@ export const READ_ONLY_TOOLS = new Set<string>([
   'tool_lookup',
   'get_tool_schema',
   'lesson_search',
-  ...(COMPILE_INCLUDE_FLOW_CODE ? ['flow_inspect', 'flow_get_status'] : []),
+  ...(COMPILE_INCLUDE_FLOW_CODE
+    ? ['flow_inspect', 'flow_get_status', 'browser_list_tabs', 'browser_screenshot', 'browser_read_page']
+    : []),
 ]);
 
 export const MUTATING_TOOLS = new Set<string>([
@@ -142,7 +157,7 @@ export const MUTATING_TOOLS = new Set<string>([
   'run_command',
   'start_job',
   ...(COMPILE_INCLUDE_FLOW_CODE
-    ? ['flow_init_project', 'flow_batch_run', 'flow_assemble_video']
+    ? ['flow_init_project', 'flow_batch_run', 'flow_assemble_video', 'browser_act', 'browser_eval']
     : []),
 ]);
 
@@ -464,6 +479,79 @@ export const ToolArgsSchemas = ({
       crossfadeSec: z.number().min(0).max(3).optional(),
       dryRun: z.boolean().optional(),
       allowSilentTtsFallback: z.boolean().optional(),
+    })
+    .strict(),
+  browser_list_tabs: z
+    .object({
+      urlContains: z.string().max(240).optional(),
+      includeInternal: z.boolean().optional(),
+    })
+    .strict(),
+  browser_screenshot: z
+    .object({
+      tabId: z.number().int().min(0).optional(),
+      urlMatch: z.string().min(1).max(240).optional(),
+      selector: z.string().min(1).max(400).optional(),
+      fullPage: z.boolean().optional(),
+      annotate: z.boolean().optional(),
+      format: z.enum(['jpeg', 'png']).optional(),
+      quality: z.number().int().min(20).max(100).optional(),
+      maxWidth: z.number().int().min(320).max(1920).optional(),
+      savePath: z.string().min(1).max(260).optional(),
+      folder: z.string().min(1).max(160).optional(),
+    })
+    .strict(),
+  browser_read_page: z
+    .object({
+      tabId: z.number().int().min(0).optional(),
+      urlMatch: z.string().min(1).max(240).optional(),
+      selector: z.string().min(1).max(400).optional(),
+      includeText: z.boolean().optional(),
+      includeInteractive: z.boolean().optional(),
+      includeHtml: z.boolean().optional(),
+      includeConsole: z.boolean().optional(),
+      maxElements: z.number().int().min(1).max(200).optional(),
+      maxTextChars: z.number().int().min(200).max(24_000).optional(),
+    })
+    .strict(),
+  browser_act: z
+    .object({
+      action: z.enum([
+        'click',
+        'double_click',
+        'hover',
+        'type',
+        'press_key',
+        'scroll',
+        'navigate',
+        'reload',
+        'focus_tab',
+        'wait_for',
+      ]),
+      tabId: z.number().int().min(0).optional(),
+      urlMatch: z.string().min(1).max(240).optional(),
+      ref: z.number().int().min(1).max(500).optional(),
+      selector: z.string().min(1).max(400).optional(),
+      x: z.number().optional(),
+      y: z.number().optional(),
+      text: z.string().max(8000).optional(),
+      clearFirst: z.boolean().optional(),
+      key: z.string().min(1).max(64).optional(),
+      modifiers: z.array(z.enum(['ctrl', 'alt', 'shift', 'meta'])).max(4).optional(),
+      deltaX: z.number().optional(),
+      deltaY: z.number().optional(),
+      url: z.string().min(1).max(2048).optional(),
+      openNewTab: z.boolean().optional(),
+      waitMs: z.number().int().min(0).max(10_000).optional(),
+      timeoutMs: z.number().int().min(500).max(30_000).optional(),
+    })
+    .strict(),
+  browser_eval: z
+    .object({
+      expression: z.string().min(1).max(16_000),
+      tabId: z.number().int().min(0).optional(),
+      urlMatch: z.string().min(1).max(240).optional(),
+      awaitPromise: z.boolean().optional(),
     })
     .strict(),
       }

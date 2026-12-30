@@ -97,6 +97,16 @@ export const TOOL_SIGNATURES = ({
     '- flow_get_status({projectDir?|projectId?, folder?}) -> 离线读取并核对 jobs.json 与磁盘候选图/审片图/视频片段进度及暂停诊断',
         flow_assemble_video:
           '- flow_assemble_video({projectDir?|projectId?, outputFilename?, ttsVoice?, bgmDuckDb?, crossfadeSec?, dryRun?}) -> 可选后期工具：仅在 Flow 视频已生成且明确需拼接/配音/拼音字幕时调用',
+        browser_list_tabs:
+          '- browser_list_tabs({urlContains?, includeInternal?}) -> 列出当前浏览器打开的网页标签页（tabId/title/url/windowId）',
+        browser_screenshot:
+          '- browser_screenshot({tabId?, urlMatch?, selector?, fullPage?, annotate?, format?, quality?, maxWidth?, savePath?}) -> 通过 CDP 截取网页并自动作为原生图片附件发给你视觉查看（支持元素编号标注 annotate）',
+        browser_read_page:
+          '- browser_read_page({tabId?, urlMatch?, selector?, includeText?, includeInteractive?, includeHtml?, includeConsole?, maxElements?, maxTextChars?}) -> 提取目标网页正文、可交互元素编号/选择器/坐标与近期 Console 报错',
+        browser_act:
+          '- browser_act({action, tabId?, urlMatch?, ref?, selector?, x?, y?, text?, clearFirst?, key?, modifiers?, deltaX?, deltaY?, url?, openNewTab?, waitMs?, timeoutMs?}) -> 通过 CDP 派发真实 isTrusted:true 点击/输入/按键/滚动/导航交互',
+        browser_eval:
+          '- browser_eval({expression, tabId?, urlMatch?, awaitPromise?}) -> 在目标网页上下文执行受控 JS 调试表达式（需审批）',
       }
     : {}),
 }) as Record<BuiltinToolName, string>;

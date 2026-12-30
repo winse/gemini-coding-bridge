@@ -703,13 +703,40 @@ async fn handle_connection(
                 Ok(data) => {
                     let is_err = data.get("ok") == Some(&Value::Bool(false))
                         || data.get("pausedNeedsHuman") == Some(&Value::Bool(true));
-                    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
+                    let maybe_image = data
+                        .get("imageBase64")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|b64| {
+                            let mime = data
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/jpeg");
+                            (b64.to_string(), mime.to_string())
+                        });
+                    let mut clean_data = data;
+                    if maybe_image.is_some() {
+                        if let Some(obj) = clean_data.as_object_mut() {
+                            obj.remove("imageBase64");
+                            obj.insert("imageAttached".to_string(), Value::Bool(true));
+                        }
+                    }
+                    let text = serde_json::to_string_pretty(&clean_data)
+                        .unwrap_or_else(|_| "{}".into());
+                    let mut content = vec![json!({ "type": "text", "text": text })];
+                    if let Some((b64, mime)) = maybe_image {
+                        content.push(json!({
+                            "type": "image",
+                            "data": b64,
+                            "mimeType": mime
+                        }));
+                    }
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": data,
+                            "content": content,
+                            "structuredContent": clean_data,
                             "isError": is_err
                         }
                     })
@@ -742,7 +769,7 @@ async fn handle_connection(
 }
 
 pub fn exposed_mcp_tools() -> Value {
-    json!([
+    let mut tools = match json!([
         {
             "name": "project_info",
             "description": "Inspect authorized workspace metadata, top-level structure, and git status.",
@@ -1092,6 +1119,107 @@ pub fn exposed_mcp_tools() -> Value {
                     "crossfade_sec": { "type": "number", "description": "Crossfade duration between shots in seconds (default 0.35)." },
                     "dry_run": { "type": "boolean", "description": "Generate dual-layer Pinyin .ass subtitles and alignment plan without invoking FFmpeg encode." },
                     "allow_silent_tts_fallback": { "type": "boolean", "description": "Allow silent placeholder narration audio when neither custom recordings nor TTS engines are available (default false)." }
+                }
+            }
+        }
+    ]) {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    };
+    if let Value::Array(mut browser_tools) = exposed_browser_mcp_tools() {
+        tools.append(&mut browser_tools);
+    }
+    Value::Array(tools)
+}
+
+fn exposed_browser_mcp_tools() -> Value {
+    json!([
+        {
+            "name": "browser_list_tabs",
+            "description": "List open Chrome browser tabs (tabId, title, url, active, windowId) so you can locate Google Flow, localhost web apps, or any target webpage.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "urlContains": { "type": "string", "description": "Optional case-insensitive substring filter for tab URL or title." },
+                    "includeInternal": { "type": "boolean", "description": "Include chrome:// or extension pages (default false)." }
+                }
+            }
+        },
+        {
+            "name": "browser_screenshot",
+            "description": "Capture a screenshot of any browser tab via CDP (without stealing focus), returning an inline MCP image block (and attaching directly to Gemini Web vision) plus optional Set-of-Mark numbered interactive element overlays and optional workspace savePath.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "integer", "description": "Target Chrome tab ID from browser_list_tabs." },
+                    "urlMatch": { "type": "string", "description": "Case-insensitive URL/title substring to pick a tab when tabId is omitted (e.g. 'flow.google.com' or 'localhost:3000')." },
+                    "selector": { "type": "string", "description": "Optional CSS selector to crop the screenshot to a specific element (supports Shadow DOM)." },
+                    "fullPage": { "type": "boolean", "description": "Capture full scrollable page beyond the viewport (default false)." },
+                    "annotate": { "type": "boolean", "description": "Temporarily overlay numbered [1][2]... Set-of-Mark badges on interactive elements during capture and return their element catalog (default false)." },
+                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Image format (default 'jpeg' for compact transfer)." },
+                    "quality": { "type": "integer", "minimum": 20, "maximum": 100, "description": "JPEG quality 20..100 (default 72)." },
+                    "maxWidth": { "type": "integer", "minimum": 320, "maximum": 1920, "description": "Maximum output pixel width (default 1280)." },
+                    "savePath": { "type": "string", "description": "Optional relative path inside the authorized workspace to persist the screenshot file." },
+                    "folder": { "type": "string", "description": "Optional workspace selector when using savePath." }
+                }
+            }
+        },
+        {
+            "name": "browser_read_page",
+            "description": "Inspect a browser tab's structured DOM content: URL, title, viewport, numbered interactive elements (tag, role, text, aria-label, selector, viewport x/y/rect, disabled/visible, Shadow DOM), visible text, optional selector outerHTML/styles, and recent console/page errors.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tabId": { "type": "integer" },
+                    "urlMatch": { "type": "string" },
+                    "selector": { "type": "string", "description": "Optional CSS selector to scope DOM/HTML/style extraction." },
+                    "includeText": { "type": "boolean", "description": "Include visible page text (default true)." },
+                    "includeInteractive": { "type": "boolean", "description": "Include numbered interactive element catalog with coordinates & selectors (default true)." },
+                    "includeHtml": { "type": "boolean", "description": "Include sanitized outerHTML snippet of selector/body (default false)." },
+                    "includeConsole": { "type": "boolean", "description": "Include captured recent console/runtime errors (default true)." },
+                    "maxElements": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum interactive elements returned (default 80)." },
+                    "maxTextChars": { "type": "integer", "minimum": 200, "maximum": 24000, "description": "Maximum visible text characters returned (default 8000)." }
+                }
+            }
+        },
+        {
+            "name": "browser_act",
+            "description": "Perform genuine browser-level (isTrusted: true via CDP) interactions on a target tab: click, double_click, hover, type, press_key, scroll, navigate, reload, focus_tab, or wait_for.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["click", "double_click", "hover", "type", "press_key", "scroll", "navigate", "reload", "focus_tab", "wait_for"] },
+                    "tabId": { "type": "integer" },
+                    "urlMatch": { "type": "string" },
+                    "ref": { "type": "integer", "minimum": 1, "description": "Element number from browser_read_page / browser_screenshot(annotate:true)." },
+                    "selector": { "type": "string", "description": "CSS selector (penetrates open Shadow DOM)." },
+                    "x": { "type": "number", "description": "Viewport X coordinate in CSS pixels." },
+                    "y": { "type": "number", "description": "Viewport Y coordinate in CSS pixels." },
+                    "text": { "type": "string", "description": "Text to type (for action='type')." },
+                    "clearFirst": { "type": "boolean", "description": "Select-all & delete before typing (default false)." },
+                    "key": { "type": "string", "description": "Key name for action='press_key' (e.g. 'Enter', 'Escape', 'Tab', 'Backspace', 'ArrowDown', 'a')." },
+                    "modifiers": { "type": "array", "items": { "type": "string", "enum": ["ctrl", "alt", "shift", "meta"] } },
+                    "deltaX": { "type": "number", "description": "Horizontal scroll delta (for action='scroll')." },
+                    "deltaY": { "type": "number", "description": "Vertical scroll delta (for action='scroll', default 480)." },
+                    "url": { "type": "string", "description": "Destination http(s) URL (for action='navigate')." },
+                    "openNewTab": { "type": "boolean", "description": "Open a new tab instead of navigating an existing tab (for action='navigate')." },
+                    "waitMs": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "Optional settle wait after action in ms (default 250)." },
+                    "timeoutMs": { "type": "integer", "minimum": 500, "maximum": 30000, "description": "Timeout for action='wait_for' (default 8000)." }
+                }
+            }
+        },
+        {
+            "name": "browser_eval",
+            "description": "Evaluate a controlled JavaScript debugging expression in the target browser tab via CDP Runtime.evaluate and return its JSON-serialized result (requires explicit approval).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["expression"],
+                "properties": {
+                    "expression": { "type": "string", "description": "JavaScript expression or IIFE to evaluate in the page context." },
+                    "tabId": { "type": "integer" },
+                    "urlMatch": { "type": "string" },
+                    "awaitPromise": { "type": "boolean", "description": "Await if expression returns a Promise (default true)." }
                 }
             }
         }

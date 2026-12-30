@@ -275,8 +275,190 @@ const GOOGLE_FLOW_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUD
     }
   : null;
 
+const BROWSER_CONTROL_CAPABILITY_PACK: BuiltinCapabilityPack | null = COMPILE_INCLUDE_FLOW_CODE
+  ? {
+      packId: 'browser',
+      title: 'Browser Vision & Control',
+      summary: '任意网页标签页列举、CDP 截图直传视觉查看、DOM/元素坐标提取与真实点击/输入/调试操控',
+      keywords: [
+        'browser',
+        'web',
+        'page',
+        'tab',
+        'tabs',
+        'screenshot',
+        'capture',
+        'screen',
+        'vision',
+        'dom',
+        'html',
+        'selector',
+        'element',
+        'click',
+        'type',
+        'input',
+        'navigate',
+        'scroll',
+        'eval',
+        'console',
+        'debug',
+        'inspect',
+        '浏览器',
+        '网页',
+        '页面',
+        '标签页',
+        '截图',
+        '截屏',
+        '看图',
+        '内容',
+        '元素',
+        '选择器',
+        '坐标',
+        '点击',
+        '输入',
+        '滚动',
+        '导航',
+        '操控',
+        '调控',
+        '调试',
+        '检查',
+        '控制台',
+      ],
+      guidelines: [
+        '先调用 browser_list_tabs() 获取当前打开的网页标签页 tabId/URL，或直接在后续工具中传 urlMatch（如 "localhost:3000"）。',
+        '调用 browser_screenshot({tabId/urlMatch, annotate:true}) 后，截图会自动作为原生图片附件随下一轮工具结果直接送给你视觉查看（无需读盘）；配合 annotate:true 可在画面上临时标注 [1][2]... 控件编号并返回完整坐标清单。',
+        '排查页面 DOM、选择器失效、弹窗遮挡或前端报错时，先用 browser_screenshot + browser_read_page({includeInteractive:true, includeConsole:true}) 一次性看清画面与真实 DOM 结构（自动穿透 Shadow DOM），避免盲猜 selector。',
+        '需要真实用户级点击/输入/按键/滚动/导航验证时调用 browser_act（底层走 CDP Input.* 派发 isTrusted:true 事件，拒绝密码框和 chrome:// 内部页）；仅在需要深度检查前端状态时调用 browser_eval（需用户审批）。',
+      ],
+      readOnlyGuidelines: [
+        '只读排查任意网页或本地 Web 应用时，可调用 browser_list_tabs、browser_screenshot（截图自动直传给你视觉查看）与 browser_read_page（提取正文、可交互元素选择器/坐标与控制台报错）；只读模式禁止使用 savePath 写盘及 browser_act/browser_eval。',
+      ],
+      tools: [
+        {
+          name: 'browser_list_tabs',
+          packId: 'browser',
+          readOnly: true,
+          compactSignature: 'browser_list_tabs({urlContains?, includeInternal?})',
+          description: '列出当前 Chrome 打开的网页标签页（tabId、title、url、active、windowId、尺寸）',
+          keywords: ['tabs', 'list', 'window', 'url', '标签页', '列表', '浏览器', '页面'],
+          inputSchema: {
+            type: 'object',
+            properties: {
+              urlContains: { type: 'string', description: '按 URL 或标题子串过滤（忽略大小写）' },
+              includeInternal: { type: 'boolean', description: '是否包含 chrome:// 或扩展内部页（默认 false）' },
+            },
+          },
+        },
+        {
+          name: 'browser_screenshot',
+          packId: 'browser',
+          readOnly: true,
+          compactSignature:
+            'browser_screenshot({tabId?, urlMatch?, selector?, fullPage?, annotate?, format?, quality?, maxWidth?, savePath?})',
+          description:
+            '通过 CDP 截取目标网页标签页（不抢焦点）并自动作为原生图片附件发给你视觉查看；支持局部 selector、整页 fullPage、Set-of-Mark 元素编号标注 annotate 与可选 savePath 落盘',
+          keywords: ['screenshot', 'capture', 'image', 'vision', 'annotate', '截图', '截屏', '看图', '画面', '网页'],
+          inputSchema: {
+            type: 'object',
+            properties: {
+              tabId: { type: 'integer', description: '目标标签页 ID（来自 browser_list_tabs）' },
+              urlMatch: { type: 'string', description: '未传 tabId 时按 URL/标题子串匹配标签页' },
+              selector: { type: 'string', description: '可选 CSS 选择器，仅截取该元素区域（支持 Shadow DOM）' },
+              fullPage: { type: 'boolean', description: '是否截取超出视口的完整长图（默认 false）' },
+              annotate: { type: 'boolean', description: '截图瞬间给可交互控件叠 [1][2]... 编号框并返回坐标清单（默认 false）' },
+              format: { type: 'string', enum: ['jpeg', 'png'], description: '图片格式（默认 jpeg）' },
+              quality: { type: 'integer', minimum: 20, maximum: 100, description: 'JPEG 质量（默认 72）' },
+              maxWidth: { type: 'integer', minimum: 320, maximum: 1920, description: '最大输出像素宽度（默认 1280）' },
+              savePath: { type: 'string', description: '可选：同时保存到当前工作区相对路径（只读模式禁用）' },
+              folder: { type: 'string', description: '多文件夹项目中使用 savePath 时指定目录名' },
+            },
+          },
+        },
+        {
+          name: 'browser_read_page',
+          packId: 'browser',
+          readOnly: true,
+          compactSignature:
+            'browser_read_page({tabId?, urlMatch?, selector?, includeText?, includeInteractive?, includeHtml?, includeConsole?, maxElements?, maxTextChars?})',
+          description:
+            '读取目标网页结构化内容：URL/标题/视口、可交互元素编号清单（tag/role/text/aria-label/selector/坐标/Shadow DOM）、页面正文、可选脱敏 HTML 及近期 Console 报错',
+          keywords: ['read', 'dom', 'html', 'text', 'elements', 'selector', 'console', '读取', '网页', '内容', '元素', '选择器', '报错'],
+          inputSchema: {
+            type: 'object',
+            properties: {
+              tabId: { type: 'integer' },
+              urlMatch: { type: 'string' },
+              selector: { type: 'string', description: '可选 CSS 选择器，仅读取该子树文本/元素/HTML' },
+              includeText: { type: 'boolean', description: '是否返回可见正文（默认 true）' },
+              includeInteractive: { type: 'boolean', description: '是否返回带编号 ref 与坐标的可交互元素清单（默认 true）' },
+              includeHtml: { type: 'boolean', description: '是否返回脱敏后的 outerHTML 片段（默认 false）' },
+              includeConsole: { type: 'boolean', description: '是否返回近期 console.error/pageerror 与可见 alert（默认 true）' },
+              maxElements: { type: 'integer', minimum: 1, maximum: 200, description: '最多返回元素数（默认 80）' },
+              maxTextChars: { type: 'integer', minimum: 200, maximum: 24000, description: '最多返回正文字符数（默认 8000）' },
+            },
+          },
+        },
+        {
+          name: 'browser_act',
+          packId: 'browser',
+          readOnly: false,
+          compactSignature:
+            'browser_act({action, tabId?, urlMatch?, ref?, selector?, x?, y?, text?, clearFirst?, key?, modifiers?, deltaX?, deltaY?, url?, openNewTab?, waitMs?, timeoutMs?})',
+          description:
+            '通过 CDP 在目标网页派发真实 isTrusted:true 交互：click / double_click / hover / type / press_key / scroll / navigate / reload / focus_tab / wait_for',
+          keywords: ['act', 'click', 'type', 'press', 'scroll', 'navigate', 'control', '点击', '输入', '滚动', '导航', '操控', '调控'],
+          inputSchema: {
+            type: 'object',
+            required: ['action'],
+            properties: {
+              action: {
+                type: 'string',
+                enum: ['click', 'double_click', 'hover', 'type', 'press_key', 'scroll', 'navigate', 'reload', 'focus_tab', 'wait_for'],
+              },
+              tabId: { type: 'integer' },
+              urlMatch: { type: 'string' },
+              ref: { type: 'integer', minimum: 1, description: '来自 browser_read_page 或 browser_screenshot(annotate:true) 的元素编号' },
+              selector: { type: 'string', description: '目标 CSS 选择器（穿透 Shadow DOM）' },
+              x: { type: 'number', description: '视口 X 坐标（CSS 像素）' },
+              y: { type: 'number', description: '视口 Y 坐标（CSS 像素）' },
+              text: { type: 'string', description: 'action="type" 输入文本，或 action="wait_for" 等待出现的文本' },
+              clearFirst: { type: 'boolean', description: '输入前先 Ctrl+A 清空（默认 false）' },
+              key: { type: 'string', description: 'action="press_key" 按键名（如 Enter、Escape、Tab、Backspace）' },
+              modifiers: { type: 'array', items: { type: 'string', enum: ['ctrl', 'alt', 'shift', 'meta'] } },
+              deltaX: { type: 'number' },
+              deltaY: { type: 'number' },
+              url: { type: 'string', description: 'action="navigate" 目标 http(s) 地址' },
+              openNewTab: { type: 'boolean', description: 'navigate 时是否新开后台标签页（默认 false）' },
+              waitMs: { type: 'integer', minimum: 0, maximum: 10000, description: '操作后等待渲染毫秒数（默认 250）' },
+              timeoutMs: { type: 'integer', minimum: 500, maximum: 30000, description: 'wait_for 超时毫秒数（默认 8000）' },
+            },
+          },
+        },
+        {
+          name: 'browser_eval',
+          packId: 'browser',
+          readOnly: false,
+          compactSignature: 'browser_eval({expression, tabId?, urlMatch?, awaitPromise?})',
+          description: '在目标网页上下文执行受控 JS 调试表达式并返回序列化结果（始终需用户审批）',
+          keywords: ['eval', 'javascript', 'js', 'debug', 'script', '调试', '脚本', '执行'],
+          inputSchema: {
+            type: 'object',
+            required: ['expression'],
+            properties: {
+              expression: { type: 'string', description: '待求值的 JS 表达式或 IIFE' },
+              tabId: { type: 'integer' },
+              urlMatch: { type: 'string' },
+              awaitPromise: { type: 'boolean', description: '是否 await Promise 返回值（默认 true）' },
+            },
+          },
+        },
+      ],
+    }
+  : null;
+
 export interface ActiveCapabilityPackOptions {
   readonly enableFlowTools?: boolean;
+  readonly enableBrowserTools?: boolean;
 }
 
 /**
@@ -288,8 +470,13 @@ export function getActiveBuiltinCapabilityPacks(
 ): BuiltinCapabilityPack[] {
   const packs: BuiltinCapabilityPack[] = [];
   const enableFlow = COMPILE_INCLUDE_FLOW_CODE && (options.enableFlowTools ?? COMPILE_ENABLE_FLOW);
+  const enableBrowser =
+    COMPILE_INCLUDE_FLOW_CODE && (options.enableBrowserTools ?? enableFlow);
   if (enableFlow && GOOGLE_FLOW_CAPABILITY_PACK) {
     packs.push(GOOGLE_FLOW_CAPABILITY_PACK);
+  }
+  if (enableBrowser && BROWSER_CONTROL_CAPABILITY_PACK) {
+    packs.push(BROWSER_CONTROL_CAPABILITY_PACK);
   }
   return packs;
 }
@@ -308,12 +495,12 @@ export function buildDeferredCapabilitiesPromptSection(
     return [
       '[按需扩展能力目录（先 tool_lookup 检索，再调用）]',
       `- 内置能力包：${summaryList}`,
-      '- 涉及上述专项能力只读巡检（如检查 Google Flow 浏览器标签页、登录态、积分或项目状态）时，先调用 tool_lookup({query:"..."}) 获取对应工具（如 flow_inspect / flow_get_status）与规范（1ms 返回），切勿在未调 tool_lookup 前断言缺少该能力，严禁扫描本机其他磁盘目录。',
+      '- 涉及上述专项能力只读巡检（如网页截图/读取 DOM 内容，或检查 Google Flow 浏览器标签页、登录态、积分或项目状态）时，先调用 tool_lookup({query:"..."}) 获取对应工具（如 browser_screenshot / browser_read_page / flow_inspect / flow_get_status）与规范（1ms 返回），切勿在未调 tool_lookup 前断言缺少该能力，严禁扫描本机其他磁盘目录。',
     ];
   }
   return [
     '[按需扩展能力目录（先 tool_lookup 检索，再调用）]',
     `- 内置能力包：${summaryList}`,
-    '- 涉及上述专项能力（如检查 Google Flow 浏览器标签页/登录态/积分、FlowStudio 制片或生图/生视频等）时，首轮必须先调用 tool_lookup({query:"..."}) 获取对应工具清单（如 flow_inspect / flow_get_status 等）、参数与执行规范（需完整字段时再调 get_tool_schema），切勿在未调 tool_lookup 前断言无可用工具，严禁直接用 run_command 跨盘搜本地素材或用本地脚本/FFmpeg 替代专项能力。',
+    '- 涉及上述专项能力（如网页截图/读取页面内容/操控浏览器标签页，或检查 Google Flow 浏览器标签页/登录态/积分、FlowStudio 制片或生图/生视频等）时，首轮必须先调用 tool_lookup({query:"..."}) 获取对应工具清单（如 browser_screenshot / browser_read_page / browser_act / flow_inspect 等）、参数与执行规范（需完整字段时再调 get_tool_schema），切勿在未调 tool_lookup 前断言无可用工具，严禁直接用 run_command 跨盘搜本地素材或用本地脚本/FFmpeg 替代专项能力。',
   ];
 }

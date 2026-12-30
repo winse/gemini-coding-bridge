@@ -62,6 +62,7 @@ const TRUSTED_FLOW_MEDIA_HOST_PATTERNS: readonly RegExp[] = [
   /^labs\.google$/i,
   /(?:^|\.)googleapis\.com$/i,
   /(?:^|\.)googleusercontent\.com$/i,
+  /(?:^|\.)googlevideo\.com$/i,
   /(?:^|\.)gstatic\.com$/i,
 ];
 
@@ -120,11 +121,11 @@ export function matchesExpectedStageMediaType(
   stage: FlowStage,
   item: Pick<BrowserDownloadItemLike, 'mime' | 'filename' | 'url' | 'finalUrl'>,
 ): boolean {
-  const mime = (item.mime ?? '').trim().toLowerCase();
+  const mime = (item.mime ?? '').split(';', 1)[0]!.trim().toLowerCase();
   const nameOrUrl = `${item.filename ?? ''} ${item.finalUrl ?? ''} ${item.url ?? ''}`;
 
   if (stage === 'image') {
-    if (VIDEO_MIMES.has(mime)) return false;
+    if (VIDEO_MIMES.has(mime) || mime.startsWith('video/')) return false;
     if (IMAGE_MIMES.has(mime)) return true;
     if ((!mime || mime === 'application/octet-stream') && IMAGE_EXT_RE.test(nameOrUrl)) {
       return true;
@@ -132,8 +133,8 @@ export function matchesExpectedStageMediaType(
     return false;
   }
 
-  if (IMAGE_MIMES.has(mime)) return false;
-  if (VIDEO_MIMES.has(mime)) return true;
+  if (IMAGE_MIMES.has(mime) || mime.startsWith('image/')) return false;
+  if (VIDEO_MIMES.has(mime) || mime.startsWith('video/')) return true;
   if ((!mime || mime === 'application/octet-stream') && VIDEO_EXT_RE.test(nameOrUrl)) {
     return true;
   }

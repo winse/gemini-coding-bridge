@@ -214,6 +214,7 @@ export interface SubagentOrchestratorDelegate {
   ): Promise<{ result: ToolResultItem; spawnedIds?: string[]; spawnMode?: 'parallel' | 'chain' }>;
   decideQueuedSubagentApproval(decision: 'allow_once' | 'reject'): boolean;
   setApprovalPolicy?(policy: ApprovalPolicy): void;
+  setSessionAllowAllApprovals?(enabled: boolean): void;
   hasPendingSubagentApproval(): PendingApprovalEntry | null;
   pendingSubagentApprovalCount(): number;
   hasPendingSubagentFileLock?(): PendingFileLockConflict | null;
@@ -260,6 +261,7 @@ export interface AgentRuntimeConfig {
   jobPollIntervalMs?: number;
   enforceVerificationBeforeDone?: boolean;
   approvalPolicy?: ApprovalPolicy;
+  sessionAllowAllApprovals?: boolean;
   subagentContext?: SubagentRuntimeContext;
   mcpCatalog?: McpCatalogRegistry;
   /** V7 P1: Upload large (>16 KiB) tool result payloads as `.txt` attachments (default `true`). */
@@ -387,7 +389,8 @@ export class AgentRuntime {
   private readonly enforceVerificationBeforeDone: boolean;
   private readonly maxRounds: number;
   private approvalPolicy: ApprovalPolicy;
-  private pendingApprovalAutoPolicy: ApprovalPolicy | null = null;
+  private sessionAllowAllApprovals = false;
+  private pendingApprovalAutoPolicy: ApprovalPolicy | 'session' | null = null;
   private followUpSeq = 0;
   private aiTimeoutMs: number;
   private aiTimeoutMaxRetries: number;
@@ -457,6 +460,12 @@ export class AgentRuntime {
    * made while the page is still generating get dropped by Gemini.
    */
   private pendingSteerImages: ComposerImageAttachment[] = [];
+  /**
+   * Screenshot images produced by tools (e.g. `browser_screenshot`) during the current round.
+   * Attached as native image previews to the outbound tool-results turn so Gemini / AI Studio
+   * can directly inspect the webpage visually alongside structured JSON metadata.
+   */
+  private pendingResultImages: ComposerImageAttachment[] = [];
   private pollCandidateSig: string | null = null;
   private pollCandidateHits = 0;
   private readonly ignoredPreEditSignatures = new Set<string>();
@@ -477,6 +486,7 @@ export class AgentRuntime {
         ? Math.floor(config.maxRounds)
         : DEFAULT_MAX_ROUNDS;
     this.approvalPolicy = normalizeApprovalPolicy(config.approvalPolicy);
+    this.sessionAllowAllApprovals = Boolean(config.sessionAllowAllApprovals);
     this.aiTimeoutMs =
       typeof config.aiTimeoutMs === 'number' && Number.isFinite(config.aiTimeoutMs) && config.aiTimeoutMs > 0
         ? config.aiTimeoutMs
@@ -819,6 +829,8 @@ export class AgentRuntime {
       saved.messages = repairedMessages.messages;
     }
     this.current = saved;
+    this.sessionAllowAllApprovals = Boolean(saved.sessionAllowAllApprovals);
+    this.orchestrator?.setSessionAllowAllApprovals?.(this.sessionAllowAllApprovals);
     this.normalizeCheckpointRoundLimit(this.current);
     this.current.sendingOutbound = false;
     this.current.streamingThought = null;
@@ -896,6 +908,7 @@ export class AgentRuntime {
   async startTask(input: StartTaskInput): Promise<TaskCheckpoint> {
     this.runEpoch += 1;
     this.pendingSteerImages = [];
+    this.pendingResultImages = [];
     const prevSessionId =
       this.current &&
       this.current.state !== 'COMPLETED' &&
@@ -914,9 +927,12 @@ export class AgentRuntime {
     this.streamRetryTracker.reset();
     this.jobReactor.reset();
     this.mailboxQueue.splice(0);
-    if (!this.subagentContext && this.orchestrator) {
-      await this.orchestrator.stopAll();
-      this.orchestrator.reset();
+    if (!this.subagentContext) {
+      this.sessionAllowAllApprovals = false;
+      if (this.orchestrator) {
+        await this.orchestrator.stopAll();
+        this.orchestrator.reset();
+      }
     }
     this.pauseRequested = false;
     this.pausedByRouteSwitch = false;
@@ -1044,6 +1060,7 @@ export class AgentRuntime {
       binding,
       mode: input.mode,
       approvalPolicy: this.approvalPolicy,
+      ...(this.sessionAllowAllApprovals ? { sessionAllowAllApprovals: true } : {}),
       autoSend: input.autoSend,
       agentAllowedCommands: input.agentAllowedCommands,
       state: 'SEND_RESULT',
@@ -1271,6 +1288,8 @@ export class AgentRuntime {
       this.approvalPolicy = normalizeApprovalPolicy(input.approvalPolicy);
       cp.approvalPolicy = this.approvalPolicy;
     }
+    this.sessionAllowAllApprovals = Boolean(cp.sessionAllowAllApprovals);
+    this.orchestrator?.setSessionAllowAllApprovals?.(this.sessionAllowAllApprovals);
     if (typeof input.autoSend === 'boolean') {
       cp.autoSend = input.autoSend;
     }
@@ -1685,6 +1704,8 @@ export class AgentRuntime {
       this.approvalPolicy = normalizeApprovalPolicy(input.approvalPolicy);
       cp.approvalPolicy = this.approvalPolicy;
     }
+    this.sessionAllowAllApprovals = Boolean(cp.sessionAllowAllApprovals);
+    this.orchestrator?.setSessionAllowAllApprovals?.(this.sessionAllowAllApprovals);
     if (typeof input.autoSend === 'boolean') {
       cp.autoSend = input.autoSend;
     }
@@ -2525,6 +2546,7 @@ export class AgentRuntime {
     this.mailboxQueue.splice(0);
     this.pendingOutboundAttachment = null;
     this.pendingSteerImages = [];
+    this.pendingResultImages = [];
     this.streamRetryTracker.reset();
     this.awaitingInitialRouteUpgrade = false;
     this.pollCandidateSig = null;
@@ -2547,6 +2569,8 @@ export class AgentRuntime {
     this.needsHostRebind = true;
 
     this.normalizeCheckpointRoundLimit(fork, fork.round);
+    this.sessionAllowAllApprovals = Boolean(fork.sessionAllowAllApprovals);
+    this.orchestrator?.setSessionAllowAllApprovals?.(this.sessionAllowAllApprovals);
     this.current = fork;
     this.appendLog(
       'info',
@@ -2564,7 +2588,10 @@ export class AgentRuntime {
       await this.jobReactor.stopAll().catch(() => undefined);
     }
     this.current = null;
+    this.sessionAllowAllApprovals = false;
+    this.orchestrator?.setSessionAllowAllApprovals?.(false);
     this.pendingSteerImages = [];
+    this.pendingResultImages = [];
     this.streamRetryTracker.reset();
     this.awaitingInitialRouteUpgrade = false;
     this.pollCandidateSig = null;
@@ -2835,6 +2862,8 @@ export class AgentRuntime {
       this.needsHostRebind = true;
       this.pollCandidateSig = null;
       this.unsentDraftPollHits = 0;
+      this.sessionAllowAllApprovals = Boolean(nextCp.sessionAllowAllApprovals);
+      this.orchestrator?.setSessionAllowAllApprovals?.(this.sessionAllowAllApprovals);
     }
 
     this.normalizeCheckpointRoundLimit(nextCp);
@@ -3007,12 +3036,14 @@ export class AgentRuntime {
         return;
       }
       const steerImages = pending ? pending.images ?? [] : this.pendingSteerImages;
+      const resultImages = pending ? [] : this.pendingResultImages;
       if (pending && (steerImages.length !== pending.attachmentCount ||
           steerImages.some((file) => !file.dataUrl && !file.sourcePath))) {
         await this.transitionToPaused('排队消息附件缺失，请重新添加后发送');
         return;
       }
-      if (steerImages.length > 0) {
+      const outboundImages = [...steerImages, ...resultImages];
+      if (outboundImages.length > 0) {
         if (!preSnap || preSnap.documentId !== cp.binding.documentId ||
             preSnap.conversationKey !== cp.binding.conversationKey) {
           await this.transitionToPaused('请切回绑定会话后再上传附件');
@@ -3020,9 +3051,10 @@ export class AgentRuntime {
         }
         if (this.adapter.syncComposerImages) {
           try {
-            await this.adapter.syncComposerImages({ images: steerImages, replaceAll: true });
+            await this.adapter.syncComposerImages({ images: outboundImages, replaceAll: true });
             if (isSendStale()) return;
             this.pendingSteerImages = [];
+            this.pendingResultImages = [];
           } catch (err) {
             if (isSendStale()) return;
             await this.transitionToPaused(
@@ -3030,9 +3062,15 @@ export class AgentRuntime {
             );
             return;
           }
-        } else {
+        } else if (steerImages.length > 0) {
           await this.transitionToPaused('当前页面不支持上传附件，消息尚未发送');
           return;
+        } else {
+          this.appendLog(
+            'protocol',
+            '当前页面适配器不支持图片附件上传，已跳过网页截图附件直传并仅回传结构化结果',
+          );
+          this.pendingResultImages = [];
         }
       }
       const wasNewConversation = cp.binding.conversationKey === 'conv:new';
@@ -3423,16 +3461,52 @@ export class AgentRuntime {
     }
   }
 
-  async decideApproval(decision: 'allow_once' | 'reject'): Promise<void> {
-    if (this.approvalResolver) {
+  setSessionAllowAllApprovals(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.sessionAllowAllApprovals = next;
+    if (this.current) {
+      this.current.sessionAllowAllApprovals = next || undefined;
+    }
+    this.orchestrator?.setSessionAllowAllApprovals?.(next);
+    if (next && this.approvalResolver) {
+      this.pendingApprovalAutoPolicy = 'session';
       const resolve = this.approvalResolver;
       this.approvalResolver = null;
-      resolve(decision);
+      resolve('allow_once');
       this.syncSubagentSnapshot();
+    }
+  }
+
+  async decideApproval(decision: 'allow_once' | 'allow_session' | 'reject'): Promise<void> {
+    const resolvedDecision: 'allow_once' | 'reject' =
+      decision === 'reject' ? 'reject' : 'allow_once';
+    if (decision === 'allow_session') {
+      this.sessionAllowAllApprovals = true;
+      if (this.current) {
+        this.current.sessionAllowAllApprovals = true;
+        this.appendLog('approval', '已开启本次会话内全部自动放行（仅限当前会话，不影响全局审批策略）');
+      }
+      this.orchestrator?.setSessionAllowAllApprovals?.(true);
+    }
+    if (this.approvalResolver) {
+      if (decision === 'allow_session') {
+        this.pendingApprovalAutoPolicy = 'session';
+      }
+      const resolve = this.approvalResolver;
+      this.approvalResolver = null;
+      resolve(resolvedDecision);
+      this.syncSubagentSnapshot();
+      if (decision === 'allow_session' && this.current) {
+        await this.persistAndEmit().catch(() => undefined);
+      }
       return;
     }
-    if (this.orchestrator?.decideQueuedSubagentApproval(decision)) {
+    const decidedSub = this.orchestrator?.decideQueuedSubagentApproval(resolvedDecision);
+    if (decidedSub || decision === 'allow_session') {
       this.syncSubagentSnapshot();
+    }
+    if (decision === 'allow_session' && this.current) {
+      await this.persistAndEmit().catch(() => undefined);
     }
   }
 
@@ -4359,6 +4433,7 @@ export class AgentRuntime {
     this.pausedByUser = false;
     this.pausedByUiDisconnect = false;
     this.pendingSteerImages = [];
+    this.pendingResultImages = [];
     this.clearAiTimer();
 
     if (this.approvalResolver) {
@@ -5916,6 +5991,9 @@ export class AgentRuntime {
       previousBlockedCallId: string;
     },
   ): Promise<void> {
+    if (!resumeBatch) {
+      this.pendingResultImages = [];
+    }
     const resultsById = new Map<string, ToolResultItem>();
     for (const prev of resumeBatch?.state.completedResults ?? []) {
       resultsById.set(prev.id, prev);
@@ -6170,10 +6248,14 @@ export class AgentRuntime {
             : undefined;
 
         if (preview.requiresApproval) {
-          const autoApprovedByPolicy = call.name !== 'flow_batch_run' &&
-            shouldAutoApprovePreview(this.approvalPolicy, preview)
-            ? this.approvalPolicy
-            : null;
+          const sessionAutoApproved =
+            this.sessionAllowAllApprovals || Boolean(cp.sessionAllowAllApprovals);
+          const autoApprovedByPolicy: ApprovalPolicy | 'session' | null = sessionAutoApproved
+            ? 'session'
+            : call.name !== 'flow_batch_run' &&
+                shouldAutoApprovePreview(this.approvalPolicy, preview)
+              ? this.approvalPolicy
+              : null;
           if (autoApprovedByPolicy) {
             const grant = await this.host.approveTool({
               sessionId: resolvedTarget.sessionId,
@@ -6184,7 +6266,12 @@ export class AgentRuntime {
               decision: 'allow_once',
             });
             approvalId = grant.approvalId;
-            const policyLabel = autoApprovedByPolicy === 'full_access' ? 'Full access' : '智能放行';
+            const policyLabel =
+              autoApprovedByPolicy === 'session'
+                ? '本次会话自动放行'
+                : autoApprovedByPolicy === 'full_access'
+                  ? 'Full access'
+                  : '智能放行';
             this.appendLog(
               'approval',
               `${policyLabel} 自动批准：${preview.summary}`,
@@ -6281,9 +6368,11 @@ export class AgentRuntime {
             approvalId = grant.approvalId;
             this.appendLog(
               'approval',
-              resolvedByAutoPolicy
-                ? `${resolvedByAutoPolicy === 'full_access' ? 'Full access' : '智能放行'} 已自动放行：${preview.summary}`
-                : `用户允许一次：${preview.summary}`,
+              resolvedByAutoPolicy === 'session'
+                ? `用户允许（本次会话内都允许）：${preview.summary}`
+                : resolvedByAutoPolicy
+                  ? `${resolvedByAutoPolicy === 'full_access' ? 'Full access' : '智能放行'} 已自动放行：${preview.summary}`
+                  : `用户允许一次：${preview.summary}`,
             );
           }
         }
@@ -7255,6 +7344,37 @@ export class AgentRuntime {
         data = cleaned;
       }
 
+      // Extract inline screenshot payloads (`imageBase64`) into native multimodal attachments
+      // so Gemini / AI Studio visually sees the webpage instead of receiving huge base64 text.
+      if (typeof data.imageBase64 === 'string' && data.imageBase64.length > 0) {
+        const rawB64 = data.imageBase64;
+        const mimeType =
+          typeof data.mimeType === 'string' && data.mimeType.startsWith('image/')
+            ? data.mimeType
+            : 'image/jpeg';
+        const ext = mimeType === 'image/png' ? 'png' : 'jpg';
+        const tabTag = typeof data.tabId === 'number' ? `tab${data.tabId}` : 'page';
+        const imgName = `gcb-screenshot-r${cp.round}-${tabTag}-${call.id}.${ext}`;
+        if (this.pendingResultImages.length < 4) {
+          this.pendingResultImages.push({
+            id: `tool-img-${cp.round}-${call.id}-${Date.now().toString(36)}`,
+            name: imgName,
+            mimeType,
+            dataUrl: `data:${mimeType};base64,${rawB64}`,
+            sizeBytes:
+              typeof data.bytes === 'number'
+                ? data.bytes
+                : Math.floor((rawB64.length * 3) / 4),
+            kind: 'image',
+          });
+        }
+        const cleanedImg = { ...data };
+        delete cleanedImg.imageBase64;
+        cleanedImg.imageAttached = true;
+        cleanedImg.imageAttachmentName = imgName;
+        data = cleanedImg;
+      }
+
       if (call.name.startsWith(LOCAL_MCP_PREFIX) && data.isError === true && typeof data.text === 'string') {
         data = {
           ...data,
@@ -7433,6 +7553,13 @@ export class AgentRuntime {
     let outbound = encoded.formattedMessage;
     let mailBlockText: string | undefined;
     let steerBlockText: string | undefined;
+    if (this.pendingResultImages.length > 0) {
+      const names = this.pendingResultImages.map((img) => img.name).join(', ');
+      const imgNotice = `[本轮工具已自动附带 ${this.pendingResultImages.length} 张网页截图原生图片附件 (${names})，请直接结合图片画面与下方 JSON 元数据进行分析]`;
+      outboundHeader = outboundHeader && outboundHeader.trim()
+        ? `${outboundHeader.trim()}\n\n${imgNotice}`
+        : imgNotice;
+    }
     if (outboundHeader && outboundHeader.trim()) {
       outbound = `${outboundHeader.trim()}\n\n${outbound}`;
     }

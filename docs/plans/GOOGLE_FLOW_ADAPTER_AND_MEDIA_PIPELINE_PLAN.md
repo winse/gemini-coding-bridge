@@ -366,3 +366,4 @@ Google Labs 前端迭代频繁，严禁单一依赖混淆 CSS 类名：
 - [x] **Phase 3**：`gcb-host` 本机回环一次性 Token 图片流服务（60s TTL / 读后即焚）+ 同项目卡片直引与 `DataTransfer` 首帧挂载生视频
 - [x] **Phase 4**：`jobs.json` 断点账本、超过 4 镜拆批随机抖动节流、`paused_needs_human` 熔断续跑、标签页自愈与 Drive 目录监听
 - [x] **Phase 5**：`assemble_poem.py`（亲子原声/TTS + 环境音闪避 + 双层拼音 `.ass` 字幕 + FFmpeg）、5 个 MCP/RPC 工具注册与《清平乐·村居》全链路验收
+- [ ] **Phase 6**：儿童古诗词故事剧场版升级——`manifest.rs` 与 `assemble_poem.py` 支持 `narration_text` / `speaker` / `subtitle_mode`（白话故事对白与古诗拼音分离、双角色音色切换），详见 [儿童古诗词动画创作风格与分镜配方指南](../recipes/CHILDREN_POEM_STORY_GUIDE.md)

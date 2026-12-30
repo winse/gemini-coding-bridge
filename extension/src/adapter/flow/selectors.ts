@@ -63,10 +63,7 @@ export const FLOW_TIERED_SELECTORS = {
   generateButton: {
     primary: [
       '[data-flow-anchor="generate-button"]',
-      'flow-generate-icon-button',
-      'flow-base-prompt-box flow-generate-icon-button',
-      'flow-creative-agent-prompt-box flow-generate-icon-button',
-      'flow-prompt-box flow-generate-icon-button',
+      'flow-generate-icon-button button',
       'button.generate-icon-button',
       'button[aria-label="Start generation" i]',
       'button[aria-label*="Start generation" i]',
@@ -79,6 +76,10 @@ export const FLOW_TIERED_SELECTORS = {
       'button[data-testid*="generate" i]',
       'button[data-testid*="create-media" i]',
       'button[data-testid*="submit-prompt" i]',
+      'flow-base-prompt-box flow-generate-icon-button',
+      'flow-creative-agent-prompt-box flow-generate-icon-button',
+      'flow-prompt-box flow-generate-icon-button',
+      'flow-generate-icon-button',
       'main form button[type="submit"]:not([aria-label*="search" i])',
       'button[type="submit"]:not([aria-label*="search" i])',
     ],
@@ -262,6 +263,7 @@ export const FLOW_TIERED_SELECTORS = {
     ],
     fallback: [
       'button[aria-label*="Download" i]',
+      'button[mattooltip*="Download" i]',
       'a[aria-label*="Download" i]',
       'a[download]',
       'button[aria-label*="下载"]',

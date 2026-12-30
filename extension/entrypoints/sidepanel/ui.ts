@@ -52,7 +52,7 @@ export interface SidePanelActions {
   startTask(userTask: string): Promise<void>;
   confirmSend(opts?: { enableAutoSend?: boolean }): Promise<void>;
   sendProtocolReminder(): Promise<void>;
-  decideApproval(decision: 'allow_once' | 'reject'): Promise<void>;
+  decideApproval(decision: 'allow_once' | 'allow_session' | 'reject'): Promise<void>;
   resolveFileLock?(decision: FileLockDecisionAction): Promise<ResolveFileLockResult | void>;
   pause(): Promise<void>;
   resume(): Promise<void>;

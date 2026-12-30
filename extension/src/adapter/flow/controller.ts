@@ -227,6 +227,10 @@ function getLiveFlowPathname(doc: Document, fallbackRoute: string): string {
     if (doc.location?.href && /^https?:\/\/(?:flow\.google\.com|labs\.google)/i.test(doc.location.href)) {
       return new URL(doc.location.href).pathname || fallbackRoute;
     }
+    const livePath = doc.location?.pathname;
+    if (livePath && /^\/project\/[^/]+/i.test(livePath)) {
+      return livePath;
+    }
   } catch {
     // keep fallback
   }
@@ -241,7 +245,7 @@ function getLiveFlowPathname(doc: Document, fallbackRoute: string): string {
 async function ensureDirectStudioCanvasRoute(
   doc: Document,
   initialRoute: string,
-  opts?: { pollIntervalMs?: number },
+  opts?: { pollIntervalMs?: number; deps?: FlowControllerDeps },
 ): Promise<string> {
   const stepMs = Math.max(20, Math.min(100, opts?.pollIntervalMs ?? 60));
   let route = getLiveFlowPathname(doc, initialRoute);
@@ -267,7 +271,42 @@ async function ensureDirectStudioCanvasRoute(
     }
   }
 
-  // 2. From `/project/<id>/chat/...` -> click left-rail `All media` (`a.library-nav-item`)
+  // 2. From `/project/<id>/edit/...` -> click back button or left-rail `All media` to return to project canvas
+  if (/\/project\/[^/]+\/edit(?:\/|$)/i.test(route)) {
+    const backBtn = Array.from(
+      doc.querySelectorAll<HTMLElement>(
+        'button[aria-label*="Back button" i], button[aria-label*="Go back" i], a.library-nav-item[href^="/project/"]',
+      ),
+    ).find((el) => !isInsideGcbUi(el) && isElementVisible(el));
+    if (backBtn) {
+      const rect = backBtn.getBoundingClientRect?.();
+      let trustedClicked = false;
+      if (opts?.deps?.dispatchTrustedInput && rect && rect.width > 0 && rect.height > 0) {
+        const res = await opts.deps
+          .dispatchTrustedInput({
+            action: 'click',
+            buttonX: rect.left + rect.width / 2,
+            buttonY: rect.top + rect.height / 2,
+          })
+          .catch(() => ({ ok: false as const }));
+        trustedClicked = res.ok;
+      }
+      if (!trustedClicked) {
+        backBtn.click();
+      }
+      const navDeadline = Date.now() + 5_000;
+      while (Date.now() < navDeadline) {
+        await sleep(stepMs);
+        route = getLiveFlowPathname(doc, route);
+        if (/\/project\/[^/]+/i.test(route) && !/\/edit(?:\/|$)/i.test(route)) {
+          break;
+        }
+      }
+      await sleep(Math.min(250, stepMs * 3));
+    }
+  }
+
+  // 3. From `/project/<id>/chat/...` -> click left-rail `All media` (`a.library-nav-item`)
   if (/\/project\/[^/]+\/chat(?:\/|$)/i.test(route)) {
     const allMediaLink = Array.from(
       doc.querySelectorAll<HTMLElement>(
@@ -799,7 +838,8 @@ function hasMountedFlowFileInputWithFiles(doc: Document, minFiles: number): bool
 
 function countFlowComposerAttachmentIndicators(doc: Document): number {
   const seen = new Set<Element>();
-  const nodes = doc.querySelectorAll(
+  const nodes = querySelectorAllDeep(
+    doc,
     [
       'flow-creative-agent-prompt-box img[src^="blob:"]',
       'flow-creative-agent-prompt-box img[src^="data:image/"]',
@@ -820,6 +860,8 @@ function countFlowComposerAttachmentIndicators(doc: Document): number {
       '.attachment-chip',
       '.frame-chip',
       '.ingredient-chip',
+      'button.chip-container[aria-label*="ingredient" i]',
+      'button.chip-container[aria-label*="frame" i]',
       'button[aria-label*="Remove frame" i]',
       'button[aria-label*="Remove ingredient" i]',
       'button[aria-label*="Remove attachment" i]',
@@ -828,7 +870,7 @@ function countFlowComposerAttachmentIndicators(doc: Document): number {
       'button[aria-label*="移除参考"]',
     ].join(', '),
   );
-  for (const el of Array.from(nodes)) {
+  for (const el of nodes) {
     if (!isInsideGcbUi(el) && isElementVisible(el)) {
       seen.add(el);
     }
@@ -1823,7 +1865,40 @@ function isExplicitFlowVideoCard(card: HTMLElement): boolean {
   ]
     .filter(Boolean)
     .join(' ');
-  return /\bvideo\b|视频/i.test(marker);
+  if (/\bvideo\b|视频/i.test(marker)) {
+    return true;
+  }
+  if (card.matches('flow-image-tile')) {
+    return false;
+  }
+  if (
+    firstDeepMatch(
+      card,
+      'flow-video-tile, flow-video-player, [aria-label*="Play video" i], button[aria-label*="Play" i], [data-testid*="video-duration" i], [data-testid*="play-button" i]',
+    )
+  ) {
+    return true;
+  }
+  const icons = querySelectorAllDeep(
+    card,
+    'mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, span, div',
+  );
+  for (const el of icons) {
+    if (el.children.length > 0) continue;
+    const text = (el.textContent ?? '').trim();
+    if (!text || text.length > 24) continue;
+    if (
+      /^(?:play_arrow|play_circle|play_circle_filled|play_circle_outline|videocam|movie|slow_motion_video)$/i.test(
+        text,
+      )
+    ) {
+      return true;
+    }
+    if (/^\d{1,2}:\d{2}$/.test(text)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function collectCardMediaUrls(card: HTMLElement, stage: 'image' | 'video'): string[] {
@@ -1915,6 +1990,234 @@ function collectReadyAssetCards(doc: Document, stage: 'image' | 'video'): AssetC
     out.push({ element: card, assetId, mediaUrl });
   }
   return out;
+}
+
+interface GalleryTileSnapshot {
+  element: HTMLElement;
+  assetId?: string;
+  tileId?: string;
+  thumbUrl?: string;
+  videoUrl?: string;
+  hasRenderedMedia: boolean;
+  busy: boolean;
+}
+
+const FLOW_CARD_GENERATING_TEXT_RE =
+  /^(?:\d{1,2}%|generating\.{0,3}|queued\.{0,3}|rendering\.{0,3}|processing\.{0,3}|creating\.{0,3}|生成中\.{0,3}|排队中\.{0,3})$/i;
+
+function isFlowCardGeneratingOrBusy(card: HTMLElement): boolean {
+  const busyNode = firstDeepMatch(
+    card,
+    '[role="progressbar"], [aria-busy="true"], [data-generating="true"], [data-flow-generating="true"], mat-spinner, mat-progress-spinner, mat-progress-bar',
+  );
+  if (busyNode) return true;
+  const leaves = querySelectorAllDeep(card, 'span, div, p');
+  for (const el of leaves) {
+    if (el.children.length > 0) continue;
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (text && text.length <= 24 && FLOW_CARD_GENERATING_TEXT_RE.test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectAllGalleryTiles(doc: Document): GalleryTileSnapshot[] {
+  const cards = queryAllFlowAnchors(doc, 'assetCard', { visibleOnly: false });
+  const out: GalleryTileSnapshot[] = [];
+  const accepted: HTMLElement[] = [];
+  for (const card of cards) {
+    if (card.closest(NON_GALLERY_CARD_ANCESTOR_SELECTOR)) continue;
+    if (accepted.some((parent) => parent.contains(card))) continue;
+    accepted.push(card);
+
+    const videoEl = firstDeepMatch<HTMLVideoElement>(card, 'video, video source');
+    const imgEl = firstDeepMatch<HTMLImageElement>(card, 'img[data-media-id][src], img[src]');
+    const rawThumb = imgEl?.getAttribute('src')?.trim() || undefined;
+    const thumbUrl = rawThumb && !/^data:image\/svg/i.test(rawThumb) ? rawThumb : undefined;
+    const videoUrl = collectCardMediaUrls(card, 'video').find((u) =>
+      isAcceptableMediaUrlForStage('video', u),
+    );
+    const assetId =
+      videoEl?.getAttribute('data-media-id') ??
+      imgEl?.getAttribute('data-media-id') ??
+      card.getAttribute('data-media-id') ??
+      card.getAttribute('data-flow-asset-id') ??
+      card.getAttribute('data-asset-id') ??
+      card.getAttribute('data-id') ??
+      undefined;
+    const tileId = card.getAttribute('data-tile-id') ?? undefined;
+    const hasDownloadControl = Boolean(
+      queryFlowAnchor(doc, 'downloadButton', { root: card, visibleOnly: false }),
+    );
+    const hasRenderedMedia = Boolean(
+      videoEl ||
+        videoUrl ||
+        thumbUrl ||
+        hasDownloadControl ||
+        card.hasAttribute('data-ready') ||
+        isExplicitFlowVideoCard(card),
+    );
+    out.push({
+      element: card,
+      assetId,
+      tileId,
+      thumbUrl,
+      videoUrl,
+      hasRenderedMedia,
+      busy: isFlowCardGeneratingOrBusy(card),
+    });
+  }
+  return out;
+}
+
+function collectDocumentVideoUrls(doc: Document): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string | null | undefined): void => {
+    const trimmed = value?.trim();
+    if (trimmed && !seen.has(trimmed) && isAcceptableMediaUrlForStage('video', trimmed)) {
+      seen.add(trimmed);
+      urls.push(trimmed);
+    }
+  };
+  for (const el of querySelectorAllDeep(doc, 'video')) {
+    if (isInsideGcbUi(el) || el.closest(NON_GALLERY_CARD_ANCESTOR_SELECTOR)) continue;
+    const vid = el as HTMLVideoElement;
+    add(vid.currentSrc);
+    add(vid.getAttribute('src'));
+    for (const src of querySelectorAllDeep(vid, 'source[src]')) {
+      add(src.getAttribute('src'));
+    }
+  }
+  return urls;
+}
+
+const FLOW_VIDEO_DL_MENU_PREFER_RE =
+  /\b(?:original(?:\s+size)?|720p|1080p|mp4|video|download\s+video|standard)\b|原片|原始|视频|下载视频/i;
+const FLOW_VIDEO_DL_MENU_EXCLUDE_RE =
+  /\b(?:gif|animated\s+gif|delete|remove|trash|cancel|close|share|copy|report|feedback|rename|favorite|like|dislike|upscale)\b|动图|删除|移除|取消|关闭|分享|复制|举报/i;
+
+function findAndClickFlowDownloadSubmenuOption(
+  doc: Document,
+  stage: 'image' | 'video',
+): boolean {
+  const items = querySelectorAllDeep(
+    doc,
+    '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, .cdk-overlay-pane a[download], [role="menu"] [role="menuitem"], [role="menu"] button, flow-menu-item button',
+  ).filter((el): el is HTMLElement => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (isInsideGcbUi(el) || !isElementVisible(el)) return false;
+    if (el instanceof HTMLButtonElement && el.disabled) return false;
+    return true;
+  });
+  if (items.length === 0) return false;
+
+  const scored: Array<{ el: HTMLElement; score: number }> = [];
+  for (const el of items) {
+    const label = `${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''} ${el.textContent ?? ''}`
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!label) continue;
+    if (stage === 'video') {
+      if (FLOW_VIDEO_DL_MENU_EXCLUDE_RE.test(label)) continue;
+      let score = 0;
+      if (/\boriginal(?:\s+size)?\b|原片|原始/i.test(label)) score += 30;
+      if (/\b720p\b/i.test(label)) score += 20;
+      if (/\bmp4\b/i.test(label)) score += 15;
+      if (FLOW_VIDEO_DL_MENU_PREFER_RE.test(label)) score += 10;
+      if (el.matches('a[download]')) score += 10;
+      if (score > 0) scored.push({ el, score });
+    } else if (/\b(?:original|png|jpg|jpeg|webp|download|1k|2k)\b|原图|下载/i.test(label)) {
+      if (FLOW_VIDEO_DL_MENU_EXCLUDE_RE.test(label)) continue;
+      scored.push({ el, score: /original|原图/i.test(label) ? 20 : 10 });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const winner = scored[0]?.el;
+  if (!winner) return false;
+  winner.click();
+  return true;
+}
+
+function findBestFlowDownloadSubmenuOption(
+  doc: Document,
+  stage: 'image' | 'video',
+): HTMLElement | null {
+  const items = querySelectorAllDeep(
+    doc,
+    '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, .cdk-overlay-pane a[download], [role="menu"] [role="menuitem"], [role="menu"] button, flow-menu-item button',
+  ).filter((el): el is HTMLElement => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (isInsideGcbUi(el) || !isElementVisible(el)) return false;
+    if (el instanceof HTMLButtonElement && el.disabled) return false;
+    return true;
+  });
+  if (items.length === 0) return null;
+
+  const scored: Array<{ el: HTMLElement; score: number }> = [];
+  for (const el of items) {
+    const label = `${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''} ${el.textContent ?? ''}`
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!label) continue;
+    if (stage === 'video') {
+      if (FLOW_VIDEO_DL_MENU_EXCLUDE_RE.test(label)) continue;
+      let score = 0;
+      if (/\boriginal(?:\s+size)?\b|原片|原始/i.test(label)) score += 30;
+      if (/\b720p\b/i.test(label)) score += 20;
+      if (/\b1080p\b/i.test(label)) score += 18;
+      if (/\bmp4\b/i.test(label)) score += 15;
+      if (FLOW_VIDEO_DL_MENU_PREFER_RE.test(label)) score += 10;
+      if (el.matches('a[download]')) score += 10;
+      if (score > 0) scored.push({ el, score });
+    } else if (/\b(?:original|png|jpg|jpeg|webp|download|1k|2k)\b|原图|下载/i.test(label)) {
+      if (FLOW_VIDEO_DL_MENU_EXCLUDE_RE.test(label)) continue;
+      scored.push({ el, score: /original|原图/i.test(label) ? 20 : 10 });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored[0]?.el ?? null;
+}
+
+function findFlowOverlayDownloadButton(doc: Document): HTMLElement | null {
+  const overlayContainers = querySelectorAllDeep(
+    doc,
+    '.cdk-overlay-pane, [role="dialog"], flow-media-viewer, flow-asset-viewer, flow-video-viewer, flow-lightbox',
+  ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
+  for (const container of overlayContainers) {
+    const dl = queryFlowAnchor(doc, 'downloadButton', { root: container, visibleOnly: true });
+    if (dl) return dl.element;
+  }
+  return null;
+}
+
+function dispatchHoverRevealEvents(target: HTMLElement): void {
+  const rect = typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+  const cx = rect && rect.width > 0 ? rect.left + rect.width / 2 : 0;
+  const cy = rect && rect.height > 0 ? rect.top + rect.height / 2 : 0;
+  const init: MouseEventInit = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy };
+  if (typeof PointerEvent === 'function') {
+    target.dispatchEvent(new PointerEvent('pointerover', { ...init, pointerType: 'mouse' }));
+    target.dispatchEvent(new PointerEvent('pointerenter', { ...init, bubbles: false, pointerType: 'mouse' }));
+  }
+  target.dispatchEvent(new MouseEvent('mouseover', init));
+  target.dispatchEvent(new MouseEvent('mouseenter', { ...init, bubbles: false }));
+}
+
+function findSafeVideoCardActivationTarget(card: HTMLElement): HTMLElement {
+  const playBtn = firstDeepMatch<HTMLElement>(
+    card,
+    'button[aria-label*="Play" i], button[title*="Play" i], [data-testid*="play" i]',
+  );
+  if (playBtn && !isInsideGcbUi(playBtn) && isElementVisible(playBtn)) {
+    return playBtn;
+  }
+  const mediaImg = firstDeepMatch<HTMLElement>(card, 'img[src]');
+  if (mediaImg && !isInsideGcbUi(mediaImg) && isElementVisible(mediaImg)) {
+    return mediaImg;
+  }
+  return card;
 }
 
 /**
@@ -2028,6 +2331,7 @@ export async function executeFlowShotInPage(
   if (!cmd.dryRun && !/\/chat(?:\/|$)/i.test(preflight.activeRoute)) {
     const navigatedRoute = await ensureDirectStudioCanvasRoute(doc, activeRoute, {
       pollIntervalMs: deps?.pollIntervalMs,
+      deps,
     });
     if (navigatedRoute !== activeRoute) {
       activeRoute = navigatedRoute;
@@ -2221,6 +2525,19 @@ export async function executeFlowShotInPage(
     if (c.assetId) baselineKeys.add(`id:${c.assetId}`);
     if (c.mediaUrl) baselineKeys.add(`url:${c.mediaUrl}`);
   }
+  const baselineAllTiles = collectAllGalleryTiles(doc);
+  const baselineAllTileElements = new Set<HTMLElement>(baselineAllTiles.map((t) => t.element));
+  const baselineAllTileKeys = new Set<string>();
+  for (const t of baselineAllTiles) {
+    if (t.assetId) baselineAllTileKeys.add(`id:${t.assetId}`);
+    if (t.tileId) baselineAllTileKeys.add(`tile:${t.tileId}`);
+    if (t.thumbUrl) baselineAllTileKeys.add(`thumb:${t.thumbUrl}`);
+    if (t.videoUrl) baselineAllTileKeys.add(`url:${t.videoUrl}`);
+  }
+  const baselineDocVideoUrls = new Set<string>(collectDocumentVideoUrls(doc));
+  const baselineVisibleDownloadButtons = new Set<Element>(
+    queryAllFlowAnchors(doc, 'downloadButton', { visibleOnly: true }),
+  );
   const beforeClickHref = doc.location?.href ?? '';
   const baselineBusyCount = countFlowBusyIndicators(doc);
   const baselineTileCount = countFlowGalleryTiles(doc);
@@ -2275,10 +2592,22 @@ export async function executeFlowShotInPage(
           confirmedRpcStartedCount += 1;
         }
       }
+      const isHighConfidenceEndpoint = isHighConfidenceGenerationRpcEndpoint(ev.endpoint);
+      const hasNewStageMediaUrl = Boolean(
+        ev.mediaUrls?.some(
+          (u) =>
+            isAcceptableMediaUrlForStage(cmd.stage, u) &&
+            !baselineKeys.has(`url:${u}`) &&
+            !baselineDocVideoUrls.has(u) &&
+            !netDiscoveredMediaUrls.includes(u),
+        ),
+      );
       if (ev.rpcBatchId && !rpcBatchId) rpcBatchId = ev.rpcBatchId;
       if (
-        ev.kind === 'generation_completed' ||
-        (ev.kind === 'rpc_submitted' && Boolean(ev.rpcBatchId))
+        (isHighConfidenceEndpoint &&
+          (ev.kind === 'generation_completed' ||
+            (ev.kind === 'rpc_submitted' && Boolean(ev.rpcBatchId)))) ||
+        (ev.kind === 'generation_completed' && hasNewStageMediaUrl)
       ) {
         confirmedRpcEventCount += 1;
       }
@@ -2792,6 +3121,53 @@ export async function executeFlowShotInPage(
   const timeoutMs =
     cmd.timeoutMs ?? (cmd.stage === 'video' ? DEFAULT_VIDEO_TIMEOUT_MS : DEFAULT_IMAGE_TIMEOUT_MS);
   const deadline = Date.now() + timeoutMs;
+  const lazyVideoTileState = new WeakMap<
+    HTMLElement,
+    { firstSeenAt: number; hovered: boolean; clicked: boolean }
+  >();
+  let lastNewLazyVideoTileCount = 0;
+  let activatedVideoDetailAt: number | null = null;
+  let activatedVideoAssetIds: string[] = [];
+  let videoDetailDownloadTriggered = false;
+  const initialPath = getLiveFlowPathname(doc, preflight.activeRoute);
+
+  const clickElementPreferTrusted = async (el: HTMLElement): Promise<void> => {
+    el.scrollIntoView?.({ block: 'center', inline: 'center' });
+    const rect = el.getBoundingClientRect?.();
+    if (deps?.dispatchTrustedInput && rect && rect.width > 0 && rect.height > 0) {
+      const res = await deps
+        .dispatchTrustedInput({
+          action: 'click',
+          buttonX: rect.left + rect.width / 2,
+          buttonY: rect.top + rect.height / 2,
+        })
+        .catch(() => ({ ok: false as const }));
+      if (res.ok) return;
+    }
+    el.click();
+  };
+
+  const triggerDownloadButtonWithSubmenu = async (dlBtn: HTMLElement): Promise<void> => {
+    const expectsMenu =
+      dlBtn.classList.contains('mat-mdc-menu-trigger') ||
+      Boolean(dlBtn.getAttribute('aria-haspopup'));
+    await clickElementPreferTrusted(dlBtn);
+    const menuWaitMs = expectsMenu
+      ? Math.min(1_200, Math.max(120, pollMs * 5))
+      : Math.min(180, Math.max(30, pollMs));
+    const menuStepMs = Math.min(80, Math.max(20, pollMs));
+    const menuDeadline = Date.now() + menuWaitMs;
+    while (Date.now() <= menuDeadline) {
+      await sleep(menuStepMs);
+      const submenuItem = findBestFlowDownloadSubmenuOption(doc, cmd.stage);
+      if (submenuItem) {
+        await clickElementPreferTrusted(submenuItem);
+        return;
+      }
+      if (!expectsMenu) break;
+    }
+    findAndClickFlowDownloadSubmenuOption(doc, cmd.stage);
+  };
 
   while (Date.now() <= deadline) {
     if (deps?.shouldAbort?.()) {
@@ -2858,7 +3234,7 @@ export async function executeFlowShotInPage(
           visibleOnly: false,
         });
         if (dlMatch) {
-          dlMatch.element.click();
+          await triggerDownloadButtonWithSubmenu(dlMatch.element);
           triggeredAny += 1;
         } else if (
           !saveAttempt.wrongMediaType &&
@@ -2878,6 +3254,240 @@ export async function executeFlowShotInPage(
           discoveredAssetIds,
           savedSilentlyCount,
         };
+      }
+    }
+
+    // Flow 2026 video gallery tiles (`.media-card[data-tile-id]`) often render only a poster `<img>`
+    // until hovered or opened in preview/lightbox. Gently activate newly appeared, non-busy tiles
+    // to reveal their `<video>` stream or Download action without misclassifying thumbnails as MP4.
+    if (cmd.stage === 'video' && newCards.length < cmd.outputCount) {
+      const newLazyTiles = collectAllGalleryTiles(doc).filter((t) => {
+        if (t.busy || !t.hasRenderedMedia) return false;
+        if (baselineAllTileElements.has(t.element)) return false;
+        if (t.assetId && baselineAllTileKeys.has(`id:${t.assetId}`)) return false;
+        if (t.tileId && baselineAllTileKeys.has(`tile:${t.tileId}`)) return false;
+        if (t.thumbUrl && baselineAllTileKeys.has(`thumb:${t.thumbUrl}`)) return false;
+        if (t.videoUrl && baselineAllTileKeys.has(`url:${t.videoUrl}`)) return false;
+        return true;
+      });
+      lastNewLazyVideoTileCount = newLazyTiles.length;
+      if (newLazyTiles.length >= cmd.outputCount) {
+        const selectedTiles = newLazyTiles.slice(0, cmd.outputCount);
+        const discoveredAssetIds: string[] = [];
+        for (const tile of selectedTiles) {
+          const id = tile.assetId ?? tile.tileId;
+          if (id && !discoveredAssetIds.includes(id)) discoveredAssetIds.push(id);
+        }
+        for (const netId of netDiscoveredAssetIds) {
+          if (!discoveredAssetIds.includes(netId)) discoveredAssetIds.push(netId);
+        }
+        let savedSilentlyCount = 0;
+        let triggeredAny = 0;
+        const clickGraceMs = Math.min(900, Math.max(45, pollMs * 3));
+        for (let idx = 0; idx < selectedTiles.length; idx += 1) {
+          const tile = selectedTiles[idx]!;
+          let state = lazyVideoTileState.get(tile.element);
+          if (!state) {
+            state = { firstSeenAt: Date.now(), hovered: false, clicked: false };
+            lazyVideoTileState.set(tile.element, state);
+          }
+          const tileAssetId = tile.assetId ?? tile.tileId ?? discoveredAssetIds[idx];
+
+          // Phase 1: Hover to mount lazy `<video>` or hover-only Download button
+          if (!state.hovered) {
+            state.hovered = true;
+            dispatchHoverRevealEvents(tile.element);
+            const innerTarget = findSafeVideoCardActivationTarget(tile.element);
+            if (innerTarget !== tile.element) {
+              dispatchHoverRevealEvents(innerTarget);
+            }
+            await sleep(Math.min(180, Math.max(35, pollMs)));
+          }
+
+          const findRevealedVideoUrl = (): string | undefined => {
+            const postEvents = deps?.drainNetEventsSince?.(submitStartedAt) ?? [];
+            ingestNetEvents(postEvents);
+            const cardUrl = collectCardMediaUrls(tile.element, 'video').find(
+              (u) => isAcceptableMediaUrlForStage('video', u) && !rejectedNonStageUrls.has(u),
+            );
+            if (cardUrl) return cardUrl;
+            const docVideoUrl = collectDocumentVideoUrls(doc).find(
+              (u) => !baselineDocVideoUrls.has(u) && !rejectedNonStageUrls.has(u),
+            );
+            if (docVideoUrl) return docVideoUrl;
+            return netDiscoveredMediaUrls.find(
+              (u) => isAcceptableMediaUrlForStage('video', u) && !rejectedNonStageUrls.has(u),
+            );
+          };
+
+          const findRevealedDownloadButton = (includeNewDocButtons: boolean): HTMLElement | null => {
+            const cardDl = queryFlowAnchor(doc, 'downloadButton', {
+              root: tile.element,
+              visibleOnly: false,
+            })?.element;
+            if (cardDl) return cardDl;
+            const overlayDl = findFlowOverlayDownloadButton(doc);
+            if (overlayDl) return overlayDl;
+            if (!includeNewDocButtons) return null;
+            const docButtons = queryAllFlowAnchors(doc, 'downloadButton', { visibleOnly: true });
+            for (const btn of docButtons) {
+              if (baselineVisibleDownloadButtons.has(btn)) continue;
+              if (Array.from(baselineAllTileElements).some((baseTile) => baseTile.contains(btn))) {
+                continue;
+              }
+              return btn;
+            }
+            return null;
+          };
+
+          let revealedUrl = findRevealedVideoUrl();
+          let dlBtn = findRevealedDownloadButton(state.clicked);
+
+          // Phase 2: After brief settle grace, click card to open video preview/lightbox or `/edit/<id>` detail page
+          if (!revealedUrl && !dlBtn && !state.clicked && Date.now() - state.firstSeenAt >= clickGraceMs) {
+            state.clicked = true;
+            activatedVideoDetailAt = Date.now();
+            activatedVideoAssetIds = [...discoveredAssetIds];
+            const target = findSafeVideoCardActivationTarget(tile.element);
+            await clickElementPreferTrusted(target);
+            const settleDeadline = Date.now() + Math.min(1_500, Math.max(120, pollMs * 6));
+            const settleStepMs = Math.min(100, Math.max(25, pollMs));
+            let dlFirstSeenAt: number | null = null;
+            while (Date.now() <= settleDeadline) {
+              await sleep(settleStepMs);
+              revealedUrl = findRevealedVideoUrl();
+              dlBtn = findRevealedDownloadButton(true);
+              if (revealedUrl) break;
+              if (dlBtn) {
+                if (dlFirstSeenAt === null) dlFirstSeenAt = Date.now();
+                if (Date.now() - dlFirstSeenAt >= Math.min(400, Math.max(40, pollMs * 2))) {
+                  break;
+                }
+              }
+            }
+            const postClickPath = getLiveFlowPathname(doc, initialPath);
+            const postEditIdMatch = postClickPath.match(/\/edit\/([^/?#]+)/i);
+            if (postEditIdMatch?.[1]) {
+              if (!discoveredAssetIds.includes(postEditIdMatch[1])) {
+                discoveredAssetIds.unshift(postEditIdMatch[1]);
+              }
+              if (!activatedVideoAssetIds.includes(postEditIdMatch[1])) {
+                activatedVideoAssetIds.unshift(postEditIdMatch[1]);
+              }
+            }
+          }
+
+          if (revealedUrl) {
+            if (discoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
+              await deps.onDiscoveredAssetIds(discoveredAssetIds);
+            }
+            const saveAttempt = await trySilentLoopbackSave(idx, revealedUrl, tileAssetId);
+            if (saveAttempt.ok) {
+              savedSilentlyCount += 1;
+              triggeredAny += 1;
+              await sleep(40);
+              continue;
+            }
+            if (!saveAttempt.wrongMediaType && deps?.triggerDirectUrlDownload && !dlBtn) {
+              await deps.triggerDirectUrlDownload(revealedUrl);
+              triggeredAny += 1;
+              await sleep(80);
+              continue;
+            }
+          }
+          if (dlBtn) {
+            if (discoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
+              await deps.onDiscoveredAssetIds(discoveredAssetIds);
+            }
+            await triggerDownloadButtonWithSubmenu(dlBtn);
+            triggeredAny += 1;
+            await sleep(80);
+          }
+        }
+        if (triggeredAny >= cmd.outputCount) {
+          return {
+            status: 'submitted_and_triggered',
+            discoveredAssetIds,
+            savedSilentlyCount,
+          };
+        }
+      }
+    }
+
+    // Flow 2026 clicking a generated video tile navigates the Angular SPA to `/project/<id>/edit/<mediaId>`,
+    // unmounting the gallery `.media-card` tiles completely. Keep extracting `<video src>` or clicking the
+    // detail page's `Download media` menu button even after gallery tiles disappear.
+    const livePathNow = getLiveFlowPathname(doc, initialPath);
+    const inEditDetailRoute =
+      /\/project\/[^/]+\/edit(?:\/|$)/i.test(livePathNow) &&
+      livePathNow !== initialPath;
+    if (cmd.stage === 'video' && (activatedVideoDetailAt !== null || inEditDetailRoute)) {
+      if (activatedVideoDetailAt === null) {
+        activatedVideoDetailAt = Date.now();
+      }
+      const detailEditIdMatch = livePathNow.match(/\/edit\/([^/?#]+)/i);
+      const mergedDetailAssetIds = [...activatedVideoAssetIds];
+      if (detailEditIdMatch?.[1] && !mergedDetailAssetIds.includes(detailEditIdMatch[1])) {
+        mergedDetailAssetIds.unshift(detailEditIdMatch[1]);
+      }
+      for (const netId of netDiscoveredAssetIds) {
+        if (!mergedDetailAssetIds.includes(netId)) mergedDetailAssetIds.push(netId);
+      }
+
+      const detailVideoUrl =
+        collectDocumentVideoUrls(doc).find(
+          (u) => !baselineDocVideoUrls.has(u) && !rejectedNonStageUrls.has(u),
+        ) ?? eligibleNetUrls[0];
+      if (detailVideoUrl) {
+        if (mergedDetailAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
+          await deps.onDiscoveredAssetIds(mergedDetailAssetIds);
+        }
+        const saveAttempt = await trySilentLoopbackSave(0, detailVideoUrl, mergedDetailAssetIds[0]);
+        if (saveAttempt.ok) {
+          return {
+            status: 'submitted_and_triggered',
+            discoveredAssetIds: mergedDetailAssetIds,
+            savedSilentlyCount: 1,
+          };
+        }
+        if (!saveAttempt.wrongMediaType && deps?.triggerDirectUrlDownload) {
+          const hasDetailDlBtn = Boolean(
+            findFlowOverlayDownloadButton(doc) ||
+              queryAllFlowAnchors(doc, 'downloadButton', { visibleOnly: true }).find(
+                (btn) => !baselineVisibleDownloadButtons.has(btn),
+              ),
+          );
+          if (!hasDetailDlBtn) {
+            await deps.triggerDirectUrlDownload(detailVideoUrl);
+            return {
+              status: 'submitted_and_triggered',
+              discoveredAssetIds: mergedDetailAssetIds,
+              savedSilentlyCount: 0,
+            };
+          }
+        }
+      }
+
+      const videoMountGraceMs = Math.min(1_500, Math.max(80, pollMs * 5));
+      if (!videoDetailDownloadTriggered && Date.now() - activatedVideoDetailAt >= videoMountGraceMs) {
+        const detailDlBtn =
+          findFlowOverlayDownloadButton(doc) ??
+          queryAllFlowAnchors(doc, 'downloadButton', { visibleOnly: true }).find(
+            (btn) => !baselineVisibleDownloadButtons.has(btn),
+          ) ??
+          null;
+        if (detailDlBtn) {
+          videoDetailDownloadTriggered = true;
+          if (mergedDetailAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
+            await deps.onDiscoveredAssetIds(mergedDetailAssetIds);
+          }
+          await triggerDownloadButtonWithSubmenu(detailDlBtn);
+          return {
+            status: 'submitted_and_triggered',
+            discoveredAssetIds: mergedDetailAssetIds,
+            savedSilentlyCount: 0,
+          };
+        }
       }
     }
 
@@ -2935,7 +3545,9 @@ export async function executeFlowShotInPage(
     // keep preflight route
   }
   const rpcEndpointsDiag = seenRpcEndpoints.length > 0 ? `, rpcEndpoints=${seenRpcEndpoints.join('|')}` : '';
+  const lazyTileDiag =
+    cmd.stage === 'video' ? `, newGalleryTiles=${lastNewLazyVideoTileCount}` : '';
   throw new Error(
-    `Timed out waiting ${Math.round(timeoutMs / 1000)}s for Flow ${cmd.stage} generation (shot ${cmd.shotId}; submitSignal=${confirmedSignal}, route=${finalRoute}, rpcStarted=${rpcStartedCount}, netUrls=${netDiscoveredMediaUrls.length}, netAssets=${netDiscoveredAssetIds.length}${rpcEndpointsDiag})`,
+    `Timed out waiting ${Math.round(timeoutMs / 1000)}s for Flow ${cmd.stage} generation (shot ${cmd.shotId}; submitSignal=${confirmedSignal}, route=${finalRoute}, rpcStarted=${rpcStartedCount}, netUrls=${netDiscoveredMediaUrls.length}, netAssets=${netDiscoveredAssetIds.length}${lazyTileDiag}${rpcEndpointsDiag})`,
   );
 }

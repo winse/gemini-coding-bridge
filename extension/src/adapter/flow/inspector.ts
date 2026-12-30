@@ -500,6 +500,21 @@ export function detectActiveFlowMode(doc: Document): FlowGenerationMode | null {
     if (/frame|首帧|首尾帧/i.test(label)) return 'frames_to_video';
     if (/create\s*image|text\s*to\s*image|image|文生图|生图/i.test(label)) return 'text_to_image';
   }
+
+  // Flow 2026 direct slash-command chips & frames swap control
+  const swapFramesBtn = doc.querySelector(
+    'button[aria-label*="Swap first and last frames" i], button[aria-label*="首尾帧"]',
+  );
+  if (swapFramesBtn && !isInsideGcbUi(swapFramesBtn) && isElementVisible(swapFramesBtn)) {
+    return 'frames_to_video';
+  }
+  const directChip = doc.querySelector('flow-direct-command-chip');
+  if (directChip && !isInsideGcbUi(directChip) && isElementVisible(directChip)) {
+    const chipText = (directChip.textContent ?? '').trim().toLowerCase();
+    if (/\banimate\b|frame/i.test(chipText)) return 'frames_to_video';
+    if (/\bvideo\b/i.test(chipText)) return 'ingredients_to_video';
+    if (/\bimage\b/i.test(chipText)) return 'text_to_image';
+  }
   return null;
 }
 
@@ -528,7 +543,36 @@ function isExplicitFlowVideoCard(card: HTMLElement): boolean {
   ]
     .filter(Boolean)
     .join(' ');
-  return /\bvideo\b|视频/i.test(marker);
+  if (/\bvideo\b|视频/i.test(marker)) {
+    return true;
+  }
+  if (card.matches('flow-image-tile')) {
+    return false;
+  }
+  if (
+    firstDeepMatch(
+      card,
+      'flow-video-tile, flow-video-player, [aria-label*="Play video" i], button[aria-label*="Play" i], [data-testid*="video-duration" i], [data-testid*="play-button" i]',
+    )
+  ) {
+    return true;
+  }
+  const icons = querySelectorAllDeep(
+    card,
+    'mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, span, div',
+  );
+  for (const el of icons) {
+    if (el.children.length > 0) continue;
+    const text = (el.textContent ?? '').trim();
+    if (!text || text.length > 24) continue;
+    if (/^(?:play_arrow|play_circle|play_circle_filled|play_circle_outline|videocam|movie|slow_motion_video)$/i.test(text)) {
+      return true;
+    }
+    if (/^\d{1,2}:\d{2}$/.test(text)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isLikelyImageThumbnailUrl(rawUrl: string): boolean {

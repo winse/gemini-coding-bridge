@@ -229,6 +229,8 @@ export interface TaskCheckpoint {
   binding: ConversationBinding;
   mode: PermissionMode;
   approvalPolicy?: ApprovalPolicy;
+  /** When true, all approval-gated tool calls in this session (including Flow batches & subagents) auto-approve without changing global policy. */
+  sessionAllowAllApprovals?: boolean;
   autoSend: boolean;
   agentAllowedCommands?: string[];
   state: AgentStateName;

@@ -27,6 +27,7 @@ import {
   WorkspaceSummary,
 } from '../src/native/client';
 import { NativeTransport } from '../src/native/transport';
+import { BrowserControlCoordinator } from '../src/background/browser-coordinator';
 import { GeminiUsageService } from '../src/background/gemini-usage-service';
 import {
   activateTabAndWindow,
@@ -535,6 +536,11 @@ export default defineBackground({
           },
         })
       : null;
+
+    const browserCoordinator = COMPILE_ENABLE_FLOW
+      ? BrowserControlCoordinator.register({ host: hostClient })
+      : null;
+    void browserCoordinator;
 
     void loadPreferences().then((prefs) => {
       const effectivePoolConcurrency = Math.max(

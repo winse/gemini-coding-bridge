@@ -155,21 +155,23 @@ function collectShrinkableSlots(items: ToolResultItem[]): ShrinkableSlot[] {
       }
     }
 
-    if (typeof data.text === 'string' && (data.text as string).length > 0) {
-      slots.push({
-        measureJsonBytes: () => utf8ByteLength(JSON.stringify(String(data.text ?? ''))),
-        applyTargetJsonBytes: (targetBytes) => {
-          const raw = String(data.text ?? '');
-          const res = trimStringToJsonBytes(raw, targetBytes, 'head-text');
-          if (!res.trimmed) return false;
-          data.text = res.text;
-          data.truncated = true;
-          return true;
-        },
-      });
+    for (const textKey of ['text', 'html'] as const) {
+      if (typeof data[textKey] === 'string' && (data[textKey] as string).length > 0) {
+        slots.push({
+          measureJsonBytes: () => utf8ByteLength(JSON.stringify(String(data[textKey] ?? ''))),
+          applyTargetJsonBytes: (targetBytes) => {
+            const raw = String(data[textKey] ?? '');
+            const res = trimStringToJsonBytes(raw, targetBytes, 'head-text');
+            if (!res.trimmed) return false;
+            data[textKey] = res.text;
+            data.truncated = true;
+            return true;
+          },
+        });
+      }
     }
 
-    for (const listKey of ['matches', 'entries'] as const) {
+    for (const listKey of ['matches', 'entries', 'elements', 'annotatedElements'] as const) {
       if (Array.isArray(data[listKey]) && (data[listKey] as unknown[]).length > 1) {
         slots.push({
           measureJsonBytes: () => utf8ByteLength(JSON.stringify(data[listKey])),

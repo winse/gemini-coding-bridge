@@ -69,6 +69,7 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
   private readonly approvalQueue: QueuedApprovalItem[] = [];
   private readonly activityWaiters = new Set<(userSteerInterrupt?: boolean) => void>();
   private idCollisionCounters = new Map<string, number>();
+  private sessionAllowAllApprovals = false;
 
   constructor(
     private readonly host: ToolClient,
@@ -103,6 +104,23 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
       this.notifyActivity(false);
       this.callbacks.onStateChanged();
     }
+  }
+
+  setSessionAllowAllApprovals(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.sessionAllowAllApprovals = next;
+    for (const inst of this.instances.values()) {
+      inst.runtime?.setSessionAllowAllApprovals?.(next);
+    }
+    if (!next || this.approvalQueue.length === 0) {
+      return;
+    }
+    while (this.approvalQueue.length > 0) {
+      const queued = this.approvalQueue.shift();
+      queued?.resolve('allow_once');
+    }
+    this.notifyActivity(false);
+    this.callbacks.onStateChanged();
   }
 
   setTimeoutPolicy(patch: { aiTimeoutMs?: number; aiTimeoutMaxRetries?: number }): void {
@@ -396,6 +414,7 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
     this.instances.clear();
     this.approvalQueue.splice(0);
     this.idCollisionCounters.clear();
+    this.sessionAllowAllApprovals = false;
   }
 
   private allocateSubagentId(preferredId: string | undefined, role: SubagentRoleName): string {
@@ -581,6 +600,8 @@ export class SubagentOrchestrator implements SubagentOrchestratorDelegate {
           {
             maxRounds: profile.maxRounds,
             approvalPolicy: this.callbacks.approvalPolicy ?? parentCp.approvalPolicy,
+            sessionAllowAllApprovals:
+              this.sessionAllowAllApprovals || Boolean(parentCp.sessionAllowAllApprovals),
             aiTimeoutMs: this.callbacks.aiTimeoutMs,
             aiTimeoutMaxRetries: this.callbacks.aiTimeoutMaxRetries,
             jobPollIntervalMs: this.callbacks.jobPollIntervalMs,

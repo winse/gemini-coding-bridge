@@ -98,6 +98,28 @@ impl HostServer {
                     )
                     .await;
             }
+            "browser_list_tabs"
+            | "browser_screenshot"
+            | "browser_read_page"
+            | "browser_act"
+            | "browser_eval" => {
+                let ws_root = if tool_name == "browser_screenshot"
+                    && args
+                        .get("savePath")
+                        .or_else(|| args.get("save_path"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    self.resolve_flow_rpc_workspace_root(args).ok()
+                } else {
+                    None
+                };
+                return self
+                    .inner
+                    .browser
+                    .execute_tool(tool_name, args, ws_root.as_deref())
+                    .await;
+            }
             _ => {}
         }
 

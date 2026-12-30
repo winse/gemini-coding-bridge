@@ -109,6 +109,22 @@ function describeToolCallActivityBase(call: ToolCallItem): string {
     }
     case 'flow_assemble_video':
       return '正在合成 Flow 视频';
+    case 'browser_list_tabs':
+      return '正在列出当前浏览器标签页';
+    case 'browser_screenshot': {
+      const target = String(call.args.urlMatch ?? (call.args.tabId !== undefined ? `tab #${call.args.tabId}` : '当前页面'));
+      return `正在截取网页画面：${target.slice(0, 48)}`;
+    }
+    case 'browser_read_page': {
+      const target = String(call.args.urlMatch ?? (call.args.tabId !== undefined ? `tab #${call.args.tabId}` : '当前页面'));
+      return `正在读取网页内容与元素：${target.slice(0, 48)}`;
+    }
+    case 'browser_act': {
+      const act = String(call.args.action ?? '操作');
+      return `正在操控浏览器页面 (${act})`;
+    }
+    case 'browser_eval':
+      return '正在目标网页中执行调试脚本';
     case 'spawn_subagents': {
       const tasks = Array.isArray(call.args.tasks) ? call.args.tasks : [];
       const mode = call.args.mode === 'chain' ? '串联流水线' : '并行协作';

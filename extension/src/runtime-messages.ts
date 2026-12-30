@@ -570,7 +570,7 @@ export type SidePanelActionPayload =
   | {
       channel: 'gcb:ui-action';
       action: 'decideApproval';
-      decision: 'allow_once' | 'reject';
+      decision: 'allow_once' | 'allow_session' | 'reject';
       setApprovalPolicy?: ApprovalPolicy;
     }
   | {

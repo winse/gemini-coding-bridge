@@ -280,7 +280,7 @@ export interface WorkbenchController {
   stopBackgroundJob?(jobId: string): Promise<void>;
   confirmSend(opts?: { enableAutoSend?: boolean }): Promise<void>;
   decideApproval(
-    decision: 'allow_once' | 'reject',
+    decision: 'allow_once' | 'allow_session' | 'reject',
     opts?: { setApprovalPolicy?: ApprovalPolicy },
   ): Promise<void>;
   resolveFileLock?(decision: FileLockDecisionAction): Promise<ResolveFileLockResult | void>;

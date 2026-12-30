@@ -508,8 +508,95 @@ describe('1. Codex-style Approval Policy (Ask / Smart / Full access)', () => {
     expect(activePill.classList.contains('is-full_access')).toBe(true);
     expect(activePill.textContent).toContain('Full access');
     expect(root.querySelector('[data-testid="wb-btn-approve-full-access"]')).toBeNull();
+    // Split dropdown button stays available even in full_access (e.g. for flow_batch_run approvals)
+    const fullMenuBtn = root.querySelector<HTMLButtonElement>('[data-testid="wb-btn-approve-menu"]')!;
+    expect(fullMenuBtn).not.toBeNull();
+    fullMenuBtn.click();
+    const sessionOpt = document.querySelector<HTMLButtonElement>(
+      '[data-testid="wb-btn-approve-opt-session"]',
+    )!;
+    expect(sessionOpt).not.toBeNull();
+    expect(sessionOpt.textContent).toContain('本次会话内都允许');
+    sessionOpt.click();
+    expect(controller.decideApproval).toHaveBeenCalledWith('allow_session');
 
     root.remove();
+  });
+
+  it('allows approving all subsequent tool calls (including flow_batch_run) for the current session only via allow_session', async () => {
+    const fa = makeFakeAdapter();
+    const fh = makeFakeHost({
+      previewRisks: ['该操作可能消耗 Google Flow 积分，请核对平台单价和项目累计限额'],
+      requiresApproval: true,
+    });
+    const rt = new AgentRuntime(fa.adapter, fh.host, new MemoryStore(), {
+      aiPollIntervalMs: 5000,
+      stopSettleDelayMs: 0,
+    });
+    await rt.startTask({
+      tabId: 1,
+      workspaceId: 'ws-1',
+      userTask: 'run flow batches',
+      mode: 'agent',
+      approvalPolicy: 'full_access',
+      autoSend: true,
+    });
+    const sid = rt.getCheckpoint()!.sessionId;
+
+    // Round 1: flow_batch_run still prompts in full_access until user grants session-wide allow
+    fa.emitCompleted(
+      `\`\`\`gcb\n{"v":1,"type":"calls","session":"${sid}","request":"r1","round":1,"calls":[{"id":"c1","name":"flow_batch_run","args":{"stage":"images","budget":{"candidatesPerShot":1,"imageRequests":1,"videoRequests":0}}}]}\n\`\`\``,
+      'a-1',
+    );
+    await vi.waitFor(() => {
+      expect(rt.getCheckpoint()?.state).toBe('APPROVAL');
+    });
+    expect(fh.executedCalls.length).toBe(0);
+
+    // User picks "本次会话内都允许"
+    await rt.decideApproval('allow_session');
+    await vi.waitFor(() => {
+      expect(fh.executedCalls.length).toBe(1);
+      expect(rt.getCheckpoint()?.state).toBe('WAIT_AI');
+      expect(rt.getCheckpoint()?.round).toBe(2);
+    });
+    expect(rt.getCheckpoint()?.sessionAllowAllApprovals).toBe(true);
+    expect(rt.getCheckpoint()?.approvalPolicy).toBe('full_access');
+
+    // Round 2: another flow_batch_run in the SAME session auto-approves without pausing
+    fa.emitCompleted(
+      `\`\`\`gcb\n{"v":1,"type":"calls","session":"${sid}","request":"r2","round":2,"calls":[{"id":"c2","name":"flow_batch_run","args":{"stage":"images","budget":{"candidatesPerShot":1,"imageRequests":2,"videoRequests":0}}}]}\n\`\`\``,
+      'a-2',
+    );
+    await vi.waitFor(() => {
+      expect(fh.executedCalls.length).toBe(2);
+    });
+    expect(fh.approvedCalls.length).toBe(2);
+    expect(
+      rt.getCheckpoint()!.logs.some((l) => l.kind === 'approval' && l.summary.includes('本次会话自动放行')),
+    ).toBe(true);
+
+    // Starting a brand-new session resets sessionAllowAllApprovals so it prompts again
+    await rt.startTask({
+      tabId: 1,
+      workspaceId: 'ws-1',
+      userTask: 'new flow session',
+      mode: 'agent',
+      approvalPolicy: 'full_access',
+      autoSend: true,
+    });
+    const sid2 = rt.getCheckpoint()!.sessionId;
+    expect(rt.getCheckpoint()?.sessionAllowAllApprovals).toBeUndefined();
+    fa.emitCompleted(
+      `\`\`\`gcb\n{"v":1,"type":"calls","session":"${sid2}","request":"r1","round":1,"calls":[{"id":"c1","name":"flow_batch_run","args":{"stage":"images","budget":{"candidatesPerShot":1,"imageRequests":1,"videoRequests":0}}}]}\n\`\`\``,
+      'a-3',
+    );
+    await vi.waitFor(() => {
+      expect(rt.getCheckpoint()?.state).toBe('APPROVAL');
+    });
+    expect(fh.executedCalls.length).toBe(2);
+
+    rt.dispose();
   });
 });
 

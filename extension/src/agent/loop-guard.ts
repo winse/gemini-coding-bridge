@@ -149,6 +149,9 @@ function extractExplorationKeys(call: ToolCallItem): string[] {
       if (call.name.startsWith('flow_')) {
         return [`flow:${call.name}:${stableStringify(args)}`];
       }
+      if (call.name.startsWith('browser_')) {
+        return [`browser:${call.name}:${stableStringify(args)}`];
+      }
       if (call.name.startsWith(LOCAL_MCP_PREFIX)) {
         return [`mcp:${call.name}:${stableStringify(args)}`];
       }

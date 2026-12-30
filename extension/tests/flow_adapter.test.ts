@@ -36,6 +36,7 @@ import {
 import {
   FlowDownloadRouter,
   isTrustedFlowMediaUrl,
+  matchesExpectedStageMediaType,
   sanitizeFlowStudioRelativePath,
 } from '../src/background/flow-download-router';
 import {
@@ -164,7 +165,7 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     const unifiedGoogle = getBuildFlavorSpec('google');
     expect(unifiedGoogle.enableFlow).toBe(true);
     expect(unifiedGoogle.extensionName).toBe('Gemini Coding Bridge');
-    expect(unifiedGoogle.extraPermissions).toEqual(['downloads', 'debugger']);
+    expect(unifiedGoogle.extraPermissions).toEqual(['downloads', 'debugger', 'tabs']);
     expect(unifiedGoogle.flowMatchPatterns).toEqual([
       'https://flow.google.com/*',
       'https://labs.google/fx/*',
@@ -4197,4 +4198,442 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     },
     15_000,
   );
+
+  it('activates lazy Flow 2026 video media-cards (poster-only until hovered/clicked), picks video download submenu option, and parses multi-escaped batchexecute payloads', async () => {
+    // 1. Multi-escaped batchexecute response with googlevideo.com URL & mediaId
+    const escapedVideoRpc = `)]}'\n[[["wrb.fr","as29s","{\\"mediaId\\":\\"vid_tile_2026\\",\\"url\\":\\"https:\\\\/\\\\/rr1---sn-abc.googlevideo.com\\\\/videoplayback?id=1\\u0026mime=video\\u002fmp4\\"}"]]]`;
+    const parsedVideo = classifyFlowRpcPayload(
+      200,
+      'https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=as29s',
+      escapedVideoRpc,
+    );
+    expect(parsedVideo?.kind).toBe('generation_completed');
+    expect(parsedVideo?.inProjectAssetIds).toContain('vid_tile_2026');
+    expect(parsedVideo?.mediaUrls).toContain(
+      'https://rr1---sn-abc.googlevideo.com/videoplayback?id=1&mime=video/mp4',
+    );
+
+    // 2. Inspector detects video card badge (`play_arrow` / `0:08`) and frames_to_video swap control
+    document.body.innerHTML = `
+      <main>
+        <button aria-label="Swap first and last frames">Swap</button>
+        <flow-chat-media-gallery>
+          <div class="media-card" data-tile-id="tile-img-01" aria-label="White goose floating on pond">
+            <img data-media-id="img-01" src="https://flow.google.com/asb/img01=s1600-rw" />
+          </div>
+          <div class="media-card" data-tile-id="tile-vid-02" aria-label="White goose gliding on water">
+            <img src="https://flow.google.com/asb/poster02" />
+            <span class="material-symbols-outlined">play_arrow</span>
+            <span class="duration">0:08</span>
+          </div>
+        </flow-chat-media-gallery>
+      </main>
+    `;
+    const snap = inspectFlowPage(document, 'https://flow.google.com/project/p1/chat/c1', {
+      autoDisableAgentMode: false,
+    });
+    expect(snap.currentMode).toBe('frames_to_video');
+    expect(snap.readyAssets?.find((a) => a.tileId === 'tile-img-01')?.stage).toBe('image');
+    expect(snap.readyAssets?.find((a) => a.tileId === 'tile-vid-02')?.stage).toBe('video');
+
+    // 3. Stage-2 video execution: newly mounted `.media-card[data-tile-id]` starts with only a poster <img>
+    //    and no <video>; clicking the card opens a lightbox containing <video src="..."> -> silent loopback save!
+    document.body.innerHTML = `
+      <main>
+        <flow-chat-media-gallery id="gallery">
+          <div class="media-card" data-tile-id="baseline-img-01" aria-label="White goose floating on pond">
+            <img data-media-id="baseline-img-id" src="https://flow.google.com/asb/img01=s1600-rw" />
+          </div>
+        </flow-chat-media-gallery>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <input type="file" accept="image/*" />
+            <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    const genBtn = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    let cardOpened = false;
+    genBtn.addEventListener('click', () => {
+      document.querySelector('.ProseMirror')!.textContent = '';
+      setTimeout(() => {
+        const gallery = document.getElementById('gallery')!;
+        const lazyCard = document.createElement('div');
+        lazyCard.className = 'media-card';
+        lazyCard.setAttribute('data-tile-id', 'lazy-vid-tile-01');
+        lazyCard.setAttribute('aria-label', 'White goose gliding on water');
+        const poster = document.createElement('img');
+        poster.setAttribute('src', 'https://flow.google.com/asb/poster-lazy-01');
+        lazyCard.appendChild(poster);
+        lazyCard.addEventListener('click', () => {
+          cardOpened = true;
+          const viewer = document.createElement('div');
+          viewer.setAttribute('role', 'dialog');
+          const vid = document.createElement('video');
+          vid.setAttribute('src', 'https://storage.googleapis.com/aisandbox/lazy_revealed_01.mp4');
+          viewer.appendChild(vid);
+          document.body.appendChild(viewer);
+        });
+        gallery.appendChild(lazyCard);
+      }, 30);
+    });
+
+    const savedLoopbackCalls: Array<{ mediaUrl?: string; inProjectAssetId?: string }> = [];
+    const lazyRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1/chat/c1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-lazy-video-lightbox',
+        projectId: 'gcb_flow_selftest',
+        shotId: '01',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'White goose gliding gently across emerald pond',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/01.webp',
+            filename: '01.webp',
+            role: 'start_frame',
+            mimeType: 'image/webp',
+          },
+        ],
+        outputUploadTickets: [
+          {
+            port: 51234,
+            path: '/flow-upload/0123456789abcdef0123456789abcdef/01.mp4',
+            filename: '01.mp4',
+            savedRelPath: 'gcb_flow_selftest/03_clips/01.mp4',
+            variantIndex: 1,
+            stage: 'video',
+          },
+        ],
+        targetRelPaths: ['gcb_flow_selftest/03_clips/01.mp4'],
+        timeoutMs: 2_500,
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['webp'], '01.webp', { type: 'image/webp' }),
+        saveMediaToLoopback: async ({ mediaUrl, inProjectAssetId }) => {
+          savedLoopbackCalls.push({ mediaUrl, inProjectAssetId });
+          return { ok: true, savedRelPath: 'gcb_flow_selftest/03_clips/01.mp4', bytes: 204800 };
+        },
+        pollIntervalMs: 15,
+      },
+    );
+    expect(cardOpened).toBe(true);
+    expect(lazyRes.status).toBe('submitted_and_triggered');
+    expect(lazyRes.savedSilentlyCount).toBe(1);
+    expect(savedLoopbackCalls).toEqual([
+      {
+        mediaUrl: 'https://storage.googleapis.com/aisandbox/lazy_revealed_01.mp4',
+        inProjectAssetId: 'lazy-vid-tile-01',
+      },
+    ]);
+
+    // 4. When lightbox exposes only a Download menu button (no direct <video src>), clicking it opens
+    //    a CDK quality menu and selects Original size (720p) rather than Animated GIF.
+    document.body.innerHTML = `
+      <main>
+        <flow-chat-media-gallery id="gallery"></flow-chat-media-gallery>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <input type="file" accept="image/*" />
+            <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    let selectedSubmenu = '';
+    document.querySelector<HTMLButtonElement>('button.generate-icon-button')!.addEventListener('click', () => {
+      document.querySelector('.ProseMirror')!.textContent = '';
+      setTimeout(() => {
+        const card = document.createElement('div');
+        card.className = 'media-card';
+        card.setAttribute('data-tile-id', 'lazy-vid-menu-01');
+        const poster = document.createElement('img');
+        poster.setAttribute('src', 'https://flow.google.com/asb/poster-menu-01');
+        card.appendChild(poster);
+        card.addEventListener('click', () => {
+          const dlg = document.createElement('div');
+          dlg.setAttribute('role', 'dialog');
+          const dlBtn = document.createElement('button');
+          dlBtn.setAttribute('aria-label', 'Download');
+          dlBtn.addEventListener('click', () => {
+            const pane = document.createElement('div');
+            pane.className = 'cdk-overlay-pane';
+            pane.innerHTML = `
+              <div role="menu">
+                <button role="menuitem" type="button">Animated GIF (270p)</button>
+                <button role="menuitem" type="button">Original size (720p)</button>
+              </div>
+            `;
+            for (const b of Array.from(pane.querySelectorAll('button'))) {
+              b.addEventListener('click', () => {
+                selectedSubmenu = (b.textContent ?? '').trim();
+              });
+            }
+            document.body.appendChild(pane);
+          });
+          dlg.appendChild(dlBtn);
+          document.body.appendChild(dlg);
+        });
+        document.getElementById('gallery')!.appendChild(card);
+      }, 30);
+    });
+    const menuRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1/chat/c1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-lazy-video-dl-menu',
+        projectId: 'gcb_flow_selftest',
+        shotId: '01',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'White goose gliding gently across emerald pond',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/01.webp',
+            filename: '01.webp',
+            role: 'start_frame',
+            mimeType: 'image/webp',
+          },
+        ],
+        targetRelPaths: ['gcb_flow_selftest/03_clips/01.mp4'],
+        timeoutMs: 2_500,
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['webp'], '01.webp', { type: 'image/webp' }),
+        pollIntervalMs: 15,
+      },
+    );
+    expect(menuRes.status).toBe('submitted_and_triggered');
+    expect(selectedSubmenu).toBe('Original size (720p)');
+
+    // 5. Clicking a lazy video tile navigates the SPA to `/project/<id>/edit/<mediaId>`, unmounting
+    //    all gallery `.media-card` tiles. Controller must still extract `<video src>` or click the
+    //    detail page's `Download media` menu trigger once Angular finishes mounting the detail view.
+    window.history.replaceState({}, '', '/project/p1');
+    document.body.innerHTML = `
+      <main>
+        <flow-chat-media-gallery id="gallery"></flow-chat-media-gallery>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <input type="file" accept="image/*" />
+            <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    let editDetailSubmenuPicked = '';
+    document.querySelector<HTMLButtonElement>('button.generate-icon-button')!.addEventListener('click', () => {
+      document.querySelector('.ProseMirror')!.textContent = '';
+      setTimeout(() => {
+        const card = document.createElement('div');
+        card.className = 'media-card';
+        card.setAttribute('data-tile-id', 'tile-nav-edit-01');
+        const poster = document.createElement('img');
+        poster.setAttribute('src', 'https://flow.google.com/asb/poster-nav-01');
+        card.appendChild(poster);
+        card.addEventListener('click', () => {
+          window.history.pushState({}, '', '/project/p1/edit/edit-media-uuid-01');
+          document.body.innerHTML = '<main><div class="loading-detail"></div></main>';
+          setTimeout(() => {
+            const main = document.querySelector('main')!;
+            main.innerHTML = `
+              <button aria-label="Back button to go to previous page" type="button">Back</button>
+              <button aria-label="Download media" class="mdc-icon-button mat-mdc-menu-trigger" type="button">DL</button>
+            `;
+            const dlBtn = main.querySelector<HTMLButtonElement>('button[aria-label="Download media"]')!;
+            dlBtn.addEventListener('click', () => {
+              setTimeout(() => {
+                const pane = document.createElement('div');
+                pane.className = 'cdk-overlay-pane';
+                pane.innerHTML = `
+                  <div role="menu">
+                    <button role="menuitem" type="button">Animated GIF (270p)</button>
+                    <button role="menuitem" type="button">Original size (720p)</button>
+                  </div>
+                `;
+                for (const b of Array.from(pane.querySelectorAll('button'))) {
+                  b.addEventListener('click', () => {
+                    editDetailSubmenuPicked = (b.textContent ?? '').trim();
+                  });
+                }
+                document.body.appendChild(pane);
+              }, 35);
+            });
+          }, 180);
+        });
+        document.getElementById('gallery')!.appendChild(card);
+      }, 25);
+    });
+    const discoveredOnEdit: string[] = [];
+    const editNavRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p1',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-edit-route-dl-menu',
+        projectId: 'gcb_flow_selftest',
+        shotId: '01',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'White goose gliding gently across emerald pond',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/01.webp',
+            filename: '01.webp',
+            role: 'start_frame',
+            mimeType: 'image/webp',
+          },
+        ],
+        targetRelPaths: ['gcb_flow_selftest/03_clips/01.mp4'],
+        timeoutMs: 3_000,
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['webp'], '01.webp', { type: 'image/webp' }),
+        onDiscoveredAssetIds: (ids) => {
+          discoveredOnEdit.push(...ids);
+        },
+        pollIntervalMs: 15,
+      },
+    );
+    window.history.replaceState({}, '', '/');
+    expect(editNavRes.status).toBe('submitted_and_triggered');
+    expect(editDetailSubmenuPicked).toBe('Original size (720p)');
+    expect(discoveredOnEdit).toContain('edit-media-uuid-01');
+    expect(
+      matchesExpectedStageMediaType('video', {
+        mime: 'video/mp4; codecs="avc1.42E01E"',
+        url: 'https://storage.googleapis.com/flow/video',
+      }),
+    ).toBe(true);
+  });
+
+  it('exits /edit/<id> back to /project/<id> even without routeHint and ignores non-video batchexecute noise during submit confirmation', async () => {
+    // 1. Coordinator normalizes active tab currently stuck on `/project/<id>/edit/<mediaId>`
+    //    back to `/project/<id>` even when `routeHint` is omitted from `flow.exec_shot`.
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    const updatedUrls: string[] = [];
+    let currentTabUrl = 'https://flow.google.com/project/proj-edit-exit/edit/media-old-1';
+    const mockHost = {
+      reportFlowEvent: vi.fn(async () => ({ ok: true })),
+    } as unknown as ToolClient;
+    try {
+      (globalThis as unknown as { chrome: unknown }).chrome = {
+        runtime: { id: 'ext-test' },
+        tabs: {
+          query: vi.fn(async () => [
+            { id: 91, url: currentTabUrl, status: 'complete', windowId: 1 },
+          ]),
+          get: vi.fn(async (tabId: number) => ({
+            id: tabId,
+            url: currentTabUrl,
+            status: 'complete',
+            windowId: 1,
+          })),
+          update: vi.fn(async (_tabId: number, patch: { url?: string }) => {
+            if (patch.url) {
+              updatedUrls.push(patch.url);
+              currentTabUrl = patch.url;
+            }
+            return { id: 91, url: currentTabUrl, status: 'complete', windowId: 1 };
+          }),
+          sendMessage: vi.fn(async () => ({ ok: true, status: 'dry_run_ok', discoveredAssetIds: [] })),
+        },
+      };
+      const coord = new FlowBackgroundCoordinator({ host: mockHost });
+      await coord.handleHostCommand({
+        v: 1,
+        kind: 'host_command',
+        cmdId: 'cmd-exit-edit-no-hint',
+        method: 'flow.exec_shot',
+        params: {
+          requestId: 'req-exit-edit-no-hint',
+          projectId: 'gcb_flow_selftest',
+          shotId: '01',
+          stage: 'video',
+          mode: 'frames_to_video',
+          composedPrompt: 'White goose gliding gently',
+          model: 'veo-3.1-fast',
+          aspectRatio: '16:9',
+          outputCount: 1,
+          dryRun: true,
+          targetRelPaths: [],
+        },
+      });
+      expect(updatedUrls).toContain('https://flow.google.com/project/proj-edit-exit');
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+
+    // 2. Background `batchexecute` payload carrying image/assetId noise during a video shot
+    //    must NOT confirm submission via `net_rpc_event` when the click itself had no effect.
+    window.history.replaceState({}, '', '/project/proj-noise');
+    document.body.innerHTML = `
+      <main>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    const pausedEvents: FlowExtensionEvent[] = [];
+    const noiseRes = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/proj-noise',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-batchexecute-noise-video',
+        projectId: 'gcb_flow_selftest',
+        shotId: '01',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'White goose gliding gently',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        targetRelPaths: ['gcb_flow_selftest/03_clips/01.mp4'],
+        timeoutMs: 800,
+      },
+      {
+        onEvent: (ev) => pausedEvents.push(ev),
+        dispatchTrustedInput: async (req) => ({ ok: true, action: req.action }),
+        drainNetEventsSince: () => [
+          {
+            kind: 'generation_completed',
+            status: 200,
+            endpoint: 'https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=as29s',
+            inProjectAssetIds: ['stale_gallery_asset_id'],
+            mediaUrls: ['https://lh3.googleusercontent.com/stale-poster-image'],
+            timestampMs: Date.now(),
+          },
+        ],
+        submitConfirmTimeoutMs: 45,
+        pollIntervalMs: 15,
+      },
+    );
+    window.history.replaceState({}, '', '/');
+    expect(noiseRes.status).toBe('paused_needs_human');
+    expect(pausedEvents.some((e) => e.type === 'flow.paused_needs_human' && e.reason === 'SUBMISSION_UNCONFIRMED')).toBe(true);
+  });
 });

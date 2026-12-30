@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod dock;
 pub mod error;
 pub mod filesystem;

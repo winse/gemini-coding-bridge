@@ -81,12 +81,13 @@ function normalizeRpcBodyForInspection(rawBody: string): string {
     return rawBody;
   }
   return rawBody
-    .replace(/\\u0026/gi, '&')
-    .replace(/\\u003d/gi, '=')
-    .replace(/\\u002f/gi, '/')
-    .replace(/\\u003f/gi, '?')
-    .replace(/\\\//g, '/')
-    .replace(/\\"/g, '"');
+    .replace(/\\+u0026/gi, '&')
+    .replace(/\\+u003d/gi, '=')
+    .replace(/\\+u002f/gi, '/')
+    .replace(/\\+u003f/gi, '?')
+    .replace(/\\+u0025/gi, '%')
+    .replace(/\\+\//g, '/')
+    .replace(/\\+"/g, '"');
 }
 
 export function classifyFlowRpcPayload(
@@ -143,7 +144,7 @@ export function classifyFlowRpcPayload(
 
   const mediaUrls: string[] = [];
   const urlMatches = normalizedBody.matchAll(
-    /https:\/\/(?:storage\.googleapis\.com|lh\d+\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com|flow\.google\.com\/asb)\/[^\s"'\\<>]+/gi,
+    /https:\/\/(?:(?:[a-z0-9-]+\.)?storage\.googleapis\.com|[a-z0-9-]+\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com|[a-z0-9-]+\.googlevideo\.com|flow\.google\.com\/asb|labs\.google\/fx\/api\/media)\/[^\s"'\\<>\)\]]+/gi,
   );
   for (const m of urlMatches) {
     if (m[0] && !mediaUrls.includes(m[0])) {
@@ -152,7 +153,9 @@ export function classifyFlowRpcPayload(
   }
 
   const inProjectAssetIds: string[] = [];
-  const assetMatches = normalizedBody.matchAll(/"(?:assetId|mediaGenerationId|mediaKey)"\s*:\s*"([A-Za-z0-9_-]{6,128})"/g);
+  const assetMatches = normalizedBody.matchAll(
+    /"(?:assetId|mediaGenerationId|mediaKey|mediaId|videoId|generationId|tileId)"\s*:\s*"([A-Za-z0-9_-]{6,128})"/g,
+  );
   for (const m of assetMatches) {
     if (m[1] && !inProjectAssetIds.includes(m[1])) {
       inProjectAssetIds.push(m[1]);
@@ -261,6 +264,7 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
       try {
         if (isFlowRpcEndpoint(rawUrl, win.location.origin)) {
           const status = response.status;
+          const safeEndpoint = sanitizeFlowRpcEndpoint(rawUrl, win.location.origin);
           if (status === 429 || status === 401 || status === 403) {
             const cloned = response.clone();
             void cloned
@@ -268,20 +272,29 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
               .then((txt) => {
                 const ev = classifyFlowRpcPayload(
                   status,
-                  rawUrl,
+                  safeEndpoint,
                   txt.slice(0, MAX_INSPECTED_RESPONSE_BYTES),
                 );
                 if (ev) emitToIsolatedWorld(ev);
               })
               .catch(() => {
-                const ev = classifyFlowRpcPayload(status, rawUrl, '');
+                const ev = classifyFlowRpcPayload(status, safeEndpoint, '');
                 if (ev) emitToIsolatedWorld(ev);
               });
           } else {
             const ct = (response.headers.get('content-type') ?? '').toLowerCase();
             const lenHeader = Number(response.headers.get('content-length') ?? '0');
+            const isBinaryMediaCt =
+              ct.startsWith('image/') || ct.startsWith('video/') || ct.startsWith('audio/');
+            const isTextualOrRpcCt =
+              ct.includes('json') ||
+              ct.includes('text/plain') ||
+              ct.includes('javascript') ||
+              ct.includes('batchexecute') ||
+              (!isBinaryMediaCt && /batchexecute/i.test(rawUrl)) ||
+              !ct;
             if (
-              (ct.includes('json') || ct.includes('text/plain') || ct.includes('batchexecute') || !ct) &&
+              isTextualOrRpcCt &&
               (!Number.isFinite(lenHeader) || lenHeader <= MAX_INSPECTED_RESPONSE_BYTES)
             ) {
               const cloned = response.clone();
@@ -289,7 +302,7 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
                 .text()
                 .then((txt) => {
                   if (txt.length > MAX_INSPECTED_RESPONSE_BYTES) return;
-                  const ev = classifyFlowRpcPayload(status, rawUrl, txt);
+                  const ev = classifyFlowRpcPayload(status, safeEndpoint, txt);
                   if (ev) emitToIsolatedWorld(ev);
                 })
                 .catch(() => undefined);
@@ -340,6 +353,7 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
           });
         }
         if (isFlowRpcEndpoint(rawUrl, win.location.origin)) {
+          const safeEndpoint = sanitizeFlowRpcEndpoint(rawUrl, win.location.origin);
           this.addEventListener('loadend', () => {
             try {
               const status = this.status;
@@ -348,7 +362,7 @@ export function installFlowReadOnlyNetworkHook(win: Window & typeof globalThis):
                 this.responseType === '' || this.responseType === 'text'
                   ? (this.responseText ?? '').slice(0, MAX_INSPECTED_RESPONSE_BYTES)
                   : '';
-              const ev = classifyFlowRpcPayload(status, rawUrl, respText);
+              const ev = classifyFlowRpcPayload(status, safeEndpoint, respText);
               if (ev) emitToIsolatedWorld(ev);
             } catch {
               // ignore
