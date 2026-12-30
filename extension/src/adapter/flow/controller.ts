@@ -69,9 +69,11 @@ export interface FlowControllerDeps {
     action: FlowTrustedInputAction;
     promptX?: number;
     promptY?: number;
+    promptMarker?: string;
     promptText?: string;
     buttonX?: number;
     buttonY?: number;
+    buttonMarker?: string;
   }) => Promise<FlowTrustedInputResponseMessage>;
   /** Called when Flow enforces `event.isTrusted` (0-credit action) and controller waits for a genuine physical click. */
   onAwaitingHumanClick?: (info: {
@@ -112,6 +114,39 @@ const EMPTY_PROMPT_VALIDATION_RE =
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let trustedTargetTokenSeq = 0;
+
+async function withTrustedTargetMarkers<T>(
+  targets: { promptEl?: Element | null; buttonEl?: Element | null },
+  fn: (markers: { promptMarker?: string; buttonMarker?: string }) => Promise<T>,
+): Promise<T> {
+  const applied: Array<{ el: Element; prev: string | null }> = [];
+  const mark = (el: Element | null | undefined, prefix: string): string | undefined => {
+    if (!el || !el.isConnected) return undefined;
+    trustedTargetTokenSeq += 1;
+    const token = `${prefix}-${Date.now().toString(36)}-${trustedTargetTokenSeq}`;
+    applied.push({ el, prev: el.getAttribute('data-gcb-trusted-target') });
+    el.setAttribute('data-gcb-trusted-target', token);
+    return token;
+  };
+  try {
+    const promptMarker = mark(targets.promptEl, 'prompt');
+    const buttonMarker = mark(targets.buttonEl, 'btn');
+    return await fn({
+      ...(promptMarker ? { promptMarker } : {}),
+      ...(buttonMarker ? { buttonMarker } : {}),
+    });
+  } finally {
+    for (const item of applied) {
+      if (item.prev === null) {
+        item.el.removeAttribute('data-gcb-trusted-target');
+      } else {
+        item.el.setAttribute('data-gcb-trusted-target', item.prev);
+      }
+    }
+  }
 }
 
 function buildDataTransfer(
@@ -282,13 +317,16 @@ async function ensureDirectStudioCanvasRoute(
       const rect = backBtn.getBoundingClientRect?.();
       let trustedClicked = false;
       if (opts?.deps?.dispatchTrustedInput && rect && rect.width > 0 && rect.height > 0) {
-        const res = await opts.deps
-          .dispatchTrustedInput({
-            action: 'click',
-            buttonX: rect.left + rect.width / 2,
-            buttonY: rect.top + rect.height / 2,
-          })
-          .catch(() => ({ ok: false as const }));
+        const res = await withTrustedTargetMarkers({ buttonEl: backBtn }, ({ buttonMarker }) =>
+          opts.deps!
+            .dispatchTrustedInput!({
+              action: 'click',
+              buttonX: rect.left + rect.width / 2,
+              buttonY: rect.top + rect.height / 2,
+              ...(buttonMarker ? { buttonMarker } : {}),
+            })
+            .catch(() => ({ ok: false as const })),
+        );
         trustedClicked = res.ok;
       }
       if (!trustedClicked) {
@@ -360,11 +398,14 @@ async function ensureFlowComposerReady(
     rect.width > 0 &&
     rect.height > 0
   ) {
-    const result = await deps.dispatchTrustedInput({
-      action: 'click',
-      buttonX: rect.left + rect.width / 2,
-      buttonY: rect.top + rect.height / 2,
-    }).catch(() => ({ ok: false as const }));
+    const result = await withTrustedTargetMarkers({ buttonEl: newChat }, ({ buttonMarker }) =>
+      deps.dispatchTrustedInput!({
+        action: 'click',
+        buttonX: rect.left + rect.width / 2,
+        buttonY: rect.top + rect.height / 2,
+        ...(buttonMarker ? { buttonMarker } : {}),
+      }).catch(() => ({ ok: false as const })),
+    );
     dispatched = result.ok;
   }
   if (!dispatched) {
@@ -571,7 +612,10 @@ export async function applyFlowGenerationOptions(
   if (settingsTrigger && !doc.querySelector('flow-prompt-box-settings')) {
     settingsTrigger.click();
     openedSettingsPopover = true;
-    await sleep(60);
+    const popoverDeadline = Date.now() + 300;
+    while (Date.now() < popoverDeadline && !doc.querySelector('flow-prompt-box-settings')) {
+      await sleep(30);
+    }
   }
 
   try {
@@ -722,18 +766,22 @@ export function trySelectInProjectAssets(doc: Document, assetIds: readonly strin
     const targetId = rawId.trim();
     if (!targetId) continue;
     const matchedCard = cards.find((card) => {
+      const nestedMediaId =
+        card.querySelector('[data-media-id]')?.getAttribute('data-media-id') ?? '';
       const id =
         card.getAttribute('data-flow-asset-id') ??
+        card.getAttribute('data-media-id') ??
+        nestedMediaId ??
         card.getAttribute('data-asset-id') ??
         card.getAttribute('data-id') ??
         '';
-      return id === targetId;
+      return (id || nestedMediaId) === targetId;
     });
     if (!matchedCard) continue;
 
     const useAsFrameBtn =
       matchedCard.querySelector<HTMLElement>(
-        '[data-flow-action="use-as-frame"], button[aria-label*="Use as frame" i], button[aria-label*="Add to frames" i], button[aria-label*="Add as ingredient" i], button[aria-label*="设为首帧"]',
+        '[data-flow-action="use-as-frame"], button[aria-label*="Use as frame" i], button[aria-label*="Add to frames" i], button[aria-label*="Add as ingredient" i], button[aria-label*="设为首帧"], button.animate-pill, button[aria-label="Animate" i]',
       ) ?? matchedCard;
     useAsFrameBtn.click();
     reused.push(targetId);
@@ -946,7 +994,7 @@ async function waitForDynamicFlowFileInput(
 function findFlowUploadMenuOption(doc: Document): HTMLElement | null {
   const items = Array.from(
     doc.querySelectorAll<HTMLElement>(
-      '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, [role="menu"] [role="menuitem"], [role="menu"] button, flow-menu-item button',
+      'button.sidebar-upload-btn, flow-add-menu-side-nav button, .cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="option"], .cdk-overlay-pane button, [role="menu"] [role="menuitem"], [role="menu"] button, flow-menu-item button',
     ),
   ).filter((el) => !isInsideGcbUi(el) && isElementVisible(el));
   for (const el of items) {
@@ -962,7 +1010,9 @@ function findFlowUploadMenuOption(doc: Document): HTMLElement | null {
 
 function dismissOpenFlowUploadMenu(doc: Document, triggerEl?: HTMLElement | null): void {
   const hasOpenMenu = Array.from(
-    doc.querySelectorAll('.cdk-overlay-pane [role="menu"], [role="menu"]'),
+    doc.querySelectorAll(
+      '.cdk-overlay-pane [role="menu"], [role="menu"], flow-add-menu-side-nav, button.sidebar-upload-btn, input[aria-label="Search assets" i]',
+    ),
   ).some((el) => !isInsideGcbUi(el) && isElementVisible(el));
   if (!hasOpenMenu) return;
   doc.dispatchEvent(
@@ -2454,12 +2504,18 @@ export async function executeFlowShotInPage(
           pRect && pRect.width > 0 && pRect.height > 0
             ? { promptX: pRect.left + pRect.width / 2, promptY: pRect.top + pRect.height / 2 }
             : {};
-        const nudgeRes = await deps
-          .dispatchTrustedInput({ action: 'nudge_prompt', ...promptCoords })
-          .catch((err) => ({
-            ok: false as const,
-            error: err instanceof Error ? err.message : 'trusted nudge failed',
-          }));
+        const nudgeRes = await withTrustedTargetMarkers({ promptEl: livePromptEl }, ({ promptMarker }) =>
+          deps
+            .dispatchTrustedInput!({
+              action: 'nudge_prompt',
+              ...promptCoords,
+              ...(promptMarker ? { promptMarker } : {}),
+            })
+            .catch((err) => ({
+              ok: false as const,
+              error: err instanceof Error ? err.message : 'trusted nudge failed',
+            })),
+        );
         if (nudgeRes.ok) {
           const afterNudge = await waitForFlowGenerateButtonReady(
             doc,
@@ -2804,12 +2860,21 @@ export async function executeFlowShotInPage(
         const buttonX = bRect.left + bRect.width / 2;
         const buttonY = bRect.top + bRect.height / 2;
         attemptsTried.push('debugger-click');
-        const clickRes: FlowTrustedInputResponseMessage = await deps
-          .dispatchTrustedInput({ action: 'click', buttonX, buttonY })
-          .catch((err) => ({
-            ok: false as const,
-            error: err instanceof Error ? err.message : 'trusted click failed',
-          }));
+        const clickRes: FlowTrustedInputResponseMessage = await withTrustedTargetMarkers(
+          { buttonEl: activeBtn },
+          ({ buttonMarker }) =>
+            deps
+              .dispatchTrustedInput!({
+                action: 'click',
+                buttonX,
+                buttonY,
+                ...(buttonMarker ? { buttonMarker } : {}),
+              })
+              .catch((err) => ({
+                ok: false as const,
+                error: err instanceof Error ? err.message : 'trusted click failed',
+              })),
+        );
         if (clickRes.ok || !clickRes.clickNotDispatched) {
           // A lost response can follow a successful click. Never infer rejection from silence.
           if (!clickRes.ok) trustedInputError = clickRes.error;
@@ -2833,18 +2898,24 @@ export async function executeFlowShotInPage(
             if (rbRect && rbRect.width > 0 && rbRect.height > 0) {
               activeBtn = refreshedBtn;
               attemptsTried.push('debugger-replace-click');
-              const replaceRes = await deps
-                .dispatchTrustedInput({
-                  action: 'replace_prompt_and_click',
-                  ...promptCoords,
-                  promptText: cmd.composedPrompt,
-                  buttonX: rbRect.left + rbRect.width / 2,
-                  buttonY: rbRect.top + rbRect.height / 2,
-                })
-                .catch((err) => ({
-                  ok: false as const,
-                  error: err instanceof Error ? err.message : 'trusted replace_prompt_and_click failed',
-                }));
+              const replaceRes = await withTrustedTargetMarkers(
+                { promptEl: livePrompt, buttonEl: refreshedBtn },
+                ({ promptMarker, buttonMarker }) =>
+                  deps
+                    .dispatchTrustedInput!({
+                      action: 'replace_prompt_and_click',
+                      ...promptCoords,
+                      ...(promptMarker ? { promptMarker } : {}),
+                      promptText: cmd.composedPrompt,
+                      buttonX: rbRect.left + rbRect.width / 2,
+                      buttonY: rbRect.top + rbRect.height / 2,
+                      ...(buttonMarker ? { buttonMarker } : {}),
+                    })
+                    .catch((err) => ({
+                      ok: false as const,
+                      error: err instanceof Error ? err.message : 'trusted replace_prompt_and_click failed',
+                    })),
+              );
               if (replaceRes.ok) {
                 submitResult = await waitForSubmitConfirmation(activeBtn, trustedConfirmTimeoutMs);
               } else if (replaceRes.error) {
@@ -3135,13 +3206,16 @@ export async function executeFlowShotInPage(
     el.scrollIntoView?.({ block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect?.();
     if (deps?.dispatchTrustedInput && rect && rect.width > 0 && rect.height > 0) {
-      const res = await deps
-        .dispatchTrustedInput({
-          action: 'click',
-          buttonX: rect.left + rect.width / 2,
-          buttonY: rect.top + rect.height / 2,
-        })
-        .catch(() => ({ ok: false as const }));
+      const res = await withTrustedTargetMarkers({ buttonEl: el }, ({ buttonMarker }) =>
+        deps
+          .dispatchTrustedInput!({
+            action: 'click',
+            buttonX: rect.left + rect.width / 2,
+            buttonY: rect.top + rect.height / 2,
+            ...(buttonMarker ? { buttonMarker } : {}),
+          })
+          .catch(() => ({ ok: false as const })),
+      );
       if (res.ok) return;
     }
     el.click();

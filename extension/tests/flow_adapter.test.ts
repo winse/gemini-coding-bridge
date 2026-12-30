@@ -42,6 +42,7 @@ import {
 import {
   isAcceptableMediaUrlForStage,
   isLikelyImageThumbnailUrl,
+  trySelectInProjectAssets,
 } from '../src/adapter/flow/controller';
 import { resolveToolResultOutcome } from '../src/agent/loop';
 import {
@@ -4635,5 +4636,163 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     window.history.replaceState({}, '', '/');
     expect(noiseRes.status).toBe('paused_needs_human');
     expect(pausedEvents.some((e) => e.type === 'flow.paused_needs_human' && e.reason === 'SUBMISSION_UNCONFIRMED')).toBe(true);
+  });
+
+  it('re-measures marked target coordinates after Chrome debugger infobar reflow and supports Flow 2026 nested media-id reuse', async () => {
+    // 1. FlowBackgroundCoordinator re-measures `buttonMarker` via Runtime.evaluate after attach
+    //    so a ~56px viewport shift from Chrome debugging infobar does not mis-click the Generate arrow.
+    const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+    const attachMock = vi.fn(async () => undefined);
+    const detachMock = vi.fn(async () => undefined);
+    let heightReads = 0;
+    const sendCommandMock = vi.fn(async (_target: unknown, method: string, params?: Record<string, unknown>) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr === 'window.innerHeight') {
+          heightReads += 1;
+          return { result: { value: heightReads === 1 ? 625 : 569 } };
+        }
+        if (expr.includes('data-gcb-trusted-target')) {
+          return { result: { value: { x: 894, y: 501 } } };
+        }
+      }
+      return {};
+    });
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async () => ({ id: 88, windowId: 1, active: true })),
+        query: vi.fn(async () => []),
+        update: vi.fn(async () => ({})),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+      },
+      windows: {
+        get: vi.fn(async () => ({ id: 1, state: 'normal' })),
+        update: vi.fn(async () => ({})),
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+      debugger: {
+        attach: attachMock,
+        sendCommand: sendCommandMock,
+        detach: detachMock,
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({} as never);
+      const resp = await new Promise<Record<string, unknown>>((resolve) => {
+        coord.handleRuntimeMessage(
+          {
+            channel: 'gcb:flow-trusted-input',
+            action: 'click',
+            buttonX: 894,
+            buttonY: 557,
+            buttonMarker: 'btn-test-reflow',
+          },
+          {
+            id: 'test-ext-id',
+            tab: { id: 88, url: 'https://flow.google.com/project/reflow-test' },
+          } as chrome.runtime.MessageSender,
+          (r) => resolve(r as Record<string, unknown>),
+        );
+      });
+      expect(resp).toEqual({ ok: true, action: 'click' });
+      expect(sendCommandMock).toHaveBeenCalledWith(
+        { tabId: 88 },
+        'Input.dispatchMouseEvent',
+        expect.objectContaining({ type: 'mousePressed', x: 894, y: 501, button: 'left' }),
+      );
+      expect(detachMock).toHaveBeenCalledWith({ tabId: 88 });
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+
+    // 2. Controller attaches temporary `data-gcb-trusted-target` marker during trusted click and cleans it up
+    document.body.innerHTML = `
+      <main>
+        <div class="ProseMirror" contenteditable="true" role="textbox"><p>Ink wash boat</p></div>
+        <button type="submit" class="generate-icon-button" aria-label="Start generation">Go</button>
+      </main>
+    `;
+    const btn = document.querySelector<HTMLButtonElement>('button.generate-icon-button')!;
+    Object.defineProperty(btn, 'getBoundingClientRect', {
+      value: () => ({ left: 878, top: 541, width: 32, height: 32, right: 910, bottom: 573 }),
+    });
+    let observedMarker: string | undefined;
+    let attrDuringCall: string | null = null;
+    const res = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/reflow-marker',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-marker-cleanup',
+        projectId: 'selftest',
+        shotId: '01',
+        stage: 'image',
+        mode: 'text_to_image',
+        composedPrompt: 'Ink wash boat',
+        model: 'nano-banana-3',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        outputUploadTickets: [
+          {
+            port: 54321,
+            path: '/flow-upload/4444444444444444444444444444444444444444444444444444444444444444/01_v1.png',
+            filename: '01_v1.png',
+            savedRelPath: 'selftest/01_candidates/01_v1.png',
+            variantIndex: 1,
+            stage: 'image',
+          },
+        ],
+        targetRelPaths: ['selftest/01_candidates/01_v1.png'],
+      },
+      {
+        pollIntervalMs: 15,
+        submitConfirmTimeoutMs: 60,
+        dispatchTrustedInput: async (req) => {
+          observedMarker = req.buttonMarker;
+          attrDuringCall = btn.getAttribute('data-gcb-trusted-target');
+          const pm = document.querySelector('.ProseMirror')!;
+          pm.innerHTML = '<p><br></p>';
+          const outer = document.createElement('flow-grid-tile-container');
+          outer.innerHTML = '<flow-image-tile><img data-media-id="reflow-ok-01" src="https://flow.google.com/asb/reflow-ok-01=s1600-rw" /></flow-image-tile>';
+          document.body.appendChild(outer);
+          return { ok: true, action: req.action };
+        },
+        saveMediaToLoopback: async () => ({
+          ok: true,
+          savedRelPath: 'selftest/01_candidates/01_v1.png',
+          bytes: 1024,
+        }),
+      },
+    );
+    expect(observedMarker).toMatch(/^btn-/);
+    expect(attrDuringCall).toBe(observedMarker);
+    expect(btn.hasAttribute('data-gcb-trusted-target')).toBe(false);
+    expect(res.status).toBe('submitted_and_triggered');
+
+    // 3. Flow 2026 nested `img[data-media-id]` reuse clicks `button.animate-pill`
+    let animateClicked = false;
+    document.body.innerHTML = `
+      <main>
+        <flow-grid-tile-container>
+          <flow-image-tile>
+            <img data-media-id="5114ef14-09f3-436b-9d5c-ebd3731e44d2" src="https://flow.google.com/asb/demo=s1600-rw" />
+            <button type="button" class="animate-pill" aria-label="Animate">Animate</button>
+          </flow-image-tile>
+        </flow-grid-tile-container>
+      </main>
+    `;
+    document.querySelector<HTMLButtonElement>('button.animate-pill')!.addEventListener('click', () => {
+      animateClicked = true;
+    });
+    expect(trySelectInProjectAssets(document, ['5114ef14-09f3-436b-9d5c-ebd3731e44d2'])).toEqual([
+      '5114ef14-09f3-436b-9d5c-ebd3731e44d2',
+    ]);
+    expect(animateClicked).toBe(true);
   });
 });

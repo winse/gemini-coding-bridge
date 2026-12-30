@@ -205,6 +205,7 @@ export const FLOW_TIERED_SELECTORS = {
       '[data-testid*="frame-upload" i]',
       '[data-testid*="start-frame" i]',
       '[data-testid*="ingredient-upload" i]',
+      'flow-ingredient-bar button.empty-chip',
       'button[aria-label*="Add ingredient" i]',
       'button[aria-label="Upload" i]',
       'button[aria-label*="Add media" i]',

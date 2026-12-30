@@ -14,6 +14,7 @@ import {
 } from '../adapter/flow/types';
 import { HostCommandEnvelope } from '../native/transport';
 import { ToolClient } from '../native/client';
+import { serializeTabDebuggerTask } from './cdp-lock';
 import { FlowDownloadRouter, isTrustedFlowMediaUrl } from './flow-download-router';
 
 export const DEFAULT_FLOW_ENTRY_URL = 'https://flow.google.com/';
@@ -1208,8 +1209,6 @@ export class FlowBackgroundCoordinator {
     return false;
   }
 
-  private debuggerChain: Promise<void> = Promise.resolve();
-
   /**
    * Dispatches genuine browser-level `isTrusted: true` keyboard/mouse events via `chrome.debugger` (CDP `Input.*`)
    * so Google Flow's `event.isTrusted` gate and ProseMirror state sync succeed with zero manual clicking.
@@ -1300,21 +1299,94 @@ export class FlowBackgroundCoordinator {
         }
       }
 
+      const waitForViewportReflowSettle = async (): Promise<void> => {
+        const readHeight = async (): Promise<number | null> => {
+          const evalRes = (await Promise.resolve(
+            dbg.sendCommand(target, 'Runtime.evaluate', {
+              expression: 'window.innerHeight',
+              returnByValue: true,
+            }),
+          ).catch(() => null)) as { result?: { value?: unknown } } | null;
+          const h = evalRes?.result?.value;
+          return typeof h === 'number' && Number.isFinite(h) ? h : null;
+        };
+        const initialH = await readHeight();
+        if (initialH === null) return;
+        // Chrome's "started debugging this browser" infobar shifts fixed bottom toolbars up by ~56px.
+        // Wait briefly until viewport height stabilizes across consecutive polls before measuring/clicking.
+        let prevH = initialH;
+        let stableReads = 0;
+        const deadline = Date.now() + 260;
+        while (Date.now() < deadline) {
+          await sleepMs(45);
+          const nextH = await readHeight();
+          if (nextH === null) return;
+          if (nextH === prevH) {
+            stableReads += 1;
+            if (stableReads >= 2) return;
+          } else {
+            prevH = nextH;
+            stableReads = 0;
+          }
+        }
+      };
+
+      const resolveMarkedPoint = async (
+        marker: string | undefined,
+        fallbackX: number | undefined,
+        fallbackY: number | undefined,
+      ): Promise<{ x: number; y: number } | null> => {
+        if (typeof marker === 'string' && marker.trim().length > 0) {
+          const evalRes = (await Promise.resolve(
+            dbg.sendCommand(target, 'Runtime.evaluate', {
+              expression: `(() => {
+                const token = ${JSON.stringify(marker.trim())};
+                const el = document.querySelector('[data-gcb-trusted-target=' + JSON.stringify(token) + ']');
+                if (!el || !el.isConnected) return null;
+                if (typeof el.scrollIntoView === 'function') {
+                  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+                }
+                const r = el.getBoundingClientRect();
+                if (!r || r.width <= 0 || r.height <= 0) return null;
+                return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+              })()`,
+              returnByValue: true,
+            }),
+          ).catch(() => null)) as { result?: { value?: { x?: unknown; y?: unknown } | null } } | null;
+          const pt = evalRes?.result?.value;
+          if (
+            pt &&
+            typeof pt.x === 'number' &&
+            Number.isFinite(pt.x) &&
+            typeof pt.y === 'number' &&
+            Number.isFinite(pt.y)
+          ) {
+            return { x: pt.x, y: pt.y };
+          }
+        }
+        if (
+          typeof fallbackX === 'number' &&
+          Number.isFinite(fallbackX) &&
+          typeof fallbackY === 'number' &&
+          Number.isFinite(fallbackY)
+        ) {
+          return { x: fallbackX, y: fallbackY };
+        }
+        return null;
+      };
+
       let attached = false;
       let startedGenerateClick = false;
       try {
         await dbg.attach(target, '1.3');
         attached = true;
         await Promise.resolve(dbg.sendCommand(target, 'Page.bringToFront')).catch(() => undefined);
+        await waitForViewportReflowSettle();
 
         if (action === 'nudge_prompt' || action === 'nudge_and_click') {
-          if (
-            typeof req.promptX === 'number' &&
-            Number.isFinite(req.promptX) &&
-            typeof req.promptY === 'number' &&
-            Number.isFinite(req.promptY)
-          ) {
-            await dispatchMouseClick(req.promptX, req.promptY);
+          const promptPt = await resolveMarkedPoint(req.promptMarker, req.promptX, req.promptY);
+          if (promptPt) {
+            await dispatchMouseClick(promptPt.x, promptPt.y);
             await sleepMs(25);
           }
           await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
@@ -1350,13 +1422,9 @@ export class FlowBackgroundCoordinator {
           });
           await sleepMs(60);
         } else if (action === 'replace_prompt_and_click') {
-          if (
-            typeof req.promptX === 'number' &&
-            Number.isFinite(req.promptX) &&
-            typeof req.promptY === 'number' &&
-            Number.isFinite(req.promptY)
-          ) {
-            await dispatchMouseClick(req.promptX, req.promptY);
+          const promptPt = await resolveMarkedPoint(req.promptMarker, req.promptX, req.promptY);
+          if (promptPt) {
+            await dispatchMouseClick(promptPt.x, promptPt.y);
             await sleepMs(30);
           }
           await dbg.sendCommand(target, 'Input.dispatchKeyEvent', {
@@ -1403,8 +1471,16 @@ export class FlowBackgroundCoordinator {
           action === 'nudge_and_click' ||
           action === 'replace_prompt_and_click'
         ) {
+          const buttonPt = await resolveMarkedPoint(req.buttonMarker, req.buttonX, req.buttonY);
+          if (!buttonPt) {
+            return {
+              ok: false,
+              clickNotDispatched: true,
+              error: 'Target button coordinates became unavailable after debugger attach',
+            };
+          }
           startedGenerateClick = true;
-          await dispatchMouseClick(req.buttonX!, req.buttonY!);
+          await dispatchMouseClick(buttonPt.x, buttonPt.y);
         }
         return { ok: true, action };
       } catch (err) {
@@ -1420,11 +1496,6 @@ export class FlowBackgroundCoordinator {
       }
     };
 
-    const next = this.debuggerChain.then(runTask, runTask);
-    this.debuggerChain = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+    return serializeTabDebuggerTask(tabId, runTask);
   }
 }

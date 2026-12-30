@@ -546,6 +546,34 @@ export class BrowserControlCoordinator {
             params?: Record<string, unknown>,
           ): Promise<R> =>
             Promise.resolve(dbg.sendCommand(target, method, params)) as Promise<R>;
+          // Wait briefly for Chrome's debugging infobar reflow (~56px height change) to settle so
+          // SoM overlays and click coordinates stay aligned with the post-attach viewport.
+          const readViewportHeight = async (): Promise<number | null> => {
+            const res = await send<CdpEvalResult>('Runtime.evaluate', {
+              expression: 'window.innerHeight',
+              returnByValue: true,
+            }).catch(() => null);
+            const h = res?.result?.value;
+            return typeof h === 'number' && Number.isFinite(h) ? h : null;
+          };
+          const h0 = await readViewportHeight();
+          if (h0 !== null) {
+            let prevH = h0;
+            let stable = 0;
+            const settleDeadline = Date.now() + 240;
+            while (Date.now() < settleDeadline) {
+              await sleep(45);
+              const nextH = await readViewportHeight();
+              if (nextH === null) break;
+              if (nextH === prevH) {
+                stable += 1;
+                if (stable >= 2) break;
+              } else {
+                prevH = nextH;
+                stable = 0;
+              }
+            }
+          }
           return await fn(send);
         } finally {
           if (attached) {
