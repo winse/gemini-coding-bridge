@@ -20,6 +20,7 @@ import {
 } from '../src/adapter/common/native-dom-compactor';
 import { clearLearnedSelectors, clearSelectorOverrides } from '../src/adapter/common/selector-health';
 import { DomGeminiAdapter } from '../src/adapter/gemini/adapter';
+import { readModelPickerSnapshot } from '../src/adapter/gemini/model-picker';
 import { readDomSnapshot } from '../src/adapter/gemini/reader';
 import { GEMINI_SELECTORS, probeGeminiDomHealth } from '../src/adapter/gemini/selectors';
 import {
@@ -35,6 +36,7 @@ import {
   mountInPageWorkbenchHost,
 } from '../src/inpage/workbench-host';
 import { IndexedDbCheckpointStore, type TaskCheckpoint } from '../src/storage/indexeddb';
+import { renderSafeMarkdown } from '../src/workbench/markdown';
 import { areDashboardStatesEqual } from '../src/workbench/responsiveness';
 
 function makeGcbCallJson(round: number): string {
@@ -205,7 +207,7 @@ describe('Long-conversation performance regressions', () => {
     }
   });
 
-  it('extracts assistant text and display in a single cloneNode pass with byte-identical output', () => {
+  it('extracts assistant text and display with zero cloneNode calls and byte-identical output', () => {
     const gcb = makeGcbCallJson(7);
     document.body.innerHTML = `
       <model-response id="a-single">
@@ -224,17 +226,22 @@ describe('Long-conversation performance regressions', () => {
 
     const cloneSpy = vi.spyOn(Node.prototype, 'cloneNode');
     const combined = extractAssistantTextAndDisplay(el, false, GEMINI_SELECTORS.gcbCodeBlocks, [gcb]);
-    expect(cloneSpy).toHaveBeenCalledTimes(1);
+    expect(cloneSpy).not.toHaveBeenCalled();
     expect(combined.text).toBe(expectedText);
     expect(combined.displayProse).toBe(expectedDisplay.displayProse);
     expect(combined.streamingGcbBlock).toBe(expectedDisplay.streamingGcbBlock);
+    expect(combined.text).not.toContain('Internal chain of thought');
+    expect(combined.displayProse).toContain('已完成定位与修复。');
+    expect(combined.displayProse).toContain('Alpha Beta');
+    expect(combined.displayProse).toContain('```ts\nconst x = 1;\n```');
+    expect(combined.displayProse).not.toContain('"type":"calls"');
 
-    // readDomSnapshot also uses the single-clone path for lastAssistant
+    // readDomSnapshot also uses the zero-clone path for lastAssistant
     cloneSpy.mockClear();
     const snap = readDomSnapshot(document, 'https://gemini.google.com/app/test123', 'doc-1');
     expect(snap.text).toBe(expectedText);
     expect(snap.displayProse).toBe(expectedDisplay.displayProse);
-    expect(cloneSpy).toHaveBeenCalledTimes(1);
+    expect(cloneSpy).not.toHaveBeenCalled();
   });
 
   it('skips full DOM snapshots during periodic route checks when URL conversation key is unchanged', () => {
@@ -457,5 +464,60 @@ describe('Long-conversation performance regressions', () => {
     const stats = compactNativePageHistoryOnce(document, 'gemini', { generating: false });
     expect(stats.compactedUserEnvelopes).toBe(1);
     expect(cloneSpy).not.toHaveBeenCalled();
+  });
+
+  it('handles 1500 empty code-blocks across display extraction, compactor, model picker, reader, and markdown without hanging or cloning', () => {
+    const emptyBlocks = Array.from(
+      { length: 1500 },
+      () =>
+        '<code-block><div class="code-block-decoration"><span>Code snippet</span><button aria-label="Copy code"><mat-icon>content_copy</mat-icon></button></div><pre><code></code></pre></code-block>',
+    ).join('');
+    document.body.innerHTML = `
+      <div class="conversation-container">
+        <user-query><p>hi</p></user-query>
+        <model-response id="giant-resp"><div class="markdown"><p>fix flow</p>${emptyBlocks}<h3>An error occurred</h3></div><message-actions><button aria-label="Copy">copy</button></message-actions></model-response>
+        <user-query><p>next</p></user-query>
+        <model-response><div class="markdown"><p>ok</p></div></model-response>
+      </div>
+      <rich-textarea><div contenteditable="true" role="textbox"></div></rich-textarea>
+    `;
+    const giantResp = document.getElementById('giant-resp')!;
+    const cloneSpy = vi.spyOn(Node.prototype, 'cloneNode');
+
+    const t0 = performance.now();
+    const extracted = extractAssistantTextAndDisplay(giantResp, false, GEMINI_SELECTORS.gcbCodeBlocks, []);
+    const tExtract = performance.now() - t0;
+    expect(cloneSpy).not.toHaveBeenCalled();
+    expect(extracted.displayProse).toContain('fix flow');
+    expect(extracted.displayProse).toContain('An error occurred');
+    expect(extracted.displayProse).not.toContain('```');
+    expect(tExtract).toBeLessThan(1500);
+
+    const t1 = performance.now();
+    compactNativePageHistoryOnce(document, 'gemini', { generating: false });
+    const tCompact1 = performance.now() - t1;
+    expect(tCompact1).toBeLessThan(1000);
+
+    const t2 = performance.now();
+    const picker = readModelPickerSnapshot(document, 'gemini');
+    const tPicker = performance.now() - t2;
+    expect(picker.currentLabel).toBeNull();
+    expect(picker.options).toEqual([]);
+    expect(tPicker).toBeLessThan(800);
+
+    const t3 = performance.now();
+    const snap = readDomSnapshot(document, '[https://gemini.google.com/app/abc123](https://gemini.google.com/app/abc123)', 'doc-giant');
+    const tSnap = performance.now() - t3;
+    expect(snap.displayProse).toBe('ok');
+    expect(cloneSpy).not.toHaveBeenCalled();
+    expect(tSnap).toBeLessThan(1500);
+
+    const md = `${'```\n\n```\n'.repeat(1500)}Done`;
+    const mdHost = document.createElement('div');
+    const t4 = performance.now();
+    renderSafeMarkdown(mdHost, md);
+    const tMd = performance.now() - t4;
+    expect(mdHost.textContent).toContain('Done');
+    expect(tMd).toBeLessThan(1000);
   });
 });

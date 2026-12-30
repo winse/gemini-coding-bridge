@@ -604,7 +604,7 @@ export function renderSafeMarkdown(
   markdownText: string,
   opts: { nested?: boolean } = {},
 ): void {
-  container.replaceChildren();
+  const outRoot = document.createDocumentFragment();
   const baseLines = preprocessLegacyOrphanBullets(markdownText.split(/\r?\n/));
   const lines = opts.nested ? baseLines : preprocessLegacyStructuredBlocks(baseLines);
   let i = 0;
@@ -625,7 +625,12 @@ export function renderSafeMarkdown(
       if (i < lines.length) i += 1; // skip closing fence
 
       const codeText = codeLines.join('\n');
-      container.appendChild(createCodeBlockElement(lang, codeText));
+      // Skip completely empty fenced code blocks (e.g. broken Gemini responses with 1500+ empty blocks)
+      // so they never bloat the workbench DOM with thousands of blank cards.
+      if (!codeText.trim()) {
+        continue;
+      }
+      outRoot.appendChild(createCodeBlockElement(lang, codeText));
       continue;
     }
 
@@ -718,7 +723,7 @@ export function renderSafeMarkdown(
         stepper.appendChild(li);
       }
 
-      container.appendChild(stepper);
+      outRoot.appendChild(stepper);
       continue;
     }
 
@@ -726,7 +731,7 @@ export function renderSafeMarkdown(
     if (isHorizontalRuleLine(line)) {
       const hr = document.createElement('hr');
       hr.className = 'md-hr';
-      container.appendChild(hr);
+      outRoot.appendChild(hr);
       i += 1;
       continue;
     }
@@ -739,7 +744,7 @@ export function renderSafeMarkdown(
       const h = document.createElement(level === 1 ? 'h3' : level === 2 ? 'h4' : 'h5');
       h.className = `md-h md-h${cssLevel}`;
       appendInlineNodes(h, headingMatch[2]!);
-      container.appendChild(h);
+      outRoot.appendChild(h);
       i += 1;
       continue;
     }
@@ -799,7 +804,7 @@ export function renderSafeMarkdown(
       }
 
       wrap.appendChild(table);
-      container.appendChild(wrap);
+      outRoot.appendChild(wrap);
       continue;
     }
 
@@ -903,7 +908,7 @@ export function renderSafeMarkdown(
         i += 1;
       }
 
-      container.appendChild(rootList);
+      outRoot.appendChild(rootList);
       continue;
     }
 
@@ -945,14 +950,14 @@ export function renderSafeMarkdown(
           card.appendChild(bodyEl);
         }
 
-        container.appendChild(card);
+        outRoot.appendChild(card);
         continue;
       }
 
       const bq = document.createElement('blockquote');
       bq.className = 'md-quote md-body';
       renderSafeMarkdown(bq, quoteLines.join('\n'), { nested: true });
-      container.appendChild(bq);
+      outRoot.appendChild(bq);
       continue;
     }
 
@@ -975,7 +980,7 @@ export function renderSafeMarkdown(
     const rawPara = paraLines.join('\n');
     const rawDumpMeta = !opts.nested ? classifyLongRawOutputParagraph(rawPara) : null;
     if (rawDumpMeta) {
-      container.appendChild(
+      outRoot.appendChild(
         createCodeBlockElement(rawDumpMeta.lang, rawPara.trim(), {
           softWrap: true,
           metaLabel: rawDumpMeta.metaLabel,
@@ -1001,8 +1006,9 @@ export function renderSafeMarkdown(
       p.className = 'md-p';
       appendInlineNodes(p, rawPara);
     }
-    container.appendChild(p);
+    outRoot.appendChild(p);
   }
+  container.replaceChildren(outRoot);
 }
 
 function isSafeExternalUrl(raw: string): boolean {

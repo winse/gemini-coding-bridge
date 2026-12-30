@@ -8,7 +8,7 @@ import {
 } from './display';
 import { WebModelPlatform } from '../../platform/registry';
 import { getPlatformDomDriver } from '../registry';
-import { isInsideGcbUi, isInsideThoughts, setGcbInternalClass } from './dom';
+import { isInsideGcbUi, isInsideThoughts, isThoughtsElement, setGcbInternalClass } from './dom';
 
 export type CompactorPlatform = WebModelPlatform;
 export type CompactorPillKind = 'call' | 'result' | 'done' | 'ask' | 'event' | 'notice';
@@ -535,31 +535,32 @@ function findOuterTurnContainer(el: HTMLElement, platform: CompactorPlatform): H
   return getPlatformDomDriver(platform).findOuterTurnContainer(el);
 }
 
+const BUILTIN_COMPACTOR_EXPLICIT_SELECTORS = new Set([
+  'pre code.language-gcb',
+  'code[data-language="gcb"]',
+  'code-block[data-lang="gcb"] pre',
+  'pre[data-gcb-fence="true"]',
+  'ms-code-block[data-lang="gcb"] pre',
+  '[data-code-block="true"][data-language="gcb"] code',
+]);
+
 function findAssistantGcbBlockContainers(
   assistantEl: HTMLElement,
   platform: CompactorPlatform,
 ): Array<{ container: HTMLElement; codeText: string; alreadyCollapsed?: boolean }> {
   const results: Array<{ container: HTMLElement; codeText: string; alreadyCollapsed?: boolean }> = [];
   const seenContainers = new Set<HTMLElement>();
-
   const explicitSelectors = getPlatformDomDriver(platform).gcbCodeBlockSelectors;
+  const customExplicitSelectors = explicitSelectors.filter(
+    (sel) => !BUILTIN_COMPACTOR_EXPLICIT_SELECTORS.has(sel),
+  );
 
-  const tryRegister = (blockEl: HTMLElement, requireStandaloneV1: boolean) => {
-    if (
-      isInsideGcbUi(blockEl) ||
-      blockEl.closest('blockquote') ||
-      isInsideThoughts(blockEl)
-    ) {
-      return;
-    }
-    const rawContainer =
-      blockEl.closest<HTMLElement>('code-block, ms-code-block, [data-code-block="true"]') ??
-      blockEl.closest<HTMLElement>('pre') ??
-      blockEl;
-    if (!rawContainer || rawContainer === assistantEl || !assistantEl.contains(rawContainer)) {
-      return;
-    }
-    if (seenContainers.has(rawContainer)) {
+  const tryRegister = (
+    blockEl: HTMLElement,
+    rawContainer: HTMLElement,
+    requireStandaloneV1: boolean,
+  ) => {
+    if (rawContainer === assistantEl || seenContainers.has(rawContainer)) {
       return;
     }
     // Fast path: already collapsed in a previous scan -> skip textContent extraction & JSON.parse!
@@ -568,7 +569,12 @@ function findAssistantGcbBlockContainers(
       results.push({ container: rawContainer, codeText: '', alreadyCollapsed: true });
       return;
     }
-    const codeText = normalizeCodeBlockText(blockEl.textContent ?? '');
+    const rawText = blockEl.textContent ?? '';
+    if (!rawText) return;
+    if (requireStandaloneV1 && (rawText.length < 18 || rawText.indexOf('{') === -1 || rawText.indexOf('}') === -1)) {
+      return;
+    }
+    const codeText = normalizeCodeBlockText(rawText);
     if (!codeText || isStandaloneGcbResultsJson(codeText)) {
       return;
     }
@@ -579,25 +585,139 @@ function findAssistantGcbBlockContainers(
     results.push({ container: rawContainer, codeText });
   };
 
-  for (const sel of explicitSelectors) {
-    for (const block of Array.from(assistantEl.querySelectorAll<HTMLElement>(sel))) {
-      tryRegister(block, false);
+  // Only run custom runtime-overridden selectors via querySelectorAll when present.
+  if (customExplicitSelectors.length > 0 && assistantEl.querySelector(customExplicitSelectors.join(', '))) {
+    for (const sel of customExplicitSelectors) {
+      for (const block of Array.from(assistantEl.querySelectorAll<HTMLElement>(sel))) {
+        if (isInsideGcbUi(block) || block.closest('blockquote') || isInsideThoughts(block, assistantEl)) {
+          continue;
+        }
+        const rawContainer =
+          block.closest<HTMLElement>('code-block, ms-code-block, [data-code-block="true"]') ??
+          block.closest<HTMLElement>('pre') ??
+          block;
+        if (rawContainer && assistantEl.contains(rawContainer)) {
+          tryRegister(block, rawContainer, false);
+        }
+      }
+    }
+    if (results.length > 0) return results;
+  }
+
+  // Single-pass pruned linear DFS over `assistantEl` collecting both explicit GCB blocks and generic
+  // standalone GCB/1 JSON blocks in O(N), skipping thoughts, blockquotes, GCB UI, and empty code blocks.
+  const explicitMatches: Array<{ container: HTMLElement; codeText: string; alreadyCollapsed?: boolean }> = [];
+  const explicitSeen = new Set<HTMLElement>();
+  const genericCandidates: Array<{ blockEl: HTMLElement; container: HTMLElement }> = [];
+
+  const recordExplicit = (blockEl: HTMLElement, container: HTMLElement) => {
+    if (container === assistantEl || explicitSeen.has(container)) return;
+    if (container.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
+      explicitSeen.add(container);
+      explicitMatches.push({ container, codeText: '', alreadyCollapsed: true });
+      return;
+    }
+    const rawText = blockEl.textContent ?? '';
+    if (!rawText.trim()) return;
+    const codeText = normalizeCodeBlockText(rawText);
+    if (!codeText || isStandaloneGcbResultsJson(codeText)) return;
+    explicitSeen.add(container);
+    explicitMatches.push({ container, codeText });
+  };
+
+  const stack: Element[] = [];
+  for (let c = assistantEl.lastElementChild; c; c = c.previousElementSibling) {
+    stack.push(c);
+  }
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.id === 'gcb-inpage-workbench-host' || cur.getAttribute('data-gcb-ui') === 'true') {
+      continue;
+    }
+    const tag = cur.tagName;
+    if (tag === 'BLOCKQUOTE' || tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') {
+      continue;
+    }
+    if (isThoughtsElement(cur)) {
+      continue;
+    }
+
+    const isCodeWrapper =
+      tag === 'CODE-BLOCK' ||
+      tag === 'MS-CODE-BLOCK' ||
+      cur.getAttribute('data-code-block') === 'true';
+    if (isCodeWrapper) {
+      const box = cur as HTMLElement;
+      if (box.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
+        if (!explicitSeen.has(box)) {
+          explicitSeen.add(box);
+          explicitMatches.push({ container: box, codeText: '', alreadyCollapsed: true });
+        }
+        continue;
+      }
+      const isExplicitWrapper =
+        box.getAttribute('data-lang') === 'gcb' ||
+        box.getAttribute('data-language') === 'gcb';
+      const codeEl = (box.getElementsByTagName('code')[0] as HTMLElement | undefined) ?? null;
+      const preEl = (box.getElementsByTagName('pre')[0] as HTMLElement | undefined) ?? null;
+      const sourceEl = codeEl ?? preEl;
+      if (sourceEl) {
+        const isExplicitSource =
+          isExplicitWrapper ||
+          (codeEl !== null &&
+            (codeEl.classList.contains('language-gcb') ||
+              codeEl.getAttribute('data-language') === 'gcb')) ||
+          (preEl !== null && preEl.getAttribute('data-gcb-fence') === 'true');
+        if (isExplicitSource) {
+          recordExplicit(sourceEl, box);
+        } else {
+          genericCandidates.push({ blockEl: sourceEl, container: box });
+        }
+      }
+      continue;
+    }
+
+    if (tag === 'PRE') {
+      const pre = cur as HTMLElement;
+      if (pre.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
+        if (!explicitSeen.has(pre)) {
+          explicitSeen.add(pre);
+          explicitMatches.push({ container: pre, codeText: '', alreadyCollapsed: true });
+        }
+        continue;
+      }
+      const codeEl = (pre.getElementsByTagName('code')[0] as HTMLElement | undefined) ?? null;
+      const sourceEl = codeEl ?? pre;
+      const isExplicit =
+        pre.getAttribute('data-gcb-fence') === 'true' ||
+        (codeEl !== null &&
+          (codeEl.classList.contains('language-gcb') ||
+            codeEl.getAttribute('data-language') === 'gcb'));
+      if (isExplicit) {
+        recordExplicit(sourceEl, pre);
+      } else {
+        genericCandidates.push({ blockEl: sourceEl, container: pre });
+      }
+      continue;
+    }
+
+    if (tag === 'CODE' && cur.getAttribute('data-language') === 'gcb') {
+      recordExplicit(cur as HTMLElement, cur as HTMLElement);
+      continue;
+    }
+
+    for (let c = cur.lastElementChild; c; c = c.previousElementSibling) {
+      stack.push(c);
     }
   }
 
-  // Fallback for generic code blocks carrying standalone GCB/1 JSON
-  if (results.length === 0) {
-    const genericBlocks = Array.from(
-      assistantEl.querySelectorAll<HTMLElement>(
-        'pre code, code-block pre, code-block code, ms-code-block pre, ms-code-block code, [data-code-block="true"] code, [data-code-block-source="true"] code, pre',
-      ),
-    );
-    for (const block of genericBlocks) {
-      if (block.tagName === 'PRE' && block.querySelector('code')) continue;
-      tryRegister(block, true);
-    }
+  if (explicitMatches.length > 0) {
+    return explicitMatches;
   }
-
+  for (let i = 0; i < genericCandidates.length; i += 1) {
+    const cand = genericCandidates[i]!;
+    tryRegister(cand.blockEl, cand.container, true);
+  }
   return results;
 }
 

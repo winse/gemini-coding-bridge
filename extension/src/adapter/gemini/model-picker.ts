@@ -114,41 +114,170 @@ function resolveInteractiveTarget(el: HTMLElement): HTMLElement {
   return el;
 }
 
+const cachedModelTriggerByDoc = new WeakMap<Document, { platform: WebModelPlatform; el: HTMLElement }>();
+
 export function findModelPickerTrigger(
   doc: Document,
   platform: WebModelPlatform,
   opts?: { allowDisabled?: boolean },
 ): HTMLElement | null {
   const allowDisabled = Boolean(opts?.allowDisabled);
-  const selectors =
-    platform === 'aistudio' ? AISTUDIO_MODEL_TRIGGER_SELECTORS : GEMINI_MODEL_TRIGGER_SELECTORS;
-
-  for (const sel of selectors) {
-    const matches = Array.from(doc.querySelectorAll<HTMLElement>(sel));
-    for (const candidate of matches) {
-      if (!isUsableElement(candidate, allowDisabled)) continue;
-      const label = extractCleanText(candidate);
+  const cached = cachedModelTriggerByDoc.get(doc);
+  if (cached && cached.platform === platform && cached.el.isConnected) {
+    if (isUsableElement(cached.el, allowDisabled)) {
+      const label = extractCleanText(cached.el);
       if (label && !looksLikeExcludedTrigger(label)) {
-        return candidate;
+        return cached.el;
       }
     }
   }
 
+  const tryAcceptTrigger = (candidate: HTMLElement): HTMLElement | null => {
+    if (!isUsableElement(candidate, allowDisabled)) return null;
+    const label = extractCleanText(candidate);
+    if (label && !looksLikeExcludedTrigger(label)) {
+      cachedModelTriggerByDoc.set(doc, { platform, el: candidate });
+      return candidate;
+    }
+    return null;
+  };
+
+  const checkChevronBtn = (btn: HTMLElement): HTMLElement | null => {
+    if (!isUsableElement(btn, allowDisabled)) return null;
+    const hasIcon =
+      btn.getElementsByTagName('mat-icon').length > 0 ||
+      btn.getElementsByTagName('svg').length > 0;
+    if (!hasIcon) return null;
+    const hasChevron =
+      Boolean(btn.getAttribute('aria-haspopup')) ||
+      /arrow_drop_down|keyboard_arrow_down|expand_more/i.test(btn.textContent ?? '');
+    if (!hasChevron) return null;
+    return tryAcceptTrigger(btn);
+  };
+
   if (platform === 'gemini') {
+    // Fast O(1) tag/class lookups first — avoids scanning 1500+ chat code blocks completely.
+    const switchers = doc.getElementsByTagName('bard-mode-switcher');
+    for (let i = 0; i < switchers.length; i += 1) {
+      const btns = switchers[i]!.getElementsByTagName('button');
+      for (let j = 0; j < btns.length; j += 1) {
+        const found = tryAcceptTrigger(btns[j] as HTMLElement);
+        if (found) return found;
+      }
+    }
+    const inputAreaBtns = doc.getElementsByClassName('input-area-switch');
+    for (let i = 0; i < inputAreaBtns.length; i += 1) {
+      const el = inputAreaBtns[i] as HTMLElement;
+      if (el.tagName === 'BUTTON') {
+        const found = tryAcceptTrigger(el);
+        if (found) return found;
+      }
+    }
+
+    // Single pruned DFS over doc.body skipping conversation turns and code blocks completely.
     const inputRoot =
-      doc.querySelector<HTMLElement>('input-area-v2, .input-area-container, form') ?? doc.body;
-    const buttons = Array.from(inputRoot.querySelectorAll<HTMLElement>('button, [role="button"]'));
-    for (const btn of buttons) {
-      if (!isUsableElement(btn, allowDisabled)) continue;
-      const hasChevron = Boolean(
-        btn.querySelector('mat-icon, svg') &&
-          (btn.getAttribute('aria-haspopup') ||
-            /arrow_drop_down|keyboard_arrow_down|expand_more/i.test(btn.textContent ?? '')),
-      );
-      if (!hasChevron) continue;
-      const label = extractCleanText(btn);
-      if (label && !looksLikeExcludedTrigger(label)) {
-        return btn;
+      (doc.getElementsByTagName('input-area-v2')[0] as HTMLElement | undefined) ??
+      (doc.getElementsByClassName('input-area-container')[0] as HTMLElement | undefined) ??
+      (doc.getElementsByTagName('form')[0] as HTMLElement | undefined) ??
+      null;
+    const primaryMatches: HTMLElement[] = [];
+    const ariaMatches: HTMLElement[] = [];
+    const chevronCandidates: HTMLElement[] = [];
+
+    const scanRoot = doc.body ?? doc.documentElement;
+    if (scanRoot) {
+      const stack: Element[] = [];
+      for (let c = scanRoot.lastElementChild; c; c = c.previousElementSibling) {
+        stack.push(c);
+      }
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        const tag = cur.tagName;
+        if (
+          tag === 'MODEL-RESPONSE' ||
+          tag === 'USER-QUERY' ||
+          tag === 'CODE-BLOCK' ||
+          tag === 'MS-CODE-BLOCK' ||
+          tag === 'PRE' ||
+          tag === 'SVG' ||
+          tag === 'STYLE' ||
+          tag === 'SCRIPT' ||
+          tag === 'NOSCRIPT' ||
+          cur.id === 'gcb-inpage-workbench-host' ||
+          cur.getAttribute('data-gcb-ui') === 'true'
+        ) {
+          continue;
+        }
+        const testId = cur.getAttribute('data-test-id') ?? '';
+        if (testId === 'bard-mode-menu-button') {
+          const found = tryAcceptTrigger(cur as HTMLElement);
+          if (found) return found;
+        }
+        if (testId && (testId.includes('mode-switcher') || testId.includes('model-picker'))) {
+          const btns = cur.getElementsByTagName('button');
+          for (let j = 0; j < btns.length; j += 1) {
+            primaryMatches.push(btns[j] as HTMLElement);
+          }
+        }
+        if (tag === 'BUTTON' || cur.getAttribute('role') === 'button') {
+          const hEl = cur as HTMLElement;
+          if (tag === 'BUTTON') {
+            const hasPopup = cur.getAttribute('aria-haspopup');
+            if (
+              (hasPopup === 'menu' || hasPopup === 'listbox') &&
+              inputRoot &&
+              inputRoot.contains(cur)
+            ) {
+              primaryMatches.push(hEl);
+            }
+            const aria = cur.getAttribute('aria-label') ?? '';
+            if (
+              aria &&
+              (aria.includes('切换模型') ||
+                aria.includes('选择模型') ||
+                /(?:switch|choose|select)\s+model/i.test(aria) ||
+                (cur.hasAttribute('aria-haspopup') && /model/i.test(aria)))
+            ) {
+              ariaMatches.push(hEl);
+            }
+          }
+          if (!inputRoot || inputRoot.contains(cur)) {
+            chevronCandidates.push(hEl);
+          }
+          continue;
+        }
+        for (let c = cur.lastElementChild; c; c = c.previousElementSibling) {
+          stack.push(c);
+        }
+      }
+    }
+    for (let i = 0; i < primaryMatches.length; i += 1) {
+      const found = tryAcceptTrigger(primaryMatches[i]!);
+      if (found) return found;
+    }
+    for (let i = 0; i < ariaMatches.length; i += 1) {
+      const found = tryAcceptTrigger(ariaMatches[i]!);
+      if (found) return found;
+    }
+    for (let i = 0; i < chevronCandidates.length; i += 1) {
+      const found = checkChevronBtn(chevronCandidates[i]!);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const selectors = AISTUDIO_MODEL_TRIGGER_SELECTORS;
+  const firstAnyMatch = doc.querySelector<HTMLElement>(selectors.join(', '));
+  if (firstAnyMatch) {
+    if (firstAnyMatch.matches(selectors[0]!)) {
+      const found = tryAcceptTrigger(firstAnyMatch);
+      if (found) return found;
+    }
+    for (const sel of selectors) {
+      const matches = doc.querySelectorAll<HTMLElement>(sel);
+      for (let i = 0; i < matches.length; i += 1) {
+        const found = tryAcceptTrigger(matches[i]!);
+        if (found) return found;
       }
     }
   }
@@ -321,43 +450,123 @@ function collectMenuItemsFromRoot(
   return accepted;
 }
 
+const OVERLAY_INNER_PANE_SELECTORS = [
+  '.cdk-overlay-pane',
+  '.mat-mdc-menu-panel',
+  '[role="menu"]',
+  '[role="listbox"]',
+];
+
+const MENU_INNER_PANEL_SELECTORS = [
+  '.mat-mdc-menu-panel',
+  '[role="menu"]',
+  '[role="listbox"]',
+  '.cdk-overlay-pane',
+];
+
+function collectExternalMenuRoots(doc: Document, includeModeSwitcher: boolean): HTMLElement[] {
+  const roots: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
+  const add = (el: HTMLElement) => {
+    if (!seen.has(el) && !isInsideGcbUi(el) && !isHiddenForMenu(el)) {
+      seen.add(el);
+      roots.push(el);
+    }
+  };
+  // Fast native index lookups first
+  const panels = doc.getElementsByClassName('mat-mdc-menu-panel');
+  for (let i = 0; i < panels.length; i += 1) add(panels[i] as HTMLElement);
+  if (includeModeSwitcher) {
+    const switchers = doc.getElementsByTagName('bard-mode-switcher');
+    for (let i = 0; i < switchers.length; i += 1) add(switchers[i] as HTMLElement);
+  }
+  // Pruned DFS for `[role="menu"]`, `[role="listbox"]`, and `[popover]` skipping conversation turns & code blocks
+  const body = doc.body;
+  if (body) {
+    const stack: Element[] = [];
+    for (let c = body.lastElementChild; c; c = c.previousElementSibling) {
+      stack.push(c);
+    }
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      const tag = cur.tagName;
+      if (
+        tag === 'MODEL-RESPONSE' ||
+        tag === 'USER-QUERY' ||
+        tag === 'CODE-BLOCK' ||
+        tag === 'MS-CODE-BLOCK' ||
+        tag === 'PRE' ||
+        tag === 'SVG' ||
+        tag === 'STYLE' ||
+        tag === 'SCRIPT' ||
+        cur.id === 'gcb-inpage-workbench-host' ||
+        cur.getAttribute('data-gcb-ui') === 'true'
+      ) {
+        continue;
+      }
+      const role = cur.getAttribute('role');
+      if (role === 'menu' || role === 'listbox') {
+        add(cur as HTMLElement);
+      } else if (cur.hasAttribute('popover')) {
+        try {
+          if (cur.matches(':popover-open')) add(cur as HTMLElement);
+        } catch {
+          // `:popover-open` unsupported in jsdom
+        }
+      }
+      for (let c = cur.lastElementChild; c; c = c.previousElementSibling) {
+        stack.push(c);
+      }
+    }
+  }
+  return roots;
+}
+
 function findOpenMenuOptions(doc: Document, excludeEls?: Set<HTMLElement>): ParsedMenuItem[] {
-  for (const paneSel of OVERLAY_PANE_SELECTORS) {
-    const panes = Array.from(doc.querySelectorAll<HTMLElement>(paneSel)).filter(
-      (pane) => !isInsideGcbUi(pane) && !isHiddenForMenu(pane),
-    );
-    const collected: ParsedMenuItem[] = [];
-    const seen = new Set<HTMLElement>();
-    for (const pane of panes) {
-      const items = collectMenuItemsFromRoot(pane, undefined, excludeEls);
-      for (const item of items) {
-        if (!seen.has(item.el)) {
-          seen.add(item.el);
-          collected.push(item);
+  const overlayContainers = doc.getElementsByClassName('cdk-overlay-container');
+  if (overlayContainers.length > 0) {
+    for (const innerSel of OVERLAY_INNER_PANE_SELECTORS) {
+      const collected: ParsedMenuItem[] = [];
+      const seen = new Set<HTMLElement>();
+      for (let cIdx = 0; cIdx < overlayContainers.length; cIdx += 1) {
+        const container = overlayContainers[cIdx] as HTMLElement;
+        if (isInsideGcbUi(container) || isHiddenForMenu(container)) continue;
+        const panes = container.querySelectorAll<HTMLElement>(innerSel);
+        for (let i = 0; i < panes.length; i += 1) {
+          const pane = panes[i]!;
+          if (isInsideGcbUi(pane) || isHiddenForMenu(pane)) continue;
+          const items = collectMenuItemsFromRoot(pane, undefined, excludeEls);
+          for (const item of items) {
+            if (!seen.has(item.el)) {
+              seen.add(item.el);
+              collected.push(item);
+            }
+          }
+        }
+      }
+      if (collected.length > 0) return collected;
+    }
+    // Fallback to overlay container itself if items sit directly inside it
+    const directCollected: ParsedMenuItem[] = [];
+    const directSeen = new Set<HTMLElement>();
+    for (let cIdx = 0; cIdx < overlayContainers.length; cIdx += 1) {
+      const container = overlayContainers[cIdx] as HTMLElement;
+      if (isInsideGcbUi(container) || isHiddenForMenu(container)) continue;
+      for (const item of collectMenuItemsFromRoot(container, undefined, excludeEls)) {
+        if (!directSeen.has(item.el)) {
+          directSeen.add(item.el);
+          directCollected.push(item);
         }
       }
     }
-    if (collected.length > 0) return collected;
+    if (directCollected.length > 0) return directCollected;
   }
 
   // Fallback for menus rendered outside `.cdk-overlay-container` (e.g. Popover API or standalone role="menu")
-  const externalRoots: HTMLElement[] = Array.from(
-    doc.querySelectorAll<HTMLElement>(
-      '[role="menu"], [role="listbox"], .mat-mdc-menu-panel, bard-mode-switcher',
-    ),
-  );
-  try {
-    for (const pop of Array.from(doc.querySelectorAll<HTMLElement>('[popover]:popover-open'))) {
-      if (!externalRoots.includes(pop)) externalRoots.push(pop);
-    }
-  } catch {
-    // `:popover-open` is unsupported in jsdom and older browsers
-  }
-
+  const externalRoots = collectExternalMenuRoots(doc, true);
   const collected: ParsedMenuItem[] = [];
   const seen = new Set<HTMLElement>();
   for (const root of externalRoots) {
-    if (isInsideGcbUi(root) || isHiddenForMenu(root)) continue;
     for (const item of collectMenuItemsFromRoot(root, undefined, excludeEls)) {
       if (!seen.has(item.el)) {
         seen.add(item.el);
@@ -438,22 +647,32 @@ function collectSubmenuTriggersFromOpenMenus(
 }
 
 function findDistinctOpenMenuPanels(doc: Document): HTMLElement[] {
-  for (const sel of MENU_PANEL_SELECTORS) {
-    const raw = Array.from(doc.querySelectorAll<HTMLElement>(sel)).filter(
-      (panel) => !isInsideGcbUi(panel) && !isHiddenForMenu(panel),
-    );
-    if (raw.length === 0) continue;
-    // Prefer innermost non-overlapping panels that actually contain menu items
-    const nonEmpty = raw.filter((panel) => collectMenuItemsFromRoot(panel).length > 0);
-    if (nonEmpty.length === 0) continue;
-    const innermost = nonEmpty.filter(
-      (panel) => !nonEmpty.some((other) => other !== panel && panel.contains(other)),
-    );
-    if (innermost.length > 0) return innermost;
+  const overlayContainers = doc.getElementsByClassName('cdk-overlay-container');
+  if (overlayContainers.length > 0) {
+    for (const innerSel of MENU_INNER_PANEL_SELECTORS) {
+      const raw: HTMLElement[] = [];
+      for (let cIdx = 0; cIdx < overlayContainers.length; cIdx += 1) {
+        const container = overlayContainers[cIdx] as HTMLElement;
+        if (isInsideGcbUi(container) || isHiddenForMenu(container)) continue;
+        const matches = container.querySelectorAll<HTMLElement>(innerSel);
+        for (let i = 0; i < matches.length; i += 1) {
+          const panel = matches[i]!;
+          if (!isInsideGcbUi(panel) && !isHiddenForMenu(panel)) {
+            raw.push(panel);
+          }
+        }
+      }
+      if (raw.length === 0) continue;
+      // Prefer innermost non-overlapping panels that actually contain menu items
+      const nonEmpty = raw.filter((panel) => collectMenuItemsFromRoot(panel).length > 0);
+      if (nonEmpty.length === 0) continue;
+      const innermost = nonEmpty.filter(
+        (panel) => !nonEmpty.some((other) => other !== panel && panel.contains(other)),
+      );
+      if (innermost.length > 0) return innermost;
+    }
   }
-  const external = Array.from(
-    doc.querySelectorAll<HTMLElement>('[role="menu"], [role="listbox"], .mat-mdc-menu-panel'),
-  ).filter((panel) => !isInsideGcbUi(panel) && !isHiddenForMenu(panel));
+  const external = collectExternalMenuRoots(doc, false);
   if (external.length > 0) {
     const nonEmpty = external.filter((panel) => collectMenuItemsFromRoot(panel).length > 0);
     const innermost = nonEmpty.filter(

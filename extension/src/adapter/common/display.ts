@@ -6,58 +6,176 @@ import {
   stripRenderedGcbBlocks,
 } from '../../protocol/streaming-filter';
 import {
+  findTopLevelThoughtsContainers,
+  hasThoughtsContainer,
   isHiddenWithinTurn,
+  isInsideThoughts,
   isScreenReaderHiddenWithinTurn,
-  THOUGHTS_CONTAINER_SELECTOR,
+  isThoughtsElement,
 } from './dom';
 import { ConversationSnapshot } from './types';
 
-const ASSISTANT_CHROME_NON_THOUGHTS_SELECTOR = [
-  '.cdk-visually-hidden',
-  '.sr-only',
-  '.visually-hidden',
-  '[class*="screen-reader"]',
-  'message-actions',
-  'response-actions',
-  '.response-footer',
-  '.actions-container-v2',
-  '.buttons-container',
-  'ms-turn-header',
-  'ms-turn-footer',
-  'ms-chat-turn-options',
-  'ms-author-label',
-  '.turn-header',
-  '.turn-footer',
-  '.turn-timestamp',
-  '.author-label',
-  '.role-label',
-  '.model-turn-header',
-  '.turn-information',
-  '.thought-duration',
-  '.generation-time',
-  'tts-control',
-  'bard-avatar',
-  'tool-call-step',
-  'mcp-tool-call',
-  'extension-processing',
-  'action-confirmation-card',
-  'tool-confirmation-card',
-  'mcp-confirmation-card',
-  'extension-confirmation-card',
-  '[data-test-id*="confirmation-card"]',
-  '[class*="confirmation-card" i]',
-  '[data-gcb-role="native-connector-confirm"]',
-  '[data-gcb-role="cloud-connector-busy"]',
-  'mat-progress-spinner',
-  'mat-spinner',
-  'mat-icon',
-  '.material-symbols-outlined',
-  '.material-icons',
-  '.google-symbols',
-  '[data-gcb-compactor-pill="true"]',
-  '[hidden]',
-  '[aria-hidden="true"]',
-].join(', ');
+const ASSISTANT_CHROME_TAG_SET = new Set([
+  'MESSAGE-ACTIONS',
+  'RESPONSE-ACTIONS',
+  'MS-TURN-HEADER',
+  'MS-TURN-FOOTER',
+  'MS-CHAT-TURN-OPTIONS',
+  'MS-AUTHOR-LABEL',
+  'TTS-CONTROL',
+  'BARD-AVATAR',
+  'TOOL-CALL-STEP',
+  'MCP-TOOL-CALL',
+  'EXTENSION-PROCESSING',
+  'ACTION-CONFIRMATION-CARD',
+  'TOOL-CONFIRMATION-CARD',
+  'MCP-CONFIRMATION-CARD',
+  'EXTENSION-CONFIRMATION-CARD',
+  'MAT-PROGRESS-SPINNER',
+  'MAT-SPINNER',
+  'MAT-ICON',
+]);
+
+const ASSISTANT_CHROME_CLASS_SET = new Set([
+  'cdk-visually-hidden',
+  'sr-only',
+  'visually-hidden',
+  'response-footer',
+  'actions-container-v2',
+  'buttons-container',
+  'turn-header',
+  'turn-footer',
+  'turn-timestamp',
+  'author-label',
+  'role-label',
+  'model-turn-header',
+  'turn-information',
+  'thought-duration',
+  'generation-time',
+  'material-symbols-outlined',
+  'material-icons',
+  'google-symbols',
+]);
+
+const INLINE_ICON_TAG_SET = new Set(['SVG', 'IMG', 'MAT-ICON', 'MAT-PROGRESS-SPINNER', 'MAT-SPINNER']);
+const INLINE_ICON_CLASS_SET = new Set([
+  'material-icons',
+  'material-symbols-outlined',
+  'google-symbols',
+]);
+
+function isInlineIconOrSpinnerElement(el: Element): boolean {
+  if (INLINE_ICON_TAG_SET.has(el.tagName)) return true;
+  const cls = el.classList;
+  for (let i = 0; i < cls.length; i += 1) {
+    if (INLINE_ICON_CLASS_SET.has(cls[i]!)) return true;
+  }
+  return false;
+}
+
+function isAssistantChromeNonThoughtsElement(el: Element): boolean {
+  if (ASSISTANT_CHROME_TAG_SET.has(el.tagName)) return true;
+  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
+  if (el.getAttribute('data-gcb-compactor-pill') === 'true') return true;
+  const gcbRole = el.getAttribute('data-gcb-role');
+  if (gcbRole === 'native-connector-confirm' || gcbRole === 'cloud-connector-busy') return true;
+  const dataTestId = el.getAttribute('data-test-id');
+  if (dataTestId && dataTestId.includes('confirmation-card')) return true;
+  const rawCls = (el as HTMLElement).className;
+  const clsStr = typeof rawCls === 'string' ? rawCls : el.getAttribute('class');
+  if (clsStr) {
+    const clsList = el.classList;
+    for (let i = 0; i < clsList.length; i += 1) {
+      const token = clsList[i]!;
+      if (ASSISTANT_CHROME_CLASS_SET.has(token)) return true;
+      if (token.includes('screen-reader')) return true;
+    }
+    if (clsStr.length >= 17 && /confirmation-card/i.test(clsStr)) return true;
+  }
+  return false;
+}
+
+interface ZeroCloneDisplayContext {
+  ignored: Set<Element>;
+  replaced: Map<Element, string>;
+  calloutKinds: Map<Element, CalloutKind>;
+}
+
+const EMPTY_ZERO_CLONE_CTX: ZeroCloneDisplayContext = {
+  ignored: new Set(),
+  replaced: new Map(),
+  calloutKinds: new Map(),
+};
+
+/**
+ * Reads textContent of `root` while skipping thoughts, chrome, and hidden-el subtrees without cloning.
+ */
+function readNonChromeText(root: Element, ctx?: ZeroCloneDisplayContext): string {
+  const out: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const v = node.nodeValue;
+      if (v) out.push(v);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    if (ctx) {
+      const rep = ctx.replaced.get(el);
+      if (rep !== undefined) {
+        out.push(rep);
+        return;
+      }
+      if (ctx.ignored.has(el)) return;
+    }
+    if (isThoughtsElement(el) || el.classList.contains('hidden-el')) return;
+    if (isAssistantChromeNonThoughtsElement(el)) {
+      if (isInlineIconOrSpinnerElement(el) && el.previousSibling && el.nextSibling) {
+        out.push(' ');
+      }
+      return;
+    }
+    const tag = el.tagName;
+    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') return;
+    for (let c = el.firstChild; c; c = c.nextSibling) {
+      walk(c);
+    }
+  };
+  walk(root);
+  return out.join('');
+}
+
+/**
+ * Zero-clone extraction of `el.textContent` with all `<model-thoughts>` containers excluded.
+ * Byte-identical to cloning `el`, removing top-level thoughts containers, and reading `.textContent`.
+ */
+function extractTextSkippingThoughts(el: HTMLElement): string {
+  if (!hasThoughtsContainer(el)) {
+    return (el.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  }
+  const out: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const v = node.nodeValue;
+      if (v) out.push(v);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const elem = node as Element;
+    if (isThoughtsElement(elem)) return;
+    const tag = elem.tagName;
+    if (tag === 'CODE-BLOCK' || tag === 'MS-CODE-BLOCK' || tag === 'PRE') {
+      const t = elem.textContent;
+      if (t) out.push(t);
+      return;
+    }
+    for (let c = elem.firstChild; c; c = c.nextSibling) {
+      walk(c);
+    }
+  };
+  walk(el);
+  return out.join('').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+}
 
 const CHROME_BUTTON_LABEL_RE =
   /^(?:copy(?:\s+code|\s+message)?|download|stop(?:\s+audio|\s+generating|\s+streaming)?|listen|read\s+aloud|speak|good(?:\s+response)?|bad(?:\s+response)?|thumbs?\s*(?:up|down)|helpful|unhelpful|feedback|report|share|more|wrap|unwrap|toggle\s+wrap|word\s+wrap|show\s+thinking|hide\s+thinking|thought|thoughts|thinking|thought\s+for|answer\s+now|skip\s+thinking|show\s+code|hide\s+code|generating\s+code|view\s+code|expand|collapse|redo|rerun|re-run|regenerate|edit|modify|复制(?:代码|消息)?|下载|停止|朗读|播放|好(?:回复)?|差(?:回复)?|点赞|点踩|有帮助|无帮助|反馈|举报|分享|更多|自动换行|切换换行|换行|重新生成|思考|已思考|思考了|立即回答|直接回答|跳过思考|要想那么久吗|显示代码|隐藏代码|生成代码中|展开|收起)/i;
@@ -103,8 +221,7 @@ const INLINE_FORMATTING_TAGS = new Set([
   'SMALL',
 ]);
 
-const INLINE_ICON_OR_SPINNER_SELECTOR =
-  'svg, img, mat-icon, .material-icons, .material-symbols-outlined, .google-symbols, mat-progress-spinner, mat-spinner';
+// Inline icon / spinner matching is performed via `isInlineIconOrSpinnerElement`.
 
 function trimEndHorizontal(s: string): string {
   let end = s.length;
@@ -466,9 +583,12 @@ function classifyCalloutKindFromText(text: string): CalloutKind | null {
   return null;
 }
 
-function detectElementCalloutKind(el: HTMLElement): CalloutKind | null {
+function detectElementCalloutKind(
+  el: HTMLElement,
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
+): CalloutKind | null {
   if (isCalloutSubpartElement(el)) return null;
-  const explicit = el.getAttribute('data-gcb-callout-kind');
+  const explicit = ctx.calloutKinds.get(el) ?? el.getAttribute('data-gcb-callout-kind');
   if (
     explicit === 'NOTE' ||
     explicit === 'TIP' ||
@@ -517,41 +637,65 @@ function findEnclosingCalloutContainer(start: HTMLElement, root: HTMLElement): H
   return null;
 }
 
-function tagCalloutHintsBeforeStrip(clone: HTMLElement): void {
-  const iconNodes = Array.from(
-    clone.querySelectorAll<HTMLElement>(
-      'mat-icon, [fonticon], [data-mat-icon-name], .material-icons, .material-symbols-outlined, .google-symbols, svg[aria-label]',
-    ),
-  );
-  for (const icon of iconNodes) {
-    if (icon.closest('button, code-block, ms-code-block, pre')) continue;
-    const token = [
-      icon.getAttribute('fonticon') ?? '',
-      icon.getAttribute('data-mat-icon-name') ?? '',
-      icon.getAttribute('aria-label') ?? '',
-      icon.tagName === 'SVG' ? '' : icon.textContent ?? '',
-    ].join(' ');
-    const kind = classifyIconTokenToCallout(token);
-    if (!kind) continue;
+const CALLOUT_ICON_SKIP_SUBTREE_TAGS = new Set([
+  'BUTTON',
+  'CODE-BLOCK',
+  'MS-CODE-BLOCK',
+  'PRE',
+  'STYLE',
+  'SCRIPT',
+  'NOSCRIPT',
+]);
 
-    const target = findEnclosingCalloutContainer(icon, clone);
-    if (target && !target.hasAttribute('data-gcb-callout-kind')) {
-      target.setAttribute('data-gcb-callout-kind', kind);
-    }
+function recordCalloutIconHint(
+  cur: Element,
+  root: HTMLElement,
+  calloutKinds: Map<Element, CalloutKind>,
+): void {
+  const tag = cur.tagName;
+  const isIcon =
+    tag === 'MAT-ICON' ||
+    cur.hasAttribute('fonticon') ||
+    cur.hasAttribute('data-mat-icon-name') ||
+    (tag === 'SVG' && cur.hasAttribute('aria-label')) ||
+    cur.classList.contains('material-icons') ||
+    cur.classList.contains('material-symbols-outlined') ||
+    cur.classList.contains('google-symbols');
+  if (!isIcon) return;
+  const token = [
+    cur.getAttribute('fonticon') ?? '',
+    cur.getAttribute('data-mat-icon-name') ?? '',
+    cur.getAttribute('aria-label') ?? '',
+    tag === 'SVG' ? '' : cur.textContent ?? '',
+  ].join(' ');
+  const kind = classifyIconTokenToCallout(token);
+  if (!kind) return;
+  const target = findEnclosingCalloutContainer(cur as HTMLElement, root);
+  if (target && !calloutKinds.has(target) && !target.hasAttribute('data-gcb-callout-kind')) {
+    calloutKinds.set(target, kind);
   }
 }
 
-function serializeInlineChildren(el: HTMLElement, listDepth: number): string {
+function serializeInlineChildren(
+  el: HTMLElement,
+  listDepth: number,
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
+): string {
   const parts: string[] = [];
-  for (const child of Array.from(el.childNodes)) {
-    serializeCleanDomText(child, parts, listDepth);
+  for (let child = el.firstChild; child; child = child.nextSibling) {
+    serializeCleanDomText(child, parts, listDepth, ctx);
   }
   return parts.join('').replace(/\r\n/g, '\n');
 }
 
-function serializeTableElement(tableEl: HTMLElement, listDepth: number, out: string[]): void {
-  const rowEls = Array.from(tableEl.querySelectorAll<HTMLTableRowElement>('tr')).filter(
-    (tr) => tr.closest('table') === tableEl,
+function serializeTableElement(
+  tableEl: HTMLElement,
+  listDepth: number,
+  out: string[],
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
+): void {
+  const rowEls = Array.from(tableEl.getElementsByTagName('tr')).filter(
+    (tr) => !ctx.ignored.has(tr) && tr.closest('table') === tableEl,
   );
   if (rowEls.length === 0) return;
 
@@ -559,9 +703,12 @@ function serializeTableElement(tableEl: HTMLElement, listDepth: number, out: str
   const aligns: Array<'left' | 'center' | 'right'> = [];
   for (let r = 0; r < rowEls.length; r += 1) {
     const tr = rowEls[r]!;
-    const cells = Array.from(tr.children).filter(
-      (c): c is HTMLTableCellElement => c.tagName === 'TH' || c.tagName === 'TD',
-    );
+    const cells: HTMLTableCellElement[] = [];
+    for (let c = tr.firstElementChild; c; c = c.nextElementSibling) {
+      if ((c.tagName === 'TH' || c.tagName === 'TD') && !ctx.ignored.has(c)) {
+        cells.push(c as HTMLTableCellElement);
+      }
+    }
     if (cells.length === 0) continue;
     const rowVals = cells.map((cell, cIdx) => {
       if (r === 0) {
@@ -569,7 +716,7 @@ function serializeTableElement(tableEl: HTMLElement, listDepth: number, out: str
         aligns[cIdx] =
           alignRaw === 'center' ? 'center' : alignRaw === 'right' ? 'right' : 'left';
       }
-      return collapseNewlinesToSpace(serializeInlineChildren(cell, listDepth))
+      return collapseNewlinesToSpace(serializeInlineChildren(cell, listDepth, ctx))
         .replace(/\|/g, '\\|')
         .trim();
     });
@@ -603,27 +750,43 @@ function serializeCalloutElement(
   kind: CalloutKind,
   listDepth: number,
   out: string[],
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
 ): void {
-  const raw = normalizeSerializedMarkdown(serializeInlineChildren(el, listDepth));
+  const raw = normalizeSerializedMarkdown(serializeInlineChildren(el, listDepth, ctx));
   if (!raw) return;
 
   const lines = raw.split('\n');
   let title = '';
   let bodyStartIdx = 0;
 
-  const firstEl = el.firstElementChild as HTMLElement | null;
-  const firstElTag = firstEl?.tagName ?? '';
-  const firstElCls = typeof firstEl?.className === 'string' ? firstEl.className.toLowerCase() : '';
-  const explicitTitleEl =
-    el.querySelector<HTMLElement>(
-      ':scope > [class*="title"], :scope > [class*="header"], :scope > header, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6',
-    ) ??
-    (firstEl && (/^H[1-6]$/.test(firstElTag) || /(?:title|header|heading|label)/.test(firstElCls))
-      ? firstEl
-      : null);
+  let firstEl: HTMLElement | null = null;
+  let explicitTitleEl: HTMLElement | null = null;
+  for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+    if (ctx.ignored.has(c) || ctx.replaced.has(c)) continue;
+    const h = c as HTMLElement;
+    if (!firstEl) firstEl = h;
+    const cTag = h.tagName;
+    const cCls = typeof h.className === 'string' ? h.className.toLowerCase() : '';
+    if (
+      !explicitTitleEl &&
+      (cTag === 'HEADER' ||
+        /^H[1-6]$/.test(cTag) ||
+        cCls.includes('title') ||
+        cCls.includes('header'))
+    ) {
+      explicitTitleEl = h;
+    }
+  }
+  if (!explicitTitleEl && firstEl) {
+    const firstElTag = firstEl.tagName;
+    const firstElCls = typeof firstEl.className === 'string' ? firstEl.className.toLowerCase() : '';
+    if (/^H[1-6]$/.test(firstElTag) || /(?:title|header|heading|label)/.test(firstElCls)) {
+      explicitTitleEl = firstEl;
+    }
+  }
 
   if (explicitTitleEl) {
-    const tText = normalizeSerializedMarkdown(serializeInlineChildren(explicitTitleEl, listDepth))
+    const tText = normalizeSerializedMarkdown(serializeInlineChildren(explicitTitleEl, listDepth, ctx))
       .replace(/^#{1,6}\s+/, '')
       .replace(/^\*\*|\*\*$/g, '')
       .replace(/\s+/g, ' ')
@@ -631,9 +794,9 @@ function serializeCalloutElement(
     if (tText && tText.length <= 72) {
       title = tText;
       const bodyParts: string[] = [];
-      for (const child of Array.from(el.childNodes)) {
+      for (let child = el.firstChild; child; child = child.nextSibling) {
         if (child === explicitTitleEl) continue;
-        serializeCleanDomText(child, bodyParts, listDepth);
+        serializeCleanDomText(child, bodyParts, listDepth, ctx);
       }
       const bodyNorm = normalizeSerializedMarkdown(bodyParts.join(''));
       const headerLine = `> [!${kind}] ${title}`;
@@ -677,8 +840,13 @@ function serializeCalloutElement(
   out.push(`\n\n${headerLine}${quoted ? `\n${quoted}` : ''}\n\n`);
 }
 
-function serializeBlockquoteElement(el: HTMLElement, listDepth: number, out: string[]): void {
-  const inner = normalizeSerializedMarkdown(serializeInlineChildren(el, listDepth));
+function serializeBlockquoteElement(
+  el: HTMLElement,
+  listDepth: number,
+  out: string[],
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
+): void {
+  const inner = normalizeSerializedMarkdown(serializeInlineChildren(el, listDepth, ctx));
   if (!inner) return;
   const quoted = inner
     .split('\n')
@@ -687,24 +855,36 @@ function serializeBlockquoteElement(el: HTMLElement, listDepth: number, out: str
   out.push(`\n\n${quoted}\n\n`);
 }
 
-function peekLeadingNonWhitespaceChars(node: Node, maxChars: number): string {
+function peekLeadingNonWhitespaceChars(
+  node: Node,
+  maxChars: number,
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
+): string {
   let acc = '';
+  const scanStr = (v: string) => {
+    for (let i = 0; i < v.length && acc.length < maxChars; i += 1) {
+      const ch = v[i]!;
+      if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== '\u00A0') {
+        acc += ch;
+      }
+    }
+  };
   const walk = (n: Node): void => {
     if (acc.length >= maxChars) return;
     if (n.nodeType === 3) {
       const v = n.nodeValue;
-      if (v) {
-        for (let i = 0; i < v.length && acc.length < maxChars; i += 1) {
-          const ch = v[i]!;
-          if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== '\u00A0') {
-            acc += ch;
-          }
-        }
-      }
+      if (v) scanStr(v);
       return;
     }
     if (n.nodeType !== 1) return;
-    const tag = (n as Element).tagName;
+    const el = n as Element;
+    if (ctx.ignored.has(el)) return;
+    const rep = ctx.replaced.get(el);
+    if (rep !== undefined) {
+      scanStr(rep);
+      return;
+    }
+    const tag = el.tagName;
     if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') return;
     for (let c = n.firstChild; c && acc.length < maxChars; c = c.nextSibling) {
       walk(c);
@@ -720,17 +900,18 @@ function extractSingleStepItem(
   stepEl: HTMLElement,
   expectedNum: number,
   listDepth: number,
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
 ): { num: number; title: string; meta: string; body: string } | null {
   if (stepEl.tagName === 'OL' || stepEl.tagName === 'UL' || stepEl.tagName === 'TABLE') {
     return null;
   }
   const numStr = String(expectedNum);
-  const headText = peekLeadingNonWhitespaceChars(stepEl, numStr.length + 1);
+  const headText = peekLeadingNonWhitespaceChars(stepEl, numStr.length + 1, ctx);
   if (!headText.startsWith(numStr)) return null;
   const nextChar = headText.slice(numStr.length);
   if (nextChar && /[\d.]/.test(nextChar)) return null;
 
-  const raw = normalizeSerializedMarkdown(serializeInlineChildren(stepEl, listDepth));
+  const raw = normalizeSerializedMarkdown(serializeInlineChildren(stepEl, listDepth, ctx));
   if (!raw) return null;
 
   const lines = raw.split('\n');
@@ -795,6 +976,7 @@ function trySerializeStepperContainer(
   el: HTMLElement,
   listDepth: number,
   out: string[],
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
 ): boolean {
   if (listDepth > 0) return false;
   // Fast O(1) prefix gate: check the very first non-empty child before scanning siblings
@@ -802,16 +984,16 @@ function trySerializeStepperContainer(
   const children: HTMLElement[] = [];
   for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
     const h = child as HTMLElement;
-    if (STEPPER_IGNORED_CHILD_TAGS.has(h.tagName)) continue;
+    if (ctx.ignored.has(h) || STEPPER_IGNORED_CHILD_TAGS.has(h.tagName)) continue;
     if (children.length === 0) {
-      const lead = peekLeadingNonWhitespaceChars(h, 2);
+      const lead = peekLeadingNonWhitespaceChars(h, 2, ctx);
       if (!lead) continue;
       if (lead[0] !== '1' || (lead.length > 1 && /[\d.]/.test(lead[1]!))) {
         return false;
       }
       children.push(h);
     } else {
-      if (peekLeadingNonWhitespaceChars(h, 1).length > 0) {
+      if (peekLeadingNonWhitespaceChars(h, 1, ctx).length > 0) {
         children.push(h);
       }
     }
@@ -820,7 +1002,7 @@ function trySerializeStepperContainer(
 
   const parsedSteps: Array<{ num: number; title: string; meta: string; body: string }> = [];
   for (let i = 0; i < children.length; i += 1) {
-    const step = extractSingleStepItem(children[i]!, i + 1, listDepth);
+    const step = extractSingleStepItem(children[i]!, i + 1, listDepth, ctx);
     if (!step) return false;
     parsedSteps.push(step);
   }
@@ -875,6 +1057,7 @@ function serializeListItem(
   marker: string,
   listDepth: number,
   out: string[],
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
 ): void {
   const indent = '  '.repeat(Math.min(listDepth, 6));
   const nestedBlocks: string[] = [];
@@ -892,14 +1075,20 @@ function serializeListItem(
     inlineBuf = [];
   };
 
-  for (const child of Array.from(li.childNodes)) {
+  for (let child = li.firstChild; child; child = child.nextSibling) {
     if (child.nodeType === 1) {
       const childEl = child as HTMLElement;
+      if (ctx.ignored.has(childEl)) continue;
+      const rep = ctx.replaced.get(childEl);
+      if (rep !== undefined) {
+        inlineBuf.push(rep);
+        continue;
+      }
       const cTag = childEl.tagName;
       if (cTag === 'UL' || cTag === 'OL') {
         flushInline();
         const subParts: string[] = [];
-        serializeListElement(childEl, listDepth + 1, subParts);
+        serializeListElement(childEl, listDepth + 1, subParts, ctx);
         const subText = subParts.join('').replace(/^\n+|\n+$/g, '');
         if (subText) nestedBlocks.push(subText);
         continue;
@@ -907,20 +1096,22 @@ function serializeListItem(
       if (cTag === 'P' || cTag === 'DIV') {
         flushInline();
         const pParts: string[] = [];
-        for (const grand of Array.from(childEl.childNodes)) {
+        for (let grand = childEl.firstChild; grand; grand = grand.nextSibling) {
           if (
             grand.nodeType === 1 &&
+            !ctx.ignored.has(grand as Element) &&
+            !ctx.replaced.has(grand as Element) &&
             ((grand as HTMLElement).tagName === 'UL' || (grand as HTMLElement).tagName === 'OL')
           ) {
             const pText = collapseHorizNewlinesToSpace(pParts.join('').replace(/\r\n/g, '\n')).trim();
             if (pText) leadSegments.push(pText);
             pParts.length = 0;
             const subParts: string[] = [];
-            serializeListElement(grand as HTMLElement, listDepth + 1, subParts);
+            serializeListElement(grand as HTMLElement, listDepth + 1, subParts, ctx);
             const subText = subParts.join('').replace(/^\n+|\n+$/g, '');
             if (subText) nestedBlocks.push(subText);
           } else {
-            serializeCleanDomText(grand, pParts, listDepth);
+            serializeCleanDomText(grand, pParts, listDepth, ctx);
           }
         }
         const pText = stripHorizontalSpaceBeforeNewline(pParts.join('').replace(/\r\n/g, '\n'))
@@ -931,7 +1122,7 @@ function serializeListItem(
         continue;
       }
     }
-    serializeCleanDomText(child, inlineBuf, listDepth);
+    serializeCleanDomText(child, inlineBuf, listDepth, ctx);
   }
   flushInline();
 
@@ -956,14 +1147,20 @@ function serializeListItem(
   }
 }
 
-function serializeListElement(listEl: HTMLElement, listDepth: number, out: string[]): void {
+function serializeListElement(
+  listEl: HTMLElement,
+  listDepth: number,
+  out: string[],
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
+): void {
   const isOrdered = listEl.tagName === 'OL';
   const parsedStart = Number.parseInt(listEl.getAttribute('start') ?? '1', 10);
   let counter = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 1;
 
   if (listDepth === 0) out.push('\n');
-  for (const child of Array.from(listEl.children)) {
+  for (let child = listEl.firstElementChild; child; child = child.nextElementSibling) {
     const childEl = child as HTMLElement;
+    if (ctx.ignored.has(childEl)) continue;
     if (childEl.tagName === 'LI') {
       if (isOrdered) {
         const valAttr = childEl.getAttribute('value');
@@ -973,18 +1170,23 @@ function serializeListElement(listEl: HTMLElement, listDepth: number, out: strin
         }
       }
       const marker = isOrdered ? `${counter}. ` : '- ';
-      serializeListItem(childEl, marker, listDepth, out);
+      serializeListItem(childEl, marker, listDepth, out, ctx);
       if (isOrdered) counter += 1;
     } else if (childEl.tagName === 'UL' || childEl.tagName === 'OL') {
-      serializeListElement(childEl, listDepth + 1, out);
+      serializeListElement(childEl, listDepth + 1, out, ctx);
     } else {
-      serializeCleanDomText(childEl, out, listDepth);
+      serializeCleanDomText(childEl, out, listDepth, ctx);
     }
   }
   out.push(listDepth === 0 ? '\n\n' : '\n');
 }
 
-function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
+function serializeCleanDomText(
+  node: Node,
+  out: string[],
+  listDepth = 0,
+  ctx: ZeroCloneDisplayContext = EMPTY_ZERO_CLONE_CTX,
+): void {
   if (node.nodeType === 3 /* TEXT_NODE */) {
     const val = node.nodeValue ?? '';
     if (val) out.push(val);
@@ -992,6 +1194,12 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
   }
   if (node.nodeType !== 1 /* ELEMENT_NODE */) return;
   const el = node as HTMLElement;
+  if (ctx.ignored.has(el)) return;
+  const replacedText = ctx.replaced.get(el);
+  if (replacedText !== undefined) {
+    if (replacedText) out.push(replacedText);
+    return;
+  }
   const tag = el.tagName;
 
   if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') {
@@ -1011,7 +1219,7 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     return;
   }
   if (tag === 'BUTTON') {
-    const rawBtnText = (el.textContent ?? '')
+    const rawBtnText = readNonChromeText(el, ctx)
       .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -1041,7 +1249,7 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     return;
   }
   if (tag === 'CODE' && !el.closest('pre')) {
-    const inline = normalizeCodeBlockText(el.textContent ?? '');
+    const inline = normalizeCodeBlockText(readNonChromeText(el, ctx));
     if (
       !inline ||
       isStandaloneGcbV1Json(inline) ||
@@ -1054,19 +1262,19 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     return;
   }
   if (tag === 'UL' || tag === 'OL') {
-    serializeListElement(el, listDepth, out);
+    serializeListElement(el, listDepth, out, ctx);
     return;
   }
   if (tag === 'LI') {
-    serializeListItem(el, '- ', listDepth, out);
+    serializeListItem(el, '- ', listDepth, out, ctx);
     out.push('\n');
     return;
   }
   if (/^H[1-6]$/.test(tag)) {
     const level = Number(tag[1]);
     const hParts: string[] = [];
-    for (const child of Array.from(el.childNodes)) {
-      serializeCleanDomText(child, hParts, listDepth);
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      serializeCleanDomText(child, hParts, listDepth, ctx);
     }
     const hText = hParts.join('').replace(/\s+/g, ' ').trim();
     if (hText) {
@@ -1079,36 +1287,36 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     return;
   }
   if (tag === 'TABLE') {
-    serializeTableElement(el, listDepth, out);
+    serializeTableElement(el, listDepth, out, ctx);
     return;
   }
-  const calloutKind = detectElementCalloutKind(el);
+  const calloutKind = detectElementCalloutKind(el, ctx);
   if (calloutKind) {
-    serializeCalloutElement(el, calloutKind, listDepth, out);
+    serializeCalloutElement(el, calloutKind, listDepth, out, ctx);
     return;
   }
   if (tag === 'BLOCKQUOTE') {
-    serializeBlockquoteElement(el, listDepth, out);
+    serializeBlockquoteElement(el, listDepth, out, ctx);
     return;
   }
   if (tag === 'STRONG' || tag === 'B') {
-    const inner = serializeInlineChildren(el, listDepth).replace(/\s+/g, ' ').trim();
+    const inner = serializeInlineChildren(el, listDepth, ctx).replace(/\s+/g, ' ').trim();
     if (inner) out.push(`**${inner}**`);
     return;
   }
   if (tag === 'EM' || tag === 'I') {
-    const inner = serializeInlineChildren(el, listDepth).replace(/\s+/g, ' ').trim();
+    const inner = serializeInlineChildren(el, listDepth, ctx).replace(/\s+/g, ' ').trim();
     if (inner) out.push(`*${inner}*`);
     return;
   }
   if (tag === 'DEL' || tag === 'S') {
-    const inner = serializeInlineChildren(el, listDepth).replace(/\s+/g, ' ').trim();
+    const inner = serializeInlineChildren(el, listDepth, ctx).replace(/\s+/g, ' ').trim();
     if (inner) out.push(`~~${inner}~~`);
     return;
   }
   if (tag === 'A') {
     const href = el.getAttribute('href') ?? '';
-    const label = serializeInlineChildren(el, listDepth).replace(/\s+/g, ' ').trim();
+    const label = serializeInlineChildren(el, listDepth, ctx).replace(/\s+/g, ' ').trim();
     if (label && isSafeLinkHref(href) && !href.includes(')')) {
       out.push(`[${label}](${href.trim()})`);
     } else if (label) {
@@ -1119,7 +1327,7 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
   if (
     (BLOCK_TAG_NAMES.has(tag) || tag.includes('-')) &&
     el.children.length >= 2 &&
-    trySerializeStepperContainer(el, listDepth, out)
+    trySerializeStepperContainer(el, listDepth, out, ctx)
   ) {
     return;
   }
@@ -1129,7 +1337,7 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
   let prevChildWasElement = false;
   let prevElementLastChunk = '';
   let prevElementHasSpace = false;
-  for (const child of Array.from(el.childNodes)) {
+  for (let child = el.firstChild; child; child = child.nextSibling) {
     if (child.nodeType === 3) {
       const val = child.nodeValue ?? '';
       if (val) {
@@ -1142,8 +1350,19 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     }
     if (child.nodeType !== 1) continue;
     const childEl = child as HTMLElement;
+    if (ctx.ignored.has(childEl)) continue;
+    const rep = ctx.replaced.get(childEl);
+    if (rep !== undefined) {
+      if (rep) {
+        out.push(rep);
+        prevChildWasElement = false;
+        prevElementLastChunk = '';
+        prevElementHasSpace = false;
+      }
+      continue;
+    }
     const startIdx = out.length;
-    serializeCleanDomText(childEl, out, listDepth);
+    serializeCleanDomText(childEl, out, listDepth, ctx);
     const bounds = inspectOutRangeBoundary(out, startIdx);
     if (!bounds.nonEmpty) continue;
     const isFmt = INLINE_FORMATTING_TAGS.has(childEl.tagName);
@@ -1180,10 +1399,54 @@ export interface AssistantTextAndDisplayExtraction extends AssistantDisplayExtra
   text: string;
 }
 
+const BUILTIN_EXPLICIT_GCB_SELECTORS = new Set([
+  'pre code.language-gcb',
+  'code[data-language="gcb"]',
+  'code-block[data-lang="gcb"] pre',
+  'ms-code-block[data-lang="gcb"] pre',
+  'pre[data-gcb-fence="true"]',
+  '[data-code-block="true"][data-language="gcb"] code',
+]);
+
+function matchesBuiltinExplicitGcb(
+  container: Element,
+  codeEl: Element | null,
+  preEl: Element | null,
+): boolean {
+  const tag = container.tagName;
+  if (
+    (tag === 'CODE-BLOCK' || tag === 'MS-CODE-BLOCK') &&
+    container.getAttribute('data-lang') === 'gcb' &&
+    preEl !== null
+  ) {
+    return true;
+  }
+  if (
+    container.getAttribute('data-code-block') === 'true' &&
+    container.getAttribute('data-language') === 'gcb' &&
+    codeEl !== null
+  ) {
+    return true;
+  }
+  if (
+    (tag === 'PRE' && container.getAttribute('data-gcb-fence') === 'true') ||
+    (preEl !== null && preEl.getAttribute('data-gcb-fence') === 'true')
+  ) {
+    return true;
+  }
+  if (codeEl && codeEl.tagName === 'CODE') {
+    if (codeEl.getAttribute('data-language') === 'gcb') return true;
+    if (codeEl.classList.contains('language-gcb') && (preEl !== null || tag === 'PRE')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Extracts both raw assistant text (thoughts stripped, byte-identical to `extractAssistantText`)
- * and structured display Markdown (`extractAssistantDisplay`) using a SINGLE `cloneNode(true)`
- * pass instead of cloning the full assistant DOM twice.
+ * Zero-clone extraction of both raw assistant text (thoughts stripped, byte-identical to
+ * `extractAssistantText`) and structured display Markdown (`extractAssistantDisplay`).
+ * Eliminates `cloneNode(true)` and full-subtree `querySelectorAll` overhead on giant turns.
  */
 export function extractAssistantTextAndDisplay(
   el: HTMLElement,
@@ -1191,40 +1454,9 @@ export function extractAssistantTextAndDisplay(
   explicitGcbSelectors: readonly string[],
   gcbCodeBlocks: readonly string[],
 ): AssistantTextAndDisplayExtraction {
-  const clone = el.cloneNode(true) as HTMLElement;
-
-  // Strip `<model-thoughts>` first so `text` matches `extractAssistantText(el)` identically
-  // and the heavy 48-selector `THOUGHTS_CONTAINER_SELECTOR` is only evaluated once.
-  for (const node of Array.from(clone.querySelectorAll(THOUGHTS_CONTAINER_SELECTOR))) {
-    node.remove();
-  }
-  const text = (clone.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-
-  // Preserve semantic callout icons (`mat-icon` warning/info/tip/error) BEFORE stripping chrome icons
-  tagCalloutHintsBeforeStrip(clone);
-
-  // Strip remaining hidden/accessibility/action chrome
-  for (const node of Array.from(clone.querySelectorAll(ASSISTANT_CHROME_NON_THOUGHTS_SELECTOR))) {
-    if (
-      node.matches(INLINE_ICON_OR_SPINNER_SELECTOR) &&
-      node.previousSibling &&
-      node.nextSibling
-    ) {
-      node.replaceWith(clone.ownerDocument.createTextNode(' '));
-    } else {
-      node.remove();
-    }
-  }
-  // Remove any element hidden via computed CSS on the live DOM that lacks inline display:none
-  if (el.querySelector('.hidden-el')) {
-    for (const node of Array.from(clone.querySelectorAll<HTMLElement>('.hidden-el'))) {
-      node.remove();
-    }
-  }
-
-  const display = extractAssistantDisplayFromPreparedClone(
+  const text = extractTextSkippingThoughts(el);
+  const display = extractAssistantDisplayZeroClone(
     el,
-    clone,
     generating,
     explicitGcbSelectors,
     gcbCodeBlocks,
@@ -1238,99 +1470,184 @@ export function extractAssistantDisplay(
   explicitGcbSelectors: readonly string[],
   gcbCodeBlocks: readonly string[],
 ): AssistantDisplayExtraction {
-  const clone = el.cloneNode(true) as HTMLElement;
-
-  // Preserve semantic callout icons (`mat-icon` warning/info/tip/error) BEFORE stripping chrome icons
-  tagCalloutHintsBeforeStrip(clone);
-
-  // Strip hidden/accessibility/action chrome and <model-thoughts>
-  for (const node of Array.from(clone.querySelectorAll(THOUGHTS_CONTAINER_SELECTOR))) {
-    node.remove();
-  }
-  for (const node of Array.from(clone.querySelectorAll(ASSISTANT_CHROME_NON_THOUGHTS_SELECTOR))) {
-    if (
-      node.matches(INLINE_ICON_OR_SPINNER_SELECTOR) &&
-      node.previousSibling &&
-      node.nextSibling
-    ) {
-      node.replaceWith(clone.ownerDocument.createTextNode(' '));
-    } else {
-      node.remove();
-    }
-  }
-  // Remove any element hidden via computed CSS on the live DOM that lacks inline display:none
-  if (el.querySelector('.hidden-el')) {
-    for (const node of Array.from(clone.querySelectorAll<HTMLElement>('.hidden-el'))) {
-      node.remove();
-    }
-  }
-
-  return extractAssistantDisplayFromPreparedClone(
-    el,
-    clone,
-    generating,
-    explicitGcbSelectors,
-    gcbCodeBlocks,
-  );
+  return extractAssistantDisplayZeroClone(el, generating, explicitGcbSelectors, gcbCodeBlocks);
 }
 
-function extractAssistantDisplayFromPreparedClone(
+function extractAssistantDisplayZeroClone(
   el: HTMLElement,
-  clone: HTMLElement,
   generating: boolean,
   explicitGcbSelectors: readonly string[],
   gcbCodeBlocks: readonly string[],
 ): AssistantDisplayExtraction {
-
   let streamingGcbBlock = false;
   let streamingGcbRaw = '';
   const exactGcbSet = new Set(gcbCodeBlocks.map((b) => normalizeCodeBlockText(b)).filter(Boolean));
+  const ctx: ZeroCloneDisplayContext = {
+    ignored: new Set<Element>(),
+    replaced: new Map<Element, string>(),
+    calloutKinds: new Map<Element, CalloutKind>(),
+  };
 
-  // Strip AI Studio collapsed thought expansion panels and "Generating code / Show code" placeholder cards
-  for (const panel of Array.from(
-    clone.querySelectorAll<HTMLElement>(
-      'mat-expansion-panel, [class*="expansion-panel"], details, [class*="generating-code" i], [class*="code-generating" i], [data-test-id*="generating-code" i]',
-    ),
-  )) {
-    if (!panel.isConnected || panel.closest('blockquote, pre')) continue;
-    const panelText = normalizeCodeBlockText(panel.textContent ?? '');
-    const headerText = normalizeCodeBlockText(
-      panel.querySelector<HTMLElement>('mat-expansion-panel-header, summary, [class*="header"]')
-        ?.textContent ?? '',
-    );
-    const isThoughtPanel =
-      /^(?:thought|thoughts|thinking|reasoning|show\s+think(?:ing)?|hide\s+think(?:ing)?|show\s+thoughts?|hide\s+thoughts?|思考|思考过程)\b/i.test(
-        headerText,
-      ) ||
-      (/(?:thought|thinking|reasoning)/i.test(panel.className) &&
-        !panel.querySelector('ms-code-block, code-block'));
-    if (isThoughtPanel) {
-      panel.remove();
+  const customExplicitSelectors = explicitGcbSelectors.filter(
+    (sel) => !BUILTIN_EXPLICIT_GCB_SELECTORS.has(sel),
+  );
+  const activeCustomExplicitSelectors = customExplicitSelectors.filter((sel) => {
+    try {
+      return Boolean(el.querySelector(sel));
+    } catch {
+      return false;
+    }
+  });
+
+  const codeContainers: HTMLElement[] = [];
+  const bareCodeCandidates: HTMLElement[] = [];
+
+  // Single-pass pruned DFS over live `el` (zero DOM cloning, zero mutations).
+  // Identifies thoughts, chrome, callout icon hints, expansion panels, structured code containers,
+  // and bare code blocks while skipping code-block subtrees completely.
+  const stack: Array<{ node: Element; inBlockquote: boolean; inButton: boolean }> = [];
+  for (let c = el.lastElementChild; c; c = c.previousElementSibling) {
+    stack.push({ node: c, inBlockquote: false, inButton: false });
+  }
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const cur = frame.node;
+    const tag = cur.tagName;
+
+    // 1. Thoughts containers: ignore entire subtree
+    if (isThoughtsElement(cur)) {
+      ctx.ignored.add(cur);
       continue;
     }
-    const isGeneratingCodePlaceholder =
-      !panel.querySelector('pre, code') &&
-      /^(?:generating\s+code|生成代码中|正在生成代码)(?:\s+(?:show|hide)\s+code)?(?:\s*[.…]+)?$/i.test(
-        panelText,
-      );
-    if (isGeneratingCodePlaceholder) {
-      if (generating) streamingGcbBlock = true;
-      panel.remove();
+
+    // 2. Callout icon hints MUST be recorded BEFORE chrome icons (`mat-icon`, etc.) are stripped
+    if (!frame.inButton && !CALLOUT_ICON_SKIP_SUBTREE_TAGS.has(tag)) {
+      recordCalloutIconHint(cur, el, ctx.calloutKinds);
+    }
+
+    // 3. Non-thoughts assistant chrome & `.hidden-el`
+    if (isAssistantChromeNonThoughtsElement(cur) || cur.classList.contains('hidden-el')) {
+      if (
+        !cur.classList.contains('hidden-el') &&
+        isInlineIconOrSpinnerElement(cur) &&
+        cur.previousSibling &&
+        cur.nextSibling
+      ) {
+        ctx.replaced.set(cur, ' ');
+      } else {
+        ctx.ignored.add(cur);
+      }
+      continue;
+    }
+
+    if (tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') {
+      continue;
+    }
+
+    // 4. Structured code-block containers (outside blockquotes): collect & skip subtree
+    if (
+      !frame.inBlockquote &&
+      (tag === 'CODE-BLOCK' || tag === 'MS-CODE-BLOCK' || cur.getAttribute('data-code-block') === 'true')
+    ) {
+      codeContainers.push(cur as HTMLElement);
+      continue;
+    }
+
+    // 5. Bare `<pre>`, CodeMirror/ARIA code blocks, or standalone `<code>` (outside blockquotes)
+    if (
+      !frame.inBlockquote &&
+      (tag === 'PRE' ||
+        tag === 'CODE' ||
+        cur.classList.contains('cm-editor') ||
+        cur.classList.contains('cm-content') ||
+        cur.getAttribute('role') === 'code')
+    ) {
+      bareCodeCandidates.push(cur as HTMLElement);
+      continue;
+    }
+
+    // 6. Expansion / thought / generating-code placeholder panels (outside blockquotes)
+    if (!frame.inBlockquote) {
+      const rawCls = (cur as HTMLElement).className;
+      const cls = typeof rawCls === 'string' ? rawCls : '';
+      const dataTestId = cur.getAttribute('data-test-id') ?? '';
+      const isExpansionCandidate =
+        tag === 'MAT-EXPANSION-PANEL' ||
+        tag === 'DETAILS' ||
+        (cls.length >= 15 &&
+          (cls.includes('expansion-panel') || /generating-code|code-generating/i.test(cls))) ||
+        (dataTestId.length >= 15 && /generating-code/i.test(dataTestId));
+      if (isExpansionCandidate) {
+        const headerEl =
+          (cur.getElementsByTagName('mat-expansion-panel-header')[0] as HTMLElement | undefined) ??
+          (cur.getElementsByTagName('summary')[0] as HTMLElement | undefined) ??
+          cur.querySelector<HTMLElement>('[class*="header"]');
+        const headerText = normalizeCodeBlockText(headerEl ? readNonChromeText(headerEl, ctx) : '');
+        const hasCodeBlock =
+          cur.getElementsByTagName('code-block').length > 0 ||
+          cur.getElementsByTagName('ms-code-block').length > 0;
+        const isThoughtPanel =
+          /^(?:thought|thoughts|thinking|reasoning|show\s+think(?:ing)?|hide\s+think(?:ing)?|show\s+thoughts?|hide\s+thoughts?|思考|思考过程)\b/i.test(
+            headerText,
+          ) ||
+          (/(?:thought|thinking|reasoning)/i.test(cls) && !hasCodeBlock);
+        if (isThoughtPanel) {
+          ctx.ignored.add(cur);
+          continue;
+        }
+        const hasPreOrCode =
+          cur.getElementsByTagName('pre').length > 0 ||
+          cur.getElementsByTagName('code').length > 0;
+        if (!hasPreOrCode) {
+          const panelText = normalizeCodeBlockText(readNonChromeText(cur, ctx));
+          if (
+            /^(?:generating\s+code|生成代码中|正在生成代码)(?:\s+(?:show|hide)\s+code)?(?:\s*[.…]+)?$/i.test(
+              panelText,
+            )
+          ) {
+            if (generating) streamingGcbBlock = true;
+            ctx.ignored.add(cur);
+            continue;
+          }
+        }
+      }
+    }
+
+    const nextInBlockquote = frame.inBlockquote || tag === 'BLOCKQUOTE';
+    const nextInButton = frame.inButton || tag === 'BUTTON';
+    for (let c = cur.lastElementChild; c; c = c.previousElementSibling) {
+      stack.push({ node: c, inBlockquote: nextInBlockquote, inButton: nextInButton });
     }
   }
 
-  // Inspect structured code-block containers first (Gemini `<code-block>`, AI Studio `<ms-code-block>`,
-  // and ChatGPT 2026 `<div data-code-block="true" data-language="...">`)
-  const codeContainers = Array.from(
-    clone.querySelectorAll<HTMLElement>('code-block, ms-code-block, [data-code-block="true"]'),
-  );
-  for (let i = 0; i < codeContainers.length; i++) {
+  // Process structured code-block containers in document order
+  for (let i = 0; i < codeContainers.length; i += 1) {
     const box = codeContainers[i]!;
-    if (!box.isConnected || box.closest('blockquote')) continue;
-    const codeEl = box.querySelector<HTMLElement>(
-      '[data-code-block-source="true"] code, .cm-content, pre code, pre, code',
-    );
-    const codeText = normalizeCodeBlockText(codeEl?.textContent ?? '');
+    const codeTagEl = (box.getElementsByTagName('code')[0] as HTMLElement | undefined) ?? null;
+    const preTagEl = (box.getElementsByTagName('pre')[0] as HTMLElement | undefined) ?? null;
+    const codeEl =
+      codeTagEl ??
+      preTagEl ??
+      box.querySelector<HTMLElement>('[data-code-block-source="true"] code, .cm-content');
+    const rawCodeText = codeEl?.textContent ?? '';
+    const isLastBox = i === codeContainers.length - 1;
+
+    // Ultra-fast path for empty non-streaming `<code-block>` (e.g. 1500+ empty blocks in glitched Gemini threads)
+    if (rawCodeText.length === 0 && !generating) {
+      const isExplicitEmpty =
+        matchesBuiltinExplicitGcb(box, codeTagEl, preTagEl) ||
+        (activeCustomExplicitSelectors.length > 0 &&
+          activeCustomExplicitSelectors.some(
+            (sel) => box.matches(sel) || Boolean(box.querySelector(sel)),
+          ));
+      if (isExplicitEmpty) {
+        streamingGcbBlock = true;
+      }
+      ctx.ignored.add(box);
+      continue;
+    }
+
+    const codeText = normalizeCodeBlockText(rawCodeText);
     const attrLang = (
       box.getAttribute('data-language') ??
       codeEl?.getAttribute('data-language') ??
@@ -1338,15 +1655,27 @@ function extractAssistantDisplayFromPreparedClone(
     )
       .trim()
       .toLowerCase();
-    const headerLabel = (
-      attrLang ||
-      normalizeCodeBlockText(
-        box.querySelector<HTMLElement>(
-          '.code-block-decoration span, .code-block-decoration, .language-label, header, [class*="header"]',
-        )?.textContent ?? '',
-      ).toLowerCase()
-    ).trim();
-    const isExplicitGcb = explicitGcbSelectors.some((sel) => box.matches(sel) || Boolean(box.querySelector(sel)));
+    let headerLabel = attrLang;
+    if (!headerLabel) {
+      const deco = box.getElementsByClassName('code-block-decoration')[0];
+      const headerNode =
+        deco?.getElementsByTagName('span')[0] ??
+        deco ??
+        box.getElementsByClassName('language-label')[0] ??
+        box.getElementsByTagName('header')[0] ??
+        box.querySelector<HTMLElement>('[class*="header"]');
+      headerLabel = normalizeCodeBlockText(
+        headerNode ? readNonChromeText(headerNode, ctx) : '',
+      )
+        .toLowerCase()
+        .trim();
+    }
+    const isExplicitGcb =
+      matchesBuiltinExplicitGcb(box, codeTagEl, preTagEl) ||
+      (activeCustomExplicitSelectors.length > 0 &&
+        activeCustomExplicitSelectors.some(
+          (sel) => box.matches(sel) || Boolean(box.querySelector(sel)),
+        ));
     const isGeneratingCodeHeader =
       headerLabel.includes('generating code') ||
       headerLabel.includes('show code') ||
@@ -1359,7 +1688,6 @@ function extractAssistantDisplayFromPreparedClone(
       headerLabel === 'code gcb' ||
       headerLabel === 'json' ||
       isGeneratingCodeHeader;
-    const isLastBox = i === codeContainers.length - 1;
 
     const isCompleteResults = isStandaloneGcbResultsJson(codeText);
     const isPartialResults = !isCompleteResults && isLikelyGcbResultsJsonPrefix(codeText);
@@ -1368,7 +1696,7 @@ function extractAssistantDisplayFromPreparedClone(
         if (!streamingGcbRaw && codeText) streamingGcbRaw = codeText;
         streamingGcbBlock = true;
       }
-      box.remove();
+      ctx.ignored.add(box);
       continue;
     }
 
@@ -1386,11 +1714,16 @@ function extractAssistantDisplayFromPreparedClone(
       if (generating || !isCompleteGcb) {
         streamingGcbBlock = true;
       }
-      box.remove();
+      ctx.ignored.add(box);
       continue;
     }
 
-    // Normal non-GCB code block: replace chrome with clean markdown fence for renderSafeMarkdown
+    if (!codeText) {
+      ctx.ignored.add(box);
+      continue;
+    }
+
+    // Normal non-GCB code block: emit clean markdown fence without mutating DOM
     const langTag =
       headerLabel &&
       headerLabel !== 'code snippet' &&
@@ -1398,15 +1731,18 @@ function extractAssistantDisplayFromPreparedClone(
       !isGeneratingCodeHeader
         ? headerLabel.replace(/[^a-z0-9_+-]/gi, '')
         : '';
-    const replacement = el.ownerDocument.createTextNode(`\n\n\`\`\`${langTag}\n${codeText}\n\`\`\`\n\n`);
-    box.replaceWith(replacement);
+    ctx.replaced.set(box, `\n\n\`\`\`${langTag}\n${codeText}\n\`\`\`\n\n`);
   }
 
-  // Also inspect bare `<pre>` and CodeMirror/ARIA code blocks (`.cm-editor`, `.cm-content`, `[role="code"]`) not wrapped in `<code-block>`
+  // Process bare `<pre>` and CodeMirror/ARIA code blocks not wrapped in `<code-block>`
   const readCodeElementText = (node: HTMLElement): string => {
-    const cmLines = Array.from(node.querySelectorAll<HTMLElement>('.cm-line'));
+    const cmLines = node.getElementsByClassName('cm-line');
     if (cmLines.length > 0) {
-      return cmLines.map((line) => line.textContent ?? '').join('\n');
+      const lines: string[] = [];
+      for (let i = 0; i < cmLines.length; i += 1) {
+        lines.push(cmLines[i]!.textContent ?? '');
+      }
+      return lines.join('\n');
     }
     return node.textContent ?? '';
   };
@@ -1428,18 +1764,27 @@ function extractAssistantDisplayFromPreparedClone(
     );
   };
 
-  const barePres = Array.from(
-    clone.querySelectorAll<HTMLElement>('pre, .cm-editor, .cm-content, [role="code"], code'),
-  );
-  for (const pre of barePres) {
-    if (!pre.isConnected || pre.closest('blockquote')) continue;
+  for (let i = 0; i < bareCodeCandidates.length; i += 1) {
+    const pre = bareCodeCandidates[i]!;
+    if (ctx.ignored.has(pre)) continue;
     const isBareCodeTag =
       pre.tagName === 'CODE' &&
-      !pre.matches('.cm-editor, .cm-content, [role="code"]') &&
-      !pre.closest('pre, .cm-editor, .cm-content, [role="code"]');
-    const codeEl = isBareCodeTag ? pre : (pre.querySelector<HTMLElement>('.cm-content, code') ?? pre);
-    const codeText = stripLeadingCodeHeaderNoise(readCodeElementText(codeEl));
-    const isExplicitGcb = explicitGcbSelectors.some((sel) => pre.matches(sel) || Boolean(pre.querySelector(sel)));
+      !pre.classList.contains('cm-editor') &&
+      !pre.classList.contains('cm-content') &&
+      pre.getAttribute('role') !== 'code';
+    const innerCodeEl = isBareCodeTag
+      ? pre
+      : ((pre.getElementsByClassName('cm-content')[0] as HTMLElement | undefined) ??
+        (pre.getElementsByTagName('code')[0] as HTMLElement | undefined) ??
+        pre);
+    const preTagEl = pre.tagName === 'PRE' ? pre : null;
+    const codeText = stripLeadingCodeHeaderNoise(readCodeElementText(innerCodeEl));
+    const isExplicitGcb =
+      matchesBuiltinExplicitGcb(pre, innerCodeEl, preTagEl) ||
+      (activeCustomExplicitSelectors.length > 0 &&
+        activeCustomExplicitSelectors.some(
+          (sel) => pre.matches(sel) || Boolean(pre.querySelector(sel)),
+        ));
     const isCompleteResults = isStandaloneGcbResultsJson(codeText);
     const isPartialResults = !isCompleteResults && isLikelyGcbResultsJsonPrefix(codeText);
     if (isCompleteResults || isPartialResults) {
@@ -1447,7 +1792,7 @@ function extractAssistantDisplayFromPreparedClone(
         if (!streamingGcbRaw && codeText) streamingGcbRaw = codeText;
         streamingGcbBlock = true;
       }
-      pre.remove();
+      ctx.ignored.add(pre);
       continue;
     }
 
@@ -1459,14 +1804,22 @@ function extractAssistantDisplayFromPreparedClone(
       if (generating || !isCompleteGcb) {
         streamingGcbBlock = true;
       }
-      const parentCard = pre.parentElement;
-      pre.remove();
+      ctx.ignored.add(pre);
       // Also strip enclosing code-block chrome wrapper (e.g. ChatGPT 2026's `</> gcb` header + icon buttons)
-      let wrapper: HTMLElement | null = parentCard;
-      for (let depth = 0; depth < 2 && wrapper && wrapper !== clone && wrapper.isConnected; depth += 1) {
+      let wrapper: HTMLElement | null = pre.parentElement;
+      for (let depth = 0; depth < 2 && wrapper && wrapper !== el; depth += 1) {
         const nextParent = wrapper.parentElement;
-        const residual = Array.from(wrapper.childNodes)
-          .map((n) => (n.nodeType === 1 && (n as HTMLElement).tagName === 'BUTTON' ? '' : (n.textContent ?? '')))
+        const residualParts: string[] = [];
+        for (let n = wrapper.firstChild; n; n = n.nextSibling) {
+          if (n.nodeType === 1) {
+            const childElem = n as Element;
+            if (ctx.ignored.has(childElem) || childElem.tagName === 'BUTTON') continue;
+            residualParts.push(readNonChromeText(childElem, ctx));
+          } else if (n.nodeType === 3) {
+            residualParts.push(n.nodeValue ?? '');
+          }
+        }
+        const residual = residualParts
           .join(' ')
           .replace(/[\u200B-\u200D\uFEFF\u00A0\s]+/g, ' ')
           .trim();
@@ -1476,22 +1829,22 @@ function extractAssistantDisplayFromPreparedClone(
             residual,
           )
         ) {
-          wrapper.remove();
+          ctx.ignored.add(wrapper);
           wrapper = nextParent;
         } else {
           break;
         }
       }
     } else if (!isBareCodeTag && codeText) {
-      const langCls = codeEl.className.match(/language-([a-z0-9_+-]+)/i)?.[1] ?? '';
-      pre.replaceWith(
-        el.ownerDocument.createTextNode(`\n\n\`\`\`${langCls}\n${codeText}\n\`\`\`\n\n`),
-      );
+      const langCls = innerCodeEl.className.match(/language-([a-z0-9_+-]+)/i)?.[1] ?? '';
+      ctx.replaced.set(pre, `\n\n\`\`\`${langCls}\n${codeText}\n\`\`\`\n\n`);
+    } else if (!isBareCodeTag && !codeText) {
+      ctx.ignored.add(pre);
     }
   }
 
   const parts: string[] = [];
-  serializeCleanDomText(clone, parts, 0);
+  serializeCleanDomText(el, parts, 0, ctx);
   const normalizedParts = normalizeSerializedMarkdown(parts.join(''));
   if (
     generating &&
@@ -1575,54 +1928,73 @@ export function isStandaloneGcbResultsJson(raw: string): boolean {
 }
 
 export function extractAssistantText(el: HTMLElement): string {
-  if (!el.querySelector(THOUGHTS_CONTAINER_SELECTOR)) {
-    return (el.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-  }
-  const clone = el.cloneNode(true) as HTMLElement;
-  for (const node of Array.from(clone.querySelectorAll(THOUGHTS_CONTAINER_SELECTOR))) {
-    node.remove();
-  }
-  return (clone.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  return extractTextSkippingThoughts(el);
 }
 
-const USER_CHROME_SELECTOR = [
-  '.cdk-visually-hidden',
-  '.sr-only',
-  '.visually-hidden',
-  '[class*="screen-reader"]',
-  'mat-icon',
-  'message-actions',
-  '.query-actions',
-  '.action-buttons',
-  'ms-turn-header',
-  'ms-turn-footer',
-  'ms-chat-turn-options',
-  'ms-author-label',
-  '.turn-header',
-  '.turn-footer',
-  '.turn-timestamp',
-  '.author-label',
-  '.role-label',
-  '[data-gcb-compactor-pill="true"]',
-  '[hidden]',
-  '[aria-hidden="true"]',
-].join(', ');
+const USER_CHROME_TAG_SET = new Set([
+  'MAT-ICON',
+  'MESSAGE-ACTIONS',
+  'MS-TURN-HEADER',
+  'MS-TURN-FOOTER',
+  'MS-CHAT-TURN-OPTIONS',
+  'MS-AUTHOR-LABEL',
+]);
+
+const USER_CHROME_CLASS_SET = new Set([
+  'cdk-visually-hidden',
+  'sr-only',
+  'visually-hidden',
+  'query-actions',
+  'action-buttons',
+  'turn-header',
+  'turn-footer',
+  'turn-timestamp',
+  'author-label',
+  'role-label',
+]);
+
+function isUserChromeElement(el: Element): boolean {
+  if (USER_CHROME_TAG_SET.has(el.tagName)) return true;
+  if (
+    el.hasAttribute('hidden') ||
+    el.getAttribute('aria-hidden') === 'true' ||
+    el.getAttribute('data-gcb-compactor-pill') === 'true'
+  ) {
+    return true;
+  }
+  const clsList = el.classList;
+  for (let i = 0; i < clsList.length; i += 1) {
+    const token = clsList[i]!;
+    if (USER_CHROME_CLASS_SET.has(token) || token.includes('screen-reader')) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function extractUserText(el: HTMLElement): string {
-  if (!el.querySelector(USER_CHROME_SELECTOR)) {
-    return (el.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-  }
-  const clone = el.cloneNode(true) as HTMLElement;
-  for (const node of Array.from(clone.querySelectorAll(USER_CHROME_SELECTOR))) {
-    node.remove();
-  }
-  return (clone.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  const out: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const v = node.nodeValue;
+      if (v) out.push(v);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const elem = node as Element;
+    if (isUserChromeElement(elem)) return;
+    for (let c = elem.firstChild; c; c = c.nextSibling) {
+      walk(c);
+    }
+  };
+  walk(el);
+  return out.join('').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
 }
 
 const USER_CHROME_BUTTON_RE =
   /^(?:copy|edit|expand|collapse|show more|show less|more|复制|编辑|展开|收起|显示更多|显示更少|更多)$/i;
 
-function serializeUserBlockText(node: Node, out: string[]): void {
+function serializeUserBlockText(node: Node, out: string[], isRoot = false): void {
   if (node.nodeType === 3) {
     const v = node.nodeValue ?? '';
     if (v) out.push(v);
@@ -1630,6 +2002,7 @@ function serializeUserBlockText(node: Node, out: string[]): void {
   }
   if (node.nodeType !== 1) return;
   const el = node as HTMLElement;
+  if (!isRoot && isUserChromeElement(el)) return;
   const tag = el.tagName;
   if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') return;
   if (tag === 'BR') {
@@ -1637,24 +2010,20 @@ function serializeUserBlockText(node: Node, out: string[]): void {
     return;
   }
   if (tag === 'BUTTON') {
-    const label = `${el.getAttribute('aria-label') ?? ''} ${el.textContent ?? ''}`.trim();
+    const label = `${el.getAttribute('aria-label') ?? ''} ${extractUserText(el)}`.trim();
     if (!label || USER_CHROME_BUTTON_RE.test(label)) return;
   }
   const isBlock = BLOCK_TAG_NAMES.has(tag);
   if (isBlock) out.push('\n');
-  for (const child of Array.from(el.childNodes)) {
-    serializeUserBlockText(child, out);
+  for (let child = el.firstChild; child; child = child.nextSibling) {
+    serializeUserBlockText(child, out, false);
   }
   if (isBlock) out.push('\n');
 }
 
 export function extractUserTurnBlockText(el: HTMLElement): string {
-  const clone = el.cloneNode(true) as HTMLElement;
-  for (const node of Array.from(clone.querySelectorAll(USER_CHROME_SELECTOR))) {
-    node.remove();
-  }
   const out: string[] = [];
-  serializeUserBlockText(clone, out);
+  serializeUserBlockText(el, out, true);
   const normalized = stripHorizontalSpaceBeforeNewline(
     out
       .join('')
@@ -1674,13 +2043,11 @@ export function extractUserTurnBlockText(el: HTMLElement): string {
  */
 export function measureAssistantThoughtsLength(el: HTMLElement | null): number {
   if (!el) return 0;
-  const nodes = Array.from(el.querySelectorAll<HTMLElement>(THOUGHTS_CONTAINER_SELECTOR));
+  const nodes = findTopLevelThoughtsContainers(el);
   if (nodes.length === 0) return 0;
   let total = 0;
-  for (const node of nodes) {
-    // Avoid double-counting nested thought containers
-    if (node.parentElement?.closest(THOUGHTS_CONTAINER_SELECTOR)) continue;
-    total += (node.textContent ?? '').replace(/[\u200B-\u200D\uFEFF\s]+/g, '').length;
+  for (let i = 0; i < nodes.length; i += 1) {
+    total += (nodes[i]!.textContent ?? '').replace(/[\u200B-\u200D\uFEFF\s]+/g, '').length;
   }
   return total;
 }
@@ -1859,6 +2226,73 @@ export function cleanThinkingStatusCandidate(raw: string): string | null {
   return cleaned;
 }
 
+const THOUGHT_STATUS_NOISE_TAGS = new Set([
+  'STYLE',
+  'SCRIPT',
+  'SVG',
+  'NOSCRIPT',
+  'MAT-ICON',
+  'MAT-PROGRESS-SPINNER',
+  'MAT-SPINNER',
+]);
+
+const THOUGHT_STATUS_NOISE_CLASSES = new Set([
+  'material-icons',
+  'material-symbols-outlined',
+  'google-symbols',
+  'cdk-visually-hidden',
+  'sr-only',
+  'visually-hidden',
+  'thought-duration',
+  'generation-time',
+  'turn-timestamp',
+]);
+
+const THOUGHT_STATUS_NON_CONTENT_TAGS = new Set([
+  'MESSAGE-ACTIONS',
+  'RESPONSE-ACTIONS',
+  'MS-TURN-FOOTER',
+  'MS-CHAT-TURN-OPTIONS',
+  'TTS-CONTROL',
+  'ACTION-CONFIRMATION-CARD',
+  'TOOL-CONFIRMATION-CARD',
+  'MS-ERROR-MESSAGE',
+]);
+
+const THOUGHT_STATUS_NON_CONTENT_CLASSES = new Set([
+  'response-footer',
+  'actions-container-v2',
+  'buttons-container',
+  'turn-footer',
+  'error-banner',
+  'hallucination-disclaimer',
+]);
+
+function isThoughtStatusNoiseElement(el: Element): boolean {
+  if (THOUGHT_STATUS_NOISE_TAGS.has(el.tagName)) return true;
+  const clsList = el.classList;
+  for (let i = 0; i < clsList.length; i += 1) {
+    const t = clsList[i]!;
+    if (THOUGHT_STATUS_NOISE_CLASSES.has(t) || t.includes('screen-reader')) return true;
+  }
+  return false;
+}
+
+function isThoughtStatusNonContentChrome(el: Element): boolean {
+  if (THOUGHT_STATUS_NON_CONTENT_TAGS.has(el.tagName)) return true;
+  if (el.getAttribute('role') === 'alert') return true;
+  const testId = el.getAttribute('data-test-id') ?? '';
+  if (testId && testId.includes('confirmation-card')) return true;
+  const clsList = el.classList;
+  for (let i = 0; i < clsList.length; i += 1) {
+    const t = clsList[i]!;
+    if (THOUGHT_STATUS_NON_CONTENT_CLASSES.has(t)) return true;
+  }
+  const rawCls = (el as HTMLElement).className;
+  if (typeof rawCls === 'string' && rawCls.length >= 10 && /disclaimer/i.test(rawCls)) return true;
+  return false;
+}
+
 function collectCleanTextLinesFromNode(
   el: HTMLElement,
   opts: {
@@ -1868,31 +2302,6 @@ function collectCleanTextLinesFromNode(
     stripChromeContainers: boolean;
   },
 ): string[] {
-  const clone = el.cloneNode(true) as HTMLElement;
-  for (const noise of Array.from(clone.querySelectorAll(THOUGHT_STATUS_NOISE_SELECTOR))) {
-    if (noise.matches(INLINE_ICON_OR_SPINNER_SELECTOR)) {
-      noise.replaceWith(clone.ownerDocument.createTextNode(' '));
-    } else {
-      noise.remove();
-    }
-  }
-  if (opts.stripHidden) {
-    const hiddenSel = opts.stripAriaHidden === false ? '[hidden]' : '[hidden], [aria-hidden="true"]';
-    for (const hidden of Array.from(clone.querySelectorAll(hiddenSel))) {
-      hidden.remove();
-    }
-  }
-  if (opts.stripCode) {
-    for (const code of Array.from(clone.querySelectorAll('pre, code, code-block, ms-code-block, blockquote'))) {
-      code.remove();
-    }
-  }
-  if (opts.stripChromeContainers) {
-    for (const chrome of Array.from(clone.querySelectorAll(THOUGHT_STATUS_NON_CONTENT_CHROME_SELECTOR))) {
-      chrome.remove();
-    }
-  }
-
   const out: string[] = [];
   const walk = (node: Node) => {
     if (node.nodeType === 3) {
@@ -1903,8 +2312,24 @@ function collectCleanTextLinesFromNode(
     if (node.nodeType !== 1) return;
     const h = node as HTMLElement;
     const tag = h.tagName;
-    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') return;
-    if (opts.stripHidden && (h.style?.display === 'none' || h.style?.visibility === 'hidden')) {
+    if (isThoughtStatusNoiseElement(h)) {
+      if (isInlineIconOrSpinnerElement(h)) {
+        out.push(' ');
+      }
+      return;
+    }
+    if (opts.stripHidden) {
+      if (h.hasAttribute('hidden')) return;
+      if (opts.stripAriaHidden !== false && h.getAttribute('aria-hidden') === 'true') return;
+      if (h.style?.display === 'none' || h.style?.visibility === 'hidden') return;
+    }
+    if (
+      opts.stripCode &&
+      (tag === 'PRE' || tag === 'CODE' || tag === 'CODE-BLOCK' || tag === 'MS-CODE-BLOCK' || tag === 'BLOCKQUOTE')
+    ) {
+      return;
+    }
+    if (opts.stripChromeContainers && isThoughtStatusNonContentChrome(h)) {
       return;
     }
     if (tag === 'IMG') {
@@ -1920,7 +2345,7 @@ function collectCleanTextLinesFromNode(
     let prevChildWasElement = false;
     let prevElementLastChunk = '';
     let prevElementHasSpace = false;
-    for (const child of Array.from(h.childNodes)) {
+    for (let child = h.firstChild; child; child = child.nextSibling) {
       if (child.nodeType === 3) {
         const val = child.nodeValue ?? '';
         if (val) {
@@ -1956,7 +2381,7 @@ function collectCleanTextLinesFromNode(
     }
     if (isBreak) out.push('\n');
   };
-  walk(clone);
+  walk(el);
 
   const lines: string[] = [];
   const seen = new Set<string>();
@@ -2105,17 +2530,15 @@ export function extractAssistantThinkingStatus(
 
   // Tier 2: Explicit thought containers (including collapsed `thoughts-content` / `ms-thought-chunk` / thought expansion panels)
   const thoughtContainers: HTMLElement[] = [];
-  if (el.matches(THOUGHTS_CONTAINER_SELECTOR)) {
+  if (isThoughtsElement(el)) {
     thoughtContainers.push(el);
-  }
-  for (const node of Array.from(el.querySelectorAll<HTMLElement>(THOUGHTS_CONTAINER_SELECTOR))) {
-    if (node.parentElement?.closest(THOUGHTS_CONTAINER_SELECTOR)) continue;
-    thoughtContainers.push(node);
+  } else {
+    thoughtContainers.push(...findTopLevelThoughtsContainers(el));
   }
   for (const panel of Array.from(
     el.querySelectorAll<HTMLElement>('mat-expansion-panel, [class*="expansion-panel"], details, [class*="thought-wrapper" i], [class*="thinking-wrapper" i]'),
   )) {
-    if (panel.closest('pre, code, blockquote') || panel.closest(THOUGHTS_CONTAINER_SELECTOR)) {
+    if (panel.closest('pre, code, blockquote') || isInsideThoughts(panel, el)) {
       continue;
     }
     const headerText = normalizeCodeBlockText(
