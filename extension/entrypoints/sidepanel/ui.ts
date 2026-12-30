@@ -44,6 +44,7 @@ export interface SidePanelActions {
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
     showInPageMinimizeButton?: boolean;
+    showSidebarAccountEmail?: boolean;
     compactNativePageHistory?: boolean;
     autoSend?: boolean;
     agentAllowedCommands?: string[];
@@ -542,6 +543,22 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       });
       minimizeButtonRow.appendChild(minimizeButtonCheck);
       prefSection.appendChild(minimizeButtonRow);
+
+      const sidebarEmailRow = el('label', 'gcb-row');
+      sidebarEmailRow.appendChild(
+        el('span', 'gcb-muted', '显示工作台左侧栏底部用户邮箱（默认隐藏保护隐私）'),
+      );
+      const sidebarEmailCheck = document.createElement('input');
+      sidebarEmailCheck.type = 'checkbox';
+      sidebarEmailCheck.checked = state.preferences.showSidebarAccountEmail === true;
+      sidebarEmailCheck.dataset.testid = 'toggle-sidebar-account-email';
+      sidebarEmailCheck.addEventListener('change', () => {
+        void runAction(() =>
+          actions.updatePreferences({ showSidebarAccountEmail: sidebarEmailCheck.checked }),
+        );
+      });
+      sidebarEmailRow.appendChild(sidebarEmailCheck);
+      prefSection.appendChild(sidebarEmailRow);
 
       const compactNativeRow = el('label', 'gcb-row');
       compactNativeRow.appendChild(

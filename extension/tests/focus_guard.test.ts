@@ -3,6 +3,7 @@ import {
   createHostFocusGuard,
   GCB_HOST_FOCUS_CHANNEL,
   GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+  GCB_WORKBENCH_READY_MESSAGE_TYPE,
   registerHostFocusGuard,
   runWithTemporaryHostFocus,
   unregisterHostFocusGuard,
@@ -30,6 +31,7 @@ function mountHostWithFakeWorkbench() {
   const host = mountInPageWorkbenchHost({
     platform: 'gemini',
     resolveIframeUrl: () => 'chrome-extension://test-ext/workbench.html?embedded=1',
+    isTrustedEvent: (ev) => ev.isTrusted || Boolean((ev as { __testTrusted?: boolean }).__testTrusted),
   });
   host.setMode('split');
   const hostEl = document.getElementById('gcb-inpage-workbench-host')!;
@@ -307,6 +309,104 @@ describe('HostFocusGuard & cross-frame workbench focus protection', () => {
     expect(r2.previewDelta).toBe(1);
     expect(pasteAttempts).toBe(3);
     expect(host.hasWorkbenchFocus()).toBe(true);
+
+    unregisterHostFocusGuard(document, guard);
+    guard.dispose();
+    host.dispose();
+  });
+
+  it('focuses workbench prompt input on initial ready handshake, guards full-mode init against host focusin, and refocuses on reopen', () => {
+    const { host, iframe, guard, postedMessages, frameFocusSpy } = mountHostWithFakeWorkbench();
+    host.setMode('full');
+    postedMessages.length = 0;
+    frameFocusSpy.mockClear();
+
+    const hostInput = document.createElement('textarea');
+    document.body.appendChild(hostInput);
+    hostInput.focus();
+    expect(document.activeElement).toBe(hostInput);
+
+    // Embedded workbench finishes initialization and posts workbench-ready
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: {
+          channel: GCB_HOST_FOCUS_CHANNEL,
+          type: GCB_WORKBENCH_READY_MESSAGE_TYPE,
+          shouldFocus: true,
+        },
+        source: iframe.contentWindow as unknown as Window,
+      }),
+    );
+
+    expect(host.hasWorkbenchFocus()).toBe(true);
+    expect(frameFocusSpy).toHaveBeenCalled();
+    expect(
+      postedMessages.some((m) => {
+        const d = m.data as { channel?: string; type?: string; reason?: string };
+        return (
+          d.channel === GCB_HOST_FOCUS_CHANNEL &&
+          d.type === GCB_RESTORE_FOCUS_MESSAGE_TYPE &&
+          d.reason === 'workbench-init'
+        );
+      }),
+    ).toBe(true);
+
+    // Host page Angular/SPA asynchronously tries to steal focus shortly after init in full mode
+    postedMessages.length = 0;
+    hostInput.focus();
+    expect(host.hasWorkbenchFocus()).toBe(true);
+    expect(
+      postedMessages.some((m) => {
+        const d = m.data as { type?: string; reason?: string };
+        return d.type === GCB_RESTORE_FOCUS_MESSAGE_TYPE && d.reason === 'workbench-init-guard';
+      }),
+    ).toBe(true);
+
+    // Re-opening after hiding also restores focus immediately since iframe is already ready
+    host.setMode('hidden');
+    hostInput.focus();
+    postedMessages.length = 0;
+    host.setMode('full');
+    expect(host.hasWorkbenchFocus()).toBe(true);
+    expect(
+      postedMessages.some((m) => {
+        const d = m.data as { type?: string; reason?: string };
+        return d.type === GCB_RESTORE_FOCUS_MESSAGE_TYPE && d.reason === 'workbench-open';
+      }),
+    ).toBe(true);
+
+    unregisterHostFocusGuard(document, guard);
+    guard.dispose();
+    host.dispose();
+  });
+
+  it('does not steal focus on split-mode ready if user already interacted with host page', () => {
+    const { host, iframe, guard, postedMessages } = mountHostWithFakeWorkbench();
+    postedMessages.length = 0;
+
+    const hostInput = document.createElement('textarea');
+    document.body.appendChild(hostInput);
+    hostInput.focus();
+
+    const trustedClick = new Event('pointerdown', { bubbles: true }) as Event & {
+      __testTrusted?: boolean;
+    };
+    trustedClick.__testTrusted = true;
+    hostInput.dispatchEvent(trustedClick);
+
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: {
+          channel: GCB_HOST_FOCUS_CHANNEL,
+          type: GCB_WORKBENCH_READY_MESSAGE_TYPE,
+          shouldFocus: true,
+        },
+        source: iframe.contentWindow as unknown as Window,
+      }),
+    );
+
+    expect(document.activeElement).toBe(hostInput);
+    expect(postedMessages).toHaveLength(0);
 
     unregisterHostFocusGuard(document, guard);
     guard.dispose();

@@ -139,7 +139,9 @@ export function renderLeftSidebarPane(
         hostConnected: Boolean(state?.hostConnected),
         hostError: state?.hostError ?? null,
         hostVersion: state?.hostInfo?.hostVersion ?? null,
+        showSidebarAccountEmail: state?.preferences.showSidebarAccountEmail === true,
         accountKey: state?.account?.accountKey ?? null,
+        accountEmail: state?.account?.email ?? null,
         accountLabel: state?.account?.label ?? null,
       },
       (key, val) => (key === 'updatedAtMs' || key === 'latestUpdatedAtMs' ? undefined : val),
@@ -868,7 +870,8 @@ export function renderLeftSidebarPane(
     hostVersionEl.title = `本地助手 v${hostVersion} 与扩展 v${manifestVersion} 版本不一致，请在完整设置中核对安装路径，空闲时点击「重连 Host」`;
   }
   hostLine.append(hostStatus, hostVersionEl);
-  if (state?.account?.accountKey) {
+  const showSidebarAccountEmail = state?.preferences.showSidebarAccountEmail === true;
+  if (showSidebarAccountEmail && state?.account?.accountKey) {
     const acctLine = el('div', 'wb-account-db-line');
     acctLine.dataset.testid = 'wb-account-db-badge';
     acctLine.title = `当前账号独立历史库：accounts/${state.account.accountKey}/（自动持久备份到本地 Host）`;

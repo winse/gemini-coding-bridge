@@ -215,6 +215,7 @@ export interface WorkbenchController {
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
     showInPageMinimizeButton?: boolean;
+    showSidebarAccountEmail?: boolean;
     compactNativePageHistory?: boolean;
     autoSend?: boolean;
     maxConcurrentWorkers?: number;
@@ -3564,6 +3565,7 @@ export function mountWorkbenchApp(
         followUpBehavior,
         workbenchModeScope: state?.preferences.workbenchModeScope,
         showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton === true,
+        showSidebarAccountEmail: state?.preferences.showSidebarAccountEmail === true,
         compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
         currentApprovalPolicy,
         bootstrapIncludeLessonDisciplineRule:
@@ -3603,6 +3605,7 @@ export function mountWorkbenchApp(
               followUpBehavior,
               workbenchModeScope: state?.preferences.workbenchModeScope,
               showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton === true,
+              showSidebarAccountEmail: state?.preferences.showSidebarAccountEmail === true,
               compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
               currentApprovalPolicy,
               bootstrapIncludeLessonDisciplineRule:
@@ -3805,6 +3808,7 @@ export function mountWorkbenchApp(
             currentApprovalPolicy,
             workbenchModeScope: state?.preferences.workbenchModeScope,
             showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton === true,
+            showSidebarAccountEmail: state?.preferences.showSidebarAccountEmail === true,
             compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
             currentPlatformShort,
             activeSessionPlatform: cp?.platform ?? currentPlatform,

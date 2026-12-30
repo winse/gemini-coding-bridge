@@ -112,6 +112,8 @@ export interface BridgePreferences {
   workbenchModeScope?: WorkbenchModeScope;
   /** Show the in-page workbench minimize button (default `false`). The Alt+Shift+F shortcut remains available when hidden. */
   showInPageMinimizeButton?: boolean;
+  /** Show the current account email/badge at the bottom of the workbench left sidebar (default `false` for privacy). */
+  showSidebarAccountEmail?: boolean;
   /**
    * Default is `true` (automatically continue turns by sending tool results back to the web model).
    */
@@ -199,6 +201,7 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   followUpBehavior: 'queue',
   workbenchModeScope: 'per_conversation',
   showInPageMinimizeButton: false,
+  showSidebarAccountEmail: false,
   autoSend: true,
   selectedWorkspaceId: null,
   agentAllowedCommands: [],
@@ -264,6 +267,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     merged.followUpBehavior = normalizeFollowUpBehavior(merged.followUpBehavior);
     merged.workbenchModeScope = normalizeWorkbenchModeScope(merged.workbenchModeScope);
     merged.showInPageMinimizeButton = merged.showInPageMinimizeButton === true;
+    merged.showSidebarAccountEmail = merged.showSidebarAccountEmail === true;
     merged.maxConcurrentWorkers = clampConcurrency(merged.maxConcurrentWorkers);
     merged.preferredPlatform = normalizePlatform(merged.preferredPlatform);
     merged.aiTimeoutMs = clampPreferenceAiTimeoutMs(merged.aiTimeoutMs);
@@ -327,6 +331,7 @@ async function savePreferencesInternal(
   next.followUpBehavior = normalizeFollowUpBehavior(next.followUpBehavior);
   next.workbenchModeScope = normalizeWorkbenchModeScope(next.workbenchModeScope);
   next.showInPageMinimizeButton = next.showInPageMinimizeButton === true;
+  next.showSidebarAccountEmail = next.showSidebarAccountEmail === true;
   next.maxConcurrentWorkers = clampConcurrency(next.maxConcurrentWorkers);
   next.preferredPlatform = normalizePlatform(next.preferredPlatform);
   next.aiTimeoutMs = clampPreferenceAiTimeoutMs(next.aiTimeoutMs);

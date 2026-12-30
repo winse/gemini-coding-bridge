@@ -3,6 +3,7 @@ import { isEventInsideLockedHostComposer } from './composer-send-lock';
 export const GCB_HOST_FOCUS_CHANNEL = 'gcb:host-focus';
 export const GCB_RESTORE_FOCUS_MESSAGE_TYPE = 'gcb:restore-focus';
 export const GCB_HOST_SEND_STATE_MESSAGE_TYPE = 'gcb:host-send-state';
+export const GCB_WORKBENCH_READY_MESSAGE_TYPE = 'gcb:workbench-ready';
 
 const DEFAULT_COOLDOWN_MS = 1200;
 const DEFAULT_MAX_BOUNCE_COUNT = 6;

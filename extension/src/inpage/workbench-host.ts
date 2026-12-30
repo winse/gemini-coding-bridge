@@ -21,6 +21,8 @@ import {
   GCB_HOST_FOCUS_CHANNEL,
   GCB_HOST_SEND_STATE_MESSAGE_TYPE,
   GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+  GCB_WORKBENCH_READY_MESSAGE_TYPE,
+  getHostFocusGuard,
 } from './focus-guard';
 
 export const INPAGE_WORKBENCH_HOST_ID = 'gcb-inpage-workbench-host';
@@ -69,6 +71,8 @@ export interface InPageWorkbenchHostOptions {
   onModeChange?: (mode: InPageWorkbenchMode) => void;
   /** Optional callback invoked if the host detects that the extension context was invalidated. */
   onContextInvalidated?: () => void;
+  /** Override trusted-event detection (defaults to `event.isTrusted`; useful in unit tests). */
+  isTrustedEvent?: (event: Event) => boolean;
 }
 
 export interface InPageWorkbenchHostHandle {
@@ -386,7 +390,16 @@ export function mountInPageWorkbenchHost(
   let contextInvalidated = false;
   let disposed = false;
   let iframeEl: HTMLIFrameElement | null = null;
+  let iframeReady = false;
+  let userInteractedWithHostSinceOpen = false;
+  let preReadyListenersAttached = false;
+  let openFocusTimer: ReturnType<typeof setTimeout> | null = null;
+  let initGuardTimer: ReturnType<typeof setTimeout> | null = null;
+  let initGuardActive = false;
+  let initGuardBounceCount = 0;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  const INIT_FOCUS_GUARD_MS = 3000;
+  const INIT_FOCUS_MAX_BOUNCE = 6;
 
   const isHostInteractive = (): boolean => !launcherSuppressed && pageSupported;
 
@@ -867,6 +880,7 @@ export function mountInPageWorkbenchHost(
     frame.tabIndex = 0;
     frame.setAttribute('allow', 'clipboard-read; clipboard-write; microphone');
     frame.src = srcUrl;
+    iframeReady = false;
     frame.addEventListener('load', () => {
       if (!disposed && !contextInvalidated && hostSendingDepth > 0) {
         postHostSendState(true);
@@ -983,10 +997,141 @@ export function mountInPageWorkbenchHost(
     return true;
   }
 
+  function clearOpenFocusTimer(): void {
+    if (openFocusTimer !== null) {
+      clearTimeout(openFocusTimer);
+      openFocusTimer = null;
+    }
+  }
+
+  const isTrustedEvent = options.isTrustedEvent ?? ((event: Event) => event.isTrusted);
+
+  function onHostUserIntentDuringOpen(event: Event): void {
+    if (!isTrustedEvent(event)) return;
+    if (event.type === 'keydown') {
+      const key = (event as KeyboardEvent).key;
+      if (key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta') return;
+    }
+    if (isInsideHost(event.target)) return;
+    userInteractedWithHostSinceOpen = true;
+    stopInitFocusGuard();
+    detachPreReadyHostListeners();
+  }
+
+  function attachPreReadyHostListeners(): void {
+    if (preReadyListenersAttached || disposed) return;
+    preReadyListenersAttached = true;
+    doc.addEventListener('pointerdown', onHostUserIntentDuringOpen, true);
+    doc.addEventListener('mousedown', onHostUserIntentDuringOpen, true);
+    doc.addEventListener('keydown', onHostUserIntentDuringOpen, true);
+  }
+
+  function detachPreReadyHostListeners(): void {
+    if (!preReadyListenersAttached) return;
+    preReadyListenersAttached = false;
+    doc.removeEventListener('pointerdown', onHostUserIntentDuringOpen, true);
+    doc.removeEventListener('mousedown', onHostUserIntentDuringOpen, true);
+    doc.removeEventListener('keydown', onHostUserIntentDuringOpen, true);
+  }
+
+  function onInitGuardFocusIn(event: FocusEvent): void {
+    if (disposed || contextInvalidated || !initGuardActive || mode !== 'full') return;
+    if (isInsideHost(event.target)) return;
+    // Defer to HostFocusGuard while it is actively orchestrating temporary host DOM focus
+    // (e.g. initial model-picker sync); HostFocusGuard will restore workbench focus on exit.
+    if (getHostFocusGuard(doc)?.isProtecting()) return;
+    if (initGuardBounceCount >= INIT_FOCUS_MAX_BOUNCE) {
+      stopInitFocusGuard();
+      return;
+    }
+    initGuardBounceCount += 1;
+    restoreWorkbenchFocus('workbench-init-guard');
+  }
+
+  function stopInitFocusGuard(): void {
+    if (initGuardTimer !== null) {
+      clearTimeout(initGuardTimer);
+      initGuardTimer = null;
+    }
+    if (!initGuardActive) return;
+    initGuardActive = false;
+    doc.removeEventListener('focusin', onInitGuardFocusIn, true);
+    doc.removeEventListener('pointerdown', onHostUserIntentDuringOpen, true);
+    doc.removeEventListener('mousedown', onHostUserIntentDuringOpen, true);
+    doc.removeEventListener('keydown', onHostUserIntentDuringOpen, true);
+  }
+
+  function startInitFocusGuard(): void {
+    stopInitFocusGuard();
+    if (disposed || contextInvalidated || mode !== 'full') return;
+    initGuardActive = true;
+    initGuardBounceCount = 0;
+    doc.addEventListener('focusin', onInitGuardFocusIn, true);
+    doc.addEventListener('pointerdown', onHostUserIntentDuringOpen, true);
+    doc.addEventListener('mousedown', onHostUserIntentDuringOpen, true);
+    doc.addEventListener('keydown', onHostUserIntentDuringOpen, true);
+    initGuardTimer = setTimeout(() => {
+      initGuardTimer = null;
+      stopInitFocusGuard();
+    }, INIT_FOCUS_GUARD_MS);
+  }
+
+  function scheduleFocusOnOpen(reason: string): void {
+    clearOpenFocusTimer();
+    if (disposed || contextInvalidated || mode === 'hidden' || !iframeEl || !iframeEl.isConnected) {
+      return;
+    }
+    if (mode === 'split' && userInteractedWithHostSinceOpen) {
+      return;
+    }
+    restoreWorkbenchFocus(reason);
+    if (mode === 'full') {
+      startInitFocusGuard();
+    }
+    openFocusTimer = setTimeout(() => {
+      openFocusTimer = null;
+      if (
+        disposed ||
+        contextInvalidated ||
+        mode === 'hidden' ||
+        (mode === 'split' && userInteractedWithHostSinceOpen)
+      ) {
+        return;
+      }
+      if (!hasWorkbenchFocus()) {
+        restoreWorkbenchFocus(`${reason}:verify`);
+      }
+    }, 40);
+  }
+
+  const onWindowMessage = (event: MessageEvent) => {
+    if (disposed || contextInvalidated || !iframeEl || event.source !== iframeEl.contentWindow) {
+      return;
+    }
+    const data = event.data;
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      (data as { channel?: unknown }).channel !== GCB_HOST_FOCUS_CHANNEL
+    ) {
+      return;
+    }
+    if ((data as { type?: unknown }).type === GCB_WORKBENCH_READY_MESSAGE_TYPE) {
+      iframeReady = true;
+      detachPreReadyHostListeners();
+      const shouldFocus = (data as { shouldFocus?: unknown }).shouldFocus !== false;
+      if (shouldFocus && mode !== 'hidden') {
+        scheduleFocusOnOpen('workbench-init');
+      }
+    }
+  };
+  win.addEventListener('message', onWindowMessage);
+
   function applyMode(
     next: InPageWorkbenchMode,
     opts: { persist?: boolean } = {},
   ): InPageWorkbenchMode {
+    const prevMode = mode;
     const shouldPersist = opts.persist !== false;
     if (next !== 'hidden') {
       if (!pageSupported) {
@@ -1001,6 +1146,10 @@ export function mountInPageWorkbenchHost(
     overlay.dataset.mode = mode;
 
     if (mode === 'hidden') {
+      clearOpenFocusTimer();
+      stopInitFocusGuard();
+      detachPreReadyHostListeners();
+      userInteractedWithHostSinceOpen = false;
       overlay.style.width = '';
       restoreHostPageSplitShift();
       launcherBtn.hidden = !isHostInteractive();
@@ -1013,6 +1162,17 @@ export function mountInPageWorkbenchHost(
       overlay.style.width = '100vw';
       restoreHostPageSplitShift();
       launcherBtn.hidden = true;
+    }
+
+    if (prevMode === 'hidden' && mode !== 'hidden') {
+      userInteractedWithHostSinceOpen = false;
+      if (iframeReady) {
+        scheduleFocusOnOpen('workbench-open');
+      } else {
+        attachPreReadyHostListeners();
+      }
+    } else if (mode === 'split') {
+      stopInitFocusGuard();
     }
 
     if (shouldPersist) {
@@ -1688,6 +1848,11 @@ export function mountInPageWorkbenchHost(
       if (disposed) return;
       contextInvalidated = true;
       detachStorageListener();
+      clearOpenFocusTimer();
+      stopInitFocusGuard();
+      detachPreReadyHostListeners();
+      iframeReady = false;
+      win.removeEventListener('message', onWindowMessage);
       if (!hostEl.isConnected) {
         disposed = true;
         if (toastTimer) {
@@ -1710,9 +1875,14 @@ export function mountInPageWorkbenchHost(
     },
     dispose() {
       disposed = true;
+      clearOpenFocusTimer();
+      stopInitFocusGuard();
+      detachPreReadyHostListeners();
+      iframeReady = false;
       detachStorageListener();
       restoreHostPageSplitShift();
       if (toastTimer) clearTimeout(toastTimer);
+      win.removeEventListener('message', onWindowMessage);
       win.removeEventListener('resize', onWindowResize);
       win.removeEventListener('keydown', onKeyDown);
       hostEl.remove();

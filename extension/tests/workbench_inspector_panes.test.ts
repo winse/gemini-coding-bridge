@@ -506,6 +506,14 @@ describe('Extracted Right-Hand Inspector View Modules', () => {
     minimizeButton.dispatchEvent(new Event('change'));
     expect(updatePreferences).toHaveBeenCalledWith({ showInPageMinimizeButton: false });
 
+    const sidebarEmailToggle = progressPane.querySelector<HTMLInputElement>(
+      '[data-testid="wb-toggle-sidebar-account-email"]',
+    )!;
+    expect(sidebarEmailToggle.checked).toBe(false);
+    sidebarEmailToggle.checked = true;
+    sidebarEmailToggle.dispatchEvent(new Event('change'));
+    expect(updatePreferences).toHaveBeenCalledWith({ showSidebarAccountEmail: true });
+
     progressPane.querySelector<HTMLButtonElement>('[data-testid="wb-pref-followup-steer"]')!.click();
     expect(updatePreferences).toHaveBeenCalledWith({ followUpBehavior: 'steer' });
 

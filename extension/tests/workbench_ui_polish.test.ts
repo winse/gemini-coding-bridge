@@ -2859,6 +2859,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
     expect(DEFAULT_PREFERENCES.approvalPolicy).toBe('smart');
     expect(DEFAULT_PREFERENCES.autoSend).toBe(true);
     expect(DEFAULT_PREFERENCES.showInPageMinimizeButton).toBe(false);
+    expect(DEFAULT_PREFERENCES.showSidebarAccountEmail).toBe(false);
 
     const prevChrome = (globalThis as { chrome?: unknown }).chrome;
     (globalThis as { chrome?: unknown }).chrome = {
@@ -2873,6 +2874,7 @@ describe('Workbench UI Polish Upgrades (6 Requirements)', () => {
       const loaded = await loadPreferences();
       expect(loaded.mode).toBe('agent');
       expect(loaded.showInPageMinimizeButton).toBe(false);
+      expect(loaded.showSidebarAccountEmail).toBe(false);
       expect(loaded.approvalPolicy).toBe('smart');
       expect(loaded.autoSend).toBe(true);
     } finally {

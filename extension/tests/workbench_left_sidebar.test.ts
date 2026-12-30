@@ -303,6 +303,71 @@ describe('Extracted Left Sidebar Project & Session Tree Module', () => {
       expect(root.querySelector('[data-testid="wb-host-status"]')?.textContent).toContain(
         'Rust Host 已连接',
       );
+      // Account email badge is hidden by default for privacy unless explicitly enabled.
+      expect(root.querySelector('[data-testid="wb-account-db-badge"]')).toBeNull();
+
+      ui.updateState({
+        hostConnected: true,
+        hostError: null,
+        hostInfo: null,
+        account: {
+          accountKey: 'acct_demo',
+          label: 'winse@example.com',
+          email: 'winse@example.com',
+          source: 'dom',
+        },
+        workspaces: [
+          {
+            workspaceId: 'ws-1',
+            name: 'gemini-coding-bridge',
+            displayHint: 'E:\\winsegit\\gemini-coding-bridge',
+            allowSendToGemini: true,
+            lastUsedAtMs: Date.now(),
+          },
+        ],
+        preferences: {
+          mode: 'agent',
+          autoSend: true,
+          showSidebarAccountEmail: true,
+          selectedWorkspaceId: 'ws-1',
+          agentAllowedCommands: [],
+        },
+        activeTabGemini: {
+          tabId: 1,
+          conversationKey: 'conv:active',
+          documentId: 'doc-1',
+          generating: false,
+          hasDraft: false,
+          platform: 'gemini',
+        },
+        recentSessions: [
+          {
+            sessionId: 's-1',
+            projectName: 'gemini-coding-bridge',
+            workspaceId: 'ws-1',
+            conversationKey: 'conv:active',
+            platform: 'gemini',
+            state: 'IDLE',
+            round: 2,
+            title: '当前激活会话',
+            summary: '',
+            updatedAtMs: Date.now(),
+          },
+          {
+            sessionId: 's-2',
+            projectName: 'gemini-coding-bridge',
+            workspaceId: 'ws-1',
+            conversationKey: 'conv:recent',
+            platform: 'gemini',
+            state: 'COMPLETED',
+            round: 4,
+            title: '历史重构会话',
+            summary: '',
+            updatedAtMs: Date.now() - 10_000,
+          },
+        ],
+        checkpoint: null,
+      });
       expect(root.querySelector('[data-testid="wb-account-db-badge"]')?.textContent).toContain(
         'winse@example.com',
       );

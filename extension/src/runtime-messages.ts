@@ -457,6 +457,7 @@ export type SidePanelActionPayload =
         followUpBehavior?: FollowUpBehavior;
         workbenchModeScope?: WorkbenchModeScope;
         showInPageMinimizeButton?: boolean;
+        showSidebarAccountEmail?: boolean;
         autoSend?: boolean;
         agentAllowedCommands?: string[];
         selectedWorkspaceId?: string | null;

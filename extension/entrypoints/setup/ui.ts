@@ -24,6 +24,7 @@ export interface SetupPreferencesPatch {
   approvalPolicy?: ApprovalPolicy;
   workbenchModeScope?: WorkbenchModeScope;
   showInPageMinimizeButton?: boolean;
+  showSidebarAccountEmail?: boolean;
   autoSend?: boolean;
   agentAllowedCommands?: string[];
   selectedWorkspaceId?: string | null;
@@ -102,6 +103,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     approvalPolicy: 'smart' as ApprovalPolicy,
     workbenchModeScope: 'per_conversation' as WorkbenchModeScope,
     showInPageMinimizeButton: false,
+    showSidebarAccountEmail: false,
     autoSend: true,
     agentAllowedCommandsText: '',
     compactNativePageHistory: true,
@@ -135,6 +137,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       approvalPolicy: form.approvalPolicy,
       workbenchModeScope: form.workbenchModeScope,
       showInPageMinimizeButton: form.showInPageMinimizeButton,
+      showSidebarAccountEmail: form.showSidebarAccountEmail,
       autoSend: form.autoSend,
       agentAllowedCommands: parseAllowedCommandSignatures(form.agentAllowedCommandsText),
       compactNativePageHistory: form.compactNativePageHistory,
@@ -966,6 +969,27 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     );
     prefCard.appendChild(minimizeButtonRow);
 
+    const sidebarEmailRow = el('label', 'check-row');
+    const sidebarEmailBox = document.createElement('input');
+    sidebarEmailBox.type = 'checkbox';
+    sidebarEmailBox.checked = form.showSidebarAccountEmail;
+    sidebarEmailBox.dataset.testid = 'check-sidebar-account-email';
+    sidebarEmailBox.addEventListener('change', () => {
+      form.showSidebarAccountEmail = sidebarEmailBox.checked;
+      autoSavePreferences(
+        form.showSidebarAccountEmail
+          ? '已自动保存：显示工作台左侧栏底部用户邮箱'
+          : '已自动保存：隐藏工作台左侧栏底部用户邮箱（保护隐私）',
+        { showSidebarAccountEmail: form.showSidebarAccountEmail },
+        ['showSidebarAccountEmail'],
+      );
+    });
+    sidebarEmailRow.append(
+      sidebarEmailBox,
+      el('span', undefined, '显示工作台左侧栏底部用户邮箱（默认隐藏，避免截屏或录屏泄露账号隐私）'),
+    );
+    prefCard.appendChild(sidebarEmailRow);
+
     if (form.mode === 'agent') {
       const cmdGroup = el('div', 'field-group');
       cmdGroup.append(
@@ -1627,6 +1651,9 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     }
     if (p.showInPageMinimizeButton !== undefined || isInitial) {
       setField('showInPageMinimizeButton', p.showInPageMinimizeButton === true);
+    }
+    if (p.showSidebarAccountEmail !== undefined || isInitial) {
+      setField('showSidebarAccountEmail', p.showSidebarAccountEmail === true);
     }
     if (typeof p.autoSend === 'boolean') {
       setField('autoSend', p.autoSend);

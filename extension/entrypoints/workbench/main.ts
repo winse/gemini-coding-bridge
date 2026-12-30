@@ -58,6 +58,7 @@ import {
   GCB_HOST_FOCUS_CHANNEL,
   GCB_HOST_SEND_STATE_MESSAGE_TYPE,
   GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+  GCB_WORKBENCH_READY_MESSAGE_TYPE,
 } from '../../src/inpage/focus-guard';
 import { mountWorkbenchApp, WorkbenchController } from './ui';
 
@@ -923,6 +924,7 @@ function bootstrapWorkbench(): void {
       conversationKey: nextConvKey,
       activeRun: isLatestTaskActiveRun(),
     });
+    triggerInitialComposerFocusOnce();
   };
 
   const sessionSync = createBidirectionalNewChatSync({
@@ -1010,7 +1012,10 @@ function bootstrapWorkbench(): void {
     true,
   );
 
-  const focusWorkbenchEditableTarget = (preferred?: HTMLElement | null): void => {
+  const focusWorkbenchEditableTarget = (
+    preferred?: HTMLElement | null,
+    opts?: { force?: boolean },
+  ): void => {
     const active = document.activeElement;
     if (isFocusableEditable(active)) {
       if (!document.hasFocus()) {
@@ -1018,6 +1023,15 @@ function bootstrapWorkbench(): void {
           window.focus();
         } catch {
           // Ignore window focus errors
+        }
+        try {
+          active.focus({ preventScroll: true });
+        } catch {
+          try {
+            active.focus();
+          } catch {
+            // Ignore focus restore errors
+          }
         }
       }
       return;
@@ -1028,7 +1042,7 @@ function bootstrapWorkbench(): void {
       active !== document.documentElement &&
       active !== preferred &&
       active.dataset.testid !== 'wb-composer-submit';
-    if (userMovedToInteractiveControl && document.hasFocus()) return;
+    if (!opts?.force && userMovedToInteractiveControl && document.hasFocus()) return;
 
     const candidate =
       (preferred && isFocusableEditable(preferred) ? preferred : null) ??
@@ -1053,6 +1067,57 @@ function bootstrapWorkbench(): void {
     }
   };
 
+  let hasSignaledInitialReady = false;
+  let userInteractedBeforeInitFocus = false;
+  const markUserInteractedBeforeInit = (event: Event): void => {
+    if (event.isTrusted) {
+      userInteractedBeforeInitFocus = true;
+    }
+  };
+  root.addEventListener('pointerdown', markUserInteractedBeforeInit, true);
+  root.addEventListener('keydown', markUserInteractedBeforeInit, true);
+
+  const triggerInitialComposerFocusOnce = (): void => {
+    if (hasSignaledInitialReady) return;
+    hasSignaledInitialReady = true;
+    root.removeEventListener('pointerdown', markUserInteractedBeforeInit, true);
+    root.removeEventListener('keydown', markUserInteractedBeforeInit, true);
+
+    const runInitialFocus = (): void => {
+      const shouldFocus = !userInteractedBeforeInitFocus;
+      if (shouldFocus) {
+        if (baseWorkbenchApp.isComposerSendingLocked()) {
+          baseWorkbenchApp.deferFocusRestoreUntilUnlocked();
+        } else {
+          const composerInput = root.querySelector<HTMLTextAreaElement>(
+            '[data-testid="wb-composer-input"]',
+          );
+          focusWorkbenchEditableTarget(composerInput, { force: true });
+        }
+      }
+      if (embedded) {
+        try {
+          window.parent?.postMessage(
+            {
+              channel: GCB_HOST_FOCUS_CHANNEL,
+              type: GCB_WORKBENCH_READY_MESSAGE_TYPE,
+              shouldFocus,
+            },
+            '*',
+          );
+        } catch {
+          // Ignore postMessage errors when frame is detached
+        }
+      }
+    };
+
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => runInitialFocus());
+    } else {
+      setTimeout(runInitialFocus, 0);
+    }
+  };
+
   if (embedded) {
     window.addEventListener('message', (event: MessageEvent) => {
       if (event.source !== window.parent) return;
@@ -1074,7 +1139,16 @@ function bootstrapWorkbench(): void {
           baseWorkbenchApp.deferFocusRestoreUntilUnlocked();
           return;
         }
-        focusWorkbenchEditableTarget();
+        const reason =
+          typeof (data as { reason?: unknown }).reason === 'string'
+            ? (data as { reason: string }).reason
+            : '';
+        const isInitialOrOpenFocus =
+          reason.startsWith('workbench-init') || reason.startsWith('workbench-open');
+        const preferredComposer = isInitialOrOpenFocus
+          ? root.querySelector<HTMLTextAreaElement>('[data-testid="wb-composer-input"]')
+          : undefined;
+        focusWorkbenchEditableTarget(preferredComposer, { force: isInitialOrOpenFocus });
       }
     });
   }

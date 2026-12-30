@@ -22,6 +22,7 @@ export interface ProgressSettingsInspectorPaneContext {
   currentApprovalPolicy: ApprovalPolicy;
   workbenchModeScope: WorkbenchModeScope | undefined;
   showInPageMinimizeButton?: boolean;
+  showSidebarAccountEmail?: boolean;
   compactNativePageHistory: boolean;
   currentPlatformShort: string;
   activeSessionPlatform: WebModelPlatform | undefined;
@@ -34,6 +35,7 @@ export interface ProgressSettingsInspectorPaneContext {
     followUpBehavior?: FollowUpBehavior;
     workbenchModeScope?: WorkbenchModeScope;
     showInPageMinimizeButton?: boolean;
+    showSidebarAccountEmail?: boolean;
     compactNativePageHistory?: boolean;
     bootstrapIncludeLessonDisciplineRule?: boolean;
     bootstrapIncludeGlobalLessons?: boolean;
@@ -204,6 +206,32 @@ export function renderProgressSettingsInspectorPane(
   });
   minimizeButtonRow.append(minimizeButtonInfo, minimizeButtonChk);
   composerPrefCard.appendChild(minimizeButtonRow);
+
+  const sidebarEmailRow = el('label', 'wb-pref-row');
+  sidebarEmailRow.style.cursor = 'pointer';
+  const sidebarEmailInfo = el('div', 'wb-pref-info');
+  sidebarEmailInfo.append(
+    el('div', 'wb-pref-title', '显示左侧栏底部用户邮箱'),
+    el('div', 'wb-muted', '默认隐藏以保护截屏或录屏时的账号隐私，开启后在左侧列表底部展示当前账号邮箱。'),
+  );
+  const sidebarEmailChk = document.createElement('input');
+  sidebarEmailChk.type = 'checkbox';
+  sidebarEmailChk.checked = ctx.showSidebarAccountEmail === true;
+  sidebarEmailChk.dataset.testid = 'wb-toggle-sidebar-account-email';
+  sidebarEmailChk.addEventListener('change', () => {
+    void ctx
+      .updatePreferences({ showSidebarAccountEmail: sidebarEmailChk.checked })
+      .then(() =>
+        ctx.showToast(
+          sidebarEmailChk.checked
+            ? '已开启：在左侧栏底部显示当前账号邮箱。'
+            : '已隐藏左侧栏底部用户邮箱以保护隐私。',
+        ),
+      )
+      .catch((err) => ctx.showToast(err instanceof Error ? err.message : String(err)));
+  });
+  sidebarEmailRow.append(sidebarEmailInfo, sidebarEmailChk);
+  composerPrefCard.appendChild(sidebarEmailRow);
 
   const compactNativePageHistory = ctx.compactNativePageHistory;
   const nativeDisplayRow = el('div', 'wb-pref-row');
