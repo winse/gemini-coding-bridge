@@ -21,6 +21,8 @@ export function isSnapshotRequiringOwnershipCheck(
 export interface InPageConversationOwnershipOptions {
   workbench: InPageWorkbenchHostHandle;
   readSnapshot: () => ConversationSnapshot;
+  /** Optional cheap URL-only conversation key reader so periodic polling avoids full DOM snapshots. */
+  readConversationKeyFromUrl?: () => string;
   readAccount?: () => AccountIdentity;
   checkOwnership: (
     req: ConversationOwnershipCheckMessage,
@@ -158,6 +160,13 @@ export function createInPageConversationOwnershipController(
 
   const checkRouteIfChanged = (): void => {
     if (disposed || !options.isContextValid()) return;
+    // Fast O(1) URL check: avoid a full DOM `readSnapshot()` every 1.2s when staying on an existing thread.
+    if (options.readConversationKeyFromUrl) {
+      const urlKey = options.readConversationKeyFromUrl();
+      if (urlKey === lastSeenConvKey && urlKey !== 'conv:new') {
+        return;
+      }
+    }
     const snap = options.readSnapshot();
     if (snap.conversationKey !== lastSeenConvKey) {
       handleConversationTransition(snap);

@@ -178,6 +178,8 @@ export function bootstrapPlatformContentScript(
   const ownershipController = createInPageConversationOwnershipController({
     workbench: inPageWorkbench,
     readSnapshot: () => adapter.snapshotSync(),
+    readConversationKeyFromUrl: () =>
+      descriptor.deriveConversationKey(win.location.pathname, win.location.search),
     readAccount: () => readAccountIdentity(doc, win.location.href),
     checkOwnership: (req) => contextGuard.sendMessage<ConversationOwnershipCheckResponse>(req),
     isContextValid: () => contextGuard.isValid(),
@@ -445,10 +447,43 @@ export function bootstrapPlatformContentScript(
     clearTimeout(modelPickerInitTimer);
   });
 
+  let lastSentAdapterSnapshotSig = '';
+  const buildAdapterSnapshotSig = (snap: ReturnType<typeof adapter.snapshotSync>): string =>
+    [
+      snap.route,
+      snap.conversationKey,
+      snap.assistantTurnCount,
+      snap.userTurnCount,
+      snap.assistantMessageKey ?? '',
+      snap.userMessageKey ?? '',
+      snap.generating ? '1' : '0',
+      snap.cloudToolBusy ? '1' : '0',
+      snap.nativeConfirmationPending ?? '',
+      snap.draft,
+      snap.composerReady === false ? '0' : '1',
+      snap.error ?? '',
+      snap.platformBlocked ? '1' : '0',
+      snap.platformBlockKind ?? '',
+      snap.hasResponseActions ? '1' : '0',
+      snap.streamingGcbBlock ? '1' : '0',
+      snap.thinkingStatus ?? '',
+      snap.thinkingTextLength ?? 0,
+      snap.text.length,
+      snap.displayProse?.length ?? 0,
+      snap.gcbCodeBlocks.length,
+      snap.lastUserText?.length ?? 0,
+    ].join('\u001f');
+
   const stopObserving = adapter.observe((event) => {
     if (!contextGuard.isValid()) return;
+    const wasGenerating = isPageGenerating;
     isPageGenerating = Boolean(event.snapshot.generating);
-    if (!isPageGenerating) {
+    // Avoid redundant synchronous full-history scans on every idle snapshot; `domCompactor`'s own
+    // MutationObserver handles DOM additions, and here we only force a post-generation / route pass.
+    if (
+      !isPageGenerating &&
+      (wasGenerating || event.type === 'turn_completed' || event.type === 'route_changed')
+    ) {
       domCompactor.scan();
     }
     if (event.type === 'platform_blocked' || event.type === 'native_confirmation_pending') {
@@ -457,6 +492,16 @@ export function bootstrapPlatformContentScript(
       inPageWorkbench.setStatusDot('busy');
     } else {
       inPageWorkbench.setStatusDot('idle');
+    }
+    if (event.type === 'snapshot') {
+      const sig = buildAdapterSnapshotSig(event.snapshot);
+      if (sig === lastSentAdapterSnapshotSig) {
+        ownershipController.handleAdapterEvent(event);
+        return;
+      }
+      lastSentAdapterSnapshotSig = sig;
+    } else {
+      lastSentAdapterSnapshotSig = buildAdapterSnapshotSig(event.snapshot);
     }
     const msg: ContentToBackgroundMessage = {
       channel: 'gcb:adapter-event',
@@ -536,8 +581,16 @@ export function bootstrapPlatformContentScript(
           );
           sendResponse({ ok: true, ...result });
         } else if (msg.cmd === 'readTranscript') {
-          const snap = await adapter.snapshot();
-          const transcript = driver.readTranscript(doc, win.location.href, snap.documentId);
+          const maxTurns =
+            typeof msg.maxTurns === 'number' && Number.isFinite(msg.maxTurns) && msg.maxTurns > 0
+              ? Math.floor(msg.maxTurns)
+              : undefined;
+          const transcript = driver.readTranscript(
+            doc,
+            win.location.href,
+            initialSnapshot.documentId,
+            maxTurns,
+          );
           sendResponse({ ok: true, transcript });
         } else if (msg.cmd === 'send' && typeof msg.text === 'string' && msg.expected) {
           const sendText = msg.text;

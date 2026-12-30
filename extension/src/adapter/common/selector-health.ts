@@ -64,6 +64,8 @@ export interface AnchorProbeSpec {
   readonly required: boolean;
   /** When true, only count visible elements outside GCB UI (default: true). */
   readonly visibleOnly?: boolean;
+  /** When true, traverse open Shadow DOM roots on miss (defaults to `true` only on Flow). */
+  readonly deepShadow?: boolean;
 }
 
 let activeOverrides: PlatformSelectorOverridesMap = {};
@@ -384,37 +386,75 @@ export function querySelectorAllDeep(root: ParentNode, selector: string): Elemen
     // cost to the normal path.
     if (matches.length > 0) continue;
 
-    let hosts: Element[] = [];
+    // Avoid allocating a full `Array.from(querySelectorAll('*'))` snapshot on large DOMs;
+    // iterate a live collection and skip GCB UI roots (whose Shadow DOM is never a host target).
+    let hosts: ArrayLike<Element> = [];
     try {
-      hosts = Array.from(current.querySelectorAll('*'));
+      hosts =
+        typeof (current as Document | Element).getElementsByTagName === 'function'
+          ? (current as Document | Element).getElementsByTagName('*')
+          : current.querySelectorAll('*');
     } catch {
       hosts = [];
     }
-    for (const host of hosts) {
+    for (let i = 0; i < hosts.length; i += 1) {
+      const host = hosts[i]!;
       const shadow = (host as HTMLElement).shadowRoot;
-      if (shadow && !visitedRoots.has(shadow)) roots.push(shadow);
+      if (shadow && !visitedRoots.has(shadow) && !isInsideGcbUi(host)) {
+        roots.push(shadow);
+      }
     }
     if (current instanceof Element) {
       const ownShadow = (current as HTMLElement).shadowRoot;
-      if (ownShadow && !visitedRoots.has(ownShadow)) roots.push(ownShadow);
+      if (ownShadow && !visitedRoots.has(ownShadow) && !isInsideGcbUi(current)) {
+        roots.push(ownShadow);
+      }
     }
   }
   return out;
 }
 
-function safeQueryMatches(
+function safeQueryMatchCount(
   doc: Document,
   selector: string,
   visibleOnly: boolean,
-): Element[] {
+  deepShadow: boolean,
+): number {
   try {
-    const all = querySelectorAllDeep(doc, selector);
-    return all.filter((el) => {
-      if (isInsideGcbUi(el)) return false;
-      return visibleOnly ? isElementVisible(el) : true;
-    });
+    const all: ArrayLike<Element> = deepShadow
+      ? querySelectorAllDeep(doc, selector)
+      : doc.querySelectorAll(selector);
+    const total = all.length;
+    if (total === 0) return 0;
+    if (!visibleOnly) {
+      let count = 0;
+      for (let i = 0; i < total; i += 1) {
+        if (!isInsideGcbUi(all[i]!)) count += 1;
+      }
+      return count;
+    }
+    // For large lists (e.g. 200+ historical conversation turns), confirm visibility from the
+    // newest/oldest items instead of calling `isElementVisible` on every historical node.
+    if (total > 24) {
+      const probes = [total - 1, total - 2, total - 3, 0, 1, 2];
+      for (const idx of probes) {
+        if (idx < 0 || idx >= total) continue;
+        const el = all[idx]!;
+        if (!isInsideGcbUi(el) && isElementVisible(el)) {
+          return total;
+        }
+      }
+    }
+    let count = 0;
+    for (let i = 0; i < total; i += 1) {
+      const el = all[i]!;
+      if (!isInsideGcbUi(el) && isElementVisible(el)) {
+        count += 1;
+      }
+    }
+    return count;
   } catch {
-    return [];
+    return 0;
   }
 }
 
@@ -575,8 +615,11 @@ export function runDomSelectorHealthProbe(
   const degradedAnchors: string[] = [];
   let overridesApplied = false;
 
+  const defaultDeepShadow = platform.trim().toLowerCase() === 'flow';
+
   for (const spec of specs) {
     const visibleOnly = spec.visibleOnly !== false;
+    const deepShadow = spec.deepShadow ?? defaultDeepShadow;
     const eff = resolveEffectiveSelectorChain(platform, spec.anchor, spec.chain);
     if (eff.overrideApplied) {
       overridesApplied = true;
@@ -596,11 +639,11 @@ export function runDomSelectorHealthProbe(
 
     for (const [tier, selectors] of orderedTiers) {
       for (const sel of selectors) {
-        const hits = safeQueryMatches(doc, sel, visibleOnly);
-        if (hits.length > 0) {
+        const hitCount = safeQueryMatchCount(doc, sel, visibleOnly, deepShadow);
+        if (hitCount > 0) {
           matchedTier = tier;
           matchedSelector = sel;
-          matchCount = hits.length;
+          matchCount = hitCount;
           break;
         }
       }

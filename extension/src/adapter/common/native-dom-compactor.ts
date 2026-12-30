@@ -8,7 +8,7 @@ import {
 } from './display';
 import { WebModelPlatform } from '../../platform/registry';
 import { getPlatformDomDriver } from '../registry';
-import { isInsideGcbUi, isInsideThoughts } from './dom';
+import { isInsideGcbUi, isInsideThoughts, setGcbInternalClass } from './dom';
 
 export type CompactorPlatform = WebModelPlatform;
 export type CompactorPillKind = 'call' | 'result' | 'done' | 'ask' | 'event' | 'notice';
@@ -378,13 +378,50 @@ function expandNativeTruncatedBlocks(targets: HTMLElement[]): number {
   return clicked;
 }
 
+interface CachedUserTurnScan {
+  childCount: number;
+  firstChild: Node | null;
+  lastChild: Node | null;
+  compacted: boolean;
+}
+
+interface CachedAssistantTurnScan {
+  childCount: number;
+  firstChild: Node | null;
+  lastChild: Node | null;
+  compactedCount: number;
+}
+
+const userTurnScanCache = new WeakMap<HTMLElement, CachedUserTurnScan>();
+const assistantTurnScanCache = new WeakMap<HTMLElement, CachedAssistantTurnScan>();
+
+const TURN_CACHE_INVALIDATE_SELECTOR =
+  'user-query, model-response, [data-message-author-role], [data-test-id="user-query"], [data-test-id="model-response"], ms-chat-turn, article[data-testid^="conversation-turn-"], [data-gcb-role="user-message"], [data-gcb-role="assistant-message"]';
+
+function invalidateCompactorTurnCache(node: Node | null): void {
+  if (!node) return;
+  const startEl = node.nodeType === 1 ? (node as HTMLElement) : node.parentElement;
+  if (!startEl) return;
+  userTurnScanCache.delete(startEl);
+  assistantTurnScanCache.delete(startEl);
+  const turn = startEl.closest<HTMLElement>(TURN_CACHE_INVALIDATE_SELECTOR);
+  if (turn) {
+    userTurnScanCache.delete(turn);
+    assistantTurnScanCache.delete(turn);
+  }
+}
+
 function hasActiveInlineEditor(turnEl: HTMLElement): boolean {
+  const first = turnEl.querySelector<HTMLElement>(
+    'textarea, input[type="text"], [contenteditable="true"]',
+  );
+  if (!first) return false;
+  if (!isInsideGcbUi(first)) return true;
   const editors = turnEl.querySelectorAll<HTMLElement>(
     'textarea, input[type="text"], [contenteditable="true"]',
   );
-  for (const ed of Array.from(editors)) {
-    if (isInsideGcbUi(ed)) continue;
-    return true;
+  for (let i = 0; i < editors.length; i += 1) {
+    if (!isInsideGcbUi(editors[i]!)) return true;
   }
   return false;
 }
@@ -454,6 +491,8 @@ function createCompactorPill(
 }
 
 function restoreCompactedTurn(el: HTMLElement): void {
+  userTurnScanCache.delete(el);
+  assistantTurnScanCache.delete(el);
   const prev = el.previousElementSibling;
   if (prev && prev.getAttribute(COMPACTOR_PILL_ATTR) === 'true' && prev.getAttribute('data-gcb-pill-owner') === 'sibling') {
     prev.remove();
@@ -462,11 +501,11 @@ function restoreCompactedTurn(el: HTMLElement): void {
     pill.remove();
   }
   if (el.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
-    el.classList.remove(COMPACTOR_COLLAPSED_CLASS);
+    setGcbInternalClass(el, COMPACTOR_COLLAPSED_CLASS, false);
     el.removeAttribute('data-gcb-expanded');
   }
   for (const node of Array.from(el.querySelectorAll(`.${COMPACTOR_COLLAPSED_CLASS}`))) {
-    node.classList.remove(COMPACTOR_COLLAPSED_CLASS);
+    setGcbInternalClass(node, COMPACTOR_COLLAPSED_CLASS, false);
     node.removeAttribute('data-gcb-expanded');
   }
   el.removeAttribute('data-gcb-compacted');
@@ -488,8 +527,8 @@ function findOuterTurnContainer(el: HTMLElement, platform: CompactorPlatform): H
 function findAssistantGcbBlockContainers(
   assistantEl: HTMLElement,
   platform: CompactorPlatform,
-): Array<{ container: HTMLElement; codeText: string }> {
-  const results: Array<{ container: HTMLElement; codeText: string }> = [];
+): Array<{ container: HTMLElement; codeText: string; alreadyCollapsed?: boolean }> {
+  const results: Array<{ container: HTMLElement; codeText: string; alreadyCollapsed?: boolean }> = [];
   const seenContainers = new Set<HTMLElement>();
 
   const explicitSelectors = getPlatformDomDriver(platform).gcbCodeBlockSelectors;
@@ -502,13 +541,6 @@ function findAssistantGcbBlockContainers(
     ) {
       return;
     }
-    const codeText = normalizeCodeBlockText(blockEl.textContent ?? '');
-    if (!codeText || isStandaloneGcbResultsJson(codeText)) {
-      return;
-    }
-    if (requireStandaloneV1 && !isStandaloneGcbV1Json(codeText)) {
-      return;
-    }
     const rawContainer =
       blockEl.closest<HTMLElement>('code-block, ms-code-block, [data-code-block="true"]') ??
       blockEl.closest<HTMLElement>('pre') ??
@@ -517,6 +549,19 @@ function findAssistantGcbBlockContainers(
       return;
     }
     if (seenContainers.has(rawContainer)) {
+      return;
+    }
+    // Fast path: already collapsed in a previous scan -> skip textContent extraction & JSON.parse!
+    if (rawContainer.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
+      seenContainers.add(rawContainer);
+      results.push({ container: rawContainer, codeText: '', alreadyCollapsed: true });
+      return;
+    }
+    const codeText = normalizeCodeBlockText(blockEl.textContent ?? '');
+    if (!codeText || isStandaloneGcbResultsJson(codeText)) {
+      return;
+    }
+    if (requireStandaloneV1 && !isStandaloneGcbV1Json(codeText)) {
       return;
     }
     seenContainers.add(rawContainer);
@@ -556,9 +601,27 @@ function compactUserEnvelopeTurn(
   if (userEl.getAttribute('data-gcb-user-expanded') === 'true') {
     return false;
   }
+  const cached = userTurnScanCache.get(userEl);
+  if (
+    cached &&
+    cached.childCount === userEl.childNodes.length &&
+    cached.firstChild === userEl.firstChild &&
+    cached.lastChild === userEl.lastChild
+  ) {
+    return cached.compacted;
+  }
+  const recordUserScan = (compacted: boolean): boolean => {
+    userTurnScanCache.set(userEl, {
+      childCount: userEl.childNodes.length,
+      firstChild: userEl.firstChild,
+      lastChild: userEl.lastChild,
+      compacted,
+    });
+    return compacted;
+  };
 
   const rawText = extractUserTurnBlockText(userEl) || extractUserText(userEl);
-  if (!rawText) return false;
+  if (!rawText) return recordUserScan(false);
 
   // V9: Collapse [GCB_MENTION_CONTEXT_START]...[GCB_MENTION_CONTEXT_END] child paragraph blocks inside
   // historical user turns while keeping the user's natural language prompt 100% visible!
@@ -593,7 +656,7 @@ function compactUserEnvelopeTurn(
       let mentionBytes = 0;
       for (const n of outermostSpanNodes) {
         mentionBytes += utf8ByteLength(n.textContent ?? '');
-        n.classList.add(COMPACTOR_COLLAPSED_CLASS);
+        setGcbInternalClass(n, COMPACTOR_COLLAPSED_CLASS, true);
       }
       const anchor = outermostSpanNodes[0]!;
       const pill = createCompactorPill(
@@ -606,13 +669,13 @@ function compactUserEnvelopeTurn(
       );
       anchor.parentElement!.insertBefore(pill, anchor);
       userEl.setAttribute('data-gcb-compacted', 'user-envelope');
-      return true;
+      return recordUserScan(true);
     }
   }
 
   const classified = classifyDomUserTurn(rawText);
   if (!classified.isInternalGcbEnvelope) {
-    return false;
+    return recordUserScan(false);
   }
 
   const hasVisibleUserText =
@@ -630,7 +693,7 @@ function compactUserEnvelopeTurn(
       return Boolean(text && isStandaloneGcbResultsJson(text));
     });
     if (codeContainers.length === 0) {
-      return false;
+      return recordUserScan(false);
     }
     let compactedAny = false;
     for (const container of codeContainers) {
@@ -642,7 +705,7 @@ function compactUserEnvelopeTurn(
       const round = extractRoundNumberFromText(container.textContent ?? '') ?? fallbackRoundIndex;
       const collapsedLabel = `⚙ GCB 工具结果 · 第 ${round} 轮 · ${formatSizeKb(bytes)} · 点击展开`;
       const expandedLabel = `⚙ GCB 工具结果 · 第 ${round} 轮 · 点击收起`;
-      container.classList.add(COMPACTOR_COLLAPSED_CLASS);
+      setGcbInternalClass(container, COMPACTOR_COLLAPSED_CLASS, true);
       const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, [container], userEl, {
         kind: 'result',
         align: 'end',
@@ -653,7 +716,7 @@ function compactUserEnvelopeTurn(
     if (compactedAny) {
       userEl.setAttribute('data-gcb-compacted', 'user-envelope');
     }
-    return compactedAny;
+    return recordUserScan(compactedAny);
   }
 
   const bytes = utf8ByteLength(rawText);
@@ -677,7 +740,7 @@ function compactUserEnvelopeTurn(
 
   if (payloadChildren.length > 0 && !hasDirectText) {
     for (const child of payloadChildren) {
-      child.classList.add(COMPACTOR_COLLAPSED_CLASS);
+      setGcbInternalClass(child, COMPACTOR_COLLAPSED_CLASS, true);
     }
     const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, payloadChildren, userEl, {
       kind: envelopeKind,
@@ -686,12 +749,12 @@ function compactUserEnvelopeTurn(
     userEl.insertBefore(pill, userEl.firstChild);
     userEl.setAttribute('data-gcb-compacted', 'user-envelope');
     userEl.setAttribute('data-gcb-pill-layout', 'stack');
-    return true;
+    return recordUserScan(true);
   }
 
   // Flat text node inside `userEl`: collapse `userEl` itself and insert pill as immediate previous sibling.
   if (userEl.parentElement) {
-    userEl.classList.add(COMPACTOR_COLLAPSED_CLASS);
+    setGcbInternalClass(userEl, COMPACTOR_COLLAPSED_CLASS, true);
     const pill = createCompactorPill(doc, collapsedLabel, expandedLabel, [userEl], userEl, {
       kind: envelopeKind,
       align: 'end',
@@ -699,10 +762,10 @@ function compactUserEnvelopeTurn(
     pill.setAttribute('data-gcb-pill-owner', 'sibling');
     userEl.parentElement.insertBefore(pill, userEl);
     userEl.setAttribute('data-gcb-compacted', 'user-envelope');
-    return true;
+    return recordUserScan(true);
   }
 
-  return false;
+  return recordUserScan(false);
 }
 
 function compactAssistantGcbBlocks(
@@ -713,17 +776,36 @@ function compactAssistantGcbBlocks(
   if (assistantEl.getAttribute('data-gcb-user-expanded') === 'true') {
     return 0;
   }
+  const cached = assistantTurnScanCache.get(assistantEl);
+  if (
+    cached &&
+    cached.childCount === assistantEl.childNodes.length &&
+    cached.firstChild === assistantEl.firstChild &&
+    cached.lastChild === assistantEl.lastChild &&
+    (cached.compactedCount === 0 || assistantEl.getAttribute('data-gcb-compacted') === 'assistant-gcb')
+  ) {
+    return cached.compactedCount;
+  }
+
   const blocks = findAssistantGcbBlockContainers(assistantEl, platform);
-  if (blocks.length === 0) return 0;
+  if (blocks.length === 0) {
+    assistantTurnScanCache.set(assistantEl, {
+      childCount: assistantEl.childNodes.length,
+      firstChild: assistantEl.firstChild,
+      lastChild: assistantEl.lastChild,
+      compactedCount: 0,
+    });
+    return 0;
+  }
 
   let count = 0;
-  for (const { container, codeText } of blocks) {
-    const summary = summarizeAssistantGcbBlock(codeText);
-    if (container.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
+  for (const { container, codeText, alreadyCollapsed } of blocks) {
+    if (alreadyCollapsed || container.classList.contains(COMPACTOR_COLLAPSED_CLASS)) {
       count += 1;
       continue;
     }
-    container.classList.add(COMPACTOR_COLLAPSED_CLASS);
+    const summary = summarizeAssistantGcbBlock(codeText);
+    setGcbInternalClass(container, COMPACTOR_COLLAPSED_CLASS, true);
     const pill = createCompactorPill(
       doc,
       summary.collapsedLabel,
@@ -739,6 +821,12 @@ function compactAssistantGcbBlocks(
   if (count > 0) {
     assistantEl.setAttribute('data-gcb-compacted', 'assistant-gcb');
   }
+  assistantTurnScanCache.set(assistantEl, {
+    childCount: assistantEl.childNodes.length,
+    firstChild: assistantEl.firstChild,
+    lastChild: assistantEl.lastChild,
+    compactedCount: count,
+  });
   return count;
 }
 
@@ -787,7 +875,7 @@ export function compactNativePageHistoryOnce(
       if (el.getAttribute('data-gcb-compacted')) {
         restoreCompactedTurn(el);
       }
-      outer.classList.remove(COMPACTOR_OFFSCREEN_CLASS);
+      setGcbInternalClass(outer, COMPACTOR_OFFSCREEN_CLASS, false);
       continue;
     }
 
@@ -796,10 +884,10 @@ export function compactNativePageHistoryOnce(
     }
 
     if (i < userOffscreenLimit && !hotContainers.has(outer)) {
-      outer.classList.add(COMPACTOR_OFFSCREEN_CLASS);
+      setGcbInternalClass(outer, COMPACTOR_OFFSCREEN_CLASS, true);
       stats.offscreenTurns += 1;
     } else {
-      outer.classList.remove(COMPACTOR_OFFSCREEN_CLASS);
+      setGcbInternalClass(outer, COMPACTOR_OFFSCREEN_CLASS, false);
     }
   }
 
@@ -814,17 +902,17 @@ export function compactNativePageHistoryOnce(
       if (el.getAttribute('data-gcb-compacted')) {
         restoreCompactedTurn(el);
       }
-      outer.classList.remove(COMPACTOR_OFFSCREEN_CLASS);
+      setGcbInternalClass(outer, COMPACTOR_OFFSCREEN_CLASS, false);
       continue;
     }
 
     stats.compactedAssistantBlocks += compactAssistantGcbBlocks(doc, el, platform);
 
     if (i < assistantOffscreenLimit && !hotContainers.has(outer)) {
-      outer.classList.add(COMPACTOR_OFFSCREEN_CLASS);
+      setGcbInternalClass(outer, COMPACTOR_OFFSCREEN_CLASS, true);
       stats.offscreenTurns += 1;
     } else {
-      outer.classList.remove(COMPACTOR_OFFSCREEN_CLASS);
+      setGcbInternalClass(outer, COMPACTOR_OFFSCREEN_CLASS, false);
     }
   }
 
@@ -836,16 +924,20 @@ export function clearNativePageCompaction(doc: Document): void {
     pill.remove();
   }
   for (const node of Array.from(doc.querySelectorAll(`.${COMPACTOR_COLLAPSED_CLASS}`))) {
-    node.classList.remove(COMPACTOR_COLLAPSED_CLASS);
+    setGcbInternalClass(node, COMPACTOR_COLLAPSED_CLASS, false);
     node.removeAttribute('data-gcb-expanded');
   }
   for (const node of Array.from(doc.querySelectorAll(`.${COMPACTOR_OFFSCREEN_CLASS}`))) {
-    node.classList.remove(COMPACTOR_OFFSCREEN_CLASS);
+    setGcbInternalClass(node, COMPACTOR_OFFSCREEN_CLASS, false);
   }
-  for (const node of Array.from(doc.querySelectorAll('[data-gcb-compacted]'))) {
+  for (const node of Array.from(doc.querySelectorAll<HTMLElement>('[data-gcb-compacted]'))) {
+    userTurnScanCache.delete(node);
+    assistantTurnScanCache.delete(node);
     node.removeAttribute('data-gcb-compacted');
   }
-  for (const node of Array.from(doc.querySelectorAll('[data-gcb-user-expanded]'))) {
+  for (const node of Array.from(doc.querySelectorAll<HTMLElement>('[data-gcb-user-expanded]'))) {
+    userTurnScanCache.delete(node);
+    assistantTurnScanCache.delete(node);
     node.removeAttribute('data-gcb-user-expanded');
   }
   for (const node of Array.from(doc.querySelectorAll('[data-gcb-pill-layout]'))) {
@@ -867,7 +959,9 @@ export function mountNativeDomCompactor(
   options: NativeDomCompactorOptions,
 ): NativeDomCompactorHandle {
   const doc = options.doc ?? document;
-  const throttleMs = Math.max(50, options.throttleMs ?? 150);
+  const throttleMs = Math.max(50, options.throttleMs ?? 250);
+  const generatingThrottleMs =
+    options.throttleMs !== undefined ? throttleMs : Math.max(throttleMs, 800);
   let enabled = options.enabled !== false;
   let disposed = false;
   let workbenchOccluded = false;
@@ -903,10 +997,11 @@ export function mountNativeDomCompactor(
 
   const scheduleScan = () => {
     if (disposed || !enabled || timer !== null) return;
+    const delay = options.isGenerating?.() ? generatingThrottleMs : throttleMs;
     timer = setTimeout(() => {
       timer = null;
       runScan();
-    }, throttleMs);
+    }, delay);
   };
 
   const startObserver = () => {
@@ -915,7 +1010,9 @@ export function mountNativeDomCompactor(
     }
     observer = new MutationObserver((records) => {
       if (!enabled || disposed) return;
-      for (const rec of records) {
+      let shouldSchedule = false;
+      for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i]!;
         const targetEl = rec.target && rec.target.nodeType === 1 ? (rec.target as Element) : null;
         if (targetEl && isInsideGcbUi(targetEl)) {
           continue;
@@ -924,14 +1021,16 @@ export function mountNativeDomCompactor(
         if (rec.addedNodes.length === 0 && rec.removedNodes.length === 0) {
           hasExternalNode = true;
         } else {
-          for (const node of Array.from(rec.addedNodes)) {
+          for (let j = 0; j < rec.addedNodes.length; j += 1) {
+            const node = rec.addedNodes[j]!;
             if (node.nodeType !== 1 || !isInsideGcbUi(node as Element)) {
               hasExternalNode = true;
               break;
             }
           }
           if (!hasExternalNode) {
-            for (const node of Array.from(rec.removedNodes)) {
+            for (let j = 0; j < rec.removedNodes.length; j += 1) {
+              const node = rec.removedNodes[j]!;
               if (node.nodeType !== 1 || !isInsideGcbUi(node as Element)) {
                 hasExternalNode = true;
                 break;
@@ -940,9 +1039,12 @@ export function mountNativeDomCompactor(
           }
         }
         if (hasExternalNode) {
-          scheduleScan();
-          break;
+          invalidateCompactorTurnCache(rec.target);
+          shouldSchedule = true;
         }
+      }
+      if (shouldSchedule) {
+        scheduleScan();
       }
     });
     observer.observe(doc.body, { childList: true, subtree: true });

@@ -12,8 +12,7 @@ import {
 } from './dom';
 import { ConversationSnapshot } from './types';
 
-const ASSISTANT_CHROME_SELECTOR = [
-  THOUGHTS_CONTAINER_SELECTOR,
+const ASSISTANT_CHROME_NON_THOUGHTS_SELECTOR = [
   '.cdk-visually-hidden',
   '.sr-only',
   '.visually-hidden',
@@ -562,6 +561,35 @@ function serializeBlockquoteElement(el: HTMLElement, listDepth: number, out: str
   out.push(`\n\n${quoted}\n\n`);
 }
 
+function peekLeadingNonWhitespaceChars(node: Node, maxChars: number): string {
+  let acc = '';
+  const walk = (n: Node): void => {
+    if (acc.length >= maxChars) return;
+    if (n.nodeType === 3) {
+      const v = n.nodeValue;
+      if (v) {
+        for (let i = 0; i < v.length && acc.length < maxChars; i += 1) {
+          const ch = v[i]!;
+          if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== '\u00A0') {
+            acc += ch;
+          }
+        }
+      }
+      return;
+    }
+    if (n.nodeType !== 1) return;
+    const tag = (n as Element).tagName;
+    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'SVG' || tag === 'NOSCRIPT') return;
+    for (let c = n.firstChild; c && acc.length < maxChars; c = c.nextSibling) {
+      walk(c);
+    }
+  };
+  walk(node);
+  return acc;
+}
+
+const STEPPER_IGNORED_CHILD_TAGS = new Set(['STYLE', 'SCRIPT', 'SVG', 'NOSCRIPT', 'BR', 'HR']);
+
 function extractSingleStepItem(
   stepEl: HTMLElement,
   expectedNum: number,
@@ -571,7 +599,7 @@ function extractSingleStepItem(
     return null;
   }
   const numStr = String(expectedNum);
-  const headText = (stepEl.textContent ?? '').trimStart().slice(0, numStr.length + 1);
+  const headText = peekLeadingNonWhitespaceChars(stepEl, numStr.length + 1);
   if (!headText.startsWith(numStr)) return null;
   const nextChar = headText.slice(numStr.length);
   if (nextChar && /[\d.]/.test(nextChar)) return null;
@@ -643,12 +671,25 @@ function trySerializeStepperContainer(
   out: string[],
 ): boolean {
   if (listDepth > 0) return false;
-  const children = Array.from(el.children).filter(
-    (c): c is HTMLElement =>
-      c.nodeType === 1 &&
-      !['STYLE', 'SCRIPT', 'SVG', 'NOSCRIPT', 'BR', 'HR'].includes(c.tagName) &&
-      (c.textContent ?? '').trim().length > 0,
-  );
+  // Fast O(1) prefix gate: check the very first non-empty child before scanning siblings
+  // (avoids allocating full `.textContent` across deeply nested Angular/Gemini wrappers).
+  const children: HTMLElement[] = [];
+  for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+    const h = child as HTMLElement;
+    if (STEPPER_IGNORED_CHILD_TAGS.has(h.tagName)) continue;
+    if (children.length === 0) {
+      const lead = peekLeadingNonWhitespaceChars(h, 2);
+      if (!lead) continue;
+      if (lead[0] !== '1' || (lead.length > 1 && /[\d.]/.test(lead[1]!))) {
+        return false;
+      }
+      children.push(h);
+    } else {
+      if (peekLeadingNonWhitespaceChars(h, 1).length > 0) {
+        children.push(h);
+      }
+    }
+  }
   if (children.length < 2) return false;
 
   const parsedSteps: Array<{ num: number; title: string; meta: string; body: string }> = [];
@@ -1011,6 +1052,62 @@ export interface AssistantDisplayExtraction {
   streamingGcbRaw?: string;
 }
 
+export interface AssistantTextAndDisplayExtraction extends AssistantDisplayExtraction {
+  text: string;
+}
+
+/**
+ * Extracts both raw assistant text (thoughts stripped, byte-identical to `extractAssistantText`)
+ * and structured display Markdown (`extractAssistantDisplay`) using a SINGLE `cloneNode(true)`
+ * pass instead of cloning the full assistant DOM twice.
+ */
+export function extractAssistantTextAndDisplay(
+  el: HTMLElement,
+  generating: boolean,
+  explicitGcbSelectors: readonly string[],
+  gcbCodeBlocks: readonly string[],
+): AssistantTextAndDisplayExtraction {
+  const clone = el.cloneNode(true) as HTMLElement;
+
+  // Strip `<model-thoughts>` first so `text` matches `extractAssistantText(el)` identically
+  // and the heavy 48-selector `THOUGHTS_CONTAINER_SELECTOR` is only evaluated once.
+  for (const node of Array.from(clone.querySelectorAll(THOUGHTS_CONTAINER_SELECTOR))) {
+    node.remove();
+  }
+  const text = (clone.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+
+  // Preserve semantic callout icons (`mat-icon` warning/info/tip/error) BEFORE stripping chrome icons
+  tagCalloutHintsBeforeStrip(clone);
+
+  // Strip remaining hidden/accessibility/action chrome
+  for (const node of Array.from(clone.querySelectorAll(ASSISTANT_CHROME_NON_THOUGHTS_SELECTOR))) {
+    if (
+      node.matches(INLINE_ICON_OR_SPINNER_SELECTOR) &&
+      node.previousSibling &&
+      node.nextSibling
+    ) {
+      node.replaceWith(clone.ownerDocument.createTextNode(' '));
+    } else {
+      node.remove();
+    }
+  }
+  // Remove any element hidden via computed CSS on the live DOM that lacks inline display:none
+  if (el.querySelector('.hidden-el')) {
+    for (const node of Array.from(clone.querySelectorAll<HTMLElement>('.hidden-el'))) {
+      node.remove();
+    }
+  }
+
+  const display = extractAssistantDisplayFromPreparedClone(
+    el,
+    clone,
+    generating,
+    explicitGcbSelectors,
+    gcbCodeBlocks,
+  );
+  return { text, ...display };
+}
+
 export function extractAssistantDisplay(
   el: HTMLElement,
   generating: boolean,
@@ -1023,7 +1120,10 @@ export function extractAssistantDisplay(
   tagCalloutHintsBeforeStrip(clone);
 
   // Strip hidden/accessibility/action chrome and <model-thoughts>
-  for (const node of Array.from(clone.querySelectorAll(ASSISTANT_CHROME_SELECTOR))) {
+  for (const node of Array.from(clone.querySelectorAll(THOUGHTS_CONTAINER_SELECTOR))) {
+    node.remove();
+  }
+  for (const node of Array.from(clone.querySelectorAll(ASSISTANT_CHROME_NON_THOUGHTS_SELECTOR))) {
     if (
       node.matches(INLINE_ICON_OR_SPINNER_SELECTOR) &&
       node.previousSibling &&
@@ -1035,12 +1135,28 @@ export function extractAssistantDisplay(
     }
   }
   // Remove any element hidden via computed CSS on the live DOM that lacks inline display:none
-  const liveHiddenCheck = Array.from(el.querySelectorAll<HTMLElement>('mat-progress-spinner, .hidden-el'));
-  if (liveHiddenCheck.length > 0) {
+  if (el.querySelector('.hidden-el')) {
     for (const node of Array.from(clone.querySelectorAll<HTMLElement>('.hidden-el'))) {
       node.remove();
     }
   }
+
+  return extractAssistantDisplayFromPreparedClone(
+    el,
+    clone,
+    generating,
+    explicitGcbSelectors,
+    gcbCodeBlocks,
+  );
+}
+
+function extractAssistantDisplayFromPreparedClone(
+  el: HTMLElement,
+  clone: HTMLElement,
+  generating: boolean,
+  explicitGcbSelectors: readonly string[],
+  gcbCodeBlocks: readonly string[],
+): AssistantDisplayExtraction {
 
   let streamingGcbBlock = false;
   let streamingGcbRaw = '';

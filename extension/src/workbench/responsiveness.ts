@@ -45,21 +45,38 @@ export function areDashboardStatesEqual(a: unknown, b: unknown): boolean {
   const keysA = Object.keys(objA);
   const keysB = Object.keys(objB);
 
+  // Two-pass comparison: compare fast scalar/primitive properties (e.g. `updatedAtMs`, `state`,
+  // `round`, `streamingText`, `generating`) BEFORE recursing into large nested arrays (`logs`, `messages`).
   let definedCountA = 0;
+  let objectKeys: string[] | null = null;
   for (let i = 0; i < keysA.length; i += 1) {
     const k = keysA[i]!;
     const vA = objA[k];
     if (vA === undefined) continue;
     definedCountA += 1;
-    if (!Object.prototype.hasOwnProperty.call(objB, k) || !areDashboardStatesEqual(vA, objB[k])) {
+    if (!Object.prototype.hasOwnProperty.call(objB, k)) {
       return false;
     }
+    const vB = objB[k];
+    if (Object.is(vA, vB)) continue;
+    if (vA === null || vB === null || typeof vA !== 'object' || typeof vB !== 'object') {
+      return false;
+    }
+    if (!objectKeys) objectKeys = [];
+    objectKeys.push(k);
   }
   let definedCountB = 0;
   for (let i = 0; i < keysB.length; i += 1) {
     if (objB[keysB[i]!] !== undefined) definedCountB += 1;
   }
-  return definedCountA === definedCountB;
+  if (definedCountA !== definedCountB) return false;
+  if (objectKeys) {
+    for (let i = 0; i < objectKeys.length; i += 1) {
+      const k = objectKeys[i]!;
+      if (!areDashboardStatesEqual(objA[k], objB[k])) return false;
+    }
+  }
+  return true;
 }
 
 function getStateSessionIdentity(state: BridgeDashboardState | null): string {

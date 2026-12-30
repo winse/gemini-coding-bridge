@@ -368,6 +368,59 @@ const DB_NAME = 'gcb_agent_db_v1';
 const STORE_NAME = 'checkpoints';
 const META_KEY_LATEST = '__latest_session_id__';
 
+// Module-level secondary index `(platform::conversationKey) -> Set<sessionId>` shared across
+// instances of `IndexedDbCheckpointStore` so `loadCheckpointsForConversation` avoids full-DB
+// multi-megabyte cursor scans after the first population.
+let convIndexPopulated = false;
+const convIndexByCompositeKey = new Map<string, Set<string>>();
+const sessionCompositeKeyById = new Map<string, string>();
+
+function makeConvCompositeKey(platform: WebModelPlatform | undefined, conversationKey: string | undefined): string | null {
+  if (!conversationKey || conversationKey === 'conv:new') return null;
+  return `${platform ?? 'gemini'}::${conversationKey}`;
+}
+
+function unindexCheckpointId(sessionId: string): void {
+  const prevKey = sessionCompositeKeyById.get(sessionId);
+  if (!prevKey) return;
+  sessionCompositeKeyById.delete(sessionId);
+  const bucket = convIndexByCompositeKey.get(prevKey);
+  if (bucket) {
+    bucket.delete(sessionId);
+    if (bucket.size === 0) {
+      convIndexByCompositeKey.delete(prevKey);
+    }
+  }
+}
+
+function indexCheckpointRecord(cp: Pick<TaskCheckpoint, 'sessionId' | 'platform' | 'binding'>): void {
+  unindexCheckpointId(cp.sessionId);
+  const composite = makeConvCompositeKey(cp.platform, cp.binding?.conversationKey);
+  if (!composite) return;
+  let bucket = convIndexByCompositeKey.get(composite);
+  if (!bucket) {
+    bucket = new Set<string>();
+    convIndexByCompositeKey.set(composite, bucket);
+  }
+  bucket.add(cp.sessionId);
+  sessionCompositeKeyById.set(cp.sessionId, composite);
+}
+
+function rebuildConversationIndex(items: readonly TaskCheckpoint[]): void {
+  convIndexByCompositeKey.clear();
+  sessionCompositeKeyById.clear();
+  for (let i = 0; i < items.length; i += 1) {
+    indexCheckpointRecord(items[i]!);
+  }
+  convIndexPopulated = true;
+}
+
+function resetConversationIndex(): void {
+  convIndexPopulated = false;
+  convIndexByCompositeKey.clear();
+  sessionCompositeKeyById.clear();
+}
+
 function isClosingOrClosedDbError(err: unknown): boolean {
   if (!err) return false;
   const name =
@@ -465,6 +518,7 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
     const opening = new Promise<IDBDatabase>((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => {
+        resetConversationIndex();
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME);
@@ -537,6 +591,9 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
           tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
         }),
     );
+    if (convIndexPopulated) {
+      indexCheckpointRecord(bounded);
+    }
   }
 
   async loadCheckpoint(sessionId: string): Promise<TaskCheckpoint | null> {
@@ -579,6 +636,7 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
             const cursor = req.result;
             if (!cursor) {
               items.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+              rebuildConversationIndex(items);
               resolve(items);
               return;
             }
@@ -603,14 +661,50 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
     if (!conversationKey || conversationKey === 'conv:new') {
       return [];
     }
-    const all = await this.listCheckpoints();
-    return all
-      .filter(
-        (cp) =>
-          (cp.platform ?? 'gemini') === platform &&
-          cp.binding?.conversationKey === conversationKey,
-      )
-      .sort((a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0));
+    if (!convIndexPopulated) {
+      const all = await this.listCheckpoints();
+      return all
+        .filter(
+          (cp) =>
+            (cp.platform ?? 'gemini') === platform &&
+            cp.binding?.conversationKey === conversationKey,
+        )
+        .sort((a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0));
+    }
+    const composite = makeConvCompositeKey(platform, conversationKey);
+    const ids = composite ? convIndexByCompositeKey.get(composite) : undefined;
+    if (!ids || ids.size === 0) {
+      return [];
+    }
+    const idList = Array.from(ids);
+    return this.withDb(
+      (db) =>
+        new Promise<TaskCheckpoint[]>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const results: TaskCheckpoint[] = [];
+          for (let i = 0; i < idList.length; i += 1) {
+            const req = store.get(idList[i]!);
+            req.onsuccess = () => {
+              const cp = req.result as TaskCheckpoint | undefined;
+              if (
+                cp &&
+                typeof cp === 'object' &&
+                (cp.platform ?? 'gemini') === platform &&
+                cp.binding?.conversationKey === conversationKey
+              ) {
+                results.push(cp);
+              }
+            };
+          }
+          tx.oncomplete = () => {
+            results.sort((a, b) => (a.updatedAtMs ?? 0) - (b.updatedAtMs ?? 0));
+            resolve(results);
+          };
+          tx.onerror = () => reject(tx.error ?? new Error('IndexedDB conversation read failed'));
+          tx.onabort = () => reject(tx.error ?? new Error('IndexedDB conversation read aborted'));
+        }),
+    );
   }
 
   async updateCheckpointTitle(sessionId: string, title: string): Promise<void> {
@@ -651,6 +745,9 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
           tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete aborted'));
         }),
     );
+    if (convIndexPopulated) {
+      unindexCheckpointId(sessionId);
+    }
   }
 
   async clearLatestPointer(): Promise<void> {
@@ -677,5 +774,6 @@ export class IndexedDbCheckpointStore implements CheckpointStore {
           tx.onabort = () => reject(tx.error ?? new Error('IndexedDB clear aborted'));
         }),
     );
+    resetConversationIndex();
   }
 }

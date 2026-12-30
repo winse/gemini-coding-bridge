@@ -207,6 +207,94 @@ export function isInsideGcbUi(el: Element | null): boolean {
   return Boolean(el && el.closest(GCB_UI_ROOT_SELECTOR));
 }
 
+const recentGcbClassByEl = new WeakMap<Element, string>();
+let pendingGcbClassCleanups: Element[] = [];
+let gcbClassCleanupScheduled = false;
+
+function scheduleGcbClassCleanup(): void {
+  if (gcbClassCleanupScheduled) return;
+  gcbClassCleanupScheduled = true;
+  setTimeout(() => {
+    gcbClassCleanupScheduled = false;
+    const batch = pendingGcbClassCleanups;
+    pendingGcbClassCleanups = [];
+    for (let i = 0; i < batch.length; i += 1) {
+      recentGcbClassByEl.delete(batch[i]!);
+    }
+  }, 0);
+}
+
+/**
+ * Toggles a GCB-managed CSS class on a host-page element only when the state actually
+ * changes, and records the resulting `className` for the current microtask turn so
+ * `hasExternalDomMutation` does not re-trigger adapter observers from our own compaction.
+ */
+export function setGcbInternalClass(el: Element, className: string, enabled: boolean): boolean {
+  const has = el.classList.contains(className);
+  if (has === enabled) return false;
+  if (enabled) {
+    el.classList.add(className);
+  } else {
+    el.classList.remove(className);
+  }
+  const nextClass = el.getAttribute('class') ?? '';
+  recentGcbClassByEl.set(el, nextClass);
+  pendingGcbClassCleanups.push(el);
+  scheduleGcbClassCleanup();
+  return true;
+}
+
+/**
+ * Returns true if any `MutationRecord` in `records` reflects a host-page change outside GCB UI.
+ * Filters out:
+ * - Mutations whose target is inside `#gcb-inpage-workbench-host` / `[data-gcb-ui="true"]`
+ * - `childList` insertions/removals where every added/removed node is a GCB UI node (e.g. compactor pills)
+ * - `class` attribute mutations whose current value matches the exact class GCB just applied
+ */
+export function hasExternalDomMutation(records: readonly MutationRecord[]): boolean {
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i]!;
+    const node = r.target;
+    const el = node.nodeType === 1 ? (node as Element) : node.parentElement;
+    if (isInsideGcbUi(el)) {
+      continue;
+    }
+    if (r.type === 'childList') {
+      if (r.addedNodes.length > 0 || r.removedNodes.length > 0) {
+        let hasExternalNode = false;
+        for (let j = 0; j < r.addedNodes.length; j += 1) {
+          const added = r.addedNodes[j]!;
+          if (added.nodeType !== 1 || !isInsideGcbUi(added as Element)) {
+            hasExternalNode = true;
+            break;
+          }
+        }
+        if (!hasExternalNode) {
+          for (let j = 0; j < r.removedNodes.length; j += 1) {
+            const removed = r.removedNodes[j]!;
+            if (removed.nodeType !== 1 || !isInsideGcbUi(removed as Element)) {
+              hasExternalNode = true;
+              break;
+            }
+          }
+        }
+        if (!hasExternalNode) {
+          continue;
+        }
+      }
+      return true;
+    }
+    if (r.type === 'attributes' && r.attributeName === 'class' && el) {
+      const expected = recentGcbClassByEl.get(el);
+      if (expected !== undefined && (el.getAttribute('class') ?? '') === expected) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 export function isInsideThoughts(el: Element | null): boolean {
   return Boolean(el && el.closest(THOUGHTS_CONTAINER_SELECTOR));
 }
@@ -362,6 +450,29 @@ export function isElementVisible(el: Element): boolean {
       }
     }
     ancestor = ancestor.parentElement;
+  }
+  // Chrome 105+ native C++ visibility check replaces up to 32 ancestor `getComputedStyle` calls
+  // (avoiding forced synchronous style recalculation loops on huge long-thread DOMs).
+  // Omit `contentVisibilityAuto` so off-screen turns with `content-visibility: auto` remain detectable.
+  const checkVis = (el as Element & {
+    checkVisibility?: (opts?: {
+      checkOpacity?: boolean;
+      checkVisibilityCSS?: boolean;
+      opacityProperty?: boolean;
+      visibilityProperty?: boolean;
+    }) => boolean;
+  }).checkVisibility;
+  if (typeof checkVis === 'function') {
+    try {
+      return checkVis.call(el, {
+        checkOpacity: true,
+        checkVisibilityCSS: true,
+        opacityProperty: true,
+        visibilityProperty: true,
+      });
+    } catch {
+      // Fall back to getComputedStyle walk below
+    }
   }
   const view = doc?.defaultView;
   if (view && typeof view.getComputedStyle === 'function') {

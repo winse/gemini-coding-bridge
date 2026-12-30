@@ -138,7 +138,7 @@ export interface ComposerImageAttachment {
 export type BackgroundToContentMessage =
   | { channel: 'gcb:content-cmd'; cmd: 'getRuntimeInfo' }
   | { channel: 'gcb:content-cmd'; cmd: 'snapshot' }
-  | { channel: 'gcb:content-cmd'; cmd: 'readTranscript' }
+  | { channel: 'gcb:content-cmd'; cmd: 'readTranscript'; maxTurns?: number }
   | {
       channel: 'gcb:content-cmd';
       cmd: 'send';

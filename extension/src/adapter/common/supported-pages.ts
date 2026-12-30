@@ -8,7 +8,7 @@ import {
   WebModelPlatform,
 } from '../../platform/registry';
 import { getPlatformDomDriver } from '../registry';
-import { hasActiveHostModalOverlay, isInsideGcbUi } from './dom';
+import { hasActiveHostModalOverlay, hasExternalDomMutation } from './dom';
 
 export { isSupportedAIStudioChatPathname, isSupportedGeminiChatPathname };
 
@@ -163,13 +163,8 @@ export function watchSupportedModelPage(
   let observer: MutationObserver | null = null;
   if (typeof MutationObserver !== 'undefined') {
     observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        const target = m.target;
-        if (target instanceof Element && isInsideGcbUi(target)) {
-          continue;
-        }
+      if (hasExternalDomMutation(mutations)) {
         scheduleEvaluate();
-        break;
       }
     });
     const observeRoot = doc.body ?? doc.documentElement;

@@ -742,25 +742,68 @@ function assistantTextsMatch(a: string, b: string): boolean {
   return false;
 }
 
-function candidateMatchesMessage(
+interface PrecomputedExistingMessage {
+  readonly msg: ChatMessage;
+  readonly normText: string;
+  readonly normWalkthrough: string;
+  readonly normSteerings: readonly string[];
+  readonly hasWalkthrough: boolean;
+  readonly hasTools: boolean;
+  readonly toolNames: readonly string[];
+}
+
+function precomputeExistingMessage(msg: ChatMessage): PrecomputedExistingMessage {
+  const normSteerings: string[] = [];
+  const toolNames: string[] = [];
+  let hasWalkthrough = false;
+  let hasTools = false;
+  for (let i = 0; i < msg.parts.length; i += 1) {
+    const p = msg.parts[i]!;
+    if (p.kind === 'steering') {
+      normSteerings.push(normalizeComparable(p.text));
+    } else if (p.kind === 'walkthrough') {
+      hasWalkthrough = true;
+    } else if (p.kind === 'tool_chain') {
+      hasTools = true;
+      for (let j = 0; j < p.items.length; j += 1) {
+        toolNames.push(p.items[j]!.toolName);
+      }
+    } else if (p.kind === 'tool_card') {
+      hasTools = true;
+      toolNames.push(p.item.toolName);
+    } else if (p.kind === 'subagent_group') {
+      hasTools = true;
+    }
+  }
+  return {
+    msg,
+    normText: normalizeComparable(extractMessageText(msg)),
+    normWalkthrough: hasWalkthrough ? normalizeComparable(extractWalkthroughSummary(msg)) : '',
+    normSteerings,
+    hasWalkthrough,
+    hasTools,
+    toolNames,
+  };
+}
+
+function candidateMatchesPrecomputedMessage(
   cand: DomCandidate,
-  msg: ChatMessage,
+  pre: PrecomputedExistingMessage,
   fallbackSessionId: string,
 ): boolean {
+  const msg = pre.msg;
   if (msg.domMessageKey && msg.domMessageKey === cand.messageKey) {
     return true;
   }
 
   if (cand.kind === 'steering') {
     if (msg.role !== 'user') return false;
-    return msg.parts.some(
-      (p) => p.kind === 'steering' && normalizeComparable(p.text) === cand.normText,
-    );
+    return pre.normSteerings.includes(cand.normText);
   }
 
   if (cand.kind === 'user_text') {
     if (msg.role !== 'user') return false;
-    const msgNorm = normalizeComparable(extractMessageText(msg));
+    const msgNorm = pre.normText;
     if (!msgNorm) return false;
     if (msgNorm === cand.normText) return true;
     const minLen = Math.min(msgNorm.length, cand.normText.length);
@@ -779,49 +822,34 @@ function candidateMatchesMessage(
     const msgSession = msg.originSessionId ?? fallbackSessionId;
     const msgRound = msg.originRound ?? msg.round;
     if (msgSession === cand.meta.session && msgRound === cand.meta.round) {
-      const msgHasWalkthrough = msg.parts.some((p) => p.kind === 'walkthrough');
-      const msgHasTools = msg.parts.some(
-        (p) => p.kind === 'tool_chain' || p.kind === 'tool_card' || p.kind === 'subagent_group',
-      );
-      if (cand.meta.type === 'done' && (msgHasWalkthrough || msg.isDriftRecoveryProse)) {
+      if (cand.meta.type === 'done' && (pre.hasWalkthrough || msg.isDriftRecoveryProse)) {
         return true;
       }
-      if (cand.meta.type === 'calls' && msgHasTools) {
+      if (cand.meta.type === 'calls' && pre.hasTools) {
         return true;
       }
-      if (cand.meta.type === 'ask' && !msgHasWalkthrough && !msgHasTools) {
+      if (cand.meta.type === 'ask' && !pre.hasWalkthrough && !pre.hasTools) {
         return true;
       }
     }
   }
 
   // 2. Walkthrough summary exact/prefix match
-  if (cand.normSummary) {
-    const msgWt = normalizeComparable(extractWalkthroughSummary(msg));
-    if (msgWt && assistantTextsMatch(cand.normSummary, msgWt)) {
-      return true;
-    }
+  if (cand.normSummary && pre.normWalkthrough && assistantTextsMatch(cand.normSummary, pre.normWalkthrough)) {
+    return true;
   }
 
   // 3. Display prose match
-  const msgNorm = normalizeComparable(extractMessageText(msg));
+  const msgNorm = pre.normText;
   if (cand.normText && msgNorm && assistantTextsMatch(cand.normText, msgNorm)) {
     return true;
   }
 
   // 4. Tool call IDs match (for tool-only rounds with empty prose)
   if (cand.meta?.type === 'calls' && cand.meta.calls && cand.meta.calls.length > 0 && !cand.normText && !msgNorm) {
-    const msgTools: string[] = [];
-    for (const p of msg.parts) {
-      if (p.kind === 'tool_chain') {
-        for (const it of p.items) msgTools.push(it.toolName);
-      } else if (p.kind === 'tool_card') {
-        msgTools.push(p.item.toolName);
-      }
-    }
     if (
-      msgTools.length === cand.meta.calls.length &&
-      msgTools.every((n, idx) => n === cand.meta!.calls![idx]!.name)
+      pre.toolNames.length === cand.meta.calls.length &&
+      pre.toolNames.every((n, idx) => n === cand.meta!.calls![idx]!.name)
     ) {
       return true;
     }
@@ -983,16 +1011,23 @@ export function reconcileCheckpointWithDomTranscript(
   const nowMs = fallback.nowMs ?? Date.now();
   const turns = transcript?.turns ?? [];
 
+  // Fast path: skip cloning multi-MB checkpoints when no DOM turns were supplied and nothing needs repair.
+  if (turns.length === 0) {
+    const repairedCheck = repairLeakedDomUserMessages(baseCp.messages ?? []);
+    if (!repairedCheck.changed) {
+      return { checkpoint: baseCp, changed: false };
+    }
+    const cpRepaired = structuredClone(baseCp);
+    cpRepaired.messages = repairLeakedDomUserMessages(cpRepaired.messages ?? []).messages;
+    return { checkpoint: cpRepaired, changed: true };
+  }
+
   // Existing Workbench checkpoint -> heal any previously leaked DOM user wrappers first.
   const cp = structuredClone(baseCp);
   const repairedInitial = repairLeakedDomUserMessages(cp.messages ?? []);
   let changed = repairedInitial.changed;
   if (repairedInitial.changed) {
     cp.messages = repairedInitial.messages;
-  }
-
-  if (turns.length === 0) {
-    return { checkpoint: cp, changed };
   }
 
   const {
@@ -1008,6 +1043,7 @@ export function reconcileCheckpointWithDomTranscript(
 
   // Existing Workbench checkpoint -> monotone anchor alignment (never delete stored messages!)
   const existing = cp.messages ?? [];
+  const precomputedExisting = existing.map(precomputeExistingMessage);
 
   // Compute globally optimal monotone matching `(candIdx -> msgIdx)` via LCS DP
   // so a repeated short message (e.g. "ok" / "继续") never greedily skips real earlier turns.
@@ -1021,7 +1057,7 @@ export function reconcileCheckpointWithDomTranscript(
     for (let i = n - 1; i >= 0; i -= 1) {
       const cand = candidates[i]!;
       for (let j = m - 1; j >= 0; j -= 1) {
-        if (candidateMatchesMessage(cand, existing[j]!, cp.sessionId)) {
+        if (candidateMatchesPrecomputedMessage(cand, precomputedExisting[j]!, cp.sessionId)) {
           matchGrid[i * m + j] = 1;
           dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
         } else {

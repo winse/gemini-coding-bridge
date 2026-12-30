@@ -691,6 +691,7 @@ export default defineBackground({
       { snapshot: ConversationSnapshot; capturedAtMs: number }
     >();
     const FRESH_SNAPSHOT_CACHE_TTL_MS = 1500;
+    const lastSyncedTranscriptSigByTab = new Map<number, string>();
 
     function upsertCachedPersistedCheckpoint(cp: TaskCheckpoint | null | undefined): void {
       if (!cachedPersistedLoaded || !cp || isExternalNonWorkbenchCheckpoint(cp)) {
@@ -1483,15 +1484,68 @@ export default defineBackground({
         }
 
         let transcript: ConversationTranscript | null = null;
+        let skippedTranscriptRead = false;
         if (snap.conversationKey !== 'conv:new' && isKnownWorkbenchConv) {
-          const trResp = await sendTopFrameContentCmd<{
-            ok: boolean;
-            transcript?: ConversationTranscript;
-          }>(resolved.tabId, { channel: 'gcb:content-cmd', cmd: 'readTranscript' }).catch(
-            () => null,
+          const transcriptStateSig = `${resolved.platform}|${snap.conversationKey}|${snap.userTurnCount}|${snap.assistantTurnCount}|${snap.userMessageKey ?? ''}|${snap.assistantMessageKey ?? ''}`;
+          let existingRichCp: TaskCheckpoint | null =
+            curMatchesThisWorkbenchConv && latestCur ? latestCur : null;
+          if (!existingRichCp) {
+            const persistedForConv = await store
+              .loadCheckpointsForConversation(resolved.platform, snap.conversationKey)
+              .catch(() => [] as TaskCheckpoint[]);
+            const validPersisted = persistedForConv.filter(
+              (item) =>
+                !isExternalNonWorkbenchCheckpoint(item) &&
+                (!tabAccount?.accountKey ||
+                  !item.accountKey ||
+                  item.accountKey === tabAccount.accountKey),
+            );
+            if (validPersisted.length > 0) {
+              existingRichCp = validPersisted[validPersisted.length - 1]!;
+            }
+          }
+          const hasRichMessages = Boolean(
+            existingRichCp &&
+              !existingRichCp.domSynthesized &&
+              (existingRichCp.messages?.length ?? 0) > 0,
           );
-          if (trResp?.ok && trResp.transcript) {
-            transcript = trResp.transcript;
+          const alreadyAtLatestTurn = Boolean(
+            hasRichMessages &&
+              existingRichCp &&
+              snap.assistantTurnCount > 0 &&
+              snap.assistantMessageKey &&
+              snap.userTurnCount <= snap.assistantTurnCount &&
+              ((existingRichCp.waitBaselineKey === snap.assistantMessageKey &&
+                existingRichCp.waitBaselineCount === snap.assistantTurnCount) ||
+                Boolean(
+                  existingRichCp.lastProcessedTurnSignature?.startsWith(
+                    `${snap.conversationKey}|${snap.assistantTurnCount}|${snap.assistantMessageKey}|`,
+                  ),
+                )),
+          );
+          if (
+            lastSyncedTranscriptSigByTab.get(resolved.tabId) === transcriptStateSig ||
+            alreadyAtLatestTurn
+          ) {
+            skippedTranscriptRead = true;
+            lastSyncedTranscriptSigByTab.set(resolved.tabId, transcriptStateSig);
+          } else {
+            const maxTurns =
+              hasRichMessages && (existingRichCp?.messages?.length ?? 0) >= 12 ? 40 : undefined;
+            const trResp = await sendTopFrameContentCmd<{
+              ok: boolean;
+              transcript?: ConversationTranscript;
+            }>(resolved.tabId, {
+              channel: 'gcb:content-cmd',
+              cmd: 'readTranscript',
+              ...(maxTurns !== undefined ? { maxTurns } : {}),
+            }).catch(() => null);
+            if (trResp?.ok && trResp.transcript) {
+              transcript = trResp.transcript;
+              if (trResp.transcript.turns.length > 0) {
+                lastSyncedTranscriptSigByTab.set(resolved.tabId, transcriptStateSig);
+              }
+            }
           }
         }
 
@@ -1554,6 +1608,7 @@ export default defineBackground({
         if (
           opts.retryIfEmpty &&
           isKnownWorkbenchConv &&
+          !skippedTranscriptRead &&
           (!transcript || transcript.turns.length === 0)
         ) {
           const prevTimer = deferredSyncTimers.get(resolved.tabId);
@@ -1603,6 +1658,7 @@ export default defineBackground({
         } catch {
           // Keep existing snapshot if MCP refresh fails
         }
+        const wasHostConnected = hostConnected;
         hostConnected = true;
         hostError = null;
         // Re-hydrate connected tabs' per-account Host DBs and flush any queued offline uploads.
@@ -1625,7 +1681,7 @@ export default defineBackground({
               const res = await store
                 .hydrateAccount(
                   { accountKey: acct.accountKey, label: acct.label, source: acct.source },
-                  { force: true },
+                  { force: !wasHostConnected || Boolean(pendingExternal) },
                 )
                 .catch(() => null);
               if (res && res.restored > 0) {
@@ -1729,6 +1785,7 @@ export default defineBackground({
       cachedSidebarByTab.delete(tabId);
       cachedSidebarFetchedAtByTab.delete(tabId);
       recentTabSnapshotCache.delete(tabId);
+      lastSyncedTranscriptSigByTab.delete(tabId);
       tabAccountCache.delete(tabId);
       externalCheckWithoutHostTabs.delete(tabId);
 
@@ -1764,6 +1821,7 @@ export default defineBackground({
       }
       if (changeInfo.url || changeInfo.status === 'loading') {
         recentTabSnapshotCache.delete(updatedTabId);
+        lastSyncedTranscriptSigByTab.delete(updatedTabId);
         if (changeInfo.url) {
           const prevAcct = tabAccountCache.get(updatedTabId);
           if (prevAcct && prevAcct.urlIndex !== accountIndexFromUrl(changeInfo.url)) {
@@ -2197,14 +2255,10 @@ export default defineBackground({
           const cacheKey = `${target ? target.tabId : 'none'}:${includeInPageMode ? '1' : '0'}`;
           let stateToSend = stateCache.get(cacheKey);
           if (!stateToSend) {
-            const targetCp = target ? sessionManager.getSlot(target.tabId)?.runtime.getCheckpoint() : null;
-            const isSendingNow = Boolean(
-              targetCp && targetCp.state === 'SEND_RESULT' && targetCp.sendingOutbound,
-            );
             stateToSend = await buildDashboardState(target, {
               includeInPageMode,
               allowCachedSidebar: true,
-              preferFreshCachedSnapshot: isSendingNow,
+              preferFreshCachedSnapshot: true,
             });
             stateCache.set(cacheKey, stateToSend);
           }
@@ -2329,6 +2383,12 @@ export default defineBackground({
         if (workerTarget) {
           workerTarget.dispatchFromTrustedTab(tabId, sender.documentId, msg.event, senderPlatform);
         } else {
+          if (msg.event?.snapshot) {
+            recentTabSnapshotCache.set(tabId, {
+              snapshot: msg.event.snapshot,
+              capturedAtMs: Date.now(),
+            });
+          }
           // Strictly dispatch ONLY to this exact tab's runtime slot — zero cross-tab leakage!
           sessionManager.dispatchAdapterEvent(tabId, sender.documentId, msg.event, senderPlatform);
           if (
@@ -2336,9 +2396,10 @@ export default defineBackground({
             (sessionManager.hasSlot(tabId) || (uiPorts.size > 0 && isTrackedModelTab(tabId)))
           ) {
             cachedSidebarFetchedAtByTab.delete(tabId);
+            lastSyncedTranscriptSigByTab.delete(tabId);
             void syncTabConversationHistory(
               { tabId, platform: senderPlatform },
-              { retryIfEmpty: true },
+              { retryIfEmpty: true, prefetchedSnapshot: msg.event.snapshot },
             ).finally(() => {
               refreshToolbarBadge();
               void broadcastDashboardState();

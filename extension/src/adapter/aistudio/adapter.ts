@@ -3,7 +3,7 @@ import {
   hasUnclosedGcbFence,
   isSnapshotVisiblyEmpty,
 } from '../common/display';
-import { isInsideGcbUi } from '../common/dom';
+import { hasExternalDomMutation, isInsideGcbUi } from '../common/dom';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -467,11 +467,7 @@ export class DomAIStudioAdapter implements PlatformAdapter {
     };
 
     const observer = new MutationObserver((records) => {
-      const external = records.some((r) => {
-        const el = r.target.nodeType === 1 ? (r.target as Element) : r.target.parentElement;
-        return !isInsideGcbUi(el);
-      });
-      if (external) {
+      if (hasExternalDomMutation(records)) {
         scheduleCheck();
       }
     });

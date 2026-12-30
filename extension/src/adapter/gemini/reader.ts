@@ -1,7 +1,6 @@
 import { classifyDomUserTurn } from '../common/dom-turn-classifier';
 import {
-  extractAssistantDisplay,
-  extractAssistantText,
+  extractAssistantTextAndDisplay,
   extractAssistantThinkingStatus,
   extractUserText,
   extractUserTurnBlockText,
@@ -162,16 +161,15 @@ export function readConversationTranscript(
         continue;
       }
       const gcbCodeBlocks = extractGeminiAssistantGcbBlocks(item.el);
-      const rawText = extractAssistantText(item.el);
-      const display = extractAssistantDisplay(
+      const { text: rawText, displayProse } = extractAssistantTextAndDisplay(
         item.el,
         false,
         GEMINI_SELECTORS.gcbCodeBlocks,
         gcbCodeBlocks,
       );
       if (
-        (!display.displayProse && gcbCodeBlocks.length === 0 && !rawText) ||
-        (!display.displayProse && gcbCodeBlocks.length === 0 && isThinkingOnlyPlaceholderText(rawText))
+        (!displayProse && gcbCodeBlocks.length === 0 && !rawText) ||
+        (!displayProse && gcbCodeBlocks.length === 0 && isThinkingOnlyPlaceholderText(rawText))
       ) {
         continue;
       }
@@ -180,7 +178,7 @@ export function readConversationTranscript(
         index: item.roleIdx,
         messageKey: computeStableMessageKey(item.el, 'a', item.roleIdx),
         rawText,
-        displayProse: display.displayProse,
+        displayProse,
         gcbCodeBlocks,
       });
     }
@@ -329,8 +327,6 @@ export function readDomSnapshot(
     ? computeStableMessageKey(lastUser, 'u', userEls.length - 1)
     : null;
 
-  const text = lastAssistant ? extractAssistantText(lastAssistant) : '';
-
   const gcbCodeBlocks = lastAssistant ? extractGeminiAssistantGcbBlocks(lastAssistant) : [];
 
   const stopBtn = queryFirstVisible<HTMLButtonElement>(
@@ -364,6 +360,17 @@ export function readDomSnapshot(
       cloudToolBusy,
   );
   const generating = stopGeneratingActive || busyIndicator;
+
+  const extractedAssistant = lastAssistant
+    ? extractAssistantTextAndDisplay(
+        lastAssistant,
+        generating,
+        GEMINI_SELECTORS.gcbCodeBlocks,
+        gcbCodeBlocks,
+      )
+    : { text: '', displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
+  const text = extractedAssistant.text;
+  const display = extractedAssistant;
 
   let nativeConfirmationPending: string | null = null;
   if (lastAssistant) {
@@ -408,9 +415,6 @@ export function readDomSnapshot(
     }
   }
 
-  const display = lastAssistant
-    ? extractAssistantDisplay(lastAssistant, generating, GEMINI_SELECTORS.gcbCodeBlocks, gcbCodeBlocks)
-    : { displayProse: '', streamingGcbBlock: false, streamingGcbRaw: undefined };
   const hasResponseActions = hasVisibleResponseActions(lastAssistant);
   const thinkingPlaceholderActive = Boolean(
     !generating &&

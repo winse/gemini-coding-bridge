@@ -1,5 +1,11 @@
 import { hasUnclosedGcbFence, isSnapshotVisiblyEmpty } from '../common/display';
-import { isButtonInteractable, isInsideGcbUi, queryAllOrdered, queryFirstVisible } from '../common/dom';
+import {
+  hasExternalDomMutation,
+  isButtonInteractable,
+  isInsideGcbUi,
+  queryAllOrdered,
+  queryFirstVisible,
+} from '../common/dom';
 import {
   AdapterEvent,
   ConversationBinding,
@@ -423,15 +429,8 @@ export class DomGeminiAdapter implements PlatformAdapter {
       }
     };
 
-    const isMutationOutsideGcbUi = (records: MutationRecord[]): boolean =>
-      records.some((r) => {
-        const node = r.target;
-        const el = node.nodeType === 1 ? (node as Element) : node.parentElement;
-        return !isInsideGcbUi(el);
-      });
-
     const observer = new MutationObserver((records) => {
-      if (isMutationOutsideGcbUi(records)) {
+      if (hasExternalDomMutation(records)) {
         scheduleCheck();
       }
     });
