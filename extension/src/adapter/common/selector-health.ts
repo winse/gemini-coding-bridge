@@ -460,11 +460,14 @@ function safeQueryMatchCount(
 
 function sanitizeUiAttrValue(raw: string | null): string | null {
   if (!raw) return null;
-  const cleaned = raw
-    .replace(/\s+/g, ' ')
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
-    .replace(/\b(?:sk-|ghp_|AIza)[A-Za-z0-9_-]{8,}\b/g, '<token>')
-    .trim();
+  let cleaned = raw.replace(/\s+/g, ' ');
+  if (cleaned.includes('@')) {
+    cleaned = cleaned.replace(
+      /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,24}/g,
+      '<email>',
+    );
+  }
+  cleaned = cleaned.replace(/\b(?:sk-|ghp_|AIza)[A-Za-z0-9_-]{8,}\b/g, '<token>').trim();
   if (!cleaned) return null;
   return cleaned.length > 44 ? `${cleaned.slice(0, 41)}...` : cleaned;
 }

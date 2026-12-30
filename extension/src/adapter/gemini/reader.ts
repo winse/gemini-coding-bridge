@@ -30,6 +30,32 @@ export function deriveConversationKey(pathname: string, search = ''): string {
   return deriveGeminiConversationKey(pathname, search);
 }
 
+/**
+ * Lightweight initial baseline read for adapter construction: avoids cloning `lastAssistant`
+ * and serializing prose when only turn count, message key, and conversation key are needed.
+ */
+export function readDomInitialBaseline(
+  doc: Document,
+  locationHref: string,
+): {
+  conversationKey: string;
+  assistantTurnCount: number;
+  assistantMessageKey: string | null;
+} {
+  const url = new URL(locationHref, 'https://gemini.google.com');
+  const conversationKey = deriveConversationKey(url.pathname, url.search);
+  const assistantEls = queryAllOrdered(doc, GEMINI_SELECTORS.assistantMessages);
+  const lastAssistant = assistantEls.length > 0 ? assistantEls[assistantEls.length - 1]! : null;
+  const assistantMessageKey = lastAssistant
+    ? computeStableMessageKey(lastAssistant, 'a', assistantEls.length - 1)
+    : null;
+  return {
+    conversationKey,
+    assistantTurnCount: assistantEls.length,
+    assistantMessageKey,
+  };
+}
+
 export function computeStableMessageKey(el: HTMLElement, prefix: 'a' | 'u', index: number): string {
   const explicitId =
     el.getAttribute('data-message-id') ||

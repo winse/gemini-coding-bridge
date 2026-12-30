@@ -1171,8 +1171,8 @@ function readCurrentEffortLabelFromPanel(panel: HTMLElement, slider: HTMLElement
     return valueText;
   }
 
-  const panelText = (panel.textContent ?? '').replace(/\s+/g, ' ').trim();
-  const zhAnnounce = panelText.match(/([^\s，,。]+)\s*[，,]\s*第\s*\d+\s*项\s*[，,]\s*共\s*\d+\s*项/);
+  const panelText = (panel.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
+  const zhAnnounce = panelText.match(/([^\s，,。]{1,40})\s*[，,]\s*第\s*\d+\s*项\s*[，,]\s*共\s*\d+\s*项/);
   if (zhAnnounce?.[1]) {
     const cleaned = zhAnnounce[1]
       .replace(/^(?:用量更高|用量更低|快速|使用额度消耗更快)+/, '')

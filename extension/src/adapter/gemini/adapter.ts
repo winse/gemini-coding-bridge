@@ -16,7 +16,7 @@ import {
   SendMessageOptions,
   SendReceipt,
 } from '../common/types';
-import { readDomSnapshot } from './reader';
+import { readDomInitialBaseline, readDomSnapshot } from './reader';
 import { GEMINI_SELECTORS } from './selectors';
 import { sendMessageToGemini } from './sender';
 
@@ -94,7 +94,7 @@ export class DomGeminiAdapter implements PlatformAdapter {
       opts.emptyReplyGraceMs ??
       (opts.stabilityCheckMs !== undefined ? Math.max(opts.stabilityCheckMs * 3, 180) : 1500);
 
-    const initial = readDomSnapshot(this.doc, this.win.location.href, this.documentId);
+    const initial = readDomInitialBaseline(this.doc, this.win.location.href);
     this.baselineAssistantCount = initial.assistantTurnCount;
     this.baselineAssistantKey = initial.assistantMessageKey;
     this.lastKnownConversationKey = initial.conversationKey;

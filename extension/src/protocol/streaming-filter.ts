@@ -28,10 +28,152 @@ const FENCE_CLOSE_RE = /^[ \t]*```[ \t]*$/;
 const LEADING_SR_PREFIX_RE = /^(?:#{1,6}[ \t]+)?(?:Gemini\s+said|Gemini\s*[说說]|ChatGPT\s+said|ChatGPT\s*[说說]|Assistant\s+said|Model\s+said|You\s+said|你说|你說)(?:[:：])?\s*/i;
 const CODE_CHROME_LINE_RE =
   /^(?:<\/>\s*)?(?:code\s+snippet|code\s+gcb|json|gcb|代码片段|(?:(?:gcb|json|plaintext|text)\s*)?(?:copy(?:\s+code)?|复制(?:代码)?)|download|下载|generating\s+code|show\s+code|hide\s+code|view\s+code|生成代码中|正在生成代码|显示代码|隐藏代码)\s*$/i;
-const INLINE_CODE_CHROME_BEFORE_RE =
-  /(?:[ \t]*(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|Show\s+code|Hide\s+code|代码片段|生成代码中|显示代码|隐藏代码)(?:[\s]*(?:Show\s+code|Hide\s+code|Copy\s+code|Download|复制代码|下载|显示代码|隐藏代码))*[ \t]*)$/i;
-const TRAILING_CODE_CHROME_RE =
-  /[ \t]*(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|Show\s+code|Hide\s+code|代码片段|生成代码中|显示代码|隐藏代码)(?:[\s]*(?:Show\s+code|Hide\s+code|Copy\s+code|Download|复制代码|下载|显示代码|隐藏代码))*[ \t]*$/i;
+
+// Suffix-only token matchers evaluated strictly on a short tail slice (<= 32 chars)
+// so whitespace runs or long prose never trigger O(N^2) regex backtracking.
+const PRIMARY_ONLY_CHROME_SUFFIX_RE =
+  /(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|代码片段|生成代码中|正在生成代码)$/i;
+const DUAL_CHROME_SUFFIX_RE = /(?:Show\s+code|Hide\s+code|显示代码|隐藏代码)$/i;
+const SECONDARY_ONLY_CHROME_SUFFIX_RE = /(?:Copy\s+code|Download|复制代码|下载)$/i;
+const PARTIAL_OPEN_BRACE_EXACT_RE =
+  /^\{\s*(?:"(?:v(?:"(?:\s*:\s*1(?:\s*,\s*"[a-z]*"?)?)?)?)?)?$/;
+const TRAILING_CODE_SNIPPET_SUFFIX_RE = /(?:Code\s+snippet|代码片段)$/i;
+
+function trimEndHorizontalIndex(s: string, end: number): number {
+  let i = end;
+  while (i > 0) {
+    const code = s.charCodeAt(i - 1);
+    if (code === 32 || code === 9) i -= 1;
+    else break;
+  }
+  return i;
+}
+
+function trimEndWhitespaceIndex(s: string, end: number): number {
+  let i = end;
+  while (i > 0) {
+    const code = s.charCodeAt(i - 1);
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 160) {
+      i -= 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+/**
+ * Strips trailing Gemini / AI Studio code-block chrome labels (`Code snippet`, `Generating code`,
+ * `Show code`, `Hide code`, `Copy code`, `Download`, etc.) from the end of `text` in O(1) time
+ * without unanchored `[ \t]*` regex backtracking.
+ */
+export function stripTrailingCodeChrome(text: string): string {
+  if (!text) return text;
+  let pos = trimEndHorizontalIndex(text, text.length);
+  let bestCut = -1;
+
+  for (let steps = 0; steps < 32 && pos > 0; steps += 1) {
+    const winStart = Math.max(0, pos - 32);
+    const slice = text.slice(winStart, pos);
+
+    const primaryOnly = PRIMARY_ONLY_CHROME_SUFFIX_RE.exec(slice);
+    if (primaryOnly) {
+      bestCut = trimEndHorizontalIndex(text, winStart + primaryOnly.index);
+      break;
+    }
+    const dual = DUAL_CHROME_SUFFIX_RE.exec(slice);
+    if (dual) {
+      const cutPos = winStart + dual.index;
+      bestCut = trimEndHorizontalIndex(text, cutPos);
+      pos = trimEndWhitespaceIndex(text, cutPos);
+      continue;
+    }
+    const secondaryOnly = SECONDARY_ONLY_CHROME_SUFFIX_RE.exec(slice);
+    if (secondaryOnly) {
+      pos = trimEndWhitespaceIndex(text, winStart + secondaryOnly.index);
+      continue;
+    }
+    break;
+  }
+
+  return bestCut !== -1 ? text.slice(0, bestCut) : text;
+}
+
+/**
+ * Strips trailing `Code snippet` / `代码片段` labels from the end of each line in O(N) time.
+ */
+export function stripTrailingCodeSnippetLines(raw: string): string {
+  if (!raw) return raw;
+  if (!raw.includes('snippet') && !raw.includes('Snippet') && !raw.includes('SNIPPET') && !raw.includes('代码片段')) {
+    return raw;
+  }
+  const lines = raw.split('\n');
+  let changed = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const trimmedEnd = trimEndWhitespaceIndex(line, line.length);
+    if (trimmedEnd === 0) continue;
+    const winStart = Math.max(0, trimmedEnd - 24);
+    const m = TRAILING_CODE_SNIPPET_SUFFIX_RE.exec(line.slice(winStart, trimmedEnd));
+    if (m) {
+      const cut = trimEndWhitespaceIndex(line, winStart + m.index);
+      lines[i] = line.slice(0, cut);
+      changed = true;
+    }
+  }
+  return changed ? lines.join('\n') : raw;
+}
+
+/**
+ * O(1) right-anchored replacement for the previous `/([\s\S]*?)(?:Code snippet|...)...$/`
+ * regex, avoiding O(N^2) backtracking on large assistant turns.
+ */
+function matchTrailingOpenCodeBanner(
+  cleaned: string,
+): { prefix: string; matchedTail: string } | null {
+  if (!cleaned) return null;
+  let pos = trimEndWhitespaceIndex(cleaned, cleaned.length);
+  if (pos === 0) return null;
+
+  // 1. Optional partial opening GCB JSON fragment at the very end (`{`, `{"v":1,"type`, etc.)
+  const braceWinStart = Math.max(0, pos - 96);
+  const lastBraceRel = cleaned.slice(braceWinStart, pos).lastIndexOf('{');
+  if (lastBraceRel !== -1) {
+    const braceAbs = braceWinStart + lastBraceRel;
+    if (PARTIAL_OPEN_BRACE_EXACT_RE.test(cleaned.slice(braceAbs, pos))) {
+      pos = trimEndWhitespaceIndex(cleaned, braceAbs);
+    }
+  }
+
+  // 2. Zero or more trailing secondary chrome labels (`Show code`, `Copy code`, `Download`, etc.)
+  for (let steps = 0; steps < 32 && pos > 0; steps += 1) {
+    const winStart = Math.max(0, pos - 32);
+    const slice = cleaned.slice(winStart, pos);
+    const dual = DUAL_CHROME_SUFFIX_RE.exec(slice);
+    if (dual) {
+      pos = trimEndWhitespaceIndex(cleaned, winStart + dual.index);
+      continue;
+    }
+    const sec = SECONDARY_ONLY_CHROME_SUFFIX_RE.exec(slice);
+    if (sec) {
+      pos = trimEndWhitespaceIndex(cleaned, winStart + sec.index);
+      continue;
+    }
+    break;
+  }
+
+  // 3. Required primary banner header (`Code snippet`, `Code Gcb`, `Generating code`, etc.)
+  if (pos === 0) return null;
+  const hdrWinStart = Math.max(0, pos - 32);
+  const hdrMatch = PRIMARY_ONLY_CHROME_SUFFIX_RE.exec(cleaned.slice(hdrWinStart, pos));
+  if (!hdrMatch) return null;
+
+  const prefixEnd = hdrWinStart + hdrMatch.index;
+  return {
+    prefix: cleaned.slice(0, prefixEnd),
+    matchedTail: cleaned.slice(prefixEnd),
+  };
+}
 
 // Standalone machine-generated GCB/1 internal prompt wrapper lines that Gemini occasionally echoes verbatim.
 const ECHOED_RESULTS_HEADER_LINE_RE =
@@ -244,7 +386,7 @@ function stripInlineRenderedGcbJson(input: string): {
 
     const braceStart = match.index;
     const before = input.slice(cursor, braceStart);
-    const cleanedBefore = before.replace(INLINE_CODE_CHROME_BEFORE_RE, '');
+    const cleanedBefore = stripTrailingCodeChrome(before);
     const headProbe = input.slice(braceStart, braceStart + 200);
     const startsAsResults = /"type"\s*:\s*"results"/.test(headProbe);
 
@@ -487,24 +629,22 @@ export function filterStreamingGcbFence(rawText: string): StreamingFilterResult 
     cleaned = cleaned
       .replace(/^[ \t]*```[ \t]*(?:json|gcb)?[ \t]*\r?\n[ \t]*```[ \t]*$/gim, '')
       .split(/\r?\n/)
-      .map((l) => l.replace(TRAILING_CODE_CHROME_RE, '').trimEnd())
+      .map((l) => stripTrailingCodeChrome(l).trimEnd())
       .filter((l) => !CODE_CHROME_LINE_RE.test(l.trim()))
       .join('\n');
   } else {
     // Also strip trailing bare "Code snippet" or AI Studio "Generating code / Show code" header
     // when a DOM code block is just starting (e.g. `{`, `{"v"`, `{"v":1`, `{"v":1,"type"`).
-    const trailingOpen = cleaned.match(
-      /([\s\S]*?)(?:Code\s+snippet|Code\s+Gcb|Generating\s+code|代码片段|生成代码中|正在生成代码)(?:\s*(?:Show\s+code|Hide\s+code|Copy\s+code|Download|复制代码|下载|显示代码|隐藏代码))*(?:\s*\{\s*(?:"(?:v(?:"(?:\s*:\s*1(?:\s*,\s*"[a-z]*"?)?)?)?)?)?)?\s*$/i,
-    );
+    const trailingOpen = matchTrailingOpenCodeBanner(cleaned);
     if (trailingOpen) {
-      const matchedTail = cleaned.slice(trailingOpen[1]!.length);
+      const matchedTail = trailingOpen.matchedTail;
       const isGeneratingBanner = /(?:Generating\s+code|生成代码中|正在生成代码)/i.test(matchedTail);
       if (isGeneratingBanner || matchedTail.includes('{')) {
         const bracePos = matchedTail.indexOf('{');
         if (bracePos >= 0 && !inline.lastFragment) {
           inline.lastFragment = matchedTail.slice(bracePos).trim();
         }
-        cleaned = trailingOpen[1]!;
+        cleaned = trailingOpen.prefix;
         inline.hasUnclosed = true;
       }
     }
@@ -536,8 +676,13 @@ export function filterStreamingGcbFence(rawText: string): StreamingFilterResult 
  * (including Gemini Web's inline "Code snippet" chrome label and "Gemini said" SR prefix)
  * so clean human prose renders in the Workbench without duplicating raw JSON envelopes.
  */
-export function stripRenderedGcbBlocks(rawText: string, gcbCodeBlocks?: readonly string[]): string {
+export function stripRenderedGcbBlocks(
+  rawText: string,
+  gcbCodeBlocks?: readonly string[],
+  opts?: { alreadyFiltered?: boolean },
+): string {
   let working = rawText.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/\u00A0/g, ' ');
+  let removedExplicitBlock = false;
 
   if (gcbCodeBlocks && gcbCodeBlocks.length > 0) {
     for (const block of gcbCodeBlocks) {
@@ -545,7 +690,8 @@ export function stripRenderedGcbBlocks(rawText: string, gcbCodeBlocks?: readonly
       if (!needle) continue;
       let idx = working.indexOf(needle);
       while (idx !== -1) {
-        const before = working.slice(0, idx).replace(INLINE_CODE_CHROME_BEFORE_RE, '');
+        removedExplicitBlock = true;
+        const before = stripTrailingCodeChrome(working.slice(0, idx));
         const after = working.slice(idx + needle.length);
         const sep = before.length > 0 && after.trim().length > 0 ? '\n' : '';
         working = `${before}${sep}${after}`;
@@ -554,14 +700,16 @@ export function stripRenderedGcbBlocks(rawText: string, gcbCodeBlocks?: readonly
     }
   }
 
-  const filtered = filterStreamingGcbFence(working);
-  let cleaned = filtered.visibleProse;
+  let cleaned =
+    opts?.alreadyFiltered && !removedExplicitBlock
+      ? working
+      : filterStreamingGcbFence(working).visibleProse;
 
   if (gcbCodeBlocks && gcbCodeBlocks.length > 0) {
     cleaned = cleaned
       .replace(/^[ \t]*```[ \t]*(?:json|gcb)?[ \t]*\r?\n[ \t]*```[ \t]*$/gim, '')
       .split(/\r?\n/)
-      .map((line) => line.replace(TRAILING_CODE_CHROME_RE, '').trimEnd())
+      .map((line) => stripTrailingCodeChrome(line).trimEnd())
       .filter((line) => !CODE_CHROME_LINE_RE.test(line.trim()) && line.trim() !== '`')
       .join('\n');
   }

@@ -7,7 +7,10 @@ import { ConversationTranscript, DomTranscriptTurn } from '../adapter/common/typ
 import { DEFAULT_MAX_ROUNDS, hasRoundLimit } from '../agent/turn-gate';
 import { PermissionMode } from '../native/client';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
-import { stripRenderedGcbBlocks } from '../protocol/streaming-filter';
+import {
+  stripRenderedGcbBlocks,
+  stripTrailingCodeSnippetLines,
+} from '../protocol/streaming-filter';
 import {
   describeToolCallActivity,
   isAttentionPausedCheckpoint,
@@ -686,9 +689,9 @@ function buildDomCandidates(turns: readonly DomTranscriptTurn[]): {
         latestGcbSessionId = meta.session;
       }
     }
-    const prose = stripRenderedGcbBlocks(turn.displayProse ?? turn.rawText ?? '')
-      .replace(/\s*(?:Code\s+snippet|代码片段)\s*$/gim, '')
-      .trim();
+    const prose = stripTrailingCodeSnippetLines(
+      stripRenderedGcbBlocks(turn.displayProse ?? turn.rawText ?? ''),
+    ).trim();
     const norm = normalizeComparable(prose);
     const normSummary = meta?.summary ? normalizeComparable(meta.summary) : '';
 

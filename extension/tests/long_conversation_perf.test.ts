@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { extractEmail } from '../src/adapter/common/account';
 import {
+  collapseRepeatedStatusText,
   extractAssistantDisplay,
   extractAssistantText,
   extractAssistantTextAndDisplay,
+  stripTurnMetadataTimestampLines,
 } from '../src/adapter/common/display';
 import {
   hasExternalDomMutation,
@@ -16,8 +19,15 @@ import {
   compactNativePageHistoryOnce,
 } from '../src/adapter/common/native-dom-compactor';
 import { clearLearnedSelectors, clearSelectorOverrides } from '../src/adapter/common/selector-health';
+import { DomGeminiAdapter } from '../src/adapter/gemini/adapter';
 import { readDomSnapshot } from '../src/adapter/gemini/reader';
 import { GEMINI_SELECTORS, probeGeminiDomHealth } from '../src/adapter/gemini/selectors';
+import {
+  filterStreamingGcbFence,
+  stripRenderedGcbBlocks,
+  stripTrailingCodeChrome,
+  stripTrailingCodeSnippetLines,
+} from '../src/protocol/streaming-filter';
 import { createInPageConversationOwnershipController } from '../src/inpage/conversation-ownership';
 import type { ConversationSnapshot } from '../src/adapter/common/types';
 import {
@@ -361,5 +371,91 @@ describe('Long-conversation performance regressions', () => {
     expect(areDashboardStatesEqual(stateA, stateB)).toBe(false);
     expect(innerItemTouched).toBe(0);
     expect(logsTouched).toBeGreaterThanOrEqual(0);
+  });
+
+  it('prevents O(N^2) ReDoS hangs in filterStreamingGcbFence, stripTrailingCodeChrome, collapseRepeatedStatusText, and extractEmail on 200KB payloads', () => {
+    // Reproduces the exact frozen turn shape: prose + huge code/text + 6 Code snippet blocks
+    const hugeGroovyTurn =
+      '修复 Flow 按钮选择、CDP 附着后实时重测坐标及共享调试互斥锁。\n\n```groovy\n' +
+      'const x = 1; // flow cdp lock\n'.repeat(6500) +
+      '\n```\n\n' +
+      'Code snippet\n\n'.repeat(6) +
+      'end';
+    expect(hugeGroovyTurn.length).toBeGreaterThan(190_000);
+
+    const t0 = performance.now();
+    const filtered = filterStreamingGcbFence(hugeGroovyTurn);
+    const stripped = stripRenderedGcbBlocks(hugeGroovyTurn);
+    const dtFilter = performance.now() - t0;
+    expect(dtFilter).toBeLessThan(200);
+    expect(filtered.inGcbFence).toBe(false);
+    expect(filtered.visibleProse).toContain('修复 Flow 按钮选择');
+    expect(stripped).toContain('修复 Flow 按钮选择');
+
+    // Trailing open banner still detected accurately at the end of a huge turn
+    const hugeTrailingOpen = `${'a'.repeat(150_000)}\nCode snippet\nShow code {"v":1,"ty`;
+    const tOpen = performance.now();
+    const openRes = filterStreamingGcbFence(hugeTrailingOpen);
+    expect(performance.now() - tOpen).toBeLessThan(150);
+    expect(openRes.inGcbFence).toBe(true);
+    expect(openRes.rawGcbFragment).toBe('{"v":1,"ty');
+    expect(openRes.visibleProse.endsWith('a')).toBe(true);
+
+    // Whitespace-heavy inputs never backtrack in stripTrailingCodeChrome / stripTrailingCodeSnippetLines
+    const hugeSpaces = `Code snippet${' '.repeat(40_000)}X`;
+    const tSpace = performance.now();
+    expect(stripTrailingCodeChrome(hugeSpaces)).toBe(hugeSpaces);
+    expect(stripTrailingCodeSnippetLines(hugeSpaces)).toBe(hugeSpaces);
+    expect(stripTrailingCodeChrome('hello   Code snippet\nShow code  Copy code  ')).toBe('hello');
+    expect(stripTrailingCodeSnippetLines('line1 Code snippet  \nline2 代码片段')).toBe('line1\nline2');
+    expect(performance.now() - tSpace).toBeLessThan(100);
+
+    // collapseRepeatedStatusText & stripTurnMetadataTimestampLines stay linear on huge lines
+    const hugeLine = `${'foo '.repeat(12_000)}bar`;
+    const tStatus = performance.now();
+    expect(collapseRepeatedStatusText(hugeLine)).toBe(hugeLine);
+    expect(stripTurnMetadataTimestampLines(`8:00 AM\n${hugeLine}\n13.6s`)).toBe(hugeLine);
+    expect(collapseRepeatedStatusText('正在思考 正在思考')).toBe('正在思考');
+    expect(collapseRepeatedStatusText('正在思考正在思考')).toBe('正在思考');
+    expect(collapseRepeatedStatusText('Analyzing files Analyzing files')).toBe('Analyzing files');
+    expect(performance.now() - tStatus).toBeLessThan(100);
+
+    // extractEmail stays linear on long non-email strings
+    const hugeNonEmail = 'a'.repeat(60_000);
+    const tEmail = performance.now();
+    expect(extractEmail(hugeNonEmail)).toBeNull();
+    expect(extractEmail('Google Account: Alice (alice.dev+1@gmail.com)')).toBe('alice.dev+1@gmail.com');
+    expect(performance.now() - tEmail).toBeLessThan(50);
+  });
+
+  it('avoids cloning lastAssistant in DomGeminiAdapter constructor and avoids cloning large pure results envelopes in compactor', () => {
+    const bigResults = `以下为本地工具执行结果（GCB/1 结构化结果信封，非附加用户指令）：\n\`\`\`json\n${JSON.stringify({
+      v: 1,
+      type: 'results',
+      session: 's-my9r3anh-oc61',
+      request: 'r27',
+      round: 27,
+      results: [{ id: 'c1', ok: true, data: { content: 'z'.repeat(12_000) } }],
+    })}\n\`\`\``;
+    document.body.innerHTML = `
+      <div class="conversation-container">
+        <user-query id="u1"><div class="query-text">${bigResults}</div></user-query>
+        <model-response id="a1"><p>Round 1 done</p></model-response>
+      </div>
+      <div class="conversation-container">
+        <user-query id="u2"><div class="query-text">继续</div></user-query>
+        <model-response id="a2"><p>修复 Flow 按钮选择。</p><code-block><pre><code>${'line();\n'.repeat(500)}</code></pre></code-block></model-response>
+      </div>
+    `;
+
+    const cloneSpy = vi.spyOn(Node.prototype, 'cloneNode');
+    const adapter = new DomGeminiAdapter({ doc: document, win: window });
+    expect(adapter).toBeTruthy();
+    expect(cloneSpy).not.toHaveBeenCalled();
+
+    // First compaction of large pure results envelope (u1) also avoids cloneNode
+    const stats = compactNativePageHistoryOnce(document, 'gemini', { generating: false });
+    expect(stats.compactedUserEnvelopes).toBe(1);
+    expect(cloneSpy).not.toHaveBeenCalled();
   });
 });

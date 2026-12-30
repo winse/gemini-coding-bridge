@@ -106,8 +106,10 @@ export function createInPageConversationOwnershipController(
     void Promise.resolve(options.checkOwnership(req))
       .then((resp) => {
         if (disposed || !options.isContextValid() || seq !== checkSeq) return;
-        const liveSnap = options.readSnapshot();
-        if (liveSnap.conversationKey !== targetKey) return;
+        const liveConvKey = options.readConversationKeyFromUrl
+          ? options.readConversationKeyFromUrl()
+          : options.readSnapshot().conversationKey;
+        if (liveConvKey !== targetKey) return;
         if (resp?.ok && typeof resp.isExternal === 'boolean') {
           lastResolvedConvKey = targetKey;
           if (resp.isExternal) {
@@ -264,8 +266,10 @@ export function createInPageConversationOwnershipController(
       allowAutoRestore?: boolean;
     }) {
       if (disposed || !options.isContextValid()) return;
-      const liveSnap = options.readSnapshot();
-      if (liveSnap.conversationKey !== params.conversationKey) return;
+      const liveConvKey = options.readConversationKeyFromUrl
+        ? options.readConversationKeyFromUrl()
+        : options.readSnapshot().conversationKey;
+      if (liveConvKey !== params.conversationKey) return;
       clearRetryTimer();
       checkSeq += 1;
       lastSeenConvKey = params.conversationKey;

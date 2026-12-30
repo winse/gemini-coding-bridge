@@ -1,4 +1,7 @@
-import { stripRenderedGcbBlocks } from '../../protocol/streaming-filter';
+import {
+  stripRenderedGcbBlocks,
+  stripTrailingCodeSnippetLines,
+} from '../../protocol/streaming-filter';
 import {
   ActivityLogEntry,
   BackgroundJobRecord,
@@ -68,9 +71,7 @@ export interface ChatStreamRenderContext {
 export function sanitizeAssistantProse(store: ChatStreamStore, raw: string): string {
   const cached = store.sanitizeProseCache.get(raw);
   if (cached !== undefined) return cached;
-  const cleaned = stripRenderedGcbBlocks(raw)
-    .replace(/\s*(?:Code\s+snippet|代码片段)\s*$/gim, '')
-    .trim();
+  const cleaned = stripTrailingCodeSnippetLines(stripRenderedGcbBlocks(raw)).trim();
   if (store.sanitizeProseCache.size >= 512) {
     const oldestKey = store.sanitizeProseCache.keys().next().value;
     if (oldestKey !== undefined) store.sanitizeProseCache.delete(oldestKey);

@@ -1,4 +1,4 @@
-import { classifyDomUserTurn } from './dom-turn-classifier';
+import { ClassifiedDomUserTurn, classifyDomUserTurn } from './dom-turn-classifier';
 import {
   extractUserText,
   extractUserTurnBlockText,
@@ -212,13 +212,24 @@ function formatSizeKb(bytes: number): string {
 }
 
 function extractRoundNumberFromText(text: string): number | null {
-  const match = text.match(/"round"\s*:\s*(\d+)/) || text.match(/第\s*(\d+)\s*轮/) || text.match(/r(\d+)\.txt/i);
+  const probe =
+    text.length > 2048 ? `${text.slice(0, 1024)}\n${text.slice(text.length - 1024)}` : text;
+  const match =
+    probe.match(/"round"\s*:\s*(\d+)/) ||
+    probe.match(/第\s*(\d+)\s*轮/) ||
+    probe.match(/r(\d+)\.txt/i);
   if (match?.[1]) {
     const n = Number.parseInt(match[1], 10);
     if (Number.isFinite(n) && n > 0) return n;
   }
   return null;
 }
+
+const COMPACTOR_FAST_GCB_HINT_RE =
+  /GCB\/1|GCB_MENTION_CONTEXT_START|\[(?:本轮标识|下轮回显标识|系统节奏提醒|协议自愈提醒|格式提醒|后台异步作业|后台等待已唤醒|文件锁冲突|用户追问|用户在生成中|用户在执行中|主代理追加指令)|你是当前用户授权|以下(?:为|是)本地工具|上一条回复中的\s*GCB\/1/;
+
+const COMPACTOR_PURE_RESULTS_PREFIX_RE =
+  /^(?:(?:You\s+said|你说|你說)(?:[:：])?\s*)?以下为本地工具执行结果\s*[（(]GCB\/1/;
 
 function classifyUserEnvelopeKind(text: string): { kind: CompactorPillKind; title: string } {
   if (
@@ -620,12 +631,31 @@ function compactUserEnvelopeTurn(
     return compacted;
   };
 
-  const rawText = extractUserTurnBlockText(userEl) || extractUserText(userEl);
+  const quickText = (userEl.textContent ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .trim();
+  if (!quickText) return recordUserScan(false);
+
+  // Fast path 1: plain non-GCB user message -> skip expensive DOM cloneNode(true) entirely.
+  if (quickText.length < 4000 && !COMPACTOR_FAST_GCB_HINT_RE.test(quickText)) {
+    return recordUserScan(false);
+  }
+
+  // Fast path 2: large pure machine-generated GCB/1 tool-results turn -> skip DOM cloneNode(true).
+  const isPureLargeResultsEnvelope =
+    quickText.length > 2048 &&
+    COMPACTOR_PURE_RESULTS_PREFIX_RE.test(quickText.slice(0, 200)) &&
+    !quickText.includes('[GCB_MENTION_CONTEXT_START]');
+
+  const rawText = isPureLargeResultsEnvelope
+    ? quickText
+    : extractUserTurnBlockText(userEl) || extractUserText(userEl);
   if (!rawText) return recordUserScan(false);
 
   // V9: Collapse [GCB_MENTION_CONTEXT_START]...[GCB_MENTION_CONTEXT_END] child paragraph blocks inside
   // historical user turns while keeping the user's natural language prompt 100% visible!
-  if (rawText.includes('[GCB_MENTION_CONTEXT_START]')) {
+  if (!isPureLargeResultsEnvelope && rawText.includes('[GCB_MENTION_CONTEXT_START]')) {
     const blockEls = Array.from(userEl.querySelectorAll<HTMLElement>('p, div, pre')).filter(
       (n) => !isInsideGcbUi(n) && n.getAttribute(COMPACTOR_PILL_ATTR) !== 'true',
     );
@@ -673,7 +703,9 @@ function compactUserEnvelopeTurn(
     }
   }
 
-  const classified = classifyDomUserTurn(rawText);
+  const classified: ClassifiedDomUserTurn = isPureLargeResultsEnvelope
+    ? { isInternalGcbEnvelope: true, hasGcbWrapper: true }
+    : classifyDomUserTurn(rawText);
   if (!classified.isInternalGcbEnvelope) {
     return recordUserScan(false);
   }

@@ -106,16 +106,124 @@ const INLINE_FORMATTING_TAGS = new Set([
 const INLINE_ICON_OR_SPINNER_SELECTOR =
   'svg, img, mat-icon, .material-icons, .material-symbols-outlined, .google-symbols, mat-progress-spinner, mat-spinner';
 
-function shouldInsertInlineElementSpace(
-  prevChunk: string,
-  nextChunk: string,
+function trimEndHorizontal(s: string): string {
+  let end = s.length;
+  while (end > 0) {
+    const code = s.charCodeAt(end - 1);
+    if (code === 32 || code === 9) end -= 1;
+    else break;
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function stripHorizontalSpaceBeforeNewline(s: string): string {
+  if (!s.includes('\n')) return s;
+  const lines = s.split('\n');
+  let changed = false;
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const trimmed = trimEndHorizontal(lines[i]!);
+    if (trimmed !== lines[i]) {
+      lines[i] = trimmed;
+      changed = true;
+    }
+  }
+  return changed ? lines.join('\n') : s;
+}
+
+function collapseNewlinesToSpace(s: string): string {
+  if (!s.includes('\n')) return s;
+  const lines = s.split(/\n+/);
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const seg = lines[i]!;
+    if (i === 0) out.push(seg.trimEnd());
+    else if (i === lines.length - 1) out.push(seg.trimStart());
+    else out.push(seg.trim());
+  }
+  return out.join(' ');
+}
+
+function trimStartHorizontal(s: string): string {
+  let start = 0;
+  while (start < s.length) {
+    const code = s.charCodeAt(start);
+    if (code === 32 || code === 9) start += 1;
+    else break;
+  }
+  return start === 0 ? s : s.slice(start);
+}
+
+function collapseHorizNewlinesToSpace(s: string): string {
+  if (!s.includes('\n')) return s;
+  const lines = s.split('\n');
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const seg = lines[i]!;
+    if (i === 0) out.push(trimEndHorizontal(seg));
+    else if (i === lines.length - 1) out.push(trimStartHorizontal(seg));
+    else out.push(trimStartHorizontal(trimEndHorizontal(seg)));
+  }
+  return out.join(' ');
+}
+
+interface SubtreeBoundaryInfo {
+  nonEmpty: boolean;
+  firstChunk: string;
+  lastChunk: string;
+  hasInternalSpace: boolean;
+}
+
+function inspectOutRangeBoundary(out: readonly string[], startIdx: number): SubtreeBoundaryInfo {
+  let firstChunk = '';
+  let lastChunk = '';
+  for (let i = startIdx; i < out.length; i += 1) {
+    const c = out[i]!;
+    if (c.length === 0) continue;
+    if (!firstChunk) firstChunk = c;
+    lastChunk = c;
+  }
+  if (!firstChunk) {
+    return { nonEmpty: false, firstChunk: '', lastChunk: '', hasInternalSpace: false };
+  }
+  // Check whether the trimmed range contains internal whitespace without joining giant subtrees.
+  let seenNonWs = false;
+  let seenWsAfterNonWs = false;
+  let hasInternalSpace = false;
+  for (let i = startIdx; i < out.length && !hasInternalSpace; i += 1) {
+    const c = out[i]!;
+    for (let j = 0; j < c.length; j += 1) {
+      const ch = c.charCodeAt(j);
+      const isWs = ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 160;
+      if (isWs) {
+        if (seenNonWs) seenWsAfterNonWs = true;
+      } else {
+        if (seenWsAfterNonWs) {
+          hasInternalSpace = true;
+          break;
+        }
+        seenNonWs = true;
+      }
+    }
+  }
+  return { nonEmpty: true, firstChunk, lastChunk, hasInternalSpace };
+}
+
+function shouldInsertInlineElementSpaceByBoundary(
+  prevLastChunk: string,
+  prevHasInternalSpace: boolean,
+  nextFirstChunk: string,
   nextEl: HTMLElement,
 ): boolean {
-  if (!prevChunk || !nextChunk || /\s$/.test(prevChunk) || /^\s/.test(nextChunk)) {
+  if (
+    !prevLastChunk ||
+    !nextFirstChunk ||
+    /\s$/.test(prevLastChunk) ||
+    /^\s/.test(nextFirstChunk)
+  ) {
     return false;
   }
-  const prevLast = prevChunk[prevChunk.length - 1]!;
-  const nextFirst = nextChunk[0]!;
+  const prevLast = prevLastChunk[prevLastChunk.length - 1]!;
+  const nextFirst = nextFirstChunk[0]!;
   if (
     /[\s([{"'“‘—–/-]$/.test(prevLast) ||
     /^[\s)\]}.,;:!?，。；：！？'"”’/-]/.test(nextFirst)
@@ -133,7 +241,7 @@ function shouldInsertInlineElementSpace(
     return true;
   }
   if (
-    /\s/.test(prevChunk.trim()) &&
+    prevHasInternalSpace &&
     /[A-Za-z0-9:]/.test(prevLast) &&
     /[A-Za-z0-9\u4e00-\u9fff]/.test(nextFirst)
   ) {
@@ -198,21 +306,40 @@ export function collapseRepeatedStatusText(raw: string): string {
     .replace(/\s+/g, ' ')
     .replace(/\b(Connecting|Connected)\s+to(?=[A-Z\u4e00-\u9fff])/g, '$1 to ')
     .trim();
-  if (s.length < 4) return s;
+  if (s.length < 4 || s.length > 360) return s;
 
-  const spacedMatch = s.match(/^(.{2,}?)(?:\s+\1)+$/);
-  if (spacedMatch?.[1]) {
-    const unit = spacedMatch[1].trim();
-    if (unit.length >= 2) {
-      return unit;
+  // O(N) spaced repetition check (replaces `/^(.{2,}?)(?:\s+\1)+$/` without regex backtracking)
+  const parts = s.split(' ');
+  if (parts.length >= 2) {
+    const halfParts = Math.floor(parts.length / 2);
+    for (let p = 1; p <= halfParts; p += 1) {
+      if (parts.length % p !== 0) continue;
+      let match = true;
+      for (let i = p; i < parts.length; i += 1) {
+        if (parts[i] !== parts[i % p]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        const unit = parts.slice(0, p).join(' ').trim();
+        if (unit.length >= 2) {
+          return unit;
+        }
+      }
     }
   }
 
-  const gluedMatch = s.match(/^(.{3,}?)\1+$/);
-  if (gluedMatch?.[1]) {
-    const unit = gluedMatch[1].trim();
-    if (unit.length >= 3) {
-      return unit;
+  // O(N) glued repetition check via minimal period `(s + s).indexOf(s, 1)` (replaces `/^(.{3,}?)\1+$/`)
+  const minPeriod = (s + s).indexOf(s, 1);
+  if (minPeriod > 0 && minPeriod < s.length && s.length % minPeriod === 0) {
+    for (let unitLen = minPeriod; unitLen <= s.length / 2; unitLen += minPeriod) {
+      if (unitLen >= 3 && s.length % unitLen === 0) {
+        const unit = s.slice(0, unitLen).trim();
+        if (unit.length >= 3) {
+          return unit;
+        }
+      }
     }
   }
 
@@ -221,7 +348,7 @@ export function collapseRepeatedStatusText(raw: string): string {
 
 function isTurnChromeMetadataLine(trimmed: string): boolean {
   const clean = normalizeMetadataProbeLine(trimmed);
-  if (!clean) return false;
+  if (!clean || clean.length > 200) return false;
   const collapsed = collapseRepeatedStatusText(clean);
   return (
     TURN_METADATA_TIMESTAMP_LINE_RE.test(collapsed) ||
@@ -442,8 +569,7 @@ function serializeTableElement(tableEl: HTMLElement, listDepth: number, out: str
         aligns[cIdx] =
           alignRaw === 'center' ? 'center' : alignRaw === 'right' ? 'right' : 'left';
       }
-      return serializeInlineChildren(cell, listDepth)
-        .replace(/\s*\n+\s*/g, ' ')
+      return collapseNewlinesToSpace(serializeInlineChildren(cell, listDepth))
         .replace(/\|/g, '\\|')
         .trim();
     });
@@ -721,21 +847,21 @@ function normalizeSerializedMarkdown(raw: string): string {
   for (const line of lines) {
     if (/^[ \t]*```/.test(line)) {
       inFence = !inFence;
-      cleaned.push(line.replace(/[ \t]+$/, ''));
+      cleaned.push(trimEndHorizontal(line));
       continue;
     }
     if (inFence) {
-      cleaned.push(line.replace(/[ \t]+$/, ''));
+      cleaned.push(trimEndHorizontal(line));
       continue;
     }
-    const rtrimmed = line.replace(/[ \t]+$/, '');
+    const rtrimmed = trimEndHorizontal(line);
     // Preserve intentional indentation on nested markdown list items (`  - `, `  1. `)
     if (/^[ \t]+(?:[-*]|\d+\.)\s+\S/.test(rtrimmed)) {
       cleaned.push(rtrimmed);
     } else if (/^>/.test(rtrimmed) || /^:::/.test(rtrimmed) || /^\|/.test(rtrimmed)) {
       cleaned.push(rtrimmed);
     } else {
-      cleaned.push(rtrimmed.replace(/^[ \t]+/, ''));
+      cleaned.push(trimStartHorizontal(rtrimmed));
     }
   }
   return cleaned
@@ -756,10 +882,7 @@ function serializeListItem(
   let inlineBuf: string[] = [];
 
   const flushInline = () => {
-    const joined = inlineBuf
-      .join('')
-      .replace(/\r\n/g, '\n')
-      .replace(/[ \t]+\n/g, '\n')
+    const joined = stripHorizontalSpaceBeforeNewline(inlineBuf.join('').replace(/\r\n/g, '\n'))
       .replace(/\n[ \t]+/g, '\n')
       .replace(/\n{2,}/g, '\n')
       .trim();
@@ -789,11 +912,7 @@ function serializeListItem(
             grand.nodeType === 1 &&
             ((grand as HTMLElement).tagName === 'UL' || (grand as HTMLElement).tagName === 'OL')
           ) {
-            const pText = pParts
-              .join('')
-              .replace(/\r\n/g, '\n')
-              .replace(/[ \t]*\n[ \t]*/g, ' ')
-              .trim();
+            const pText = collapseHorizNewlinesToSpace(pParts.join('').replace(/\r\n/g, '\n')).trim();
             if (pText) leadSegments.push(pText);
             pParts.length = 0;
             const subParts: string[] = [];
@@ -804,10 +923,7 @@ function serializeListItem(
             serializeCleanDomText(grand, pParts, listDepth);
           }
         }
-        const pText = pParts
-          .join('')
-          .replace(/\r\n/g, '\n')
-          .replace(/[ \t]+\n/g, '\n')
+        const pText = stripHorizontalSpaceBeforeNewline(pParts.join('').replace(/\r\n/g, '\n'))
           .replace(/\n[ \t]+/g, '\n')
           .replace(/\n{2,}/g, '\n')
           .trim();
@@ -1011,14 +1127,16 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
   const isBlock = BLOCK_TAG_NAMES.has(tag);
   if (isBlock) out.push('\n');
   let prevChildWasElement = false;
-  let prevElementChunk = '';
+  let prevElementLastChunk = '';
+  let prevElementHasSpace = false;
   for (const child of Array.from(el.childNodes)) {
     if (child.nodeType === 3) {
       const val = child.nodeValue ?? '';
       if (val) {
         out.push(val);
         prevChildWasElement = false;
-        prevElementChunk = '';
+        prevElementLastChunk = '';
+        prevElementHasSpace = false;
       }
       continue;
     }
@@ -1026,18 +1144,24 @@ function serializeCleanDomText(node: Node, out: string[], listDepth = 0): void {
     const childEl = child as HTMLElement;
     const startIdx = out.length;
     serializeCleanDomText(childEl, out, listDepth);
-    const childText = out.slice(startIdx).join('');
-    if (!childText) continue;
+    const bounds = inspectOutRangeBoundary(out, startIdx);
+    if (!bounds.nonEmpty) continue;
     const isFmt = INLINE_FORMATTING_TAGS.has(childEl.tagName);
     if (
       prevChildWasElement &&
       !isFmt &&
-      shouldInsertInlineElementSpace(prevElementChunk, childText, childEl)
+      shouldInsertInlineElementSpaceByBoundary(
+        prevElementLastChunk,
+        prevElementHasSpace,
+        bounds.firstChunk,
+        childEl,
+      )
     ) {
       out.splice(startIdx, 0, ' ');
     }
     prevChildWasElement = !isFmt && !BLOCK_TAG_NAMES.has(childEl.tagName);
-    prevElementChunk = childText;
+    prevElementLastChunk = bounds.lastChunk;
+    prevElementHasSpace = bounds.hasInternalSpace;
   }
   if (tag === 'P') {
     out.push('\n\n');
@@ -1382,7 +1506,7 @@ function extractAssistantDisplayFromPreparedClone(
   const textFiltered = filterStreamingGcbFence(rawSerialized);
   const cleanedRaw =
     gcbCodeBlocks.length > 0
-      ? stripRenderedGcbBlocks(textFiltered.visibleProse, gcbCodeBlocks)
+      ? stripRenderedGcbBlocks(textFiltered.visibleProse, gcbCodeBlocks, { alreadyFiltered: true })
       : textFiltered.visibleProse;
   const cleaned = stripTurnMetadataTimestampLines(cleanedRaw);
 
@@ -1409,6 +1533,10 @@ export function isStandaloneGcbV1Json(raw: string): boolean {
   if (!normalized.startsWith('{') || !normalized.endsWith('}')) {
     return false;
   }
+  const head = normalized.slice(0, 240);
+  if (!/"v"\s*:\s*1\b/.test(head) || !/"type"\s*:\s*"(?:calls|ask|done)"/.test(head)) {
+    return false;
+  }
   try {
     const parsed = JSON.parse(normalized) as Record<string, unknown>;
     return Boolean(
@@ -1426,6 +1554,10 @@ export function isStandaloneGcbV1Json(raw: string): boolean {
 export function isStandaloneGcbResultsJson(raw: string): boolean {
   const normalized = normalizeCodeBlockText(raw);
   if (!normalized.startsWith('{') || !normalized.endsWith('}')) {
+    return false;
+  }
+  const head = normalized.slice(0, 240);
+  if (!/"v"\s*:\s*1\b/.test(head) || !/"type"\s*:\s*"results"/.test(head)) {
     return false;
   }
   try {
@@ -1523,12 +1655,13 @@ export function extractUserTurnBlockText(el: HTMLElement): string {
   }
   const out: string[] = [];
   serializeUserBlockText(clone, out);
-  const normalized = out
-    .join('')
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/\u00A0/g, ' ')
-    .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
+  const normalized = stripHorizontalSpaceBeforeNewline(
+    out
+      .join('')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\u00A0/g, ' ')
+      .replace(/\r\n/g, '\n'),
+  )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return stripTurnMetadataTimestampLines(normalized);
@@ -1675,14 +1808,26 @@ export function cleanThinkingStatusCandidate(raw: string): string | null {
   if (!cleaned) return null;
 
   // Strip trailing timestamp or elapsed duration glued onto thought headers (e.g. "... 13.6s", "... 8:00 AM25.9s")
-  cleaned = cleaned
-    .replace(
-      /(?:\s*[·•|-]\s*|\s+)(?:\d{1,2}:\d{2}\s*(?:AM|PM)|(?:上午|下午)?\s*\d{1,2}:\d{2})(?:\s*(?:·|•|-)?\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?$/i,
-      '',
-    )
-    .replace(/(?:\s*[·•|-]\s*|\s+)(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i, '')
-    .replace(/^[\s•·.…\-–—*⚡✨💭🧠]+/, '')
-    .trim();
+  // Evaluated strictly on a short tail slice (<= 48 chars) to prevent O(N^2) backtracking on long inputs.
+  if (cleaned.length <= 48) {
+    cleaned = cleaned
+      .replace(
+        /(?:\s*[·•|-]\s*|\s+)(?:\d{1,2}:\d{2}\s*(?:AM|PM)|(?:上午|下午)?\s*\d{1,2}:\d{2})(?:\s*(?:·|•|-)?\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?$/i,
+        '',
+      )
+      .replace(/(?:\s*[·•|-]\s*|\s+)(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i, '');
+  } else {
+    const tailOffset = cleaned.length - 48;
+    const strippedTail = cleaned
+      .slice(tailOffset)
+      .replace(
+        /(?:\s*[·•|-]\s*|\s+)(?:\d{1,2}:\d{2}\s*(?:AM|PM)|(?:上午|下午)?\s*\d{1,2}:\d{2})(?:\s*(?:·|•|-)?\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)?$/i,
+        '',
+      )
+      .replace(/(?:\s*[·•|-]\s*|\s+)(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s$/i, '');
+    cleaned = `${cleaned.slice(0, tailOffset)}${strippedTail}`;
+  }
+  cleaned = cleaned.replace(/^[\s•·.…\-–—*⚡✨💭🧠]+/, '').trim();
   cleaned = collapseRepeatedStatusText(cleaned);
   cleaned = cleaned.replace(/\b(Connecting|Connected)\s+to(?=[A-Z\u4e00-\u9fff])/g, '$1 to ');
   if (!cleaned) return null;
@@ -1773,14 +1918,16 @@ function collectCleanTextLinesFromNode(
     const isBreak = THOUGHT_LINE_BREAK_TAGS.has(tag);
     if (isBreak) out.push('\n');
     let prevChildWasElement = false;
-    let prevElementChunk = '';
+    let prevElementLastChunk = '';
+    let prevElementHasSpace = false;
     for (const child of Array.from(h.childNodes)) {
       if (child.nodeType === 3) {
         const val = child.nodeValue ?? '';
         if (val) {
           out.push(val);
           prevChildWasElement = false;
-          prevElementChunk = '';
+          prevElementLastChunk = '';
+          prevElementHasSpace = false;
         }
         continue;
       }
@@ -1788,18 +1935,24 @@ function collectCleanTextLinesFromNode(
       const childEl = child as HTMLElement;
       const startIdx = out.length;
       walk(childEl);
-      const childText = out.slice(startIdx).join('');
-      if (!childText) continue;
+      const bounds = inspectOutRangeBoundary(out, startIdx);
+      if (!bounds.nonEmpty) continue;
       const isFmt = INLINE_FORMATTING_TAGS.has(childEl.tagName);
       if (
         prevChildWasElement &&
         !isFmt &&
-        shouldInsertInlineElementSpace(prevElementChunk, childText, childEl)
+        shouldInsertInlineElementSpaceByBoundary(
+          prevElementLastChunk,
+          prevElementHasSpace,
+          bounds.firstChunk,
+          childEl,
+        )
       ) {
         out.splice(startIdx, 0, ' ');
       }
       prevChildWasElement = !isFmt && !THOUGHT_LINE_BREAK_TAGS.has(childEl.tagName);
-      prevElementChunk = childText;
+      prevElementLastChunk = bounds.lastChunk;
+      prevElementHasSpace = bounds.hasInternalSpace;
     }
     if (isBreak) out.push('\n');
   };

@@ -20,7 +20,7 @@ export interface AccountIdentity {
   source: 'dom' | 'url-index';
 }
 
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/;
+const EMAIL_RE = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}/;
 
 /** Account chip selectors, most specific first (works for English / Chinese UI locales). */
 const ACCOUNT_SELECTORS = [
@@ -59,7 +59,7 @@ const CONTENT_AREA_SELECTOR = [
 ].join(', ');
 
 export function extractEmail(raw: string | null | undefined): string | null {
-  if (!raw) return null;
+  if (!raw || !raw.includes('@')) return null;
   const m = EMAIL_RE.exec(raw);
   return m ? m[0].toLowerCase() : null;
 }
