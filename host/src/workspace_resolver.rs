@@ -312,6 +312,30 @@ pub fn resolve_workspace(
         });
     }
 
+    // 3. External Git worktree inheritance: if `effective_root` is a linked Git worktree whose
+    // main repository root is already authorized (and not disabled by GCB_DISABLE_WORKTREE_INHERIT=1),
+    // inherit authorization automatically so Orca / T3 Code worktrees work without repeated prompts.
+    if env::var("GCB_DISABLE_WORKTREE_INHERIT").as_deref() != Ok("1") {
+        if let Some(main_repo_root) = detect_git_worktree_main_repo_root(&effective_root) {
+            for (spec, norm_root) in &normalized_specs {
+                if paths_equal(&main_repo_root, norm_root)
+                    || (spec.allow_subdirectory_dispatch
+                        && is_same_or_subpath(&main_repo_root, norm_root))
+                {
+                    return Ok(ResolvedWorkspace {
+                        matched_workspace_id: Some(spec.workspace_id.clone()),
+                        authorized_root: norm_root.clone(),
+                        effective_root,
+                        git_root,
+                        source,
+                        scope: WorkspaceAuthScope::ScopedChild,
+                        workspace_outside_client_roots,
+                    });
+                }
+            }
+        }
+    }
+
     let authorized_roots: Vec<PathBuf> = normalized_specs.into_iter().map(|(_, p)| p).collect();
     let authorize_cmd = format!("gcb-host authorize-dir \"{}\"", effective_root.display());
     Err(WorkspaceError::WorkspaceNotAuthorized {
@@ -454,6 +478,62 @@ pub fn detect_nearest_git_root(start_dir: &Path) -> Option<PathBuf> {
             return Some(dir.to_path_buf());
         }
         cur = dir.parent();
+    }
+    None
+}
+
+/// If `start_dir` (or an ancestor) is a linked Git worktree with a `.git` file pointing to
+/// `<main-repo>/.git/worktrees/<name>`, resolves and returns `<main-repo>`.
+pub fn detect_git_worktree_main_repo_root(start_dir: &Path) -> Option<PathBuf> {
+    let wt_root = detect_nearest_git_root(start_dir)?;
+    let dot_git = wt_root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)?;
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir_path = {
+        let p = PathBuf::from(gitdir_raw);
+        if p.is_absolute() {
+            p
+        } else {
+            wt_root.join(p)
+        }
+    };
+    let gitdir_canon = normalize_existing_dir(&gitdir_path).ok()?;
+    let commondir_file = gitdir_canon.join("commondir");
+    let common_git_dir = if commondir_file.is_file() {
+        let rel = fs::read_to_string(&commondir_file).ok()?;
+        let trimmed = rel.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        let combined = if p.is_absolute() {
+            p
+        } else {
+            gitdir_canon.join(p)
+        };
+        normalize_existing_dir(&combined).ok()?
+    } else if gitdir_canon
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("worktrees")
+    {
+        gitdir_canon.parent()?.parent()?.to_path_buf()
+    } else {
+        return None;
+    };
+    if common_git_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        let main_root = common_git_dir.parent()?;
+        return normalize_existing_dir(main_root).ok();
     }
     None
 }

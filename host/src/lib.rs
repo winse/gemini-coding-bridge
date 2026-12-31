@@ -1,3 +1,4 @@
+pub mod agent_cli;
 pub mod browser;
 pub mod dock;
 pub mod error;

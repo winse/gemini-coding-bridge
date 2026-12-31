@@ -1014,6 +1014,61 @@ impl HostServer {
 
     async fn handle_tool_call(&self, params: &Value) -> HostResult<Value> {
         let session_id = required_str(params, "sessionId")?;
+        let operation_id = required_str(params, "operationId")?;
+        let tool_name = required_str(params, "name")?;
+        let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
+        let started = std::time::Instant::now();
+        let summary = summarize_tool_call_for_stream(tool_name, &args);
+        self.inner.dock.emit_tool_start(
+            session_id,
+            operation_id,
+            tool_name,
+            summary.clone(),
+            Some(compact_tool_args_preview(&args)),
+        );
+        let outcome = self.handle_tool_call_inner(params).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &outcome {
+            Ok(val) => {
+                if matches!(tool_name, "edit_files" | "write_file") {
+                    if let Some(files) = val.get("files").and_then(|v| v.as_array()) {
+                        for f in files {
+                            if let Some(p) = f.get("path").and_then(|v| v.as_str()) {
+                                let act = f
+                                    .get("appliedStrategy")
+                                    .or_else(|| f.get("status"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("modified");
+                                self.inner.dock.emit_file_changed(session_id, p, act);
+                            }
+                        }
+                    }
+                }
+                self.inner.dock.emit_tool_end(
+                    session_id,
+                    operation_id,
+                    tool_name,
+                    true,
+                    elapsed_ms,
+                    summary,
+                );
+            }
+            Err(err) => {
+                self.inner.dock.emit_tool_end(
+                    session_id,
+                    operation_id,
+                    tool_name,
+                    false,
+                    elapsed_ms,
+                    format!("{summary}: {}", err.message),
+                );
+            }
+        }
+        outcome
+    }
+
+    async fn handle_tool_call_inner(&self, params: &Value) -> HostResult<Value> {
+        let session_id = required_str(params, "sessionId")?;
         let workspace_id = required_str(params, "workspaceId")?;
         let operation_id = required_str(params, "operationId")?;
         let tool_name = required_str(params, "name")?;
@@ -1820,6 +1875,58 @@ fn intersect_permission_mode(parent: PermissionMode, requested: PermissionMode) 
         (PermissionMode::Edit, _) | (_, PermissionMode::Edit) => PermissionMode::Edit,
         (PermissionMode::Agent, PermissionMode::Agent) => PermissionMode::Agent,
     }
+}
+
+fn summarize_tool_call_for_stream(tool: &str, args: &Value) -> String {
+    match tool {
+        "read_files" => {
+            let count = args
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .or_else(|| args.get("paths").and_then(Value::as_array).map(|a| a.len()))
+                .unwrap_or(1);
+            format!("read_files ({count})")
+        }
+        "edit_files" => {
+            let count = args
+                .get("edits")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(1);
+            format!("edit_files ({count})")
+        }
+        "write_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("file");
+            format!("write_file {p}")
+        }
+        "run_command" | "start_job" => {
+            let prog = args
+                .get("program")
+                .or_else(|| args.get("shell"))
+                .and_then(Value::as_str)
+                .unwrap_or(tool);
+            format!("{tool} ({prog})")
+        }
+        "search" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let short: String = q.chars().take(48).collect();
+            format!("search \"{short}\"")
+        }
+        _ => tool.to_string(),
+    }
+}
+
+fn compact_tool_args_preview(args: &Value) -> Value {
+    let s = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+    if s.len() <= 512 {
+        return args.clone();
+    }
+    let mut cut = 512;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    json!({ "preview": format!("{}...", &s[..cut]) })
 }
 
 fn required_str<'a>(obj: &'a Value, key: &str) -> HostResult<&'a str> {

@@ -28,6 +28,8 @@ pub struct ExtensionInstallOptions {
     pub base_url: Option<String>,
     /// Optional offline local `.zip` path (skips network download).
     pub local_zip: Option<PathBuf>,
+    /// Optional local unpacked extension directory for debugging/local builds (skips network download).
+    pub local_dir: Option<PathBuf>,
     /// Optional expected SHA-256 hex digest when installing from `local_zip`.
     pub expected_sha256: Option<String>,
     pub skip_verify: bool,
@@ -43,6 +45,7 @@ impl ExtensionInstallOptions {
             repo: None,
             base_url: None,
             local_zip: None,
+            local_dir: None,
             expected_sha256: None,
             skip_verify: false,
         }
@@ -711,6 +714,96 @@ fn locate_extracted_extension_root(staging_dir: &Path) -> HostResult<PathBuf> {
     ))
 }
 
+/// Locates the MV3 extension root inside a user-picked local debug directory.
+/// Supports picking `chrome-mv3/` directly, `extension/.output/`, `extension/`, repo root,
+/// or a wrapper directory containing a single extension folder.
+fn locate_local_extension_root(local_dir: &Path) -> HostResult<PathBuf> {
+    let direct_candidates = [
+        local_dir.to_path_buf(),
+        local_dir.join("chrome-mv3"),
+        local_dir.join(".output").join("chrome-mv3"),
+        local_dir.join("extension").join(".output").join("chrome-mv3"),
+    ];
+    for candidate in direct_candidates {
+        if candidate.join("manifest.json").is_file() {
+            return Ok(candidate);
+        }
+    }
+    let mut subdirs = Vec::new();
+    for entry in fs::read_dir(local_dir).map_err(|e| {
+        HostError::invalid_args(format!("读取本地扩展目录 '{}' 失败: {e}", local_dir.display()))
+    })? {
+        let entry = entry.map_err(|e| HostError::unknown_outcome(e.to_string()))?;
+        let p = entry.path();
+        if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+    if subdirs.len() == 1 && subdirs[0].join("manifest.json").is_file() {
+        return Ok(subdirs.remove(0));
+    }
+    Err(HostError::invalid_args(format!(
+        "所选目录 '{}' 中未找到 manifest.json（请选择已构建的 Chrome 扩展目录，如 extension\\.output\\chrome-mv3）",
+        local_dir.display()
+    )))
+}
+
+fn scan_local_extension_dir(
+    dir: &Path,
+    entry_count: &mut usize,
+    total_bytes: &mut u64,
+) -> HostResult<()> {
+    for entry in fs::read_dir(dir).map_err(|e| {
+        HostError::unknown_outcome(format!("扫描本地扩展目录 '{}' 失败: {e}", dir.display()))
+    })? {
+        let entry = entry.map_err(|e| {
+            HostError::unknown_outcome(format!("读取本地扩展目录项失败: {e}"))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            HostError::unknown_outcome(format!("检查文件属性 '{}' 失败: {e}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(HostError::permission_denied(format!(
+                "本地扩展目录包含符号链接，已中止导入: '{}'",
+                path.display()
+            )));
+        }
+        *entry_count += 1;
+        if *entry_count > MAX_EXTENSION_ZIP_ENTRIES {
+            return Err(HostError::invalid_args(format!(
+                "所选目录文件数超过上限 ({MAX_EXTENSION_ZIP_ENTRIES})，请确认选择的是扩展产物目录而非整个工作区"
+            )));
+        }
+        if meta.is_dir() {
+            scan_local_extension_dir(&path, entry_count, total_bytes)?;
+        } else {
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            if *total_bytes > MAX_EXTENSION_UNCOMPRESSED_BYTES {
+                return Err(HostError::invalid_args(format!(
+                    "所选本地扩展目录体积过大（超过 {} 字节），请确认选择的是构建后的扩展目录",
+                    MAX_EXTENSION_UNCOMPRESSED_BYTES
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_strict_descendant_path(candidate: &Path, ancestor: &Path) -> bool {
+    let Ok(anc_canon) = fs::canonicalize(ancestor) else {
+        return false;
+    };
+    let cand_canon = fs::canonicalize(candidate).unwrap_or_else(|_| {
+        candidate
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|p| p.join(candidate.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| candidate.to_path_buf())
+    });
+    cand_canon != anc_canon && cand_canon.starts_with(&anc_canon)
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> HostResult<()> {
     fs::create_dir_all(dst).map_err(|e| {
         HostError::permission_denied(format!("无法创建目录 '{}': {e}", dst.display()))
@@ -802,8 +895,8 @@ fn build_browser_load_steps(ext_dir: &Path) -> Vec<String> {
     }
 }
 
-/// Downloads (or loads from local `--zip`), SHA-256 verifies, safety-checks, and extracts
-/// the official `google` Chrome MV3 extension into `<install_dir>/extension`.
+/// Downloads (or loads from local `--local-dir` / `--zip`), SHA-256 verifies, safety-checks,
+/// and installs the Chrome MV3 extension into `<install_dir>/extension`.
 pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<ExtensionInstallReport> {
     fs::create_dir_all(&opts.install_dir).map_err(|e| {
         HostError::permission_denied(format!(
@@ -812,6 +905,92 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
         ))
     })?;
     let target_dir = resolve_extension_dir(&opts.install_dir, opts.extension_dir.as_deref());
+
+    if let Some(local_dir) = opts.local_dir {
+        if !local_dir.is_dir() {
+            return Err(HostError::invalid_args(format!(
+                "找不到本地扩展目录: '{}'",
+                local_dir.display()
+            )));
+        }
+        let ext_root = locate_local_extension_root(&local_dir)?;
+        let manifest_raw = fs::read_to_string(ext_root.join("manifest.json")).map_err(|e| {
+            HostError::invalid_protocol(format!("读取本地目录中的 manifest.json 失败: {e}"))
+        })?;
+        let manifest_val: Value = serde_json::from_str(&manifest_raw).map_err(|e| {
+            HostError::invalid_protocol(format!("manifest.json 不是合法 JSON: {e}"))
+        })?;
+        if manifest_val.get("manifest_version").and_then(Value::as_u64) != Some(3) {
+            return Err(HostError::invalid_protocol(
+                "本地目录中的 manifest.json 不是 Chrome Manifest V3",
+            ));
+        }
+        let manifest_ver = manifest_val
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let mut entry_count = 0usize;
+        let mut total_bytes = 0u64;
+        scan_local_extension_dir(&ext_root, &mut entry_count, &mut total_bytes)?;
+
+        let ext_root_norm = crate::setup::normalize_manifest_exe_path(&ext_root);
+        let note = if crate::setup::same_filesystem_path(&ext_root, &target_dir) {
+            Some("已选用当前安装目录中的本地扩展（原位保留，未重复复制）。".to_string())
+        } else {
+            if is_strict_descendant_path(&target_dir, &ext_root) {
+                return Err(HostError::invalid_args(format!(
+                    "本地扩展目录 '{}' 不能包含目标安装目录 '{}'",
+                    ext_root.display(),
+                    target_dir.display()
+                )));
+            }
+            let work_tmp = tempfile::Builder::new()
+                .prefix("gcb-ext-")
+                .tempdir_in(&opts.install_dir)
+                .or_else(|_| tempfile::tempdir())
+                .map_err(|e| HostError::unknown_outcome(format!("创建临时工作目录失败: {e}")))?;
+            let staged_dir = work_tmp.path().join("local-dir-stage");
+            copy_dir_recursive(&ext_root, &staged_dir)?;
+            swap_extracted_extension_into_place(&staged_dir, &target_dir)?;
+            Some(format!(
+                "已从本地调试目录同步复制扩展（原目录未改动）：{}",
+                ext_root_norm.display()
+            ))
+        };
+
+        let resolved_tag = opts.version.as_deref().map(normalize_release_tag);
+        let asset_name = ext_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local-extension-dir")
+            .to_string();
+        let final_manifest = target_dir.join("manifest.json");
+        let final_dir = crate::setup::normalize_manifest_exe_path(&target_dir);
+        let browser_steps = build_browser_load_steps(&final_dir);
+
+        return Ok(ExtensionInstallReport {
+            ok: true,
+            version: resolved_tag
+                .as_deref()
+                .map(|t| t.trim_start_matches('v').to_string())
+                .or_else(|| manifest_ver.clone()),
+            manifest_version: manifest_ver,
+            tag: resolved_tag,
+            asset_name,
+            source: ext_root_norm.to_string_lossy().into_owned(),
+            extension_dir: final_dir.to_string_lossy().into_owned(),
+            manifest_path: crate::setup::normalize_manifest_exe_path(&final_manifest)
+                .to_string_lossy()
+                .into_owned(),
+            sha256: String::new(),
+            sha256_verified: false,
+            entry_count,
+            extension_id_hint: BUILTIN_GOOGLE_EXTENSION_ID.to_string(),
+            note,
+            browser_steps,
+        });
+    }
 
     let work_tmp = tempfile::Builder::new()
         .prefix("gcb-ext-")

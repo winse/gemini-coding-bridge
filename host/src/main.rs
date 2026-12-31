@@ -191,11 +191,11 @@ fn print_cli_help() {
         "Gemini Coding Bridge (gcb-host v{})\n\n\
         Unified single-binary Host & Setup tool:\n\
           gcb-host                         Default interactive Setup (Windows GUI / Unix all-in-one install)\n\
-          gcb-host install [--version <vX.Y.Z|latest>] [--zip <local.zip>] [--agent <auto|all|...>] [--open-dir] [--json]\n\
+          gcb-host install [--version <vX.Y.Z|latest>] [--local-dir <dir> | --zip <local.zip>] [--agent <auto|all|...>] [--open-dir] [--json]\n\
               All-in-one setup: deploys gcb-host, downloads & SHA-256 verifies the official Chrome\n\
-              extension into <install-dir>/extension, and auto-binds Native Messaging.\n\
-          gcb-host download-extension [--version <vX.Y.Z|latest>] [--zip <local.zip>] [--extension-dir <dir>] [--open-dir] [--json]\n\
-              Download (with SHA-256 verification) or extract a local Chrome extension zip.\n\
+              extension into <install-dir>/extension (or syncs a local debug dir), and auto-binds Native Messaging.\n\
+          gcb-host download-extension [--version <vX.Y.Z|latest>] [--local-dir <dir> | --zip <local.zip>] [--extension-dir <dir>] [--open-dir] [--json]\n\
+              Download (with SHA-256 verification), sync a local unpacked extension dir, or extract a local zip.\n\
           gcb-host register [--extension-id <32-char-id>] [--workspace <dir>]\n\
           gcb-host unregister [--purge]\n\
           gcb-host doctor [--fix] [--connect-agents]\n\
@@ -206,6 +206,10 @@ fn print_cli_help() {
           gcb-host resolve-workspace --dir <path>\n\
           gcb-host doctor-agent [--fix] [--connect-agents]\n\
           gcb-host mcp-stdio [--workspace <dir>] [--default-target gemini-web|aistudio]\n\
+          gcb-host acp [--target gemini-web|aistudio|auto] [--mode edit|agent|ask]\n\
+              ACP JSON-RPC 2.0 stdio adapter (for Orca, Zed, JetBrains, etc.)\n\
+          gcb-host exec \"<prompt>\" [--cwd <dir>] [--target gemini-web|aistudio] [--resume <conv_id|last>] [--output-format text|json|stream-json]\n\
+          gcb-host agent [exec|sessions|status|cancel|acp] ...\n\
           gcb-host native-host             Force Chrome Native Messaging stdio host mode\n\
           gcb-host --gui | --auto-setup | --no-auto-setup    Launch Windows Setup GUI (auto-downloads missing/outdated extension by default) / Unix install\n",
         gcb_host::rpc::HOST_VERSION
@@ -266,6 +270,32 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    // ACP JSON-RPC 2.0 stdio adapter (`gcb-host acp ...` or `gcb-host --acp ...`)
+    if cli_args.get(1).map(String::as_str) == Some("acp") {
+        let opts = gcb_host::agent_cli::acp::parse_acp_cli_args(&cli_args[2..]);
+        if let Err(err) = gcb_host::agent_cli::acp::run_acp_stdio(opts) {
+            eprintln!("gcb-host acp failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli_args.iter().skip(1).any(|a| a == "--acp") {
+        let opts = gcb_host::agent_cli::acp::parse_acp_cli_args(&cli_args[1..]);
+        if let Err(err) = gcb_host::agent_cli::acp::run_acp_stdio(opts) {
+            eprintln!("gcb-host acp failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Headless Agent CLI (`gcb-host exec ...` / `gcb-host agent ...`)
+    if cli_args.get(1).map(String::as_str) == Some("exec") {
+        std::process::exit(gcb_host::agent_cli::exec::run_exec_subcommand(&cli_args[2..]));
+    }
+    if cli_args.get(1).map(String::as_str) == Some("agent") {
+        std::process::exit(gcb_host::agent_cli::exec::run_agent_cli(&cli_args[2..]));
     }
 
     if let Some(exit_code) = try_handle_setup_cli(&cli_args) {

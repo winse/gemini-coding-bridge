@@ -350,20 +350,19 @@ pub fn is_allowed_loopback_origin(origin: Option<&str>) -> bool {
     false
 }
 
-fn parse_query_workspace(target: &str) -> (String, Option<String>) {
+fn parse_target_path_and_query(target: &str) -> (String, HashMap<String, String>) {
     let Some((path, query)) = target.split_once('?') else {
-        return (target.to_string(), None);
+        return (target.to_string(), HashMap::new());
     };
-    let mut workspace = None;
+    let mut params = HashMap::new();
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            if k == "workspace" && !v.is_empty() {
-                workspace = Some(percent_decode(v));
-                break;
+            if !k.is_empty() {
+                params.insert(percent_decode(k), percent_decode(v));
             }
         }
     }
-    (path.to_string(), workspace)
+    (path.to_string(), params)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -583,28 +582,11 @@ async fn handle_connection(
         .await;
     }
 
-    let (path, query_workspace) = parse_query_workspace(&target);
-    if path != "/mcp" {
-        return write_http_response(
-            &mut stream,
-            404,
-            "Not Found",
-            "application/json",
-            br#"{"error":"Not found; use /mcp"}"#,
-        )
-        .await;
-    }
-
-    if method != "POST" {
-        return write_http_response(
-            &mut stream,
-            405,
-            "Method Not Allowed",
-            "application/json",
-            br#"{"error":"Use POST /mcp for JSON-RPC requests"}"#,
-        )
-        .await;
-    }
+    let (path, query_params) = parse_target_path_and_query(&target);
+    let query_workspace = query_params
+        .get("workspace")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let client_cwd = headers
         .get("x-gcb-client-cwd")
@@ -625,6 +607,41 @@ async fn handle_connection(
         client_roots,
         client_name,
     };
+
+    if path.starts_with("/dock/") {
+        return handle_dock_http_route(
+            &mut stream,
+            &host,
+            &method,
+            &path,
+            &query_params,
+            &client_ctx,
+            &body_buf,
+        )
+        .await;
+    }
+
+    if path != "/mcp" {
+        return write_http_response(
+            &mut stream,
+            404,
+            "Not Found",
+            "application/json",
+            br#"{"error":"Not found; use /mcp or /dock/*"}"#,
+        )
+        .await;
+    }
+
+    if method != "POST" {
+        return write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "application/json",
+            br#"{"error":"Use POST /mcp for JSON-RPC requests"}"#,
+        )
+        .await;
+    }
 
     let payload: Value = match serde_json::from_slice(&body_buf) {
         Ok(v) => v,
@@ -766,6 +783,173 @@ async fn handle_connection(
 
     let bytes = serde_json::to_vec(&response_json).unwrap_or_default();
     write_http_response(&mut stream, 200, "OK", "application/json", &bytes).await
+}
+
+async fn write_host_json_result(
+    stream: &mut TcpStream,
+    res: HostResult<Value>,
+) -> std::io::Result<()> {
+    match res {
+        Ok(val) => {
+            let bytes = serde_json::to_vec(&val).unwrap_or_default();
+            write_http_response(stream, 200, "OK", "application/json", &bytes).await
+        }
+        Err(err) => {
+            let status = match err.code {
+                crate::error::ErrorCode::InvalidArgs | crate::error::ErrorCode::InvalidPath => (400, "Bad Request"),
+                crate::error::ErrorCode::PermissionDenied => (403, "Forbidden"),
+                crate::error::ErrorCode::HostUnavailable => (503, "Service Unavailable"),
+                crate::error::ErrorCode::Timeout => (504, "Gateway Timeout"),
+                _ => (500, "Internal Server Error"),
+            };
+            let body = serde_json::to_vec(&json!({
+                "ok": false,
+                "error": err
+            }))
+            .unwrap_or_default();
+            write_http_response(stream, status.0, status.1, "application/json", &body).await
+        }
+    }
+}
+
+async fn handle_dock_http_route(
+    stream: &mut TcpStream,
+    host: &HostServer,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    client_ctx: &LoopbackClientContext,
+    body_buf: &[u8],
+) -> std::io::Result<()> {
+    match (method, path) {
+        ("GET", "/dock/sessions") => {
+            let cwd = query
+                .get("cwd")
+                .or_else(|| query.get("workspace"))
+                .map(String::as_str);
+            let val = host.handle_http_dock_sessions(cwd);
+            let bytes = serde_json::to_vec(&val).unwrap_or_default();
+            write_http_response(stream, 200, "OK", "application/json", &bytes).await
+        }
+        ("GET", "/dock/events") => {
+            let task_key = query
+                .get("task_id")
+                .or_else(|| query.get("conv_id"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let Some(task_key) = task_key else {
+                return write_http_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    br#"{"error":"Missing required query parameter 'task_id' or 'conv_id'"}"#,
+                )
+                .await;
+            };
+            let after_seq = query
+                .get("after_seq")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let (_resolved_task_id, backlog, mut rx) = match host.subscribe_dock_events(task_key, after_seq) {
+                Ok(sub) => sub,
+                Err(err) => return write_host_json_result(stream, Err(err)).await,
+            };
+
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n";
+            stream.write_all(header.as_bytes()).await?;
+            stream.flush().await?;
+
+            for ev in backlog {
+                if write_sse_event(stream, &ev).await.is_err() {
+                    return Ok(());
+                }
+                if ev.event.is_terminal() {
+                    return Ok(());
+                }
+            }
+
+            loop {
+                match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                    Ok(Ok(ev)) => {
+                        if write_sse_event(stream, &ev).await.is_err() {
+                            return Ok(());
+                        }
+                        if ev.event.is_terminal() {
+                            return Ok(());
+                        }
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                        continue;
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            return Ok(());
+                        }
+                        let _ = stream.flush().await;
+                    }
+                }
+            }
+        }
+        ("POST", "/dock/dispatch")
+        | ("POST", "/dock/followup")
+        | ("POST", "/dock/cancel")
+        | ("POST", "/dock/approve") => {
+            let payload: Value = if body_buf.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(body_buf) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_body = serde_json::to_vec(&json!({
+                            "ok": false,
+                            "error": format!("Invalid JSON body: {e}")
+                        }))
+                        .unwrap_or_default();
+                        return write_http_response(
+                            stream,
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            &err_body,
+                        )
+                        .await;
+                    }
+                }
+            };
+            let res = match path {
+                "/dock/dispatch" => host.handle_http_dock_dispatch(client_ctx, &payload).await,
+                "/dock/followup" => host.handle_http_dock_followup(client_ctx, &payload).await,
+                "/dock/cancel" => host.handle_http_dock_cancel(&payload).await,
+                "/dock/approve" => host.handle_http_dock_approve(&payload),
+                _ => unreachable!(),
+            };
+            write_host_json_result(stream, res).await
+        }
+        _ => {
+            write_http_response(
+                stream,
+                404,
+                "Not Found",
+                "application/json",
+                br#"{"error":"Unknown /dock route"}"#,
+            )
+            .await
+        }
+    }
+}
+
+async fn write_sse_event(
+    stream: &mut TcpStream,
+    ev: &crate::dock::events::SequencedDockEvent,
+) -> std::io::Result<()> {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    let frame = format!("id: {}\nevent: {}\ndata: {}\n\n", ev.seq, ev.event.event_name(), data);
+    stream.write_all(frame.as_bytes()).await?;
+    stream.flush().await
 }
 
 pub fn exposed_mcp_tools() -> Value {

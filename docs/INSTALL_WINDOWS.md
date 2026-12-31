@@ -40,7 +40,7 @@ cargo build --release --bin gcb-host
 无需手动先下载插件再复制 32 位 ID，一切在 `gcb-host.exe` 桌面控制中心内完成，最后只需在 Chrome 点一步：
 
 1. 运行 `GeminiCodingBridge-Setup-v*-windows-x64.exe`（或解压便携版 ZIP 后直接双击 **`gcb-setup.exe`**，安装完成后随时可直接双击 `%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe` 重新打开），进入桌面控制中心：
-   - **卡片 1 · 一键安装扩展与自动绑定 Host（免填扩展 ID）**：点击 **一键下载扩展并绑定 Host**（支持从 GitHub Releases 自动下载、校验 `SHA256SUMS.txt` 并解压到 `%LOCALAPPDATA%\GeminiCodingBridge\extension`，也支持点击「本地 ZIP...」离线导入），同时自动部署 `gcb-host.exe`、写入内置固定扩展 ID 清单并登记 HKCU 免提权注册表。
+   - **卡片 1 · 一键安装扩展与自动绑定 Host（免填扩展 ID）**：点击 **一键下载扩展并绑定 Host**（支持从 GitHub Releases 自动下载、校验 `SHA256SUMS.txt` 并解压到 `%LOCALAPPDATA%\GeminiCodingBridge\extension`，也支持点击「本地目录（调试）」直接选取本地构建的扩展目录如 `extension\.output\chrome-mv3` 同步导入），同时自动部署 `gcb-host.exe`、写入内置固定扩展 ID 清单并登记 HKCU 免提权注册表。
    - **卡片 2 · GCB Dock 外部 Agent 协同与独立小号 Chrome**：可点击 **初始化独立小号目录**（生成 `~/.gcb/chrome-profile` 与防休眠启动脚本），勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），点击 **一键写入外部 Agent Dock 配置**。
    - **卡片 3 · 已授权本地项目目录管理**：可视化查看所有已授权目录、添加工程或顶层父目录、一键切换「子目录自动收窄派发」或撤销授权（未提前添加的目录在首次派活时也会自动弹窗确认加入）。
    - **卡片 4 · 浏览器后台常驻与防休眠节流**：一键复制 `chrome://settings/performance` 或 `edge://settings/system` 与目标域名（`gemini.google.com` / `aistudio.google.com`，本地开发模式可加 `chatgpt.com`）加入白名单，关闭节能/效率模式，防止切后台时流式生成被浏览器冻结。
@@ -55,7 +55,8 @@ cargo build --release --bin gcb-host
 # 一行命令完成部署、从 GitHub Releases 校验下载并解压扩展、自动绑定内置固定 ID
 .\host\target\release\gcb-host.exe install --open-dir
 
-# 也可离线指定本地扩展 ZIP 解压并绑定
+# 也可指定本地调试扩展目录或本地 ZIP 导入并绑定
+.\host\target\release\gcb-host.exe install --local-dir .\extension\.output\chrome-mv3
 .\host\target\release\gcb-host.exe install --zip .\gemini-coding-bridge-extension-v0.3.67-google-chrome.zip
 
 # 仅零拷贝自动绑定内置固定 ID、登记 HKCU 注册表并可选授权初始工作区

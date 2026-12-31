@@ -810,15 +810,16 @@ pub fn format_unified_install_human_summary(report: &UnifiedInstallReport) -> St
             .as_deref()
             .or(ext.version.as_deref())
             .unwrap_or("unknown");
+        let source_badge = if ext.sha256_verified {
+            "SHA-256 已校验"
+        } else if ext.sha256.is_empty() {
+            "本地目录调试"
+        } else {
+            "本地 ZIP"
+        };
         lines.push(format!(
-            "  Chrome 扩展目录  : {} (v{}, SHA-256 {})",
-            ext.extension_dir,
-            ver_display,
-            if ext.sha256_verified {
-                "已校验"
-            } else {
-                "本地包"
-            }
+            "  Chrome 扩展目录  : {} (v{}, {})",
+            ext.extension_dir, ver_display, source_badge
         ));
         if let Some(ref note) = ext.note {
             lines.push(format!("  提示             : {note}"));
@@ -2741,6 +2742,7 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let mut repo_arg: Option<String> = None;
     let mut base_url_arg: Option<String> = None;
     let mut local_zip: Option<PathBuf> = None;
+    let mut local_dir: Option<PathBuf> = None;
     let mut expected_sha256: Option<String> = None;
     let mut extension_dir_override: Option<PathBuf> = None;
     let mut workspace_arg: Option<PathBuf> = None;
@@ -2791,6 +2793,10 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
             }
             "--extension-zip" | "--zip" if i + 1 < args.len() => {
                 local_zip = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--local-dir" | "--from-dir" | "--extension-src" if i + 1 < args.len() => {
+                local_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--sha256" if i + 1 < args.len() => {
@@ -2946,6 +2952,7 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                 repo: repo_arg,
                 base_url: base_url_arg,
                 local_zip,
+                local_dir,
                 expected_sha256,
                 skip_verify,
             };
@@ -2994,6 +3001,7 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                 repo: repo_arg,
                 base_url: base_url_arg,
                 local_zip,
+                local_dir,
                 expected_sha256,
                 skip_verify,
             };

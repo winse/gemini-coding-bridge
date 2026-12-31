@@ -682,3 +682,64 @@ fn unified_setup_install_cli_deploys_extracts_and_autobinds() {
     assert!(snap.extension.installed);
     assert_eq!(snap.extension.version.as_deref(), Some("0.3.65"));
 }
+
+#[test]
+fn install_chrome_extension_syncs_local_debug_directory_directly_and_from_repo_root() {
+    let tmp = TempDir::new().unwrap();
+    let install_dir = tmp.path().join("app");
+
+    // 1. Direct unpacked extension folder (e.g. chrome-mv3/)
+    let local_ext = tmp.path().join("local-ext");
+    std::fs::create_dir_all(local_ext.join("assets")).unwrap();
+    std::fs::write(
+        local_ext.join("manifest.json"),
+        br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.71","key":"FIXEDKEY"}"#,
+    )
+    .unwrap();
+    std::fs::write(local_ext.join("assets").join("app.js"), b"console.log('v71');").unwrap();
+
+    let mut opts = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    opts.local_dir = Some(local_ext.clone());
+    let rep = install_chrome_extension(opts).expect("direct local_dir install succeeds");
+    assert!(rep.ok);
+    assert!(!rep.sha256_verified);
+    assert_eq!(rep.manifest_version.as_deref(), Some("0.3.71"));
+    assert_eq!(rep.entry_count, 3);
+    assert_eq!(
+        std::fs::read_to_string(install_dir.join("extension").join("assets").join("app.js")).unwrap(),
+        "console.log('v71');"
+    );
+
+    // 2. Picking a repository root containing extension/.output/chrome-mv3 resolves automatically
+    let repo_root = tmp.path().join("fake-repo");
+    let nested_build = repo_root.join("extension").join(".output").join("chrome-mv3");
+    std::fs::create_dir_all(&nested_build).unwrap();
+    std::fs::write(
+        nested_build.join("manifest.json"),
+        br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.72","key":"FIXEDKEY"}"#,
+    )
+    .unwrap();
+    std::fs::write(nested_build.join("sidepanel.html"), b"<html>v72</html>").unwrap();
+
+    let mut opts_repo = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    opts_repo.local_dir = Some(repo_root);
+    let rep2 = install_chrome_extension(opts_repo).expect("repo root local_dir install succeeds");
+    assert_eq!(rep2.manifest_version.as_deref(), Some("0.3.72"));
+    assert_eq!(
+        std::fs::read_to_string(install_dir.join("extension").join("sidepanel.html")).unwrap(),
+        "<html>v72</html>"
+    );
+
+    // 3. Re-selecting the already installed target extension dir keeps files in place
+    let mut opts_same = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    opts_same.local_dir = Some(install_dir.join("extension"));
+    let rep3 = install_chrome_extension(opts_same).expect("in-place local_dir succeeds");
+    assert_eq!(rep3.manifest_version.as_deref(), Some("0.3.72"));
+
+    // 4. Directory without manifest.json is rejected
+    let empty_dir = tmp.path().join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let mut opts_bad = ExtensionInstallOptions::for_install_dir(install_dir);
+    opts_bad.local_dir = Some(empty_dir);
+    assert!(install_chrome_extension(opts_bad).is_err());
+}

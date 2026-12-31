@@ -673,25 +673,54 @@ impl HostServer {
             .await?;
         let rate_limit_warning = guard_lease.reservation.soft_warning.clone();
 
+        let async_mode = args
+            .get("async")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let (notify, _cmd_id) = self.inner.dock.register_and_dispatch(RegisterDockTaskInput {
             task_id: task_id.clone(),
             conv_id: conv_id.clone(),
             session_id: session_id.clone(),
             workspace_id: bound_ws_id,
-            workspace_root,
-            effective_root,
-            worktree_path,
+            workspace_root: workspace_root.clone(),
+            effective_root: effective_root.clone(),
+            worktree_path: worktree_path.clone(),
             worktree_workspace_id: worktree_ws_id,
             caller_agent,
-            target,
-            model,
-            mode: mode_label,
+            target: target.clone(),
+            model: model.clone(),
+            mode: mode_label.clone(),
             auto_approve_safe_edits,
             timeout_sec,
             workspace_outside_client_roots: outside_roots,
             rate_limit_warning,
             mailbox,
         })?;
+
+        if async_mode {
+            let srv = self.clone();
+            let tid = task_id.clone();
+            tokio::spawn(async move {
+                let _ = srv
+                    .await_dock_task_with_snapshots(&tid, notify, timeout_sec)
+                    .await;
+                drop(guard_lease);
+            });
+            return Ok(json!({
+                "status": "accepted",
+                "async": true,
+                "task_id": task_id,
+                "conv_id": conv_id,
+                "session_id": session_id,
+                "workspace_root": workspace_root.to_string_lossy(),
+                "effective_root": effective_root.to_string_lossy(),
+                "target": target,
+                "model": model,
+                "mode": mode_label,
+                "after_seq": 0
+            }));
+        }
 
         let outcome = self
             .await_dock_task_with_snapshots(&task_id, notify, timeout_sec)
@@ -742,13 +771,119 @@ impl HostServer {
                     ))
                 })?;
 
+        let async_mode = args
+            .get("async")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let seq_before = self.inner.dock.events().current_seq(&task_id);
+
         let (resolved_task_id, notify, _cmd_id) =
             self.inner
                 .dock
                 .dispatch_followup(conv_id, mailbox, timeout_sec)?;
 
+        if async_mode {
+            let srv = self.clone();
+            let tid = resolved_task_id.clone();
+            tokio::spawn(async move {
+                let _ = srv
+                    .await_dock_task_with_snapshots(&tid, notify, timeout_sec)
+                    .await;
+            });
+            return Ok(json!({
+                "status": "accepted",
+                "async": true,
+                "task_id": resolved_task_id,
+                "conv_id": conv_id,
+                "after_seq": seq_before
+            }));
+        }
+
         self.await_dock_task_with_snapshots(&resolved_task_id, notify, timeout_sec)
             .await
+    }
+
+    pub async fn handle_http_dock_dispatch(
+        &self,
+        client_ctx: &LoopbackClientContext,
+        args: &Value,
+    ) -> HostResult<Value> {
+        self.handle_mcp_gcb_dispatch(client_ctx, args).await
+    }
+
+    pub async fn handle_http_dock_followup(
+        &self,
+        client_ctx: &LoopbackClientContext,
+        args: &Value,
+    ) -> HostResult<Value> {
+        self.handle_mcp_gcb_followup(client_ctx, args).await
+    }
+
+    pub async fn handle_http_dock_cancel(&self, args: &Value) -> HostResult<Value> {
+        let key = args
+            .get("task_id")
+            .or_else(|| args.get("conv_id"))
+            .or_else(|| args.get("taskId"))
+            .or_else(|| args.get("convId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HostError::invalid_args("Missing 'task_id' or 'conv_id'"))?;
+        self.cancel_dock_task_and_resources(key).await
+    }
+
+    pub fn handle_http_dock_approve(&self, args: &Value) -> HostResult<Value> {
+        let key = args
+            .get("task_id")
+            .or_else(|| args.get("conv_id"))
+            .or_else(|| args.get("taskId"))
+            .or_else(|| args.get("convId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| HostError::invalid_args("Missing 'task_id' or 'conv_id'"))?;
+        let decision = args
+            .get("decision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("allow_once");
+        let op_id = args
+            .get("operation_id")
+            .or_else(|| args.get("operationId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (task_id, conv_id, session_id) = self.inner.dock.approve_task(key, decision, op_id)?;
+        Ok(json!({
+            "ok": true,
+            "task_id": task_id,
+            "conv_id": conv_id,
+            "session_id": session_id,
+            "decision": decision
+        }))
+    }
+
+    pub fn handle_http_dock_sessions(&self, filter_cwd: Option<&str>) -> Value {
+        let persisted = self.inner.dock.session_store().list(filter_cwd);
+        let status = self.inner.dock.status_report(None, false);
+        json!({
+            "ok": true,
+            "sessions": persisted,
+            "status": status
+        })
+    }
+
+    pub fn subscribe_dock_events(
+        &self,
+        task_id_or_conv: &str,
+        after_seq: u64,
+    ) -> HostResult<(
+        String,
+        Vec<crate::dock::events::SequencedDockEvent>,
+        tokio::sync::broadcast::Receiver<crate::dock::events::SequencedDockEvent>,
+    )> {
+        self.inner.dock.subscribe_task_events(task_id_or_conv, after_seq)
     }
 
     async fn await_dock_task_with_snapshots(

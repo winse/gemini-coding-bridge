@@ -258,7 +258,17 @@ impl WorkspaceRegistry {
             .map_err(|e| HostError::invalid_path(e.to_string()))?;
         let norm_child = crate::workspace_resolver::normalize_existing_dir(&canonical)
             .map_err(|e| HostError::invalid_path(e.to_string()))?;
-        if !crate::workspace_resolver::is_same_or_subpath(&norm_child, &norm_parent) {
+        let is_inherited_worktree = std::env::var("GCB_DISABLE_WORKTREE_INHERIT").as_deref()
+            != Ok("1")
+            && crate::workspace_resolver::detect_git_worktree_main_repo_root(&norm_child)
+                .map(|main_root| {
+                    crate::workspace_resolver::paths_equal(&main_root, &norm_parent)
+                        || crate::workspace_resolver::is_same_or_subpath(&main_root, &norm_parent)
+                })
+                .unwrap_or(false);
+        if !crate::workspace_resolver::is_same_or_subpath(&norm_child, &norm_parent)
+            && !is_inherited_worktree
+        {
             return Err(HostError::permission_denied(format!(
                 "Child directory '{}' is outside authorized parent '{}'",
                 norm_child.display(),

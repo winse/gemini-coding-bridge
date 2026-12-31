@@ -75,7 +75,7 @@ const ID_EDIT_EXT_DIR: i32 = 101;
 const ID_BTN_OPEN_EXT_DIR: i32 = 102;
 const ID_BTN_COPY_EXT_DIR: i32 = 103;
 const ID_BTN_COPY_CHROME_EXT_URL: i32 = 104;
-const ID_BTN_IMPORT_EXT_ZIP: i32 = 105;
+const ID_BTN_IMPORT_EXT_DIR: i32 = 105;
 const ID_LBL_EXT_STATUS: i32 = 106;
 const ID_CHK_COPY_HOST: i32 = 107;
 const ID_CHK_CONSENT: i32 = 108;
@@ -162,7 +162,7 @@ struct AppState {
     chk_consent: HWND,
     btn_one_click: HWND,
     btn_bind_only: HWND,
-    btn_import_zip: HWND,
+    btn_import_dir: HWND,
 
     chk_antigravity: HWND,
     chk_cursor: HWND,
@@ -214,7 +214,7 @@ impl AppState {
             chk_consent: ptr::null_mut(),
             btn_one_click: ptr::null_mut(),
             btn_bind_only: ptr::null_mut(),
-            btn_import_zip: ptr::null_mut(),
+            btn_import_dir: ptr::null_mut(),
             chk_antigravity: ptr::null_mut(),
             chk_cursor: ptr::null_mut(),
             chk_codex: ptr::null_mut(),
@@ -605,7 +605,7 @@ fn resolve_source_host_exe(install_dir: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|| install_dir.join("gcb-host.exe"))
 }
 
-fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_zip: Option<PathBuf>) {
+fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<PathBuf>) {
     if state.setup_busy {
         return;
     }
@@ -622,22 +622,27 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_zip: Option<Pat
     state.setup_busy = true;
     set_enabled(state.btn_one_click, false);
     set_enabled(state.btn_bind_only, false);
-    set_enabled(state.btn_import_zip, false);
+    set_enabled(state.btn_import_dir, false);
     set_enabled(state.btn_open_ext, false);
     set_enabled(state.btn_copy_ext, false);
-    set_text(state.btn_one_click, "正在下载并安装...");
-    set_text(
-        state.lbl_banner,
-        "● 正在自动下载并解压官方 Chrome 扩展，并同步部署绑定本地 Host，请稍候...",
-    );
+    if local_dir.is_some() {
+        set_text(state.btn_one_click, "正在同步本地目录...");
+        set_text(
+            state.lbl_banner,
+            "● 正在从本地调试目录导入 Chrome 扩展，并同步部署绑定本地 Host，请稍候...",
+        );
+    } else {
+        set_text(state.btn_one_click, "正在下载并安装...");
+        set_text(
+            state.lbl_banner,
+            "● 正在自动下载并解压官方 Chrome 扩展，并同步部署绑定本地 Host，请稍候...",
+        );
+    }
 
-    let status_text = if let Some(ref zip_path) = local_zip {
+    let status_text = if let Some(ref dir_path) = local_dir {
         format!(
-            "正在校验并解压本地扩展包 {}，并自动绑定本地 Host...",
-            zip_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("extension.zip")
+            "正在从本地调试目录 {} 同步扩展并自动绑定本地 Host...",
+            dir_path.display()
         )
     } else {
         format!(
@@ -666,7 +671,7 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_zip: Option<Pat
 
     std::thread::spawn(move || {
         let mut ext_opts = ExtensionInstallOptions::for_install_dir(install_dir.clone());
-        ext_opts.local_zip = local_zip;
+        ext_opts.local_dir = local_dir;
 
         let res = run_unified_setup_install(UnifiedInstallOptions {
             install_dir: install_dir.clone(),
@@ -701,7 +706,7 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
     state.setup_busy = false;
     set_enabled(state.btn_one_click, true);
     set_enabled(state.btn_bind_only, true);
-    set_enabled(state.btn_import_zip, true);
+    set_enabled(state.btn_import_dir, true);
     set_enabled(state.btn_open_ext, true);
     set_enabled(state.btn_copy_ext, true);
     set_text(state.btn_one_click, "一键下载扩展并绑定 Host");
@@ -726,7 +731,7 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
                 .map(|n| format!("\n提示：{n}\n"))
                 .unwrap_or_default();
             let prompt = format!(
-                "扩展下载解压与 Native Host 自动绑定已全部完成！{note_block}\n\
+                "扩展准备与 Native Host 自动绑定已全部完成！{note_block}\n\
                 扩展目录：\n{ext_dir_str}\n\n\
                 最后一步（仅需在浏览器操作一次）：\n\
                 1. 打开 Chrome 访问 chrome://extensions/\n\
@@ -753,7 +758,7 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
                 hwnd,
                 "一键安装失败",
                 &format!(
-                    "{err_msg}\n\n如果当前网络无法直连 GitHub Releases，可点击卡片 1 的「本地 ZIP...」按钮选择已下载的扩展压缩包离线解压，或先点「仅绑定 Host」。"
+                    "{err_msg}\n\n如果当前网络无法直连 GitHub Releases 或正在本地调试，可点击卡片 1 的「本地目录（调试）」按钮选择本地扩展目录（如 extension\\.output\\chrome-mv3），或先点「仅绑定 Host」。"
                 ),
                 MB_OK | MB_ICONERROR,
             );
@@ -1196,7 +1201,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         0,
         s(34),
         s(199),
-        s(114),
+        s(102),
         s(26),
         ID_BTN_COPY_EXT_DIR,
     );
@@ -1210,29 +1215,29 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         "复制 chrome://extensions/",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         0,
-        s(154),
+        s(142),
         s(199),
-        s(186),
+        s(176),
         s(26),
         ID_BTN_COPY_CHROME_EXT_URL,
     );
     set_font(btn_copy_chrome_url, state.font_regular);
 
-    let btn_import_zip = create_child(
+    let btn_import_dir = create_child(
         hwnd,
         hinst,
         "BUTTON",
-        "本地 ZIP...",
+        "本地目录（调试）",
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         0,
-        s(346),
+        s(324),
         s(199),
-        s(104),
+        s(126),
         s(26),
-        ID_BTN_IMPORT_EXT_ZIP,
+        ID_BTN_IMPORT_EXT_DIR,
     );
-    set_font(btn_import_zip, state.font_regular);
-    state.btn_import_zip = btn_import_zip;
+    set_font(btn_import_dir, state.font_regular);
+    state.btn_import_dir = btn_import_dir;
 
     let lbl_ext_status = create_child(
         hwnd,
@@ -2121,11 +2126,13 @@ unsafe extern "system" fn wnd_proc(
                             );
                         }
                     }
-                    (ID_BTN_IMPORT_EXT_ZIP, BN_CLICKED) => {
-                        if let Some(zip_path) =
-                            pick_path_dialog(hwnd, "选择官方 Chrome 扩展 ZIP 压缩包", false)
-                        {
-                            start_one_click_setup(hwnd, state, Some(zip_path));
+                    (ID_BTN_IMPORT_EXT_DIR, BN_CLICKED) => {
+                        if let Some(dir_path) = pick_path_dialog(
+                            hwnd,
+                            "选择本地 Chrome 扩展目录（如 extension\\.output\\chrome-mv3）",
+                            true,
+                        ) {
+                            start_one_click_setup(hwnd, state, Some(dir_path));
                         }
                     }
                     (ID_BTN_ONE_CLICK_SETUP, BN_CLICKED) => {

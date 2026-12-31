@@ -1,4 +1,6 @@
+use super::events::{DockEventBus, DockStreamEvent, SequencedDockEvent};
 use super::mailbox::{MailboxPollState, TaskMailbox};
+use super::session_store::{DockSessionStore, PersistedDockSession};
 use crate::error::{ErrorCode, HostError, HostResult};
 use crate::policy::{
     normalize_dock_platform_key, DockGuardrailReservation, DockRateLimitGuard, DockRateLimitPolicy,
@@ -142,6 +144,7 @@ struct CoordinatorState {
     outbound_tx: Option<mpsc::UnboundedSender<OutboundNativeFrame>>,
     tasks_by_id: HashMap<String, ActiveTaskEntry>,
     task_id_by_conv: HashMap<String, String>,
+    task_id_by_session: HashMap<String, String>,
     recent_tasks: VecDeque<DockTaskSnapshot>,
     pool_slots: Vec<DockPoolSlotInfo>,
     rate_limit: DockRateLimitGuard,
@@ -151,6 +154,8 @@ struct CoordinatorState {
 #[derive(Clone)]
 pub struct DockCoordinator {
     state: Arc<Mutex<CoordinatorState>>,
+    events: DockEventBus,
+    session_store: DockSessionStore,
 }
 
 pub struct DockPlatformGuardLease {
@@ -185,12 +190,129 @@ impl DockCoordinator {
                 outbound_tx: None,
                 tasks_by_id: HashMap::new(),
                 task_id_by_conv: HashMap::new(),
+                task_id_by_session: HashMap::new(),
                 recent_tasks: VecDeque::new(),
                 pool_slots: Vec::new(),
                 rate_limit: DockRateLimitGuard::default(),
                 platform_semaphores: HashMap::new(),
             })),
+            events: DockEventBus::new(),
+            session_store: DockSessionStore::new(),
         }
+    }
+
+    pub fn events(&self) -> &DockEventBus {
+        &self.events
+    }
+
+    pub fn session_store(&self) -> &DockSessionStore {
+        &self.session_store
+    }
+
+    pub fn lookup_task_by_session(&self, session_id: &str) -> Option<(String, String)> {
+        let guard = self.state.lock().unwrap();
+        let task_id = guard.task_id_by_session.get(session_id)?;
+        let entry = guard.tasks_by_id.get(task_id)?;
+        Some((entry.snapshot.task_id.clone(), entry.snapshot.conv_id.clone()))
+    }
+
+    pub fn emit_tool_start(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+        tool: &str,
+        summary: String,
+        args_preview: Option<Value>,
+    ) {
+        if let Some((task_id, conv_id)) = self.lookup_task_by_session(session_id) {
+            self.events.publish(DockStreamEvent::ToolStart {
+                task_id,
+                conv_id,
+                operation_id: operation_id.to_string(),
+                tool: tool.to_string(),
+                summary,
+                args_preview,
+                timestamp_ms: now_ms(),
+            });
+        }
+    }
+
+    pub fn emit_tool_end(
+        &self,
+        session_id: &str,
+        operation_id: &str,
+        tool: &str,
+        ok: bool,
+        duration_ms: u64,
+        summary: String,
+    ) {
+        if let Some((task_id, conv_id)) = self.lookup_task_by_session(session_id) {
+            self.events.publish(DockStreamEvent::ToolEnd {
+                task_id,
+                conv_id,
+                operation_id: operation_id.to_string(),
+                tool: tool.to_string(),
+                ok,
+                duration_ms,
+                summary,
+                timestamp_ms: now_ms(),
+            });
+        }
+    }
+
+    pub fn emit_file_changed(&self, session_id: &str, path: &str, action: &str) {
+        if let Some((task_id, conv_id)) = self.lookup_task_by_session(session_id) {
+            self.events.publish(DockStreamEvent::FileChanged {
+                task_id,
+                conv_id,
+                path: path.to_string(),
+                action: action.to_string(),
+                timestamp_ms: now_ms(),
+            });
+        }
+    }
+
+    pub fn subscribe_task_events(
+        &self,
+        task_id_or_conv: &str,
+        after_seq: u64,
+    ) -> HostResult<(String, Vec<SequencedDockEvent>, tokio::sync::broadcast::Receiver<SequencedDockEvent>)> {
+        let task_id = {
+            let guard = self.state.lock().unwrap();
+            if guard.tasks_by_id.contains_key(task_id_or_conv) {
+                task_id_or_conv.to_string()
+            } else if let Some(tid) = guard.task_id_by_conv.get(task_id_or_conv) {
+                tid.clone()
+            } else {
+                task_id_or_conv.to_string()
+            }
+        };
+        let (backlog, rx) = self.events.subscribe(&task_id, after_seq);
+        Ok((task_id, backlog, rx))
+    }
+
+    fn persist_snapshot(&self, snap: &DockTaskSnapshot, tab_url: Option<String>) {
+        let prev_url = self.session_store.get(&snap.conv_id).and_then(|s| s.tab_url);
+        self.session_store.upsert(PersistedDockSession {
+            conv_id: snap.conv_id.clone(),
+            task_id: snap.task_id.clone(),
+            session_id: snap.session_id.clone(),
+            workspace_id: snap.workspace_id.clone(),
+            workspace_root: snap.workspace_root.clone(),
+            effective_root: snap.effective_root.clone(),
+            worktree_path: snap.worktree_path.clone(),
+            target: snap.target.clone(),
+            platform: snap.platform.clone(),
+            model: snap.model.clone(),
+            mode: snap.mode.clone(),
+            tab_id: snap.tab_id,
+            tab_url: tab_url.or(prev_url),
+            caller_agent: snap.caller_agent.clone(),
+            last_state: snap.state.as_str().to_string(),
+            followup_turn: snap.followup_turn,
+            created_at_ms: snap.created_at_ms,
+            updated_at_ms: snap.updated_at_ms,
+        });
     }
 
     pub fn rate_limit_policy(&self) -> DockRateLimitPolicy {
@@ -351,11 +473,15 @@ impl DockCoordinator {
             "timeoutSec": input.timeout_sec
         });
 
+        let snap_for_persist = snap.clone();
         {
             let mut guard = self.state.lock().unwrap();
             guard
                 .task_id_by_conv
                 .insert(input.conv_id.clone(), input.task_id.clone());
+            guard
+                .task_id_by_session
+                .insert(input.session_id.clone(), input.task_id.clone());
             guard.tasks_by_id.insert(
                 input.task_id.clone(),
                 ActiveTaskEntry {
@@ -371,11 +497,26 @@ impl DockCoordinator {
         }
 
         match self.send_host_command("dock.dispatch", cmd_params) {
-            Ok(cmd_id) => Ok((notify, cmd_id)),
+            Ok(cmd_id) => {
+                self.persist_snapshot(&snap_for_persist, None);
+                self.events.publish(DockStreamEvent::SessionStarted {
+                    task_id: snap_for_persist.task_id.clone(),
+                    conv_id: snap_for_persist.conv_id.clone(),
+                    session_id: snap_for_persist.session_id.clone(),
+                    workspace_root: snap_for_persist.workspace_root.clone(),
+                    effective_root: snap_for_persist.effective_root.clone(),
+                    target: snap_for_persist.target.clone(),
+                    model: snap_for_persist.model.clone(),
+                    mode: snap_for_persist.mode.clone(),
+                    timestamp_ms: now_ms(),
+                });
+                Ok((notify, cmd_id))
+            }
             Err(err) => {
                 let mut guard = self.state.lock().unwrap();
                 guard.tasks_by_id.remove(&input.task_id);
                 guard.task_id_by_conv.remove(&input.conv_id);
+                guard.task_id_by_session.remove(&input.session_id);
                 Err(err)
             }
         }
@@ -451,6 +592,24 @@ impl DockCoordinator {
         };
 
         let cmd_id = self.send_host_command("dock.followup", cmd_params)?;
+        let maybe_snap = {
+            let guard = self.state.lock().unwrap();
+            guard.tasks_by_id.get(&task_id).map(|e| e.snapshot.clone())
+        };
+        if let Some(snap) = maybe_snap {
+            self.persist_snapshot(&snap, None);
+            self.events.publish(DockStreamEvent::StageChanged {
+                task_id: snap.task_id.clone(),
+                conv_id: snap.conv_id.clone(),
+                stage: "thinking".to_string(),
+                round: snap.round,
+                platform: snap.platform.clone(),
+                tab_id: snap.tab_id,
+                thinking_summary: None,
+                queue_wait_ms: None,
+                timestamp_ms: now_ms(),
+            });
+        }
         Ok((task_id, notify, cmd_id))
     }
 
@@ -536,7 +695,17 @@ impl DockCoordinator {
                                 start.elapsed().as_secs_f64(),
                             );
                             let snap_copy = entry.snapshot.clone();
-                            record_recent(&mut guard.recent_tasks, snap_copy);
+                            record_recent(&mut guard.recent_tasks, snap_copy.clone());
+                            self.persist_snapshot(&snap_copy, None);
+                            self.events.publish(DockStreamEvent::Completed {
+                                task_id: snap_copy.task_id.clone(),
+                                conv_id: snap_copy.conv_id.clone(),
+                                final_reply: final_text,
+                                changed_files: snap_copy.changed_files.clone(),
+                                result_path: snap_copy.result_path.clone(),
+                                elapsed_sec: (start.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                                timestamp_ms: now_ms(),
+                            });
                             Some(Ok(out))
                         } else if entry.agent_finished_signal
                             || entry.snapshot.state == DockTaskState::Completed
@@ -563,7 +732,17 @@ impl DockCoordinator {
                                 start.elapsed().as_secs_f64(),
                             );
                             let snap_copy = entry.snapshot.clone();
-                            record_recent(&mut guard.recent_tasks, snap_copy);
+                            record_recent(&mut guard.recent_tasks, snap_copy.clone());
+                            self.persist_snapshot(&snap_copy, None);
+                            self.events.publish(DockStreamEvent::Completed {
+                                task_id: snap_copy.task_id.clone(),
+                                conv_id: snap_copy.conv_id.clone(),
+                                final_reply: sealed_text,
+                                changed_files: snap_copy.changed_files.clone(),
+                                result_path: snap_copy.result_path.clone(),
+                                elapsed_sec: (start.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                                timestamp_ms: now_ms(),
+                            });
                             Some(Ok(out))
                         } else if !ext_alive {
                             entry.snapshot.state = DockTaskState::Failed;
@@ -610,7 +789,16 @@ impl DockCoordinator {
                             Some(format!("Timed out after {timeout_sec}s"));
                         entry.snapshot.updated_at_ms = now_ms();
                         let snap_copy = entry.snapshot.clone();
-                        record_recent(&mut guard.recent_tasks, snap_copy);
+                        record_recent(&mut guard.recent_tasks, snap_copy.clone());
+                        self.persist_snapshot(&snap_copy, None);
+                        self.events.publish(DockStreamEvent::Error {
+                            task_id: snap_copy.task_id.clone(),
+                            conv_id: snap_copy.conv_id.clone(),
+                            code: "TIMEOUT".to_string(),
+                            message: format!("Dock task '{task_id}' timed out after {timeout_sec}s{last_state_hint}"),
+                            retryable: true,
+                            timestamp_ms: now_ms(),
+                        });
                     }
                 }
                 let _ = self.send_host_command(
@@ -630,64 +818,141 @@ impl DockCoordinator {
 
     pub fn handle_task_ack(&self, params: &Value) -> HostResult<Value> {
         let task_id = resolve_task_key_from_params(&self.state, params)?;
-        let mut guard = self.state.lock().unwrap();
-        if let Some(entry) = guard.tasks_by_id.get_mut(&task_id) {
-            if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
-                entry.snapshot.tab_id = Some(tab_id);
+        let tab_url = params
+            .get("tabUrl")
+            .or_else(|| params.get("conversationUrl"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let snap_opt = {
+            let mut guard = self.state.lock().unwrap();
+            let mut out_snap = None;
+            if let Some(entry) = guard.tasks_by_id.get_mut(&task_id) {
+                if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
+                    entry.snapshot.tab_id = Some(tab_id);
+                }
+                if let Some(platform) = params.get("platform").and_then(Value::as_str) {
+                    entry.snapshot.platform = Some(platform.to_string());
+                }
+                if entry.snapshot.state == DockTaskState::Queued {
+                    entry.snapshot.state = DockTaskState::BootingTab;
+                }
+                entry.snapshot.updated_at_ms = now_ms();
+                entry.notify.notify_waiters();
+                out_snap = Some(entry.snapshot.clone());
             }
-            if let Some(platform) = params.get("platform").and_then(Value::as_str) {
-                entry.snapshot.platform = Some(platform.to_string());
+            if let Some(pool) = params.get("pool") {
+                if let Ok(parsed) = serde_json::from_value::<Vec<DockPoolSlotInfo>>(pool.clone()) {
+                    guard.pool_slots = parsed;
+                }
             }
-            if entry.snapshot.state == DockTaskState::Queued {
-                entry.snapshot.state = DockTaskState::BootingTab;
-            }
-            entry.snapshot.updated_at_ms = now_ms();
-            entry.notify.notify_waiters();
-        }
-        if let Some(pool) = params.get("pool") {
-            if let Ok(parsed) = serde_json::from_value::<Vec<DockPoolSlotInfo>>(pool.clone()) {
-                guard.pool_slots = parsed;
-            }
+            out_snap
+        };
+        if let Some(snap) = snap_opt {
+            self.persist_snapshot(&snap, tab_url);
+            self.events.publish(DockStreamEvent::StageChanged {
+                task_id: snap.task_id.clone(),
+                conv_id: snap.conv_id.clone(),
+                stage: snap.state.as_str().to_string(),
+                round: snap.round,
+                platform: snap.platform.clone(),
+                tab_id: snap.tab_id,
+                thinking_summary: snap.thinking_summary.clone(),
+                queue_wait_ms: None,
+                timestamp_ms: now_ms(),
+            });
         }
         Ok(json!({ "ok": true, "taskId": task_id }))
     }
 
     pub fn handle_task_progress(&self, params: &Value) -> HostResult<Value> {
         let task_id = resolve_task_key_from_params(&self.state, params)?;
-        let mut guard = self.state.lock().unwrap();
-        if let Some(entry) = guard.tasks_by_id.get_mut(&task_id) {
-            if let Some(stage_str) = params.get("stage").and_then(Value::as_str) {
-                if !entry.snapshot.state.is_terminal() {
-                    entry.snapshot.state = match stage_str {
-                        "queued" => DockTaskState::Queued,
-                        "booting_tab" => DockTaskState::BootingTab,
-                        "thinking" => DockTaskState::Thinking,
-                        "running_tools" => DockTaskState::RunningTools,
-                        "writing_result" => DockTaskState::WritingResult,
-                        "paused_needs_human" => DockTaskState::PausedNeedsHuman,
-                        _ => entry.snapshot.state.clone(),
-                    };
+        let text_delta = params
+            .get("textDelta")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let thinking_delta = params
+            .get("thinkingDelta")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let tab_url = params
+            .get("tabUrl")
+            .or_else(|| params.get("conversationUrl"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let snap_opt = {
+            let mut guard = self.state.lock().unwrap();
+            let mut out_snap = None;
+            if let Some(entry) = guard.tasks_by_id.get_mut(&task_id) {
+                if let Some(stage_str) = params.get("stage").and_then(Value::as_str) {
+                    if !entry.snapshot.state.is_terminal() {
+                        entry.snapshot.state = match stage_str {
+                            "queued" => DockTaskState::Queued,
+                            "booting_tab" => DockTaskState::BootingTab,
+                            "thinking" => DockTaskState::Thinking,
+                            "running_tools" => DockTaskState::RunningTools,
+                            "writing_result" => DockTaskState::WritingResult,
+                            "paused_needs_human" => DockTaskState::PausedNeedsHuman,
+                            _ => entry.snapshot.state.clone(),
+                        };
+                    }
+                }
+                if let Some(round) = params.get("round").and_then(Value::as_u64) {
+                    entry.snapshot.round = round as u32;
+                }
+                if let Some(summary) = params.get("thinkingSummary").and_then(Value::as_str) {
+                    entry.snapshot.thinking_summary = Some(summary.to_string());
+                }
+                if let Some(tc) = params.get("toolCallsCount").and_then(Value::as_u64) {
+                    entry.snapshot.tool_calls_count = tc as u32;
+                }
+                if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
+                    entry.snapshot.tab_id = Some(tab_id);
+                }
+                entry.snapshot.updated_at_ms = now_ms();
+                entry.notify.notify_waiters();
+                out_snap = Some(entry.snapshot.clone());
+            }
+            if let Some(pool) = params.get("pool") {
+                if let Ok(parsed) = serde_json::from_value::<Vec<DockPoolSlotInfo>>(pool.clone()) {
+                    guard.pool_slots = parsed;
                 }
             }
-            if let Some(round) = params.get("round").and_then(Value::as_u64) {
-                entry.snapshot.round = round as u32;
+            out_snap
+        };
+        if let Some(snap) = snap_opt {
+            if tab_url.is_some() {
+                self.persist_snapshot(&snap, tab_url);
             }
-            if let Some(summary) = params.get("thinkingSummary").and_then(Value::as_str) {
-                entry.snapshot.thinking_summary = Some(summary.to_string());
+            if let Some(delta) = text_delta {
+                self.events.publish(DockStreamEvent::TextDelta {
+                    task_id: snap.task_id.clone(),
+                    conv_id: snap.conv_id.clone(),
+                    delta,
+                    timestamp_ms: now_ms(),
+                });
             }
-            if let Some(tc) = params.get("toolCallsCount").and_then(Value::as_u64) {
-                entry.snapshot.tool_calls_count = tc as u32;
+            if let Some(delta) = thinking_delta {
+                self.events.publish(DockStreamEvent::ThinkingDelta {
+                    task_id: snap.task_id.clone(),
+                    conv_id: snap.conv_id.clone(),
+                    summary: snap.thinking_summary.clone().unwrap_or_default(),
+                    delta: Some(delta),
+                    timestamp_ms: now_ms(),
+                });
             }
-            if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
-                entry.snapshot.tab_id = Some(tab_id);
-            }
-            entry.snapshot.updated_at_ms = now_ms();
-            entry.notify.notify_waiters();
-        }
-        if let Some(pool) = params.get("pool") {
-            if let Ok(parsed) = serde_json::from_value::<Vec<DockPoolSlotInfo>>(pool.clone()) {
-                guard.pool_slots = parsed;
-            }
+            self.events.publish(DockStreamEvent::StageChanged {
+                task_id: snap.task_id.clone(),
+                conv_id: snap.conv_id.clone(),
+                stage: snap.state.as_str().to_string(),
+                round: snap.round,
+                platform: snap.platform.clone(),
+                tab_id: snap.tab_id,
+                thinking_summary: snap.thinking_summary.clone(),
+                queue_wait_ms: None,
+                timestamp_ms: now_ms(),
+            });
         }
         Ok(json!({ "ok": true, "taskId": task_id }))
     }
@@ -770,8 +1035,60 @@ impl DockCoordinator {
             }
             entry.notify.notify_waiters();
         }
+        let event_snap = recent_to_record.clone();
         if let Some(snap_copy) = recent_to_record {
             record_recent(&mut guard.recent_tasks, snap_copy);
+        }
+        drop(guard);
+        if let Some(snap) = event_snap {
+            self.persist_snapshot(&snap, None);
+            match snap.state {
+                DockTaskState::PausedNeedsHuman => {
+                    self.events.publish(DockStreamEvent::NeedsApproval {
+                        task_id: snap.task_id.clone(),
+                        conv_id: snap.conv_id.clone(),
+                        kind: snap
+                            .needs_human_kind
+                            .clone()
+                            .unwrap_or_else(|| "platform_blocked".to_string()),
+                        reason: snap
+                            .error_reason
+                            .clone()
+                            .unwrap_or_else(|| "Human intervention required".to_string()),
+                        recovery_hint: snap.needs_human_hint.clone(),
+                        timestamp_ms: now_ms(),
+                    });
+                }
+                DockTaskState::Cancelled => {
+                    self.events.publish(DockStreamEvent::Cancelled {
+                        task_id: snap.task_id.clone(),
+                        conv_id: snap.conv_id.clone(),
+                        reason: snap
+                            .error_reason
+                            .clone()
+                            .unwrap_or_else(|| "Cancelled".to_string()),
+                        timestamp_ms: now_ms(),
+                    });
+                }
+                DockTaskState::Failed | DockTaskState::Timeout => {
+                    self.events.publish(DockStreamEvent::Error {
+                        task_id: snap.task_id.clone(),
+                        conv_id: snap.conv_id.clone(),
+                        code: if snap.state == DockTaskState::Timeout {
+                            "TIMEOUT".to_string()
+                        } else {
+                            "DOCK_TASK_FAILED".to_string()
+                        },
+                        message: snap
+                            .error_reason
+                            .clone()
+                            .unwrap_or_else(|| "Dock task failed".to_string()),
+                        retryable: true,
+                        timestamp_ms: now_ms(),
+                    });
+                }
+                _ => {}
+            }
         }
         Ok(json!({ "ok": true, "taskId": task_id }))
     }
@@ -855,8 +1172,51 @@ impl DockCoordinator {
                 "sessionId": session_id
             }),
         );
+        self.events.publish(DockStreamEvent::Cancelled {
+            task_id: task_id.clone(),
+            conv_id: conv_id.clone(),
+            reason: "Cancelled via gcb_cancel".to_string(),
+            timestamp_ms: now_ms(),
+        });
 
         Ok((task_id, conv_id, session_id, workspace_id))
+    }
+
+    pub fn approve_task(
+        &self,
+        task_id_or_conv: &str,
+        decision: &str,
+        operation_id: Option<&str>,
+    ) -> HostResult<(String, String, String)> {
+        let (task_id, conv_id, session_id) = {
+            let guard = self.state.lock().unwrap();
+            let resolved_id = if guard.tasks_by_id.contains_key(task_id_or_conv) {
+                task_id_or_conv.to_string()
+            } else if let Some(tid) = guard.task_id_by_conv.get(task_id_or_conv) {
+                tid.clone()
+            } else {
+                return Err(HostError::invalid_args(format!(
+                    "Unknown Dock task_id or conv_id '{task_id_or_conv}'"
+                )));
+            };
+            let entry = guard.tasks_by_id.get(&resolved_id).unwrap();
+            (
+                entry.snapshot.task_id.clone(),
+                entry.snapshot.conv_id.clone(),
+                entry.snapshot.session_id.clone(),
+            )
+        };
+        let _ = self.send_host_command(
+            "dock.approve",
+            json!({
+                "taskId": task_id,
+                "convId": conv_id,
+                "sessionId": session_id,
+                "decision": decision,
+                "operationId": operation_id
+            }),
+        )?;
+        Ok((task_id, conv_id, session_id))
     }
 
     pub fn status_report(&self, filter_task_id: Option<&str>, include_all: bool) -> Value {
