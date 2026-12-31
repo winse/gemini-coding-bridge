@@ -253,7 +253,7 @@ describe('Organized 4-Section Setup Control Center UI', () => {
     await vi.waitFor(() => {
       expect(compactWindowUrl).toBe('https://gemini.google.com/app');
     });
-    expect(root.textContent).toContain('gcb-setup.exe');
+    expect(root.textContent).toContain('gcb-host.exe');
     expect(root.textContent).toContain('新对话默认带上的信息与使用习惯');
 
     expect(root.textContent).toContain('✓ 1. 复制扩展 ID');
@@ -983,7 +983,7 @@ describe('SidePanel Settings Management Panel (Migrated Metadata)', () => {
     await vi.waitFor(() => {
       expect(pickHostDir).toHaveBeenCalledTimes(1);
       expect(root.querySelector('[data-testid="setup-toast"]')?.textContent).toContain(
-        '请先运行 gcb-setup.exe 完成绑定并初始化 Host',
+        '请先运行 gcb-host.exe 完成绑定并初始化 Host',
       );
     });
 

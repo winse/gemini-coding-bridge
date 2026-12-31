@@ -313,7 +313,7 @@ pub fn resolve_workspace(
     }
 
     let authorized_roots: Vec<PathBuf> = normalized_specs.into_iter().map(|(_, p)| p).collect();
-    let authorize_cmd = format!("gcb-setup authorize-dir \"{}\"", effective_root.display());
+    let authorize_cmd = format!("gcb-host authorize-dir \"{}\"", effective_root.display());
     Err(WorkspaceError::WorkspaceNotAuthorized {
         requested: effective_root,
         authorized_roots,

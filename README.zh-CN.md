@@ -39,44 +39,48 @@
 
 ## 快速上手
 
-按以下 **3 步主线** 完成安装与绑定（官方扩展已内置固定 ID，无需手动复制 32 位扩展 ID）：
+按以下 **3 步主线** 完成安装与绑定（**Setup 一站式全部搞定**：自动下载并解压官方 Chrome 扩展 + 自动注册内置固定 ID，全程无需手动复制或填写扩展 ID）：
 
-### 第 1 步：安装 Chrome 扩展（全平台通用）
+### 第 1 步：运行 Setup 一站式安装（按系统任选一种方式）
 
-1. 前往 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载并解压 `gemini-coding-bridge-extension-v*-google-chrome.zip`（支持 Gemini 网页版、Google AI Studio 和 Flow）。
-2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
+全平台统一使用单文件 **`gcb-host`**（直接双击或终端无参运行默认即进入 Setup：Windows 打开图形设置中心，macOS/Linux 自动执行一站式安装）。Setup 会部署 `gcb-host`、依据 `SHA256SUMS.txt` 校验并下载解压官方扩展，并自动完成 Chrome Native Messaging 绑定。手动从 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载安装包时，请对照对应版本的 `SHA256SUMS.txt` 核对摘要。
 
-### 第 2 步：安装并自动绑定本地助手（按系统任选一种方式）
-
-扩展和本地助手应使用同一版本。以下脚本默认下载最新发布版，依据 `SHA256SUMS.txt` 校验助手压缩包并注册内置扩展 ID。手动下载时，请对照对应版本的校验文件核对摘要。
-
-- **Windows（二选一）**：
-  - **图形向导（推荐）**：下载并运行 `GeminiCodingBridge-Host-Setup-v*.exe`（免管理员权限，扩展 ID 留空直接下一步即可）。
+- **Windows（任选一种）**：
+  - **图形安装器（推荐）**：下载并运行 `GeminiCodingBridge-Setup-v*-windows-x64.exe`（免管理员权限，无扩展 ID 填写步骤；装完自动拉起 `gcb-host.exe` 下载解压扩展至 `%LOCALAPPDATA%\GeminiCodingBridge\extension`，并提供一键打开目录与复制路径按钮）；便携版可解压 `GeminiCodingBridge-Setup-v*-windows-x64.zip` 后直接双击 `gcb-setup.exe`（运行后自动复制部署为 `%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe`）。
   - **PowerShell 一行安装**：
     ```powershell
     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
     ```
-- **macOS (ARM64) / Linux (x64)**：
-  - **终端一行安装**：
+- **macOS (ARM64) / Linux (x64)（二选一）**：
+  - **终端一行安装（推荐）**：
     ```bash
     curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
     ```
+  - **独立 Setup 安装包**：下载并解压 `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz`（双击 `GeminiCodingBridge-Setup.command` 或运行 `./gcb-setup`）或 `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz`（运行 `./setup.sh` 或 `./gcb-setup`），自动部署为 `~/.local/share/gemini-coding-bridge/gcb-host`、在 `~/.local/bin` 创建 `gcb-host` 软链接、解压扩展至 `~/.local/share/gemini-coding-bridge/extension` 并完成绑定。
+
+### 第 2 步：在 Chrome 加载已解压的扩展目录（只需点一步）
+
+1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。
+2. 点击 **加载已解压的扩展程序**，选择第 1 步 Setup 已解压好的扩展目录：
+   - **Windows**：`%LOCALAPPDATA%\GeminiCodingBridge\extension`
+   - **macOS / Linux**：`~/.local/share/gemini-coding-bridge/extension`
+3. 官方扩展已内置固定 ID 且本地助手已完成绑定，加载即连，无需填写任何 ID。
 
 ### 第 3 步：开始使用与接入本地 IDE
 
-1. 登录 **Gemini 网页版** 或 **Google AI Studio**，在扩展设置中确认本地助手已连接，只授权要分享的项目目录。系统不支持目录选择器时，可运行 `gcb-setup authorize-dir "/项目绝对路径"`，然后重新连接。
+1. 登录 **Gemini 网页版** 或 **Google AI Studio**，在扩展设置中确认本地助手已连接，只授权要分享的项目目录。系统不支持目录选择器时，可运行 `gcb-host authorize-dir "/项目绝对路径"`，然后重新连接。
 2. **接入外部 IDE / CLI（`gcb-dock`，可选但推荐）**：一条命令自动探测本机已安装的 Cursor / Claude Code / Codex / Antigravity 并无损写入 MCP 配置与防套娃技能说明：
    ```bash
    # 自动探测本机已安装的宿主（也可显式指定：antigravity | cursor | codex | claude | all）
-   gcb-setup install-agent auto
+   gcb-host install-agent auto
    ```
    纯本地代码检索、文件编辑与经验库工具在 Rust 侧离线直跑，只有真正派发网页后台任务（`gcb_dispatch`）且浏览器未在线时才会按需拉起 Chrome；首次访问未授权目录会弹出原生确认框。
 
 ### 可选进阶配置
 
-- **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 独立小号配置目录与防休眠启动脚本（详见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)）。
+- **独立小号隔离浏览器**：运行 `gcb-host init-profile` 初始化 `~/.gcb/chrome-profile` 独立小号配置目录与防休眠启动脚本（详见 [GCB Dock 外部 Agent 协同指南](./docs/DOCK_GUIDE.md)）。
 - 运行 `gcb-host doctor` 检查注册状态。需要修复时加 `--fix`，需要更新 IDE 配置时再加 `--connect-agents`。
-- 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，确认项目累计生图请求、每次候选和视频请求上限，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
+- 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，确认项目累计生图请求、每次候选和视频请求上限，再单试一镜。可运行 `gcb-host init-flow-studio --check` 检查本地下载目录。
 
 [《静夜思》四镜示例](docs/recipes/V13_JING_YE_SI.md) 介绍如何设置请求上限、选择首帧、只重做一镜和回退到上次合成结果。已有旧项目先复制整个目录，用副本确认清单与历史素材一致。不要让旧 Host 写回升级后的账本。
 
@@ -124,14 +128,15 @@
 - **目录锁死与敏感拦截**：仅能访问手动授权的项目目录（支持父目录自动收窄至子项目作用域），本地状态文件启用宿主账户专属 ACL/权限保护，默认拦截 `.env`、私钥与证书文件；提供 **Ask（只读）/ Edit（默认）/ Agent** 三档运行模式（支持会话级记忆）。
 - 发送至网页的内容可能包含提示词、代码片段、差异、工具输出与附件，请核对分享范围。本地命令以当前操作系统用户的权限运行。
 - 工作台显示 `paused_needs_human` 时，先检查网站是否要求人机验证、重新登录或提示限流，再决定何时恢复。网页改版后可通过 `~/.gcb/selector-overrides.json` 调整选择器。
-- **账号使用建议**：高频使用 `gcb-dock` 后台派发时，建议运行 `gcb-setup init-profile` 初始化独立 Chrome 隔离目录（`~/.gcb/chrome-profile`）并绑定小号使用。
+- **账号使用建议**：高频使用 `gcb-dock` 后台派发时，建议运行 `gcb-host init-profile` 初始化独立 Chrome 隔离目录（`~/.gcb/chrome-profile`）并绑定小号使用。
 
 ## 从源码构建
 
-### 1. 编译本地助手（Rust）
+### 1. 编译本地助手（Rust 单文件 `gcb-host`，默认交互入口即 Setup）
 
 ```bash
-cd host && cargo build --release --bin gcb-host --bin gcb-setup
+cd host && cargo build --release --bin gcb-host
+# 直接双击 gcb-host.exe（Windows）或在终端运行 ./gcb-host（macOS/Linux）默认即进入 Setup
 ```
 
 ### 2. 构建浏览器扩展

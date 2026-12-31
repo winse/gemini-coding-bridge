@@ -35,8 +35,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Check all version references
-        run: node scripts/bump-version.mjs --check
+      - name: Check all version references & installer scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bump-version.mjs --check
+          node --check scripts/build-all.mjs
+          node --check scripts/bump-version.mjs
+          bash -n scripts/install.sh installer/unix/setup.sh installer/macos/GeminiCodingBridge-Setup.command
 
       - name: Resolve and validate version
         id: meta
@@ -137,7 +143,7 @@ jobs:
           retention-days: 7
 
   build-host:
-    name: Build & Package Host (${{ matrix.target_name }})
+    name: Build & Package Setup (${{ matrix.target_name }})
     runs-on: ${{ matrix.os }}
     needs: prepare
     strategy:
@@ -174,18 +180,10 @@ jobs:
         with:
           workspaces: host
 
-      - name: Build & test (Windows)
-        if: runner.os == 'Windows'
+      - name: Build & test unified gcb-host binary
         working-directory: host
         run: |
-          cargo build --release --bin gcb-host --bin gcb-setup
-          cargo test
-
-      - name: Build & test (Unix)
-        if: runner.os != 'Windows'
-        working-directory: host
-        run: |
-          cargo build --release --bin gcb-host --bin gcb-setup
+          cargo build --release --bin gcb-host
           cargo test
 
       - uses: actions/setup-node@v5
@@ -217,43 +215,68 @@ jobs:
             extension/test-results/
           retention-days: 14
 
-      - name: Package Windows portable zip
+      - name: Package & verify Windows portable Setup zip
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = '${{ needs.prepare.outputs.version }}'
-          $stage = "staging\gemini-coding-bridge-host-v$ver-windows-x64"
+          $baseVer = ($ver -split '-')[0]
+          $hostExe = (Resolve-Path 'host\target\release\gcb-host.exe').Path
+
+          $hostVer = (& $hostExe --version).Trim()
+          if ($hostVer -ne "gcb-host $baseVer") { throw "Unexpected gcb-host --version: $hostVer" }
+          $setupVer = (& $hostExe setup --version).Trim()
+          if ($setupVer -ne "gcb-host $baseVer") { throw "Unexpected gcb-host setup --version: $setupVer" }
+
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts\install.ps1').Path, [ref]$null, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) { throw "scripts/install.ps1 syntax errors: $parseErrors" }
+
+          $stage = "staging\GeminiCodingBridge-Setup-v$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage, 'release-assets' | Out-Null
-          Copy-Item 'host\target\release\gcb-host.exe' $stage
-          Copy-Item 'host\target\release\gcb-setup.exe' $stage
-          Copy-Item 'installer\windows\Launch-Setup.cmd' $stage
+          $stagedSetup = Join-Path $stage 'gcb-setup.exe'
+          Copy-Item $hostExe $stagedSetup
+          $stagedVer = (& $stagedSetup --version).Trim()
+          if ($stagedVer -ne "gcb-host $baseVer") { throw "Unexpected gcb-setup.exe --version: $stagedVer" }
           Copy-Item 'installer\windows\register-host.ps1' $stage
           Copy-Item 'installer\windows\unregister-host.ps1' $stage
           Copy-Item 'docs\INSTALL_WINDOWS.md' $stage
-          Compress-Archive -Path "$stage\*" -DestinationPath "release-assets\gemini-coding-bridge-host-v$ver-windows-x64.zip" -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "release-assets\GeminiCodingBridge-Setup-v$ver-windows-x64.zip" -Force
 
-      - name: Package Unix tar.gz
+      - name: Package & verify Unix Setup tar.gz (unified single binary as gcb-setup)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           VER="${{ needs.prepare.outputs.version }}"
-          NAME="gemini-coding-bridge-host-v${VER}-${{ matrix.target_name }}"
+          BASE_VER="${VER%%-*}"
+          NAME="GeminiCodingBridge-Setup-v${VER}-${{ matrix.target_name }}"
           mkdir -p "staging/${NAME}" release-assets
-          cp host/target/release/gcb-host "staging/${NAME}/"
-          cp host/target/release/gcb-setup "staging/${NAME}/"
-          chmod +x "staging/${NAME}/gcb-host" "staging/${NAME}/gcb-setup"
+          cp host/target/release/gcb-host "staging/${NAME}/gcb-setup"
+          chmod +x "staging/${NAME}/gcb-setup"
+          if [ "${{ matrix.target_name }}" = "macos-arm64" ]; then
+            cp installer/macos/GeminiCodingBridge-Setup.command "staging/${NAME}/"
+            chmod +x "staging/${NAME}/GeminiCodingBridge-Setup.command"
+          else
+            cp installer/unix/setup.sh "staging/${NAME}/"
+            chmod +x "staging/${NAME}/setup.sh"
+          fi
           cp README.md "staging/${NAME}/"
-          tar -C staging -czf "release-assets/${NAME}.tar.gz" "${NAME}"
 
-      - name: Upload raw Windows binaries for installer
+          test "$("staging/${NAME}/gcb-setup" --version)" = "gcb-host ${BASE_VER}"
+          test "$("staging/${NAME}/gcb-setup" setup --version)" = "gcb-host ${BASE_VER}"
+
+          COPYFILE_DISABLE=1 tar -C staging -czf "release-assets/${NAME}.tar.gz" "${NAME}"
+          tar -tvzf "release-assets/${NAME}.tar.gz" | grep -F "${NAME}/gcb-setup"
+
+      - name: Upload raw Windows binary for installer
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v6
         with:
           name: win-host-binaries
           path: |
             host/target/release/gcb-host.exe
-            host/target/release/gcb-setup.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -272,7 +295,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Download Windows host & setup binaries
+      - name: Download Windows host binary
         uses: actions/download-artifact@v7
         with:
           name: win-host-binaries
@@ -286,15 +309,20 @@ jobs:
             choco install innosetup --no-progress -y
           }
 
-      - name: Compile Inno Setup installer
+      - name: Compile & verify Inno Setup installer
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found: $iscc" }
           $ver = '${{ needs.prepare.outputs.version }}'
           & $iscc "/DMyAppVersion=$ver" 'installer\windows\installer.iss'
+          $expectedExe = "installer\windows\dist\GeminiCodingBridge-Setup-v$ver-windows-x64.exe"
+          if (-not (Test-Path $expectedExe)) {
+            throw "Expected Windows installer not found: $expectedExe"
+          }
           New-Item -ItemType Directory -Force -Path 'release-assets' | Out-Null
-          Copy-Item 'installer\windows\dist\*.exe' 'release-assets' -Force
+          Copy-Item $expectedExe 'release-assets' -Force
 
       - name: Upload Windows installer asset
         uses: actions/upload-artifact@v6
@@ -320,10 +348,25 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
+      - name: Verify all expected release assets & generate SHA256 checksums
         shell: bash
         run: |
           set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          EXPECTED=(
+            "gemini-coding-bridge-extension-v${VER}-google-chrome.zip"
+            "GeminiCodingBridge-Setup-v${VER}-windows-x64.exe"
+            "GeminiCodingBridge-Setup-v${VER}-windows-x64.zip"
+            "GeminiCodingBridge-Setup-v${VER}-macos-arm64.tar.gz"
+            "GeminiCodingBridge-Setup-v${VER}-linux-x64.tar.gz"
+          )
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -s "dist/${f}" ]; then
+              echo "::error::Missing or empty expected release asset: dist/${f}"
+              ls -la dist
+              exit 1
+            fi
+          done
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -lh dist
           cat dist/SHA256SUMS.txt
@@ -335,38 +378,40 @@ jobs:
           cat <<'EOF' | sed "s/__VERSION__/${VER}/g" > release-notes.md
           ## 快速安装 (v__VERSION__)
 
-          按以下 **3 步主线** 完成安装与绑定（官方扩展已内置固定 ID，无需手动复制扩展 ID）：
+          按以下 **3 步主线** 完成安装与绑定（Setup 一站式自动下载并解压官方扩展 + 注册内置固定扩展 ID，全程无需手动复制或填写扩展 ID）：
 
-          ### 第 1 步：安装 Chrome 扩展（全平台通用）
-          1. 下载并解压 `gemini-coding-bridge-extension-v__VERSION__-google-chrome.zip`（支持 Gemini 网页版、Google AI Studio 和 Flow）。
-          2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
+          ### 第 1 步：运行 Setup 一站式安装（按系统任选一种方式）
+          所有平台统一使用单文件 **`gcb-host`**（直接双击或终端无参运行默认即进入 Setup 安装与设置中心）。Setup 会自动部署 `gcb-host`、依据 `SHA256SUMS.txt` 校验并下载解压官方 Chrome 扩展，并自动完成 Native Messaging 绑定。手动下载安装包时，请对照对应版本的 `SHA256SUMS.txt` 核对摘要。
 
-          ### 第 2 步：安装并自动绑定本地助手（按系统任选一种方式）
-          扩展和本地助手应使用同一版本。以下脚本默认下载最新发布版，依据 `SHA256SUMS.txt` 校验助手压缩包并注册内置扩展 ID。手动下载时，请对照对应版本的校验文件核对摘要。
-
-          - **Windows（二选一）**：
-            - **图形向导（推荐）**：下载并运行 `GeminiCodingBridge-Host-Setup-v__VERSION__.exe`（免管理员权限，扩展 ID 留空直接下一步即可）。
+          - **Windows（任选一种）**：
+            - **图形安装器（推荐）**：下载并运行 `GeminiCodingBridge-Setup-v__VERSION__-windows-x64.exe`（免管理员权限，装完自动拉起 `gcb-host.exe` 下载解压扩展至 `%LOCALAPPDATA%\GeminiCodingBridge\extension` 并显示一键打开目录按钮）；便携版可解压 `GeminiCodingBridge-Setup-v__VERSION__-windows-x64.zip` 后直接双击 `gcb-setup.exe`（运行后自动复制部署为 `%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe`）。
             - **PowerShell 一行安装**：
               ```powershell
               irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
               ```
-          - **macOS (ARM64) / Linux (x64)**：
-            - **终端一行安装**：
+          - **macOS (ARM64) / Linux (x64)（二选一）**：
+            - **终端一行安装（推荐）**：
               ```bash
               curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
               ```
+            - **独立 Setup 安装包**：下载并解压 `GeminiCodingBridge-Setup-v__VERSION__-macos-arm64.tar.gz`（双击 `GeminiCodingBridge-Setup.command` 或运行 `./gcb-setup`）或 `GeminiCodingBridge-Setup-v__VERSION__-linux-x64.tar.gz`（运行 `./setup.sh` 或 `./gcb-setup`），自动部署为 `~/.local/share/gemini-coding-bridge/gcb-host`、在 `~/.local/bin` 创建 `gcb-host` 软链接并解压扩展至 `~/.local/share/gemini-coding-bridge/extension`。
+
+          ### 第 2 步：在 Chrome 加载已解压的扩展目录（仅需点一步）
+          1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。
+          2. 点击 **加载已解压的扩展程序**，选择第 1 步 Setup 已解压好的扩展目录（Windows：`%LOCALAPPDATA%\GeminiCodingBridge\extension`；macOS / Linux：`~/.local/share/gemini-coding-bridge/extension`）。
+          3. 官方扩展已内置固定 ID 且本地助手已绑定，加载后直接生效，无需填写扩展 ID。
 
           ### 第 3 步：开始使用与接入本地 IDE
-          1. 登录 [Gemini](https://gemini.google.com/) 或 [Google AI Studio](https://aistudio.google.com/)，在扩展设置中确认本地助手已连接，只授权要分享的项目目录。系统不支持目录选择器时，可运行 `gcb-setup authorize-dir "/项目绝对路径"`，然后重新连接。
+          1. 登录 [Gemini](https://gemini.google.com/) 或 [Google AI Studio](https://aistudio.google.com/)，在扩展设置中确认本地助手已连接，只授权要分享的项目目录。系统不支持目录选择器时，可运行 `gcb-host authorize-dir "/项目绝对路径"`，然后重新连接。
           2. **接入外部 IDE / CLI（`gcb-dock`，可选但推荐）**：自动探测并接入 Cursor / Claude Code / Codex / Antigravity：
              ```bash
-             gcb-setup install-agent auto
+             gcb-host install-agent auto
              ```
 
           ### 可选进阶配置
-          - **独立小号隔离浏览器**：运行 `gcb-setup init-profile` 初始化 `~/.gcb/chrome-profile` 独立配置目录与防休眠启动脚本。
+          - **独立小号隔离浏览器**：运行 `gcb-host init-profile` 初始化 `~/.gcb/chrome-profile` 独立配置目录与防休眠启动脚本。
           - 运行 `gcb-host doctor` 检查注册状态。需要修复时加 `--fix`，需要更新 IDE 配置时再加 `--connect-agents`。
-          - 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，确认项目累计生图请求、每次候选和视频请求上限，再单试一镜。可运行 `gcb-setup init-flow-studio --check` 检查本地下载目录。
+          - 做古诗词视频时，先请 Gemini 写分镜。登录 Flow 核对可用额度，预演所选镜头，确认项目累计生图请求、每次候选和视频请求上限，再单试一镜。可运行 `gcb-host init-flow-studio --check` 检查本地下载目录。
 
           ### 官方 `google` 包的权限与使用范围
 

@@ -70,17 +70,17 @@ export function resolveManifestKeyForBuild(
   return BUILTIN_FLAVOR_PUBLIC_KEYS[flavor];
 }
 
-export const GOOGLE_MATCH_PATTERNS: readonly string[] = [
-  'https://gemini.google.com/*',
-  'https://aistudio.google.com/*',
-];
-
-export const CHATGPT_MATCH_PATTERNS: readonly string[] = ['https://chatgpt.com/*'];
-
 declare const __GCB_BUILD_FLAVOR__: BuildPlatformFlavor | undefined;
 declare const __GCB_ENABLE_GOOGLE__: boolean | undefined;
 declare const __GCB_ENABLE_CHATGPT__: boolean | undefined;
 declare const __GCB_ENABLE_FLOW__: boolean | undefined;
+
+/**
+ * True in Node/Vitest/wxt.config.ts (`__GCB_ENABLE_CHATGPT__` undefined) and in ChatGPT-enabled
+ * Vite builds (`true`); folds to literal `false` in `google` builds so Rollup strips ChatGPT URLs.
+ */
+export const COMPILE_INCLUDE_CHATGPT_CODE: boolean =
+  typeof __GCB_ENABLE_CHATGPT__ === 'undefined' || __GCB_ENABLE_CHATGPT__;
 
 /**
  * True in Node/Vitest/wxt.config.ts (`__GCB_ENABLE_FLOW__` undefined) and in Flow-enabled Vite builds (`true`);
@@ -88,6 +88,15 @@ declare const __GCB_ENABLE_FLOW__: boolean | undefined;
  */
 export const COMPILE_INCLUDE_FLOW_CODE: boolean =
   typeof __GCB_ENABLE_FLOW__ === 'undefined' || __GCB_ENABLE_FLOW__;
+
+export const GOOGLE_MATCH_PATTERNS: readonly string[] = [
+  'https://gemini.google.com/*',
+  'https://aistudio.google.com/*',
+];
+
+export const CHATGPT_MATCH_PATTERNS: readonly string[] = COMPILE_INCLUDE_CHATGPT_CODE
+  ? ['https://chatgpt.com/*']
+  : [];
 
 export const FLOW_MATCH_PATTERNS: readonly string[] = COMPILE_INCLUDE_FLOW_CODE
   ? ['https://flow.google.com/*', 'https://labs.google/fx/*']

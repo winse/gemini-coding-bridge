@@ -11,14 +11,14 @@
 | 文档 | 说明 |
 | :--- | :--- |
 | [GCB Dock 外部 Agent 协同指南](./DOCK_GUIDE.md) | 接入 Cursor / Claude Code / Codex / Antigravity、多账号 Chrome、异构模型交叉审查与 Worktree 并发 |
-| [Windows 安装指南](./INSTALL_WINDOWS.md) | Windows 11 桌面控制中心（`gcb-setup.exe`）一键绑定、Native Host 注册、后台防休眠配置与卸载 |
+| [Windows 安装指南](./INSTALL_WINDOWS.md) | Windows 11 桌面控制中心（双击 `gcb-host.exe`）一键下载扩展、自动绑定、Native Host 注册、后台防休眠配置与卸载 |
 | [Dock 实战配方集（`recipes/`）](./recipes/README.md) | 异构模型交叉盲审、大上下文全仓架构审计与 Worktree 并行补单测的开箱即用 Prompt 配方 |
 | [用 Gemini 和 Flow 做《静夜思》](./recipes/V13_JING_YE_SI.md) | 四镜样例、只试第 02 镜、额度核对、横竖屏字幕与本地朗诵 |
 | [儿童古诗词动画创作风格与分镜配方指南](./recipes/CHILDREN_POEM_STORY_GUIDE.md) | 对标儿童启蒙动画的四段式剧本、16:9 温暖绘本 `style_lock`、双角色资产卡与 8 镜模板 |
 | [20 秒核心演示分镜脚本](./DEMO_SCRIPT.md) | 面向 GitHub README 与社区发布的 `gcb-dock` 演示录制剧本 |
 | [适配器排障与贡献指南](./ADAPTER_CONTRIBUTING.md) | 10 分钟定位与修复 Gemini / AI Studio（及本地开发 ChatGPT）上游 DOM 改版贡献手册 |
 | [Dock 任务书模板](./examples/brief-template.md) | `gcb_dispatch` 高信噪比任务书（`brief.md`）编写模板 |
-| [Dock 防套娃 Skill](./skills/gcb-dock/SKILL.md) | 外部宿主 Agent 调用 `gcb-dock` 的行为约束与工作区锁死规范（编译期已内嵌至 `gcb-setup`） |
+| [Dock 防套娃 Skill](./skills/gcb-dock/SKILL.md) | 外部宿主 Agent 调用 `gcb-dock` 的行为约束与工作区锁死规范（编译期已内嵌至 `gcb-host`） |
 
 ## 架构与规范
 

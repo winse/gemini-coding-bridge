@@ -46,9 +46,15 @@ export default defineConfig({
   }),
   manifest: {
     name: flavorSpec.extensionName,
-    version: '0.3.69',
+    version: '0.3.70',
     description: flavorSpec.description,
     minimum_chrome_version: '116',
+    icons: {
+      16: 'icon/16.png',
+      32: 'icon/32.png',
+      48: 'icon/48.png',
+      128: 'icon/128.png',
+    },
     permissions: ['nativeMessaging', 'storage', 'sidePanel', ...flavorSpec.extraPermissions],
     host_permissions: [...flavorSpec.hostPermissions],
     web_accessible_resources: [
@@ -59,6 +65,12 @@ export default defineConfig({
     ],
     action: {
       default_title: flavorSpec.extensionName,
+      default_icon: {
+        16: 'icon/16.png',
+        32: 'icon/32.png',
+        48: 'icon/48.png',
+        128: 'icon/128.png',
+      },
     },
     side_panel: {
       default_path: 'sidepanel.html',

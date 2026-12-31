@@ -105,21 +105,19 @@ function parkLockedFile(filePath, baseName) {
 
 function parkLockedHostReleaseArtifacts() {
   if (!IS_WIN) return;
-  for (const binName of ['gcb-host', 'gcb-setup']) {
-    const exePath = path.join(HOST_RELEASE_DIR, `${binName}${EXE_SUFFIX}`);
-    const parked = parkLockedFile(exePath, binName);
-    if (parked) {
-      console.log(`[build-all] Parked running ${binName}.exe -> ${path.basename(parked)}`);
-    }
+  const exePath = path.join(HOST_RELEASE_DIR, `gcb-host${EXE_SUFFIX}`);
+  const parked = parkLockedFile(exePath, 'gcb-host');
+  if (parked) {
+    console.log(`[build-all] Parked running gcb-host.exe -> ${path.basename(parked)}`);
   }
   if (fs.existsSync(HOST_RELEASE_DEPS_DIR)) {
     for (const entry of fs.readdirSync(HOST_RELEASE_DEPS_DIR)) {
-      if (!/^(gcb_host|gcb_setup)-[0-9a-f]+\.exe$/i.test(entry)) continue;
+      if (!/^gcb_host-[0-9a-f]+\.exe$/i.test(entry)) continue;
       const full = path.join(HOST_RELEASE_DEPS_DIR, entry);
       const stem = path.basename(entry, '.exe');
-      const parked = parkLockedFile(full, stem);
-      if (parked) {
-        console.log(`[build-all] Parked locked dep binary ${entry} -> ${path.basename(parked)}`);
+      const parkedDep = parkLockedFile(full, stem);
+      if (parkedDep) {
+        console.log(`[build-all] Parked locked dep binary ${entry} -> ${path.basename(parkedDep)}`);
       }
     }
   }
@@ -218,20 +216,12 @@ function verifyBuiltArtifacts(
   }
   if (checkHost) {
     const releaseHost = path.join(HOST_RELEASE_DIR, `gcb-host${EXE_SUFFIX}`);
-    const releaseSetup = path.join(HOST_RELEASE_DIR, `gcb-setup${EXE_SUFFIX}`);
-
-    for (const [label, exePath, binName] of [
-      [`host/target/release/gcb-host${EXE_SUFFIX}`, releaseHost, 'gcb-host'],
-      [`host/target/release/gcb-setup${EXE_SUFFIX}`, releaseSetup, 'gcb-setup'],
-    ]) {
-      const probe = queryBinaryVersion(exePath, binName);
-      const ok = probe.ok && probe.version === expectedVersion;
-      console.log(
-        `${ok ? 'OK  ' : 'DIFF'} ${label}: ${probe.version ?? `<${probe.reason}>`}`,
-      );
-      if (!ok) {
-        failures.push(`${label} reports ${probe.version ?? probe.reason}, expected ${expectedVersion}`);
-      }
+    const label = `host/target/release/gcb-host${EXE_SUFFIX}`;
+    const probe = queryBinaryVersion(releaseHost, 'gcb-host');
+    const ok = probe.ok && probe.version === expectedVersion;
+    console.log(`${ok ? 'OK  ' : 'DIFF'} ${label}: ${probe.version ?? `<${probe.reason}>`}`);
+    if (!ok) {
+      failures.push(`${label} reports ${probe.version ?? probe.reason}, expected ${expectedVersion}`);
     }
 
     const defaultLocalDir = resolveDefaultLocalAppDataDir();
@@ -370,9 +360,9 @@ function main() {
   }
 
   if (!extOnly) {
-    console.log(`\n[build-all] Step 3: Building Rust host release binaries (v${expectedVersion})...`);
+    console.log(`\n[build-all] Step 3: Building unified Rust binary gcb-host (v${expectedVersion})...`);
     parkLockedHostReleaseArtifacts();
-    runChecked('cargo', ['build', '--release', '--bin', 'gcb-host', '--bin', 'gcb-setup'], {
+    runChecked('cargo', ['build', '--release', '--bin', 'gcb-host'], {
       cwd: HOST_DIR,
     });
 
@@ -384,14 +374,12 @@ function main() {
         (fs.existsSync(path.join(defaultLocalDir, 'gcb-host.exe')) ||
           fs.existsSync(path.join(defaultLocalDir, 'com.geminicoding.bridge.json')))
       ) {
-        console.log(`\n[build-all] Step 4: Syncing host binaries to ${defaultLocalDir}...`);
-        for (const binName of ['gcb-host', 'gcb-setup']) {
-          const src = path.join(HOST_RELEASE_DIR, `${binName}.exe`);
-          const dst = path.join(defaultLocalDir, `${binName}.exe`);
-          if (fs.existsSync(src)) {
-            copyExecutableSafely(src, dst, binName);
-            console.log(`[build-all] Synced ${binName}.exe -> ${dst}`);
-          }
+        console.log(`\n[build-all] Step 4: Syncing gcb-host.exe to ${defaultLocalDir}...`);
+        const srcHost = path.join(HOST_RELEASE_DIR, 'gcb-host.exe');
+        const dstHost = path.join(defaultLocalDir, 'gcb-host.exe');
+        if (fs.existsSync(srcHost)) {
+          copyExecutableSafely(srcHost, dstHost, 'gcb-host');
+          console.log(`[build-all] Synced gcb-host.exe -> ${dstHost}`);
         }
       }
     }

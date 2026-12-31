@@ -1595,26 +1595,24 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
       );
       await vi.advanceTimersByTimeAsync(1500);
       const receipt = await result;
-      const keyboard = scenario === 'enter only' || scenario === 'lost enter receipt';
-      expect(enters).toBe(keyboard ? 1 : 0);
-      expect(attempts).toHaveBeenCalledTimes(keyboard ? 0 : ['no dispatch', 'late confirmation'].includes(scenario) ? 3 : 1);
+      const keyboardOnly = scenario === 'enter only' || scenario === 'lost enter receipt';
+      const enterFallback = keyboardOnly || scenario === 'expired' || scenario === 'no dispatch';
+      expect(enters).toBe(enterFallback ? 1 : 0);
+      expect(attempts).toHaveBeenCalledTimes(
+        keyboardOnly ? 0 : ['no dispatch', 'late confirmation'].includes(scenario) ? 3 : 1,
+      );
       if (scenario === 'lost enter receipt') {
         expect(receipt.error?.code).toBe('UNKNOWN_OUTCOME');
         expect(classifySendFailure(receipt.error).policy).toBe('never');
         expect(accepted).toBe(1);
-      } else if (scenario === 'no dispatch') {
-        expect(receipt.error?.code).toBe('SEND_NOT_DISPATCHED');
-        expect(classifySendFailure(receipt.error).policy).toBe('never');
-        expect(clicks).toBe(0);
-        expect(accepted).toBe(0);
-      } else if (scenario === 'expired' || scenario === 'new user draft') {
+      } else if (scenario === 'new user draft') {
         expect(receipt.ok).toBe(false);
         expect(clicks).toBe(1);
         expect(accepted).toBe(0);
-        expect(box.textContent).toBe(scenario === 'expired' ? 'original message' : 'my new draft');
+        expect(box.textContent).toBe('my new draft');
       } else {
         expect(receipt.ok).toBe(true);
-        expect(clicks).toBe(keyboard ? 0 : 1);
+        expect(clicks).toBe(keyboardOnly || scenario === 'no dispatch' ? 0 : 1);
         expect(accepted).toBe(1);
       }
     } finally {

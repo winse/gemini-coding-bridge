@@ -374,7 +374,7 @@ impl WorkspaceRegistry {
         items
     }
 
-    /// Local-only full active workspace records (including exact `root_path`) for desktop `gcb-setup` UI.
+    /// Local-only full active workspace records (including exact `root_path`) for desktop `gcb-host` Setup UI.
     pub fn list_active_records(&self) -> Vec<WorkspaceRecord> {
         let mut items: Vec<WorkspaceRecord> = self
             .records

@@ -610,19 +610,29 @@ def build_ffmpeg_command(
     filters.append("[narr_raw]asplit=2[narr_sc][narr_mix]")
 
     # 4. Ambient baseline attenuation (`-16dB`) + sidechain ducking under human/TTS voice + final mix & 0.6s fade
-    filters.append(
-        f"[{last_amb}]aresample=48000,aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,"
-        f"volume={bgm_duck_db:.1f}dB[amb_base]"
-    )
-    filters.append(
-        "[amb_base][narr_sc]sidechaincompress=threshold=0.025:ratio=4:attack=35:release=320[amb_ducked]"
-    )
+    # If all shots have clip_has_audio=False (e.g. --strip-clip-audio), keep narration 100% clean without Veo ambient audio.
     fade_out_start = max(0.0, total_duration - fade_io_sec)
-    filters.append(
-        f"[amb_ducked][narr_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
-        f"afade=t=in:st=0:d={fade_io_sec:.2f},"
-        f"afade=t=out:st={fade_out_start:.4f}:d={fade_io_sec:.2f}[aout]"
-    )
+    if any(sp.clip_has_audio for sp in shot_plans):
+        filters.append(
+            f"[{last_amb}]aresample=48000,aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo,"
+            f"volume={bgm_duck_db:.1f}dB[amb_base]"
+        )
+        filters.append(
+            "[amb_base][narr_sc]sidechaincompress=threshold=0.025:ratio=4:attack=35:release=320[amb_ducked]"
+        )
+        filters.append(
+            f"[amb_ducked][narr_mix]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+            f"afade=t=in:st=0:d={fade_io_sec:.2f},"
+            f"afade=t=out:st={fade_out_start:.4f}:d={fade_io_sec:.2f}[aout]"
+        )
+    else:
+        filters.append(f"[{last_amb}]anullsink")
+        filters.append("[narr_sc]anullsink")
+        filters.append(
+            f"[narr_mix]apad=whole_dur={total_duration:.4f},atrim=0:{total_duration:.4f},"
+            f"afade=t=in:st=0:d={fade_io_sec:.2f},"
+            f"afade=t=out:st={fade_out_start:.4f}:d={fade_io_sec:.2f}[aout]"
+        )
 
     # 5. Burn dual-layer Pinyin `.ass` subtitles + 0.6s video fade-in/out.
     # Use the bare ASCII basename (`subtitles.ass`) with FFmpeg `cwd=ass_path.parent` so Windows libass
@@ -715,6 +725,7 @@ def assemble_poem_project(
     breath_tail_sec: float = 0.45,
     dry_run: bool = False,
     allow_silent_tts_fallback: bool = False,
+    strip_clip_audio: bool = False,
 ) -> Dict[str, Any]:
     m_path = manifest_path or (project_dir / "manifest.json")
     if not m_path.is_file():
@@ -850,7 +861,7 @@ def assemble_poem_project(
                 clip_path=clip_path,
                 clip_exists=clip_exists,
                 clip_duration_sec=round(clip_dur, 4),
-                clip_has_audio=clip_has_audio,
+                clip_has_audio=False if (strip_clip_audio or os.environ.get("GCB_FLOW_STRIP_CLIP_AUDIO", "0") == "1") else clip_has_audio,
                 narration_source=narration_source,
                 narration_wav_path=narration_wav,
                 narration_duration_sec=round(narr_dur, 4),
@@ -952,6 +963,7 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Allow silent guide audio when neither custom audio nor TTS engine is installed",
     )
+    parser.add_argument("--strip-clip-audio", action="store_true", help="Completely mute/strip Veo native clip audio tracks (narration only)")
     parser.add_argument("--json-report", action="store_true", help="Emit single-line JSON summary report on stdout")
     return parser.parse_args(argv)
 
@@ -970,6 +982,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             breath_tail_sec=args.breath_tail_sec,
             dry_run=args.dry_run,
             allow_silent_tts_fallback=args.allow_silent_tts_fallback,
+            strip_clip_audio=args.strip_clip_audio,
         )
         if args.json_report:
             print(json.dumps(report, ensure_ascii=False))

@@ -283,7 +283,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       copyIdBtn.addEventListener('click', () => {
         if (!extId) return;
         void navigator.clipboard?.writeText(extId);
-        copyFeedback = '已复制扩展 ID，打开 gcb-setup.exe 粘贴并点击「一键绑定并初始化 Host」即可';
+        copyFeedback = '已复制扩展 ID（官方扩展双击 gcb-host.exe 即可自动绑定，自编译版可用 gcb-host register --extension-id 绑定）';
         render();
       });
       idRow.append(idCode, copyIdBtn);
@@ -297,7 +297,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
           el(
             'div',
             'gcb-muted',
-            '打开电脑上的 gcb-setup.exe，粘贴这个 ID 并点击「一键绑定并初始化 Host」即可完成连接。',
+            '官方扩展已内置固定 ID，直接双击电脑上的 gcb-host.exe 即可自动绑定；自编译开发版可复制此 ID 注册。',
           ),
         );
       }
@@ -360,7 +360,7 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
             'div',
             'gcb-muted',
             state.hostError ??
-              '请运行 gcb-setup.exe，粘贴上方扩展 ID 点击「一键绑定并初始化 Host」，再点「检测连接」。',
+              '请双击运行电脑上的 gcb-host.exe 完成安装与绑定（官方扩展免填 ID），再点「检测连接」。',
           ),
         );
       }
