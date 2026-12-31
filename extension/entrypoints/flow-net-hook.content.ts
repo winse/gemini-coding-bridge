@@ -144,7 +144,7 @@ export function classifyFlowRpcPayload(
 
   const mediaUrls: string[] = [];
   const urlMatches = normalizedBody.matchAll(
-    /https:\/\/(?:(?:[a-z0-9-]+\.)?storage\.googleapis\.com|[a-z0-9-]+\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com|[a-z0-9-]+\.googlevideo\.com|flow\.google\.com\/asb|labs\.google\/fx\/api\/media)\/[^\s"'\\<>\)\]]+/gi,
+    /https:\/\/(?:(?:[a-z0-9-]+\.)?storage\.googleapis\.com|[a-z0-9-]+\.googleusercontent\.com|aisandbox-[a-z0-9-]+\.googleapis\.com|[a-z0-9-]+\.googlevideo\.com|(?:[a-z0-9-]+\.)?flow-content\.google|flow\.google\.com\/asb|labs\.google\/fx\/api\/media)\/[^\s"'\\<>\)\]]+/gi,
   );
   for (const m of urlMatches) {
     if (m[0] && !mediaUrls.includes(m[0])) {

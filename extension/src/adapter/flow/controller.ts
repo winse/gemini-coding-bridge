@@ -828,6 +828,12 @@ export function isLikelyImageThumbnailUrl(rawUrl: string | undefined): boolean {
     if (IMAGE_THUMBNAIL_URL_HOST_RE.test(parsed.hostname)) {
       return true;
     }
+    if (
+      /^(?:[a-z0-9-]+\.)?flow-content\.google$/i.test(parsed.hostname) &&
+      /^\/image(?:\/|$)/i.test(parsed.pathname)
+    ) {
+      return true;
+    }
   } catch {
     // ignore malformed URLs
   }
@@ -3221,26 +3227,58 @@ export async function executeFlowShotInPage(
     el.click();
   };
 
-  const triggerDownloadButtonWithSubmenu = async (dlBtn: HTMLElement): Promise<void> => {
+  const isInViewportCandidate = (el: HTMLElement): boolean => {
+    const rect = el.getBoundingClientRect?.();
+    if (!rect || (rect.width === 0 && rect.height === 0)) return true;
+    return rect.bottom > 0 && rect.right > 0;
+  };
+
+  const pickBestVisibleDetailDownloadButton = (): HTMLElement | null => {
+    const overlayDl = findFlowOverlayDownloadButton(doc);
+    if (overlayDl && isInViewportCandidate(overlayDl)) return overlayDl;
+    const candidates = queryAllFlowAnchors(doc, 'downloadButton', { visibleOnly: true }).filter(
+      (btn) => !baselineVisibleDownloadButtons.has(btn) && isInViewportCandidate(btn),
+    );
+    if (candidates.length === 0) return overlayDl;
+    const detailMediaBtn = candidates.find((btn) =>
+      /download\s+media|下载媒体/i.test(btn.getAttribute('aria-label') ?? ''),
+    );
+    return detailMediaBtn ?? candidates[0] ?? null;
+  };
+
+  const triggerDownloadButtonWithSubmenu = async (dlBtn: HTMLElement): Promise<boolean> => {
     const expectsMenu =
       dlBtn.classList.contains('mat-mdc-menu-trigger') ||
       Boolean(dlBtn.getAttribute('aria-haspopup'));
-    await clickElementPreferTrusted(dlBtn);
-    const menuWaitMs = expectsMenu
-      ? Math.min(1_200, Math.max(120, pollMs * 5))
-      : Math.min(180, Math.max(30, pollMs));
-    const menuStepMs = Math.min(80, Math.max(20, pollMs));
-    const menuDeadline = Date.now() + menuWaitMs;
-    while (Date.now() <= menuDeadline) {
-      await sleep(menuStepMs);
-      const submenuItem = findBestFlowDownloadSubmenuOption(doc, cmd.stage);
-      if (submenuItem) {
-        await clickElementPreferTrusted(submenuItem);
-        return;
+    const waitAndClickSubmenu = async (waitMs: number): Promise<boolean> => {
+      const menuStepMs = Math.min(80, Math.max(20, pollMs));
+      const menuDeadline = Date.now() + waitMs;
+      while (Date.now() <= menuDeadline) {
+        await sleep(menuStepMs);
+        const submenuItem = findBestFlowDownloadSubmenuOption(doc, cmd.stage);
+        if (submenuItem) {
+          // Direct DOM click avoids chrome.debugger attach/detach viewport reflow closing Angular CDK overlays.
+          submenuItem.click();
+          return true;
+        }
+        if (!expectsMenu) break;
       }
-      if (!expectsMenu) break;
+      return findAndClickFlowDownloadSubmenuOption(doc, cmd.stage);
+    };
+
+    if (expectsMenu) {
+      // Angular Material mat-menu triggers open reliably on direct click without debugger infobar reflow.
+      dlBtn.click();
+      const menuWaitMs = Math.min(1_200, Math.max(120, pollMs * 5));
+      if (await waitAndClickSubmenu(menuWaitMs)) return true;
+      // Fallback once with trusted click in case the page gated menu trigger on isTrusted.
+      await clickElementPreferTrusted(dlBtn);
+      return waitAndClickSubmenu(menuWaitMs);
     }
-    findAndClickFlowDownloadSubmenuOption(doc, cmd.stage);
+
+    await clickElementPreferTrusted(dlBtn);
+    await waitAndClickSubmenu(Math.min(180, Math.max(30, pollMs)));
+    return true;
   };
 
   while (Date.now() <= deadline) {
@@ -3404,16 +3442,23 @@ export async function executeFlowShotInPage(
             if (overlayDl) return overlayDl;
             if (!includeNewDocButtons) return null;
             const docButtons = queryAllFlowAnchors(doc, 'downloadButton', { visibleOnly: true });
-            for (const btn of docButtons) {
-              if (baselineVisibleDownloadButtons.has(btn)) continue;
+            const filtered = docButtons.filter((btn) => {
+              if (baselineVisibleDownloadButtons.has(btn)) return false;
+              if (!isInViewportCandidate(btn)) return false;
               if (Array.from(baselineAllTileElements).some((baseTile) => baseTile.contains(btn))) {
-                continue;
+                return false;
               }
-              return btn;
-            }
-            return null;
+              return true;
+            });
+            const detailMediaBtn = filtered.find((btn) =>
+              /download\s+media|下载媒体/i.test(btn.getAttribute('aria-label') ?? ''),
+            );
+            return detailMediaBtn ?? filtered[0] ?? null;
           };
 
+          const hasSilentUploadChannel = Boolean(
+            cmd.outputUploadTickets?.[idx] && deps?.saveMediaToLoopback,
+          );
           let revealedUrl = findRevealedVideoUrl();
           let dlBtn = findRevealedDownloadButton(state.clicked);
 
@@ -3432,7 +3477,7 @@ export async function executeFlowShotInPage(
               revealedUrl = findRevealedVideoUrl();
               dlBtn = findRevealedDownloadButton(true);
               if (revealedUrl) break;
-              if (dlBtn) {
+              if (dlBtn && !hasSilentUploadChannel) {
                 if (dlFirstSeenAt === null) dlFirstSeenAt = Date.now();
                 if (Date.now() - dlFirstSeenAt >= Math.min(400, Math.max(40, pollMs * 2))) {
                   break;
@@ -3469,12 +3514,21 @@ export async function executeFlowShotInPage(
               continue;
             }
           }
-          if (dlBtn) {
+          // When silent loopback upload is available and we just opened the detail view, give `<video>`
+          // enough grace in the main edit-detail branch to mount its signed MP4 URL before falling back
+          // to the UI Download menu (which can lag or lose focus in Angular overlays).
+          const deferMenuForSilentVideoMount =
+            hasSilentUploadChannel &&
+            activatedVideoDetailAt !== null &&
+            Date.now() - activatedVideoDetailAt < Math.min(10_000, Math.max(120, pollMs * 40));
+          if (dlBtn && !deferMenuForSilentVideoMount) {
             if (discoveredAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
               await deps.onDiscoveredAssetIds(discoveredAssetIds);
             }
-            await triggerDownloadButtonWithSubmenu(dlBtn);
-            triggeredAny += 1;
+            const menuTriggered = await triggerDownloadButtonWithSubmenu(dlBtn);
+            if (menuTriggered) {
+              triggeredAny += 1;
+            }
             await sleep(80);
           }
         }
@@ -3542,25 +3596,27 @@ export async function executeFlowShotInPage(
         }
       }
 
-      const videoMountGraceMs = Math.min(1_500, Math.max(80, pollMs * 5));
+      const hasSilentDetailUpload = Boolean(
+        cmd.outputUploadTickets?.[0] && deps?.saveMediaToLoopback,
+      );
+      const videoMountGraceMs = hasSilentDetailUpload
+        ? Math.min(10_000, Math.max(120, pollMs * 40))
+        : Math.min(1_500, Math.max(80, pollMs * 5));
       if (!videoDetailDownloadTriggered && Date.now() - activatedVideoDetailAt >= videoMountGraceMs) {
-        const detailDlBtn =
-          findFlowOverlayDownloadButton(doc) ??
-          queryAllFlowAnchors(doc, 'downloadButton', { visibleOnly: true }).find(
-            (btn) => !baselineVisibleDownloadButtons.has(btn),
-          ) ??
-          null;
+        const detailDlBtn = pickBestVisibleDetailDownloadButton();
         if (detailDlBtn) {
-          videoDetailDownloadTriggered = true;
           if (mergedDetailAssetIds.length > 0 && deps?.onDiscoveredAssetIds) {
             await deps.onDiscoveredAssetIds(mergedDetailAssetIds);
           }
-          await triggerDownloadButtonWithSubmenu(detailDlBtn);
-          return {
-            status: 'submitted_and_triggered',
-            discoveredAssetIds: mergedDetailAssetIds,
-            savedSilentlyCount: 0,
-          };
+          const triggered = await triggerDownloadButtonWithSubmenu(detailDlBtn);
+          if (triggered) {
+            videoDetailDownloadTriggered = true;
+            return {
+              status: 'submitted_and_triggered',
+              discoveredAssetIds: mergedDetailAssetIds,
+              savedSilentlyCount: 0,
+            };
+          }
         }
       }
     }

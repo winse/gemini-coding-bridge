@@ -530,7 +530,7 @@ def build_ffmpeg_command(
     # 1. Per-shot visual normalization & duration alignment
     for idx, sp in enumerate(shot_plans):
         v_chain = [
-            f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=decrease",
+            f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int",
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=#F5EFE6",
             "fps=30",
             "format=yuv420p",
@@ -660,9 +660,9 @@ def build_ffmpeg_command(
         "-c:v",
         "libx264",
         "-preset",
-        "medium",
+        os.environ.get("GCB_FLOW_POSTPROD_PRESET", "medium"),
         "-crf",
-        "18",
+        os.environ.get("GCB_FLOW_POSTPROD_CRF", "15"),
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -767,7 +767,8 @@ def assemble_poem_project(
                 f"Shot '{shot_id}' has line_cn='{line_cn}' without pre-verified pinyin_tokens in manifest.json"
             )
 
-        clip_path = clips_dir / f"{shot_id}.mp4"
+        hd_clip_path = project_dir / "03_clips_hd" / f"{shot_id}.mp4"
+        clip_path = hd_clip_path if (hd_clip_path.is_file() and hd_clip_path.stat().st_size > 0) else (clips_dir / f"{shot_id}.mp4")
         clip_exists = clip_path.is_file() and clip_path.stat().st_size > 0
         if not dry_run and not clip_exists:
             raise FileNotFoundError(f"Missing rendered clip for shot '{shot_id}': {clip_path}")

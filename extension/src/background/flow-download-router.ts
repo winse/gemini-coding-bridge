@@ -59,6 +59,7 @@ export type FilenameSuggestFn = (suggestion?: {
 
 const TRUSTED_FLOW_MEDIA_HOST_PATTERNS: readonly RegExp[] = [
   /^flow\.google\.com$/i,
+  /^(?:[a-z0-9-]+\.)?flow-content\.google$/i,
   /^labs\.google$/i,
   /(?:^|\.)googleapis\.com$/i,
   /(?:^|\.)googleusercontent\.com$/i,
@@ -70,6 +71,7 @@ const IMAGE_MIMES = new Set(['image/png', 'image/webp', 'image/jpeg']);
 const VIDEO_MIMES = new Set(['video/mp4', 'video/webm']);
 const IMAGE_EXT_RE = /\.(?:png|webp|jpe?g)(?:$|[?#])/i;
 const VIDEO_EXT_RE = /\.(?:mp4|webm)(?:$|[?#])/i;
+const FLOW_CONTENT_VIDEO_PATH_RE = /https:\/\/(?:[a-z0-9-]+\.)?flow-content\.google\/video\//i;
 
 /**
  * Sanitizes a relative target path inside `Downloads/FlowStudio/`, rejecting any path traversal
@@ -135,7 +137,10 @@ export function matchesExpectedStageMediaType(
 
   if (IMAGE_MIMES.has(mime) || mime.startsWith('image/')) return false;
   if (VIDEO_MIMES.has(mime) || mime.startsWith('video/')) return true;
-  if ((!mime || mime === 'application/octet-stream') && VIDEO_EXT_RE.test(nameOrUrl)) {
+  if (
+    (!mime || mime === 'application/octet-stream') &&
+    (VIDEO_EXT_RE.test(nameOrUrl) || FLOW_CONTENT_VIDEO_PATH_RE.test(nameOrUrl))
+  ) {
     return true;
   }
   return false;

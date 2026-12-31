@@ -29,7 +29,7 @@ export function buildProfile(name = 'google', env = process.env) {
     key: omitKey ? null : env.GCB_EXTENSION_PUBLIC_KEY?.trim() || undefined,
     expectedId: ids[flavor],
     permissions: ['nativeMessaging', 'storage', 'sidePanel', ...(flow ? ['downloads', 'debugger', 'tabs'] : [])],
-    hosts: [...pages, ...flowPages, ...(flow ? ['http://127.0.0.1/*'] : [])],
+    hosts: [...pages, ...flowPages, ...(flow ? ['https://flow-content.google/*', 'http://127.0.0.1/*'] : [])],
     scripts: {
       'page.js': pages,
       'keepalive.js': [...pages, ...flowPages],

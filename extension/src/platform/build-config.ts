@@ -93,6 +93,10 @@ export const FLOW_MATCH_PATTERNS: readonly string[] = COMPILE_INCLUDE_FLOW_CODE
   ? ['https://flow.google.com/*', 'https://labs.google/fx/*']
   : [];
 
+export const FLOW_MEDIA_HOST_PATTERNS: readonly string[] = COMPILE_INCLUDE_FLOW_CODE
+  ? ['https://flow-content.google/*']
+  : [];
+
 export const FLOW_LOOPBACK_MATCH_PATTERNS: readonly string[] = COMPILE_INCLUDE_FLOW_CODE
   ? ['http://127.0.0.1/*']
   : [];
@@ -202,7 +206,12 @@ export function getBuildFlavorSpec(
         matchPatterns: GOOGLE_MATCH_PATTERNS,
         flowMatchPatterns: enableFlow ? FLOW_MATCH_PATTERNS : [],
         hostPermissions: enableFlow
-          ? [...GOOGLE_MATCH_PATTERNS, ...FLOW_MATCH_PATTERNS, ...FLOW_LOOPBACK_MATCH_PATTERNS]
+          ? [
+              ...GOOGLE_MATCH_PATTERNS,
+              ...FLOW_MATCH_PATTERNS,
+              ...FLOW_MEDIA_HOST_PATTERNS,
+              ...FLOW_LOOPBACK_MATCH_PATTERNS,
+            ]
           : GOOGLE_MATCH_PATTERNS,
         extraPermissions: enableFlow ? ['downloads', 'debugger', 'tabs'] : [],
         fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.google,
@@ -226,7 +235,12 @@ export function getBuildFlavorSpec(
         matchPatterns: baseMatches,
         flowMatchPatterns: enableFlow ? FLOW_MATCH_PATTERNS : [],
         hostPermissions: enableFlow
-          ? [...baseMatches, ...FLOW_MATCH_PATTERNS, ...FLOW_LOOPBACK_MATCH_PATTERNS]
+          ? [
+              ...baseMatches,
+              ...FLOW_MATCH_PATTERNS,
+              ...FLOW_MEDIA_HOST_PATTERNS,
+              ...FLOW_LOOPBACK_MATCH_PATTERNS,
+            ]
           : baseMatches,
         extraPermissions: enableFlow ? ['downloads', 'debugger', 'tabs'] : [],
         fixedExtensionId: BUILTIN_FLAVOR_EXTENSION_IDS.all,

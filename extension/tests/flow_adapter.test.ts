@@ -175,6 +175,7 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
     expect(unifiedGoogle.hostPermissions).toContain('https://aistudio.google.com/*');
     expect(unifiedGoogle.hostPermissions).toContain('https://flow.google.com/*');
     expect(unifiedGoogle.hostPermissions).toContain('https://labs.google/fx/*');
+    expect(unifiedGoogle.hostPermissions).toContain('https://flow-content.google/*');
     expect(unifiedGoogle.hostPermissions).toContain('http://127.0.0.1/*');
 
     const strippedGoogle = getBuildFlavorSpec('google', { enableFlow: false });
@@ -1380,6 +1381,12 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
 
     expect(isTrustedFlowMediaUrl('blob:https://flow.google.com/uuid-flow-1')).toBe(true);
     expect(isTrustedFlowMediaUrl('https://flow.google.com/media/1.png')).toBe(true);
+    expect(
+      isTrustedFlowMediaUrl(
+        'https://flow-content.google/video/e7336be0-d29d-4356-b6c8-8d4867d8b22a?Expires=1798661850&KeyName=labs-flow-prod-cdn-key&Signature=abc',
+      ),
+    ).toBe(true);
+    expect(isTrustedFlowMediaUrl('https://flow-content.google.evil.example/video/1')).toBe(false);
     expect(isTrustedFlowMediaUrl('blob:https://labs.google/uuid-labs-1')).toBe(true);
     expect(isTrustedFlowMediaUrl('https://flow.google.com.evil.example/a.png')).toBe(false);
 
@@ -4711,6 +4718,90 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
     }
 
+    // 1b. If a mid-click infobar reflow causes mousedown to hit and mouseup to miss (clicked=false),
+    //     FlowBackgroundCoordinator retries ONCE after re-measuring coordinates, and never double-clicks once clicked=true.
+    let probeAttempt = 0;
+    let mousePressedCalls: Array<{ x: number; y: number }> = [];
+    const retrySendCommandMock = vi.fn(async (_target: unknown, method: string, params?: Record<string, unknown>) => {
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mousePressed') {
+        mousePressedCalls.push({ x: Number(params.x), y: Number(params.y) });
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '');
+        if (expr === 'window.innerHeight') {
+          return { result: { value: probeAttempt === 0 ? 625 : 569 } };
+        }
+        if (expr.includes('__gcbTrustedClickProbe_') && expr.includes('addEventListener')) {
+          return { result: { value: { armed: true } } };
+        }
+        if (expr.includes('__gcbTrustedClickProbe_') && expr.includes('entry.state')) {
+          probeAttempt += 1;
+          return {
+            result: {
+              value:
+                probeAttempt === 1
+                  ? { armed: true, clicked: false, trusted: false, mousedown: true, mouseup: false }
+                  : { armed: true, clicked: true, trusted: true, mousedown: true, mouseup: true },
+            },
+          };
+        }
+        if (expr.includes('data-gcb-trusted-target')) {
+          return { result: { value: probeAttempt === 0 ? { x: 894, y: 557 } : { x: 894, y: 501 } } };
+        }
+      }
+      return {};
+    });
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext-id' },
+      tabs: {
+        get: vi.fn(async () => ({ id: 89, windowId: 1, active: true })),
+        query: vi.fn(async () => []),
+        update: vi.fn(async () => ({})),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+      },
+      windows: {
+        get: vi.fn(async () => ({ id: 1, state: 'normal' })),
+        update: vi.fn(async () => ({})),
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        onDeterminingFilename: { addListener: vi.fn(), removeListener: vi.fn() },
+        onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+      },
+      debugger: {
+        attach: vi.fn(async () => undefined),
+        sendCommand: retrySendCommandMock,
+        detach: vi.fn(async () => undefined),
+      },
+    };
+    try {
+      const coord = new FlowBackgroundCoordinator({} as never);
+      const retryResp = await new Promise<Record<string, unknown>>((resolve) => {
+        coord.handleRuntimeMessage(
+          {
+            channel: 'gcb:flow-trusted-input',
+            action: 'click',
+            buttonX: 894,
+            buttonY: 557,
+            buttonMarker: 'btn-mid-reflow',
+          },
+          {
+            id: 'test-ext-id',
+            tab: { id: 89, url: 'https://flow.google.com/project/reflow-retry' },
+          } as chrome.runtime.MessageSender,
+          (r) => resolve(r as Record<string, unknown>),
+        );
+      });
+      expect(retryResp).toEqual({ ok: true, action: 'click' });
+      expect(mousePressedCalls).toEqual([
+        { x: 894, y: 557 },
+        { x: 894, y: 501 },
+      ]);
+    } finally {
+      (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+    }
+
     // 2. Controller attaches temporary `data-gcb-trusted-target` marker during trusted click and cleans it up
     document.body.innerHTML = `
       <main>
@@ -4794,5 +4885,128 @@ describe('Google Flow Adapter & Media Pipeline (Phases 1-4 Extension Suite)', ()
       '5114ef14-09f3-436b-9d5c-ebd3731e44d2',
     ]);
     expect(animateClicked).toBe(true);
+  });
+
+  it('rejects flow-content.google/image posters during video stage and prefers silent loopback save when <video> mounts after Download media on /edit/<id>', async () => {
+    // 1. flow-content.google/image/* must be rejected as thumbnail during video stage, while /video/* is accepted
+    expect(
+      isLikelyImageThumbnailUrl(
+        'https://flow-content.google/image/2fbe0391-d8cf-416d-9910-c4df60160899?Expires=1798663552&KeyName=labs-flow-prod-cdn-key&Signature=abc',
+      ),
+    ).toBe(true);
+    expect(
+      isAcceptableMediaUrlForStage(
+        'video',
+        'https://flow-content.google/image/2fbe0391-d8cf-416d-9910-c4df60160899?Expires=1798663552&KeyName=labs-flow-prod-cdn-key&Signature=abc',
+      ),
+    ).toBe(false);
+    expect(
+      isAcceptableMediaUrlForStage(
+        'video',
+        'https://flow-content.google/video/2fbe0391-d8cf-416d-9910-c4df60160899?Expires=1798663552&KeyName=labs-flow-prod-cdn-key&Signature=abc',
+      ),
+    ).toBe(true);
+
+    // 2. When silent upload ticket is present and /edit/<id> mounts `Download media` before `<video>`,
+    //    controller must wait for `<video>` instead of racing to click the menu and losing loopback save.
+    window.history.replaceState({}, '', '/project/p-flow-v69');
+    document.body.innerHTML = `
+      <main>
+        <flow-chat-media-gallery id="gallery"></flow-chat-media-gallery>
+        <flow-creative-agent-prompt-box>
+          <flow-base-prompt-box>
+            <input type="file" accept="image/*" />
+            <div role="textbox" contenteditable="true" class="ProseMirror"></div>
+            <button type="submit" aria-label="Start generation" class="generate-icon-button">Go</button>
+          </flow-base-prompt-box>
+        </flow-creative-agent-prompt-box>
+      </main>
+    `;
+    let menuClickedPrematurely = false;
+    const savedUrls: string[] = [];
+    const videoUrl =
+      'https://flow-content.google/video/2fbe0391-d8cf-416d-9910-c4df60160899?Expires=1798663552&KeyName=labs-flow-prod-cdn-key&Signature=sig';
+    document.querySelector<HTMLButtonElement>('button.generate-icon-button')!.addEventListener('click', () => {
+      document.querySelector('.ProseMirror')!.textContent = '';
+      setTimeout(() => {
+        const card = document.createElement('div');
+        card.className = 'media-card';
+        card.setAttribute('data-tile-id', 'tile-late-video-01');
+        const poster = document.createElement('img');
+        poster.setAttribute(
+          'src',
+          'https://flow-content.google/image/2fbe0391-d8cf-416d-9910-c4df60160899?Expires=1798663552&KeyName=labs-flow-prod-cdn-key&Signature=img',
+        );
+        card.appendChild(poster);
+        card.addEventListener('click', () => {
+          window.history.pushState({}, '', '/project/p-flow-v69/edit/6762f143-1986-4fd5-ac0e-818858231906');
+          const main = document.querySelector('main')!;
+          // Download media mounts immediately, while <video> mounts 280ms later
+          main.innerHTML = `
+            <button aria-label="Download media" class="mdc-icon-button mat-mdc-menu-trigger" aria-haspopup="menu" type="button">download</button>
+          `;
+          main.querySelector<HTMLButtonElement>('button[aria-label="Download media"]')!.addEventListener('click', () => {
+            menuClickedPrematurely = true;
+          });
+          setTimeout(() => {
+            const video = document.createElement('video');
+            video.setAttribute('src', videoUrl);
+            main.appendChild(video);
+          }, 280);
+        });
+        document.getElementById('gallery')!.appendChild(card);
+      }, 20);
+    });
+
+    const res = await executeFlowShotInPage(
+      document,
+      'https://flow.google.com/project/p-flow-v69',
+      {
+        type: 'flow.exec_shot',
+        requestId: 'req-late-video-mount-silent',
+        projectId: 'gcb_flow_v69',
+        shotId: '01',
+        stage: 'video',
+        mode: 'frames_to_video',
+        composedPrompt: 'Solitary boat on misty lake',
+        model: 'veo-3.1-fast',
+        aspectRatio: '16:9',
+        outputCount: 1,
+        loopbackAssetTickets: [
+          {
+            port: 51234,
+            path: '/flow-asset/0123456789abcdef0123456789abcdef/01.webp',
+            filename: '01.webp',
+            role: 'start_frame',
+            mimeType: 'image/webp',
+          },
+        ],
+        outputUploadTickets: [
+          {
+            port: 51234,
+            path: '/flow-upload/0123456789abcdef0123456789abcdef/01.mp4',
+            filename: '01.mp4',
+            savedRelPath: 'gcb_flow_v69/03_clips/01.mp4',
+            variantIndex: 1,
+            stage: 'video',
+          },
+        ],
+        targetRelPaths: ['gcb_flow_v69/03_clips/01.mp4'],
+        timeoutMs: 4_000,
+      },
+      {
+        fetchLoopbackAsset: async () => new File(['webp'], '01.webp', { type: 'image/webp' }),
+        saveMediaToLoopback: async ({ mediaUrl }) => {
+          if (mediaUrl) savedUrls.push(mediaUrl);
+          return { ok: true, savedRelPath: 'gcb_flow_v69/03_clips/01.mp4', bytes: 3163358 };
+        },
+        pollIntervalMs: 15,
+      },
+    );
+    window.history.replaceState({}, '', '/');
+    expect(menuClickedPrematurely).toBe(false);
+    expect(savedUrls).toEqual([videoUrl]);
+    expect(res.status).toBe('submitted_and_triggered');
+    expect(res.savedSilentlyCount).toBe(1);
   });
 });

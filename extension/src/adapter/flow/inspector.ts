@@ -579,7 +579,15 @@ function isLikelyImageThumbnailUrl(rawUrl: string): boolean {
   if (/\.(?:jpe?g|png|webp|gif|avif|svg)(?:$|[?#])/i.test(rawUrl)) return true;
   if (/=(?:[ws]\d+|rw|rj|rp)(?:-[a-z0-9]+)*(?:$|[?#])/i.test(rawUrl)) return true;
   try {
-    return /^lh\d+\.googleusercontent\.com$/i.test(new URL(rawUrl).hostname);
+    const parsed = new URL(rawUrl);
+    if (/^lh\d+\.googleusercontent\.com$/i.test(parsed.hostname)) return true;
+    if (
+      /^(?:[a-z0-9-]+\.)?flow-content\.google$/i.test(parsed.hostname) &&
+      /^\/image(?:\/|$)/i.test(parsed.pathname)
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

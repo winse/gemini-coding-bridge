@@ -187,7 +187,14 @@ function isVideoThumbnailHostOrImageUrl(rawUrl: string): boolean {
   if (/=(?:[ws]\d+|rw|rj|rp)(?:-[a-z0-9]+)*(?:$|[?#])/i.test(trimmed)) return true;
   try {
     const parsed = new URL(trimmed);
-    return /^lh\d+\.googleusercontent\.com$/i.test(parsed.hostname);
+    if (/^lh\d+\.googleusercontent\.com$/i.test(parsed.hostname)) return true;
+    if (
+      /^(?:[a-z0-9-]+\.)?flow-content\.google$/i.test(parsed.hostname) &&
+      /^\/image(?:\/|$)/i.test(parsed.pathname)
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -1312,19 +1319,24 @@ export class FlowBackgroundCoordinator {
         };
         const initialH = await readHeight();
         if (initialH === null) return;
-        // Chrome's "started debugging this browser" infobar shifts fixed bottom toolbars up by ~56px.
-        // Wait briefly until viewport height stabilizes across consecutive polls before measuring/clicking.
+        // Chrome's "started debugging this browser" infobar can take 100-220ms to appear and shift
+        // fixed bottom toolbars up by ~56px. Require longer stability before concluding no reflow
+        // will happen; once a height change is observed, exit promptly after 2 identical reads.
         let prevH = initialH;
+        let observedChange = false;
         let stableReads = 0;
-        const deadline = Date.now() + 260;
+        const deadline = Date.now() + 560;
         while (Date.now() < deadline) {
           await sleepMs(45);
           const nextH = await readHeight();
           if (nextH === null) return;
           if (nextH === prevH) {
             stableReads += 1;
-            if (stableReads >= 2) return;
+            if ((observedChange && stableReads >= 2) || (!observedChange && stableReads >= 5)) {
+              return;
+            }
           } else {
+            observedChange = true;
             prevH = nextH;
             stableReads = 0;
           }
@@ -1471,16 +1483,129 @@ export class FlowBackgroundCoordinator {
           action === 'nudge_and_click' ||
           action === 'replace_prompt_and_click'
         ) {
-          const buttonPt = await resolveMarkedPoint(req.buttonMarker, req.buttonX, req.buttonY);
-          if (!buttonPt) {
-            return {
-              ok: false,
-              clickNotDispatched: true,
-              error: 'Target button coordinates became unavailable after debugger attach',
-            };
+          const markerToken =
+            typeof req.buttonMarker === 'string' && req.buttonMarker.trim().length > 0
+              ? req.buttonMarker.trim()
+              : undefined;
+          const probeKey = markerToken
+            ? `__gcbTrustedClickProbe_${markerToken.replace(/[^a-zA-Z0-9_]/g, '_')}`
+            : undefined;
+
+          interface ClickProbeState {
+            armed?: boolean;
+            clicked?: boolean;
+            trusted?: boolean;
+            mousedown?: boolean;
+            mouseup?: boolean;
           }
-          startedGenerateClick = true;
-          await dispatchMouseClick(buttonPt.x, buttonPt.y);
+
+          const armClickProbe = async (): Promise<boolean> => {
+            if (!markerToken || !probeKey) return false;
+            const evalRes = (await Promise.resolve(
+              dbg.sendCommand(target, 'Runtime.evaluate', {
+                expression: `(() => {
+                  const token = ${JSON.stringify(markerToken)};
+                  const key = ${JSON.stringify(probeKey)};
+                  const prev = window[key];
+                  if (prev && typeof prev.cleanup === 'function') prev.cleanup();
+                  const el = document.querySelector('[data-gcb-trusted-target=' + JSON.stringify(token) + ']');
+                  if (!el || !el.isConnected) return { armed: false };
+                  const state = { armed: true, clicked: false, trusted: false, mousedown: false, mouseup: false };
+                  const onDown = () => { state.mousedown = true; };
+                  const onUp = () => { state.mouseup = true; };
+                  const onClick = (ev) => { state.clicked = true; if (ev && ev.isTrusted) state.trusted = true; };
+                  el.addEventListener('mousedown', onDown, true);
+                  el.addEventListener('mouseup', onUp, true);
+                  el.addEventListener('click', onClick, true);
+                  window[key] = {
+                    state,
+                    cleanup: () => {
+                      el.removeEventListener('mousedown', onDown, true);
+                      el.removeEventListener('mouseup', onUp, true);
+                      el.removeEventListener('click', onClick, true);
+                      delete window[key];
+                    },
+                  };
+                  return { armed: true };
+                })()`,
+                returnByValue: true,
+              }),
+            ).catch(() => null)) as { result?: { value?: ClickProbeState | null } } | null;
+            return Boolean(evalRes?.result?.value?.armed);
+          };
+
+          const readClickProbe = async (): Promise<ClickProbeState | null> => {
+            if (!probeKey) return null;
+            const evalRes = (await Promise.resolve(
+              dbg.sendCommand(target, 'Runtime.evaluate', {
+                expression: `(() => {
+                  const entry = window[${JSON.stringify(probeKey)}];
+                  return entry && entry.state ? entry.state : null;
+                })()`,
+                returnByValue: true,
+              }),
+            ).catch(() => null)) as { result?: { value?: ClickProbeState | null } } | null;
+            const val = evalRes?.result?.value;
+            return val && typeof val === 'object' ? val : null;
+          };
+
+          const cleanupClickProbe = async (): Promise<void> => {
+            if (!probeKey) return;
+            await Promise.resolve(
+              dbg.sendCommand(target, 'Runtime.evaluate', {
+                expression: `(() => {
+                  const key = ${JSON.stringify(probeKey)};
+                  const entry = window[key];
+                  if (entry && typeof entry.cleanup === 'function') entry.cleanup();
+                  else delete window[key];
+                })()`,
+                returnByValue: true,
+              }),
+            ).catch(() => undefined);
+          };
+
+          try {
+            const maxAttempts = 2;
+            for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+              if (attempt > 0) {
+                await sleepMs(120);
+                await waitForViewportReflowSettle();
+              }
+              const buttonPt = await resolveMarkedPoint(markerToken, req.buttonX, req.buttonY);
+              if (!buttonPt) {
+                return {
+                  ok: false,
+                  ...(!startedGenerateClick ? { clickNotDispatched: true as const } : {}),
+                  error: 'Target button coordinates became unavailable after debugger attach',
+                };
+              }
+              const probeArmed = await armClickProbe();
+              if (!probeArmed) {
+                startedGenerateClick = true;
+              }
+              await dispatchMouseClick(buttonPt.x, buttonPt.y);
+              if (!probeArmed) {
+                return { ok: true, action };
+              }
+              await sleepMs(25);
+              const probe = await readClickProbe();
+              if (!probe || probe.clicked) {
+                startedGenerateClick = true;
+                return { ok: true, action };
+              }
+              // Button did NOT receive a click event (e.g., Chrome debugging infobar shifted the
+              // viewport between mousedown and mouseup). Retry once after reflow settles.
+              if (attempt + 1 >= maxAttempts) {
+                return {
+                  ok: false,
+                  clickNotDispatched: true,
+                  error: `Target button did not receive trusted click event after ${maxAttempts} attempts (mousedown=${Boolean(probe.mousedown)}, mouseup=${Boolean(probe.mouseup)})`,
+                };
+              }
+            }
+          } finally {
+            await cleanupClickProbe();
+          }
         }
         return { ok: true, action };
       } catch (err) {

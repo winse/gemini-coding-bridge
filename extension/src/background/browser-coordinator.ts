@@ -559,16 +559,20 @@ export class BrowserControlCoordinator {
           const h0 = await readViewportHeight();
           if (h0 !== null) {
             let prevH = h0;
+            let observedChange = false;
             let stable = 0;
-            const settleDeadline = Date.now() + 240;
+            const settleDeadline = Date.now() + 560;
             while (Date.now() < settleDeadline) {
               await sleep(45);
               const nextH = await readViewportHeight();
               if (nextH === null) break;
               if (nextH === prevH) {
                 stable += 1;
-                if (stable >= 2) break;
+                if ((observedChange && stable >= 2) || (!observedChange && stable >= 5)) {
+                  break;
+                }
               } else {
+                observedChange = true;
                 prevH = nextH;
                 stable = 0;
               }
