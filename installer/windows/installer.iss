@@ -25,8 +25,10 @@ OutputBaseFilename=GeminiCodingBridge-Setup-v{#MyAppVersion}-windows-x64
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\..\host\assets\gcb-app.ico
 ChangesEnvironment=yes
 UninstallDisplayName={#MyAppName}
+UninstallDisplayIcon={app}\gcb-host.exe
 
 [Tasks]
 Name: "addtopath"; Description: "将安装目录加入当前用户 PATH（推荐，可在终端直接运行 gcb-host）"; Flags: checkedonce

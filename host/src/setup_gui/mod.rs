@@ -35,15 +35,16 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BN_CLICKED,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, IDC_ARROW, IDYES,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT, WM_SETFONT,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_HSCROLL, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_USERDATA, HICON, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CXSMICON,
+    SM_CYSCREEN, SM_CYSMICON, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WM_APP, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT,
+    WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_HSCROLL,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // `EnableWindow` lives in User32; declare directly to keep Cargo features minimal.
@@ -154,6 +155,8 @@ struct AppState {
 
     lbl_banner: HWND,
     edit_ext_dir: HWND,
+    btn_open_ext: HWND,
+    btn_copy_ext: HWND,
     lbl_ext_status: HWND,
     chk_copy_host: HWND,
     chk_consent: HWND,
@@ -204,6 +207,8 @@ impl AppState {
             brush_log: unsafe { CreateSolidBrush(COL_BG_LOG) },
             lbl_banner: ptr::null_mut(),
             edit_ext_dir: ptr::null_mut(),
+            btn_open_ext: ptr::null_mut(),
+            btn_copy_ext: ptr::null_mut(),
             lbl_ext_status: ptr::null_mut(),
             chk_copy_host: ptr::null_mut(),
             chk_consent: ptr::null_mut(),
@@ -618,7 +623,13 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_zip: Option<Pat
     set_enabled(state.btn_one_click, false);
     set_enabled(state.btn_bind_only, false);
     set_enabled(state.btn_import_zip, false);
+    set_enabled(state.btn_open_ext, false);
+    set_enabled(state.btn_copy_ext, false);
     set_text(state.btn_one_click, "正在下载并安装...");
+    set_text(
+        state.lbl_banner,
+        "● 正在自动下载并解压官方 Chrome 扩展，并同步部署绑定本地 Host，请稍候...",
+    );
 
     let status_text = if let Some(ref zip_path) = local_zip {
         format!(
@@ -691,6 +702,8 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
     set_enabled(state.btn_one_click, true);
     set_enabled(state.btn_bind_only, true);
     set_enabled(state.btn_import_zip, true);
+    set_enabled(state.btn_open_ext, true);
+    set_enabled(state.btn_copy_ext, true);
     set_text(state.btn_one_click, "一键下载扩展并绑定 Host");
 
     if lparam == 0 {
@@ -1172,6 +1185,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         ID_BTN_OPEN_EXT_DIR,
     );
     set_font(btn_open_ext, state.font_bold);
+    state.btn_open_ext = btn_open_ext;
 
     let btn_copy_ext = create_child(
         hwnd,
@@ -1187,6 +1201,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         ID_BTN_COPY_EXT_DIR,
     );
     set_font(btn_copy_ext, state.font_regular);
+    state.btn_copy_ext = btn_copy_ext;
 
     let btn_copy_chrome_url = create_child(
         hwnd,
@@ -1867,10 +1882,22 @@ unsafe extern "system" fn wnd_proc(
             let mut state = Box::new(AppState::new(dpi));
             build_controls(hwnd, cs.hInstance, &mut state);
             let snap = apply_snapshot(hwnd, &mut state, true);
+            let current_exe_differs = std::env::current_exe()
+                .ok()
+                .filter(|p| p.is_file())
+                .map(|cur| {
+                    let installed_exe = state.install_dir.join("gcb-host.exe");
+                    !installed_exe.is_file()
+                        || (!crate::setup::same_filesystem_path(&cur, &installed_exe)
+                            && crate::setup::sha256_hex_file(&cur).ok()
+                                != crate::setup::sha256_hex_file(&installed_exe).ok())
+                })
+                .unwrap_or(false);
             if auto_setup
                 && (!snap.extension.installed
                     || snap.extension.version.as_deref() != Some(crate::rpc::HOST_VERSION)
-                    || !snap.doctor.healthy)
+                    || !snap.doctor.healthy
+                    || current_exe_differs)
             {
                 start_one_click_setup(hwnd, &mut state, None);
             }
@@ -2067,14 +2094,23 @@ unsafe extern "system" fn wnd_proc(
                     }
                     (ID_BTN_COPY_EXT_DIR, BN_CLICKED) => {
                         let ext_dir = resolve_extension_dir(&state.install_dir, None);
-                        let text = ext_dir.to_string_lossy().into_owned();
-                        if write_clipboard_text(hwnd, &text) {
-                            set_text(
-                                state.edit_log,
-                                &format!(
-                                    "✓ 已复制扩展目录路径：{text}\r\n请在 Chrome 打开 chrome://extensions/ -> 开启开发者模式 -> 点击「加载已解压的扩展程序」并直接粘贴路径。"
-                                ),
+                        if !ext_dir.is_dir() {
+                            show_msg(
+                                hwnd,
+                                "扩展目录尚未就绪",
+                                "扩展尚未下载解压，目录暂不存在。\n请等待自动下载完成，或点击「一键下载扩展并绑定 Host」后再复制路径。",
+                                MB_OK | MB_ICONWARNING,
                             );
+                        } else {
+                            let text = ext_dir.to_string_lossy().into_owned();
+                            if write_clipboard_text(hwnd, &text) {
+                                set_text(
+                                    state.edit_log,
+                                    &format!(
+                                        "✓ 已复制扩展目录路径：{text}\r\n请在 Chrome 打开 chrome://extensions/ -> 开启开发者模式 -> 点击「加载已解压的扩展程序」并直接粘贴路径。"
+                                    ),
+                                );
+                            }
                         }
                     }
                     (ID_BTN_COPY_CHROME_EXT_URL, BN_CLICKED) => {
@@ -2209,6 +2245,16 @@ pub fn run(auto_setup: bool) {
         InitCommonControlsEx(&icc);
 
         let hinst = GetModuleHandleW(ptr::null());
+        let icon_res_id = 1usize as *const u16;
+        let app_icon = LoadIconW(hinst, icon_res_id);
+        let app_icon_sm = LoadImageW(
+            hinst,
+            icon_res_id,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTSIZE,
+        ) as HICON;
         let class_name = to_wide("GcbSetupWindowClass");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -2217,12 +2263,16 @@ pub fn run(auto_setup: bool) {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: ptr::null_mut(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: class_name.as_ptr(),
-            hIconSm: ptr::null_mut(),
+            hIconSm: if !app_icon_sm.is_null() {
+                app_icon_sm
+            } else {
+                app_icon
+            },
         };
         RegisterClassExW(&wc);
 
