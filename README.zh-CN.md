@@ -46,7 +46,7 @@
 全平台统一使用单文件 **`gcb-host`**（直接双击或终端无参运行默认即进入 Setup：Windows 打开图形设置中心，macOS/Linux 自动执行一站式安装）。Setup 会部署 `gcb-host`、依据 `SHA256SUMS.txt` 校验并下载解压官方扩展，并自动完成 Chrome Native Messaging 绑定。手动从 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载安装包时，请对照对应版本的 `SHA256SUMS.txt` 核对摘要。
 
 - **Windows（任选一种）**：
-  - **图形安装器（推荐）**：下载并运行 `GeminiCodingBridge-Setup-v*-windows-x64.exe`（免管理员权限，无扩展 ID 填写步骤；装完自动拉起 `gcb-host.exe` 下载解压扩展至 `%LOCALAPPDATA%\GeminiCodingBridge\extension`，并提供一键打开目录与复制路径按钮）；便携版可解压 `GeminiCodingBridge-Setup-v*-windows-x64.zip` 后直接双击 `gcb-host.exe`。
+  - **图形安装器（推荐）**：下载并运行 `GeminiCodingBridge-Setup-v*-windows-x64.exe`（免管理员权限，无扩展 ID 填写步骤；装完自动拉起 `gcb-host.exe` 下载解压扩展至 `%LOCALAPPDATA%\GeminiCodingBridge\extension`，并提供一键打开目录与复制路径按钮）；便携版可解压 `GeminiCodingBridge-Setup-v*-windows-x64.zip` 后直接双击 `gcb-setup.exe`（运行后自动复制部署为 `%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe`）。
   - **PowerShell 一行安装**：
     ```powershell
     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
@@ -56,7 +56,7 @@
     ```bash
     curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
     ```
-  - **独立 Setup 安装包**：下载并解压 `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz`（双击 `GeminiCodingBridge-Setup.command` 或直接运行 `./gcb-host`）或 `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz`（运行 `./setup.sh` 或 `./gcb-host`），自动在 `~/.local/bin` 创建 `gcb-host` 软链接、解压扩展至 `~/.local/share/gemini-coding-bridge/extension` 并完成绑定。
+  - **独立 Setup 安装包**：下载并解压 `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz`（双击 `GeminiCodingBridge-Setup.command` 或运行 `./gcb-setup`）或 `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz`（运行 `./setup.sh` 或 `./gcb-setup`），自动部署为 `~/.local/share/gemini-coding-bridge/gcb-host`、在 `~/.local/bin` 创建 `gcb-host` 软链接、解压扩展至 `~/.local/share/gemini-coding-bridge/extension` 并完成绑定。
 
 ### 第 2 步：在 Chrome 加载已解压的扩展目录（只需点一步）
 

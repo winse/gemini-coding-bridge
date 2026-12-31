@@ -605,15 +605,31 @@ fn install_chrome_extension_downloads_over_http_and_enforces_sha256sums() {
 #[test]
 fn unified_setup_install_cli_deploys_extracts_and_autobinds() {
     let tmp = TempDir::new().unwrap();
+    let portable_dir = tmp.path().join("portable");
     let install_dir = tmp.path().join("installed");
+    std::fs::create_dir_all(&portable_dir).unwrap();
+    std::fs::create_dir_all(&install_dir).unwrap();
+
+    // Simulate a portable Setup archive binary named `gcb-setup(.exe)` upgrading an older
+    // `gcb-host(.exe)` already present in `install_dir`.
     let host_bin = Path::new(env!("CARGO_BIN_EXE_gcb-host"));
+    let portable_setup_name = if cfg!(windows) {
+        "gcb-setup.exe"
+    } else {
+        "gcb-setup"
+    };
+    let portable_setup_bin = portable_dir.join(portable_setup_name);
+    std::fs::copy(host_bin, &portable_setup_bin).unwrap();
+
+    let stale_host_path = install_dir.join(host_executable_filename());
+    std::fs::write(&stale_host_path, b"stale-old-host-binary").unwrap();
 
     let ext_zip = tmp.path().join("offline-ext.zip");
     let manifest =
         br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.65","key":"FIXEDKEY"}"#;
     std::fs::write(&ext_zip, build_test_zip(&[("manifest.json", manifest)])).unwrap();
 
-    let out = Command::new(host_bin)
+    let out = Command::new(&portable_setup_bin)
         .env("GCB_SKIP_WIN_REG_CHECK", "1")
         .args([
             "install",
@@ -625,7 +641,7 @@ fn unified_setup_install_cli_deploys_extracts_and_autobinds() {
             "--json",
         ])
         .output()
-        .expect("run gcb-host install");
+        .expect("run portable gcb-setup install");
 
     assert!(
         out.status.success(),
@@ -636,8 +652,14 @@ fn unified_setup_install_cli_deploys_extracts_and_autobinds() {
 
     let report: Value = serde_json::from_slice(&out.stdout).expect("valid JSON report");
     assert_eq!(report["ok"], true);
+    assert_eq!(report["hostCopied"], true);
     assert_eq!(report["doctor"]["healthy"], true);
-    assert!(install_dir.join(host_executable_filename()).is_file());
+    assert!(stale_host_path.is_file());
+    assert_eq!(
+        sha256_hex_file(&stale_host_path).unwrap(),
+        sha256_hex_file(host_bin).unwrap(),
+        "portable gcb-setup must overwrite stale gcb-host with itself"
+    );
     assert!(!install_dir.join("gcb-setup").exists());
     assert!(!install_dir.join("gcb-setup.exe").exists());
     assert!(install_dir.join("extension").join("manifest.json").is_file());

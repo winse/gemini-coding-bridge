@@ -84,7 +84,10 @@ jobs:
 
           $stage = "staging\GeminiCodingBridge-Setup-v$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage, 'ci-assets' | Out-Null
-          Copy-Item $hostExe $stage
+          $stagedSetup = Join-Path $stage 'gcb-setup.exe'
+          Copy-Item $hostExe $stagedSetup
+          $stagedVer = (& $stagedSetup --version).Trim()
+          if ($stagedVer -ne "gcb-host $ver") { throw "Unexpected gcb-setup.exe --version: $stagedVer" }
           Copy-Item 'installer\windows\register-host.ps1' $stage
           Copy-Item 'installer\windows\unregister-host.ps1' $stage
           Copy-Item 'docs\INSTALL_WINDOWS.md' $stage
@@ -102,8 +105,8 @@ jobs:
           VER=$(sed -nE 's/^version = "([^"]+)".*/\1/p' host/Cargo.toml | tr -d '\r' | head -n 1)
           NAME="GeminiCodingBridge-Setup-v${VER}-${{ matrix.target_name }}"
           mkdir -p "staging/${NAME}" ci-assets
-          cp host/target/release/gcb-host "staging/${NAME}/"
-          chmod +x "staging/${NAME}/gcb-host"
+          cp host/target/release/gcb-host "staging/${NAME}/gcb-setup"
+          chmod +x "staging/${NAME}/gcb-setup"
           if [ "${{ matrix.target_name }}" = "macos-arm64" ]; then
             cp installer/macos/GeminiCodingBridge-Setup.command "staging/${NAME}/"
             chmod +x "staging/${NAME}/GeminiCodingBridge-Setup.command"
@@ -113,13 +116,13 @@ jobs:
           fi
           cp README.md "staging/${NAME}/"
 
-          HOST_VER="$("staging/${NAME}/gcb-host" --version)"
-          SUB_VER="$("staging/${NAME}/gcb-host" setup --version)"
+          HOST_VER="$("staging/${NAME}/gcb-setup" --version)"
+          SUB_VER="$("staging/${NAME}/gcb-setup" setup --version)"
           test "$HOST_VER" = "gcb-host ${VER}"
           test "$SUB_VER" = "gcb-host ${VER}"
 
           COPYFILE_DISABLE=1 tar -C staging -czf "ci-assets/${NAME}.tar.gz" "${NAME}"
-          tar -tvzf "ci-assets/${NAME}.tar.gz" | grep -F "${NAME}/gcb-host"
+          tar -tvzf "ci-assets/${NAME}.tar.gz" | grep -F "${NAME}/gcb-setup"
           echo "[OK] Verified Unix unified gcb-host binary & Setup tar.gz (${NAME}.tar.gz)."
 
       - uses: actions/setup-node@v5

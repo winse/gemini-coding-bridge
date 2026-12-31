@@ -214,9 +214,12 @@ fi
 mkdir -p "${TMP_DIR}/extract" "${APP_DIR}" "${BIN_DIR}"
 tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}/extract"
 
-HOST_BIN="$(find "${TMP_DIR}/extract" -type f -name "gcb-host" | head -n 1)"
+HOST_BIN="$(find "${TMP_DIR}/extract" -type f -name "gcb-setup" | head -n 1)"
 if [[ -z "$HOST_BIN" ]]; then
-  echo "Error: 'gcb-host' binary not found inside ${ASSET_NAME}." >&2
+  HOST_BIN="$(find "${TMP_DIR}/extract" -type f -name "gcb-host" | head -n 1)"
+fi
+if [[ -z "$HOST_BIN" ]]; then
+  echo "Error: 'gcb-setup' / 'gcb-host' binary not found inside ${ASSET_NAME}." >&2
   exit 1
 fi
 

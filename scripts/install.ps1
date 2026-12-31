@@ -94,10 +94,15 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
     $HostBin = Get-ChildItem -Path $ExtractDir -Recurse -File | Where-Object {
-        $_.Name -eq "gcb-host.exe"
+        $_.Name -eq "gcb-setup.exe"
     } | Select-Object -First 1
     if (-not $HostBin) {
-        throw "gcb-host.exe not found inside $AssetName."
+        $HostBin = Get-ChildItem -Path $ExtractDir -Recurse -File | Where-Object {
+            $_.Name -eq "gcb-host.exe"
+        } | Select-Object -First 1
+    }
+    if (-not $HostBin) {
+        throw "gcb-setup.exe / gcb-host.exe not found inside $AssetName."
     }
 
     $HostExe = Join-Path $InstallDir "gcb-host.exe"

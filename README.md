@@ -43,7 +43,7 @@ Follow these **3 main steps** to install and connect (**Setup handles everything
 All platforms ship a single unified **`gcb-host`** binary whose **default interactive behavior is Setup** (double-clicking `gcb-host.exe` on Windows opens the Setup GUI; running `gcb-host` in a terminal on macOS/Linux runs the all-in-one installer). Setup deploys `gcb-host`, verifies checksums against `SHA256SUMS.txt`, downloads and unpacks the official Chrome extension, and registers Native Messaging automatically. For manual downloads from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**, verify the file against that release's `SHA256SUMS.txt`.
 
 * **Windows (choose one)**:
-  * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Setup-v*-windows-x64.exe` (no admin required, zero Extension ID prompts; automatically launches `gcb-host.exe` to download & unpack the extension to `%LOCALAPPDATA%\GeminiCodingBridge\extension` with a one-click folder button). For portable use, extract `GeminiCodingBridge-Setup-v*-windows-x64.zip` and double-click `gcb-host.exe` directly.
+  * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Setup-v*-windows-x64.exe` (no admin required, zero Extension ID prompts; automatically launches `gcb-host.exe` to download & unpack the extension to `%LOCALAPPDATA%\GeminiCodingBridge\extension` with a one-click folder button). For portable use, extract `GeminiCodingBridge-Setup-v*-windows-x64.zip` and double-click `gcb-setup.exe` (deploys itself as `%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe`).
   * **PowerShell one-liner**:
     ```powershell
     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
@@ -53,7 +53,7 @@ All platforms ship a single unified **`gcb-host`** binary whose **default intera
     ```bash
     curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
     ```
-  * **Standalone Setup archive**: download and extract `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz` (double-click `GeminiCodingBridge-Setup.command` or run `./gcb-host`) or `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz` (run `./setup.sh` or `./gcb-host`). It installs `gcb-host`, symlinks `~/.local/bin/gcb-host`, unpacks the extension to `~/.local/share/gemini-coding-bridge/extension`, and binds Chrome automatically.
+  * **Standalone Setup archive**: download and extract `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz` (double-click `GeminiCodingBridge-Setup.command` or run `./gcb-setup`) or `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz` (run `./setup.sh` or `./gcb-setup`). It deploys `~/.local/share/gemini-coding-bridge/gcb-host`, symlinks `~/.local/bin/gcb-host`, unpacks the extension to `~/.local/share/gemini-coding-bridge/extension`, and binds Chrome automatically.
 
 ### Step 2: Load the Unpacked Extension in Chrome (One Click)
 

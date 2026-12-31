@@ -235,13 +235,16 @@ jobs:
 
           $stage = "staging\GeminiCodingBridge-Setup-v$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage, 'release-assets' | Out-Null
-          Copy-Item $hostExe $stage
+          $stagedSetup = Join-Path $stage 'gcb-setup.exe'
+          Copy-Item $hostExe $stagedSetup
+          $stagedVer = (& $stagedSetup --version).Trim()
+          if ($stagedVer -ne "gcb-host $baseVer") { throw "Unexpected gcb-setup.exe --version: $stagedVer" }
           Copy-Item 'installer\windows\register-host.ps1' $stage
           Copy-Item 'installer\windows\unregister-host.ps1' $stage
           Copy-Item 'docs\INSTALL_WINDOWS.md' $stage
           Compress-Archive -Path "$stage\*" -DestinationPath "release-assets\GeminiCodingBridge-Setup-v$ver-windows-x64.zip" -Force
 
-      - name: Package & verify Unix Setup tar.gz (unified single gcb-host binary)
+      - name: Package & verify Unix Setup tar.gz (unified single binary as gcb-setup)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -250,8 +253,8 @@ jobs:
           BASE_VER="${VER%%-*}"
           NAME="GeminiCodingBridge-Setup-v${VER}-${{ matrix.target_name }}"
           mkdir -p "staging/${NAME}" release-assets
-          cp host/target/release/gcb-host "staging/${NAME}/"
-          chmod +x "staging/${NAME}/gcb-host"
+          cp host/target/release/gcb-host "staging/${NAME}/gcb-setup"
+          chmod +x "staging/${NAME}/gcb-setup"
           if [ "${{ matrix.target_name }}" = "macos-arm64" ]; then
             cp installer/macos/GeminiCodingBridge-Setup.command "staging/${NAME}/"
             chmod +x "staging/${NAME}/GeminiCodingBridge-Setup.command"
@@ -261,11 +264,11 @@ jobs:
           fi
           cp README.md "staging/${NAME}/"
 
-          test "$("staging/${NAME}/gcb-host" --version)" = "gcb-host ${BASE_VER}"
-          test "$("staging/${NAME}/gcb-host" setup --version)" = "gcb-host ${BASE_VER}"
+          test "$("staging/${NAME}/gcb-setup" --version)" = "gcb-host ${BASE_VER}"
+          test "$("staging/${NAME}/gcb-setup" setup --version)" = "gcb-host ${BASE_VER}"
 
           COPYFILE_DISABLE=1 tar -C staging -czf "release-assets/${NAME}.tar.gz" "${NAME}"
-          tar -tvzf "release-assets/${NAME}.tar.gz" | grep -F "${NAME}/gcb-host"
+          tar -tvzf "release-assets/${NAME}.tar.gz" | grep -F "${NAME}/gcb-setup"
 
       - name: Upload raw Windows binary for installer
         if: runner.os == 'Windows'
@@ -381,7 +384,7 @@ jobs:
           所有平台统一使用单文件 **`gcb-host`**（直接双击或终端无参运行默认即进入 Setup 安装与设置中心）。Setup 会自动部署 `gcb-host`、依据 `SHA256SUMS.txt` 校验并下载解压官方 Chrome 扩展，并自动完成 Native Messaging 绑定。手动下载安装包时，请对照对应版本的 `SHA256SUMS.txt` 核对摘要。
 
           - **Windows（任选一种）**：
-            - **图形安装器（推荐）**：下载并运行 `GeminiCodingBridge-Setup-v__VERSION__-windows-x64.exe`（免管理员权限，装完自动拉起 `gcb-host.exe` 下载解压扩展至 `%LOCALAPPDATA%\GeminiCodingBridge\extension` 并显示一键打开目录按钮）；便携版可解压 `GeminiCodingBridge-Setup-v__VERSION__-windows-x64.zip` 后直接双击 `gcb-host.exe`。
+            - **图形安装器（推荐）**：下载并运行 `GeminiCodingBridge-Setup-v__VERSION__-windows-x64.exe`（免管理员权限，装完自动拉起 `gcb-host.exe` 下载解压扩展至 `%LOCALAPPDATA%\GeminiCodingBridge\extension` 并显示一键打开目录按钮）；便携版可解压 `GeminiCodingBridge-Setup-v__VERSION__-windows-x64.zip` 后直接双击 `gcb-setup.exe`（运行后自动复制部署为 `%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe`）。
             - **PowerShell 一行安装**：
               ```powershell
               irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
@@ -391,7 +394,7 @@ jobs:
               ```bash
               curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
               ```
-            - **独立 Setup 安装包**：下载并解压 `GeminiCodingBridge-Setup-v__VERSION__-macos-arm64.tar.gz`（双击 `GeminiCodingBridge-Setup.command` 或直接运行 `./gcb-host`）或 `GeminiCodingBridge-Setup-v__VERSION__-linux-x64.tar.gz`（运行 `./setup.sh` 或 `./gcb-host`），自动在 `~/.local/bin` 创建 `gcb-host` 软链接并解压扩展至 `~/.local/share/gemini-coding-bridge/extension`。
+            - **独立 Setup 安装包**：下载并解压 `GeminiCodingBridge-Setup-v__VERSION__-macos-arm64.tar.gz`（双击 `GeminiCodingBridge-Setup.command` 或运行 `./gcb-setup`）或 `GeminiCodingBridge-Setup-v__VERSION__-linux-x64.tar.gz`（运行 `./setup.sh` 或 `./gcb-setup`），自动部署为 `~/.local/share/gemini-coding-bridge/gcb-host`、在 `~/.local/bin` 创建 `gcb-host` 软链接并解压扩展至 `~/.local/share/gemini-coding-bridge/extension`。
 
           ### 第 2 步：在 Chrome 加载已解压的扩展目录（仅需点一步）
           1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。

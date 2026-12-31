@@ -543,7 +543,8 @@ pub fn discover_host_executable(install_dir: &Path) -> Option<PathBuf> {
         return Some(normalize_manifest_exe_path(&found));
     }
 
-    // The running `gcb-host` executable itself is the unified Host & Setup binary.
+    // The running executable itself is the unified Host & Setup binary (including when packaged
+    // inside portable Setup archives as `gcb-setup(.exe)`).
     if let Ok(cur) = std::env::current_exe() {
         if cur.is_file() {
             let stem = cur
@@ -551,7 +552,7 @@ pub fn discover_host_executable(install_dir: &Path) -> Option<PathBuf> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if stem == "gcb-host" {
+            if matches!(stem.as_str(), "gcb-host" | "gcb-setup" | "setup") {
                 return Some(normalize_manifest_exe_path(&cur));
             }
         }
@@ -662,9 +663,25 @@ pub struct UnifiedInstallReport {
 pub fn run_unified_setup_install(mut opts: UnifiedInstallOptions) -> HostResult<UnifiedInstallReport> {
     let _ = resolve_allowed_extension_ids(&opts.extension_id)?;
 
+    // Prefer the running binary itself when invoked as `gcb-host` / `gcb-setup` / `setup` so a
+    // newly downloaded portable `gcb-setup(.exe)` always upgrades an existing older `gcb-host`
+    // in `install_dir` instead of discovering and keeping the stale copy.
+    let self_host_exe = std::env::current_exe().ok().filter(|p| {
+        p.is_file()
+            && p.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "gcb-host" | "gcb-setup" | "setup"
+                    )
+                })
+                .unwrap_or(false)
+    });
     let source_raw = opts
         .source_host_exe
         .clone()
+        .or(self_host_exe)
         .or_else(|| discover_host_executable(&opts.install_dir))
         .or_else(|| std::env::current_exe().ok())
         .ok_or_else(|| HostError::invalid_args("无法定位本地 gcb-host 可执行文件"))?;
