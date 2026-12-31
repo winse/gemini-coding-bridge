@@ -1020,7 +1020,9 @@ export function mountWorkbenchApp(
     toastMsg = msg;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
+      toastTimer = null;
       toastMsg = null;
+      if (!root.isConnected || typeof document === 'undefined') return;
       render();
     }, 3200);
     render();

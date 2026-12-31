@@ -987,10 +987,13 @@ async fn session_close_rejects_tools_with_non_retryable_session_mismatch_until_r
             v: 1,
             id: "pick-1".into(),
             method: "workspace.pick".into(),
-            params: json!({ "path": ws_dir.path().to_string_lossy().to_string() }),
+            params: json!({
+                "allowSendToGemini": true,
+                "testDirectoryPath": ws_dir.path().to_string_lossy()
+            }),
         })
         .await;
-    assert!(picked.ok);
+    assert!(picked.ok, "workspace.pick failed: {:?}", picked.error);
     let ws_id = picked.result.unwrap()["workspace"]["workspaceId"]
         .as_str()
         .unwrap()
