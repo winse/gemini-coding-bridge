@@ -717,6 +717,10 @@ fn locate_extracted_extension_root(staging_dir: &Path) -> HostResult<PathBuf> {
 /// Locates the MV3 extension root inside a user-picked local debug directory.
 /// Supports picking `chrome-mv3/` directly, `extension/.output/`, `extension/`, repo root,
 /// or a wrapper directory containing a single extension folder.
+pub fn resolve_local_extension_dir(local_dir: &Path) -> HostResult<PathBuf> {
+    locate_local_extension_root(local_dir)
+}
+
 fn locate_local_extension_root(local_dir: &Path) -> HostResult<PathBuf> {
     let direct_candidates = [
         local_dir.to_path_buf(),
@@ -935,8 +939,16 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
         scan_local_extension_dir(&ext_root, &mut entry_count, &mut total_bytes)?;
 
         let ext_root_norm = crate::setup::normalize_manifest_exe_path(&ext_root);
+        let default_ext_dir = resolve_extension_dir(&opts.install_dir, None);
         let note = if crate::setup::same_filesystem_path(&ext_root, &target_dir) {
-            Some("已选用当前安装目录中的本地扩展（原位保留，未重复复制）。".to_string())
+            if crate::setup::same_filesystem_path(&target_dir, &default_ext_dir) {
+                Some("已选用当前安装目录中的本地扩展（原位保留，未重复复制）。".to_string())
+            } else {
+                Some(format!(
+                    "已切换并直接使用本地调试目录（原位加载，未重复复制）：{}",
+                    ext_root_norm.display()
+                ))
+            }
         } else {
             if is_strict_descendant_path(&target_dir, &ext_root) {
                 return Err(HostError::invalid_args(format!(

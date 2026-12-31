@@ -16,7 +16,14 @@ use windows_sys::Win32::UI::Shell::{
     FileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
     FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN, SIGDN_FILESYSPATH,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+use windows_sys::Win32::UI::Controls::{
+    TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON,
+    TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_VERIFICATION_FLAG_CHECKED,
+    TD_INFORMATION_ICON,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -79,6 +86,70 @@ pub(super) fn read_clipboard_text(owner: HWND) -> Option<String> {
         };
         CloseClipboard();
         result
+    }
+}
+
+pub(super) struct SetupDoneDialogOutcome {
+    pub open_folder: bool,
+    pub show_every_time: bool,
+}
+
+pub(super) fn show_setup_done_dialog(
+    owner: HWND,
+    title: &str,
+    main_instruction: &str,
+    content: &str,
+    show_every_time_default: bool,
+) -> SetupDoneDialogOutcome {
+    let title_w = to_wide(title);
+    let main_w = to_wide(main_instruction);
+    let content_w = to_wide(content);
+    let verify_w = to_wide("每次安装/切换扩展目录完成后显示此提示框");
+
+    let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    if show_every_time_default {
+        flags |= TDF_VERIFICATION_FLAG_CHECKED;
+    }
+
+    unsafe {
+        let mut cfg: TASKDIALOGCONFIG = std::mem::zeroed();
+        cfg.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+        cfg.hwndParent = owner;
+        cfg.dwFlags = flags;
+        cfg.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON;
+        cfg.pszWindowTitle = title_w.as_ptr();
+        cfg.Anonymous1 = TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_INFORMATION_ICON,
+        };
+        cfg.pszMainInstruction = main_w.as_ptr();
+        cfg.pszContent = content_w.as_ptr();
+        cfg.nDefaultButton = IDYES;
+        cfg.pszVerificationText = verify_w.as_ptr();
+
+        let mut clicked_button: i32 = 0;
+        let mut verification_checked: i32 = if show_every_time_default { 1 } else { 0 };
+        let hr = TaskDialogIndirect(
+            &cfg,
+            &mut clicked_button,
+            ptr::null_mut(),
+            &mut verification_checked,
+        );
+        if hr >= 0 {
+            return SetupDoneDialogOutcome {
+                open_folder: clicked_button == IDYES,
+                show_every_time: verification_checked != 0,
+            };
+        }
+    }
+
+    // Graceful fallback if TaskDialogIndirect is unavailable.
+    let fallback_body = format!("{main_instruction}\n\n{content}");
+    let t = to_wide(title);
+    let b = to_wide(&fallback_body);
+    let clicked = unsafe { MessageBoxW(owner, b.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONINFORMATION) };
+    SetupDoneDialogOutcome {
+        open_folder: clicked == IDYES,
+        show_every_time: show_every_time_default,
     }
 }
 

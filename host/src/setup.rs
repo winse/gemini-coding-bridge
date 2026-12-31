@@ -2,9 +2,9 @@ use crate::error::{HostError, HostResult};
 pub use crate::setup_extension::{
     extension_asset_name, inspect_installed_extension, install_chrome_extension,
     normalize_release_tag, open_directory_in_file_manager, parse_sha256sums_entry,
-    resolve_extension_dir, sha256_hex_file, validate_zip_archive_safety, ExtensionInstallOptions,
-    ExtensionInstallReport, InstalledExtensionStatus, ZipSafetySummary, DEFAULT_GITHUB_REPO,
-    EXTENSION_DIR_NAME,
+    resolve_extension_dir, resolve_local_extension_dir, sha256_hex_file,
+    validate_zip_archive_safety, ExtensionInstallOptions, ExtensionInstallReport,
+    InstalledExtensionStatus, ZipSafetySummary, DEFAULT_GITHUB_REPO, EXTENSION_DIR_NAME,
 };
 use crate::workspace::{WorkspacePublicSummary, WorkspaceRegistry};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const HOST_MANIFEST_FILENAME: &str = "com.geminicoding.bridge.json";
+pub const SETUP_PREFS_FILENAME: &str = "setup_prefs.json";
 pub const HOST_NAME: &str = "com.geminicoding.bridge";
 pub const WINDOWS_HKCU_REG_KEY: &str =
     r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.geminicoding.bridge";
@@ -123,6 +124,96 @@ pub struct DockAgentConfigSnapshot {
     pub daemon_online: bool,
     pub daemon_port: Option<u16>,
     pub extension_connected: bool,
+}
+
+fn default_show_setup_done_dialog() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupUiPrefs {
+    /// Optional custom Chrome extension directory (e.g. local debug build `extension/.output/chrome-mv3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_extension_dir: Option<String>,
+    /// Whether to show the completion dialog after one-click setup or switching local debug dir.
+    #[serde(default = "default_show_setup_done_dialog")]
+    pub show_setup_done_dialog: bool,
+}
+
+impl Default for SetupUiPrefs {
+    fn default() -> Self {
+        Self {
+            custom_extension_dir: None,
+            show_setup_done_dialog: true,
+        }
+    }
+}
+
+pub fn load_setup_prefs(data_dir: &Path) -> SetupUiPrefs {
+    let path = data_dir.join(SETUP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return SetupUiPrefs::default();
+    };
+    let Ok(mut prefs) = serde_json::from_str::<SetupUiPrefs>(&raw) else {
+        return SetupUiPrefs::default();
+    };
+    if let Some(ref dir) = prefs.custom_extension_dir {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            prefs.custom_extension_dir = None;
+        } else if trimmed.len() != dir.len() {
+            prefs.custom_extension_dir = Some(trimmed.to_string());
+        }
+    }
+    prefs
+}
+
+pub fn save_setup_prefs(data_dir: &Path, prefs: &SetupUiPrefs) -> HostResult<()> {
+    fs::create_dir_all(data_dir).map_err(|e| {
+        HostError::permission_denied(format!(
+            "无法创建数据目录 '{}': {e}",
+            data_dir.display()
+        ))
+    })?;
+    let mut normalized = prefs.clone();
+    normalized.custom_extension_dir = normalized
+        .custom_extension_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let serialized = serde_json::to_string_pretty(&normalized).map_err(|e| {
+        HostError::unknown_outcome(format!("序列化 Setup 偏好配置失败: {e}"))
+    })?;
+    let target = data_dir.join(SETUP_PREFS_FILENAME);
+    let tmp = data_dir.join(format!("{SETUP_PREFS_FILENAME}.tmp.{}", std::process::id()));
+    fs::write(&tmp, serialized.as_bytes()).map_err(|e| {
+        HostError::permission_denied(format!("写入 Setup 偏好配置失败 '{}': {e}", tmp.display()))
+    })?;
+    if fs::rename(&tmp, &target).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(&target, serialized.as_bytes()).map_err(|e| {
+            HostError::permission_denied(format!(
+                "写入 Setup 偏好配置失败 '{}': {e}",
+                target.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Resolves the active Chrome extension directory (custom local debug dir if configured,
+/// otherwise `<install_dir>/extension`), returning `(dir_path, is_custom)`.
+pub fn resolve_configured_extension_dir(install_dir: &Path, data_dir: &Path) -> (PathBuf, bool) {
+    let prefs = load_setup_prefs(data_dir);
+    if let Some(custom) = prefs.custom_extension_dir {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return (p, true);
+        }
+    }
+    (resolve_extension_dir(install_dir, None), false)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -603,7 +694,15 @@ pub fn inspect_setup_snapshot(install_dir: &Path, data_dir: &Path) -> SetupSnaps
         Err(_) => (Vec::new(), Vec::new()),
     };
     let dock_status = inspect_dock_agent_status(None);
-    let extension = inspect_installed_extension(install_dir, None);
+    let (active_ext_dir, is_custom_ext_dir) = resolve_configured_extension_dir(install_dir, data_dir);
+    let extension = inspect_installed_extension(
+        install_dir,
+        if is_custom_ext_dir {
+            Some(active_ext_dir.as_path())
+        } else {
+            None
+        },
+    );
 
     SetupSnapshot {
         install_dir: install_dir.to_string_lossy().to_string(),

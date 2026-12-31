@@ -1,10 +1,12 @@
 use gcb_host::rpc::HostServer;
 use gcb_host::setup::{
     extension_asset_name, host_executable_filename, inspect_installed_extension,
-    inspect_setup_snapshot, install_chrome_extension, parse_sha256sums_entry, run_setup_bind,
-    run_setup_doctor, run_setup_register, sha256_hex_file, update_native_host_binary_dir,
-    validate_extension_id, validate_zip_archive_safety, BindOptions, ExtensionInstallOptions,
-    RegisterOptions, BUILTIN_GOOGLE_EXTENSION_ID, HOST_MANIFEST_FILENAME,
+    inspect_setup_snapshot, install_chrome_extension, load_setup_prefs, parse_sha256sums_entry,
+    resolve_configured_extension_dir, resolve_local_extension_dir, run_setup_bind,
+    run_setup_doctor, run_setup_register, save_setup_prefs, sha256_hex_file,
+    update_native_host_binary_dir, validate_extension_id, validate_zip_archive_safety,
+    BindOptions, ExtensionInstallOptions, RegisterOptions, SetupUiPrefs,
+    BUILTIN_GOOGLE_EXTENSION_ID, HOST_MANIFEST_FILENAME,
 };
 use gcb_host::transport::RpcRequest;
 use serde_json::{json, Value};
@@ -742,4 +744,60 @@ fn install_chrome_extension_syncs_local_debug_directory_directly_and_from_repo_r
     let mut opts_bad = ExtensionInstallOptions::for_install_dir(install_dir);
     opts_bad.local_dir = Some(empty_dir);
     assert!(install_chrome_extension(opts_bad).is_err());
+}
+
+#[test]
+fn setup_ui_prefs_persist_custom_debug_dir_and_done_dialog_toggle() {
+    std::env::set_var("GCB_SKIP_WIN_REG_CHECK", "1");
+    let tmp = TempDir::new().unwrap();
+    let install_dir = tmp.path().join("app");
+    let data_dir = tmp.path().join("data");
+    let debug_ext = tmp.path().join("repo").join("extension").join(".output").join("chrome-mv3");
+    std::fs::create_dir_all(&debug_ext).unwrap();
+    std::fs::write(
+        debug_ext.join("manifest.json"),
+        br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.72","key":"FIXEDKEY"}"#,
+    )
+    .unwrap();
+
+    // Defaults: no custom dir, show done dialog enabled
+    let defaults = load_setup_prefs(&data_dir);
+    assert_eq!(defaults, SetupUiPrefs::default());
+    assert!(defaults.show_setup_done_dialog);
+    assert!(defaults.custom_extension_dir.is_none());
+    let (resolved_default, is_custom) = resolve_configured_extension_dir(&install_dir, &data_dir);
+    assert!(!is_custom);
+    assert_eq!(resolved_default, install_dir.join("extension"));
+
+    // Picking repo root resolves to chrome-mv3 and switches in-place without copying to default dir
+    let located = resolve_local_extension_dir(&tmp.path().join("repo")).expect("locate debug root");
+    assert_eq!(located, debug_ext);
+
+    let mut opts = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    opts.extension_dir = Some(located.clone());
+    opts.local_dir = Some(located.clone());
+    let rep = install_chrome_extension(opts).expect("in-place debug switch succeeds");
+    assert_eq!(Path::new(&rep.extension_dir), located.as_path());
+    assert!(!install_dir.join("extension").exists(), "must not copy into default extension dir");
+    assert!(rep.note.as_deref().unwrap_or("").contains("已切换并直接使用本地调试目录"));
+
+    // Save prefs with custom debug dir + disabled done dialog
+    let saved = SetupUiPrefs {
+        custom_extension_dir: Some(rep.extension_dir.clone()),
+        show_setup_done_dialog: false,
+    };
+    save_setup_prefs(&data_dir, &saved).expect("save setup prefs");
+    let reloaded = load_setup_prefs(&data_dir);
+    assert_eq!(reloaded, saved);
+    assert!(!reloaded.show_setup_done_dialog);
+
+    // Snapshot & configured resolver now point to the custom local debug directory
+    let (resolved_custom, is_custom_now) = resolve_configured_extension_dir(&install_dir, &data_dir);
+    assert!(is_custom_now);
+    assert_eq!(resolved_custom, located);
+
+    let snap = inspect_setup_snapshot(&install_dir, &data_dir);
+    assert!(snap.extension.installed);
+    assert_eq!(snap.extension.version.as_deref(), Some("0.3.72"));
+    assert_eq!(Path::new(&snap.extension.extension_dir), located.as_path());
 }

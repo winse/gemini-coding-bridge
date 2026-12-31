@@ -1,14 +1,17 @@
 mod dialogs;
 
-use self::dialogs::{pick_path_dialog, show_browser_keepalive_guide, write_clipboard_text};
+use self::dialogs::{
+    pick_path_dialog, show_browser_keepalive_guide, show_setup_done_dialog, write_clipboard_text,
+};
 use crate::resolve_default_data_dir;
 use crate::setup::{
     discover_host_executable, format_unified_install_human_summary, inspect_setup_snapshot,
-    resolve_extension_dir, run_authorize_dir, run_init_chrome_profile,
+    load_setup_prefs, normalize_manifest_exe_path, resolve_configured_extension_dir,
+    resolve_local_extension_dir, run_authorize_dir, run_init_chrome_profile,
     run_install_agent_with_chrome_opts, run_setup_bind, run_setup_unregister,
-    run_unified_setup_install, AgentChromeEnvOptions, BindOptions, ExtensionInstallOptions,
-    InitProfileOptions, LocalWorkspaceDetail, SetupSnapshot, UnifiedInstallOptions,
-    UnifiedInstallReport,
+    run_unified_setup_install, save_setup_prefs, AgentChromeEnvOptions, BindOptions,
+    ExtensionInstallOptions, InitProfileOptions, LocalWorkspaceDetail, SetupSnapshot,
+    SetupUiPrefs, UnifiedInstallOptions, UnifiedInstallReport,
 };
 use crate::workspace::WorkspaceRegistry;
 use std::ffi::{c_void, OsStr, OsString};
@@ -82,6 +85,7 @@ const ID_CHK_CONSENT: i32 = 108;
 const ID_BTN_ONE_CLICK_SETUP: i32 = 109;
 const ID_BTN_BIND_ONLY: i32 = 110;
 const ID_BTN_UNREGISTER: i32 = 111;
+const ID_CHK_SHOW_DONE_DIALOG: i32 = 112;
 
 // Card 2: External Agent Dock (gcb-dock) & Multi-Account Chrome
 const ID_CHK_AGENT_ANTIGRAVITY: i32 = 201;
@@ -135,6 +139,7 @@ struct AppState {
     dpi: i32,
     install_dir: PathBuf,
     data_dir: PathBuf,
+    prefs: SetupUiPrefs,
     banner_ok: bool,
     ext_installed: bool,
     setup_busy: bool,
@@ -160,6 +165,7 @@ struct AppState {
     lbl_ext_status: HWND,
     chk_copy_host: HWND,
     chk_consent: HWND,
+    chk_show_done_dialog: HWND,
     btn_one_click: HWND,
     btn_bind_only: HWND,
     btn_import_dir: HWND,
@@ -185,11 +191,13 @@ struct AppState {
 impl AppState {
     fn new(dpi: i32) -> Self {
         let default_dir = resolve_default_data_dir();
+        let prefs = load_setup_prefs(&default_dir);
         let scale = |px: i32| (px * dpi + 48) / 96;
         Self {
             dpi,
             install_dir: default_dir.clone(),
             data_dir: default_dir,
+            prefs,
             banner_ok: false,
             ext_installed: false,
             setup_busy: false,
@@ -212,6 +220,7 @@ impl AppState {
             lbl_ext_status: ptr::null_mut(),
             chk_copy_host: ptr::null_mut(),
             chk_consent: ptr::null_mut(),
+            chk_show_done_dialog: ptr::null_mut(),
             btn_one_click: ptr::null_mut(),
             btn_bind_only: ptr::null_mut(),
             btn_import_dir: ptr::null_mut(),
@@ -532,13 +541,24 @@ fn apply_snapshot(hwnd: HWND, state: &mut AppState, prefill_inputs: bool) -> Set
     };
     set_text(state.lbl_banner, &banner_text);
 
+    let (_, is_custom_ext_dir) = resolve_configured_extension_dir(&state.install_dir, &state.data_dir);
     set_text(state.edit_ext_dir, &snap.extension.extension_dir);
     if !state.setup_busy {
         let ext_status_msg = if snap.extension.installed {
-            format!(
-                "✓ 扩展已就绪 (v{}) · 打开 chrome://extensions/ 开启开发者模式并加载此目录",
-                snap.extension.version.as_deref().unwrap_or("unknown")
-            )
+            if is_custom_ext_dir {
+                format!(
+                    "✓ 本地调试目录已就绪 (v{}) · 在 chrome://extensions/ 加载此目录即可",
+                    snap.extension.version.as_deref().unwrap_or("unknown")
+                )
+            } else {
+                format!(
+                    "✓ 扩展已就绪 (v{}) · 打开 chrome://extensions/ 开启开发者模式并加载此目录",
+                    snap.extension.version.as_deref().unwrap_or("unknown")
+                )
+            }
+        } else if is_custom_ext_dir {
+            "○ 本地调试目录缺少 manifest.json · 请重新构建扩展或重新选择目录"
+                .to_string()
         } else {
             "○ 尚未下载扩展 · 点击下方按钮从 GitHub Releases 自动下载、校验 SHA-256 并解压"
                 .to_string()
@@ -626,10 +646,10 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
     set_enabled(state.btn_open_ext, false);
     set_enabled(state.btn_copy_ext, false);
     if local_dir.is_some() {
-        set_text(state.btn_one_click, "正在同步本地目录...");
+        set_text(state.btn_one_click, "正在切换本地目录...");
         set_text(
             state.lbl_banner,
-            "● 正在从本地调试目录导入 Chrome 扩展，并同步部署绑定本地 Host，请稍候...",
+            "● 正在切换本地调试扩展目录，并同步部署绑定本地 Host，请稍候...",
         );
     } else {
         set_text(state.btn_one_click, "正在下载并安装...");
@@ -639,9 +659,30 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
         );
     }
 
-    let status_text = if let Some(ref dir_path) = local_dir {
+    let resolved_local_dir = match local_dir {
+        Some(dir_path) => match resolve_local_extension_dir(&dir_path) {
+            Ok(ext_root) => Some(normalize_manifest_exe_path(&ext_root)),
+            Err(err) => {
+                state.setup_busy = false;
+                set_enabled(state.btn_one_click, true);
+                set_enabled(state.btn_bind_only, true);
+                set_enabled(state.btn_import_dir, true);
+                set_enabled(state.btn_open_ext, true);
+                set_enabled(state.btn_copy_ext, true);
+                set_text(state.btn_one_click, "一键下载扩展并绑定 Host");
+                apply_snapshot(hwnd, state, false);
+                let msg = err.to_string();
+                set_text(state.edit_log, &format!("[本地目录无效] {msg}"));
+                show_msg(hwnd, "本地扩展目录无效", &msg, MB_OK | MB_ICONERROR);
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let status_text = if let Some(ref dir_path) = resolved_local_dir {
         format!(
-            "正在从本地调试目录 {} 同步扩展并自动绑定本地 Host...",
+            "正在切换本地调试目录 {} 并自动绑定本地 Host...",
             dir_path.display()
         )
     } else {
@@ -650,6 +691,9 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
             crate::rpc::HOST_VERSION
         )
     };
+    if let Some(ref dir_path) = resolved_local_dir {
+        set_text(state.edit_ext_dir, &dir_path.to_string_lossy());
+    }
     set_text(state.lbl_ext_status, &status_text);
     set_text(state.edit_log, &status_text);
     unsafe {
@@ -671,7 +715,12 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
 
     std::thread::spawn(move || {
         let mut ext_opts = ExtensionInstallOptions::for_install_dir(install_dir.clone());
-        ext_opts.local_dir = local_dir;
+        if let Some(ref debug_dir) = resolved_local_dir {
+            // Directly switch the active extension directory to the picked local debug folder
+            // instead of copying back into the default install directory.
+            ext_opts.extension_dir = Some(debug_dir.clone());
+            ext_opts.local_dir = Some(debug_dir.clone());
+        }
 
         let res = run_unified_setup_install(UnifiedInstallOptions {
             install_dir: install_dir.clone(),
@@ -689,8 +738,17 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
             agent_target: None,
         });
 
-        if let (Ok(_), Some(ref ws_path)) = (&res, &initial_workspace) {
-            let _ = run_authorize_dir(&data_dir, ws_path, allow_sub);
+        if let Ok(ref report) = res {
+            if let Some(ref ws_path) = initial_workspace {
+                let _ = run_authorize_dir(&data_dir, ws_path, allow_sub);
+            }
+            let mut next_prefs = load_setup_prefs(&data_dir);
+            next_prefs.custom_extension_dir = if resolved_local_dir.is_some() {
+                Some(report.extension_dir.clone())
+            } else {
+                None
+            };
+            let _ = save_setup_prefs(&data_dir, &next_prefs);
         }
 
         let payload: Box<Result<UnifiedInstallReport, String>> =
@@ -718,37 +776,46 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
     let result = unsafe { Box::from_raw(lparam as *mut Result<UnifiedInstallReport, String>) };
     match *result {
         Ok(report) => {
+            state.prefs = load_setup_prefs(&state.data_dir);
+            set_checked(state.chk_show_done_dialog, state.prefs.show_setup_done_dialog);
             set_text(state.edit_workspace, "");
             apply_snapshot(hwnd, state, false);
             let human_log = format_unified_install_human_summary(&report).replace('\n', "\r\n");
             set_text(state.edit_log, &human_log);
 
-            let ext_dir_str = report.extension_dir.clone();
-            let note_block = report
-                .extension
-                .as_ref()
-                .and_then(|e| e.note.as_deref())
-                .map(|n| format!("\n提示：{n}\n"))
-                .unwrap_or_default();
-            let prompt = format!(
-                "扩展准备与 Native Host 自动绑定已全部完成！{note_block}\n\
-                扩展目录：\n{ext_dir_str}\n\n\
-                最后一步（仅需在浏览器操作一次）：\n\
-                1. 打开 Chrome 访问 chrome://extensions/\n\
-                2. 开启右上角「开发者模式」\n\
-                3. 点击「加载已解压的扩展程序」，选择上述目录即可\n\
-                （已内置固定扩展 ID 并自动绑定，无需复制或填写任何 ID！）\n\n\
-                是否立即打开扩展目录并把路径复制到剪贴板？"
-            );
-            if show_msg(
-                hwnd,
-                "一键安装完成",
-                &prompt,
-                MB_YESNO | MB_ICONINFORMATION,
-            ) == IDYES
-            {
-                let _ = write_clipboard_text(hwnd, &ext_dir_str);
-                open_folder_in_explorer(hwnd, std::path::Path::new(&ext_dir_str));
+            if state.prefs.show_setup_done_dialog {
+                let ext_dir_str = report.extension_dir.clone();
+                let note_block = report
+                    .extension
+                    .as_ref()
+                    .and_then(|e| e.note.as_deref())
+                    .map(|n| format!("提示：{n}\n\n"))
+                    .unwrap_or_default();
+                let content = format!(
+                    "{note_block}扩展目录：\n{ext_dir_str}\n\n\
+                    最后一步（仅需在浏览器操作一次）：\n\
+                    1. 打开 Chrome 访问 chrome://extensions/\n\
+                    2. 开启右上角「开发者模式」\n\
+                    3. 点击「加载已解压的扩展程序」，选择上述目录即可\n\
+                    （已内置固定扩展 ID 并自动绑定，无需复制或填写任何 ID！）\n\n\
+                    是否立即打开扩展目录并把路径复制到剪贴板？"
+                );
+                let outcome = show_setup_done_dialog(
+                    hwnd,
+                    "一键安装完成",
+                    "扩展准备与 Native Host 自动绑定已全部完成！",
+                    &content,
+                    state.prefs.show_setup_done_dialog,
+                );
+                if outcome.show_every_time != state.prefs.show_setup_done_dialog {
+                    state.prefs.show_setup_done_dialog = outcome.show_every_time;
+                    set_checked(state.chk_show_done_dialog, outcome.show_every_time);
+                    let _ = save_setup_prefs(&state.data_dir, &state.prefs);
+                }
+                if outcome.open_folder {
+                    let _ = write_clipboard_text(hwnd, &ext_dir_str);
+                    open_folder_in_explorer(hwnd, std::path::Path::new(&ext_dir_str));
+                }
             }
         }
         Err(err_msg) => {
@@ -1247,9 +1314,9 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         SS_LEFT,
         0,
         s(34),
-        s(231),
+        s(229),
         s(416),
-        s(30),
+        s(18),
         ID_LBL_EXT_STATUS,
     );
     set_font(lbl_ext_status, state.font_small);
@@ -1263,7 +1330,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         0,
         s(34),
-        s(266),
+        s(250),
         s(416),
         s(20),
         ID_CHK_COPY_HOST,
@@ -1281,7 +1348,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         0,
         s(34),
-        s(289),
+        s(272),
         s(416),
         s(20),
         ID_CHK_CONSENT,
@@ -1291,6 +1358,24 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
     state.chk_consent = chk_consent;
     state.card_controls.push(chk_consent);
 
+    let chk_show_done = create_child(
+        hwnd,
+        hinst,
+        "BUTTON",
+        "安装或切换扩展目录完成后自动弹出指引对话框",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        0,
+        s(34),
+        s(294),
+        s(416),
+        s(20),
+        ID_CHK_SHOW_DONE_DIALOG,
+    );
+    set_font(chk_show_done, state.font_small);
+    set_checked(chk_show_done, state.prefs.show_setup_done_dialog);
+    state.chk_show_done_dialog = chk_show_done;
+    state.card_controls.push(chk_show_done);
+
     let c1_step_hint = create_child(
         hwnd,
         hinst,
@@ -1299,7 +1384,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         SS_LEFT,
         0,
         s(34),
-        s(314),
+        s(318),
         s(416),
         s(32),
         0,
@@ -1904,7 +1989,14 @@ unsafe extern "system" fn wnd_proc(
                     || !snap.doctor.healthy
                     || current_exe_differs)
             {
-                start_one_click_setup(hwnd, &mut state, None);
+                let (configured_dir, is_custom) =
+                    resolve_configured_extension_dir(&state.install_dir, &state.data_dir);
+                let auto_local_dir = if is_custom && configured_dir.is_dir() {
+                    Some(configured_dir)
+                } else {
+                    None
+                };
+                start_one_click_setup(hwnd, &mut state, auto_local_dir);
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             0
@@ -2085,8 +2177,13 @@ unsafe extern "system" fn wnd_proc(
                 let ctrl_id = (wparam & 0xFFFF) as i32;
                 let notify = ((wparam >> 16) & 0xFFFF) as u32;
                 match (ctrl_id, notify) {
+                    (ID_CHK_SHOW_DONE_DIALOG, BN_CLICKED) => {
+                        state.prefs.show_setup_done_dialog = is_checked(state.chk_show_done_dialog);
+                        let _ = save_setup_prefs(&state.data_dir, &state.prefs);
+                    }
                     (ID_BTN_OPEN_EXT_DIR, BN_CLICKED) => {
-                        let ext_dir = resolve_extension_dir(&state.install_dir, None);
+                        let (ext_dir, _) =
+                            resolve_configured_extension_dir(&state.install_dir, &state.data_dir);
                         if ext_dir.is_dir() {
                             open_folder_in_explorer(hwnd, &ext_dir);
                         } else {
@@ -2098,7 +2195,8 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     (ID_BTN_COPY_EXT_DIR, BN_CLICKED) => {
-                        let ext_dir = resolve_extension_dir(&state.install_dir, None);
+                        let (ext_dir, _) =
+                            resolve_configured_extension_dir(&state.install_dir, &state.data_dir);
                         if !ext_dir.is_dir() {
                             show_msg(
                                 hwnd,
