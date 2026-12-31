@@ -1,7 +1,7 @@
 ; Gemini Coding Bridge - Windows 11 User-Mode Unified Setup Installer (Inno Setup 6)
 ; Ships a single compiled binary (gcb-host.exe) whose default interactive mode is Setup GUI.
 ; Auto-binds built-in fixed Chrome Extension IDs (zero manual ID input), registers HKCU NativeMessagingHosts,
-; adds install dir to User PATH, and launches gcb-host.exe --auto-setup to download & unpack the official extension.
+; adds install dir to User PATH, and launches gcb-host.exe --gui so the user can choose online download or a local extension directory.
 
 #define MyAppName "Gemini Coding Bridge"
 #ifndef MyAppVersion
@@ -47,7 +47,7 @@ Name: "{userdesktop}\Gemini Coding Bridge Setup"; Filename: "{app}\gcb-host.exe"
 Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\{#MyHostName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyHostName}.json"; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\gcb-host.exe"; Parameters: "--auto-setup"; Description: "立即下载解压官方 Chrome 扩展并打开设置中心（最后一步在 Chrome 开发者模式加载即可）"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\gcb-host.exe"; Parameters: "--gui"; Description: "打开 Gemini Coding Bridge 设置中心（选择在线下载扩展或本地扩展目录）"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\gcb-host.exe"; Parameters: "download-extension --install-dir ""{app}"" --version v{#MyAppVersion}"; Flags: runhidden waituntilterminated skipifnotsilent
 
 [Code]

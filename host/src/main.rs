@@ -211,7 +211,7 @@ fn print_cli_help() {
           gcb-host exec \"<prompt>\" [--cwd <dir>] [--target gemini-web|aistudio] [--resume <conv_id|last>] [--output-format text|json|stream-json]\n\
           gcb-host agent [exec|sessions|status|cancel|acp] ...\n\
           gcb-host native-host             Force Chrome Native Messaging stdio host mode\n\
-          gcb-host --gui | --auto-setup | --no-auto-setup    Launch Windows Setup GUI (auto-downloads missing/outdated extension by default) / Unix install\n",
+          gcb-host --gui | --auto-setup | --no-auto-setup    Launch Windows Setup GUI (no auto-download by default; pass --auto-setup to auto-download) / Unix install\n",
         gcb_host::rpc::HOST_VERSION
     );
 }
@@ -311,8 +311,9 @@ fn main() {
     {
         #[cfg(windows)]
         {
-            let no_auto = cli_args.iter().any(|a| a == "--no-auto-setup");
-            gcb_host::setup_gui::run(!no_auto);
+            let auto_setup = cli_args.iter().any(|a| a == "--auto-setup")
+                && !cli_args.iter().any(|a| a == "--no-auto-setup");
+            gcb_host::setup_gui::run(auto_setup);
             return;
         }
         #[cfg(not(windows))]
@@ -333,8 +334,8 @@ fn main() {
 
     // Default behavior with no subcommand:
     // - Interactive launch (double-click in Explorer/Finder or running `gcb-host` / `gcb-setup` in a terminal)
-    //   enters Setup directly (Windows Setup GUI with auto-download when extension/host is missing or outdated;
-    //   Unix all-in-one install).
+    //   enters Setup directly (Windows Setup GUI without auto-downloading extension zip; user chooses online
+    //   download or local extension directory explicitly; Unix all-in-one install).
     // - Non-interactive piped stdio (tests / headless Native Messaging callers) runs Native Host.
     if cli_args.len() == 1 {
         let interactive =
@@ -342,7 +343,7 @@ fn main() {
         if interactive {
             #[cfg(windows)]
             {
-                gcb_host::setup_gui::run(true);
+                gcb_host::setup_gui::run(false);
                 return;
             }
             #[cfg(not(windows))]
