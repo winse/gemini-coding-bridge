@@ -1,25 +1,30 @@
 <#
 .SYNOPSIS
-    Gemini Coding Bridge (gcb-host / gcb-setup) Windows PowerShell Installer.
+    Gemini Coding Bridge All-in-One Windows PowerShell Installer.
 .DESCRIPTION
-    Downloads the latest (or specified) Windows x64 release archive from GitHub Releases,
-    verifies SHA256SUMS.txt, extracts gcb-host.exe and gcb-setup.exe to %LOCALAPPDATA%\GeminiCodingBridge,
-    optionally adds the install directory to User PATH, and runs registration / agent setup.
+    Downloads the unified Windows x64 Setup archive from GitHub Releases, verifies SHA256SUMS.txt,
+    installs the single binary gcb-host.exe + gcb-setup.exe hardlink to %LOCALAPPDATA%\GeminiCodingBridge,
+    adds it to User PATH, and invokes `gcb-setup.exe install` to download, SHA-256 verify, and extract
+    the official Chrome extension into %LOCALAPPDATA%\GeminiCodingBridge\extension and auto-bind
+    Chrome Native Messaging (zero manual Extension ID copying).
 .EXAMPLE
     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
 .EXAMPLE
-    .\install.ps1 -ExtensionId "<32-char-id>" -Agent all
+    .\install.ps1 -Agent auto -OpenDir
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "GeminiCodingBridge"),
+    [string]$ExtensionZip = "",
     [string]$ExtensionId = "",
     [ValidateSet("", "antigravity", "cursor", "codex", "claude", "auto", "all")]
     [string]$Agent = "",
     [switch]$SkipVerify,
+    [switch]$SkipExtension,
     [switch]$SkipPathUpdate,
     [switch]$SkipRegister,
+    [switch]$OpenDir,
     [switch]$LaunchSetup
 )
 
@@ -47,7 +52,7 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
     throw "Failed to resolve release tag."
 }
 
-$AssetName = "gemini-coding-bridge-host-$Tag-windows-x64.zip"
+$AssetName = "GeminiCodingBridge-Setup-$Tag-windows-x64.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gcb-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
@@ -88,18 +93,27 @@ try {
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-    $Binaries = Get-ChildItem -Path $ExtractDir -Recurse -File | Where-Object {
-        $_.Name -in @("gcb-host.exe", "gcb-setup.exe")
-    }
-    if (-not ($Binaries | Where-Object { $_.Name -eq "gcb-host.exe" })) {
+    $HostBin = Get-ChildItem -Path $ExtractDir -Recurse -File | Where-Object {
+        $_.Name -eq "gcb-host.exe"
+    } | Select-Object -First 1
+    if (-not $HostBin) {
         throw "gcb-host.exe not found inside $AssetName."
     }
 
-    foreach ($Bin in $Binaries) {
-        $Dest = Join-Path $InstallDir $Bin.Name
-        Copy-Item -Path $Bin.FullName -Destination $Dest -Force
-        Write-Host "[OK] Installed $Dest" -ForegroundColor Green
+    $HostExe = Join-Path $InstallDir "gcb-host.exe"
+    $SetupExe = Join-Path $InstallDir "gcb-setup.exe"
+    Copy-Item -Path $HostBin.FullName -Destination $HostExe -Force
+    Write-Host "[OK] Installed $HostExe" -ForegroundColor Green
+
+    if (Test-Path -LiteralPath $SetupExe) {
+        Remove-Item -LiteralPath $SetupExe -Force -ErrorAction SilentlyContinue
     }
+    try {
+        New-Item -ItemType HardLink -Path $SetupExe -Target $HostExe -Force | Out-Null
+    } catch {
+        Copy-Item -Path $HostExe -Destination $SetupExe -Force
+    }
+    Write-Host "[OK] Linked $SetupExe -> gcb-host.exe" -ForegroundColor Green
 
     if (-not $SkipPathUpdate) {
         $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -116,37 +130,39 @@ try {
         }
     }
 
-    $HostExe = Join-Path $InstallDir "gcb-host.exe"
-    $SetupExe = Join-Path $InstallDir "gcb-setup.exe"
-
-    if (-not $SkipRegister) {
-        if (-not [string]::IsNullOrWhiteSpace($ExtensionId)) {
-            Write-Host "Registering Native Messaging Host (custom ID $ExtensionId + built-in extension IDs)..."
-            & $HostExe register --extension-id $ExtensionId
-        } else {
-            Write-Host "Auto-registering Native Messaging Host for built-in extension IDs (zero-copy bind)..."
-            & $HostExe register
-        }
-        & $HostExe doctor
+    $SetupArgs = @(
+        "install",
+        "--version", $Tag,
+        "--install-dir", $InstallDir,
+        "--data-dir", $InstallDir,
+        "--no-copy-host"
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ExtensionZip)) {
+        $SetupArgs += @("--extension-zip", $ExtensionZip)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExtensionId)) {
+        $SetupArgs += @("--extension-id", $ExtensionId)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Agent)) {
+        $SetupArgs += @("--agent", $Agent)
+    }
+    if ($SkipExtension) {
+        $SetupArgs += "--skip-extension"
+    }
+    if ($SkipRegister) {
+        $SetupArgs += "--skip-register"
+    }
+    if ($SkipVerify) {
+        $SetupArgs += "--skip-verify"
+    }
+    if ($OpenDir) {
+        $SetupArgs += "--open-dir"
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($Agent) -and (Test-Path $SetupExe)) {
-        Write-Host "Installing gcb-dock MCP config for '$Agent'..."
-        & $SetupExe install-agent $Agent
+    & $SetupExe @SetupArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "gcb-setup install exited with code $LASTEXITCODE."
     }
-
-    Write-Host ""
-    Write-Host "Installation complete ($Tag, windows-x64)." -ForegroundColor Cyan
-    Write-Host "Next steps:"
-    Write-Host "  1. Download and load the official Chrome extension zip (google) from:"
-    Write-Host "     https://github.com/$Repo/releases/tag/$Tag"
-    Write-Host "     (Auto-binds with zero manual ID copying!)"
-    if ([string]::IsNullOrWhiteSpace($Agent)) {
-        Write-Host "  2. Auto-detect and connect Cursor / Claude Code / Codex / Antigravity:"
-        Write-Host "     gcb-setup install-agent auto"
-    }
-    Write-Host "  3. (Optional) Initialize an isolated Chrome profile for secondary accounts:"
-    Write-Host "     gcb-setup init-profile"
 
     if ($LaunchSetup -and (Test-Path $SetupExe)) {
         Start-Process -FilePath $SetupExe

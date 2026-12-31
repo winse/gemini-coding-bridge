@@ -3,26 +3,41 @@ set -euo pipefail
 
 REPO="winse/gemini-coding-bridge"
 VERSION=""
-INSTALL_DIR="${GCB_INSTALL_DIR:-$HOME/.local/bin}"
+APP_DIR="${GCB_APP_DIR:-$HOME/.local/share/gemini-coding-bridge}"
+BIN_DIR="${GCB_INSTALL_DIR:-$HOME/.local/bin}"
 EXTENSION_ID=""
+EXTENSION_ZIP=""
 AGENT_TARGET=""
 VERIFY_SHA256="1"
+SKIP_EXTENSION="0"
 SKIP_REGISTER="0"
+OPEN_DIR="0"
 
 usage() {
   cat <<'EOF'
-Gemini Coding Bridge (gcb-host / gcb-setup) Cross-Platform Installer
+Gemini Coding Bridge All-in-One Installer (macOS / Linux)
+
+Installs the unified single-binary `gcb-host` into ~/.local/share/gemini-coding-bridge,
+creates `gcb-setup` and `gcb-host` symlinks in ~/.local/bin, downloads & verifies the
+official Chrome extension into ~/.local/share/gemini-coding-bridge/extension, and
+auto-binds Chrome Native Messaging with zero manual Extension ID copying.
 
 Usage:
   install.sh [options]
 
 Options:
   --version <vX.Y.Z>       Install a specific release tag (default: latest)
-  --install-dir <dir>      Target bin directory (default: ~/.local/bin)
-  --extension-id <id>      Optional custom 32-char Chrome Extension ID (default: auto-binds built-in official & local-dev IDs)
+  --app-dir <dir>          Application directory for binary, manifest & unpacked extension
+                           (default: ~/.local/share/gemini-coding-bridge)
+  --install-dir <dir>      PATH symlink directory for `gcb-host` and `gcb-setup`
+                           (default: ~/.local/bin)
+  --extension-zip <path>   Extract a local extension .zip instead of downloading from GitHub
+  --extension-id <id>      Optional extra 32-char Chrome Extension ID (default: auto-binds built-in IDs)
   --agent <target>         Run `gcb-setup install-agent <target>` after install
                            (antigravity | cursor | codex | claude | auto | all)
-  --skip-register          Skip automatic `gcb-host register` after install
+  --open-dir               Open the unpacked Chrome extension directory in Finder / file manager
+  --skip-extension         Skip downloading & unpacking the Chrome extension
+  --skip-register          Skip automatic Chrome Native Messaging registration
   --no-verify              Skip SHA256SUMS.txt verification (not recommended)
   -h, --help               Show this help message
 
@@ -38,8 +53,16 @@ while [[ $# -gt 0 ]]; do
       VERSION="${2:-}"
       shift 2
       ;;
-    --install-dir)
-      INSTALL_DIR="${2:-}"
+    --app-dir)
+      APP_DIR="${2:-}"
+      shift 2
+      ;;
+    --install-dir|--bin-dir)
+      BIN_DIR="${2:-}"
+      shift 2
+      ;;
+    --extension-zip|--zip)
+      EXTENSION_ZIP="${2:-}"
       shift 2
       ;;
     --extension-id)
@@ -50,12 +73,20 @@ while [[ $# -gt 0 ]]; do
       AGENT_TARGET="${2:-}"
       shift 2
       ;;
-    --no-verify)
-      VERIFY_SHA256="0"
+    --open-dir)
+      OPEN_DIR="1"
+      shift
+      ;;
+    --skip-extension)
+      SKIP_EXTENSION="1"
       shift
       ;;
     --skip-register)
       SKIP_REGISTER="1"
+      shift
+      ;;
+    --no-verify)
+      VERIFY_SHA256="0"
       shift
       ;;
     -h|--help)
@@ -109,7 +140,7 @@ detect_platform() {
       ;;
     *)
       echo "Error: prebuilt release binaries are currently published for linux-x64 and macos-arm64 (detected: ${os}-${arch})." >&2
-      echo "Please build from source: cd host && cargo build --release --bin gcb-host --bin gcb-setup" >&2
+      echo "Please build from source: cd host && cargo build --release --bin gcb-host" >&2
       exit 1
       ;;
   esac
@@ -165,7 +196,7 @@ else
   [[ "$VERSION" == v* ]] || VERSION="v${VERSION}"
 fi
 
-ASSET_NAME="gemini-coding-bridge-host-${VERSION}-${PLATFORM}.tar.gz"
+ASSET_NAME="GeminiCodingBridge-Setup-${VERSION}-${PLATFORM}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
@@ -180,61 +211,57 @@ if [[ "$VERIFY_SHA256" == "1" ]]; then
   verify_checksum "${TMP_DIR}/${ASSET_NAME}" "${TMP_DIR}/SHA256SUMS.txt" "${ASSET_NAME}"
 fi
 
-mkdir -p "${TMP_DIR}/extract" "${INSTALL_DIR}"
+mkdir -p "${TMP_DIR}/extract" "${APP_DIR}" "${BIN_DIR}"
 tar -xzf "${TMP_DIR}/${ASSET_NAME}" -C "${TMP_DIR}/extract"
 
 HOST_BIN="$(find "${TMP_DIR}/extract" -type f -name "gcb-host" | head -n 1)"
-SETUP_BIN="$(find "${TMP_DIR}/extract" -type f -name "gcb-setup" | head -n 1)"
-
 if [[ -z "$HOST_BIN" ]]; then
   echo "Error: 'gcb-host' binary not found inside ${ASSET_NAME}." >&2
   exit 1
 fi
 
-install -m 755 "$HOST_BIN" "${INSTALL_DIR}/gcb-host"
-echo "[OK] Installed ${INSTALL_DIR}/gcb-host"
+install -m 755 "$HOST_BIN" "${APP_DIR}/gcb-host"
+ln -sfn "gcb-host" "${APP_DIR}/gcb-setup"
+ln -sfn "${APP_DIR}/gcb-host" "${BIN_DIR}/gcb-host"
+ln -sfn "${APP_DIR}/gcb-host" "${BIN_DIR}/gcb-setup"
+echo "[OK] Installed unified binary ${APP_DIR}/gcb-host"
+echo "[OK] Created symlinks ${BIN_DIR}/gcb-host and ${BIN_DIR}/gcb-setup"
 
-if [[ -n "$SETUP_BIN" ]]; then
-  install -m 755 "$SETUP_BIN" "${INSTALL_DIR}/gcb-setup"
-  echo "[OK] Installed ${INSTALL_DIR}/gcb-setup"
+SETUP_ARGS=(
+  "install"
+  "--version" "${VERSION}"
+  "--install-dir" "${APP_DIR}"
+  "--data-dir" "${APP_DIR}"
+  "--bin-dir" "${BIN_DIR}"
+  "--no-copy-host"
+)
+
+if [[ -n "$EXTENSION_ZIP" ]]; then
+  SETUP_ARGS+=("--extension-zip" "${EXTENSION_ZIP}")
 fi
-
-if [[ "$SKIP_REGISTER" != "1" ]]; then
-  if [[ -n "$EXTENSION_ID" ]]; then
-    echo "Registering Chrome Native Messaging Host (custom ID ${EXTENSION_ID} + built-in extension IDs)..."
-    "${INSTALL_DIR}/gcb-host" register --extension-id "$EXTENSION_ID"
-  else
-    echo "Auto-registering Chrome Native Messaging Host for built-in extension IDs (zero-copy bind)..."
-    "${INSTALL_DIR}/gcb-host" register
-  fi
-  "${INSTALL_DIR}/gcb-host" doctor || true
+if [[ -n "$EXTENSION_ID" ]]; then
+  SETUP_ARGS+=("--extension-id" "${EXTENSION_ID}")
 fi
-
 if [[ -n "$AGENT_TARGET" ]]; then
-  if [[ -x "${INSTALL_DIR}/gcb-setup" ]]; then
-    echo "Installing gcb-dock MCP config for target '${AGENT_TARGET}'..."
-    "${INSTALL_DIR}/gcb-setup" install-agent "$AGENT_TARGET"
-  else
-    echo "Warning: gcb-setup binary was not bundled; skipping --agent setup." >&2
-  fi
+  SETUP_ARGS+=("--agent" "${AGENT_TARGET}")
+fi
+if [[ "$SKIP_EXTENSION" == "1" ]]; then
+  SETUP_ARGS+=("--skip-extension")
+fi
+if [[ "$SKIP_REGISTER" == "1" ]]; then
+  SETUP_ARGS+=("--skip-register")
+fi
+if [[ "$VERIFY_SHA256" != "1" ]]; then
+  SETUP_ARGS+=("--skip-verify")
+fi
+if [[ "$OPEN_DIR" == "1" ]]; then
+  SETUP_ARGS+=("--open-dir")
 fi
 
-echo ""
-echo "Installation complete (${VERSION}, ${PLATFORM})."
-if [[ ":${PATH}:" != *":${INSTALL_DIR}:"* ]]; then
+"${APP_DIR}/gcb-setup" "${SETUP_ARGS[@]}"
+
+if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo ""
-  echo "Note: ${INSTALL_DIR} is not currently in your PATH. Add it to your shell profile:"
-  echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+  echo "Note: ${BIN_DIR} is not currently in your PATH. Add it to your shell profile:"
+  echo "  export PATH=\"${BIN_DIR}:\$PATH\""
 fi
-
-echo ""
-echo "Next steps:"
-echo "  1. Download and load the official Chrome extension zip (google) from:"
-echo "     https://github.com/${REPO}/releases/tag/${VERSION}"
-echo "     (Auto-binds with zero manual ID copying!)"
-if [[ -z "$AGENT_TARGET" ]]; then
-  echo "  2. Auto-detect and connect Cursor / Claude Code / Codex / Antigravity:"
-  echo "     ${INSTALL_DIR}/gcb-setup install-agent auto"
-fi
-echo "  3. (Optional) Create an isolated Chrome profile for secondary accounts:"
-echo "     ${INSTALL_DIR}/gcb-setup init-profile"

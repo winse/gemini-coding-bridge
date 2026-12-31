@@ -51,13 +51,13 @@ jobs:
         with:
           workspaces: host
 
-      - name: Build release binaries (Windows)
+      - name: Build release binary (Windows)
         if: runner.os == 'Windows'
-        run: cargo build --release --bin gcb-host --bin gcb-setup
+        run: cargo build --release --bin gcb-host
 
-      - name: Build release binaries (Unix)
+      - name: Build release binary (Unix)
         if: runner.os != 'Windows'
-        run: cargo build --release --bin gcb-host --bin gcb-setup
+        run: cargo build --release --bin gcb-host
 
       - name: Run unit, contract & integration tests
         run: cargo test
@@ -91,25 +91,23 @@ jobs:
             extension/test-results/
           retention-days: 14
 
-      - name: Upload Windows binaries
+      - name: Upload Windows binary
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v6
         with:
           name: gcb-host-windows-latest
           path: |
             host/target/release/gcb-host.exe
-            host/target/release/gcb-setup.exe
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Unix binaries
+      - name: Upload Unix binary
         if: runner.os != 'Windows'
         uses: actions/upload-artifact@v6
         with:
           name: gcb-host-${{ matrix.os }}
           path: |
             host/target/release/gcb-host
-            host/target/release/gcb-setup
           if-no-files-found: error
           retention-days: 14
 
@@ -187,7 +185,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Download Windows host & setup binaries
+      - name: Download Windows host binary
         uses: actions/download-artifact@v7
         with:
           name: gcb-host-windows-latest

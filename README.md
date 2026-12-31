@@ -36,28 +36,32 @@ Start with the three highest-leverage workflows in [`docs/recipes/`](./docs/reci
 
 ## Quick Start (2 Minutes)
 
-Follow these **3 main steps** to install and connect (the official extension ships with a deterministic fixed ID — no manual 32-char ID copying required):
+Follow these **3 main steps** to install and connect (**Setup handles everything in one place** — it downloads & unpacks the official Chrome extension and auto-binds the built-in fixed extension ID, so you never have to copy or paste a 32-char ID):
 
-### Step 1: Install the Chrome Extension (All Platforms)
+### Step 1: Run Setup (All-in-One Installer, Pick One Method for Your OS)
 
-1. Download and unzip `gemini-coding-bridge-extension-v*-google-chrome.zip` (Gemini Web, Google AI Studio and Flow) from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**.
-2. Open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
-
-### Step 2: Install & Auto-Bind the Local Host (Pick One Method for Your OS)
-
-Use the same version for the Host and extension. The scripts below fetch the latest release, verify its Host archive against `SHA256SUMS.txt` and register the built-in extension IDs. For a manual download, compare its checksum with the file from that release.
+Setup installs the unified single binary (`gcb-host` + `gcb-setup` symlink/link), verifies checksums against `SHA256SUMS.txt`, downloads and unpacks the official Chrome extension, and registers Native Messaging automatically. For manual downloads from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**, verify the file against that release's `SHA256SUMS.txt`.
 
 * **Windows (choose one)**:
-  * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Host-Setup-v*.exe` (no admin required; leave Extension ID blank and continue).
+  * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Setup-v*-windows-x64.exe` (no admin required, zero Extension ID prompts; automatically downloads & unpacks the extension to `%LOCALAPPDATA%\GeminiCodingBridge\extension` and opens Setup with a one-click folder button).
   * **PowerShell one-liner**:
     ```powershell
     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
     ```
-* **macOS (ARM64) / Linux (x64)**:
-  * **Terminal one-liner**:
+* **macOS (ARM64) / Linux (x64) (choose one)**:
+  * **Terminal one-liner (Recommended)**:
     ```bash
     curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
     ```
+  * **Standalone Setup archive**: download and extract `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz` (double-click `GeminiCodingBridge-Setup.command`) or `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz` (run `./setup.sh`). It installs `gcb-host`, symlinks `gcb-setup` & `gcb-host` into `~/.local/bin`, unpacks the extension to `~/.local/share/gemini-coding-bridge/extension`, and binds Chrome automatically.
+
+### Step 2: Load the Unpacked Extension in Chrome (One Click)
+
+1. Open `chrome://extensions/` and enable **Developer mode** (top right).
+2. Click **Load unpacked** and select the folder Setup just prepared:
+   * **Windows**: `%LOCALAPPDATA%\GeminiCodingBridge\extension`
+   * **macOS / Linux**: `~/.local/share/gemini-coding-bridge/extension`
+3. The official extension ships with a deterministic fixed ID that Setup already bound — no ID copying required.
 
 ### Step 3: Start Using & Connect Your Main IDE / CLI
 
@@ -138,10 +142,11 @@ Open Gemini Web or Google AI Studio and toggle the split/fullscreen 3-pane workb
 <details>
 <summary><strong>Build from Source & Local Dev Flavors</strong></summary>
 
-### 1. Build the Rust Native Host
+### 1. Build the Rust Native Host (Single Binary for Both `gcb-host` & `gcb-setup`)
 
 ```bash
-cd host && cargo build --release --bin gcb-host --bin gcb-setup
+cd host && cargo build --release --bin gcb-host
+# Optional: create symlink (Unix) or hardlink (Windows) for `gcb-setup`, or run `gcb-host setup` directly
 ```
 
 ### 2. Build the Chrome MV3 Extension

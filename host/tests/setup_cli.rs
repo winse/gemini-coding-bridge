@@ -1,11 +1,17 @@
 use gcb_host::rpc::HostServer;
 use gcb_host::setup::{
-    host_executable_filename, inspect_setup_snapshot, run_setup_bind, run_setup_doctor,
-    run_setup_register, update_native_host_binary_dir, validate_extension_id, BindOptions,
-    RegisterOptions, HOST_MANIFEST_FILENAME,
+    ensure_setup_binary_link, extension_asset_name, host_executable_filename,
+    inspect_installed_extension, inspect_setup_snapshot, install_chrome_extension,
+    parse_sha256sums_entry, run_setup_bind, run_setup_doctor, run_setup_register,
+    setup_executable_filename, sha256_hex_file, update_native_host_binary_dir,
+    validate_extension_id, validate_zip_archive_safety, BindOptions, ExtensionInstallOptions,
+    RegisterOptions, BUILTIN_GOOGLE_EXTENSION_ID, HOST_MANIFEST_FILENAME,
 };
 use gcb_host::transport::RpcRequest;
 use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -280,8 +286,9 @@ async fn rpc_hello_and_setup_set_host_dir_roundtrip() {
 #[test]
 fn host_and_setup_binaries_report_cargo_package_version() {
     let expected_ver = env!("CARGO_PKG_VERSION");
+    let host_bin = Path::new(env!("CARGO_BIN_EXE_gcb-host"));
 
-    let host_out = Command::new(env!("CARGO_BIN_EXE_gcb-host"))
+    let host_out = Command::new(host_bin)
         .arg("--version")
         .output()
         .expect("run gcb-host --version");
@@ -295,10 +302,33 @@ fn host_and_setup_binaries_report_cargo_package_version() {
         format!("gcb-host {expected_ver}")
     );
 
-    let setup_out = Command::new(env!("CARGO_BIN_EXE_gcb-setup"))
+    // Explicit `gcb-host setup --version` reports gcb-setup identity
+    let sub_setup_out = Command::new(host_bin)
+        .args(["setup", "--version"])
+        .output()
+        .expect("run gcb-host setup --version");
+    assert!(
+        sub_setup_out.status.success(),
+        "gcb-host setup --version stderr: {}",
+        String::from_utf8_lossy(&sub_setup_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sub_setup_out.stdout).trim(),
+        format!("gcb-setup {expected_ver}")
+    );
+
+    // Multi-call dispatch via symlink (Unix) / hardlink-or-copy (Windows) named `gcb-setup`
+    let link_dir = TempDir::new().unwrap();
+    let setup_link = ensure_setup_binary_link(link_dir.path(), host_bin)
+        .expect("ensure_setup_binary_link");
+    assert_eq!(
+        setup_link.file_name().and_then(|n| n.to_str()),
+        Some(setup_executable_filename())
+    );
+    let setup_out = Command::new(&setup_link)
         .arg("--version")
         .output()
-        .expect("run gcb-setup --version");
+        .expect("run linked gcb-setup --version");
     assert!(
         setup_out.status.success(),
         "gcb-setup --version stderr: {}",
@@ -308,4 +338,339 @@ fn host_and_setup_binaries_report_cargo_package_version() {
         String::from_utf8_lossy(&setup_out.stdout).trim(),
         format!("gcb-setup {expected_ver}")
     );
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Builds a valid uncompressed (STORE, method 0) ZIP archive in pure Rust for deterministic tests.
+fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data) in entries {
+        let offset = out.len() as u32;
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+
+        // Local File Header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method STORE
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central Directory Header
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+        cd.extend_from_slice(&0u16.to_le_bytes()); // method STORE
+        cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&name_len.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        cd.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        cd.extend_from_slice(&0u32.to_le_bytes()); // external attr
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+
+    // End of Central Directory (EOCD)
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+#[test]
+fn parse_sha256sums_and_validate_zip_safety_blocks_zip_slip_and_invalid_archives() {
+    let sample_hash = "a".repeat(64);
+    let sums = format!(
+        "# comment\n{sample_hash}  *gemini-coding-bridge-extension-v0.3.65-google-chrome.zip\n"
+    );
+    assert_eq!(
+        parse_sha256sums_entry(
+            &sums,
+            "gemini-coding-bridge-extension-v0.3.65-google-chrome.zip"
+        ),
+        Some(sample_hash)
+    );
+    assert_eq!(parse_sha256sums_entry(&sums, "other.zip"), None);
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Valid extension zip
+    let valid_zip = tmp.path().join("valid.zip");
+    let manifest = br#"{"manifest_version":3,"name":"GCB","version":"0.3.65","key":"MIIBIjAN"}"#;
+    std::fs::write(
+        &valid_zip,
+        build_test_zip(&[("manifest.json", manifest), ("background.js", b"console.log(1);")]),
+    )
+    .unwrap();
+    let summary = validate_zip_archive_safety(&valid_zip).expect("valid zip passes");
+    assert_eq!(summary.entry_count, 2);
+    assert!(summary.has_manifest_json);
+
+    // 2. Zip-Slip path traversal must be rejected
+    let slip_zip = tmp.path().join("slip.zip");
+    std::fs::write(
+        &slip_zip,
+        build_test_zip(&[("manifest.json", manifest), ("../evil.txt", b"boom")]),
+    )
+    .unwrap();
+    let slip_err = validate_zip_archive_safety(&slip_zip).unwrap_err();
+    assert_eq!(slip_err.code.as_str(), "PERMISSION_DENIED");
+
+    // 3. Missing manifest.json must be rejected
+    let no_manifest_zip = tmp.path().join("nomanifest.zip");
+    std::fs::write(&no_manifest_zip, build_test_zip(&[("readme.txt", b"hello")])).unwrap();
+    assert!(validate_zip_archive_safety(&no_manifest_zip).is_err());
+
+    // 4. Garbage non-ZIP file must be rejected
+    let bogus = tmp.path().join("notazip.zip");
+    std::fs::write(&bogus, b"<html>404 Not Found</html>").unwrap();
+    assert!(validate_zip_archive_safety(&bogus).is_err());
+}
+
+#[test]
+fn install_chrome_extension_extracts_local_zip_unwraps_nested_root_and_upgrades_in_place() {
+    let tmp = TempDir::new().unwrap();
+    let install_dir = tmp.path().join("app");
+
+    // Initial install from flat zip (v0.3.64) with explicit SHA-256 verification
+    let zip_v1 = tmp.path().join("ext-v1.zip");
+    let manifest_v1 =
+        br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.64","key":"FIXEDKEY"}"#;
+    std::fs::write(
+        &zip_v1,
+        build_test_zip(&[("manifest.json", manifest_v1), ("sidepanel.html", b"<html>v1</html>")]),
+    )
+    .unwrap();
+    let sha_v1 = sha256_hex_file(&zip_v1).unwrap();
+
+    // Wrong SHA-256 must fail before extraction
+    let mut bad_opts = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    bad_opts.local_zip = Some(zip_v1.clone());
+    bad_opts.expected_sha256 = Some("0".repeat(64));
+    assert!(install_chrome_extension(bad_opts).is_err());
+
+    let mut opts_v1 = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    opts_v1.local_zip = Some(zip_v1);
+    opts_v1.expected_sha256 = Some(sha_v1);
+    let rep1 = install_chrome_extension(opts_v1).expect("v1 install succeeds");
+    assert!(rep1.ok);
+    assert!(rep1.sha256_verified);
+    assert_eq!(rep1.manifest_version.as_deref(), Some("0.3.64"));
+    assert_eq!(rep1.extension_id_hint, BUILTIN_GOOGLE_EXTENSION_ID);
+
+    let status1 = inspect_installed_extension(&install_dir, None);
+    assert!(status1.installed);
+    assert_eq!(status1.version.as_deref(), Some("0.3.64"));
+    assert!(status1.has_fixed_key);
+
+    // Upgrade from nested `chrome-mv3/` zip (v0.3.65)
+    let zip_v2 = tmp.path().join("ext-v2.zip");
+    let manifest_v2 =
+        br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.65","key":"FIXEDKEY"}"#;
+    std::fs::write(
+        &zip_v2,
+        build_test_zip(&[
+            ("chrome-mv3/manifest.json", manifest_v2),
+            ("chrome-mv3/sidepanel.html", b"<html>v2</html>"),
+        ]),
+    )
+    .unwrap();
+
+    let mut opts_v2 = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    opts_v2.local_zip = Some(zip_v2);
+    let rep2 = install_chrome_extension(opts_v2).expect("v2 upgrade succeeds");
+    assert_eq!(rep2.manifest_version.as_deref(), Some("0.3.65"));
+
+    let status2 = inspect_installed_extension(&install_dir, None);
+    assert!(status2.installed);
+    assert_eq!(status2.version.as_deref(), Some("0.3.65"));
+    let html = std::fs::read_to_string(install_dir.join("extension").join("sidepanel.html")).unwrap();
+    assert_eq!(html, "<html>v2</html>");
+}
+
+fn spawn_single_shot_http_fixture(
+    asset_name: String,
+    zip_bytes: Vec<u8>,
+    sums_body: String,
+    max_requests: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test server");
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let handle = std::thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            let req_path = req_text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body): (&str, Vec<u8>) = if req_path == format!("/{asset_name}") {
+                ("200 OK", zip_bytes.clone())
+            } else if req_path == "/SHA256SUMS.txt" {
+                ("200 OK", sums_body.as_bytes().to_vec())
+            } else {
+                ("404 Not Found", b"not found".to_vec())
+            };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    (base_url, handle)
+}
+
+#[test]
+fn install_chrome_extension_downloads_over_http_and_enforces_sha256sums() {
+    let tag = "v0.3.65";
+    let asset = extension_asset_name(tag);
+    let manifest =
+        br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.65","key":"FIXEDKEY"}"#;
+    let zip_bytes = build_test_zip(&[
+        ("manifest.json", manifest),
+        ("content.js", b"console.log('ok');"),
+    ]);
+
+    let tmp = TempDir::new().unwrap();
+    let scratch_zip = tmp.path().join("hash.zip");
+    std::fs::write(&scratch_zip, &zip_bytes).unwrap();
+    let good_sha = sha256_hex_file(&scratch_zip).unwrap();
+    let good_sums = format!("{good_sha}  {asset}\n");
+
+    // 1. Valid SHA256SUMS.txt -> download, verify, and unpack cleanly
+    let (base_url, srv_good) =
+        spawn_single_shot_http_fixture(asset.clone(), zip_bytes.clone(), good_sums, 2);
+    let install_dir = tmp.path().join("good-install");
+    let mut opts = ExtensionInstallOptions::for_install_dir(install_dir.clone());
+    opts.version = Some(tag.to_string());
+    opts.base_url = Some(base_url);
+    let report = install_chrome_extension(opts).expect("HTTP download + SHA256 verify succeeds");
+    let _ = srv_good.join();
+    assert!(report.ok);
+    assert!(report.sha256_verified);
+    assert_eq!(report.sha256, good_sha);
+    assert_eq!(report.manifest_version.as_deref(), Some("0.3.65"));
+    assert!(install_dir.join("extension").join("manifest.json").is_file());
+
+    // 2. Tampered SHA256SUMS.txt -> rejected before extraction
+    let bad_sums = format!("{}  {asset}\n", "f".repeat(64));
+    let (bad_url, srv_bad) = spawn_single_shot_http_fixture(asset, zip_bytes, bad_sums, 2);
+    let bad_dir = tmp.path().join("bad-install");
+    let mut bad_opts = ExtensionInstallOptions::for_install_dir(bad_dir.clone());
+    bad_opts.version = Some(tag.to_string());
+    bad_opts.base_url = Some(bad_url);
+    let err = install_chrome_extension(bad_opts).unwrap_err();
+    let _ = srv_bad.join();
+    assert_eq!(err.code.as_str(), "PERMISSION_DENIED");
+    assert!(!bad_dir.join("extension").join("manifest.json").exists());
+}
+
+#[test]
+fn unified_setup_install_cli_via_gcb_setup_link_deploys_extracts_and_autobinds() {
+    let tmp = TempDir::new().unwrap();
+    let launch_dir = tmp.path().join("launch");
+    let install_dir = tmp.path().join("installed");
+    let host_bin = Path::new(env!("CARGO_BIN_EXE_gcb-host"));
+    let setup_link = ensure_setup_binary_link(&launch_dir, host_bin).unwrap();
+
+    let ext_zip = tmp.path().join("offline-ext.zip");
+    let manifest =
+        br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.65","key":"FIXEDKEY"}"#;
+    std::fs::write(&ext_zip, build_test_zip(&[("manifest.json", manifest)])).unwrap();
+
+    let out = Command::new(&setup_link)
+        .env("GCB_SKIP_WIN_REG_CHECK", "1")
+        .args([
+            "install",
+            "--install-dir",
+            &install_dir.to_string_lossy(),
+            "--extension-zip",
+            &ext_zip.to_string_lossy(),
+            "--no-bin-links",
+            "--json",
+        ])
+        .output()
+        .expect("run gcb-setup install");
+
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["doctor"]["healthy"], true);
+    assert!(install_dir.join(host_executable_filename()).is_file());
+    assert!(install_dir.join(setup_executable_filename()).exists());
+    assert!(install_dir.join("extension").join("manifest.json").is_file());
+    assert!(install_dir.join(HOST_MANIFEST_FILENAME).is_file());
+
+    // Verify zero-ID auto-bind wrote the built-in official Google extension ID
+    let manifest_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(install_dir.join(HOST_MANIFEST_FILENAME)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest_json["allowed_origins"][0],
+        format!("chrome-extension://{BUILTIN_GOOGLE_EXTENSION_ID}/")
+    );
+
+    // Snapshot sees both healthy Native Host and unpacked extension
+    std::env::set_var("GCB_SKIP_WIN_REG_CHECK", "1");
+    let snap = inspect_setup_snapshot(&install_dir, &install_dir);
+    assert!(snap.doctor.healthy);
+    assert!(snap.extension.installed);
+    assert_eq!(snap.extension.version.as_deref(), Some("0.3.65"));
 }

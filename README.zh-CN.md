@@ -39,28 +39,32 @@
 
 ## 快速上手
 
-按以下 **3 步主线** 完成安装与绑定（官方扩展已内置固定 ID，无需手动复制 32 位扩展 ID）：
+按以下 **3 步主线** 完成安装与绑定（**Setup 一站式全部搞定**：自动下载并解压官方 Chrome 扩展 + 自动注册内置固定 ID，全程无需手动复制或填写扩展 ID）：
 
-### 第 1 步：安装 Chrome 扩展（全平台通用）
+### 第 1 步：运行 Setup 一站式安装（按系统任选一种方式）
 
-1. 前往 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载并解压 `gemini-coding-bridge-extension-v*-google-chrome.zip`（支持 Gemini 网页版、Google AI Studio 和 Flow）。
-2. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选择解压目录。
-
-### 第 2 步：安装并自动绑定本地助手（按系统任选一种方式）
-
-扩展和本地助手应使用同一版本。以下脚本默认下载最新发布版，依据 `SHA256SUMS.txt` 校验助手压缩包并注册内置扩展 ID。手动下载时，请对照对应版本的校验文件核对摘要。
+Setup 会部署单文件本地助手（`gcb-host` + `gcb-setup` 链接）、依据 `SHA256SUMS.txt` 校验并下载解压官方扩展，并自动完成 Chrome Native Messaging 绑定。手动从 **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)** 下载安装包时，请对照对应版本的 `SHA256SUMS.txt` 核对摘要。
 
 - **Windows（二选一）**：
-  - **图形向导（推荐）**：下载并运行 `GeminiCodingBridge-Host-Setup-v*.exe`（免管理员权限，扩展 ID 留空直接下一步即可）。
+  - **图形安装器（推荐）**：下载并运行 `GeminiCodingBridge-Setup-v*-windows-x64.exe`（免管理员权限，无扩展 ID 填写步骤；装完自动拉起 Setup 下载解压扩展至 `%LOCALAPPDATA%\GeminiCodingBridge\extension`，并提供一键打开目录与复制路径按钮）。
   - **PowerShell 一行安装**：
     ```powershell
     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
     ```
-- **macOS (ARM64) / Linux (x64)**：
-  - **终端一行安装**：
+- **macOS (ARM64) / Linux (x64)（二选一）**：
+  - **终端一行安装（推荐）**：
     ```bash
     curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
     ```
+  - **独立 Setup 安装包**：下载并解压 `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz`（双击 `GeminiCodingBridge-Setup.command`）或 `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz`（运行 `./setup.sh`），自动在 `~/.local/bin` 创建 `gcb-setup` / `gcb-host` 软链接、解压扩展至 `~/.local/share/gemini-coding-bridge/extension` 并完成绑定。
+
+### 第 2 步：在 Chrome 加载已解压的扩展目录（只需点一步）
+
+1. 打开 Chrome 访问 `chrome://extensions/`，开启右上角 **开发者模式**。
+2. 点击 **加载已解压的扩展程序**，选择第 1 步 Setup 已解压好的扩展目录：
+   - **Windows**：`%LOCALAPPDATA%\GeminiCodingBridge\extension`
+   - **macOS / Linux**：`~/.local/share/gemini-coding-bridge/extension`
+3. 官方扩展已内置固定 ID 且本地助手已完成绑定，加载即连，无需填写任何 ID。
 
 ### 第 3 步：开始使用与接入本地 IDE
 
@@ -128,10 +132,11 @@
 
 ## 从源码构建
 
-### 1. 编译本地助手（Rust）
+### 1. 编译本地助手（Rust 单文件整合 `gcb-host` 与 `gcb-setup`）
 
 ```bash
-cd host && cargo build --release --bin gcb-host --bin gcb-setup
+cd host && cargo build --release --bin gcb-host
+# gcb-setup 与 gcb-host 共用同一个二进制（安装时自动创建软链接/硬链接，也可直接运行 `gcb-host setup`）
 ```
 
 ### 2. 构建浏览器扩展

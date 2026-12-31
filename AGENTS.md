@@ -9,14 +9,14 @@
   2. Commit code changes.
   3. Run `node scripts/bump-version.mjs patch` (and `--check`).
   4. Commit the version bump (`chore(release): prepare vX.Y.Z — ...`).
-  5. Run the unified build (`node scripts/build-all.mjs`), which ALWAYS builds BOTH the extension (`extension/.output/chrome-mv3`) AND the Rust host release binaries (`host/target/release/gcb-host` & `gcb-setup`), safely replaces locked Windows host binaries and syncs the local installed host copy, and verifies every built artifact matches `vX.Y.Z`. Never skip rebuilding `host/` after a version bump, because `bump-version.mjs` always updates `host/Cargo.toml`.
+  5. Run the unified build (`node scripts/build-all.mjs`), which ALWAYS builds BOTH the extension (`extension/.output/chrome-mv3`) AND the unified single Rust host/setup binary (`host/target/release/gcb-host` + `gcb-setup` symlink/hardlink), safely replaces locked Windows host binaries and syncs the local installed host copy, and verifies every built artifact matches `vX.Y.Z`. Never skip rebuilding `host/` after a version bump, because `bump-version.mjs` always updates `host/Cargo.toml`.
 - Do not push to remote unless explicitly requested by the user.
 
 ## Release & Extension Flavors
 
 - GitHub Releases (`.github/workflows/release.yml`) ship only the official `google` Chrome MV3 zip (`gemini-coding-bridge-extension-v*-google-chrome.zip`, with built-in fixed `manifest.key`). Do not add keyless Chrome Web Store (`-cws-` / `zip:store`) packages to releases unless an automated store upload flow is configured.
 - `chatgpt` and `all` flavors remain in `extension/scripts/build-flavor.mjs` and `.github/workflows/ci.yml` (`npm run zip:flavors`) strictly for local development and build-isolation checks.
-- Keep installation guides synchronized across `.github/workflows/release.yml`, `README.md`, and `README.zh-CN.md` using a clear 3-step main flow (1. Chrome extension -> 2. OS-specific host install -> 3. start using & IDE `gcb-dock` connection) plus a separate optional section; avoid leaving one-off migration notices in the release notes template.
+- Keep installation guides synchronized across `.github/workflows/release.yml`, `README.md`, and `README.zh-CN.md` using a clear 3-step Setup-first main flow (1. Run Setup all-in-one installer -> 2. Load unpacked extension directory in Chrome -> 3. start using & IDE `gcb-dock` connection) plus a separate optional section; avoid leaving one-off migration notices in the release notes template.
 
 ## Google Flow Adapter & Trusted Input
 

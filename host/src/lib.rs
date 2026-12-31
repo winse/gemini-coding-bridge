@@ -15,6 +15,9 @@ pub mod policy;
 pub mod rpc;
 pub mod selector_overrides;
 pub mod setup;
+pub mod setup_extension;
+#[cfg(windows)]
+pub mod setup_gui;
 pub mod snapshots;
 pub mod transport;
 mod verification;

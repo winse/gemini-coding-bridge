@@ -177,14 +177,75 @@ fn try_handle_setup_cli(args: &[String]) -> Option<i32> {
     }
 }
 
+fn detect_invoked_as_setup(arg0: Option<&str>) -> bool {
+    let Some(raw) = arg0 else {
+        return false;
+    };
+    let stem = std::path::Path::new(raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    stem == "gcb-setup" || stem == "setup" || stem.ends_with("-setup")
+}
+
+fn print_cli_help(as_setup: bool) {
+    let bin = if as_setup { "gcb-setup" } else { "gcb-host" };
+    println!(
+        "Gemini Coding Bridge ({bin} v{})\n\n\
+        Unified single-binary Host & Setup tool:\n\
+          {bin} install [--version <vX.Y.Z|latest>] [--zip <local.zip>] [--agent <auto|all|...>] [--open-dir] [--json]\n\
+              All-in-one setup: deploys gcb-host, creates gcb-setup symlink/link, downloads & verifies\n\
+              the official Chrome extension into <install-dir>/extension, and auto-binds Native Messaging.\n\
+          {bin} download-extension [--version <vX.Y.Z|latest>] [--zip <local.zip>] [--extension-dir <dir>] [--open-dir] [--json]\n\
+              Download (with SHA-256 verification) or extract a local Chrome extension zip.\n\
+          {bin} register [--extension-id <32-char-id>] [--workspace <dir>]\n\
+          {bin} unregister [--purge]\n\
+          {bin} doctor [--fix] [--connect-agents]\n\
+          {bin} install-agent [antigravity|cursor|codex|claude|auto|all] [--chrome-user-data-dir <dir>] [--chrome-profile <name>] [--dry-run]\n\
+          {bin} init-profile [--profile-dir <dir>] [--bind-agent <auto|all|...>] [--desktop-shortcut]\n\
+          {bin} init-flow-studio [--drive-dir <path>] [--downloads-dir <path>] [--check] [--dry-run]\n\
+          {bin} authorize-dir <path> [--allow-subdirectories|--no-subdirectories]\n\
+          {bin} resolve-workspace --dir <path>\n\
+          {bin} doctor-agent [--fix] [--connect-agents]\n\
+          gcb-host mcp-stdio [--workspace <dir>] [--default-target gemini-web|aistudio]\n\
+          gcb-host setup [--auto-setup]    Launch setup mode (Windows GUI / Unix all-in-one install)\n",
+        gcb_host::rpc::HOST_VERSION
+    );
+}
+
 fn main() {
-    let cli_args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let invoked_via_setup_name = detect_invoked_as_setup(raw_args.first().map(String::as_str));
+    let explicit_setup_sub =
+        !invoked_via_setup_name && raw_args.get(1).map(String::as_str) == Some("setup");
+    let as_setup = invoked_via_setup_name || explicit_setup_sub;
+
+    let cli_args: Vec<String> = if explicit_setup_sub {
+        let mut shifted = Vec::with_capacity(raw_args.len().saturating_sub(1));
+        if let Some(first) = raw_args.first() {
+            shifted.push(first.clone());
+        }
+        shifted.extend(raw_args.iter().skip(2).cloned());
+        shifted
+    } else {
+        raw_args
+    };
 
     if matches!(
         cli_args.get(1).map(String::as_str),
         Some("--version" | "-V" | "version")
     ) {
-        println!("gcb-host {}", gcb_host::rpc::HOST_VERSION);
+        let label = if as_setup { "gcb-setup" } else { "gcb-host" };
+        println!("{label} {}", gcb_host::rpc::HOST_VERSION);
+        return;
+    }
+
+    if matches!(
+        cli_args.get(1).map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        print_cli_help(as_setup);
         return;
     }
 
@@ -200,6 +261,50 @@ fn main() {
 
     if let Some(exit_code) = try_handle_setup_cli(&cli_args) {
         std::process::exit(exit_code);
+    }
+
+    if as_setup {
+        #[cfg(windows)]
+        {
+            let only_gui_flags = cli_args
+                .iter()
+                .skip(1)
+                .all(|a| matches!(a.as_str(), "--gui" | "--auto-setup"));
+            if cli_args.len() == 1 || only_gui_flags {
+                let auto_setup = cli_args.iter().any(|a| a == "--auto-setup");
+                gcb_host::setup_gui::run(auto_setup);
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // Running `gcb-setup` directly (or with install flags like `--open-dir` / `--agent auto`)
+            // executes the complete all-in-one install flow automatically.
+            let no_subcommand = cli_args.len() == 1
+                || cli_args
+                    .get(1)
+                    .map(|a| a.starts_with('-'))
+                    .unwrap_or(false);
+            if no_subcommand {
+                let mut install_args = Vec::with_capacity(cli_args.len() + 1);
+                install_args.push(
+                    cli_args
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "gcb-setup".to_string()),
+                );
+                install_args.push("install".to_string());
+                install_args.extend(cli_args.iter().skip(1).cloned());
+                if let Some(exit_code) = try_handle_setup_cli(&install_args) {
+                    std::process::exit(exit_code);
+                }
+            }
+        }
+        eprintln!(
+            "Unknown gcb-setup command: '{}'. Run `gcb-setup --help` for usage.",
+            cli_args.get(1).map(String::as_str).unwrap_or("")
+        );
+        std::process::exit(1);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -1,4 +1,11 @@
 use crate::error::{HostError, HostResult};
+pub use crate::setup_extension::{
+    extension_asset_name, inspect_installed_extension, install_chrome_extension,
+    normalize_release_tag, open_directory_in_file_manager, parse_sha256sums_entry,
+    resolve_extension_dir, sha256_hex_file, validate_zip_archive_safety, ExtensionInstallOptions,
+    ExtensionInstallReport, InstalledExtensionStatus, ZipSafetySummary, DEFAULT_GITHUB_REPO,
+    EXTENSION_DIR_NAME,
+};
 use crate::workspace::{WorkspacePublicSummary, WorkspaceRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -125,6 +132,7 @@ pub struct SetupSnapshot {
     pub manifest_path: String,
     pub extension_id: Option<String>,
     pub host_exe_path: Option<String>,
+    pub extension: InstalledExtensionStatus,
     pub doctor: DoctorReport,
     pub workspaces: Vec<WorkspacePublicSummary>,
     pub workspace_details: Vec<LocalWorkspaceDetail>,
@@ -227,6 +235,14 @@ pub fn host_executable_filename() -> &'static str {
         "gcb-host.exe"
     } else {
         "gcb-host"
+    }
+}
+
+pub fn setup_executable_filename() -> &'static str {
+    if cfg!(windows) {
+        "gcb-setup.exe"
+    } else {
+        "gcb-setup"
     }
 }
 
@@ -438,7 +454,167 @@ pub fn deploy_host_executable(source_exe: &Path, install_dir: &Path) -> HostResu
             )));
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&target_exe, fs::Permissions::from_mode(0o755));
+    }
     Ok((normalize_manifest_exe_path(&target_exe), true))
+}
+
+/// Ensures `install_dir/gcb-setup(.exe)` points to the single unified `gcb-host(.exe)` binary:
+/// - Unix (Linux/macOS): creates a symlink (`gcb-setup -> gcb-host` or absolute path).
+/// - Windows: creates an NTFS hardlink (`gcb-setup.exe -> gcb-host.exe`), falling back to copy on non-NTFS volumes.
+pub fn ensure_setup_binary_link(install_dir: &Path, host_exe: &Path) -> HostResult<PathBuf> {
+    if !host_exe.is_file() {
+        return Err(HostError::invalid_args(format!(
+            "无法创建 gcb-setup 链接：目标二进制不存在 '{}'",
+            host_exe.display()
+        )));
+    }
+    fs::create_dir_all(install_dir).map_err(|e| {
+        HostError::permission_denied(format!("无法创建安装目录 '{}': {e}", install_dir.display()))
+    })?;
+
+    let link_path = install_dir.join(setup_executable_filename());
+    let link_is_symlink = fs::symlink_metadata(&link_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if same_path(&link_path, host_exe) {
+        return Ok(if link_is_symlink {
+            link_path
+        } else {
+            normalize_manifest_exe_path(&link_path)
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        let link_target: PathBuf = match host_exe.parent() {
+            Some(parent) if same_path(parent, install_dir) => {
+                PathBuf::from(host_executable_filename())
+            }
+            _ => normalize_manifest_exe_path(host_exe),
+        };
+        let tmp_link = install_dir.join(format!(".gcb-setup.link.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(&link_target, &tmp_link).map_err(|e| {
+            HostError::permission_denied(format!(
+                "创建软链接 '{}' -> '{}' 失败: {e}",
+                link_path.display(),
+                link_target.display()
+            ))
+        })?;
+        if let Err(err) = fs::rename(&tmp_link, &link_path) {
+            let _ = fs::remove_file(&tmp_link);
+            return Err(HostError::permission_denied(format!(
+                "替换软链接 '{}' 失败: {err}",
+                link_path.display()
+            )));
+        }
+        Ok(link_path)
+    }
+
+    #[cfg(windows)]
+    {
+        if link_path.is_file() {
+            if let (Some(src_h), Some(dst_h)) = (sha256_file(host_exe), sha256_file(&link_path)) {
+                if src_h == dst_h {
+                    return Ok(normalize_manifest_exe_path(&link_path));
+                }
+            }
+        }
+        let tmp_link = install_dir.join(format!("gcb-setup.tmp-{}.exe", std::process::id()));
+        let _ = fs::remove_file(&tmp_link);
+        if fs::hard_link(host_exe, &tmp_link).is_err() {
+            fs::copy(host_exe, &tmp_link).map_err(|e| {
+                HostError::permission_denied(format!(
+                    "无法创建 gcb-setup.exe 副本 '{}': {e}",
+                    link_path.display()
+                ))
+            })?;
+        }
+        if link_path.exists() {
+            let parked = install_dir.join(format!("gcb-setup.old-{}.exe", std::process::id()));
+            let _ = fs::remove_file(&parked);
+            if fs::remove_file(&link_path).is_err() {
+                let _ = fs::rename(&link_path, &parked);
+            }
+        }
+        if let Err(err) = fs::rename(&tmp_link, &link_path) {
+            let _ = fs::remove_file(&tmp_link);
+            return Err(HostError::permission_denied(format!(
+                "无法落盘 gcb-setup.exe '{}': {err}",
+                link_path.display()
+            )));
+        }
+        Ok(normalize_manifest_exe_path(&link_path))
+    }
+}
+
+/// On Unix (macOS / Linux), creates `gcb-host` and `gcb-setup` symlinks inside `bin_dir` (e.g. `~/.local/bin`)
+/// pointing to the unified `host_exe` binary in `install_dir`. On Windows returns an empty list.
+pub fn install_unix_path_symlinks(host_exe: &Path, bin_dir: &Path) -> HostResult<Vec<String>> {
+    #[cfg(not(unix))]
+    {
+        let _ = (host_exe, bin_dir);
+        Ok(Vec::new())
+    }
+    #[cfg(unix)]
+    {
+        if !host_exe.is_file() {
+            return Err(HostError::invalid_args(format!(
+                "无法在 '{}' 创建软链接：找不到 '{}'",
+                bin_dir.display(),
+                host_exe.display()
+            )));
+        }
+        fs::create_dir_all(bin_dir).map_err(|e| {
+            HostError::permission_denied(format!(
+                "无法创建命令目录 '{}': {e}",
+                bin_dir.display()
+            ))
+        })?;
+        let canonical_host = normalize_manifest_exe_path(host_exe);
+        let mut created = Vec::new();
+        for name in [host_executable_filename(), setup_executable_filename()] {
+            let link_path = bin_dir.join(name);
+            // Never overwrite the actual host binary with a self-referencing symlink when bin_dir == install_dir.
+            if !fs::symlink_metadata(&link_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+                && link_path.is_file()
+                && same_path(&link_path, &canonical_host)
+            {
+                created.push(link_path.to_string_lossy().into_owned());
+                continue;
+            }
+            let target = match canonical_host.parent() {
+                Some(parent) if same_path(parent, bin_dir) => {
+                    PathBuf::from(host_executable_filename())
+                }
+                _ => canonical_host.clone(),
+            };
+            let tmp_link = bin_dir.join(format!(".{name}.link.{}", std::process::id()));
+            let _ = fs::remove_file(&tmp_link);
+            std::os::unix::fs::symlink(&target, &tmp_link).map_err(|e| {
+                HostError::permission_denied(format!(
+                    "创建 PATH 软链接 '{}' -> '{}' 失败: {e}",
+                    link_path.display(),
+                    target.display()
+                ))
+            })?;
+            if let Err(err) = fs::rename(&tmp_link, &link_path) {
+                let _ = fs::remove_file(&tmp_link);
+                return Err(HostError::permission_denied(format!(
+                    "替换 PATH 软链接 '{}' 失败: {err}",
+                    link_path.display()
+                )));
+            }
+            created.push(link_path.to_string_lossy().into_owned());
+        }
+        Ok(created)
+    }
 }
 
 /// Resolves the best candidate `gcb-host(.exe)` next to the current binary or default install directory.
@@ -467,10 +643,25 @@ pub fn discover_host_executable(install_dir: &Path) -> Option<PathBuf> {
         candidates.push(cwd.join("host").join("target").join("debug").join(exe_name));
     }
 
-    candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .map(|p| normalize_manifest_exe_path(&p))
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(normalize_manifest_exe_path(&found));
+    }
+
+    // Because `gcb-host` and `gcb-setup` are compiled as a single multi-call binary, the running
+    // executable itself is a valid Host binary when invoked directly as `gcb-setup` or `gcb-host`.
+    if let Ok(cur) = std::env::current_exe() {
+        if cur.is_file() {
+            let stem = cur
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stem == "gcb-host" || stem == "gcb-setup" || stem == "setup" {
+                return Some(normalize_manifest_exe_path(&cur));
+            }
+        }
+    }
+    None
 }
 
 /// Reads existing installation status, bound extension ID, doctor report, and authorized workspaces.
@@ -516,17 +707,241 @@ pub fn inspect_setup_snapshot(install_dir: &Path, data_dir: &Path) -> SetupSnaps
         Err(_) => (Vec::new(), Vec::new()),
     };
     let dock_status = inspect_dock_agent_status(None);
+    let extension = inspect_installed_extension(install_dir, None);
 
     SetupSnapshot {
         install_dir: install_dir.to_string_lossy().to_string(),
         manifest_path: manifest_path.to_string_lossy().to_string(),
         extension_id,
         host_exe_path,
+        extension,
         doctor,
         workspaces,
         workspace_details,
         dock_status,
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnifiedInstallOptions {
+    pub install_dir: PathBuf,
+    pub data_dir: PathBuf,
+    /// On Unix, directory to place `gcb-host` and `gcb-setup` symlinks (e.g. `~/.local/bin`).
+    pub bin_dir: Option<PathBuf>,
+    pub home_override: Option<PathBuf>,
+    pub source_host_exe: Option<PathBuf>,
+    pub copy_host_to_install_dir: bool,
+    pub extension_id: String,
+    pub initial_workspace: Option<PathBuf>,
+    pub allow_send_to_gemini: bool,
+    pub skip_extension: bool,
+    pub skip_register: bool,
+    pub extension_opts: ExtensionInstallOptions,
+    pub agent_target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedInstallReport {
+    pub ok: bool,
+    pub install_dir: String,
+    pub host_exe_path: String,
+    pub setup_link_path: String,
+    pub path_symlinks: Vec<String>,
+    pub host_copied: bool,
+    pub extension_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionInstallReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<SetupReport>,
+    pub doctor: DoctorReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<InstallAgentReport>,
+    pub browser_steps: Vec<String>,
+}
+
+/// All-in-one Setup flow:
+/// 1. Deploys the single unified `gcb-host` binary and creates the `gcb-setup` symlink/hardlink (plus `~/.local/bin` symlinks on Unix).
+/// 2. Downloads, SHA-256 verifies, and extracts the official Chrome extension into `<install_dir>/extension` (or extracts offline `--zip`).
+/// 3. Auto-binds Chrome Native Messaging Host with built-in fixed IDs (no manual 32-char ID copying required).
+/// 4. Optionally connects external IDEs (`--agent auto|all|...`) and runs `doctor`.
+pub fn run_unified_setup_install(mut opts: UnifiedInstallOptions) -> HostResult<UnifiedInstallReport> {
+    let _ = resolve_allowed_extension_ids(&opts.extension_id)?;
+
+    let source_raw = opts
+        .source_host_exe
+        .clone()
+        .or_else(|| discover_host_executable(&opts.install_dir))
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or_else(|| HostError::invalid_args("无法定位本地 gcb-host 可执行文件"))?;
+    let source_host_exe = if source_raw.is_dir() {
+        source_raw.join(host_executable_filename())
+    } else {
+        source_raw
+    };
+
+    let (resolved_host_exe, host_copied) = if opts.copy_host_to_install_dir {
+        deploy_host_executable(&source_host_exe, &opts.install_dir)?
+    } else {
+        if !source_host_exe.is_file() {
+            return Err(HostError::invalid_args(format!(
+                "找不到本地 Host 可执行文件：'{}'",
+                source_host_exe.display()
+            )));
+        }
+        (normalize_manifest_exe_path(&source_host_exe), false)
+    };
+
+    let setup_link = ensure_setup_binary_link(&opts.install_dir, &resolved_host_exe)?;
+    let path_symlinks = if let Some(ref bin_dir) = opts.bin_dir {
+        install_unix_path_symlinks(&resolved_host_exe, bin_dir)?
+    } else {
+        Vec::new()
+    };
+
+    opts.extension_opts.install_dir = opts.install_dir.clone();
+    let target_ext_dir = resolve_extension_dir(
+        &opts.install_dir,
+        opts.extension_opts.extension_dir.as_deref(),
+    );
+
+    let extension_report = if opts.skip_extension {
+        None
+    } else {
+        Some(install_chrome_extension(opts.extension_opts)?)
+    };
+
+    let setup_report = if opts.skip_register {
+        None
+    } else {
+        Some(run_setup_register(RegisterOptions {
+            extension_id: opts.extension_id,
+            install_dir: opts.install_dir.clone(),
+            data_dir: opts.data_dir.clone(),
+            host_exe_path: Some(resolved_host_exe.clone()),
+            initial_workspace: opts.initial_workspace,
+            allow_send_to_gemini: opts.allow_send_to_gemini,
+        })?)
+    };
+
+    let agents_report = if let Some(ref target) = opts.agent_target {
+        if !target.trim().is_empty() {
+            Some(run_install_agent(
+                target,
+                &opts.install_dir,
+                Some(&resolved_host_exe),
+                opts.home_override.as_deref(),
+                false,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let doctor = run_setup_doctor(&opts.install_dir, &opts.data_dir);
+    let final_ext_dir = extension_report
+        .as_ref()
+        .map(|r| r.extension_dir.clone())
+        .unwrap_or_else(|| {
+            normalize_manifest_exe_path(&target_ext_dir)
+                .to_string_lossy()
+                .into_owned()
+        });
+    let browser_steps = extension_report
+        .as_ref()
+        .map(|r| r.browser_steps.clone())
+        .unwrap_or_else(|| {
+            vec![
+                "1. 打开 Chrome 访问：chrome://extensions/".to_string(),
+                "2. 开启右上角「开发者模式」".to_string(),
+                format!("3. 点击「加载已解压的扩展程序」，选择目录：{final_ext_dir}"),
+                "4. 官方扩展已内置固定 ID 且本地 Host 已自动绑定，无需复制或填写任何扩展 ID！"
+                    .to_string(),
+            ]
+        });
+
+    Ok(UnifiedInstallReport {
+        ok: opts.skip_register || doctor.healthy,
+        install_dir: normalize_manifest_exe_path(&opts.install_dir)
+            .to_string_lossy()
+            .into_owned(),
+        host_exe_path: resolved_host_exe.to_string_lossy().into_owned(),
+        setup_link_path: setup_link.to_string_lossy().into_owned(),
+        path_symlinks,
+        host_copied,
+        extension_dir: final_ext_dir,
+        extension: extension_report,
+        setup: setup_report,
+        doctor,
+        agents: agents_report,
+        browser_steps,
+    })
+}
+
+pub fn format_unified_install_human_summary(report: &UnifiedInstallReport) -> String {
+    let mut lines = Vec::new();
+    lines.push("====================================================================".to_string());
+    lines.push(format!(
+        "[OK] Gemini Coding Bridge 安装与绑定完成！(Host v{})",
+        crate::rpc::HOST_VERSION
+    ));
+    lines.push("====================================================================".to_string());
+    lines.push(format!("  本地助手 (Host)  : {}", report.host_exe_path));
+    lines.push(format!("  配置入口 (Setup) : {}", report.setup_link_path));
+    if !report.path_symlinks.is_empty() {
+        lines.push(format!(
+            "  PATH 软链接      : {}",
+            report.path_symlinks.join(", ")
+        ));
+    }
+    if let Some(ref ext) = report.extension {
+        let ver_display = ext
+            .manifest_version
+            .as_deref()
+            .or(ext.version.as_deref())
+            .unwrap_or("unknown");
+        lines.push(format!(
+            "  Chrome 扩展目录  : {} (v{}, SHA-256 {})",
+            ext.extension_dir,
+            ver_display,
+            if ext.sha256_verified {
+                "已校验"
+            } else {
+                "本地包"
+            }
+        ));
+        if let Some(ref note) = ext.note {
+            lines.push(format!("  提示             : {note}"));
+        }
+    }
+    if let Some(ref reg) = report.setup {
+        lines.push(format!(
+            "  Native Host 绑定 : 已自动绑定内置固定扩展 ID（{} 个允许来源，免填 ID）",
+            reg.allowed_extension_ids.len()
+        ));
+    }
+    if !report.doctor.healthy && !report.doctor.issues.is_empty() {
+        lines.push(format!(
+            "  [!] 诊断提醒     : {}",
+            report.doctor.issues.join("; ")
+        ));
+    }
+    lines.push(String::new());
+    lines.push("最后一步（仅需在浏览器操作一次）：".to_string());
+    for step in &report.browser_steps {
+        lines.push(format!("  {step}"));
+    }
+    lines.push(String::new());
+    if report.agents.is_none() {
+        lines.push("可选：接入 Cursor / Claude Code / Codex / Antigravity（gcb-dock）：".to_string());
+        lines.push("  gcb-setup install-agent auto".to_string());
+    } else if let Some(ref agents) = report.agents {
+        let names: Vec<&str> = agents.agents.iter().map(|a| a.agent.as_str()).collect();
+        lines.push(format!("已自动接入 IDE / CLI (gcb-dock): {}", names.join(", ")));
+    }
+    lines.join("\n")
 }
 
 /// One-click desktop binding flow: optionally deploy `gcb-host`, register manifest + HKCU/Unix browser dirs,
@@ -2371,13 +2786,17 @@ pub fn setup_flow_studio_link(
     Ok(report)
 }
 
-/// Shared CLI dispatcher for setup subcommands (`install-agent`, `resolve-workspace`,
-/// `authorize-dir`, `doctor-agent`, `init-profile`), callable from both `gcb-setup` and `gcb-host`.
+/// Shared CLI dispatcher for setup subcommands (`install`, `download-extension`, `install-agent`,
+/// `resolve-workspace`, `authorize-dir`, `doctor-agent`, `init-profile`, `init-flow-studio`),
+/// callable from both `gcb-setup` and `gcb-host`.
 pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let sub = args.get(1)?.as_str();
     if !matches!(
         sub,
-        "install-agent"
+        "install"
+            | "download-extension"
+            | "install-extension"
+            | "install-agent"
             | "resolve-workspace"
             | "authorize-dir"
             | "doctor-agent"
@@ -2389,7 +2808,11 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
 
     let default_dir = crate::resolve_default_data_dir();
     let mut install_dir = default_dir.clone();
+    let mut install_dir_explicit = false;
     let mut data_dir = default_dir;
+    let mut data_dir_explicit = false;
+    let mut bin_dir: Option<PathBuf> = None;
+    let mut no_bin_links = false;
     let mut host_exe: Option<PathBuf> = None;
     let mut home_dir: Option<PathBuf> = None;
     let mut dry_run = false;
@@ -2406,6 +2829,20 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let mut bind_agent_target: Option<String> = None;
     let mut desktop_shortcut = false;
     let mut chrome_opts = AgentChromeEnvOptions::default();
+    let mut version_arg: Option<String> = None;
+    let mut strict_version = false;
+    let mut repo_arg: Option<String> = None;
+    let mut base_url_arg: Option<String> = None;
+    let mut local_zip: Option<PathBuf> = None;
+    let mut expected_sha256: Option<String> = None;
+    let mut extension_dir_override: Option<PathBuf> = None;
+    let mut workspace_arg: Option<PathBuf> = None;
+    let mut skip_extension = false;
+    let mut skip_register = false;
+    let mut skip_verify = false;
+    let mut no_copy_host = false;
+    let mut open_dir = false;
+    let mut json_output = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 2;
@@ -2413,11 +2850,21 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
         match args[i].as_str() {
             "--install-dir" if i + 1 < args.len() => {
                 install_dir = PathBuf::from(&args[i + 1]);
+                install_dir_explicit = true;
                 i += 2;
             }
             "--data-dir" if i + 1 < args.len() => {
                 data_dir = PathBuf::from(&args[i + 1]);
+                data_dir_explicit = true;
                 i += 2;
+            }
+            "--bin-dir" if i + 1 < args.len() => {
+                bin_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--no-bin-links" => {
+                no_bin_links = true;
+                i += 1;
             }
             "--host-exe" if i + 1 < args.len() => {
                 host_exe = Some(PathBuf::from(&args[i + 1]));
@@ -2430,6 +2877,62 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
             "--extension-id" if i + 1 < args.len() => {
                 extension_id = args[i + 1].clone();
                 i += 2;
+            }
+            "--extension-dir" if i + 1 < args.len() => {
+                extension_dir_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--extension-zip" | "--zip" if i + 1 < args.len() => {
+                local_zip = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--sha256" if i + 1 < args.len() => {
+                expected_sha256 = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--version" if i + 1 < args.len() => {
+                version_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--strict-version" => {
+                strict_version = true;
+                i += 1;
+            }
+            "--repo" if i + 1 < args.len() => {
+                repo_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--base-url" if i + 1 < args.len() => {
+                base_url_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--workspace" if i + 1 < args.len() => {
+                workspace_arg = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--skip-extension" => {
+                skip_extension = true;
+                i += 1;
+            }
+            "--skip-register" => {
+                skip_register = true;
+                i += 1;
+            }
+            "--skip-verify" | "--no-verify" => {
+                skip_verify = true;
+                i += 1;
+            }
+            "--no-copy-host" => {
+                no_copy_host = true;
+                i += 1;
+            }
+            "--open-dir" => {
+                open_dir = true;
+                i += 1;
+            }
+            "--json" => {
+                json_output = true;
+                i += 1;
             }
             "--dir" if i + 1 < args.len() => {
                 dir_arg = Some(args[i + 1].clone());
@@ -2507,6 +3010,113 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     }
 
     match sub {
+        "install" => {
+            if install_dir_explicit && !data_dir_explicit {
+                data_dir = install_dir.clone();
+            }
+            let effective_bin_dir = if no_bin_links {
+                None
+            } else if bin_dir.is_some() {
+                bin_dir
+            } else {
+                #[cfg(unix)]
+                {
+                    resolve_user_home_dir(home_dir.as_deref())
+                        .ok()
+                        .map(|h| h.join(".local").join("bin"))
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            };
+
+            let ext_opts = ExtensionInstallOptions {
+                install_dir: install_dir.clone(),
+                extension_dir: extension_dir_override,
+                version: version_arg,
+                strict_version,
+                repo: repo_arg,
+                base_url: base_url_arg,
+                local_zip,
+                expected_sha256,
+                skip_verify,
+            };
+
+            match run_unified_setup_install(UnifiedInstallOptions {
+                install_dir,
+                data_dir,
+                bin_dir: effective_bin_dir,
+                home_override: home_dir,
+                source_host_exe: host_exe,
+                copy_host_to_install_dir: !no_copy_host,
+                extension_id,
+                initial_workspace: workspace_arg,
+                allow_send_to_gemini: true,
+                skip_extension,
+                skip_register,
+                extension_opts: ext_opts,
+                agent_target: bind_agent_target,
+            }) {
+                Ok(report) => {
+                    if json_output {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        println!("{}", format_unified_install_human_summary(&report));
+                    }
+                    if open_dir {
+                        let _ = open_directory_in_file_manager(Path::new(&report.extension_dir));
+                    }
+                    Some(if report.ok { 0 } else { 2 })
+                }
+                Err(err) => {
+                    eprintln!("[install 失败] {err}");
+                    Some(1)
+                }
+            }
+        }
+        "download-extension" | "install-extension" => {
+            let ext_opts = ExtensionInstallOptions {
+                install_dir,
+                extension_dir: extension_dir_override,
+                version: version_arg,
+                strict_version,
+                repo: repo_arg,
+                base_url: base_url_arg,
+                local_zip,
+                expected_sha256,
+                skip_verify,
+            };
+            match install_chrome_extension(ext_opts) {
+                Ok(report) => {
+                    if json_output {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        println!("[OK] Chrome 扩展已解压至: {}", report.extension_dir);
+                        if let Some(ref note) = report.note {
+                            println!("     提示: {note}");
+                        }
+                        for step in &report.browser_steps {
+                            println!("  {step}");
+                        }
+                    }
+                    if open_dir {
+                        let _ = open_directory_in_file_manager(Path::new(&report.extension_dir));
+                    }
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("[download-extension 失败] {err}");
+                    Some(1)
+                }
+            }
+        }
         "install-agent" => {
             let target = positional.first().map(String::as_str).unwrap_or("all");
             match run_install_agent_with_chrome_opts(

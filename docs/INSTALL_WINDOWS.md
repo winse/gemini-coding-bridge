@@ -23,38 +23,42 @@ npm run build            # google 模式：Gemini Web + Google AI Studio (ffhibm
 
 构建完成后，默认扩展目录位于 `extension/.output/chrome-mv3/`，包含工作台 `workbench.html`、侧边栏 `sidepanel.html` 与一站式初始化注册页 `setup.html`。
 
-### 1.2 构建 Rust Native Host 与桌面初始化工具
+### 1.2 构建 Rust 单文件本地助手（整合 `gcb-host` 与 `gcb-setup`）
 
 ```powershell
 cd host
-cargo build --release --bin gcb-host --bin gcb-setup
+cargo build --release --bin gcb-host
 ```
 
-编译产物：
-- `host/target/release/gcb-setup.exe`：Rust 原生桌面初始化与一键绑定工具（Win32 GUI，无需 PowerShell 或终端命令）。
-- `host/target/release/gcb-host.exe`：`stdio` Native Messaging 本地守护进程（同时自带 `register` / `doctor` / `unregister` CLI 子命令）。
+编译产物（单文件多入口，少一次编译）：
+- `host/target/release/gcb-host.exe`：`stdio` Native Messaging 本地守护进程 + 全套 Setup/诊断 CLI。
+- `gcb-setup.exe`（由 `node scripts/build-all.mjs` 或安装器通过 NTFS 硬链接/软链接指向 `gcb-host.exe`，也可直接执行 `gcb-host.exe setup`）：Rust 原生桌面初始化与一键安装工具（Win32 GUI + CLI）。
 
-## 2. 推荐方式：Rust 原生桌面初始化工具（`gcb-setup.exe`）一键绑定
+## 2. 推荐方式：Setup 一站式下载解压扩展并自动绑定（免填扩展 ID）
 
-无需拷贝或执行任何 PowerShell / CLI 命令，两步即可完成全部初始化：
+无需手动先下载插件再复制 32 位 ID，一切在 Setup 内完成，最后只需在 Chrome 点一步：
 
-1. 打开 Chrome 访问 `chrome://extensions`，开启右上角 **开发者模式**，加载 `extension/.output/chrome-mv3`（或解压后的官方 `google` 扩展目录）。
-2. 双击运行 `host\target\release\gcb-setup.exe`（或 `installer\windows\Launch-Setup.cmd` / `GeminiCodingBridge-Host-Setup-v*.exe`），在桌面控制中心一站式完成：
-   - **卡片 1 · Native Host 与 Chrome 扩展零拷贝绑定**：官方扩展（及本地开发构建）均可直接**留空扩展 ID**（或按需粘贴自定义/商店版 32 位 ID），点击 **一键绑定并初始化 Host**，自动完成二进制同步部署、写入包含内置固定 ID 的 `com.geminicoding.bridge.json` 清单、登记 HKCU 免提权注册表与环境自检。
-   - **卡片 2 · GCB Dock 外部 Agent 协同与独立小号 Chrome**：可点击 **一键初始化独立 Chrome Profile**（生成 `~/.gcb/chrome-profile` 与防休眠启动脚本），勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），点击 **一键写入 / 更新外部 Agent Dock 配置**。
+1. 运行 `GeminiCodingBridge-Setup-v*-windows-x64.exe`（或直接双击 `gcb-setup.exe` / `installer\windows\Launch-Setup.cmd`），进入桌面控制中心：
+   - **卡片 1 · 一键安装扩展与自动绑定 Host（免填扩展 ID）**：点击 **一键下载扩展并绑定 Host**（支持从 GitHub Releases 自动下载、校验 `SHA256SUMS.txt` 并解压到 `%LOCALAPPDATA%\GeminiCodingBridge\extension`，也支持点击「本地 ZIP...」离线导入），同时自动部署 `gcb-host.exe` / `gcb-setup.exe`、写入内置固定扩展 ID 清单并登记 HKCU 免提权注册表。
+   - **卡片 2 · GCB Dock 外部 Agent 协同与独立小号 Chrome**：可点击 **一键初始化独立 Chrome Profile**（生成 `~/.gcb/chrome-profile` 与防休眠启动脚本），勾选需要接入的外部宿主（Antigravity / Cursor / Codex CLI / Claude Code），点击 **一键写入外部 Agent Dock 配置**。
    - **卡片 3 · 已授权本地项目目录管理**：可视化查看所有已授权目录、添加工程或顶层父目录、一键切换「子目录自动收窄派发」或撤销授权（未提前添加的目录在首次派活时也会自动弹窗确认加入）。
    - **卡片 4 · 浏览器后台常驻与防休眠节流**：一键复制 `chrome://settings/performance` 或 `edge://settings/system` 与目标域名（`gemini.google.com` / `aistudio.google.com`，本地开发模式可加 `chatgpt.com`）加入白名单，关闭节能/效率模式，防止切后台时流式生成被浏览器冻结。
-4. 回到浏览器扩展 **初始化与配置页（`setup.html`）** 或侧边栏 **设置**，还可按需微调 **第一次会话（Round 1）启动注入内容**（技术栈/2层目录树、Git 分支状态、`AGENTS.md`/`GEMINI.md`/`CLAUDE.md` 项目规范、本地 MCP 工具摘要）、默认执行权限档位以及 Dock 后台并发标签页数。
+2. 点击卡片 1 的 **打开目录** / **复制扩展路径**，在 Chrome 访问 `chrome://extensions/` 开启右上角 **开发者模式**，点击 **加载已解压的扩展程序** 选择该目录即可直接连接（官方扩展内置固定 ID，无需填写任何 ID）。
+3. 回到浏览器扩展 **初始化与配置页（`setup.html`）** 或侧边栏 **设置**，还可按需微调 **第一次会话（Round 1）启动注入内容**、默认执行权限档位以及 Dock 后台并发标签页数。
 
-## 3. 命令行自注册与诊断（CLI / Inno Setup）
+## 3. 命令行一站式安装、自注册与诊断（CLI / Inno Setup）
 
-`gcb-host.exe` 原生内置免脚本自注册与健康检查命令：
+单文件二进制原生内置免脚本安装、扩展下载与健康检查命令：
 
 ```powershell
-# 一行命令零拷贝自动绑定内置固定 ID、登记 HKCU 注册表并可选授权初始工作区
-.\host\target\release\gcb-host.exe register --workspace "D:\workspace\my-project"
+# 一行命令完成部署、从 GitHub Releases 校验下载并解压扩展、自动绑定内置固定 ID
+.\host\target\release\gcb-setup.exe install --open-dir
 
-# 如需额外绑定自定义/商店版 32 位扩展 ID，可追加 --extension-id "<32位ID>"
+# 也可离线指定本地扩展 ZIP 解压并绑定
+.\host\target\release\gcb-setup.exe install --zip .\gemini-coding-bridge-extension-v0.3.65-google-chrome.zip
+
+# 仅零拷贝自动绑定内置固定 ID、登记 HKCU 注册表并可选授权初始工作区
+.\host\target\release\gcb-host.exe register --workspace "D:\workspace\my-project"
 
 # 检查清单合法性、可执行文件、HKCU 注册表并一键自愈修复（可加 --connect-agents 自动接入已检测 IDE）
 .\host\target\release\gcb-host.exe doctor --fix

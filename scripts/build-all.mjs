@@ -153,6 +153,57 @@ function copyExecutableSafely(srcPath, destPath, baseName) {
   }
 }
 
+function ensureSetupAliasSafely(hostPath, setupPath) {
+  const destDir = path.dirname(setupPath);
+  fs.mkdirSync(destDir, { recursive: true });
+  cleanupUnlockedOldBinaries(destDir, 'gcb-setup');
+  if (!IS_WIN) {
+    const tmpLink = `${setupPath}.tmp-${process.pid}`;
+    try {
+      if (fs.existsSync(tmpLink)) fs.unlinkSync(tmpLink);
+    } catch {
+      // ignore
+    }
+    const target =
+      path.resolve(path.dirname(hostPath)) === path.resolve(destDir)
+        ? path.basename(hostPath)
+        : hostPath;
+    fs.symlinkSync(target, tmpLink);
+    fs.renameSync(tmpLink, setupPath);
+    return 'symlink';
+  }
+
+  const tmpPath = `${setupPath}.tmp-${process.pid}`;
+  let mode = 'hardlink';
+  try {
+    fs.linkSync(hostPath, tmpPath);
+  } catch {
+    mode = 'copy';
+    fs.copyFileSync(hostPath, tmpPath);
+  }
+  try {
+    if (fs.existsSync(setupPath)) {
+      if (isFileLockedWindows(setupPath)) {
+        const parked = parkLockedFile(setupPath, 'gcb-setup');
+        if (parked) {
+          console.log(`[build-all] Parked running ${setupPath} -> ${path.basename(parked)}`);
+        }
+      } else {
+        fs.unlinkSync(setupPath);
+      }
+    }
+    fs.renameSync(tmpPath, setupPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
+  return mode;
+}
+
 function queryBinaryVersion(exePath, expectedBinName) {
   if (!fs.existsSync(exePath)) {
     return { ok: false, version: null, reason: 'missing' };
@@ -370,11 +421,16 @@ function main() {
   }
 
   if (!extOnly) {
-    console.log(`\n[build-all] Step 3: Building Rust host release binaries (v${expectedVersion})...`);
+    console.log(`\n[build-all] Step 3: Building unified Rust binary gcb-host (v${expectedVersion})...`);
     parkLockedHostReleaseArtifacts();
-    runChecked('cargo', ['build', '--release', '--bin', 'gcb-host', '--bin', 'gcb-setup'], {
+    runChecked('cargo', ['build', '--release', '--bin', 'gcb-host'], {
       cwd: HOST_DIR,
     });
+
+    const releaseHost = path.join(HOST_RELEASE_DIR, `gcb-host${EXE_SUFFIX}`);
+    const releaseSetup = path.join(HOST_RELEASE_DIR, `gcb-setup${EXE_SUFFIX}`);
+    const releaseLinkMode = ensureSetupAliasSafely(releaseHost, releaseSetup);
+    console.log(`[build-all] Linked gcb-setup${EXE_SUFFIX} -> gcb-host${EXE_SUFFIX} (${releaseLinkMode})`);
 
     if (!noSyncLocal && IS_WIN) {
       const defaultLocalDir = resolveDefaultLocalAppDataDir();
@@ -384,14 +440,15 @@ function main() {
         (fs.existsSync(path.join(defaultLocalDir, 'gcb-host.exe')) ||
           fs.existsSync(path.join(defaultLocalDir, 'com.geminicoding.bridge.json')))
       ) {
-        console.log(`\n[build-all] Step 4: Syncing host binaries to ${defaultLocalDir}...`);
-        for (const binName of ['gcb-host', 'gcb-setup']) {
-          const src = path.join(HOST_RELEASE_DIR, `${binName}.exe`);
-          const dst = path.join(defaultLocalDir, `${binName}.exe`);
-          if (fs.existsSync(src)) {
-            copyExecutableSafely(src, dst, binName);
-            console.log(`[build-all] Synced ${binName}.exe -> ${dst}`);
-          }
+        console.log(`\n[build-all] Step 4: Syncing host binary & setup link to ${defaultLocalDir}...`);
+        const srcHost = path.join(HOST_RELEASE_DIR, 'gcb-host.exe');
+        const dstHost = path.join(defaultLocalDir, 'gcb-host.exe');
+        const dstSetup = path.join(defaultLocalDir, 'gcb-setup.exe');
+        if (fs.existsSync(srcHost)) {
+          copyExecutableSafely(srcHost, dstHost, 'gcb-host');
+          console.log(`[build-all] Synced gcb-host.exe -> ${dstHost}`);
+          const localLinkMode = ensureSetupAliasSafely(dstHost, dstSetup);
+          console.log(`[build-all] Linked gcb-setup.exe -> ${dstHost} (${localLinkMode})`);
         }
       }
     }

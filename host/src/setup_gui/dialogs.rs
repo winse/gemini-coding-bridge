@@ -53,6 +53,7 @@ pub(super) fn write_clipboard_text(owner: HWND, text: &str) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn read_clipboard_text(owner: HWND) -> Option<String> {
     unsafe {
         if OpenClipboard(owner) == 0 {
@@ -105,120 +106,118 @@ pub(super) fn show_browser_keepalive_guide(owner: HWND) {
 }
 
 pub(super) fn pick_path_dialog(owner: HWND, title: &str, pick_folder: bool) -> Option<PathBuf> {
-        const IID_IFILE_DIALOG: GUID = GUID::from_u128(0x42f85136_db7e_439c_85f1_e4075d135fc8);
+    const IID_IFILE_DIALOG: GUID = GUID::from_u128(0x42f85136_db7e_439c_85f1_e4075d135fc8);
 
-        #[repr(C)]
-        struct IFileDialog {
-            lp_vtbl: *const IFileDialogVtbl,
-        }
-        #[repr(C)]
-        struct IFileDialogVtbl {
-            _qi: *const c_void,
-            _ar: *const c_void,
-            release: unsafe extern "system" fn(*mut c_void) -> u32,
-            show: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
-            _sft: *const c_void,
-            _sfti: *const c_void,
-            _gfti: *const c_void,
-            _adv: *const c_void,
-            _unadv: *const c_void,
-            set_options: unsafe extern "system" fn(*mut c_void, FILEOPENDIALOGOPTIONS) -> HRESULT,
-            get_options:
-                unsafe extern "system" fn(*mut c_void, *mut FILEOPENDIALOGOPTIONS) -> HRESULT,
-            _sdf: *const c_void,
-            _sf: *const c_void,
-            _gf: *const c_void,
-            _gcs: *const c_void,
-            _sfn: *const c_void,
-            _gfn: *const c_void,
-            set_title: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
-            _sok: *const c_void,
-            _sfnl: *const c_void,
-            get_result: unsafe extern "system" fn(*mut c_void, *mut *mut IShellItem) -> HRESULT,
-            _ap: *const c_void,
-            _sde: *const c_void,
-            _cls: *const c_void,
-            _scg: *const c_void,
-            _ccd: *const c_void,
-            _sfil: *const c_void,
-        }
-        #[repr(C)]
-        struct IShellItem {
-            lp_vtbl: *const IShellItemVtbl,
-        }
-        #[repr(C)]
-        struct IShellItemVtbl {
-            _qi: *const c_void,
-            _ar: *const c_void,
-            release: unsafe extern "system" fn(*mut c_void) -> u32,
-            _bth: *const c_void,
-            _gp: *const c_void,
-            get_display_name: unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT,
-            _ga: *const c_void,
-            _cmp: *const c_void,
-        }
+    #[repr(C)]
+    struct IFileDialog {
+        lp_vtbl: *const IFileDialogVtbl,
+    }
+    #[repr(C)]
+    struct IFileDialogVtbl {
+        _qi: *const c_void,
+        _ar: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        show: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
+        _sft: *const c_void,
+        _sfti: *const c_void,
+        _gfti: *const c_void,
+        _adv: *const c_void,
+        _unadv: *const c_void,
+        set_options: unsafe extern "system" fn(*mut c_void, FILEOPENDIALOGOPTIONS) -> HRESULT,
+        get_options: unsafe extern "system" fn(*mut c_void, *mut FILEOPENDIALOGOPTIONS) -> HRESULT,
+        _sdf: *const c_void,
+        _sf: *const c_void,
+        _gf: *const c_void,
+        _gcs: *const c_void,
+        _sfn: *const c_void,
+        _gfn: *const c_void,
+        set_title: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+        _sok: *const c_void,
+        _sfnl: *const c_void,
+        get_result: unsafe extern "system" fn(*mut c_void, *mut *mut IShellItem) -> HRESULT,
+        _ap: *const c_void,
+        _sde: *const c_void,
+        _cls: *const c_void,
+        _scg: *const c_void,
+        _ccd: *const c_void,
+        _sfil: *const c_void,
+    }
+    #[repr(C)]
+    struct IShellItem {
+        lp_vtbl: *const IShellItemVtbl,
+    }
+    #[repr(C)]
+    struct IShellItemVtbl {
+        _qi: *const c_void,
+        _ar: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        _bth: *const c_void,
+        _gp: *const c_void,
+        get_display_name: unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT,
+        _ga: *const c_void,
+        _cmp: *const c_void,
+    }
 
-        unsafe {
-            let hr_com = CoInitializeEx(
-                ptr::null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-            );
-            let need_uninit = hr_com == S_OK || hr_com == S_FALSE;
-            let mut raw: *mut c_void = ptr::null_mut();
-            let hr = CoCreateInstance(
-                &FileOpenDialog,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IFILE_DIALOG,
-                &mut raw,
-            );
-            if hr < 0 || raw.is_null() {
-                if need_uninit {
-                    CoUninitialize();
-                }
-                return None;
-            }
-            let dlg = raw.cast::<IFileDialog>();
-            let mut opts: FILEOPENDIALOGOPTIONS = 0;
-            let _ = ((*(*dlg).lp_vtbl).get_options)(dlg.cast(), &mut opts);
-            opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
-            if pick_folder {
-                opts |= FOS_PICKFOLDERS;
-            } else {
-                opts |= FOS_FILEMUSTEXIST;
-            }
-            let _ = ((*(*dlg).lp_vtbl).set_options)(dlg.cast(), opts);
-            let title_w = to_wide(title);
-            let _ = ((*(*dlg).lp_vtbl).set_title)(dlg.cast(), title_w.as_ptr());
-
-            let mut selected = None;
-            if ((*(*dlg).lp_vtbl).show)(dlg.cast(), owner) >= 0 {
-                let mut item: *mut IShellItem = ptr::null_mut();
-                if ((*(*dlg).lp_vtbl).get_result)(dlg.cast(), &mut item) >= 0 && !item.is_null() {
-                    let mut raw_path: PWSTR = ptr::null_mut();
-                    if ((*(*item).lp_vtbl).get_display_name)(
-                        item.cast(),
-                        SIGDN_FILESYSPATH,
-                        &mut raw_path,
-                    ) >= 0
-                        && !raw_path.is_null()
-                    {
-                        let mut len = 0usize;
-                        while *raw_path.add(len) != 0 {
-                            len += 1;
-                        }
-                        let slice = std::slice::from_raw_parts(raw_path, len);
-                        selected = Some(PathBuf::from(OsString::from_wide(slice)));
-                        CoTaskMemFree(raw_path.cast());
-                    }
-                    ((*(*item).lp_vtbl).release)(item.cast());
-                }
-            }
-            ((*(*dlg).lp_vtbl).release)(dlg.cast());
+    unsafe {
+        let hr_com = CoInitializeEx(
+            ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let need_uninit = hr_com == S_OK || hr_com == S_FALSE;
+        let mut raw: *mut c_void = ptr::null_mut();
+        let hr = CoCreateInstance(
+            &FileOpenDialog,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_DIALOG,
+            &mut raw,
+        );
+        if hr < 0 || raw.is_null() {
             if need_uninit {
                 CoUninitialize();
             }
-            selected
+            return None;
         }
-    }
+        let dlg = raw.cast::<IFileDialog>();
+        let mut opts: FILEOPENDIALOGOPTIONS = 0;
+        let _ = ((*(*dlg).lp_vtbl).get_options)(dlg.cast(), &mut opts);
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+        if pick_folder {
+            opts |= FOS_PICKFOLDERS;
+        } else {
+            opts |= FOS_FILEMUSTEXIST;
+        }
+        let _ = ((*(*dlg).lp_vtbl).set_options)(dlg.cast(), opts);
+        let title_w = to_wide(title);
+        let _ = ((*(*dlg).lp_vtbl).set_title)(dlg.cast(), title_w.as_ptr());
 
+        let mut selected = None;
+        if ((*(*dlg).lp_vtbl).show)(dlg.cast(), owner) >= 0 {
+            let mut item: *mut IShellItem = ptr::null_mut();
+            if ((*(*dlg).lp_vtbl).get_result)(dlg.cast(), &mut item) >= 0 && !item.is_null() {
+                let mut raw_path: PWSTR = ptr::null_mut();
+                if ((*(*item).lp_vtbl).get_display_name)(
+                    item.cast(),
+                    SIGDN_FILESYSPATH,
+                    &mut raw_path,
+                ) >= 0
+                    && !raw_path.is_null()
+                {
+                    let mut len = 0usize;
+                    while *raw_path.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(raw_path, len);
+                    selected = Some(PathBuf::from(OsString::from_wide(slice)));
+                    CoTaskMemFree(raw_path.cast());
+                }
+                ((*(*item).lp_vtbl).release)(item.cast());
+            }
+        }
+        ((*(*dlg).lp_vtbl).release)(dlg.cast());
+        if need_uninit {
+            CoUninitialize();
+        }
+        selected
+    }
+}
