@@ -33,7 +33,7 @@ Name: "addtopath"; Description: "将安装目录加入当前用户 PATH（推荐
 Name: "desktopicon"; Description: "在桌面创建 Gemini Coding Bridge Setup 快捷方式"; Flags: unchecked
 
 [Files]
-Source: "..\..\host\target\release\gcb-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\host\target\release\gcb-host.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: EnsureSetupBinaryLink
 Source: "register-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "unregister-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -49,13 +49,14 @@ Filename: "{app}\gcb-setup.exe"; Parameters: "--auto-setup"; Description: "立�
 Filename: "{app}\gcb-setup.exe"; Parameters: "download-extension --install-dir ""{app}"" --version v{#MyAppVersion}"; Flags: runhidden waituntilterminated skipifnotsilent
 
 [Code]
-function CreateHardLink(lpFileName, lpExistingFileName: string; lpSecurityAttributes: Integer): Boolean;
+function CreateHardLink(lpFileName, lpExistingFileName: string; lpSecurityAttributes: Integer): BOOL;
   external 'CreateHardLinkW@kernel32.dll stdcall';
 
-procedure EnsureSetupBinaryLink(const AppDir: String);
+procedure EnsureSetupBinaryLink;
 var
-  HostExe, SetupExe, ParkedExe: String;
+  AppDir, HostExe, SetupExe, ParkedExe: String;
 begin
+  AppDir := ExpandConstant('{app}');
   HostExe := AppDir + '\gcb-host.exe';
   SetupExe := AppDir + '\gcb-setup.exe';
   if not FileExists(HostExe) then
@@ -140,7 +141,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     AppDir := ExpandConstant('{app}');
-    EnsureSetupBinaryLink(AppDir);
+    EnsureSetupBinaryLink;
 
     if WizardIsTaskSelected('addtopath') then
       AddDirToUserPath(AppDir);

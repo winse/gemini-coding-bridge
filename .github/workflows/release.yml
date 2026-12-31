@@ -35,8 +35,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Check all version references
-        run: node scripts/bump-version.mjs --check
+      - name: Check all version references & installer scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bump-version.mjs --check
+          node --check scripts/build-all.mjs
+          node --check scripts/bump-version.mjs
+          bash -n scripts/install.sh installer/unix/setup.sh installer/macos/GeminiCodingBridge-Setup.command
 
       - name: Resolve and validate version
         id: meta
@@ -137,7 +143,7 @@ jobs:
           retention-days: 7
 
   build-host:
-    name: Build & Package Host (${{ matrix.target_name }})
+    name: Build & Package Setup (${{ matrix.target_name }})
     runs-on: ${{ matrix.os }}
     needs: prepare
     strategy:
@@ -174,15 +180,7 @@ jobs:
         with:
           workspaces: host
 
-      - name: Build & test (Windows)
-        if: runner.os == 'Windows'
-        working-directory: host
-        run: |
-          cargo build --release --bin gcb-host
-          cargo test
-
-      - name: Build & test (Unix)
-        if: runner.os != 'Windows'
+      - name: Build & test unified gcb-host binary
         working-directory: host
         run: |
           cargo build --release --bin gcb-host
@@ -217,26 +215,40 @@ jobs:
             extension/test-results/
           retention-days: 14
 
-      - name: Package Windows portable Setup zip
+      - name: Package & verify Windows portable Setup zip
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = '${{ needs.prepare.outputs.version }}'
+          $baseVer = ($ver -split '-')[0]
+          $hostExe = (Resolve-Path 'host\target\release\gcb-host.exe').Path
+
+          $hostVer = (& $hostExe --version).Trim()
+          if ($hostVer -ne "gcb-host $baseVer") { throw "Unexpected gcb-host --version: $hostVer" }
+          $setupVer = (& $hostExe setup --version).Trim()
+          if ($setupVer -ne "gcb-setup $baseVer") { throw "Unexpected gcb-host setup --version: $setupVer" }
+
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts\install.ps1').Path, [ref]$null, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) { throw "scripts/install.ps1 syntax errors: $parseErrors" }
+
           $stage = "staging\GeminiCodingBridge-Setup-v$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage, 'release-assets' | Out-Null
-          Copy-Item 'host\target\release\gcb-host.exe' $stage
+          Copy-Item $hostExe $stage
           Copy-Item 'installer\windows\Launch-Setup.cmd' $stage
           Copy-Item 'installer\windows\register-host.ps1' $stage
           Copy-Item 'installer\windows\unregister-host.ps1' $stage
           Copy-Item 'docs\INSTALL_WINDOWS.md' $stage
           Compress-Archive -Path "$stage\*" -DestinationPath "release-assets\GeminiCodingBridge-Setup-v$ver-windows-x64.zip" -Force
 
-      - name: Package Unix Setup tar.gz (single binary + gcb-setup symlink)
+      - name: Package & verify Unix Setup tar.gz (single binary + gcb-setup symlink)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           VER="${{ needs.prepare.outputs.version }}"
+          BASE_VER="${VER%%-*}"
           NAME="GeminiCodingBridge-Setup-v${VER}-${{ matrix.target_name }}"
           mkdir -p "staging/${NAME}" release-assets
           cp host/target/release/gcb-host "staging/${NAME}/"
@@ -250,7 +262,12 @@ jobs:
             chmod +x "staging/${NAME}/setup.sh"
           fi
           cp README.md "staging/${NAME}/"
-          tar -C staging -czf "release-assets/${NAME}.tar.gz" "${NAME}"
+
+          test "$("staging/${NAME}/gcb-host" --version)" = "gcb-host ${BASE_VER}"
+          test "$("staging/${NAME}/gcb-setup" --version)" = "gcb-setup ${BASE_VER}"
+
+          COPYFILE_DISABLE=1 tar -C staging -czf "release-assets/${NAME}.tar.gz" "${NAME}"
+          tar -tvzf "release-assets/${NAME}.tar.gz" | grep -F "gcb-setup -> gcb-host"
 
       - name: Upload raw Windows binary for installer
         if: runner.os == 'Windows'
@@ -291,15 +308,20 @@ jobs:
             choco install innosetup --no-progress -y
           }
 
-      - name: Compile Inno Setup installer
+      - name: Compile & verify Inno Setup installer
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw "ISCC.exe not found: $iscc" }
           $ver = '${{ needs.prepare.outputs.version }}'
           & $iscc "/DMyAppVersion=$ver" 'installer\windows\installer.iss'
+          $expectedExe = "installer\windows\dist\GeminiCodingBridge-Setup-v$ver-windows-x64.exe"
+          if (-not (Test-Path $expectedExe)) {
+            throw "Expected Windows installer not found: $expectedExe"
+          }
           New-Item -ItemType Directory -Force -Path 'release-assets' | Out-Null
-          Copy-Item 'installer\windows\dist\*.exe' 'release-assets' -Force
+          Copy-Item $expectedExe 'release-assets' -Force
 
       - name: Upload Windows installer asset
         uses: actions/upload-artifact@v6
@@ -325,10 +347,25 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256 checksums
+      - name: Verify all expected release assets & generate SHA256 checksums
         shell: bash
         run: |
           set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          EXPECTED=(
+            "gemini-coding-bridge-extension-v${VER}-google-chrome.zip"
+            "GeminiCodingBridge-Setup-v${VER}-windows-x64.exe"
+            "GeminiCodingBridge-Setup-v${VER}-windows-x64.zip"
+            "GeminiCodingBridge-Setup-v${VER}-macos-arm64.tar.gz"
+            "GeminiCodingBridge-Setup-v${VER}-linux-x64.tar.gz"
+          )
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -s "dist/${f}" ]; then
+              echo "::error::Missing or empty expected release asset: dist/${f}"
+              ls -la dist
+              exit 1
+            fi
+          done
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -lh dist
           cat dist/SHA256SUMS.txt
