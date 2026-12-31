@@ -191,7 +191,7 @@ export function renderLeftSidebarPane(
       ? chrome.runtime.getManifest()?.version
       : undefined;
   const hostVersion = state?.hostInfo?.hostVersion;
-  const appVersionLabel = `v${manifestVersion ?? hostVersion ?? '0.3.66'}`;
+  const appVersionLabel = `v${manifestVersion ?? hostVersion ?? '0.3.67'}`;
   const versionMismatch = Boolean(manifestVersion && hostVersion && manifestVersion !== hostVersion);
   const brandBar = el('div', 'wb-brand-bar');
   const brandVersionPill = el('button', 'wb-pill clickable', appVersionLabel);
