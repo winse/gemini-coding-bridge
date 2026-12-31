@@ -213,7 +213,7 @@ impl HostServer {
                     ));
                 } else {
                     return Err(HostError::invalid_args(
-                        "Multiple workspaces are authorized; link Downloads/FlowStudio via `gcb-setup init-flow-studio` or specify ?workspace=<id|name> / arguments.folder",
+                        "Multiple workspaces are authorized; link Downloads/FlowStudio via `gcb-host init-flow-studio` or specify ?workspace=<id|name> / arguments.folder",
                     ));
                 }
             } else if active.len() == 1 {

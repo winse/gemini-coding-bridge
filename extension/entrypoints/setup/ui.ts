@@ -71,7 +71,7 @@ export interface SetupPageController {
 
 /**
  * Organized 4-Section Setup & Control Center Page (`textContent` only):
- * 1. Native Host 桌面绑定与实时握手 (32-char Extension ID + gcb-setup.exe binding)
+ * 1. Native Host 桌面绑定与实时握手 (32-char Extension ID + gcb-host.exe binding)
  * 2. 第一次会话（Round 1）启动注入内容与默认安全策略 (Bootstrap anatomy + PermissionMode/Approval/AutoSend)
  * 3. 已授权本地项目目录管理 (Add / Select Default / Toggle Subdirectory Narrowing / Revoke + On-Demand Popup info)
  * 4. GCB Dock 外部 Agent 协同与多账号 Chrome 配置 (Dock runtime prefs + Multi-Account Chrome Data Dir + 1-click Agent install)
@@ -440,7 +440,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     const prepList = el('div', 'prep-list');
     const p1 = el('div', 'prep-item');
-    p1.append(el('span', 'prep-label', '配置工具'), el('span', 'prep-val', '运行 gcb-setup.exe 一键绑定'));
+    p1.append(el('span', 'prep-label', '配置工具'), el('span', 'prep-val', '双击运行 gcb-host.exe 一键安装与绑定'));
     const p2 = el('div', 'prep-item');
     p2.append(el('span', 'prep-label', '本机通信'), el('span', 'prep-val', '仅限本机直连，不对外开放 ✓'));
     const p3 = el('div', 'prep-item');
@@ -450,7 +450,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
 
     const extGroup = el('div', 'field-group');
     extGroup.appendChild(
-      el('label', 'field-label', '当前浏览器的扩展 ID（如果你用了多个 Chrome 账号或独立配置目录，需要分别绑定）'),
+      el('label', 'field-label', '当前浏览器的扩展 ID（官方扩展已内置固定 ID 自动绑定；仅自编译开发版需要复制）'),
     );
     const extInputRow = el('div', 'input-row');
     const extInput = el('input', 'text-input mono') as HTMLInputElement;
@@ -469,7 +469,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       setFeedback(
         hostConnected
           ? `已复制扩展 ID：${form.extensionId}`
-          : `已复制扩展 ID：${form.extensionId}。请打开 gcb-setup.exe，粘贴 ID 并点击「一键绑定并初始化 Host」，本页会自动检测连接状态。`,
+          : `已复制扩展 ID：${form.extensionId}。官方扩展已自动绑定；若使用自编译开发版，可运行 gcb-host.exe register --extension-id ${form.extensionId}，本页会自动检测连接状态。`,
       );
     });
     extInputRow.append(extInput, copyIdBtn);
@@ -518,7 +518,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           'field-hint',
           dashboard?.hostError
             ? `连接提示：${dashboard.hostError}`
-            : '操作步骤：① 点击上方「复制 ID」 → ② 双击运行 gcb-setup.exe，粘贴 ID 并点击「一键绑定并初始化 Host」 → ③ 点击下方「检测连接」。',
+            : '操作步骤：① 双击运行电脑上的 gcb-host.exe 点击「一键下载扩展并绑定 Host」或「仅绑定 Host」（官方扩展免填 ID） → ② 点击下方「检测连接」。',
         ),
       );
       if (autoPollingActive) {
@@ -564,7 +564,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     pickHostDirBtn.disabled = !idValid || !controller.pickHostDir || hostDirBusy;
     if (!hostReady) {
       pickHostDirBtn.title =
-        '当前未连接本地助手。请先运行 gcb-setup.exe；连接恢复后可在此浏览目录。';
+        '当前未连接本地助手。请先运行 gcb-host.exe；连接恢复后可在此浏览目录。';
     }
     pickHostDirBtn.addEventListener('click', () => {
       if (!controller.pickHostDir || hostDirBusy) return;
@@ -593,7 +593,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           if (!/cancel/i.test(msg)) {
             showToast(
               /native messaging host|native host|host not found|host disconnected/i.test(msg)
-                ? `${msg} 请先运行 gcb-setup.exe 完成绑定并初始化 Host。`
+                ? `${msg} 请先运行 gcb-host.exe 完成绑定并初始化 Host。`
                 : msg,
               { kind: 'error' },
             );
@@ -634,7 +634,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
           setFeedback('连接成功！本地助手已准备就绪。');
         } else {
           setFeedback(
-            `暂未连接成功：${next.hostError ?? '请先在 gcb-setup.exe 中点击「一键绑定并初始化 Host」'}`,
+            `暂未连接成功：${next.hostError ?? '请先双击运行 gcb-host.exe 点击「一键下载扩展并绑定 Host」或「仅绑定 Host」'}`,
             true,
           );
         }
@@ -1252,7 +1252,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
         : !idValid
           ? '① 扩展 ID 异常，请先在 chrome://extensions 中确认扩展已正常加载。'
           : !hostConnected
-            ? '② 请复制左侧扩展 ID，打开电脑上的 gcb-setup.exe 粘贴并点击「一键绑定并初始化 Host」，再点击「检测连接」。'
+            ? '② 请双击运行电脑上的 gcb-host.exe 完成安装与绑定（官方扩展免填 ID），再点击「检测连接」。'
             : '③ 请点击上方「选择代码文件夹」，至少授权一个项目目录即可开始使用。',
     );
     gateHint.dataset.testid = 'step-gate-hint';

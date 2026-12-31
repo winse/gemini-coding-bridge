@@ -1,38 +1,23 @@
 @echo off
 setlocal
-set "REPO_SETUP=%~dp0..\..\host\target\release\gcb-setup.exe"
-set "REPO_HOST=%~dp0..\..\host\target\release\gcb-host.exe"
-set "LOCAL_SETUP=%~dp0gcb-setup.exe"
 set "LOCAL_HOST=%~dp0gcb-host.exe"
-set "INSTALLED_SETUP=%LOCALAPPDATA%\GeminiCodingBridge\gcb-setup.exe"
+set "REPO_HOST=%~dp0..\..\host\target\release\gcb-host.exe"
 set "INSTALLED_HOST=%LOCALAPPDATA%\GeminiCodingBridge\gcb-host.exe"
 
-if exist "%REPO_SETUP%" (
-    start "" "%REPO_SETUP%" %*
+if exist "%LOCAL_HOST%" (
+    if "%~1"=="" (start "" "%LOCAL_HOST%" --gui) else (start "" "%LOCAL_HOST%" %*)
     exit /b 0
 )
 if exist "%REPO_HOST%" (
-    start "" "%REPO_HOST%" setup %*
-    exit /b 0
-)
-if exist "%LOCAL_SETUP%" (
-    start "" "%LOCAL_SETUP%" %*
-    exit /b 0
-)
-if exist "%LOCAL_HOST%" (
-    start "" "%LOCAL_HOST%" setup %*
-    exit /b 0
-)
-if exist "%INSTALLED_SETUP%" (
-    start "" "%INSTALLED_SETUP%" %*
+    if "%~1"=="" (start "" "%REPO_HOST%" --gui) else (start "" "%REPO_HOST%" %*)
     exit /b 0
 )
 if exist "%INSTALLED_HOST%" (
-    start "" "%INSTALLED_HOST%" setup %*
+    if "%~1"=="" (start "" "%INSTALLED_HOST%" --gui) else (start "" "%INSTALLED_HOST%" %*)
     exit /b 0
 )
 
-echo [Gemini Coding Bridge] 未找到 gcb-host.exe / gcb-setup.exe。
+echo [Gemini Coding Bridge] 未找到 gcb-host.exe。
 echo 请先在 host 目录执行: cargo build --release --bin gcb-host
 pause
 exit /b 1

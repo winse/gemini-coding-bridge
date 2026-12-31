@@ -1,9 +1,8 @@
 use gcb_host::rpc::HostServer;
 use gcb_host::setup::{
-    ensure_setup_binary_link, extension_asset_name, host_executable_filename,
-    inspect_installed_extension, inspect_setup_snapshot, install_chrome_extension,
-    parse_sha256sums_entry, run_setup_bind, run_setup_doctor, run_setup_register,
-    setup_executable_filename, sha256_hex_file, update_native_host_binary_dir,
+    extension_asset_name, host_executable_filename, inspect_installed_extension,
+    inspect_setup_snapshot, install_chrome_extension, parse_sha256sums_entry, run_setup_bind,
+    run_setup_doctor, run_setup_register, sha256_hex_file, update_native_host_binary_dir,
     validate_extension_id, validate_zip_archive_safety, BindOptions, ExtensionInstallOptions,
     RegisterOptions, BUILTIN_GOOGLE_EXTENSION_ID, HOST_MANIFEST_FILENAME,
 };
@@ -284,7 +283,7 @@ async fn rpc_hello_and_setup_set_host_dir_roundtrip() {
 }
 
 #[test]
-fn host_and_setup_binaries_report_cargo_package_version() {
+fn host_binary_reports_cargo_package_version_and_unified_help() {
     let expected_ver = env!("CARGO_PKG_VERSION");
     let host_bin = Path::new(env!("CARGO_BIN_EXE_gcb-host"));
 
@@ -302,7 +301,7 @@ fn host_and_setup_binaries_report_cargo_package_version() {
         format!("gcb-host {expected_ver}")
     );
 
-    // Explicit `gcb-host setup --version` reports gcb-setup identity
+    // Backwards-compatible `gcb-host setup --version` also reports unified gcb-host identity
     let sub_setup_out = Command::new(host_bin)
         .args(["setup", "--version"])
         .output()
@@ -314,30 +313,18 @@ fn host_and_setup_binaries_report_cargo_package_version() {
     );
     assert_eq!(
         String::from_utf8_lossy(&sub_setup_out.stdout).trim(),
-        format!("gcb-setup {expected_ver}")
+        format!("gcb-host {expected_ver}")
     );
 
-    // Multi-call dispatch via symlink (Unix) / hardlink-or-copy (Windows) named `gcb-setup`
-    let link_dir = TempDir::new().unwrap();
-    let setup_link = ensure_setup_binary_link(link_dir.path(), host_bin)
-        .expect("ensure_setup_binary_link");
-    assert_eq!(
-        setup_link.file_name().and_then(|n| n.to_str()),
-        Some(setup_executable_filename())
-    );
-    let setup_out = Command::new(&setup_link)
-        .arg("--version")
+    let help_out = Command::new(host_bin)
+        .arg("--help")
         .output()
-        .expect("run linked gcb-setup --version");
-    assert!(
-        setup_out.status.success(),
-        "gcb-setup --version stderr: {}",
-        String::from_utf8_lossy(&setup_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&setup_out.stdout).trim(),
-        format!("gcb-setup {expected_ver}")
-    );
+        .expect("run gcb-host --help");
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_text.contains("gcb-host install"));
+    assert!(help_text.contains("Default interactive Setup"));
+    assert!(!help_text.contains("gcb-setup"));
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -616,19 +603,17 @@ fn install_chrome_extension_downloads_over_http_and_enforces_sha256sums() {
 }
 
 #[test]
-fn unified_setup_install_cli_via_gcb_setup_link_deploys_extracts_and_autobinds() {
+fn unified_setup_install_cli_deploys_extracts_and_autobinds() {
     let tmp = TempDir::new().unwrap();
-    let launch_dir = tmp.path().join("launch");
     let install_dir = tmp.path().join("installed");
     let host_bin = Path::new(env!("CARGO_BIN_EXE_gcb-host"));
-    let setup_link = ensure_setup_binary_link(&launch_dir, host_bin).unwrap();
 
     let ext_zip = tmp.path().join("offline-ext.zip");
     let manifest =
         br#"{"manifest_version":3,"name":"Gemini Coding Bridge","version":"0.3.65","key":"FIXEDKEY"}"#;
     std::fs::write(&ext_zip, build_test_zip(&[("manifest.json", manifest)])).unwrap();
 
-    let out = Command::new(&setup_link)
+    let out = Command::new(host_bin)
         .env("GCB_SKIP_WIN_REG_CHECK", "1")
         .args([
             "install",
@@ -640,7 +625,7 @@ fn unified_setup_install_cli_via_gcb_setup_link_deploys_extracts_and_autobinds()
             "--json",
         ])
         .output()
-        .expect("run gcb-setup install");
+        .expect("run gcb-host install");
 
     assert!(
         out.status.success(),
@@ -653,7 +638,8 @@ fn unified_setup_install_cli_via_gcb_setup_link_deploys_extracts_and_autobinds()
     assert_eq!(report["ok"], true);
     assert_eq!(report["doctor"]["healthy"], true);
     assert!(install_dir.join(host_executable_filename()).is_file());
-    assert!(install_dir.join(setup_executable_filename()).exists());
+    assert!(!install_dir.join("gcb-setup").exists());
+    assert!(!install_dir.join("gcb-setup.exe").exists());
     assert!(install_dir.join("extension").join("manifest.json").is_file());
     assert!(install_dir.join(HOST_MANIFEST_FILENAME).is_file());
 

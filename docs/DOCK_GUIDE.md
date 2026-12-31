@@ -6,22 +6,22 @@
 
 ## 1. 一分钟开箱接入（零前置负担）
 
-完成基础扩展安装与 Native Host 绑定（参考 [快速上手](../README.md#快速上手) 或 [Windows 安装指南](./INSTALL_WINDOWS.md)）后，你可以直接在 **Rust 桌面控制中心（`gcb-setup.exe` 右侧卡片 2）** 或 **浏览器扩展初始化配置页（`setup.html` 卡片 4）** 勾选宿主并填写多账号 Chrome 目录后点击 **「一键写入外部 Agent Dock 配置」**，也可以运行**一条命令**完成接入：
+完成基础扩展安装与 Native Host 绑定（参考 [快速上手](../README.md#快速上手) 或 [Windows 安装指南](./INSTALL_WINDOWS.md)）后，你可以直接在 **Rust 桌面控制中心（双击 `gcb-host.exe` 右侧卡片 2）** 或 **浏览器扩展初始化配置页（`setup.html` 卡片 4）** 勾选宿主并填写多账号 Chrome 目录后点击 **「一键写入外部 Agent Dock 配置」**，也可以运行**一条命令**完成接入：
 
 ```bash
 # 推荐：自动探测本机已安装的 Antigravity / Cursor / Codex / Claude Code 并写入 MCP 配置，
 # 同时投放防套娃技能文档到 ~/.agents/skills/gcb-dock/SKILL.md
-gcb-setup install-agent auto
+gcb-host install-agent auto
 
 # 或一次性写入全部四大宿主
-gcb-setup install-agent all
+gcb-host install-agent all
 ```
 
 也可以只针对单一宿主安装，或加 `--dry-run` 先预览将要写入的配置：
 
 ```bash
-gcb-setup install-agent cursor
-gcb-setup install-agent codex --dry-run
+gcb-host install-agent cursor
+gcb-host install-agent codex --dry-run
 ```
 
 `install-agent` 会自动为原有配置文件生成 `.bak` 备份并无损合并 `gcb-dock` 条目：
@@ -43,11 +43,11 @@ gcb-setup install-agent codex --dry-run
 
 ### 方式 0：一键初始化独立隔离小号目录（最省心，V12 新增）
 
-不想手动拼装 Chrome 启动参数？直接运行 `init-profile`（或在 Windows `gcb-setup.exe` 中点击 **「一键初始化独立 Chrome Profile」**）：
+不想手动拼装 Chrome 启动参数？直接运行 `init-profile`（或在 Windows `gcb-host.exe` 中点击 **「初始化独立小号目录」**）：
 
 ```bash
 # 创建 ~/.gcb/chrome-profile、生成带防休眠参数的跨平台启动脚本，并自动绑定到已安装的 IDE
-gcb-setup init-profile --bind-agent auto --desktop-shortcut
+gcb-host init-profile --bind-agent auto --desktop-shortcut
 ```
 
 执行后会生成 `~/.gcb/launch-gcb-chrome.cmd`（Windows）或 `~/.gcb/launch-gcb-chrome.sh`（macOS / Linux）；首次用该脚本打开独立 Chrome、加载官方扩展并登录目标账号后，即可长期与日常浏览器彻底隔离运行（因官方扩展已内置固定 `manifest.key`，无需为新 Profile 重复复制扩展 ID）。
@@ -56,17 +56,17 @@ gcb-setup init-profile --bind-agent auto --desktop-shortcut
 
 ```bash
 # Windows 示例：绑定独立 Chrome 数据目录与 Profile
-gcb-setup install-agent all \
+gcb-host install-agent all \
   --chrome-user-data-dir "D:\chrome-profiles\gemini-worker" \
   --chrome-profile "Default"
 
 # macOS / Linux 示例：
-gcb-setup install-agent all \
+gcb-host install-agent all \
   --chrome-user-data-dir "$HOME/.chrome-gemini-worker" \
   --chrome-profile "Profile 1"
 ```
 
-执行后，`gcb-setup` 会自动在对应宿主的 `mcpServers.gcb-dock.env`（或 Codex 的 `[mcp_servers.gcb-dock.env]`）中写入环境变量。
+执行后，`gcb-host` 会自动在对应宿主的 `mcpServers.gcb-dock.env`（或 Codex 的 `[mcp_servers.gcb-dock.env]`）中写入环境变量。
 
 > **首次使用新的 `--chrome-user-data-dir` 注意事项**：全新的 Chrome 数据目录是一个干净的浏览器环境。首次使用前，请在该 Chrome 实例里加载一次 Gemini Coding Bridge 官方扩展并登录对应账号即可（官方扩展已内置固定 `manifest.key`，`gcb-host register` 默认已绑定官方及本地开发内置固定 ID，无需重新复制绑定；仅使用未固定公钥的自建包时才需额外绑定 ID）。
 
@@ -110,7 +110,7 @@ gcb-setup install-agent all \
 
 现代浏览器默认启用 **后台标签页休眠与资源节流（Background Tab Throttling）**，操作系统也带有 **窗口遮挡检测（Window Occlusion）**。当你切到其他软件、把浏览器最小化或全屏遮挡时，浏览器可能冻结后台 JS 计时器与流式渲染，导致长回答暂停、切回才一次性刷出甚至连接超时。
 
-除了扩展已自动将工作标签页设为 `autoDiscardable: false`、且 `gcb-host` 自动拉起实例时已附加防节流启动参数外，强烈建议在你的日常浏览器中花 **3 分钟** 完成以下一次性白名单配置（`setup.html` 卡片 5 与 `gcb-setup.exe` 卡片 4 均内置了一键复制按钮）：
+除了扩展已自动将工作标签页设为 `autoDiscardable: false`、且 `gcb-host` 自动拉起实例时已附加防节流启动参数外，强烈建议在你的日常浏览器中花 **3 分钟** 完成以下一次性白名单配置（`setup.html` 卡片 5 与 `gcb-host.exe` 卡片 4 均内置了一键复制按钮）：
 
 ### 方法一：Google Chrome 浏览器
 1. **打开性能设置**：地址栏输入 `chrome://settings/performance` 并回车（或右上角 `⋮ -> 设置 -> 性能`）。
@@ -235,27 +235,27 @@ gcb-setup install-agent all \
 
 ## 6. 诊断与常用 CLI 命令（无头 / 批量环境）
 
-虽然日常桌面使用已支持自动拉起 Chrome 与弹窗授权，在脚本化预配或排查连接问题时仍可使用以下 CLI 命令（`gcb-setup` 与 `gcb-host` 均支持）：
+虽然日常桌面使用已支持自动拉起 Chrome 与弹窗授权，在脚本化预配或排查连接问题时仍可使用以下 `gcb-host` CLI 命令：
 
 ```bash
 # 1. 全链路体检与一键自愈修复（自动修补损坏的 Native Host 清单/路径、清理禁用防套娃目录、补齐 SKILL.md，并可按需接入已检测 IDE）
 gcb-host doctor --fix --connect-agents
-gcb-setup doctor-agent --fix
+gcb-host doctor-agent --fix
 
 # 2. 初始化独立隔离 Chrome 小号目录与防休眠启动脚本
-gcb-setup init-profile --bind-agent auto
+gcb-host init-profile --bind-agent auto
 
 # 3. 预检某个目录的归一化路径、Git 根目录探测结果及当前授权归属作用域（exact / scoped_child）
-gcb-setup resolve-workspace --dir "E:\winsegit\gemini-coding-bridge"
+gcb-host resolve-workspace --dir "E:\winsegit\gemini-coding-bridge"
 
 # 4. 命令行静默预授权顶层代码目录或单个仓库（无需等待首次弹窗）
-gcb-setup authorize-dir "E:\winsegit" --allow-subdirectories
+gcb-host authorize-dir "E:\winsegit" --allow-subdirectories
 ```
 
 ### 常见问题速查
 
 - **自动拉起了新的多账号 Chrome（`GCB_CHROME_USER_DATA_DIR`），但超时仍报 `GCB_BROWSER_OFFLINE`？**
-  请检查该独立 Chrome 数据目录中是否已安装并启用 Gemini Coding Bridge 扩展、是否已登录 Google 账号，以及 `gcb-setup doctor-agent` 中的 `extensionId` 是否与该 Chrome 实例里的扩展 ID 一致（使用源码构建时若未固定公钥，不同数据目录下的开发版扩展 ID 可能不同，只需用 `gcb-setup` 重新绑定该扩展 ID 即可）。
+  请检查该独立 Chrome 数据目录中是否已安装并启用 Gemini Coding Bridge 扩展、是否已登录 Google 账号，以及 `gcb-host doctor-agent` 中的 `extensionId` 是否与该 Chrome 实例里的扩展 ID 一致（使用源码构建时若未固定公钥，不同数据目录下的开发版扩展 ID 可能不同，只需用 `gcb-host register --extension-id <ID>` 重新绑定该扩展 ID 即可）。
 - **为什么提示 `WORKSPACE_REQUIRED`？**
   外部宿主未传 `workspace_dir`，且进程默认 `cwd` 落在了 `$HOME` / `%USERPROFILE%` / 系统盘根等危险退化目录。请在调用时传入明确的项目目录绝对路径，或在具体工程文件夹下启动 CLI Agent。
 - **为什么 `gcb_followup` 提示 `WORKSPACE_MISMATCH`？**

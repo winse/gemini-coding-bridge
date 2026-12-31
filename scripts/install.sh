@@ -18,7 +18,7 @@ usage() {
 Gemini Coding Bridge All-in-One Installer (macOS / Linux)
 
 Installs the unified single-binary `gcb-host` into ~/.local/share/gemini-coding-bridge,
-creates `gcb-setup` and `gcb-host` symlinks in ~/.local/bin, downloads & verifies the
+creates a `gcb-host` symlink in ~/.local/bin, downloads & verifies the
 official Chrome extension into ~/.local/share/gemini-coding-bridge/extension, and
 auto-binds Chrome Native Messaging with zero manual Extension ID copying.
 
@@ -29,11 +29,11 @@ Options:
   --version <vX.Y.Z>       Install a specific release tag (default: latest)
   --app-dir <dir>          Application directory for binary, manifest & unpacked extension
                            (default: ~/.local/share/gemini-coding-bridge)
-  --install-dir <dir>      PATH symlink directory for `gcb-host` and `gcb-setup`
+  --install-dir <dir>      PATH symlink directory for `gcb-host`
                            (default: ~/.local/bin)
   --extension-zip <path>   Extract a local extension .zip instead of downloading from GitHub
   --extension-id <id>      Optional extra 32-char Chrome Extension ID (default: auto-binds built-in IDs)
-  --agent <target>         Run `gcb-setup install-agent <target>` after install
+  --agent <target>         Run `gcb-host install-agent <target>` after install
                            (antigravity | cursor | codex | claude | auto | all)
   --open-dir               Open the unpacked Chrome extension directory in Finder / file manager
   --skip-extension         Skip downloading & unpacking the Chrome extension
@@ -221,11 +221,9 @@ if [[ -z "$HOST_BIN" ]]; then
 fi
 
 install -m 755 "$HOST_BIN" "${APP_DIR}/gcb-host"
-ln -sfn "gcb-host" "${APP_DIR}/gcb-setup"
 ln -sfn "${APP_DIR}/gcb-host" "${BIN_DIR}/gcb-host"
-ln -sfn "${APP_DIR}/gcb-host" "${BIN_DIR}/gcb-setup"
 echo "[OK] Installed unified binary ${APP_DIR}/gcb-host"
-echo "[OK] Created symlinks ${BIN_DIR}/gcb-host and ${BIN_DIR}/gcb-setup"
+echo "[OK] Created symlink ${BIN_DIR}/gcb-host -> ${APP_DIR}/gcb-host"
 
 SETUP_ARGS=(
   "install"
@@ -258,7 +256,7 @@ if [[ "$OPEN_DIR" == "1" ]]; then
   SETUP_ARGS+=("--open-dir")
 fi
 
-"${APP_DIR}/gcb-setup" "${SETUP_ARGS[@]}"
+"${APP_DIR}/gcb-host" "${SETUP_ARGS[@]}"
 
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo ""

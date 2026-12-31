@@ -1,5 +1,5 @@
-﻿# Gemini Coding Bridge - Windows 11 桌面端一页式图形初始化配置向导 (WinForms STA)
-# 双击 Launch-Setup.cmd 启动：在一个窗口内完成环境检查、扩展目录定位、32位扩展ID填写、初始项目授权与 HKCU 注册。
+# Gemini Coding Bridge - Windows 11 旧版备用图形初始化向导 (WinForms STA)
+# 推荐直接双击运行 gcb-host.exe（默认进入原生 Rust Setup GUI 一键下载扩展并自动绑定）。
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"

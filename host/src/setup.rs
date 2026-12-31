@@ -238,14 +238,6 @@ pub fn host_executable_filename() -> &'static str {
     }
 }
 
-pub fn setup_executable_filename() -> &'static str {
-    if cfg!(windows) {
-        "gcb-setup.exe"
-    } else {
-        "gcb-setup"
-    }
-}
-
 fn read_manifest_allowed_extension_ids(manifest_path: &Path) -> Vec<String> {
     let Ok(raw) = fs::read_to_string(manifest_path) else {
         return Vec::new();
@@ -462,97 +454,7 @@ pub fn deploy_host_executable(source_exe: &Path, install_dir: &Path) -> HostResu
     Ok((normalize_manifest_exe_path(&target_exe), true))
 }
 
-/// Ensures `install_dir/gcb-setup(.exe)` points to the single unified `gcb-host(.exe)` binary:
-/// - Unix (Linux/macOS): creates a symlink (`gcb-setup -> gcb-host` or absolute path).
-/// - Windows: creates an NTFS hardlink (`gcb-setup.exe -> gcb-host.exe`), falling back to copy on non-NTFS volumes.
-pub fn ensure_setup_binary_link(install_dir: &Path, host_exe: &Path) -> HostResult<PathBuf> {
-    if !host_exe.is_file() {
-        return Err(HostError::invalid_args(format!(
-            "无法创建 gcb-setup 链接：目标二进制不存在 '{}'",
-            host_exe.display()
-        )));
-    }
-    fs::create_dir_all(install_dir).map_err(|e| {
-        HostError::permission_denied(format!("无法创建安装目录 '{}': {e}", install_dir.display()))
-    })?;
-
-    let link_path = install_dir.join(setup_executable_filename());
-    let link_is_symlink = fs::symlink_metadata(&link_path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if same_path(&link_path, host_exe) {
-        return Ok(if link_is_symlink {
-            link_path
-        } else {
-            normalize_manifest_exe_path(&link_path)
-        });
-    }
-
-    #[cfg(unix)]
-    {
-        let link_target: PathBuf = match host_exe.parent() {
-            Some(parent) if same_path(parent, install_dir) => {
-                PathBuf::from(host_executable_filename())
-            }
-            _ => normalize_manifest_exe_path(host_exe),
-        };
-        let tmp_link = install_dir.join(format!(".gcb-setup.link.{}", std::process::id()));
-        let _ = fs::remove_file(&tmp_link);
-        std::os::unix::fs::symlink(&link_target, &tmp_link).map_err(|e| {
-            HostError::permission_denied(format!(
-                "创建软链接 '{}' -> '{}' 失败: {e}",
-                link_path.display(),
-                link_target.display()
-            ))
-        })?;
-        if let Err(err) = fs::rename(&tmp_link, &link_path) {
-            let _ = fs::remove_file(&tmp_link);
-            return Err(HostError::permission_denied(format!(
-                "替换软链接 '{}' 失败: {err}",
-                link_path.display()
-            )));
-        }
-        Ok(link_path)
-    }
-
-    #[cfg(windows)]
-    {
-        if link_path.is_file() {
-            if let (Some(src_h), Some(dst_h)) = (sha256_file(host_exe), sha256_file(&link_path)) {
-                if src_h == dst_h {
-                    return Ok(normalize_manifest_exe_path(&link_path));
-                }
-            }
-        }
-        let tmp_link = install_dir.join(format!("gcb-setup.tmp-{}.exe", std::process::id()));
-        let _ = fs::remove_file(&tmp_link);
-        if fs::hard_link(host_exe, &tmp_link).is_err() {
-            fs::copy(host_exe, &tmp_link).map_err(|e| {
-                HostError::permission_denied(format!(
-                    "无法创建 gcb-setup.exe 副本 '{}': {e}",
-                    link_path.display()
-                ))
-            })?;
-        }
-        if link_path.exists() {
-            let parked = install_dir.join(format!("gcb-setup.old-{}.exe", std::process::id()));
-            let _ = fs::remove_file(&parked);
-            if fs::remove_file(&link_path).is_err() {
-                let _ = fs::rename(&link_path, &parked);
-            }
-        }
-        if let Err(err) = fs::rename(&tmp_link, &link_path) {
-            let _ = fs::remove_file(&tmp_link);
-            return Err(HostError::permission_denied(format!(
-                "无法落盘 gcb-setup.exe '{}': {err}",
-                link_path.display()
-            )));
-        }
-        Ok(normalize_manifest_exe_path(&link_path))
-    }
-}
-
-/// On Unix (macOS / Linux), creates `gcb-host` and `gcb-setup` symlinks inside `bin_dir` (e.g. `~/.local/bin`)
+/// On Unix (macOS / Linux), creates a `gcb-host` symlink inside `bin_dir` (e.g. `~/.local/bin`)
 /// pointing to the unified `host_exe` binary in `install_dir`. On Windows returns an empty list.
 pub fn install_unix_path_symlinks(host_exe: &Path, bin_dir: &Path) -> HostResult<Vec<String>> {
     #[cfg(not(unix))]
@@ -576,44 +478,38 @@ pub fn install_unix_path_symlinks(host_exe: &Path, bin_dir: &Path) -> HostResult
             ))
         })?;
         let canonical_host = normalize_manifest_exe_path(host_exe);
-        let mut created = Vec::new();
-        for name in [host_executable_filename(), setup_executable_filename()] {
-            let link_path = bin_dir.join(name);
-            // Never overwrite the actual host binary with a self-referencing symlink when bin_dir == install_dir.
-            if !fs::symlink_metadata(&link_path)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-                && link_path.is_file()
-                && same_path(&link_path, &canonical_host)
-            {
-                created.push(link_path.to_string_lossy().into_owned());
-                continue;
-            }
-            let target = match canonical_host.parent() {
-                Some(parent) if same_path(parent, bin_dir) => {
-                    PathBuf::from(host_executable_filename())
-                }
-                _ => canonical_host.clone(),
-            };
-            let tmp_link = bin_dir.join(format!(".{name}.link.{}", std::process::id()));
-            let _ = fs::remove_file(&tmp_link);
-            std::os::unix::fs::symlink(&target, &tmp_link).map_err(|e| {
-                HostError::permission_denied(format!(
-                    "创建 PATH 软链接 '{}' -> '{}' 失败: {e}",
-                    link_path.display(),
-                    target.display()
-                ))
-            })?;
-            if let Err(err) = fs::rename(&tmp_link, &link_path) {
-                let _ = fs::remove_file(&tmp_link);
-                return Err(HostError::permission_denied(format!(
-                    "替换 PATH 软链接 '{}' 失败: {err}",
-                    link_path.display()
-                )));
-            }
-            created.push(link_path.to_string_lossy().into_owned());
+        let name = host_executable_filename();
+        let link_path = bin_dir.join(name);
+        // Never overwrite the actual host binary with a self-referencing symlink when bin_dir == install_dir.
+        if !fs::symlink_metadata(&link_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+            && link_path.is_file()
+            && same_path(&link_path, &canonical_host)
+        {
+            return Ok(vec![link_path.to_string_lossy().into_owned()]);
         }
-        Ok(created)
+        let target = match canonical_host.parent() {
+            Some(parent) if same_path(parent, bin_dir) => PathBuf::from(name),
+            _ => canonical_host.clone(),
+        };
+        let tmp_link = bin_dir.join(format!(".{name}.link.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(&target, &tmp_link).map_err(|e| {
+            HostError::permission_denied(format!(
+                "创建 PATH 软链接 '{}' -> '{}' 失败: {e}",
+                link_path.display(),
+                target.display()
+            ))
+        })?;
+        if let Err(err) = fs::rename(&tmp_link, &link_path) {
+            let _ = fs::remove_file(&tmp_link);
+            return Err(HostError::permission_denied(format!(
+                "替换 PATH 软链接 '{}' 失败: {err}",
+                link_path.display()
+            )));
+        }
+        Ok(vec![link_path.to_string_lossy().into_owned()])
     }
 }
 
@@ -647,8 +543,7 @@ pub fn discover_host_executable(install_dir: &Path) -> Option<PathBuf> {
         return Some(normalize_manifest_exe_path(&found));
     }
 
-    // Because `gcb-host` and `gcb-setup` are compiled as a single multi-call binary, the running
-    // executable itself is a valid Host binary when invoked directly as `gcb-setup` or `gcb-host`.
+    // The running `gcb-host` executable itself is the unified Host & Setup binary.
     if let Ok(cur) = std::env::current_exe() {
         if cur.is_file() {
             let stem = cur
@@ -656,7 +551,7 @@ pub fn discover_host_executable(install_dir: &Path) -> Option<PathBuf> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if stem == "gcb-host" || stem == "gcb-setup" || stem == "setup" {
+            if stem == "gcb-host" {
                 return Some(normalize_manifest_exe_path(&cur));
             }
         }
@@ -726,7 +621,7 @@ pub fn inspect_setup_snapshot(install_dir: &Path, data_dir: &Path) -> SetupSnaps
 pub struct UnifiedInstallOptions {
     pub install_dir: PathBuf,
     pub data_dir: PathBuf,
-    /// On Unix, directory to place `gcb-host` and `gcb-setup` symlinks (e.g. `~/.local/bin`).
+    /// On Unix, directory to place the `gcb-host` symlink (e.g. `~/.local/bin`).
     pub bin_dir: Option<PathBuf>,
     pub home_override: Option<PathBuf>,
     pub source_host_exe: Option<PathBuf>,
@@ -746,7 +641,6 @@ pub struct UnifiedInstallReport {
     pub ok: bool,
     pub install_dir: String,
     pub host_exe_path: String,
-    pub setup_link_path: String,
     pub path_symlinks: Vec<String>,
     pub host_copied: bool,
     pub extension_dir: String,
@@ -761,7 +655,7 @@ pub struct UnifiedInstallReport {
 }
 
 /// All-in-one Setup flow:
-/// 1. Deploys the single unified `gcb-host` binary and creates the `gcb-setup` symlink/hardlink (plus `~/.local/bin` symlinks on Unix).
+/// 1. Deploys the single unified `gcb-host` binary (plus `~/.local/bin/gcb-host` symlink on Unix).
 /// 2. Downloads, SHA-256 verifies, and extracts the official Chrome extension into `<install_dir>/extension` (or extracts offline `--zip`).
 /// 3. Auto-binds Chrome Native Messaging Host with built-in fixed IDs (no manual 32-char ID copying required).
 /// 4. Optionally connects external IDEs (`--agent auto|all|...`) and runs `doctor`.
@@ -792,7 +686,6 @@ pub fn run_unified_setup_install(mut opts: UnifiedInstallOptions) -> HostResult<
         (normalize_manifest_exe_path(&source_host_exe), false)
     };
 
-    let setup_link = ensure_setup_binary_link(&opts.install_dir, &resolved_host_exe)?;
     let path_symlinks = if let Some(ref bin_dir) = opts.bin_dir {
         install_unix_path_symlinks(&resolved_host_exe, bin_dir)?
     } else {
@@ -868,7 +761,6 @@ pub fn run_unified_setup_install(mut opts: UnifiedInstallOptions) -> HostResult<
             .to_string_lossy()
             .into_owned(),
         host_exe_path: resolved_host_exe.to_string_lossy().into_owned(),
-        setup_link_path: setup_link.to_string_lossy().into_owned(),
         path_symlinks,
         host_copied,
         extension_dir: final_ext_dir,
@@ -884,12 +776,11 @@ pub fn format_unified_install_human_summary(report: &UnifiedInstallReport) -> St
     let mut lines = Vec::new();
     lines.push("====================================================================".to_string());
     lines.push(format!(
-        "[OK] Gemini Coding Bridge 安装与绑定完成！(Host v{})",
+        "[OK] Gemini Coding Bridge 安装与绑定完成！(gcb-host v{})",
         crate::rpc::HOST_VERSION
     ));
     lines.push("====================================================================".to_string());
-    lines.push(format!("  本地助手 (Host)  : {}", report.host_exe_path));
-    lines.push(format!("  配置入口 (Setup) : {}", report.setup_link_path));
+    lines.push(format!("  本地助手 / Setup : {}", report.host_exe_path));
     if !report.path_symlinks.is_empty() {
         lines.push(format!(
             "  PATH 软链接      : {}",
@@ -936,7 +827,7 @@ pub fn format_unified_install_human_summary(report: &UnifiedInstallReport) -> St
     lines.push(String::new());
     if report.agents.is_none() {
         lines.push("可选：接入 Cursor / Claude Code / Codex / Antigravity（gcb-dock）：".to_string());
-        lines.push("  gcb-setup install-agent auto".to_string());
+        lines.push("  gcb-host install-agent auto".to_string());
     } else if let Some(ref agents) = report.agents {
         let names: Vec<&str> = agents.agents.iter().map(|a| a.agent.as_str()).collect();
         lines.push(format!("已自动接入 IDE / CLI (gcb-dock): {}", names.join(", ")));
@@ -2063,7 +1954,7 @@ fn manifest_missing_builtin_origins(manifest_path: &Path) -> bool {
     })
 }
 
-/// Unified diagnostic & self-healing command (`gcb-host doctor [--fix]` & `gcb-setup doctor-agent [--fix]`).
+/// Unified diagnostic & self-healing command (`gcb-host doctor [--fix]` & `gcb-host doctor-agent [--fix]`).
 /// When `opts.fix` is true:
 /// 1. Repairs missing/corrupt Native Messaging manifest, stale `gcb-host` path, missing built-in 3-flavor
 ///    fixed `allowed_origins` (preserving any existing valid custom IDs), and broken HKCU / Unix registration.
@@ -2314,7 +2205,7 @@ pub fn run_doctor_agent(
     })
 }
 
-/// V12 P2.2: One-click isolated Chrome profile initializer (`gcb-setup init-profile`).
+/// V12 P2.2: One-click isolated Chrome profile initializer (`gcb-host init-profile`).
 #[derive(Debug, Clone)]
 pub struct InitProfileOptions {
     pub profile_dir: Option<PathBuf>,
@@ -2433,7 +2324,7 @@ pub fn run_init_chrome_profile(opts: InitProfileOptions) -> HostResult<InitProfi
     }
 
     let install_agent_command = format!(
-        "gcb-setup install-agent all --chrome-user-data-dir \"{}\"",
+        "gcb-host install-agent all --chrome-user-data-dir \"{}\"",
         profile_str
     );
 
@@ -2649,7 +2540,7 @@ pub fn inspect_flow_studio_link(
     } else if exists && !is_link {
         "Downloads/FlowStudio exists as a regular directory (not a Google Drive junction/symlink). Move existing files to Drive first if you want zero-copy cloud sync.".to_string()
     } else {
-        "Downloads/FlowStudio link is not configured yet; run `gcb-setup init-flow-studio --drive-dir <path>` or the recommended command.".to_string()
+        "Downloads/FlowStudio link is not configured yet; run `gcb-host init-flow-studio --drive-dir <path>` or the recommended command.".to_string()
     };
 
     FlowStudioLinkReport {
@@ -2786,9 +2677,8 @@ pub fn setup_flow_studio_link(
     Ok(report)
 }
 
-/// Shared CLI dispatcher for setup subcommands (`install`, `download-extension`, `install-agent`,
-/// `resolve-workspace`, `authorize-dir`, `doctor-agent`, `init-profile`, `init-flow-studio`),
-/// callable from both `gcb-setup` and `gcb-host`.
+/// Shared CLI dispatcher for `gcb-host` setup & management subcommands (`install`, `download-extension`,
+/// `install-agent`, `resolve-workspace`, `authorize-dir`, `doctor-agent`, `init-profile`, `init-flow-studio`).
 pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
     let sub = args.get(1)?.as_str();
     if !matches!(
@@ -3145,7 +3035,7 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                 .or_else(|| positional.into_iter().next())
                 .unwrap_or_default();
             if raw_dir.trim().is_empty() {
-                eprintln!("Usage: gcb-setup authorize-dir <path> [--allow-subdirectories]");
+                eprintln!("Usage: gcb-host authorize-dir <path> [--allow-subdirectories]");
                 return Some(1);
             }
             let allow = if args.iter().any(|a| a == "--no-subdirectories") {
@@ -3171,7 +3061,7 @@ pub fn try_handle_v8_agent_cli(args: &[String]) -> Option<i32> {
                 .or_else(|| positional.into_iter().next())
                 .unwrap_or_default();
             if raw_dir.trim().is_empty() {
-                eprintln!("Usage: gcb-setup resolve-workspace --dir <path>");
+                eprintln!("Usage: gcb-host resolve-workspace --dir <path>");
                 return Some(1);
             }
             match run_resolve_workspace_cli(&data_dir, &raw_dir) {

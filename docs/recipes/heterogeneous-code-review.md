@@ -7,7 +7,7 @@ When the same model writes a complex refactor and also reviews it, it often repe
 ## Prerequisites
 
 * Install the official Chrome extension (`google` flavor: Gemini Web + Google AI Studio) and stay signed in to your Google account. *(Local source developers running `all` / `chatgpt` dev builds can also target `chatgpt`.)*
-* Ensure `gcb-dock` is registered (`gcb-setup install-agent auto`).
+* Ensure `gcb-dock` is registered (`gcb-host install-agent auto`).
 
 ## Copy-Paste Prompt (in Claude Code / Cursor / Codex)
 

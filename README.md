@@ -40,10 +40,10 @@ Follow these **3 main steps** to install and connect (**Setup handles everything
 
 ### Step 1: Run Setup (All-in-One Installer, Pick One Method for Your OS)
 
-Setup installs the unified single binary (`gcb-host` + `gcb-setup` symlink/link), verifies checksums against `SHA256SUMS.txt`, downloads and unpacks the official Chrome extension, and registers Native Messaging automatically. For manual downloads from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**, verify the file against that release's `SHA256SUMS.txt`.
+All platforms ship a single unified **`gcb-host`** binary whose **default interactive behavior is Setup** (double-clicking `gcb-host.exe` on Windows opens the Setup GUI; running `gcb-host` in a terminal on macOS/Linux runs the all-in-one installer). Setup deploys `gcb-host`, verifies checksums against `SHA256SUMS.txt`, downloads and unpacks the official Chrome extension, and registers Native Messaging automatically. For manual downloads from **[GitHub Releases](https://github.com/winse/gemini-coding-bridge/releases)**, verify the file against that release's `SHA256SUMS.txt`.
 
 * **Windows (choose one)**:
-  * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Setup-v*-windows-x64.exe` (no admin required, zero Extension ID prompts; automatically downloads & unpacks the extension to `%LOCALAPPDATA%\GeminiCodingBridge\extension` and opens Setup with a one-click folder button).
+  * **GUI Installer (Recommended)**: download and run `GeminiCodingBridge-Setup-v*-windows-x64.exe` (no admin required, zero Extension ID prompts; automatically launches `gcb-host.exe` to download & unpack the extension to `%LOCALAPPDATA%\GeminiCodingBridge\extension` with a one-click folder button). For portable use, extract `GeminiCodingBridge-Setup-v*-windows-x64.zip` and double-click `gcb-host.exe` directly.
   * **PowerShell one-liner**:
     ```powershell
     irm https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.ps1 | iex
@@ -53,7 +53,7 @@ Setup installs the unified single binary (`gcb-host` + `gcb-setup` symlink/link)
     ```bash
     curl -fsSL https://raw.githubusercontent.com/winse/gemini-coding-bridge/main/scripts/install.sh | bash
     ```
-  * **Standalone Setup archive**: download and extract `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz` (double-click `GeminiCodingBridge-Setup.command`) or `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz` (run `./setup.sh`). It installs `gcb-host`, symlinks `gcb-setup` & `gcb-host` into `~/.local/bin`, unpacks the extension to `~/.local/share/gemini-coding-bridge/extension`, and binds Chrome automatically.
+  * **Standalone Setup archive**: download and extract `GeminiCodingBridge-Setup-v*-macos-arm64.tar.gz` (double-click `GeminiCodingBridge-Setup.command` or run `./gcb-host`) or `GeminiCodingBridge-Setup-v*-linux-x64.tar.gz` (run `./setup.sh` or `./gcb-host`). It installs `gcb-host`, symlinks `~/.local/bin/gcb-host`, unpacks the extension to `~/.local/share/gemini-coding-bridge/extension`, and binds Chrome automatically.
 
 ### Step 2: Load the Unpacked Extension in Chrome (One Click)
 
@@ -65,19 +65,19 @@ Setup installs the unified single binary (`gcb-host` + `gcb-setup` symlink/link)
 
 ### Step 3: Start Using & Connect Your Main IDE / CLI
 
-1. Sign in to **Gemini Web** or **Google AI Studio** and check the Host connection in extension settings. Authorize just the project folder you intend to share. If the folder picker is unavailable, run `gcb-setup authorize-dir "/absolute/path/to/project"` and reconnect.
+1. Sign in to **Gemini Web** or **Google AI Studio** and check the Host connection in extension settings. Authorize just the project folder you intend to share. If the folder picker is unavailable, run `gcb-host authorize-dir "/absolute/path/to/project"` and reconnect.
 2. **Connect Your IDE / CLI (`gcb-dock`, Optional & Recommended)**: auto-detect installed hosts (Cursor, Claude Code, Codex, Antigravity) with one command:
    ```bash
    # Auto-detect installed agents (or specify: antigravity | cursor | codex | claude | all)
-   gcb-setup install-agent auto
+   gcb-host install-agent auto
    ```
    Pure local workspace & lesson tools (`search`, `read_files`, `edit_files`, `lesson_search`, etc.) run **offline in Rust** — Chrome is launched on demand **only** when `gcb_dispatch` delegates a task to a web model and no live browser session is connected.
 
 ### Optional
 
-* **Isolated secondary Chrome profile**: run `gcb-setup init-profile` to initialize `~/.gcb/chrome-profile` with a dedicated anti-throttling launcher (see the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)**).
+* **Isolated secondary Chrome profile**: run `gcb-host init-profile` to initialize `~/.gcb/chrome-profile` with a dedicated anti-throttling launcher (see the **[GCB Dock Guide](./docs/DOCK_GUIDE.md)**).
 * Run `gcb-host doctor` to check registration. Add `--fix` to repair it and `--connect-agents` if you want to update IDE connections.
-* For a poetry video, ask Gemini to break the poem into shots. Sign in to Flow, check the available credits, then preview the selection. Confirm cumulative image and video request limits and the number of candidates per image request before trying one shot. Check the local download folder with `gcb-setup init-flow-studio --check`.
+* For a poetry video, ask Gemini to break the poem into shots. Sign in to Flow, check the available credits, then preview the selection. Confirm cumulative image and video request limits and the number of candidates per image request before trying one shot. Check the local download folder with `gcb-host init-flow-studio --check`.
 
 ---
 
@@ -135,18 +135,18 @@ Open Gemini Web or Google AI Studio and toggle the split/fullscreen 3-pane workb
 
 * When the Workbench reports `paused_needs_human`, check the site for a CAPTCHA, an expired login or a rate limit before resuming. Site selector overrides live in `~/.gcb/selector-overrides.json`.
 
-> **Account Hygiene Note**: GCB automates your browser session on web models you already subscribe to. For heavy `gcb-dock` delegation, run `gcb-setup init-profile` to spin up an isolated secondary Chrome profile (`~/.gcb/chrome-profile`).
+> **Account Hygiene Note**: GCB automates your browser session on web models you already subscribe to. For heavy `gcb-dock` delegation, run `gcb-host init-profile` to spin up an isolated secondary Chrome profile (`~/.gcb/chrome-profile`).
 
 ---
 
 <details>
 <summary><strong>Build from Source & Local Dev Flavors</strong></summary>
 
-### 1. Build the Rust Native Host (Single Binary for Both `gcb-host` & `gcb-setup`)
+### 1. Build the Rust Native Host (Single Unified `gcb-host` Binary)
 
 ```bash
 cd host && cargo build --release --bin gcb-host
-# Optional: create symlink (Unix) or hardlink (Windows) for `gcb-setup`, or run `gcb-host setup` directly
+# Running `gcb-host` directly (or double-clicking `gcb-host.exe` on Windows) launches Setup by default.
 ```
 
 ### 2. Build the Chrome MV3 Extension

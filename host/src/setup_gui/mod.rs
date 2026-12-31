@@ -3,8 +3,8 @@ mod dialogs;
 use self::dialogs::{pick_path_dialog, show_browser_keepalive_guide, write_clipboard_text};
 use crate::resolve_default_data_dir;
 use crate::setup::{
-    discover_host_executable, ensure_setup_binary_link, format_unified_install_human_summary,
-    inspect_setup_snapshot, resolve_extension_dir, run_authorize_dir, run_init_chrome_profile,
+    discover_host_executable, format_unified_install_human_summary, inspect_setup_snapshot,
+    resolve_extension_dir, run_authorize_dir, run_init_chrome_profile,
     run_install_agent_with_chrome_opts, run_setup_bind, run_setup_unregister,
     run_unified_setup_install, AgentChromeEnvOptions, BindOptions, ExtensionInstallOptions,
     InitProfileOptions, LocalWorkspaceDetail, SetupSnapshot, UnifiedInstallOptions,
@@ -780,11 +780,7 @@ fn handle_bind_only(hwnd: HWND, state: &mut AppState) {
         initial_workspace: initial_workspace.clone(),
         allow_send_to_gemini: true,
     }) {
-        Ok(report) => {
-            let _ = ensure_setup_binary_link(
-                &state.install_dir,
-                std::path::Path::new(&report.setup.host_exe_path),
-            );
+        Ok(_report) => {
             if let Some(ref ws_path) = initial_workspace {
                 let allow_sub = is_checked(state.chk_allow_subdirs);
                 let _ = run_authorize_dir(&state.data_dir, ws_path, allow_sub);
@@ -1066,7 +1062,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         hinst,
         "STATIC",
         &format!(
-            "Gemini Coding Bridge Setup (v{}) · 一站式扩展安装、Host 绑定与 Dock 协同",
+            "Gemini Coding Bridge (gcb-host v{}) · 一站式扩展安装、Host 绑定与 Dock 协同",
             crate::rpc::HOST_VERSION
         ),
         SS_LEFT,
@@ -1243,7 +1239,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         hwnd,
         hinst,
         "BUTTON",
-        "自动部署并同步 gcb-host.exe 与 gcb-setup.exe 到默认安装目录",
+        "自动部署并同步 gcb-host.exe 到默认安装目录",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         0,
         s(34),

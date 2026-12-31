@@ -3,8 +3,8 @@
     Gemini Coding Bridge All-in-One Windows PowerShell Installer.
 .DESCRIPTION
     Downloads the unified Windows x64 Setup archive from GitHub Releases, verifies SHA256SUMS.txt,
-    installs the single binary gcb-host.exe + gcb-setup.exe hardlink to %LOCALAPPDATA%\GeminiCodingBridge,
-    adds it to User PATH, and invokes `gcb-setup.exe install` to download, SHA-256 verify, and extract
+    installs the single binary gcb-host.exe to %LOCALAPPDATA%\GeminiCodingBridge,
+    adds it to User PATH, and invokes `gcb-host.exe install` to download, SHA-256 verify, and extract
     the official Chrome extension into %LOCALAPPDATA%\GeminiCodingBridge\extension and auto-bind
     Chrome Native Messaging (zero manual Extension ID copying).
 .EXAMPLE
@@ -101,19 +101,8 @@ try {
     }
 
     $HostExe = Join-Path $InstallDir "gcb-host.exe"
-    $SetupExe = Join-Path $InstallDir "gcb-setup.exe"
     Copy-Item -Path $HostBin.FullName -Destination $HostExe -Force
     Write-Host "[OK] Installed $HostExe" -ForegroundColor Green
-
-    if (Test-Path -LiteralPath $SetupExe) {
-        Remove-Item -LiteralPath $SetupExe -Force -ErrorAction SilentlyContinue
-    }
-    try {
-        New-Item -ItemType HardLink -Path $SetupExe -Target $HostExe -Force | Out-Null
-    } catch {
-        Copy-Item -Path $HostExe -Destination $SetupExe -Force
-    }
-    Write-Host "[OK] Linked $SetupExe -> gcb-host.exe" -ForegroundColor Green
 
     if (-not $SkipPathUpdate) {
         $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -159,13 +148,13 @@ try {
         $SetupArgs += "--open-dir"
     }
 
-    & $SetupExe @SetupArgs
+    & $HostExe @SetupArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "gcb-setup install exited with code $LASTEXITCODE."
+        throw "gcb-host install exited with code $LASTEXITCODE."
     }
 
-    if ($LaunchSetup -and (Test-Path $SetupExe)) {
-        Start-Process -FilePath $SetupExe
+    if ($LaunchSetup -and (Test-Path $HostExe)) {
+        Start-Process -FilePath $HostExe -ArgumentList "--gui"
     }
 }
 finally {

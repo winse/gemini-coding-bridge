@@ -13,6 +13,6 @@ These copy-paste recipes show the three highest-leverage workflows unlocked by *
 1. Install the official Chrome extension (`google` flavor: Gemini Web + Google AI Studio) from GitHub Releases. *(Note: `chatgpt` / `all` flavors are reserved for local source development only.)*
 2. Connect your IDE / CLI once:
    ```bash
-   gcb-setup install-agent all
+   gcb-host install-agent all
    ```
 3. See [GCB Dock Guide](../DOCK_GUIDE.md) for dedicated multi-account Chrome profiles (`--chrome-user-data-dir`) and background keep-alive tips.

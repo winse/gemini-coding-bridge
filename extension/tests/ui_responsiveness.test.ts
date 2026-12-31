@@ -302,7 +302,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
     }
   });
 
-  it('streamlines setup registration: replaces script copy with gcb-setup.exe binding flow and auto-polls on ID copy', () => {
+  it('streamlines setup registration: replaces script copy with gcb-host.exe binding flow and auto-polls on ID copy', () => {
     const root = document.createElement('div');
     document.body.appendChild(root);
 
@@ -315,7 +315,7 @@ describe('UI Button Hit Targets, Typography Scale & Responsiveness Optimizations
       openGeminiWeb: vi.fn(async () => undefined),
     });
 
-    // No script generation box; desktop gcb-setup.exe binding card is shown
+    // No script generation box; desktop gcb-host.exe binding card is shown
     expect(root.querySelector('[data-testid="card-generated-script"]')).toBeNull();
     expect(root.querySelector('[data-testid="card-desktop-bind"]')).not.toBeNull();
 

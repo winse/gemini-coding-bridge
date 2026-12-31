@@ -63,7 +63,7 @@ jobs:
       - name: Run unit, contract & integration tests
         run: cargo test
 
-      - name: Verify Windows multi-call Setup link & PowerShell installer syntax
+      - name: Verify Windows unified gcb-host binary, PowerShell installer & portable zip
         if: runner.os == 'Windows'
         working-directory: .
         shell: pwsh
@@ -76,14 +76,7 @@ jobs:
           if ($hostVer -ne "gcb-host $ver") { throw "Unexpected gcb-host --version: $hostVer" }
 
           $subVer = (& $hostExe setup --version).Trim()
-          if ($subVer -ne "gcb-setup $ver") { throw "Unexpected gcb-host setup --version: $subVer" }
-
-          $tmpDir = Join-Path $env:RUNNER_TEMP 'gcb-ci-setup-link'
-          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-          $linkExe = Join-Path $tmpDir 'gcb-setup.exe'
-          New-Item -ItemType HardLink -Path $linkExe -Target $hostExe -Force | Out-Null
-          $linkVer = (& $linkExe --version).Trim()
-          if ($linkVer -ne "gcb-setup $ver") { throw "Unexpected linked gcb-setup --version: $linkVer" }
+          if ($subVer -ne "gcb-host $ver") { throw "Unexpected gcb-host setup --version: $subVer" }
 
           $parseErrors = $null
           [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts\install.ps1').Path, [ref]$null, [ref]$parseErrors) | Out-Null
@@ -92,14 +85,13 @@ jobs:
           $stage = "staging\GeminiCodingBridge-Setup-v$ver-windows-x64"
           New-Item -ItemType Directory -Force -Path $stage, 'ci-assets' | Out-Null
           Copy-Item $hostExe $stage
-          Copy-Item 'installer\windows\Launch-Setup.cmd' $stage
           Copy-Item 'installer\windows\register-host.ps1' $stage
           Copy-Item 'installer\windows\unregister-host.ps1' $stage
           Copy-Item 'docs\INSTALL_WINDOWS.md' $stage
           Compress-Archive -Path "$stage\*" -DestinationPath "ci-assets\GeminiCodingBridge-Setup-v$ver-windows-x64.zip" -Force
-          Write-Host "[OK] Verified Windows unified binary & portable Setup zip (v$ver)."
+          Write-Host "[OK] Verified Windows unified gcb-host binary & portable Setup zip (v$ver)."
 
-      - name: Verify Unix multi-call symlink, shell scripts & Setup archive
+      - name: Verify Unix unified gcb-host binary, shell scripts & Setup archive
         if: runner.os != 'Windows'
         working-directory: .
         shell: bash
@@ -112,7 +104,6 @@ jobs:
           mkdir -p "staging/${NAME}" ci-assets
           cp host/target/release/gcb-host "staging/${NAME}/"
           chmod +x "staging/${NAME}/gcb-host"
-          ln -s "gcb-host" "staging/${NAME}/gcb-setup"
           if [ "${{ matrix.target_name }}" = "macos-arm64" ]; then
             cp installer/macos/GeminiCodingBridge-Setup.command "staging/${NAME}/"
             chmod +x "staging/${NAME}/GeminiCodingBridge-Setup.command"
@@ -123,13 +114,13 @@ jobs:
           cp README.md "staging/${NAME}/"
 
           HOST_VER="$("staging/${NAME}/gcb-host" --version)"
-          SETUP_VER="$("staging/${NAME}/gcb-setup" --version)"
+          SUB_VER="$("staging/${NAME}/gcb-host" setup --version)"
           test "$HOST_VER" = "gcb-host ${VER}"
-          test "$SETUP_VER" = "gcb-setup ${VER}"
+          test "$SUB_VER" = "gcb-host ${VER}"
 
           COPYFILE_DISABLE=1 tar -C staging -czf "ci-assets/${NAME}.tar.gz" "${NAME}"
-          tar -tvzf "ci-assets/${NAME}.tar.gz" | grep -F "gcb-setup -> gcb-host"
-          echo "[OK] Verified Unix unified binary, symlink & Setup tar.gz (${NAME}.tar.gz)."
+          tar -tvzf "ci-assets/${NAME}.tar.gz" | grep -F "${NAME}/gcb-host"
+          echo "[OK] Verified Unix unified gcb-host binary & Setup tar.gz (${NAME}.tar.gz)."
 
       - uses: actions/setup-node@v5
         if: runner.os == 'Linux'
@@ -173,7 +164,7 @@ jobs:
       - name: Upload Setup package artifact
         uses: actions/upload-artifact@v6
         with:
-          name: gcb-setup-${{ matrix.target_name }}
+          name: gcb-host-package-${{ matrix.target_name }}
           path: ci-assets/*
           if-no-files-found: error
           retention-days: 14

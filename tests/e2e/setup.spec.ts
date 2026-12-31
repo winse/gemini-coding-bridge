@@ -22,7 +22,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
 
   test.beforeAll(async () => {
     const repoRoot = resolve(__dirname, '../..');
-    tempRoot = mkdtempSync(join(tmpdir(), 'gcb-setup-e2e-'));
+    tempRoot = mkdtempSync(join(tmpdir(), 'gcb-host-setup-e2e-'));
     installDir = join(tempRoot, 'install');
     hostDataDir = join(tempRoot, 'data');
     workspaceDir = join(tempRoot, 'order-service');
@@ -166,7 +166,7 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
     `;
 
     await page.context().route('**/*', route => route.abort());
-    await page.route('https://gemini.google.com/gcb-setup-preview', async (route) => {
+    await page.route('https://gemini.google.com/gcb-host-setup-preview', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'text/html; charset=utf-8',
@@ -174,13 +174,13 @@ test.describe('One-Page Initialization & Registration Configurator E2E', () => {
       });
     });
 
-    await page.goto('https://gemini.google.com/gcb-setup-preview');
+    await page.goto('https://gemini.google.com/gcb-host-setup-preview');
     await page.addScriptTag({ content: setupBundleJs });
     await page.evaluate(() => (window as unknown as { __bootSetupWizard: () => void }).__bootSetupWizard());
 
-    // 1. Verify auto-detected 32-char Extension ID & desktop gcb-setup.exe binding card (no script copy)
+    // 1. Verify auto-detected 32-char Extension ID & desktop gcb-host.exe binding card (no script copy)
     await expect(page.getByTestId('input-extension-id')).toHaveValue(TEST_EXT_ID);
-    await expect(page.getByTestId('card-desktop-bind')).toContainText('gcb-setup.exe');
+    await expect(page.getByTestId('card-desktop-bind')).toContainText('gcb-host.exe');
     await expect(page.getByTestId('generated-code-box')).toHaveCount(0);
 
     // Capture Screenshot 1: Unregistered Overview State

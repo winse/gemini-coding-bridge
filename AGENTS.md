@@ -9,7 +9,7 @@
   2. Commit code changes.
   3. Run `node scripts/bump-version.mjs patch` (and `--check`).
   4. Commit the version bump (`chore(release): prepare vX.Y.Z — ...`).
-  5. Run the unified build (`node scripts/build-all.mjs`), which ALWAYS builds BOTH the extension (`extension/.output/chrome-mv3`) AND the unified single Rust host/setup binary (`host/target/release/gcb-host` + `gcb-setup` symlink/hardlink), safely replaces locked Windows host binaries and syncs the local installed host copy, and verifies every built artifact matches `vX.Y.Z`. Never skip rebuilding `host/` after a version bump, because `bump-version.mjs` always updates `host/Cargo.toml`.
+  5. Run the unified build (`node scripts/build-all.mjs`), which ALWAYS builds BOTH the extension (`extension/.output/chrome-mv3`) AND the unified single Rust binary (`host/target/release/gcb-host`, whose default interactive mode is Setup), safely replaces locked Windows host binaries and syncs the local installed host copy, and verifies every built artifact matches `vX.Y.Z`. Never skip rebuilding `host/` after a version bump, because `bump-version.mjs` always updates `host/Cargo.toml`.
 - Do not push to remote unless explicitly requested by the user.
 
 ## Release & Extension Flavors

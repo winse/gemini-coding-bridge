@@ -155,7 +155,7 @@ impl DockRateLimitGuard {
         let limit = self.policy.hourly_dispatch_soft_limit;
         if limit > 0 && count >= limit {
             Some(format!(
-                "GCB Dock hourly dispatch soft warning: {count}/{limit} dispatches in the past 60 minutes. Avoid runaway agent loops or use an isolated secondary Chrome profile (`gcb-setup init-profile`)."
+                "GCB Dock hourly dispatch soft warning: {count}/{limit} dispatches in the past 60 minutes. Avoid runaway agent loops or use an isolated secondary Chrome profile (`gcb-host init-profile`)."
             ))
         } else {
             None

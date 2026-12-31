@@ -388,7 +388,7 @@ pub fn build_flow_studio_link_diagnostic(
         .map(|_| report.points_to_drive_target)
         .unwrap_or(report.ok);
     let recommended_command = target_studio_root
-        .map(|p| format!(r#"gcb-setup init-flow-studio --drive-dir "{}""#, p.display()))
+        .map(|p| format!(r#"gcb-host init-flow-studio --drive-dir "{}""#, p.display()))
         .unwrap_or_else(|| report.recommended_command.clone());
     let note = if aligned {
         "Downloads/FlowStudio is linked and aligned with the target FlowStudio directory for zero-copy media delivery."

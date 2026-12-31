@@ -429,7 +429,7 @@ where
             )
         })
         .unwrap_or_else(|| {
-            " Ensure the Gemini Coding Bridge extension is enabled and bound via gcb-setup.".to_string()
+            " Ensure the Gemini Coding Bridge extension is enabled and bound via gcb-host.".to_string()
         });
 
     Err(format!(

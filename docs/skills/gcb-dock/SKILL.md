@@ -21,7 +21,7 @@ Use the `gcb-dock` MCP server (`gcb_dispatch`, `gcb_followup`, `gcb_status`, `gc
 2. Never pass `$HOME`, `%USERPROFILE%`, `/`, `C:\`, or temporary directories as `workspace_dir` (`gcb-host` rejects degenerate roots with `WORKSPACE_REQUIRED`).
 3. If `gcb_dispatch` returns `WORKSPACE_NOT_AUTHORIZED` (e.g. user clicked Reject on the authorization popup or is in a headless environment), instruct the user to approve the popup or run:
    ```bash
-   gcb-setup authorize-dir "<project_path>" --allow-subdirectories
+   gcb-host authorize-dir "<project_path>" --allow-subdirectories
    ```
 4. Never change `workspace_dir` mid-conversation during `gcb_followup` (`gcb-host` enforces strict session path locking and rejects mismatches with `WORKSPACE_MISMATCH`).
 
