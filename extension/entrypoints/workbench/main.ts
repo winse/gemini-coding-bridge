@@ -133,6 +133,23 @@ function bootstrapWorkbench(): void {
     event.shiftKey &&
     (event.code === 'KeyF' || event.key === 'F' || event.key === 'f');
 
+  const postEmbeddedWorkbenchMode = (mode: InPageWorkbenchMode | 'toggle' | 'open'): boolean => {
+    if (!embedded) return false;
+    try {
+      window.parent?.postMessage(
+        {
+          channel: GCB_HOST_FOCUS_CHANNEL,
+          type: GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE,
+          mode,
+        },
+        '*',
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const workbenchController: WorkbenchController & DockUiController = {
       async openSetupPage() {
         await sendScopedAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
@@ -153,20 +170,7 @@ function bootstrapWorkbench(): void {
         // Apply embedded layout changes through the host window immediately. The background
         // round-trip remains the source of dashboard state, but a transient sender-tab lookup
         // must not leave the visible minimize/split action inert.
-        if (embedded) {
-          try {
-            window.parent?.postMessage(
-              {
-                channel: GCB_HOST_FOCUS_CHANNEL,
-                type: GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE,
-                mode,
-              },
-              '*',
-            );
-          } catch {
-            // Continue with the background action below when the iframe is being detached.
-          }
-        }
+        postEmbeddedWorkbenchMode(mode);
         try {
           const r = await sendScopedAction({
             channel: 'gcb:ui-action',
@@ -811,7 +815,11 @@ function bootstrapWorkbench(): void {
         if (!isWorkbenchToggleShortcut(event)) return;
         event.preventDefault();
         event.stopPropagation();
-        void workbenchController.setInPageWorkbenchMode?.('toggle');
+        // A toggle is not idempotent. Send it only once through the host channel because the
+        // controller's normal background round-trip also sends the mode to the same host.
+        if (!postEmbeddedWorkbenchMode('toggle')) {
+          void workbenchController.setInPageWorkbenchMode?.('toggle');
+        }
       },
       true,
     );
