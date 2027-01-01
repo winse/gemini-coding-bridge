@@ -1,10 +1,11 @@
 use crate::error::{HostError, HostResult};
 pub use crate::setup_extension::{
     extension_asset_name, inspect_installed_extension, install_chrome_extension,
-    normalize_release_tag, open_directory_in_file_manager, parse_sha256sums_entry,
-    resolve_extension_dir, resolve_local_extension_dir, sha256_hex_file,
+    install_chrome_extension_with_progress, normalize_release_tag, open_directory_in_file_manager,
+    parse_sha256sums_entry, resolve_extension_dir, resolve_local_extension_dir, sha256_hex_file,
     validate_zip_archive_safety, ExtensionInstallOptions, ExtensionInstallReport,
-    InstalledExtensionStatus, ZipSafetySummary, DEFAULT_GITHUB_REPO, EXTENSION_DIR_NAME,
+    ExtensionProgress, ExtensionProgressCallback, InstalledExtensionStatus, ZipSafetySummary,
+    DEFAULT_GITHUB_REPO, EXTENSION_DIR_NAME,
 };
 use crate::workspace::{WorkspacePublicSummary, WorkspaceRegistry};
 use serde::{Deserialize, Serialize};
@@ -759,8 +760,21 @@ pub struct UnifiedInstallReport {
 /// 2. Downloads, SHA-256 verifies, and extracts the official Chrome extension into `<install_dir>/extension` (or extracts offline `--zip`).
 /// 3. Auto-binds Chrome Native Messaging Host with built-in fixed IDs (no manual 32-char ID copying required).
 /// 4. Optionally connects external IDEs (`--agent auto|all|...`) and runs `doctor`.
-pub fn run_unified_setup_install(mut opts: UnifiedInstallOptions) -> HostResult<UnifiedInstallReport> {
+pub fn run_unified_setup_install(opts: UnifiedInstallOptions) -> HostResult<UnifiedInstallReport> {
+    run_unified_setup_install_with_progress(opts, None)
+}
+
+pub fn run_unified_setup_install_with_progress(
+    mut opts: UnifiedInstallOptions,
+    progress: Option<ExtensionProgressCallback>,
+) -> HostResult<UnifiedInstallReport> {
     let _ = resolve_allowed_extension_ids(&opts.extension_id)?;
+    if let Some(ref cb) = progress {
+        cb(ExtensionProgress {
+            percent: 5,
+            message: "正在准备本地 gcb-host 可执行文件...".to_string(),
+        });
+    }
 
     // Prefer the running binary itself when invoked as `gcb-host` / `gcb-setup` / `setup` so a
     // newly downloaded portable `gcb-setup(.exe)` always upgrades an existing older `gcb-host`
@@ -817,8 +831,18 @@ pub fn run_unified_setup_install(mut opts: UnifiedInstallOptions) -> HostResult<
     let extension_report = if opts.skip_extension {
         None
     } else {
-        Some(install_chrome_extension(opts.extension_opts)?)
+        Some(install_chrome_extension_with_progress(
+            opts.extension_opts,
+            progress.clone(),
+        )?)
     };
+
+    if let Some(ref cb) = progress {
+        cb(ExtensionProgress {
+            percent: 94,
+            message: "正在写入 Native Host 清单与注册表...".to_string(),
+        });
+    }
 
     let setup_report = if opts.skip_register {
         None

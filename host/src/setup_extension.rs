@@ -6,13 +6,52 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 pub const DEFAULT_GITHUB_REPO: &str = "winse/gemini-coding-bridge";
 pub const EXTENSION_DIR_NAME: &str = "extension";
 const MAX_EXTENSION_ZIP_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_EXTENSION_UNCOMPRESSED_BYTES: u64 = 150 * 1024 * 1024;
 const MAX_EXTENSION_ZIP_ENTRIES: usize = 5_000;
+
+#[derive(Debug, Clone)]
+pub struct ExtensionProgress {
+    pub percent: u8,
+    pub message: String,
+}
+
+pub type ExtensionProgressCallback = Arc<dyn Fn(ExtensionProgress) + Send + Sync>;
+
+fn emit_progress(
+    cb: &Option<ExtensionProgressCallback>,
+    percent: u8,
+    message: impl Into<String>,
+) {
+    if let Some(ref f) = cb {
+        f(ExtensionProgress {
+            percent: percent.min(100),
+            message: message.into(),
+        });
+    }
+}
+
+fn parse_curl_progress_percent(chunk: &str) -> Option<f32> {
+    let pct_pos = chunk.rfind('%')?;
+    let before = &chunk[..pct_pos];
+    let num_str: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if num_str.is_empty() {
+        return None;
+    }
+    num_str.parse::<f32>().ok().filter(|v| (0.0..=100.0).contains(v))
+}
 
 #[derive(Debug, Clone)]
 pub struct ExtensionInstallOptions {
@@ -403,32 +442,149 @@ fn download_url_to_file(
     url: &str,
     dest: &Path,
     extra_headers: &[(&str, &str)],
+    progress: Option<(&ExtensionProgressCallback, u8, u8, &str)>,
 ) -> HostResult<DownloadOutcome> {
     let curl = resolve_curl_binary();
     let mut cmd = Command::new(&curl);
     configure_hidden_command(&mut cmd);
-    cmd.args([
-        "-sS",
-        "-L",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "180",
-        "--retry",
-        "2",
-        "--retry-delay",
-        "1",
-        "-A",
-        "gemini-coding-bridge-setup",
-        "-w",
-        "%{http_code}",
-        "-o",
-    ]);
+    if progress.is_some() {
+        cmd.args([
+            "-#",
+            "-L",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "1",
+            "-A",
+            "gemini-coding-bridge-setup",
+            "-w",
+            "%{http_code}",
+            "-o",
+        ]);
+    } else {
+        cmd.args([
+            "-sS",
+            "-L",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "1",
+            "-A",
+            "gemini-coding-bridge-setup",
+            "-w",
+            "%{http_code}",
+            "-o",
+        ]);
+    }
     cmd.arg(dest);
     for (k, v) in extra_headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
     cmd.arg(url);
+
+    if let Some((cb, start_pct, end_pct, label)) = progress {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(spawn_err) if spawn_err.kind() == std::io::ErrorKind::NotFound => {
+                return download_url_fallback(url, dest);
+            }
+            Err(err) => {
+                return Err(HostError::unknown_outcome(format!(
+                    "调用下载工具失败 ({url}): {err}"
+                )));
+            }
+        };
+        let mut stderr_pipe = child.stderr.take();
+        let mut stdout_pipe = child.stdout.take();
+        let cb_clone = Arc::clone(cb);
+        let label_owned = label.to_string();
+        let stderr_reader = std::thread::spawn(move || -> String {
+            let mut captured = Vec::new();
+            let mut line_buf = Vec::new();
+            let mut last_reported: u8 = 255;
+            if let Some(mut pipe) = stderr_pipe.take() {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = pipe.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    for &b in &buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            if !line_buf.is_empty() {
+                                let text = String::from_utf8_lossy(&line_buf).to_string();
+                                if let Some(raw_pct) = parse_curl_progress_percent(&text) {
+                                    let span = end_pct.saturating_sub(start_pct) as f32;
+                                    let mapped = (start_pct as f32 + span * (raw_pct / 100.0))
+                                        .round()
+                                        .clamp(start_pct as f32, end_pct as f32)
+                                        as u8;
+                                    let raw_int = raw_pct.round().clamp(0.0, 100.0) as u8;
+                                    if raw_int != last_reported {
+                                        last_reported = raw_int;
+                                        cb_clone(ExtensionProgress {
+                                            percent: mapped,
+                                            message: format!("{label_owned} ({raw_int}%)"),
+                                        });
+                                    }
+                                } else if !text.trim().is_empty() && !text.contains('#') {
+                                    captured.extend_from_slice(text.as_bytes());
+                                    captured.push(b'\n');
+                                }
+                                line_buf.clear();
+                            }
+                        } else {
+                            line_buf.push(b);
+                        }
+                    }
+                }
+                if !line_buf.is_empty() {
+                    let text = String::from_utf8_lossy(&line_buf).to_string();
+                    if !text.trim().is_empty() && !text.contains('#') {
+                        captured.extend_from_slice(text.as_bytes());
+                    }
+                }
+            }
+            String::from_utf8_lossy(&captured).trim().to_string()
+        });
+
+        let mut stdout_str = String::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let _ = pipe.read_to_string(&mut stdout_str);
+        }
+        let status = child.wait().map_err(|e| {
+            HostError::unknown_outcome(format!("等待下载进程结束失败 ({url}): {e}"))
+        })?;
+        let stderr = stderr_reader.join().unwrap_or_default();
+        let code_str = stdout_str.trim().to_string();
+        if url.starts_with("file://") && status.success() && dest.is_file() {
+            return Ok(DownloadOutcome::Ok);
+        }
+        let status_code: u16 = code_str.parse().unwrap_or(0);
+        if status.success() && (200..=299).contains(&status_code) {
+            return Ok(DownloadOutcome::Ok);
+        }
+        let _ = fs::remove_file(dest);
+        if status_code == 404 {
+            return Ok(DownloadOutcome::NotFound);
+        }
+        return Err(HostError::unknown_outcome(format!(
+            "下载失败 ({url})：HTTP {status_code}{}",
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" — {stderr}")
+            }
+        )));
+    }
 
     match cmd.output() {
         Ok(out) => {
@@ -519,7 +675,7 @@ fn fetch_text_url(url: &str, extra_headers: &[(&str, &str)]) -> HostResult<Strin
         HostError::unknown_outcome(format!("创建临时文件失败: {e}"))
     })?;
     let tmp_path = tmp.path().to_path_buf();
-    match download_url_to_file(url, &tmp_path, extra_headers)? {
+    match download_url_to_file(url, &tmp_path, extra_headers, None)? {
         DownloadOutcome::Ok => fs::read_to_string(&tmp_path).map_err(|e| {
             HostError::unknown_outcome(format!("读取响应内容失败 ({url}): {e}"))
         }),
@@ -902,6 +1058,13 @@ fn build_browser_load_steps(ext_dir: &Path) -> Vec<String> {
 /// Downloads (or loads from local `--local-dir` / `--zip`), SHA-256 verifies, safety-checks,
 /// and installs the Chrome MV3 extension into `<install_dir>/extension`.
 pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<ExtensionInstallReport> {
+    install_chrome_extension_with_progress(opts, None)
+}
+
+pub fn install_chrome_extension_with_progress(
+    opts: ExtensionInstallOptions,
+    progress: Option<ExtensionProgressCallback>,
+) -> HostResult<ExtensionInstallReport> {
     fs::create_dir_all(&opts.install_dir).map_err(|e| {
         HostError::permission_denied(format!(
             "无法创建安装目录 '{}': {e}",
@@ -911,6 +1074,7 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
     let target_dir = resolve_extension_dir(&opts.install_dir, opts.extension_dir.as_deref());
 
     if let Some(local_dir) = opts.local_dir {
+        emit_progress(&progress, 25, "正在校验本地扩展目录与 manifest.json...");
         if !local_dir.is_dir() {
             return Err(HostError::invalid_args(format!(
                 "找不到本地扩展目录: '{}'",
@@ -977,6 +1141,7 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
             .and_then(|n| n.to_str())
             .unwrap_or("local-extension-dir")
             .to_string();
+        emit_progress(&progress, 80, "本地扩展目录校验通过，正在准备绑定 Host...");
         let final_manifest = target_dir.join("manifest.json");
         let final_dir = crate::setup::normalize_manifest_exe_path(&target_dir);
         let browser_steps = build_browser_load_steps(&final_dir);
@@ -1073,10 +1238,22 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
         let mut download_url = format!("{base}/{candidate_asset}");
         let mut downloaded_zip = work_tmp.path().join(&candidate_asset);
 
-        match download_url_to_file(&download_url, &downloaded_zip, &[])? {
+        emit_progress(
+            &progress,
+            12,
+            format!("正在连接 GitHub 下载官方扩展包 ({tag})..."),
+        );
+        let dl_label = format!("正在下载官方扩展包 ({tag})");
+        let dl_progress = progress.as_ref().map(|cb| (cb, 15u8, 72u8, dl_label.as_str()));
+        match download_url_to_file(&download_url, &downloaded_zip, &[], dl_progress)? {
             DownloadOutcome::Ok => {}
             DownloadOutcome::NotFound => {
                 if explicit_version.is_none() && !opts.strict_version && env_base_url.is_none() {
+                    emit_progress(
+                        &progress,
+                        16,
+                        format!("{tag} 尚未发布，正在获取最新正式版信息..."),
+                    );
                     let latest_tag = resolve_latest_github_tag(&repo)?;
                     if latest_tag != tag {
                         note = Some(format!(
@@ -1087,7 +1264,21 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
                         base = format!("https://github.com/{repo}/releases/download/{tag}");
                         download_url = format!("{base}/{candidate_asset}");
                         downloaded_zip = work_tmp.path().join(&candidate_asset);
-                        match download_url_to_file(&download_url, &downloaded_zip, &[])? {
+                        emit_progress(
+                            &progress,
+                            20,
+                            format!("正在下载最新正式版扩展包 ({tag})..."),
+                        );
+                        let fallback_label = format!("正在下载官方扩展包 ({tag})");
+                        let fallback_progress = progress
+                            .as_ref()
+                            .map(|cb| (cb, 20u8, 72u8, fallback_label.as_str()));
+                        match download_url_to_file(
+                            &download_url,
+                            &downloaded_zip,
+                            &[],
+                            fallback_progress,
+                        )? {
                             DownloadOutcome::Ok => {}
                             DownloadOutcome::NotFound => {
                                 return Err(HostError::invalid_args(format!(
@@ -1108,6 +1299,7 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
             }
         }
 
+        emit_progress(&progress, 75, "下载完成，正在计算并校验 SHA-256 摘要...");
         computed_sha256 = sha256_hex_file(&downloaded_zip)?;
         if !opts.skip_verify {
             let sums_url = format!("{base}/SHA256SUMS.txt");
@@ -1131,6 +1323,7 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
         zip_path = downloaded_zip;
     }
 
+    emit_progress(&progress, 82, "正在校验压缩包安全性并解压扩展文件...");
     let zip_safety = validate_zip_archive_safety(&zip_path)?;
     let extract_stage = work_tmp.path().join("extracted");
     extract_zip_archive(&zip_path, &extract_stage)?;
@@ -1153,6 +1346,7 @@ pub fn install_chrome_extension(opts: ExtensionInstallOptions) -> HostResult<Ext
         .and_then(Value::as_str)
         .map(str::to_string);
 
+    emit_progress(&progress, 90, "正在部署扩展文件到目标目录...");
     swap_extracted_extension_into_place(&ext_root, &target_dir)?;
 
     let final_manifest = target_dir.join("manifest.json");

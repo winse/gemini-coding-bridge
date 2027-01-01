@@ -9,16 +9,18 @@ use crate::setup::{
     inspect_setup_snapshot, load_setup_prefs, normalize_manifest_exe_path,
     resolve_configured_extension_dir, resolve_extension_dir, resolve_local_extension_dir,
     run_authorize_dir, run_init_chrome_profile, run_install_agent_with_chrome_opts,
-    run_setup_bind, run_setup_unregister, run_unified_setup_install, save_setup_prefs,
-    AgentChromeEnvOptions, BindOptions, ExtensionInstallOptions, InitProfileOptions,
-    LocalWorkspaceDetail, SetupSnapshot, SetupUiPrefs, UnifiedInstallOptions,
-    UnifiedInstallReport,
+    run_setup_bind, run_setup_unregister, run_unified_setup_install_with_progress,
+    save_setup_prefs, AgentChromeEnvOptions, BindOptions, ExtensionInstallOptions,
+    ExtensionProgress, ExtensionProgressCallback, InitProfileOptions, LocalWorkspaceDetail,
+    SetupSnapshot, SetupUiPrefs, UnifiedInstallOptions, UnifiedInstallReport,
+    BUILTIN_GOOGLE_EXTENSION_ID,
 };
 use crate::workspace::WorkspaceRegistry;
 use std::ffi::{c_void, OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
@@ -59,10 +61,16 @@ extern "system" {
 }
 
 const SS_LEFT: u32 = 0;
+const SS_NOPREFIX: u32 = 0x0000_0080;
+const SS_ENDELLIPSIS: u32 = 0x0000_4000;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const BST_CHECKED: usize = 1;
 const EM_SETCUEBANNER: u32 = 0x1501;
+const ICC_PROGRESS_CLASS: u32 = 0x0000_0020;
+const PBS_SMOOTH: u32 = 0x01;
+const PBM_SETPOS: u32 = 0x0402;
+const PBM_SETRANGE32: u32 = 0x0406;
 
 // Win32 LISTBOX constants
 const LBS_NOTIFY: u32 = 0x0001;
@@ -73,6 +81,7 @@ const LB_SETCURSEL: u32 = 0x0186;
 const LB_GETCURSEL: u32 = 0x0188;
 
 const WM_APP_SETUP_DONE: u32 = WM_APP + 1;
+const WM_APP_SETUP_PROGRESS: u32 = WM_APP + 2;
 
 const ID_LBL_BANNER: i32 = 100;
 // Card 1: All-in-One Extension Download & Auto-Bind Host (Zero Extension ID Input)
@@ -89,6 +98,10 @@ const ID_BTN_UNREGISTER: i32 = 111;
 const ID_CHK_SHOW_DONE_DIALOG: i32 = 112;
 const ID_RADIO_MODE_DOWNLOAD: i32 = 113;
 const ID_RADIO_MODE_LOCAL: i32 = 114;
+const ID_EDIT_EXT_ID_READONLY: i32 = 115;
+const ID_LBL_HOST_STATUS: i32 = 116;
+const ID_LBL_PROGRESS_STATUS: i32 = 117;
+const ID_PROGRESS_BAR: i32 = 118;
 
 // Card 2: External Agent Dock (gcb-dock) & Multi-Account Chrome
 const ID_CHK_AGENT_ANTIGRAVITY: i32 = 201;
@@ -144,8 +157,11 @@ struct AppState {
     data_dir: PathBuf,
     prefs: SetupUiPrefs,
     mode_local: bool,
+    download_revealed: bool,
+    local_revealed: bool,
     banner_ok: bool,
     ext_installed: bool,
+    host_exe_present: bool,
     setup_busy: bool,
     workspace_items: Vec<LocalWorkspaceDetail>,
 
@@ -166,10 +182,16 @@ struct AppState {
     radio_mode_download: HWND,
     radio_mode_local: HWND,
     lbl_mode_hint: HWND,
+    lbl_progress_status: HWND,
+    progress_bar: HWND,
     edit_ext_dir: HWND,
     btn_open_ext: HWND,
     btn_copy_ext: HWND,
     lbl_ext_status: HWND,
+    lbl_ext_id: HWND,
+    edit_ext_id: HWND,
+    lbl_host_status: HWND,
+    c1_step_hint: HWND,
     chk_copy_host: HWND,
     chk_consent: HWND,
     chk_show_done_dialog: HWND,
@@ -200,6 +222,12 @@ impl AppState {
         let default_dir = resolve_default_data_dir();
         let prefs = load_setup_prefs(&default_dir);
         let mode_local = prefs.custom_extension_dir.is_some();
+        let download_revealed = inspect_installed_extension(&default_dir, None).installed;
+        let local_revealed = prefs
+            .custom_extension_dir
+            .as_deref()
+            .map(|d| inspect_installed_extension(&default_dir, Some(std::path::Path::new(d))).installed)
+            .unwrap_or(false);
         let scale = |px: i32| (px * dpi + 48) / 96;
         Self {
             dpi,
@@ -207,8 +235,11 @@ impl AppState {
             data_dir: default_dir,
             prefs,
             mode_local,
+            download_revealed,
+            local_revealed,
             banner_ok: false,
             ext_installed: false,
+            host_exe_present: false,
             setup_busy: false,
             workspace_items: Vec::new(),
             font_title: create_font("Microsoft YaHei UI", -scale(18), FW_BOLD as i32),
@@ -226,10 +257,16 @@ impl AppState {
             radio_mode_download: ptr::null_mut(),
             radio_mode_local: ptr::null_mut(),
             lbl_mode_hint: ptr::null_mut(),
+            lbl_progress_status: ptr::null_mut(),
+            progress_bar: ptr::null_mut(),
             edit_ext_dir: ptr::null_mut(),
             btn_open_ext: ptr::null_mut(),
             btn_copy_ext: ptr::null_mut(),
             lbl_ext_status: ptr::null_mut(),
+            lbl_ext_id: ptr::null_mut(),
+            edit_ext_id: ptr::null_mut(),
+            lbl_host_status: ptr::null_mut(),
+            c1_step_hint: ptr::null_mut(),
             chk_copy_host: ptr::null_mut(),
             chk_consent: ptr::null_mut(),
             chk_show_done_dialog: ptr::null_mut(),
@@ -439,7 +476,7 @@ fn format_snapshot_log(snap: &SetupSnapshot) -> String {
         )
     } else {
         format!(
-            "尚未就绪（请在卡片 1 选择「方式 1：一键下载官方扩展」或「方式 2：使用本地扩展目录」，默认目录：{}）",
+            "尚未就绪（请在卡片 1 选择「下载最新扩展并解压」或「本地扩展目录」，默认目录：{}）",
             snap.extension.extension_dir
         )
     };
@@ -447,15 +484,27 @@ fn format_snapshot_log(snap: &SetupSnapshot) -> String {
     lines.push(format!(
         "    Native Host 状态 : {}",
         if snap.doctor.healthy {
-            "已自动绑定 ✓（内置固定扩展 ID + HKCU 注册表就绪，免填 ID）"
+            "已自动绑定 ✓（固定扩展 ID + HKCU 注册表就绪）"
         } else {
             "待绑定或存在配置项缺失"
         }
     ));
     lines.push(format!(
-        "    Host 可执行文件  : {}",
-        snap.host_exe_path.as_deref().unwrap_or("(未配置)")
+        "    扩展 32 位 ID    : {} (只读)",
+        snap.extension_id
+            .as_deref()
+            .unwrap_or(BUILTIN_GOOGLE_EXTENSION_ID)
     ));
+    let default_exe = std::path::Path::new(&snap.install_dir).join("gcb-host.exe");
+    let host_exe_line = match snap.host_exe_path.as_deref() {
+        Some(p) if std::path::Path::new(p).is_file() => format!("{p} (存在 ✓)"),
+        Some(p) => format!("{p} (本地文件不存在 ✗)"),
+        None if default_exe.is_file() => {
+            format!("(未绑定；默认目录存在 {})", default_exe.display())
+        }
+        None => format!("(未配置；默认目录未检测到 {})", default_exe.display()),
+    };
+    lines.push(format!("    Host 可执行文件  : {host_exe_line}"));
     lines.push(format!(
         "[2] GCB Dock 外部协同: Antigravity={} | Cursor={} | Codex={} | Claude={} | 防套娃Skill={}",
         if snap.dock_status.antigravity { "✓" } else { "-" },
@@ -545,14 +594,44 @@ fn apply_snapshot(hwnd: HWND, state: &mut AppState, prefill_inputs: bool) -> Set
             configured_agents_count
         )
     } else if snap.doctor.healthy {
-        "○ 本地 Host 已绑定 · 请在卡片 1 选择「方式 1：一键下载官方扩展」或「方式 2：使用本地扩展目录」"
+        "○ 本地 Host 已绑定 · 请在卡片 1 选择「下载最新扩展并解压」或「本地扩展目录」"
             .to_string()
     } else {
-        "○ 尚未完成配置 · 请在卡片 1 选择「方式 1：一键下载官方扩展」或「方式 2：使用本地扩展目录」"
+        "○ 尚未完成配置 · 请在卡片 1 选择「下载最新扩展并解压」或「本地扩展目录」"
             .to_string()
     };
     set_text(state.lbl_banner, &banner_text);
-    sync_card1_mode_ui(state);
+    let readonly_ext_id = snap
+        .extension_id
+        .as_deref()
+        .unwrap_or(BUILTIN_GOOGLE_EXTENSION_ID);
+    set_text(state.edit_ext_id, readonly_ext_id);
+    let default_exe = state.install_dir.join("gcb-host.exe");
+    let (host_ok, host_status_text) = match snap.host_exe_path.as_deref() {
+        Some(p) if std::path::Path::new(p).is_file() => (true, format!("✓ 本地 Host 存在：{p}")),
+        Some(p) => (false, format!("✗ 已绑定但本地 exe 不存在：{p}")),
+        None if default_exe.is_file() => (
+            false,
+            "○ 默认目录存在 gcb-host.exe（尚未绑定 Native Host）".to_string(),
+        ),
+        None => (
+            false,
+            "✗ 本地未检测到 gcb-host.exe（文件不存在，尚未部署）".to_string(),
+        ),
+    };
+    state.host_exe_present = host_ok;
+    set_text(state.lbl_host_status, &host_status_text);
+    state.download_revealed = inspect_installed_extension(&state.install_dir, None).installed;
+    state.local_revealed = state
+        .prefs
+        .custom_extension_dir
+        .as_deref()
+        .map(|d| {
+            inspect_installed_extension(&state.install_dir, Some(std::path::Path::new(d)))
+                .installed
+        })
+        .unwrap_or(false);
+    sync_card1_mode_ui(hwnd, state);
 
     let dock_summary = format!(
         "当前状态: Antigravity [{}] · Cursor [{}] · Codex [{}] · Claude [{}] · 防套娃 Skill [{}]",
@@ -583,23 +662,47 @@ fn apply_snapshot(hwnd: HWND, state: &mut AppState, prefill_inputs: bool) -> Set
     snap
 }
 
-fn sync_card1_mode_ui(state: &mut AppState) {
+fn set_visible(hwnd: HWND, visible: bool) {
+    unsafe {
+        ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+fn set_progress_pos(hwnd: HWND, percent: u8) {
+    unsafe {
+        SendMessageW(hwnd, PBM_SETPOS, percent.min(100) as WPARAM, 0);
+    }
+}
+
+fn sync_card1_mode_ui(hwnd: HWND, state: &mut AppState) {
     set_checked(state.radio_mode_download, !state.mode_local);
     set_checked(state.radio_mode_local, state.mode_local);
-    unsafe {
-        ShowWindow(
-            state.btn_one_click,
-            if state.mode_local { SW_HIDE } else { SW_SHOW },
-        );
-        ShowWindow(
-            state.btn_import_dir,
-            if state.mode_local { SW_SHOW } else { SW_HIDE },
-        );
-    }
+    set_visible(state.btn_one_click, !state.mode_local);
+    set_visible(state.btn_import_dir, state.mode_local);
+
+    let revealed = !state.setup_busy
+        && if state.mode_local {
+            state.local_revealed
+        } else {
+            state.download_revealed
+        };
+    let show_idle_hint = !state.setup_busy && !revealed;
+    let show_progress = state.setup_busy;
+
+    set_visible(state.lbl_mode_hint, show_idle_hint);
+    set_visible(state.lbl_progress_status, show_progress);
+    set_visible(state.progress_bar, show_progress);
+    set_visible(state.edit_ext_dir, revealed);
+    set_visible(state.btn_open_ext, revealed);
+    set_visible(state.btn_copy_ext, revealed);
+    set_visible(state.lbl_ext_status, revealed);
+    set_visible(state.lbl_ext_id, revealed);
+    set_visible(state.edit_ext_id, revealed);
+
     if state.mode_local {
         set_text(
             state.lbl_mode_hint,
-            "选择本地已解压或构建好的扩展目录（如 chrome-mv3），原位绑定不下载：",
+            "点击上方「选择本地扩展目录」挑选已解压或构建好的扩展目录（如 chrome-mv3）。\r\n选定并绑定后，此处将显示扩展目录、状态与 32 位只读 ID。",
         );
         if let Some(ref custom_dir) = state.prefs.custom_extension_dir {
             let ext = inspect_installed_extension(
@@ -625,14 +728,14 @@ fn sync_card1_mode_ui(state: &mut AppState) {
             if !state.setup_busy {
                 set_text(
                     state.lbl_ext_status,
-                    "○ 尚未选择本地扩展目录 · 点击下方按钮选择目录并自动绑定 Host",
+                    "○ 尚未选择本地扩展目录 · 请点击上方按钮选择目录",
                 );
             }
         }
     } else {
         set_text(
             state.lbl_mode_hint,
-            "从 GitHub 下载官方扩展包并解压到默认目录，同时自动绑定 Host：",
+            "点击上方「下载最新扩展并解压」从 GitHub 下载官方扩展并自动绑定 Host。\r\n下载解压完成后，此处将显示扩展目录、状态与 32 位只读 ID。",
         );
         let ext = inspect_installed_extension(&state.install_dir, None);
         state.ext_installed = ext.installed;
@@ -644,14 +747,21 @@ fn sync_card1_mode_ui(state: &mut AppState) {
                     ext.version.as_deref().unwrap_or("unknown")
                 )
             } else {
-                "○ 尚未下载 · 点击下方「一键下载扩展并绑定」自动下载解压".to_string()
+                "○ 尚未下载 · 请点击上方「下载最新扩展并解压」".to_string()
             };
             set_text(state.lbl_ext_status, &msg);
         }
     }
+    set_text(
+        state.c1_step_hint,
+        if revealed {
+            "Chrome 打开 chrome://extensions/ 开启开发者模式并加载上方目录"
+        } else {
+            "完成扩展下载或选择目录后，在 Chrome 打开 chrome://extensions/ 加载扩展"
+        },
+    );
     unsafe {
-        InvalidateRect(state.lbl_mode_hint, ptr::null(), 1);
-        InvalidateRect(state.lbl_ext_status, ptr::null(), 1);
+        InvalidateRect(hwnd, ptr::null(), 1);
     }
 }
 
@@ -677,12 +787,12 @@ fn open_folder_in_explorer(hwnd: HWND, dir: &std::path::Path) {
     }
 }
 
-fn resolve_source_host_exe(install_dir: &std::path::Path) -> PathBuf {
+fn resolve_source_host_exe(install_dir: &std::path::Path) -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .filter(|p| p.is_file())
         .or_else(|| discover_host_executable(install_dir))
-        .unwrap_or_else(|| install_dir.join("gcb-host.exe"))
+        .filter(|p| p.is_file())
 }
 
 fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<PathBuf>) {
@@ -735,8 +845,8 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
                 set_enabled(state.btn_import_dir, true);
                 set_enabled(state.btn_open_ext, true);
                 set_enabled(state.btn_copy_ext, true);
-                set_text(state.btn_one_click, "一键下载扩展并绑定");
-                set_text(state.btn_import_dir, "选择本地扩展目录并绑定");
+                set_text(state.btn_one_click, "下载最新扩展并解压");
+                set_text(state.btn_import_dir, "选择本地扩展目录");
                 apply_snapshot(hwnd, state, false);
                 let msg = err.to_string();
                 set_text(state.edit_log, &format!("[本地目录无效] {msg}"));
@@ -760,17 +870,41 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
     };
     if let Some(ref dir_path) = resolved_local_dir {
         set_text(state.edit_ext_dir, &dir_path.to_string_lossy());
+        set_progress_pos(state.progress_bar, 15);
+        set_text(
+            state.lbl_progress_status,
+            "正在校验本地扩展目录并绑定 Host... (15%)",
+        );
+    } else {
+        set_progress_pos(state.progress_bar, 5);
+        set_text(
+            state.lbl_progress_status,
+            "正在准备从 GitHub 下载官方扩展包... (5%)",
+        );
     }
-    set_text(state.lbl_ext_status, &status_text);
+    sync_card1_mode_ui(hwnd, state);
     set_text(state.edit_log, &status_text);
-    unsafe {
-        InvalidateRect(state.lbl_ext_status, ptr::null(), 1);
-    }
 
     let install_dir = state.install_dir.clone();
     let data_dir = state.data_dir.clone();
     let copy_host = is_checked(state.chk_copy_host);
-    let source_host_exe = resolve_source_host_exe(&install_dir);
+    let Some(source_host_exe) = resolve_source_host_exe(&install_dir) else {
+        state.setup_busy = false;
+        set_enabled(state.radio_mode_download, true);
+        set_enabled(state.radio_mode_local, true);
+        set_enabled(state.btn_one_click, true);
+        set_enabled(state.btn_bind_only, true);
+        set_enabled(state.btn_import_dir, true);
+        set_enabled(state.btn_open_ext, true);
+        set_enabled(state.btn_copy_ext, true);
+        set_text(state.btn_one_click, "下载最新扩展并解压");
+        set_text(state.btn_import_dir, "选择本地扩展目录");
+        apply_snapshot(hwnd, state, false);
+        let msg = "未在本地检测到存在的 gcb-host.exe，无法完成 Host 绑定。";
+        set_text(state.edit_log, &format!("[绑定中止] {msg}"));
+        show_msg(hwnd, "未找到 gcb-host.exe", msg, MB_OK | MB_ICONERROR);
+        return;
+    };
     let ws_text = get_text(state.edit_workspace).trim().to_string();
     let initial_workspace = if ws_text.is_empty() {
         None
@@ -789,21 +923,30 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
             ext_opts.local_dir = Some(debug_dir.clone());
         }
 
-        let res = run_unified_setup_install(UnifiedInstallOptions {
-            install_dir: install_dir.clone(),
-            data_dir: data_dir.clone(),
-            bin_dir: None,
-            home_override: None,
-            source_host_exe: Some(source_host_exe),
-            copy_host_to_install_dir: copy_host,
-            extension_id: String::new(),
-            initial_workspace: initial_workspace.clone(),
-            allow_send_to_gemini: true,
-            skip_extension: false,
-            skip_register: false,
-            extension_opts: ext_opts,
-            agent_target: None,
+        let progress_cb: ExtensionProgressCallback = Arc::new(move |prog: ExtensionProgress| {
+            let payload = Box::into_raw(Box::new(prog)) as LPARAM;
+            unsafe {
+                let _ = PostMessageW(hwnd_raw as HWND, WM_APP_SETUP_PROGRESS, 0, payload);
+            }
         });
+        let res = run_unified_setup_install_with_progress(
+            UnifiedInstallOptions {
+                install_dir: install_dir.clone(),
+                data_dir: data_dir.clone(),
+                bin_dir: None,
+                home_override: None,
+                source_host_exe: Some(source_host_exe),
+                copy_host_to_install_dir: copy_host,
+                extension_id: String::new(),
+                initial_workspace: initial_workspace.clone(),
+                allow_send_to_gemini: true,
+                skip_extension: false,
+                skip_register: false,
+                extension_opts: ext_opts,
+                agent_target: None,
+            },
+            Some(progress_cb),
+        );
 
         if let Ok(ref report) = res {
             if let Some(ref ws_path) = initial_workspace {
@@ -827,6 +970,23 @@ fn start_one_click_setup(hwnd: HWND, state: &mut AppState, local_dir: Option<Pat
     });
 }
 
+fn handle_setup_progress(state: &mut AppState, prog: ExtensionProgress) {
+    if !state.setup_busy {
+        return;
+    }
+    set_progress_pos(state.progress_bar, prog.percent);
+    let line = if prog.message.ends_with("%)") {
+        prog.message
+    } else {
+        format!("{} ({}%)", prog.message, prog.percent)
+    };
+    set_text(state.lbl_progress_status, &line);
+    set_text(state.edit_log, &line);
+    unsafe {
+        InvalidateRect(state.lbl_progress_status, ptr::null(), 1);
+    }
+}
+
 fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM) {
     state.setup_busy = false;
     set_enabled(state.radio_mode_download, true);
@@ -836,8 +996,8 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
     set_enabled(state.btn_import_dir, true);
     set_enabled(state.btn_open_ext, true);
     set_enabled(state.btn_copy_ext, true);
-    set_text(state.btn_one_click, "一键下载扩展并绑定");
-    set_text(state.btn_import_dir, "选择本地扩展目录并绑定");
+    set_text(state.btn_one_click, "下载最新扩展并解压");
+    set_text(state.btn_import_dir, "选择本地扩展目录");
 
     if lparam == 0 {
         apply_snapshot(hwnd, state, false);
@@ -846,8 +1006,14 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
     let result = unsafe { Box::from_raw(lparam as *mut Result<UnifiedInstallReport, String>) };
     match *result {
         Ok(report) => {
+            set_progress_pos(state.progress_bar, 100);
             state.prefs = load_setup_prefs(&state.data_dir);
             state.mode_local = state.prefs.custom_extension_dir.is_some();
+            if state.mode_local {
+                state.local_revealed = true;
+            } else {
+                state.download_revealed = true;
+            }
             set_checked(state.chk_show_done_dialog, state.prefs.show_setup_done_dialog);
             set_text(state.edit_workspace, "");
             apply_snapshot(hwnd, state, false);
@@ -896,7 +1062,7 @@ fn handle_one_click_setup_done(hwnd: HWND, state: &mut AppState, lparam: LPARAM)
                 hwnd,
                 "一键安装失败",
                 &format!(
-                    "{err_msg}\n\n如果当前网络无法直连 GitHub Releases 或正在本地调试，可切换到卡片 1 的「方式 2：使用本地扩展目录」直接选择本地扩展目录，或先点「仅绑定 Host」。"
+                    "{err_msg}\n\n如果当前网络无法直连 GitHub Releases 或正在本地调试，可切换到卡片 1 的「本地扩展目录」直接选择本地目录，或先点「仅绑定 Host」。"
                 ),
                 MB_OK | MB_ICONERROR,
             );
@@ -918,7 +1084,12 @@ fn handle_bind_only(hwnd: HWND, state: &mut AppState) {
         return;
     }
 
-    let source_host_exe = resolve_source_host_exe(&state.install_dir);
+    let Some(source_host_exe) = resolve_source_host_exe(&state.install_dir) else {
+        let msg = "未在本地检测到存在的 gcb-host.exe，无法绑定 Native Host。";
+        set_text(state.edit_log, &format!("[绑定失败] {msg}"));
+        show_msg(hwnd, "未找到 gcb-host.exe", msg, MB_OK | MB_ICONERROR);
+        return;
+    };
     let ws_text = get_text(state.edit_workspace).trim().to_string();
     let initial_workspace = if ws_text.is_empty() {
         None
@@ -1235,7 +1406,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         hwnd,
         hinst,
         "STATIC",
-        "免管理员权限 · 免填 32 位扩展 ID · 支持「方式 1：一键下载官方扩展」或「方式 2：使用本地扩展目录」",
+        "免管理员权限 · 32 位扩展 ID 只读展示 · 支持「下载最新扩展并解压」或「本地扩展目录」",
         SS_LEFT,
         0,
         s(20),
@@ -1274,7 +1445,7 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         SS_LEFT,
         0,
         s(34),
-        s(122),
+        s(120),
         s(416),
         s(20),
         0,
@@ -1286,13 +1457,13 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         hwnd,
         hinst,
         "BUTTON",
-        "方式 1：一键下载官方扩展",
+        "下载最新扩展并解压",
         WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON as u32,
         0,
         s(34),
-        s(148),
-        s(204),
-        s(22),
+        s(144),
+        s(190),
+        s(20),
         ID_RADIO_MODE_DOWNLOAD,
     );
     set_font(radio_download, state.font_bold);
@@ -1303,18 +1474,81 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         hwnd,
         hinst,
         "BUTTON",
-        "方式 2：使用本地扩展目录",
+        "本地扩展目录",
         WS_TABSTOP | BS_AUTORADIOBUTTON as u32,
         0,
-        s(244),
-        s(148),
-        s(206),
-        s(22),
+        s(232),
+        s(144),
+        s(160),
+        s(20),
         ID_RADIO_MODE_LOCAL,
     );
     set_font(radio_local, state.font_bold);
     state.radio_mode_local = radio_local;
     state.card_controls.push(radio_local);
+
+    let btn_one_click = create_child(
+        hwnd,
+        hinst,
+        "BUTTON",
+        "下载最新扩展并解压",
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        0,
+        s(34),
+        s(170),
+        s(206),
+        s(30),
+        ID_BTN_ONE_CLICK_SETUP,
+    );
+    set_font(btn_one_click, state.font_bold);
+    state.btn_one_click = btn_one_click;
+
+    let btn_import_dir = create_child(
+        hwnd,
+        hinst,
+        "BUTTON",
+        "选择本地扩展目录",
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        0,
+        s(34),
+        s(170),
+        s(206),
+        s(30),
+        ID_BTN_IMPORT_EXT_DIR,
+    );
+    set_font(btn_import_dir, state.font_bold);
+    state.btn_import_dir = btn_import_dir;
+
+    let btn_bind_only = create_child(
+        hwnd,
+        hinst,
+        "BUTTON",
+        "仅绑定 Host",
+        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        0,
+        s(248),
+        s(170),
+        s(100),
+        s(30),
+        ID_BTN_BIND_ONLY,
+    );
+    set_font(btn_bind_only, state.font_regular);
+    state.btn_bind_only = btn_bind_only;
+
+    let btn_unreg = create_child(
+        hwnd,
+        hinst,
+        "BUTTON",
+        "解除绑定",
+        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        0,
+        s(356),
+        s(170),
+        s(94),
+        s(30),
+        ID_BTN_UNREGISTER,
+    );
+    set_font(btn_unreg, state.font_regular);
 
     let lbl_mode_hint = create_child(
         hwnd,
@@ -1324,14 +1558,49 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         SS_LEFT,
         0,
         s(34),
-        s(174),
+        s(214),
         s(416),
-        s(18),
+        s(52),
         0,
     );
     set_font(lbl_mode_hint, state.font_small);
     state.lbl_mode_hint = lbl_mode_hint;
     state.card_muted_labels.push(lbl_mode_hint);
+
+    let lbl_progress_status = create_child(
+        hwnd,
+        hinst,
+        "STATIC",
+        "",
+        SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
+        0,
+        s(34),
+        s(214),
+        s(416),
+        s(18),
+        ID_LBL_PROGRESS_STATUS,
+    );
+    set_font(lbl_progress_status, state.font_small);
+    state.lbl_progress_status = lbl_progress_status;
+
+    let progress_bar = create_child(
+        hwnd,
+        hinst,
+        "msctls_progress32",
+        "",
+        PBS_SMOOTH,
+        0,
+        s(34),
+        s(238),
+        s(416),
+        s(18),
+        ID_PROGRESS_BAR,
+    );
+    unsafe {
+        SendMessageW(progress_bar, PBM_SETRANGE32, 0, 100);
+        SendMessageW(progress_bar, PBM_SETPOS, 0, 0);
+    }
+    state.progress_bar = progress_bar;
 
     let edit_ext_dir = create_child(
         hwnd,
@@ -1341,9 +1610,9 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
         WS_EX_CLIENTEDGE,
         s(34),
-        s(196),
+        s(208),
         s(262),
-        s(26),
+        s(24),
         ID_EDIT_EXT_DIR,
     );
     set_font(edit_ext_dir, state.font_mono);
@@ -1357,9 +1626,9 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         0,
         s(302),
-        s(195),
+        s(207),
         s(72),
-        s(28),
+        s(26),
         ID_BTN_OPEN_EXT_DIR,
     );
     set_font(btn_open_ext, state.font_regular);
@@ -1373,9 +1642,9 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | BS_PUSHBUTTON as u32,
         0,
         s(378),
-        s(195),
+        s(207),
         s(72),
-        s(28),
+        s(26),
         ID_BTN_COPY_EXT_DIR,
     );
     set_font(btn_copy_ext, state.font_regular);
@@ -1386,79 +1655,65 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         hinst,
         "STATIC",
         "",
-        SS_LEFT,
+        SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
         0,
         s(34),
-        s(227),
+        s(236),
         s(416),
-        s(18),
+        s(16),
         ID_LBL_EXT_STATUS,
     );
     set_font(lbl_ext_status, state.font_small);
     state.lbl_ext_status = lbl_ext_status;
 
-    let btn_one_click = create_child(
+    let lbl_ext_id = create_child(
         hwnd,
         hinst,
-        "BUTTON",
-        "一键下载扩展并绑定",
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        "STATIC",
+        "扩展 32 位 ID（只读）:",
+        SS_LEFT,
         0,
         s(34),
-        s(252),
-        s(210),
-        s(32),
-        ID_BTN_ONE_CLICK_SETUP,
+        s(259),
+        s(124),
+        s(16),
+        0,
     );
-    set_font(btn_one_click, state.font_bold);
-    state.btn_one_click = btn_one_click;
+    set_font(lbl_ext_id, state.font_small);
+    state.lbl_ext_id = lbl_ext_id;
+    state.card_muted_labels.push(lbl_ext_id);
 
-    let btn_import_dir = create_child(
+    let edit_ext_id = create_child(
         hwnd,
         hinst,
-        "BUTTON",
-        "选择本地扩展目录并绑定",
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+        "EDIT",
+        "",
+        WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
+        WS_EX_CLIENTEDGE,
+        s(160),
+        s(256),
+        s(290),
+        s(22),
+        ID_EDIT_EXT_ID_READONLY,
+    );
+    set_font(edit_ext_id, state.font_mono);
+    state.edit_ext_id = edit_ext_id;
+
+    let lbl_host_status = create_child(
+        hwnd,
+        hinst,
+        "STATIC",
+        "",
+        SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS,
         0,
         s(34),
-        s(252),
-        s(210),
-        s(32),
-        ID_BTN_IMPORT_EXT_DIR,
+        s(286),
+        s(416),
+        s(16),
+        ID_LBL_HOST_STATUS,
     );
-    set_font(btn_import_dir, state.font_bold);
-    state.btn_import_dir = btn_import_dir;
-
-    let btn_bind_only = create_child(
-        hwnd,
-        hinst,
-        "BUTTON",
-        "仅绑定 Host",
-        WS_TABSTOP | BS_PUSHBUTTON as u32,
-        0,
-        s(252),
-        s(252),
-        s(98),
-        s(32),
-        ID_BTN_BIND_ONLY,
-    );
-    set_font(btn_bind_only, state.font_regular);
-    state.btn_bind_only = btn_bind_only;
-
-    let btn_unreg = create_child(
-        hwnd,
-        hinst,
-        "BUTTON",
-        "解除绑定",
-        WS_TABSTOP | BS_PUSHBUTTON as u32,
-        0,
-        s(358),
-        s(252),
-        s(92),
-        s(32),
-        ID_BTN_UNREGISTER,
-    );
-    set_font(btn_unreg, state.font_regular);
+    set_font(lbl_host_status, state.font_small);
+    state.lbl_host_status = lbl_host_status;
 
     let chk_copy = create_child(
         hwnd,
@@ -1468,9 +1723,9 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         0,
         s(34),
-        s(294),
+        s(308),
         s(416),
-        s(20),
+        s(18),
         ID_CHK_COPY_HOST,
     );
     set_font(chk_copy, state.font_small);
@@ -1486,9 +1741,9 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         0,
         s(34),
-        s(316),
+        s(328),
         s(416),
-        s(20),
+        s(18),
         ID_CHK_SHOW_DONE_DIALOG,
     );
     set_font(chk_show_done, state.font_small);
@@ -1504,9 +1759,9 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         0,
         s(34),
-        s(338),
+        s(348),
         s(416),
-        s(20),
+        s(18),
         ID_CHK_CONSENT,
     );
     set_font(chk_consent, state.font_small);
@@ -1518,16 +1773,17 @@ fn build_controls(hwnd: HWND, hinst: HINSTANCE, state: &mut AppState) {
         hwnd,
         hinst,
         "STATIC",
-        "最后一步：Chrome 打开 chrome://extensions/ 开启开发者模式并加载上方目录",
+        "Chrome 打开 chrome://extensions/ 开启开发者模式并加载上方目录",
         SS_LEFT,
         0,
         s(34),
-        s(364),
+        s(370),
         s(416),
-        s(20),
+        s(16),
         0,
     );
     set_font(c1_step_hint, state.font_small);
+    state.c1_step_hint = c1_step_hint;
     state.card_muted_labels.push(c1_step_hint);
 
     // =========================================================================
@@ -2092,6 +2348,17 @@ unsafe extern "system" fn wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
             0
         }
+        WM_APP_SETUP_PROGRESS => {
+            if lparam != 0 {
+                let prog = Box::from_raw(lparam as *mut ExtensionProgress);
+                let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+                if !state_ptr.is_null() {
+                    let state = &mut *state_ptr;
+                    handle_setup_progress(state, *prog);
+                }
+            }
+            0
+        }
         WM_APP_SETUP_DONE => {
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !state_ptr.is_null() {
@@ -2204,6 +2471,11 @@ unsafe extern "system" fn wnd_proc(
                         state.brush_banner_warn
                     }) as LRESULT;
                 }
+                if ctrl == state.lbl_progress_status {
+                    SetTextColor(hdc, COL_TEXT_INFO);
+                    SetBkColor(hdc, COL_BG_CARD);
+                    return state.brush_card as LRESULT;
+                }
                 if ctrl == state.lbl_ext_status {
                     let col = if state.setup_busy {
                         COL_TEXT_INFO
@@ -2216,7 +2488,17 @@ unsafe extern "system" fn wnd_proc(
                     SetBkColor(hdc, COL_BG_CARD);
                     return state.brush_card as LRESULT;
                 }
-                if ctrl == state.edit_log || ctrl == state.edit_ext_dir {
+                if ctrl == state.lbl_host_status {
+                    let col = if state.host_exe_present {
+                        COL_TEXT_OK
+                    } else {
+                        COL_TEXT_WARN
+                    };
+                    SetTextColor(hdc, col);
+                    SetBkColor(hdc, COL_BG_CARD);
+                    return state.brush_card as LRESULT;
+                }
+                if ctrl == state.edit_log || ctrl == state.edit_ext_dir || ctrl == state.edit_ext_id {
                     SetTextColor(hdc, COL_TEXT_PRIMARY);
                     SetBkColor(hdc, COL_BG_LOG);
                     return state.brush_log as LRESULT;
@@ -2248,7 +2530,7 @@ unsafe extern "system" fn wnd_proc(
                 let state = &*state_ptr;
                 let hdc = wparam as HDC;
                 let ctrl = lparam as HWND;
-                if ctrl == state.edit_log || ctrl == state.edit_ext_dir {
+                if ctrl == state.edit_log || ctrl == state.edit_ext_dir || ctrl == state.edit_ext_id {
                     SetTextColor(hdc, COL_TEXT_PRIMARY);
                     SetBkColor(hdc, COL_BG_LOG);
                     return state.brush_log as LRESULT;
@@ -2270,11 +2552,11 @@ unsafe extern "system" fn wnd_proc(
                 match (ctrl_id, notify) {
                     (ID_RADIO_MODE_DOWNLOAD, BN_CLICKED) => {
                         state.mode_local = false;
-                        sync_card1_mode_ui(state);
+                        sync_card1_mode_ui(hwnd, state);
                     }
                     (ID_RADIO_MODE_LOCAL, BN_CLICKED) => {
                         state.mode_local = true;
-                        sync_card1_mode_ui(state);
+                        sync_card1_mode_ui(hwnd, state);
                     }
                     (ID_CHK_SHOW_DONE_DIALOG, BN_CLICKED) => {
                         state.prefs.show_setup_done_dialog = is_checked(state.chk_show_done_dialog);
@@ -2293,9 +2575,9 @@ unsafe extern "system" fn wnd_proc(
                             _ => {
                                 open_folder_in_explorer(hwnd, &state.install_dir);
                                 let tip = if state.mode_local {
-                                    "提示：尚未选择本地扩展目录，请点击「选择本地扩展目录并绑定」。"
+                                    "提示：尚未选择本地扩展目录，请点击「选择本地扩展目录」。"
                                 } else {
-                                    "提示：扩展目录尚未生成，请点击「一键下载扩展并绑定」。"
+                                    "提示：扩展目录尚未生成，请点击「下载最新扩展并解压」。"
                                 };
                                 set_text(state.edit_log, tip);
                             }
@@ -2321,9 +2603,9 @@ unsafe extern "system" fn wnd_proc(
                             }
                             _ => {
                                 let body = if state.mode_local {
-                                    "尚未选择有效的本地扩展目录。\n请先点击「选择本地扩展目录并绑定」后再复制路径。"
+                                    "尚未选择有效的本地扩展目录。\n请先点击「选择本地扩展目录」后再复制路径。"
                                 } else {
-                                    "官方扩展尚未下载，目录暂不存在。\n请先点击「一键下载扩展并绑定」后再复制路径。"
+                                    "官方扩展尚未下载，目录暂不存在。\n请先点击「下载最新扩展并解压」后再复制路径。"
                                 };
                                 show_msg(hwnd, "扩展目录尚未就绪", body, MB_OK | MB_ICONWARNING);
                             }
@@ -2450,7 +2732,7 @@ pub fn run(auto_setup: bool) {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES,
+            dwICC: ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS,
         };
         InitCommonControlsEx(&icc);
 
