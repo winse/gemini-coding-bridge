@@ -1,8 +1,9 @@
 use gcb_host::rpc::HostServer;
 use gcb_host::setup::{
     extension_asset_name, host_executable_filename, inspect_installed_extension,
-    inspect_setup_snapshot, install_chrome_extension, load_setup_prefs, parse_sha256sums_entry,
-    resolve_configured_extension_dir, resolve_local_extension_dir, run_setup_bind,
+    inspect_setup_snapshot, install_chrome_extension, load_setup_prefs,
+    normalize_manifest_exe_path, parse_sha256sums_entry, resolve_configured_extension_dir,
+    resolve_local_extension_dir, run_setup_bind,
     run_setup_doctor, run_setup_register, save_setup_prefs, sha256_hex_file,
     update_native_host_binary_dir, validate_extension_id, validate_zip_archive_safety,
     BindOptions, ExtensionInstallOptions, RegisterOptions, SetupUiPrefs,
@@ -776,8 +777,9 @@ fn setup_ui_prefs_persist_custom_debug_dir_and_done_dialog_toggle() {
     let mut opts = ExtensionInstallOptions::for_install_dir(install_dir.clone());
     opts.extension_dir = Some(located.clone());
     opts.local_dir = Some(located.clone());
+    let expected_ext_dir = normalize_manifest_exe_path(&located);
     let rep = install_chrome_extension(opts).expect("in-place debug switch succeeds");
-    assert_eq!(Path::new(&rep.extension_dir), located.as_path());
+    assert_eq!(Path::new(&rep.extension_dir), expected_ext_dir.as_path());
     assert!(!install_dir.join("extension").exists(), "must not copy into default extension dir");
     assert!(rep.note.as_deref().unwrap_or("").contains("已切换并直接使用本地调试目录"));
 
@@ -794,10 +796,10 @@ fn setup_ui_prefs_persist_custom_debug_dir_and_done_dialog_toggle() {
     // Snapshot & configured resolver now point to the custom local debug directory
     let (resolved_custom, is_custom_now) = resolve_configured_extension_dir(&install_dir, &data_dir);
     assert!(is_custom_now);
-    assert_eq!(resolved_custom, located);
+    assert_eq!(resolved_custom, expected_ext_dir);
 
     let snap = inspect_setup_snapshot(&install_dir, &data_dir);
     assert!(snap.extension.installed);
     assert_eq!(snap.extension.version.as_deref(), Some("0.3.72"));
-    assert_eq!(Path::new(&snap.extension.extension_dir), located.as_path());
+    assert_eq!(Path::new(&snap.extension.extension_dir), expected_ext_dir.as_path());
 }
