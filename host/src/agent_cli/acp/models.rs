@@ -212,17 +212,14 @@ impl AcpSessionState {
             if self.catalog.levels.is_empty() {
                 return Value::Null;
             }
-            let reasoning_efforts: Vec<Value> = self
+            // Orca's ACP model metadata schema accepts `reasoningEfforts` as
+            // a string array.  Returning objects here makes its whole `_meta`
+            // parse fail, which leaves the effort slider disabled.
+            let reasoning_efforts: Vec<String> = self
                 .catalog
                 .levels
                 .iter()
-                .map(|level| {
-                    json!({
-                        "value": level.label.to_lowercase(),
-                        "label": level.label,
-                        "name": level.label
-                    })
-                })
+                .map(|level| level.label.to_lowercase())
                 .collect();
             // Orca renders the per-model effort control from the complete
             // `_meta` shape.  `reasoningEfforts` declares the choices, while

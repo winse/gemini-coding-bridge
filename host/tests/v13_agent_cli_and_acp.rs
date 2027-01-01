@@ -335,7 +335,7 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|level| level["value"].as_str().unwrap())
+            .map(|level| level.as_str().unwrap())
             .collect::<Vec<_>>(),
         ["low", "ultra"]
     );
