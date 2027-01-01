@@ -46,7 +46,7 @@ export default defineConfig({
   }),
   manifest: {
     name: flavorSpec.extensionName,
-    version: '0.3.89',
+    version: '0.3.90',
     description: flavorSpec.description,
     minimum_chrome_version: '116',
     icons: {
