@@ -331,13 +331,11 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     assert_eq!(argon["_meta"]["supportsReasoningEffort"], true);
     assert_eq!(argon["_meta"]["reasoningEffort"], "low");
     assert_eq!(
-        argon["_meta"]["reasoningEfforts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|level| level.as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["low", "ultra"]
+        argon["_meta"]["reasoningEfforts"],
+        json!([
+            { "value": "low", "label": "Low" },
+            { "value": "ultra", "label": "Ultra" }
+        ])
     );
     let reply = |id: u64| msgs.iter().find(|m| m["id"] == id).unwrap();
     assert_eq!(reply(20)["result"]["agentCapabilities"]["sessionCapabilities"]["delete"], json!({}));
@@ -349,7 +347,10 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
             .iter()
             .find(|item| item["value"] == "gemini-web:argon")
             .expect("Argon model option")["_meta"]["reasoningEfforts"],
-        json!(["low", "ultra"])
+        json!([
+            { "value": "low", "label": "Low" },
+            { "value": "ultra", "label": "Ultra" }
+        ])
     );
     assert_eq!(options(21)[1]["category"], "thought_level");
     assert_eq!(options(21)[1]["currentValue"], "_page");
