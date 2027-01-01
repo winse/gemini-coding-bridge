@@ -317,6 +317,8 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     let new_resp = msgs.iter().find(|m| m["id"] == 2).expect("session/new resp");
     assert_eq!(new_resp["result"]["sessionId"], "gcb-acp-1");
     assert!(new_resp["result"]["modes"]["availableModes"].is_array());
+    assert_eq!(new_resp["result"]["models"]["currentModelId"], "gemini-web:argon");
+    assert_eq!(new_resp["result"]["configOptions"][0]["currentValue"], "gemini-web:argon");
     let model_ids: Vec<_> = new_resp["result"]["models"]["availableModels"]
         .as_array().unwrap().iter().map(|m| m["modelId"].as_str().unwrap()).collect();
     assert_eq!(model_ids, ["gemini-web", "aistudio", "auto", "gemini-web:auto", "gemini-web:argon"]);

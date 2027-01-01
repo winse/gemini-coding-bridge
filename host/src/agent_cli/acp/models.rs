@@ -94,6 +94,22 @@ fn channel(target: &str) -> &str {
 }
 
 impl AcpSessionState {
+    /// Orca builds its model catalog from the first disposable session.  A
+    /// generic `gemini-web` current model leaves every concrete model with an
+    /// unknown effort list because custom ACP agents do not run Orca's effort
+    /// probe.  Pin that first session to the model currently shown by Dock so
+    /// the thought-level options seed the selected model's effort list.
+    pub(super) fn select_orca_page_model(&mut self) {
+        if !self.orca
+            || self.model.is_some()
+            || channel(&self.target) != "gemini-web"
+            || self.catalog.source != "live"
+        {
+            return;
+        }
+        self.model = self.catalog.current_model.clone();
+    }
+
     pub(super) fn needs_catalog(&self) -> bool {
         channel(&self.target) == "gemini-web" && self.catalog.models.is_empty()
     }

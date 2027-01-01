@@ -393,6 +393,7 @@ fn handle_sync_acp_method(
                 active_task_id: None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
             };
+            session.select_orca_page_model();
             session.initialize_model();
             let result = session.session_result();
             json!({
@@ -433,6 +434,7 @@ fn handle_sync_acp_method(
             let cfg = guard.client_cfg.clone();
             drop(guard);
             session.catalog = models::discover(&cfg, &session.target);
+            session.select_orca_page_model();
             session.initialize_model();
             // ACP clients may provide initial model, thought level, or mode choices
             // when creating a session. Apply them in the order supplied and ignore
@@ -517,6 +519,7 @@ fn handle_sync_acp_method(
                 active_task_id: None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
             };
+            session.select_orca_page_model();
             session.initialize_model();
             let result = session.session_result();
             state.lock().unwrap().sessions.insert(sid.to_string(), session);
