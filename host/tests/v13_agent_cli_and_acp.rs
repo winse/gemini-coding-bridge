@@ -329,6 +329,7 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         .find(|model| model["modelId"] == "gemini-web:argon")
         .expect("Argon model");
     assert_eq!(argon["_meta"]["supportsReasoningEffort"], true);
+    assert_eq!(argon["_meta"]["reasoningEffort"], "low");
     assert_eq!(
         argon["_meta"]["reasoningEfforts"]
             .as_array()

@@ -196,10 +196,26 @@ impl AcpSessionState {
                     })
                 })
                 .collect();
+            // Orca renders the per-model effort control from the complete
+            // `_meta` shape.  `reasoningEfforts` declares the choices, while
+            // `reasoningEffort` identifies the level currently in force.
+            // Dock does not expose a page-level effort separately, so use the
+            // explicit session override when present and otherwise the first
+            // advertised level as the page default.
+            let current_effort = selected_level
+                .and_then(|selected| {
+                    self.catalog
+                        .levels
+                        .iter()
+                        .find(|level| level.label.eq_ignore_ascii_case(selected))
+                })
+                .or_else(|| self.catalog.levels.first())
+                .map(|level| level.label.to_lowercase());
             json!({
                 // Keep the declaration in ACP _meta so clients that understand
                 // model effort metadata can seed every model from one session.
                 "supportsReasoningEffort": true,
+                "reasoningEffort": current_effort,
                 "reasoningEfforts": reasoning_efforts,
                 "effortOptions": reasoning_efforts.clone()
             })
