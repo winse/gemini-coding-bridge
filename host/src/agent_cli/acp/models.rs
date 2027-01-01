@@ -12,6 +12,12 @@ const CHANNELS: [(&str, &str); 3] = [
     ("auto", "Auto (GCB Dock Default)"),
 ];
 
+const DEFAULT_WEB_LEVELS: [(&str, &str); 3] = [
+    ("Low", "Thinking level"),
+    ("Medium", "Thinking level"),
+    ("High", "Thinking level"),
+];
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Model {
@@ -48,10 +54,32 @@ pub(super) fn discover(cfg: &DockClientConfig, target: &str) -> Catalog {
     {
         return Catalog::default();
     }
-    try_read_running_daemon(cfg)
+    let catalog = try_read_running_daemon(cfg)
         .filter(|d| d.extension_connected)
         .and_then(|d| read_catalog(&d, &cfg.client_name, false))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    with_default_web_levels(catalog, target)
+}
+
+fn with_default_web_levels(mut catalog: Catalog, target: &str) -> Catalog {
+    // Orca can create its first ACP session while the worker tab is busy or
+    // unavailable. In that case Dock returns a cached model list that may
+    // predate the submenu snapshot and therefore has no effort levels. The
+    // Gemini Web models all expose the same Low/Medium/High control, so keep
+    // the ACP picker usable until a live catalog is available again.
+    if channel(target) == "gemini-web"
+        && catalog.levels.is_empty()
+        && catalog.models.iter().any(|model| !model.auto)
+    {
+        catalog.levels = DEFAULT_WEB_LEVELS
+            .into_iter()
+            .map(|(label, submenu_parent)| Level {
+                label: label.to_string(),
+                submenu_parent: submenu_parent.to_string(),
+            })
+            .collect();
+    }
+    catalog
 }
 
 pub(super) fn read_catalog(daemon: &DaemonRecord, client: &str, probe: bool) -> Option<Catalog> {
@@ -407,5 +435,62 @@ impl AcpSessionState {
         selection.submenu_parent = level.map(|l| l.submenu_parent.clone());
         selection.submenu_label = level.map(|l| l.label.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_web_models_get_default_effort_levels() {
+        let catalog = Catalog {
+            current_model: Some("Neon".into()),
+            models: vec![
+                Model {
+                    name: "Auto".into(),
+                    primary_label: "Auto".into(),
+                    auto: true,
+                },
+                Model {
+                    name: "Helium".into(),
+                    primary_label: "Everyday help".into(),
+                    auto: false,
+                },
+                Model {
+                    name: "Neon".into(),
+                    primary_label: "Deeper analysis".into(),
+                    auto: false,
+                },
+            ],
+            levels: Vec::new(),
+            source: "cached".into(),
+        };
+
+        let catalog = with_default_web_levels(catalog, "gemini-web");
+        assert_eq!(
+            catalog
+                .levels
+                .iter()
+                .map(|level| level.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Low", "Medium", "High"]
+        );
+    }
+
+    #[test]
+    fn auto_only_catalog_does_not_get_effort_levels() {
+        let catalog = Catalog {
+            models: vec![Model {
+                name: "Auto".into(),
+                primary_label: "Auto".into(),
+                auto: true,
+            }],
+            source: "cached".into(),
+            ..Catalog::default()
+        };
+
+        let catalog = with_default_web_levels(catalog, "gemini-web");
+        assert!(catalog.levels.is_empty());
     }
 }
