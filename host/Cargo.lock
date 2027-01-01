@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "gcb-host"
-version = "0.3.91"
+version = "0.3.92"
 dependencies = [
  "aho-corasick",
  "globset",
