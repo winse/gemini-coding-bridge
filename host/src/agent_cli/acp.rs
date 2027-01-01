@@ -105,6 +105,10 @@ struct AcpSessionState {
     orca: bool,
     mode: String,
     conv_id: Option<String>,
+    /// A persisted Dock conversation that may belong to this ACP session.
+    /// Keep it separate from `conv_id` until a real prompt arrives so model
+    /// discovery sessions can be deleted without hiding an existing chat.
+    resume_candidate: Option<String>,
     active_task_id: Option<String>,
     cancel_flag: Arc<AtomicBool>,
 }
@@ -390,6 +394,7 @@ fn handle_sync_acp_method(
                 orca: models::is_orca(&cfg),
                 mode,
                 conv_id: None,
+                resume_candidate: None,
                 active_task_id: None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
             };
@@ -428,11 +433,32 @@ fn handle_sync_acp_method(
                 orca: models::is_orca(&guard.client_cfg),
                 mode: guard.default_mode.clone(),
                 conv_id: None,
+                resume_candidate: None,
                 active_task_id: None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
             };
             let cfg = guard.client_cfg.clone();
             drop(guard);
+            // ACP clients may restart the stdio adapter after a failed turn and
+            // reuse the same local session number.  Recover the last Dock
+            // conversation for that client/workspace, but defer binding it
+            // until a prompt is actually sent.  Orca uses disposable sessions
+            // for model discovery and must not hide a real chat on delete.
+            let persisted_resume = DockSessionStore::new().latest_for_acp_session(
+                &cfg.client_name,
+                &sid,
+                &session.cwd,
+            );
+            if let Some(record) = persisted_resume {
+                if record.target == session.target
+                    || (record.target == "gemini" && session.target == "gemini-web")
+                {
+                    session.model = record.model;
+                    session.selection = record.model_selection;
+                    session.mode = record.mode;
+                    session.resume_candidate = Some(record.conv_id);
+                }
+            }
             session.catalog = models::discover(&cfg, &session.target);
             session.select_orca_page_model();
             session.initialize_model();
@@ -479,16 +505,19 @@ fn handle_sync_acp_method(
                 return json!({ "jsonrpc": "2.0", "id": id, "result": existing.session_result() });
             }
             let store = DockSessionStore::new();
-            let persisted = store.get(sid);
+            let direct_persisted = store.get(sid);
             let cwd = params
                 .get("cwd")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from)
-                .or_else(|| persisted.as_ref().map(|p| p.effective_root.clone()))
+                .or_else(|| direct_persisted.as_ref().map(|p| p.effective_root.clone()))
                 .or_else(|| guard.workspace_override.clone())
                 .unwrap_or_default();
+            let persisted = direct_persisted.or_else(|| {
+                store.latest_for_acp_session(&cfg.client_name, sid, &cwd)
+            });
             let target = persisted
                 .as_ref()
                 .map(|p| p.target.clone())
@@ -516,6 +545,7 @@ fn handle_sync_acp_method(
                 orca: models::is_orca(&cfg),
                 mode,
                 conv_id,
+                resume_candidate: None,
                 active_task_id: None,
                 cancel_flag: Arc::new(AtomicBool::new(false)),
             };
@@ -738,6 +768,22 @@ fn handle_session_prompt<W: Write>(
         }
     };
 
+    // Bind a recovered conversation only when this ACP session sends a real
+    // prompt.  A model-picker probe may create and delete a session without a
+    // prompt, and must leave the existing Dock history visible.
+    if sess_snapshot.conv_id.is_none() {
+        if let Some(candidate) = sess_snapshot.resume_candidate.clone() {
+            if DockSessionStore::new().get(&candidate).is_some() {
+                sess_snapshot.conv_id = Some(candidate.clone());
+                let mut guard = state.lock().unwrap();
+                if let Some(sess) = guard.sessions.get_mut(&sid) {
+                    sess.conv_id = Some(candidate);
+                    sess.resume_candidate = None;
+                }
+            }
+        }
+    }
+
     // session/new can precede Chrome startup. Populate the live session once online.
     if sess_snapshot.needs_catalog() {
         if let Some(catalog) = models::read_catalog(&daemon, &client_cfg.client_name, false) {
@@ -799,9 +845,15 @@ fn handle_session_prompt<W: Write>(
             if sess.target == sess_snapshot.target {
                 sess.conv_id = Some(turn.conv_id.clone());
             }
+            sess.resume_candidate = None;
             sess.active_task_id = Some(turn.task_id.clone());
         }
     }
+    DockSessionStore::new().bind_acp_session(
+        &turn.conv_id,
+        &client_cfg.client_name,
+        &sid,
+    );
 
     let mut streamed_text_any = false;
     let cancel_flag = Arc::clone(&sess_snapshot.cancel_flag);

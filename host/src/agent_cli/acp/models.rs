@@ -401,6 +401,7 @@ impl AcpSessionState {
                 if channel(&self.target) != target {
                     // A parked tab cannot change platform.
                     self.conv_id = None;
+                    self.resume_candidate = None;
                 } else if model == self.model {
                     return Ok(());
                 }
@@ -546,6 +547,7 @@ mod tests {
             orca: false,
             mode: "edit".into(),
             conv_id: None,
+            resume_candidate: None,
             active_task_id: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
         };

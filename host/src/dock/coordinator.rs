@@ -298,7 +298,8 @@ impl DockCoordinator {
     }
 
     fn persist_snapshot(&self, snap: &DockTaskSnapshot, tab_url: Option<String>) {
-        let prev_url = self.session_store.get(&snap.conv_id).and_then(|s| s.tab_url);
+        let previous = self.session_store.get(&snap.conv_id);
+        let prev_url = previous.as_ref().and_then(|s| s.tab_url.clone());
         self.session_store.upsert(PersistedDockSession {
             conv_id: snap.conv_id.clone(),
             task_id: snap.task_id.clone(),
@@ -315,6 +316,8 @@ impl DockCoordinator {
             tab_id: snap.tab_id,
             tab_url: tab_url.or(prev_url),
             caller_agent: snap.caller_agent.clone(),
+            acp_session_id: previous.as_ref().and_then(|s| s.acp_session_id.clone()),
+            acp_client_name: previous.as_ref().and_then(|s| s.acp_client_name.clone()),
             last_state: snap.state.as_str().to_string(),
             followup_turn: snap.followup_turn,
             created_at_ms: snap.created_at_ms,

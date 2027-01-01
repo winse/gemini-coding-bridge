@@ -4,6 +4,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
+#[cfg(test)]
+use tempfile::tempdir;
 
 use crate::filesystem::CrossProcessFileLock;
 use crate::mcp_server::daemon_state::gcb_state_dir;
@@ -35,6 +37,15 @@ pub struct PersistedDockSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tab_url: Option<String>,
     pub caller_agent: String,
+    /// ACP's logical session identifier, when this Dock conversation was created
+    /// by an ACP client.  The Dock `session_id` is an internal worker binding and
+    /// cannot be used to restore an ACP connection after the stdio process exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session_id: Option<String>,
+    /// ACP client identity used together with `acp_session_id` to avoid
+    /// accidentally sharing a T3 conversation with Orca (or another client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_client_name: Option<String>,
     pub last_state: String,
     pub followup_turn: u32,
     pub created_at_ms: u64,
@@ -218,6 +229,61 @@ impl DockSessionStore {
     pub fn latest_for_cwd(&self, cwd: &str) -> Option<PersistedDockSession> {
         self.list(Some(cwd)).into_iter().next()
     }
+
+    /// Finds the most recently updated Dock conversation created by one ACP
+    /// client session in a workspace.  ACP clients commonly restart their
+    /// stdio process after a provider error and then begin again at
+    /// `gcb-acp-1`, so the mapping must survive that process boundary.
+    pub fn latest_for_acp_session(
+        &self,
+        client_name: &str,
+        acp_session_id: &str,
+        cwd: &str,
+    ) -> Option<PersistedDockSession> {
+        let client_key = client_name.trim();
+        let session_key = acp_session_id.trim();
+        if client_key.is_empty() || session_key.is_empty() {
+            return None;
+        }
+        self.list(Some(cwd))
+            .into_iter()
+            .find(|record| {
+                record
+                    .acp_session_id
+                    .as_deref()
+                    .is_some_and(|value| value == session_key)
+                    && record
+                        .acp_client_name
+                        .as_deref()
+                        .or(Some(record.caller_agent.as_str()))
+                        .is_some_and(|value| value.eq_ignore_ascii_case(client_key))
+            })
+    }
+
+    /// Adds the ACP mapping after `/dock/dispatch` has allocated the concrete
+    /// Dock conversation ID.  This update is deliberately separate from the
+    /// coordinator snapshot so the internal worker session ID remains intact.
+    pub fn bind_acp_session(&self, conv_id: &str, client_name: &str, acp_session_id: &str) {
+        let Ok(path) = self.resolve_path() else {
+            return;
+        };
+        let Ok(_guard) = Self::lock(&path) else {
+            return;
+        };
+        let mut file = load_sessions_file(&path);
+        let Some(record) = file.sessions.get_mut(conv_id) else {
+            return;
+        };
+        let client = client_name.trim();
+        let session = acp_session_id.trim();
+        if client.is_empty() || session.is_empty() {
+            return;
+        }
+        record.acp_client_name = Some(client.to_string());
+        record.acp_session_id = Some(session.to_string());
+        record.updated_at_ms = now_ms();
+        let _ = save_sessions_file(&path, &file);
+    }
 }
 
 impl Default for DockSessionStore {
@@ -239,5 +305,71 @@ fn normalize_dir_key(raw: &str) -> String {
     #[cfg(not(windows))]
     {
         unified
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(conv_id: &str, caller: &str, cwd: &str, updated_at_ms: u64) -> PersistedDockSession {
+        PersistedDockSession {
+            conv_id: conv_id.to_string(),
+            task_id: format!("task-{conv_id}"),
+            session_id: format!("sess-{conv_id}"),
+            workspace_id: "ws-test".to_string(),
+            workspace_root: cwd.to_string(),
+            effective_root: cwd.to_string(),
+            worktree_path: None,
+            target: "gemini-web".to_string(),
+            platform: Some("gemini".to_string()),
+            model: Some("Helium".to_string()),
+            model_selection: None,
+            mode: "agent".to_string(),
+            tab_id: None,
+            tab_url: None,
+            caller_agent: caller.to_string(),
+            acp_session_id: None,
+            acp_client_name: None,
+            last_state: "completed".to_string(),
+            followup_turn: 1,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+        }
+    }
+
+    #[test]
+    fn acp_binding_survives_updates_and_isolated_by_client_and_workspace() {
+        let dir = tempdir().unwrap();
+        let store = DockSessionStore::with_path(dir.path().join("dock-sessions.json"));
+        store.upsert(record("conv-a", "t3-code-acp", r"C:\repo-a", 10));
+        store.upsert(record("conv-b", "orca-acp", r"C:\repo-a", 20));
+        store.upsert(record("conv-c", "t3-code-acp", r"C:\repo-b", 30));
+
+        store.bind_acp_session("conv-a", "t3-code-acp", "gcb-acp-1");
+        store.bind_acp_session("conv-b", "orca-acp", "gcb-acp-1");
+        store.bind_acp_session("conv-c", "t3-code-acp", "gcb-acp-1");
+
+        assert_eq!(
+            store
+                .latest_for_acp_session("t3-code-acp", "gcb-acp-1", r"C:\repo-a")
+                .unwrap()
+                .conv_id,
+            "conv-a"
+        );
+        assert_eq!(
+            store
+                .latest_for_acp_session("orca-acp", "gcb-acp-1", r"C:\repo-a")
+                .unwrap()
+                .conv_id,
+            "conv-b"
+        );
+        assert_eq!(
+            store
+                .latest_for_acp_session("t3-code-acp", "gcb-acp-1", r"C:\repo-b")
+                .unwrap()
+                .conv_id,
+            "conv-c"
+        );
     }
 }
