@@ -3,7 +3,7 @@
 本目录包含 **Gemini Coding Bridge** 的使用指南、架构决策记录、设计基线规范与阶段演进计划。
 
 项目当前聚焦两大核心定位：
-1. **Google 双通道本地编码工作台**：将 **Gemini Web** 与 **Google AI Studio** 接入完整本机开发环境（源码亦保留实验性 ChatGPT Web 供本地开发运行），提供三栏工作台、`@路径:行号` 毫秒级检索、终端语义降噪、集中 Diff 审阅、快照一键 `/undo` 与 `/compact` 跨通道接力（与单平台官方本地目录的差异对比见 [中文 README](../README.zh-CN.md#与单平台官方本地目录的定位差异)）。
+1. **Google 双通道本地编码工作台**：将 **Gemini Web** 与 **Google AI Studio** 接入完整本机开发环境（源码亦保留实验性 ChatGPT Web 供本地开发运行），提供三栏工作台、`@路径:行号` 毫秒级检索、终端语义降噪、集中 Diff 审阅、快照一键 `/undo` 与 `/compact` 跨通道接力（与单平台官方本地目录的差异对比见 [中文 README](../README.md#与单平台官方本地目录的定位差异)）。
 2. **主力 IDE / CLI 的后台多模型算力网关（`gcb-dock`）** 通过标准本地 MCP 接口供 **Cursor / Claude Code / Codex / Antigravity** 并发派发独立开发、补写测试、联网调研与异构模型交叉审查任务。支持多账号 Chrome 实例，使用 Git Worktree 建立独立工作目录，合入前检查冲突。
 
 ## 使用指南

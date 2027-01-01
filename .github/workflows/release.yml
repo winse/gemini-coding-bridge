@@ -419,7 +419,7 @@ jobs:
           | --- | --- |
           | `nativeMessaging`、`storage`、`sidePanel` | 连接本地助手、保存偏好、显示 Chrome 侧边栏 |
           | `downloads` | 识别 Flow 媒体下载、建议文件名并跟踪进度 |
-          | `debugger` | 这是权限范围较广的调试接口。提交 Flow 提示词需要键鼠输入时，扩展校验目标标签页、逐个执行操作，结束后请求断开调试器 |
+          | `debugger` | 这是权限范围较广的调试接口。提交 Flow 提示词需要键鼠输入时，扩展校验目标标签页、逐个执行操作，结束后请求断开调试器；通用网页调试与操控（CDP）默认关闭，按需在设置中开启 |
           | `https://gemini.google.com/*`、`https://aistudio.google.com/*` | 在模型网页中运行编码工作台 |
           | `https://flow.google.com/*`、`https://labs.google/fx/*` | 在 Flow 中生成图片和视频 |
           | `http://127.0.0.1/*` | 通过临时地址与本机助手传输媒体，选定的参考素材可以上传至 Flow |
@@ -428,7 +428,7 @@ jobs:
           - `gcb-dock` 默认每个平台并发 1 个任务，过去一小时达到 30 次时提醒。工作台子代理并发单独设置，均无法增加平台额度或消除合并冲突。
           - 隐藏 Flow 控件不会减少安装权限。先保存工作树改动，再在扩展设置中「移除授权」。当前助手会尝试停止该工作区的会话作业并清理关联临时工作树，无法收回已发送的内容。另行核对父目录授权。移除扩展、运行 `gcb-host unregister` 和删除 IDE 中的 `gcb-dock` 配置分别停用对应集成。
 
-          [English setup and permissions](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.md) · [中文安装与权限说明](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.zh-CN.md)
+          [中文安装与权限说明](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.md) · [English setup and permissions](https://github.com/winse/gemini-coding-bridge/blob/v__VERSION__/README.en.md)
           EOF
           sed -i 's/^          //' release-notes.md
           node --test scripts/release-summary.test.mjs
