@@ -212,14 +212,19 @@ impl AcpSessionState {
             if self.catalog.levels.is_empty() {
                 return Value::Null;
             }
-            // Orca's ACP model metadata schema accepts `reasoningEfforts` as
-            // a string array.  Returning objects here makes its whole `_meta`
-            // parse fail, which leaves the effort slider disabled.
-            let reasoning_efforts: Vec<String> = self
+            // T3's ACP registry adapter reads `reasoningEfforts` as labeled
+            // choices. A string-only array is silently ignored, which makes
+            // every model appear to have no reasoning control.
+            let reasoning_efforts: Vec<Value> = self
                 .catalog
                 .levels
                 .iter()
-                .map(|level| level.label.to_lowercase())
+                .map(|level| {
+                    json!({
+                        "value": level.label.to_lowercase(),
+                        "label": level.label
+                    })
+                })
                 .collect();
             // Orca renders the per-model effort control from the complete
             // `_meta` shape.  `reasoningEfforts` declares the choices, while
@@ -242,7 +247,12 @@ impl AcpSessionState {
                 "supportsReasoningEffort": true,
                 "reasoningEffort": current_effort,
                 "reasoningEfforts": reasoning_efforts,
-                "effortOptions": reasoning_efforts.clone()
+                // Keep the compact alias for clients that used the earlier
+                // GCB metadata shape.
+                "effortOptions": reasoning_efforts
+                    .iter()
+                    .filter_map(|effort| effort["value"].as_str())
+                    .collect::<Vec<_>>()
             })
         };
         let mut add = |id: &str, name: &str, model: Option<&Model>| {
@@ -554,7 +564,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             helium["_meta"]["reasoningEfforts"],
-            json!(["low", "medium", "high"])
+            json!([
+                { "value": "low", "label": "Low" },
+                { "value": "medium", "label": "Medium" },
+                { "value": "high", "label": "High" }
+            ])
         );
     }
 }
