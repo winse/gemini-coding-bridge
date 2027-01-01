@@ -3,6 +3,7 @@ import {
   getApprovalPolicyMeta,
 } from '../../approval/policy-view';
 import { OutputFilterSnapshot } from '../../native/client';
+import { COMPILE_ENABLE_FLOW } from '../../platform/build-config';
 import {
   DEFAULT_WEB_MODEL_PLATFORM,
   listPlatformDescriptors,
@@ -23,6 +24,7 @@ export interface ProgressSettingsInspectorPaneContext {
   workbenchModeScope: WorkbenchModeScope | undefined;
   showInPageMinimizeButton?: boolean;
   showSidebarAccountEmail?: boolean;
+  browserControlEnabled?: boolean;
   compactNativePageHistory: boolean;
   currentPlatformShort: string;
   activeSessionPlatform: WebModelPlatform | undefined;
@@ -36,6 +38,7 @@ export interface ProgressSettingsInspectorPaneContext {
     workbenchModeScope?: WorkbenchModeScope;
     showInPageMinimizeButton?: boolean;
     showSidebarAccountEmail?: boolean;
+    browserControlEnabled?: boolean;
     compactNativePageHistory?: boolean;
     bootstrapIncludeLessonDisciplineRule?: boolean;
     bootstrapIncludeGlobalLessons?: boolean;
@@ -232,6 +235,38 @@ export function renderProgressSettingsInspectorPane(
   });
   sidebarEmailRow.append(sidebarEmailInfo, sidebarEmailChk);
   composerPrefCard.appendChild(sidebarEmailRow);
+
+  if (COMPILE_ENABLE_FLOW) {
+    const browserCtrlRow = el('label', 'wb-pref-row');
+    browserCtrlRow.style.cursor = 'pointer';
+    const browserCtrlInfo = el('div', 'wb-pref-info');
+    browserCtrlInfo.append(
+      el('div', 'wb-pref-title', '允许 AI 调试与操控其他网页（CDP）'),
+      el(
+        'div',
+        'wb-muted',
+        '默认关闭以保护跨标签页隐私；仅在需要让 AI 截图、读取或驱动其他网页时手动开启（不影响 Google Flow）。',
+      ),
+    );
+    const browserCtrlChk = document.createElement('input');
+    browserCtrlChk.type = 'checkbox';
+    browserCtrlChk.checked = ctx.browserControlEnabled === true;
+    browserCtrlChk.dataset.testid = 'wb-toggle-browser-control-enabled';
+    browserCtrlChk.addEventListener('change', () => {
+      void ctx
+        .updatePreferences({ browserControlEnabled: browserCtrlChk.checked })
+        .then(() =>
+          ctx.showToast(
+            browserCtrlChk.checked
+              ? '已开启浏览器网页调试与操控（CDP，新对话生效）。'
+              : '已关闭浏览器网页调试与操控（CDP，不影响 Google Flow）。',
+          ),
+        )
+        .catch((err) => ctx.showToast(err instanceof Error ? err.message : String(err)));
+    });
+    browserCtrlRow.append(browserCtrlInfo, browserCtrlChk);
+    composerPrefCard.appendChild(browserCtrlRow);
+  }
 
   const compactNativePageHistory = ctx.compactNativePageHistory;
   const nativeDisplayRow = el('div', 'wb-pref-row');

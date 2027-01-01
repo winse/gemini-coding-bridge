@@ -1,4 +1,5 @@
 import { COMPILE_ENABLE_FLOW, COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
+import { isActiveBrowserControlEnabled } from './bootstrap-config';
 import type { BuiltinToolName } from './schemas';
 
 export interface BuiltinCapabilityToolSpec {
@@ -471,7 +472,8 @@ export function getActiveBuiltinCapabilityPacks(
   const packs: BuiltinCapabilityPack[] = [];
   const enableFlow = COMPILE_INCLUDE_FLOW_CODE && (options.enableFlowTools ?? COMPILE_ENABLE_FLOW);
   const enableBrowser =
-    COMPILE_INCLUDE_FLOW_CODE && (options.enableBrowserTools ?? enableFlow);
+    COMPILE_INCLUDE_FLOW_CODE &&
+    (options.enableBrowserTools ?? (enableFlow && isActiveBrowserControlEnabled()));
   if (enableFlow && GOOGLE_FLOW_CAPABILITY_PACK) {
     packs.push(GOOGLE_FLOW_CAPABILITY_PACK);
   }
@@ -491,16 +493,42 @@ export function buildDeferredCapabilitiesPromptSection(
 ): string[] {
   if (packs.length === 0) return [];
   const summaryList = packs.map((p) => `${p.packId}（${p.summary}）`).join(' | ');
+  const hasBrowser = packs.some((p) => p.packId === 'browser');
+  const hasFlow = packs.some((p) => p.packId === 'google_flow');
   if (options.readOnlyOnly) {
+    const scopeText =
+      hasBrowser && hasFlow
+        ? '如网页截图/读取 DOM 内容，或检查 Google Flow 浏览器标签页、登录态、积分或项目状态'
+        : hasBrowser
+          ? '如网页截图、列举标签页或读取页面 DOM 内容与控制台报错'
+          : '如检查 Google Flow 浏览器标签页、登录态、积分或项目状态';
+    const examplesText =
+      hasBrowser && hasFlow
+        ? 'browser_screenshot / browser_read_page / flow_inspect / flow_get_status'
+        : hasBrowser
+          ? 'browser_list_tabs / browser_screenshot / browser_read_page'
+          : 'flow_inspect / flow_get_status';
     return [
       '[按需扩展能力目录（先 tool_lookup 检索，再调用）]',
       `- 内置能力包：${summaryList}`,
-      '- 涉及上述专项能力只读巡检（如网页截图/读取 DOM 内容，或检查 Google Flow 浏览器标签页、登录态、积分或项目状态）时，先调用 tool_lookup({query:"..."}) 获取对应工具（如 browser_screenshot / browser_read_page / flow_inspect / flow_get_status）与规范（1ms 返回），切勿在未调 tool_lookup 前断言缺少该能力，严禁扫描本机其他磁盘目录。',
+      `- 涉及上述专项能力只读巡检（${scopeText}）时，先调用 tool_lookup({query:"..."}) 获取对应工具（如 ${examplesText}）与规范（1ms 返回），切勿在未调 tool_lookup 前断言缺少该能力，严禁扫描本机其他磁盘目录。`,
     ];
   }
+  const scopeText =
+    hasBrowser && hasFlow
+      ? '如网页截图/读取页面内容/操控浏览器标签页，或检查 Google Flow 浏览器标签页/登录态/积分、FlowStudio 制片或生图/生视频等'
+      : hasBrowser
+        ? '如网页截图、读取页面 DOM 内容/报错或操控浏览器标签页等'
+        : '如检查 Google Flow 浏览器标签页/登录态/积分、FlowStudio 制片或生图/生视频等';
+  const examplesText =
+    hasBrowser && hasFlow
+      ? 'browser_screenshot / browser_read_page / browser_act / flow_inspect 等'
+      : hasBrowser
+        ? 'browser_list_tabs / browser_screenshot / browser_read_page / browser_act 等'
+        : 'flow_inspect / flow_init_project / flow_batch_run / flow_get_status 等';
   return [
     '[按需扩展能力目录（先 tool_lookup 检索，再调用）]',
     `- 内置能力包：${summaryList}`,
-    '- 涉及上述专项能力（如网页截图/读取页面内容/操控浏览器标签页，或检查 Google Flow 浏览器标签页/登录态/积分、FlowStudio 制片或生图/生视频等）时，首轮必须先调用 tool_lookup({query:"..."}) 获取对应工具清单（如 browser_screenshot / browser_read_page / browser_act / flow_inspect 等）、参数与执行规范（需完整字段时再调 get_tool_schema），切勿在未调 tool_lookup 前断言无可用工具，严禁直接用 run_command 跨盘搜本地素材或用本地脚本/FFmpeg 替代专项能力。',
+    `- 涉及上述专项能力（${scopeText}）时，首轮必须先调用 tool_lookup({query:"..."}) 获取对应工具清单（如 ${examplesText}）、参数与执行规范（需完整字段时再调 get_tool_schema），切勿在未调 tool_lookup 前断言无可用工具，严禁直接用 run_command 跨盘搜本地素材或用本地脚本/FFmpeg 替代专项能力。`,
   ];
 }

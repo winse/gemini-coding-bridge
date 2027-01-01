@@ -4,6 +4,7 @@ import {
   isValidChromeExtensionId,
   parseAllowedCommandSignatures,
 } from '../../src/setup/generator';
+import { COMPILE_ENABLE_FLOW } from '../../src/platform/build-config';
 import {
   DEFAULT_WEB_MODEL_PLATFORM,
   listPlatformDescriptors,
@@ -36,6 +37,7 @@ export interface SetupPreferencesPatch {
   bootstrapIncludeGlobalLessons?: boolean;
   bootstrapIncludeLessonDisciplineRule?: boolean;
   bootstrapIncludeMcpTools?: boolean;
+  browserControlEnabled?: boolean;
   dockEnabled?: boolean;
   dockDefaultPlatform?: WebModelPlatform;
   dockMaxConcurrentSlots?: number;
@@ -114,6 +116,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     bootstrapIncludeGlobalLessons: true,
     bootstrapIncludeLessonDisciplineRule: true,
     bootstrapIncludeMcpTools: true,
+    browserControlEnabled: false,
     // Workspace authorization default
     newWsAllowSubdirs: true,
     // GCB Dock External Agent & Multi-Account Chrome
@@ -148,6 +151,7 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
       bootstrapIncludeGlobalLessons: form.bootstrapIncludeGlobalLessons,
       bootstrapIncludeLessonDisciplineRule: form.bootstrapIncludeLessonDisciplineRule,
       bootstrapIncludeMcpTools: form.bootstrapIncludeMcpTools,
+      browserControlEnabled: form.browserControlEnabled,
       dockEnabled: form.dockEnabled,
       dockDefaultPlatform: form.dockDefaultPlatform,
       dockMaxConcurrentSlots: clampConcurrency(form.dockMaxConcurrentSlots),
@@ -990,6 +994,33 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     );
     prefCard.appendChild(sidebarEmailRow);
 
+    if (COMPILE_ENABLE_FLOW) {
+      const browserCtrlRow = el('label', 'check-row');
+      const browserCtrlBox = document.createElement('input');
+      browserCtrlBox.type = 'checkbox';
+      browserCtrlBox.checked = form.browserControlEnabled;
+      browserCtrlBox.dataset.testid = 'check-browser-control-enabled';
+      browserCtrlBox.addEventListener('change', () => {
+        form.browserControlEnabled = browserCtrlBox.checked;
+        autoSavePreferences(
+          form.browserControlEnabled
+            ? '已自动保存：开启浏览器网页调试与操控（CDP，新对话生效）'
+            : '已自动保存：关闭浏览器网页调试与操控（CDP，不影响 Google Flow）',
+          { browserControlEnabled: form.browserControlEnabled },
+          ['browserControlEnabled'],
+        );
+      });
+      browserCtrlRow.append(
+        browserCtrlBox,
+        el(
+          'span',
+          undefined,
+          '允许 AI 调试与操控其他网页标签页（CDP 截图/读取 DOM/点击输入；默认关闭以保护跨标签页隐私，不影响 Google Flow）',
+        ),
+      );
+      prefCard.appendChild(browserCtrlRow);
+    }
+
     if (form.mode === 'agent') {
       const cmdGroup = el('div', 'field-group');
       cmdGroup.append(
@@ -1692,6 +1723,9 @@ export function mountSetupPageApp(root: HTMLElement, controller: SetupPageContro
     }
     if (p.bootstrapIncludeMcpTools !== undefined || isInitial) {
       setField('bootstrapIncludeMcpTools', p.bootstrapIncludeMcpTools !== false);
+    }
+    if (p.browserControlEnabled !== undefined || isInitial) {
+      setField('browserControlEnabled', p.browserControlEnabled === true);
     }
     if (p.dockEnabled !== undefined || isInitial) {
       setField('dockEnabled', p.dockEnabled !== false);

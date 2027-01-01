@@ -75,7 +75,7 @@ impl BrowserCoordinator {
             if !guard.enabled {
                 return Err(HostError::new(
                     ErrorCode::PlatformBlocked,
-                    "Browser vision/control tools are disabled in this extension build (e.g. stripped store bundle).",
+                    "Browser webpage debugging & control (CDP) is disabled by default; enable it in the GCB extension settings when needed.",
                     false,
                 ));
             }

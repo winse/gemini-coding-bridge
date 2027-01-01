@@ -216,6 +216,7 @@ export interface WorkbenchController {
     workbenchModeScope?: WorkbenchModeScope;
     showInPageMinimizeButton?: boolean;
     showSidebarAccountEmail?: boolean;
+    browserControlEnabled?: boolean;
     compactNativePageHistory?: boolean;
     autoSend?: boolean;
     maxConcurrentWorkers?: number;
@@ -3568,6 +3569,7 @@ export function mountWorkbenchApp(
         workbenchModeScope: state?.preferences.workbenchModeScope,
         showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton === true,
         showSidebarAccountEmail: state?.preferences.showSidebarAccountEmail === true,
+        browserControlEnabled: state?.preferences.browserControlEnabled === true,
         compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
         currentApprovalPolicy,
         bootstrapIncludeLessonDisciplineRule:
@@ -3811,6 +3813,7 @@ export function mountWorkbenchApp(
             workbenchModeScope: state?.preferences.workbenchModeScope,
             showInPageMinimizeButton: state?.preferences.showInPageMinimizeButton === true,
             showSidebarAccountEmail: state?.preferences.showSidebarAccountEmail === true,
+            browserControlEnabled: state?.preferences.browserControlEnabled === true,
             compactNativePageHistory: state?.preferences.compactNativePageHistory !== false,
             currentPlatformShort,
             activeSessionPlatform: cp?.platform ?? currentPlatform,

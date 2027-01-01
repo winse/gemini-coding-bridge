@@ -1200,6 +1200,11 @@ export async function handleWorkspaceAndSystemUiAction(
                 if (msg.patch.dockEnabled === true && !env.hostConnected) {
                   void refreshHostConnection();
                 }
+                if (msg.patch.browserControlEnabled !== undefined && env.hostConnected) {
+                  void hostClient
+                    .hello({ browserControlEnabled: updated.browserControlEnabled === true })
+                    .catch(() => undefined);
+                }
                 const resolved = await resolveControlSlot(sender, msg.targetTabId);
                 await sessionManager.updatePreferencesForSlot(resolved?.slot.tabId ?? null, {
                   ...(msg.patch.mode !== undefined ? { mode: updated.mode } : {}),

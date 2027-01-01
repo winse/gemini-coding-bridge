@@ -4,7 +4,10 @@ import {
   normalizePlatformId,
   WebModelPlatform,
 } from '../platform/registry';
-import { setActiveRoundOneBootstrapOptions } from '../protocol/bootstrap-config';
+import {
+  setActiveBrowserControlEnabled,
+  setActiveRoundOneBootstrapOptions,
+} from '../protocol/bootstrap-config';
 import { PermissionMode } from '../native/client';
 import {
   clampPreferenceAiTimeoutMs,
@@ -190,6 +193,11 @@ export interface BridgePreferences {
    * Round-1 Bootstrap Control: expose active local MCP Hub tool catalog in first turn (default `true`).
    */
   bootstrapIncludeMcpTools?: boolean;
+  /**
+   * Enable general CDP browser vision & control tools (`browser_*`) for inspecting/controlling arbitrary tabs
+   * (default `false`; does NOT affect Google Flow media automation).
+   */
+  browserControlEnabled?: boolean;
 }
 
 export const MIN_WORKER_CONCURRENCY = 1;
@@ -221,6 +229,7 @@ export const DEFAULT_PREFERENCES: BridgePreferences = {
   bootstrapIncludeGlobalLessons: true,
   bootstrapIncludeLessonDisciplineRule: true,
   bootstrapIncludeMcpTools: true,
+  browserControlEnabled: false,
 };
 
 export const PREFERENCES_STORAGE_KEY = 'gcb_preferences_v1';
@@ -283,6 +292,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
     merged.bootstrapIncludeGlobalLessons = merged.bootstrapIncludeGlobalLessons !== false;
     merged.bootstrapIncludeLessonDisciplineRule = merged.bootstrapIncludeLessonDisciplineRule !== false;
     merged.bootstrapIncludeMcpTools = merged.bootstrapIncludeMcpTools !== false;
+    merged.browserControlEnabled = merged.browserControlEnabled === true;
     merged.aiTimeoutMaxRetries = clampRetryCount(
       merged.aiTimeoutMaxRetries,
       DEFAULT_AI_TIMEOUT_MAX_RETRIES,
@@ -302,6 +312,7 @@ export async function loadPreferences(): Promise<BridgePreferences> {
       includeLessonDisciplineRule: merged.bootstrapIncludeLessonDisciplineRule,
       includeMcpTools: merged.bootstrapIncludeMcpTools,
     });
+    setActiveBrowserControlEnabled(merged.browserControlEnabled);
     return merged;
   }
   return { ...memoryFallback };
@@ -347,6 +358,7 @@ async function savePreferencesInternal(
   next.bootstrapIncludeGlobalLessons = next.bootstrapIncludeGlobalLessons !== false;
   next.bootstrapIncludeLessonDisciplineRule = next.bootstrapIncludeLessonDisciplineRule !== false;
   next.bootstrapIncludeMcpTools = next.bootstrapIncludeMcpTools !== false;
+  next.browserControlEnabled = next.browserControlEnabled === true;
   next.aiTimeoutMaxRetries = clampRetryCount(
     next.aiTimeoutMaxRetries,
     DEFAULT_AI_TIMEOUT_MAX_RETRIES,
@@ -371,6 +383,7 @@ async function savePreferencesInternal(
     includeLessonDisciplineRule: next.bootstrapIncludeLessonDisciplineRule,
     includeMcpTools: next.bootstrapIncludeMcpTools,
   });
+  setActiveBrowserControlEnabled(next.browserControlEnabled);
   return next;
 }
 

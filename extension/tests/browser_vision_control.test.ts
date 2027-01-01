@@ -51,7 +51,28 @@ describe('Browser Vision & Control package', () => {
     expect(isNavigableBrowserUrl('chrome://extensions')).toBe(false);
   });
 
-  it('discovers browser_* tools progressively via tool_lookup/get_tool_schema and validates protocol schemas', () => {
+  it('keeps browser_* tools disabled by default (without affecting google_flow) and enables them when opted in', () => {
+    const defaultPrompt = buildInitialTaskPrompt({
+      session: 's-default',
+      request: 'r1',
+      round: 1,
+      projectName: 'demo',
+      os: 'windows',
+      userTask: '检查项目代码',
+      enableFlowTools: true,
+    });
+    expect(defaultPrompt).toContain('google_flow（');
+    expect(defaultPrompt).not.toContain('browser（');
+    expect(defaultPrompt).not.toContain('browser_screenshot');
+
+    const catalog = new McpCatalogRegistry();
+    const defaultLookup = catalog.executeMetaTool(
+      'tool_lookup',
+      { pack: 'browser' },
+      { enableFlowTools: true },
+    );
+    expect(defaultLookup.tools).toEqual([]);
+
     const prompt = buildInitialTaskPrompt({
       session: 's-b',
       request: 'r1',
@@ -60,15 +81,15 @@ describe('Browser Vision & Control package', () => {
       os: 'windows',
       userTask: '截取并分析 localhost 页面',
       enableFlowTools: true,
+      enableBrowserTools: true,
     });
     expect(prompt).toContain('browser（');
     expect(prompt).not.toContain('- browser_screenshot(');
 
-    const catalog = new McpCatalogRegistry();
     const fullLookup = catalog.executeMetaTool(
       'tool_lookup',
       { query: '网页 截图' },
-      { enableFlowTools: true },
+      { enableFlowTools: true, enableBrowserTools: true },
     );
     const fullNames = (fullLookup.tools as Array<{ name: string }>).map((t) => t.name);
     expect(fullNames).toContain('browser_screenshot');
@@ -78,7 +99,7 @@ describe('Browser Vision & Control package', () => {
     const roLookup = catalog.executeMetaTool(
       'tool_lookup',
       { pack: 'browser' },
-      { readOnlyOnly: true, enableFlowTools: true },
+      { readOnlyOnly: true, enableFlowTools: true, enableBrowserTools: true },
     );
     const roNames = (roLookup.tools as Array<{ name: string }>).map((t) => t.name);
     expect(roNames).toEqual(['browser_list_tabs', 'browser_screenshot', 'browser_read_page']);
@@ -86,7 +107,7 @@ describe('Browser Vision & Control package', () => {
     const schemaRes = catalog.executeMetaTool(
       'get_tool_schema',
       { names: ['browser_screenshot', 'browser_act'] },
-      { enableFlowTools: true },
+      { enableFlowTools: true, enableBrowserTools: true },
     );
     expect((schemaRes.schemas as Array<{ name: string }>).map((s) => s.name)).toEqual([
       'browser_screenshot',
@@ -98,6 +119,36 @@ describe('Browser Vision & Control package', () => {
       { session: 's1', request: 'r1', round: 1 },
     );
     expect(parsed.kind).toBe('envelope');
+  });
+
+  it('rejects browser.* host commands without attaching debugger when isEnabled returns false', async () => {
+    const reported: Array<{ requestId: string; result: Record<string, unknown> }> = [];
+    const tabsQuery = vi.fn(async () => []);
+    const dbgAttach = vi.fn(async () => undefined);
+    vi.stubGlobal('chrome', {
+      tabs: { query: tabsQuery },
+      debugger: { attach: dbgAttach, detach: vi.fn(), sendCommand: vi.fn() },
+    });
+    const fakeHost = {
+      reportBrowserResult: vi.fn(async (requestId: string, result: Record<string, unknown>) => {
+        reported.push({ requestId, result });
+        return { ok: true };
+      }),
+    } as unknown as ToolClient;
+    const coord = new BrowserControlCoordinator({ host: fakeHost, isEnabled: () => false });
+    await coord.handleHostCommand({
+      v: 1,
+      kind: 'host_command',
+      cmdId: 'h-off',
+      method: 'browser.list_tabs',
+      params: { requestId: 'req-off', args: {} },
+    });
+    expect(reported[0]?.result).toMatchObject({
+      ok: false,
+      error: { code: 'PERMISSION_DENIED' },
+    });
+    expect(tabsQuery).not.toHaveBeenCalled();
+    expect(dbgAttach).not.toHaveBeenCalled();
   });
 
   it('executes list_tabs, screenshot (with annotate cleanup & debugger detach), act password guard, and eval via BrowserControlCoordinator', async () => {

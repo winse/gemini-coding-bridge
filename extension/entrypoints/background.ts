@@ -555,7 +555,10 @@ export default defineBackground({
       : null;
 
     const browserCoordinator = COMPILE_ENABLE_FLOW
-      ? BrowserControlCoordinator.register({ host: hostClient })
+      ? BrowserControlCoordinator.register({
+          host: hostClient,
+          isEnabled: async () => (await loadPreferences()).browserControlEnabled === true,
+        })
       : null;
     void browserCoordinator;
 
@@ -1656,7 +1659,10 @@ export default defineBackground({
 
     async function refreshHostConnection(): Promise<void> {
       try {
-        hostInfo = await hostClient.hello();
+        const prefsBeforeHello = await loadPreferences();
+        hostInfo = await hostClient.hello({
+          browserControlEnabled: prefsBeforeHello.browserControlEnabled === true,
+        });
         outputFilter =
           hostInfo.outputFilter ??
           (await hostClient.getOutputFilterConfig().catch(() => null));

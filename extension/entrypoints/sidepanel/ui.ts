@@ -16,6 +16,7 @@ import {
 import { renderUsageCard } from '../../src/sidepanel/usage-card';
 import { getPlatformDescriptor } from '../../src/platform/registry';
 import { PermissionMode } from '../../src/native/client';
+import { COMPILE_ENABLE_FLOW } from '../../src/platform/build-config';
 import { BridgeDashboardState, LiveTaskSummary } from '../../src/runtime-messages';
 import { TaskCheckpoint } from '../../src/storage/indexeddb';
 import {
@@ -45,6 +46,7 @@ export interface SidePanelActions {
     workbenchModeScope?: WorkbenchModeScope;
     showInPageMinimizeButton?: boolean;
     showSidebarAccountEmail?: boolean;
+    browserControlEnabled?: boolean;
     compactNativePageHistory?: boolean;
     autoSend?: boolean;
     agentAllowedCommands?: string[];
@@ -559,6 +561,28 @@ export function mountSidePanelApp(root: HTMLElement, actions: SidePanelActions) 
       });
       sidebarEmailRow.appendChild(sidebarEmailCheck);
       prefSection.appendChild(sidebarEmailRow);
+
+      if (COMPILE_ENABLE_FLOW) {
+        const browserCtrlRow = el('label', 'gcb-row');
+        browserCtrlRow.appendChild(
+          el(
+            'span',
+            'gcb-muted',
+            '允许 AI 调试与操控其他网页标签页（CDP；默认关闭，不影响 Google Flow）',
+          ),
+        );
+        const browserCtrlCheck = document.createElement('input');
+        browserCtrlCheck.type = 'checkbox';
+        browserCtrlCheck.checked = state.preferences.browserControlEnabled === true;
+        browserCtrlCheck.dataset.testid = 'toggle-browser-control-enabled';
+        browserCtrlCheck.addEventListener('change', () => {
+          void runAction(() =>
+            actions.updatePreferences({ browserControlEnabled: browserCtrlCheck.checked }),
+          );
+        });
+        browserCtrlRow.appendChild(browserCtrlCheck);
+        prefSection.appendChild(browserCtrlRow);
+      }
 
       const compactNativeRow = el('label', 'gcb-row');
       compactNativeRow.appendChild(

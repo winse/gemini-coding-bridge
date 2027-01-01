@@ -309,6 +309,7 @@ export interface RightInspectorSignatureParams {
   workbenchModeScope: WorkbenchModeScope | undefined;
   showInPageMinimizeButton?: boolean;
   showSidebarAccountEmail?: boolean;
+  browserControlEnabled?: boolean;
   compactNativePageHistory: boolean;
   currentApprovalPolicy: ApprovalPolicy;
   bootstrapIncludeLessonDisciplineRule: boolean;
@@ -326,6 +327,7 @@ export function computeProgressStructuralSignature(params: {
   workbenchModeScope: WorkbenchModeScope | undefined;
   showInPageMinimizeButton?: boolean;
   showSidebarAccountEmail?: boolean;
+  browserControlEnabled?: boolean;
   compactNativePageHistory: boolean;
   currentApprovalPolicy: ApprovalPolicy;
   bootstrapIncludeLessonDisciplineRule: boolean;
@@ -343,6 +345,7 @@ export function computeProgressStructuralSignature(params: {
       workbenchModeScope: normalizeWorkbenchModeScope(params.workbenchModeScope),
       showInPageMinimizeButton: params.showInPageMinimizeButton,
       showSidebarAccountEmail: params.showSidebarAccountEmail,
+      browserControlEnabled: params.browserControlEnabled,
       compactNativePageHistory: params.compactNativePageHistory,
       currentApprovalPolicy: params.currentApprovalPolicy,
       bootstrapIncludeLessonDisciplineRule: params.bootstrapIncludeLessonDisciplineRule,
@@ -591,6 +594,7 @@ export function computeRightInspectorSignature(params: RightInspectorSignaturePa
       workbenchModeScope: normalizeWorkbenchModeScope(params.workbenchModeScope),
       showInPageMinimizeButton: params.showInPageMinimizeButton,
       showSidebarAccountEmail: params.showSidebarAccountEmail,
+      browserControlEnabled: params.browserControlEnabled,
       compactNativePageHistory: params.compactNativePageHistory,
       currentApprovalPolicy: params.currentApprovalPolicy,
       bootstrapIncludeLessonDisciplineRule: params.bootstrapIncludeLessonDisciplineRule,

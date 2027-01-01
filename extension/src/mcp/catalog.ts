@@ -329,11 +329,12 @@ export class McpCatalogRegistry {
   executeMetaTool(
     name: 'tool_lookup' | 'get_tool_schema',
     args: Record<string, unknown>,
-    options: { readOnlyOnly?: boolean; enableFlowTools?: boolean } = {},
+    options: { readOnlyOnly?: boolean; enableFlowTools?: boolean; enableBrowserTools?: boolean } = {},
   ): Record<string, unknown> {
     const mcpPool = this.getActiveTools(options);
     const activePacks = getActiveBuiltinCapabilityPacks({
       enableFlowTools: options.enableFlowTools,
+      enableBrowserTools: options.enableBrowserTools,
     });
     const builtinPool: Array<{ pack: BuiltinCapabilityPack; tool: BuiltinCapabilityToolSpec }> = [];
     for (const pack of activePacks) {

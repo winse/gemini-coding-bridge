@@ -24,6 +24,8 @@ export interface PromptContext {
   enableSubagents?: boolean;
   /** Optional override to expose Google Flow media pipeline tools in prompt (defaults to `COMPILE_ENABLE_FLOW`). */
   enableFlowTools?: boolean;
+  /** Optional override to expose general CDP browser vision/control tools in prompt (defaults to user preference `browserControlEnabled`, default `false`). */
+  enableBrowserTools?: boolean;
   mcpTools?: McpToolDescriptor[];
   readOnlyMcpOnly?: boolean;
   /** Whether the active platform provides Gemini native cloud connectors (default `true`). */
@@ -219,7 +221,10 @@ export function buildInitialTaskPrompt(ctx: PromptContext): string {
   const isReadOnlyMode = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
   const enableSub = ctx.enableSubagents !== false;
   const enableFlow = COMPILE_INCLUDE_FLOW_CODE && (ctx.enableFlowTools ?? COMPILE_ENABLE_FLOW);
-  const deferredPacks = getActiveBuiltinCapabilityPacks({ enableFlowTools: enableFlow });
+  const deferredPacks = getActiveBuiltinCapabilityPacks({
+    enableFlowTools: enableFlow,
+    enableBrowserTools: ctx.enableBrowserTools,
+  });
   const includeLookupMetaTools = deferredPacks.length > 0;
   const builtinToolNames: BuiltinToolName[] = isReadOnlyMode
     ? [
@@ -665,7 +670,10 @@ export function buildProtocolReminderPrompt(
   }
   const isReadOnlyMode = ctx.mode === 'ask' || ctx.readOnlyMcpOnly === true;
   const enableFlow = COMPILE_INCLUDE_FLOW_CODE && (ctx.enableFlowTools ?? COMPILE_ENABLE_FLOW);
-  const deferredPacks = getActiveBuiltinCapabilityPacks({ enableFlowTools: enableFlow });
+  const deferredPacks = getActiveBuiltinCapabilityPacks({
+    enableFlowTools: enableFlow,
+    enableBrowserTools: ctx.enableBrowserTools,
+  });
   const coreTools: BuiltinToolName[] = isReadOnlyMode
     ? [
         'project_info',

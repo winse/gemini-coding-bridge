@@ -478,6 +478,7 @@ export type SidePanelActionPayload =
         bootstrapIncludeGlobalLessons?: boolean;
         bootstrapIncludeLessonDisciplineRule?: boolean;
         bootstrapIncludeMcpTools?: boolean;
+        browserControlEnabled?: boolean;
       };
     }
   | {

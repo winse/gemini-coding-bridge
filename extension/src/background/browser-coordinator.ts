@@ -58,6 +58,8 @@ export interface BrowserTabInfo {
 
 export interface BrowserCoordinatorOptions {
   host: ToolClient;
+  /** Optional runtime guard; when returning `false`, all `browser.*` commands are rejected before touching `chrome.tabs` or `chrome.debugger`. */
+  isEnabled?: () => boolean | Promise<boolean>;
 }
 
 interface CdpEvalResult {
@@ -484,6 +486,20 @@ export class BrowserControlCoordinator {
 
     let result: Record<string, unknown>;
     try {
+      if (this.opts.isEnabled) {
+        const allowed = await Promise.resolve(this.opts.isEnabled());
+        if (!allowed) {
+          result = makeErrorPayload(
+            'PERMISSION_DENIED',
+            '浏览器网页调试与操控（CDP）默认关闭；如需检查或操控其他标签页，请在扩展设置中手动开启「浏览器网页调试与操控（CDP）」。',
+            false,
+          );
+          if (requestId) {
+            await this.opts.host.reportBrowserResult?.(requestId, result).catch(() => undefined);
+          }
+          return;
+        }
+      }
       switch (cmd.method) {
         case 'browser.list_tabs':
           result = await this.handleListTabs(args);

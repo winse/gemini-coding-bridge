@@ -1,5 +1,6 @@
 import { McpHubSnapshot, McpImportCandidate } from '../mcp/catalog';
 import { COMPILE_ENABLE_FLOW, COMPILE_INCLUDE_FLOW_CODE } from '../platform/build-config';
+import { isActiveBrowserControlEnabled } from '../protocol/bootstrap-config';
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
 import type { FlowExtensionEvent } from '../adapter/flow/types';
 import type { TaskCheckpoint } from '../storage/indexeddb';
@@ -343,7 +344,7 @@ export interface WorkspaceFileChunkResult {
 }
 
 export interface ToolClient {
-  hello(): Promise<HostHelloInfo>;
+  hello(opts?: { browserControlEnabled?: boolean }): Promise<HostHelloInfo>;
   health(): Promise<Record<string, unknown>>;
   disconnect?(): void;
   pickHostDir?(): Promise<PickHostDirResult>;
@@ -675,13 +676,15 @@ export class NativeHostClient implements ToolClient {
     )) as unknown as SelectorOverridesSnapshot;
   }
 
-  async hello(): Promise<HostHelloInfo> {
+  async hello(opts?: { browserControlEnabled?: boolean }): Promise<HostHelloInfo> {
+    const browserControlEnabled =
+      COMPILE_ENABLE_FLOW && (opts?.browserControlEnabled ?? isActiveBrowserControlEnabled());
     const res = (await this.requestReadOnly(
       'hello',
       {
         protocolVersion: PROTOCOL_VERSION,
         flowAdapterEnabled: COMPILE_ENABLE_FLOW,
-        browserControlEnabled: COMPILE_ENABLE_FLOW,
+        browserControlEnabled,
       },
       10_000,
     )) as unknown as HostHelloInfo;
