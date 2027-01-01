@@ -21,6 +21,7 @@ import {
   GCB_HOST_FOCUS_CHANNEL,
   GCB_HOST_SEND_STATE_MESSAGE_TYPE,
   GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+  GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE,
   GCB_WORKBENCH_READY_MESSAGE_TYPE,
   getHostFocusGuard,
 } from './focus-guard';
@@ -1114,6 +1115,19 @@ export function mountInPageWorkbenchHost(
       typeof data !== 'object' ||
       (data as { channel?: unknown }).channel !== GCB_HOST_FOCUS_CHANNEL
     ) {
+      return;
+    }
+    if ((data as { type?: unknown }).type === GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE) {
+      const requested = (data as { mode?: unknown }).mode;
+      if (
+        requested === 'hidden' ||
+        requested === 'full' ||
+        requested === 'split' ||
+        requested === 'toggle' ||
+        requested === 'open'
+      ) {
+        setMode(requested);
+      }
       return;
     }
     if ((data as { type?: unknown }).type === GCB_WORKBENCH_READY_MESSAGE_TYPE) {

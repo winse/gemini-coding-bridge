@@ -25,6 +25,10 @@ import {
   mountInPageWorkbenchHost,
 } from '../src/inpage/workbench-host';
 import {
+  GCB_HOST_FOCUS_CHANNEL,
+  GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE,
+} from '../src/inpage/focus-guard';
+import {
   HostHelloInfo,
   OperationStatusInfo,
   SessionExportInfo,
@@ -499,6 +503,22 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     handle.setMode('split');
     expect(handle.getMode()).toBe('split');
     expect(document.documentElement.style.width).toContain('calc(100vw -');
+
+    // Embedded workbench commands must reach the host directly so a transient background
+    // sender lookup cannot make the visible minimize action inert.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        source: iframe.contentWindow,
+        data: {
+          channel: GCB_HOST_FOCUS_CHANNEL,
+          type: GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE,
+          mode: 'hidden',
+        },
+      }),
+    );
+    expect(handle.getMode()).toBe('hidden');
+    handle.setMode('split');
+    expect(handle.getMode()).toBe('split');
 
     // Split resize divider matches internal .wb-resizer hairline indicator & interactions
     const hostStyleText = shadow.querySelector('style')?.textContent ?? '';

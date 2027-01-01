@@ -58,6 +58,7 @@ import {
   GCB_HOST_FOCUS_CHANNEL,
   GCB_HOST_SEND_STATE_MESSAGE_TYPE,
   GCB_RESTORE_FOCUS_MESSAGE_TYPE,
+  GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE,
   GCB_WORKBENCH_READY_MESSAGE_TYPE,
 } from '../../src/inpage/focus-guard';
 import { mountWorkbenchApp, WorkbenchController } from './ui';
@@ -144,12 +145,35 @@ function bootstrapWorkbench(): void {
         if (r.state) applyState(r.state);
       },
       async setInPageWorkbenchMode(mode: InPageWorkbenchMode | 'toggle' | 'open') {
-        const r = await sendScopedAction({
-          channel: 'gcb:ui-action',
-          action: 'setInPageWorkbenchMode',
-          mode,
-        });
-        if (r.state) applyState(r.state);
+        // Apply embedded layout changes through the host window immediately. The background
+        // round-trip remains the source of dashboard state, but a transient sender-tab lookup
+        // must not leave the visible minimize/split action inert.
+        if (embedded) {
+          try {
+            window.parent?.postMessage(
+              {
+                channel: GCB_HOST_FOCUS_CHANNEL,
+                type: GCB_SET_WORKBENCH_MODE_MESSAGE_TYPE,
+                mode,
+              },
+              '*',
+            );
+          } catch {
+            // Continue with the background action below when the iframe is being detached.
+          }
+        }
+        try {
+          const r = await sendScopedAction({
+            channel: 'gcb:ui-action',
+            action: 'setInPageWorkbenchMode',
+            mode,
+          });
+          if (r.state) applyState(r.state);
+        } catch (err) {
+          // The host-side command above already changed an embedded layout. Avoid turning a
+          // successful visible action into an unhandled rejection during extension reconnects.
+          if (!embedded) throw err;
+        }
       },
       async bindCurrentTab() {
         const r = await sendScopedAction({ channel: 'gcb:ui-action', action: 'bindCurrentTab' });
