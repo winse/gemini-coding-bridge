@@ -1395,7 +1395,7 @@ export function mountInPageWorkbenchHost(
       return;
     }
     e.preventDefault();
-    setMode(mode === 'hidden' ? 'full' : 'hidden');
+    setMode('toggle');
   };
 
   win.addEventListener('resize', onWindowResize);

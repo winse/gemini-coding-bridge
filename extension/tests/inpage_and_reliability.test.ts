@@ -553,9 +553,9 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
     window.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'F', code: 'KeyF', altKey: true, shiftKey: true }),
     );
-    expect(handle.getMode()).toBe('full');
+    expect(handle.getMode()).toBe('split');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'G', altKey: true, shiftKey: true }));
-    expect(handle.getMode()).toBe('full');
+    expect(handle.getMode()).toBe('split');
     window.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', altKey: true, shiftKey: true }),
     );
