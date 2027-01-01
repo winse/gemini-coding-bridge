@@ -347,6 +347,7 @@ fn handle_sync_acp_method(
                             "sse": false
                         },
                         "sessionCapabilities": {
+                            "options": {},
                             "list": {},
                             "resume": {},
                             "delete": {},
@@ -392,6 +393,20 @@ fn handle_sync_acp_method(
             drop(guard);
             session.catalog = models::discover(&cfg, &session.target);
             session.initialize_model();
+            // ACP clients may provide initial model, thought level, or mode choices
+            // when creating a session. Apply them in the order supplied and ignore
+            // stale values that are unavailable for the discovered catalog.
+            if let Some(config_options) = params.get("configOptions").and_then(Value::as_array) {
+                for option in config_options {
+                    let Some(config_id) = option.get("configId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(value) = option.get("value").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let _ = session.configure(config_id, value, false);
+                }
+            }
             let result = session.session_result();
             state.lock().unwrap().sessions.insert(sid, session);
             json!({ "jsonrpc": "2.0", "id": id, "result": result })

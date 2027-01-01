@@ -309,6 +309,10 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
 
     let init_resp = msgs.iter().find(|m| m["id"] == 1).expect("init resp");
     assert_eq!(init_resp["result"]["protocolVersion"], 1);
+    assert_eq!(
+        init_resp["result"]["agentCapabilities"]["sessionCapabilities"]["options"],
+        json!({})
+    );
 
     let new_resp = msgs.iter().find(|m| m["id"] == 2).expect("session/new resp");
     assert_eq!(new_resp["result"]["sessionId"], "gcb-acp-1");
