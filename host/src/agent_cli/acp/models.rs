@@ -177,18 +177,51 @@ impl AcpSessionState {
             .selection
             .as_ref()
             .and_then(|s| s.submenu_label.as_deref());
-        let mut add = |id: &str, name: &str| {
+        let effort_metadata = |model: Option<&Model>| {
+            let Some(_model) = model.filter(|model| !model.auto) else {
+                return Value::Null;
+            };
+            if self.catalog.levels.is_empty() {
+                return Value::Null;
+            }
+            let reasoning_efforts: Vec<Value> = self
+                .catalog
+                .levels
+                .iter()
+                .map(|level| {
+                    json!({
+                        "value": level.label.to_lowercase(),
+                        "label": level.label,
+                        "name": level.label
+                    })
+                })
+                .collect();
+            json!({
+                // Keep the declaration in ACP _meta so clients that understand
+                // model effort metadata can seed every model from one session.
+                "supportsReasoningEffort": true,
+                "reasoningEfforts": reasoning_efforts,
+                "effortOptions": reasoning_efforts.clone()
+            })
+        };
+        let mut add = |id: &str, name: &str, model: Option<&Model>| {
             options.push(json!({ "value": id, "name": name }));
-            models.push(json!({ "modelId": id, "name": name }));
+            let metadata = effort_metadata(model);
+            let mut item = json!({ "modelId": id, "name": name });
+            if !metadata.is_null() {
+                item["_meta"] = metadata;
+            }
+            models.push(item);
         };
         for (id, name) in CHANNELS {
             if id == "gemini-web" && self.orca && self.catalog.source == "live" {
                 if let Some(page) = &self.catalog.current_model {
-                    add(id, &format!("Gemini Web (page · {page})"));
+                    let page_model = self.catalog.models.iter().find(|model| model.name == *page);
+                    add(id, &format!("Gemini Web (page · {page})"), page_model);
                     continue;
                 }
             }
-            add(id, name);
+            add(id, name, None);
         }
         if target == "gemini-web" || (self.orca && !self.catalog.models.is_empty()) {
             let suffix = if self.catalog.source == "cached" {
@@ -200,6 +233,7 @@ impl AcpSessionState {
                 add(
                     &web_id(&item.name),
                     &format!("Gemini Web · {}{suffix}", item.name),
+                    Some(item),
                 );
             }
             if let Some(name) = self
@@ -207,11 +241,11 @@ impl AcpSessionState {
                 .as_ref()
                 .filter(|_| target == "gemini-web" && self.web_model().is_none())
             {
-                add(&current, &format!("Gemini Web · {name} (unverified)"));
+                add(&current, &format!("Gemini Web · {name} (unverified)"), None);
             }
         }
         if !CHANNELS.iter().any(|(id, _)| *id == target) {
-            add(target, target);
+            add(target, target, None);
         }
         let mut config = vec![json!({
             "id": "model", "name": "Platform / Model", "category": "model", "type": "select",

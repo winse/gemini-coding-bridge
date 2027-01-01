@@ -322,6 +322,22 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     let model_ids: Vec<_> = new_resp["result"]["models"]["availableModels"]
         .as_array().unwrap().iter().map(|m| m["modelId"].as_str().unwrap()).collect();
     assert_eq!(model_ids, ["gemini-web", "aistudio", "auto", "gemini-web:auto", "gemini-web:argon"]);
+    let argon = new_resp["result"]["models"]["availableModels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["modelId"] == "gemini-web:argon")
+        .expect("Argon model");
+    assert_eq!(argon["_meta"]["supportsReasoningEffort"], true);
+    assert_eq!(
+        argon["_meta"]["reasoningEfforts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|level| level["value"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["low", "ultra"]
+    );
     let reply = |id: u64| msgs.iter().find(|m| m["id"] == id).unwrap();
     assert_eq!(reply(20)["result"]["agentCapabilities"]["sessionCapabilities"]["delete"], json!({}));
     let options = |id: u64| &reply(id)["result"]["configOptions"];
