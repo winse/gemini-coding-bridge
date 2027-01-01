@@ -133,6 +133,39 @@ export function buildBoundConversationUrl(
 
 export const TAB_GROUP_ID_NONE = -1;
 
+/**
+ * Removes an accidentally inherited Chrome tab group from an extension-created
+ * regular tab. Existing user-managed tabs are left untouched.
+ */
+export async function ungroupRegularTabIfNeeded(
+  tab: Pick<chrome.tabs.Tab, 'id' | 'groupId'> | null | undefined,
+): Promise<void> {
+  if (
+    !tab ||
+    typeof tab.id !== 'number' ||
+    typeof tab.groupId !== 'number' ||
+    tab.groupId < 0 ||
+    typeof chrome === 'undefined' ||
+    typeof chrome.tabs?.ungroup !== 'function'
+  ) {
+    return;
+  }
+  await chrome.tabs.ungroup(tab.id).catch(() => undefined);
+}
+
+/**
+ * Creates a regular browser tab and prevents Chrome from inheriting the opener's
+ * tab group. Background subagent worker tabs intentionally use chrome.tabs.create
+ * directly and are grouped by groupBackgroundWorkerTab.
+ */
+export async function createUngroupedTab(
+  createProperties: chrome.tabs.CreateProperties,
+): Promise<chrome.tabs.Tab> {
+  const created = await chrome.tabs.create(createProperties);
+  await ungroupRegularTabIfNeeded(created);
+  return created;
+}
+
 type TabUrlLike = Pick<chrome.tabs.Tab, 'url' | 'pendingUrl'>;
 type SwitchCandidateTab = Pick<chrome.tabs.Tab, 'id' | 'url' | 'pendingUrl' | 'windowId'>;
 

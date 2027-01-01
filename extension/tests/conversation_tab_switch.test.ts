@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import backgroundDef, {
   buildNewConversationTabCreateProperties,
+  createUngroupedTab,
   deriveTabConversationKey,
   groupBackgroundWorkerTab,
   hasStartedTabConversation,
@@ -187,6 +188,15 @@ function createFakeChromeEnv(
     return gid;
   });
 
+  const tabsUngroup = vi.fn(async (rawIds: number | number[]) => {
+    const ids = Array.isArray(rawIds) ? rawIds : [rawIds];
+    for (const id of ids) {
+      const tab = tabs.get(id);
+      if (!tab) throw new Error(`No tab with id: ${id}`);
+      tab.groupId = TAB_GROUP_ID_NONE;
+    }
+  });
+
   const windowsUpdate = vi.fn(async (windowId: number, _info: chrome.windows.UpdateInfo) => ({
     id: windowId,
     focused: true,
@@ -334,6 +344,7 @@ function createFakeChromeEnv(
       create: tabsCreate,
       update: tabsUpdate,
       group: tabsGroup,
+      ungroup: tabsUngroup,
       remove: vi.fn(async (tabId: number) => {
         tabs.delete(tabId);
       }),
@@ -385,6 +396,7 @@ function createFakeChromeEnv(
     tabsCreate,
     tabsUpdate,
     tabsGroup,
+    tabsUngroup,
     windowsUpdate,
     sendMessageToTab,
     dispatchUiAction,
@@ -709,6 +721,35 @@ describe('sidebar conversation switching and tab grouping', () => {
         windowId: 3,
         openerTabId: 10,
       });
+    });
+
+    it('removes an opener-inherited group from regular tabs while leaving worker grouping explicit', async () => {
+      const env = createFakeChromeEnv(
+        [
+          {
+            id: 10,
+            url: 'https://gemini.google.com/app/convA',
+            windowId: 5,
+            index: 2,
+            active: true,
+            groupId: 42,
+          },
+        ],
+        { autoGroupOnOpener: true },
+      );
+
+      const created = await createUngroupedTab({
+        url: 'https://gemini.google.com/app/convB',
+        active: true,
+        windowId: 5,
+        index: 3,
+        openerTabId: 10,
+      });
+
+      expect(created.id).toBe(11);
+      expect(env.tabsUngroup).toHaveBeenCalledWith(11);
+      expect(env.tabs.get(11)?.groupId).toBe(TAB_GROUP_ID_NONE);
+      expect(env.tabsGroup).not.toHaveBeenCalled();
     });
 
     it('groups background subagent worker tabs, reuses existing worker group, falls back if group vanished, and degrades gracefully', async () => {

@@ -1,6 +1,7 @@
 import { ToolClient } from '../native/client';
 import { HostCommandEnvelope } from '../native/transport';
 import { serializeTabDebuggerTask } from './cdp-lock';
+import { createUngroupedTab } from './tab-adapter';
 
 const MAX_BASE64_SCREENSHOT_CHARS = 480_000; // Keep total Native Messaging RPC frame well below 768 KiB
 const DEFAULT_SCREENSHOT_MAX_WIDTH = 1280;
@@ -1005,7 +1006,7 @@ export class BrowserControlCoordinator {
           : 400;
       let tabId: number;
       if (args.openNewTab === true) {
-        const created = await chrome.tabs.create({ url: rawUrl, active: false });
+        const created = await createUngroupedTab({ url: rawUrl, active: false });
         if (typeof created.id !== 'number') {
           return makeErrorPayload('PLATFORM_BLOCKED', 'Failed creating new browser tab');
         }

@@ -18,6 +18,7 @@ import {
   activateTabAndWindow,
   buildBoundConversationUrl,
   buildNewConversationTabCreateProperties,
+  createUngroupedTab,
   detectPlatformFromUrl,
   deriveTabConversationKey,
   getPlatformDisplayName,
@@ -202,7 +203,7 @@ export async function handleConversationControlUiAction(
                         { conversationKey: targetConvKey, route: msg.route },
                         samePlatformCallerUrl,
                       ) ?? getPlatformNewChatUrl(targetPlatform);
-                    const created = await chrome.tabs.create(
+                    const created = await createUngroupedTab(
                       buildNewConversationTabCreateProperties(
                         initialUrl,
                         forceNewTab || isEmbedded || isSidePanel,

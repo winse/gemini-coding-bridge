@@ -31,6 +31,7 @@ import {
   activateTabAndWindow,
   buildBoundConversationUrl,
   buildNewConversationTabCreateProperties,
+  createUngroupedTab,
   detectPlatformFromUrl,
   deriveTabConversationKey,
   getPlatformDisplayName,
@@ -325,7 +326,7 @@ export async function handleTaskLifecycleUiAction(
                     isEmbedded && senderHostTab
                       ? await readTabWorkbenchMode(senderHostTab.tabId)
                       : null;
-                  const created = await chrome.tabs.create(
+                  const created = await createUngroupedTab(
                     buildNewConversationTabCreateProperties(
                       getPlatformNewChatUrl(targetPlatform),
                       isEmbedded || isSidePanel,
@@ -942,7 +943,7 @@ export async function handleTaskLifecycleUiAction(
                     isEmbedded && senderHostTab
                       ? await readTabWorkbenchMode(senderHostTab.tabId)
                       : null;
-                  const created = await chrome.tabs.create(
+                  const created = await createUngroupedTab(
                     buildNewConversationTabCreateProperties(
                       getPlatformNewChatUrl(targetPlatform),
                       isEmbedded || isSidePanel,

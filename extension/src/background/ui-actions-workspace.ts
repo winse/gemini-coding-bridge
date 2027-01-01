@@ -22,6 +22,7 @@ import {
   activateTabAndWindow,
   buildBoundConversationUrl,
   buildNewConversationTabCreateProperties,
+  createUngroupedTab,
   detectPlatformFromUrl,
   deriveTabConversationKey,
   getPlatformDisplayName,
@@ -90,7 +91,7 @@ export async function handleWorkspaceAndSystemUiAction(
                 return true;
               }
               case 'openSetupPage': {
-                await chrome.tabs.create({ url: chrome.runtime.getURL('/setup.html') });
+                await createUngroupedTab({ url: chrome.runtime.getURL('/setup.html') });
                 sendResponse({ ok: true, state: await stateFor() });
                 return true;
               }
@@ -98,13 +99,13 @@ export async function handleWorkspaceAndSystemUiAction(
                 const target = await resolveSenderTargetTab(sender, msg.targetTabId);
                 const baseUrl = chrome.runtime.getURL('/activity.html');
                 const url = target ? `${baseUrl}?tabId=${target.tabId}` : baseUrl;
-                await chrome.tabs.create({ url });
+                await createUngroupedTab({ url });
                 sendResponse({ ok: true, state: await stateFor(target) });
                 return true;
               }
               case 'openWorkbenchPage': {
                 if (msg.standalone) {
-                  await chrome.tabs.create({ url: chrome.runtime.getURL('/workbench.html') });
+                  await createUngroupedTab({ url: chrome.runtime.getURL('/workbench.html') });
                   sendResponse({ ok: true, state: await stateFor() });
                   break;
                 }

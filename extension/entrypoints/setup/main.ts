@@ -8,6 +8,7 @@ import {
   loadPreferences,
   PREFERENCES_STORAGE_KEY,
 } from '../../src/storage/preferences';
+import { createUngroupedTab } from '../../src/background/tab-adapter';
 import { mountSetupPageApp } from './ui';
 
 async function sendActionRaw<T extends { ok: boolean; state?: BridgeDashboardState; error?: string }>(
@@ -104,8 +105,8 @@ export function bootstrapSetup(): ReturnType<typeof mountSetupPageApp> | null {
       });
     },
     async openGeminiWeb() {
-      if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
-        await chrome.tabs.create({ url: defaultChatUrl });
+      if (typeof chrome !== 'undefined' && typeof chrome.tabs?.create === 'function') {
+        await createUngroupedTab({ url: defaultChatUrl });
       } else {
         window.open(defaultChatUrl, '_blank', 'noopener');
       }
@@ -119,8 +120,8 @@ export function bootstrapSetup(): ReturnType<typeof mountSetupPageApp> | null {
           height: 760,
           focused: true,
         });
-      } else if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
-        await chrome.tabs.create({ url });
+      } else if (typeof chrome !== 'undefined' && typeof chrome.tabs?.create === 'function') {
+        await createUngroupedTab({ url });
       } else {
         window.open(url, '_blank', 'noopener,width=1020,height=760');
       }

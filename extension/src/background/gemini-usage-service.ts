@@ -1,3 +1,5 @@
+import { createUngroupedTab } from './tab-adapter';
+
 export const GEMINI_USAGE_URL = 'https://gemini.google.com/usage';
 
 export interface GeminiUsageServiceDeps {
@@ -17,6 +19,6 @@ export class GeminiUsageService {
       await this.deps.activateTabAndWindow(reusable.id);
       return;
     }
-    await chrome.tabs.create({ url: GEMINI_USAGE_URL, active: true });
+    await createUngroupedTab({ url: GEMINI_USAGE_URL, active: true });
   }
 }

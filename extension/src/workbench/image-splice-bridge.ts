@@ -1,4 +1,5 @@
 import { copyPngBlobToClipboard } from './share-renderer';
+import { createUngroupedTab } from '../background/tab-adapter';
 
 export const IMAGE_SPLICE_PROTOCOL = 'image-splice-handoff/v1' as const;
 export const DEFAULT_IMAGE_SPLICE_URL = 'https://winse.github.io/image_splice/';
@@ -138,8 +139,8 @@ async function readBlobAsArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
 
 function defaultOpenFallbackTab(url: string): void {
   try {
-    if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
-      chrome.tabs.create({ url }).catch(() => undefined);
+    if (typeof chrome !== 'undefined' && typeof chrome.tabs?.create === 'function') {
+      createUngroupedTab({ url }).catch(() => undefined);
     }
   } catch {
     // Ignore when running outside extension context.

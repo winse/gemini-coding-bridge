@@ -33,6 +33,7 @@ import {
   activateTabAndWindow,
   buildBoundConversationUrl,
   buildNavigationGuardState,
+  createUngroupedTab,
   detectPlatformFromUrl,
   detectTrustedModelPlatform,
   deriveTabConversationKey,
@@ -135,8 +136,7 @@ export default defineBackground({
 
     chrome.runtime.onInstalled.addListener((details) => {
       if (details.reason === 'install') {
-        chrome.tabs
-          .create({ url: chrome.runtime.getURL('/setup.html') })
+        createUngroupedTab({ url: chrome.runtime.getURL('/setup.html') })
           .catch(() => undefined);
       }
     });
@@ -979,7 +979,7 @@ export default defineBackground({
         }
       }
 
-      const created = await chrome.tabs.create({
+      const created = await createUngroupedTab({
         url: opts?.url ?? getPlatformNewChatUrl(targetPlatform),
         active: activateTab,
       });

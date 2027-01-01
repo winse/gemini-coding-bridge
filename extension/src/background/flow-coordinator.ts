@@ -16,6 +16,7 @@ import { HostCommandEnvelope } from '../native/transport';
 import { ToolClient } from '../native/client';
 import { serializeTabDebuggerTask } from './cdp-lock';
 import { FlowDownloadRouter, isTrustedFlowMediaUrl } from './flow-download-router';
+import { createUngroupedTab } from './tab-adapter';
 
 export const DEFAULT_FLOW_ENTRY_URL = 'https://flow.google.com/';
 export const FLOW_TAB_QUERY_PATTERNS: readonly string[] = [
@@ -446,7 +447,7 @@ export class FlowBackgroundCoordinator {
       }
     }
 
-    const createdTab = await chrome.tabs.create({
+    const createdTab = await createUngroupedTab({
       url: DEFAULT_FLOW_ENTRY_URL,
       active: false,
     });
