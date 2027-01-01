@@ -299,10 +299,20 @@ impl AcpSessionState {
             "id": "model", "name": "Platform / Model", "category": "model", "type": "select",
             "currentValue": current, "options": options
         })];
-        let show_levels =
-            self.web_model().is_some_and(|m| !m.auto) && !self.catalog.levels.is_empty();
+        // T3's ACP registry probe only materializes the per-model reasoning
+        // control when the initial config list also contains a thought-level
+        // option.  A newly created Orca/T3 session starts on the generic
+        // `gemini-web` channel before the client selects a concrete model, so
+        // `web_model()` is still `None` at this point.  Advertise the shared
+        // web levels whenever the catalog has at least one concrete model.
+        // The model metadata above still keeps the control absent for Auto.
+        let show_levels = (!self.catalog.levels.is_empty()
+            && (self.web_model().is_some_and(|m| !m.auto)
+                || (channel(&self.target) == "gemini-web"
+                    && self.catalog.models.iter().any(|m| !m.auto))))
+            || selected_level.is_some();
         // Even if the menu became unavailable, keep a persisted override visible and clearable.
-        if show_levels || selected_level.is_some() {
+        if show_levels {
             let mut levels = vec![json!({ "value": "_page", "name": "Use page setting" })];
             let offered = if show_levels {
                 self.catalog.levels.as_slice()
@@ -445,6 +455,8 @@ impl AcpSessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     #[test]
     fn cached_web_models_get_default_effort_levels() {
@@ -496,5 +508,53 @@ mod tests {
 
         let catalog = with_default_web_levels(catalog, "gemini-web");
         assert!(catalog.levels.is_empty());
+    }
+
+    #[test]
+    fn generic_web_session_seeds_thought_level_for_acp_model_probe() {
+        let session = AcpSessionState {
+            session_id: "probe".into(),
+            cwd: String::new(),
+            target: "gemini-web".into(),
+            model: None,
+            selection: None,
+            catalog: Catalog {
+                models: vec![Model {
+                    name: "Helium".into(),
+                    primary_label: "Helium".into(),
+                    auto: false,
+                }],
+                levels: DEFAULT_WEB_LEVELS
+                    .into_iter()
+                    .map(|(label, submenu_parent)| Level {
+                        label: label.into(),
+                        submenu_parent: submenu_parent.into(),
+                    })
+                    .collect(),
+                ..Catalog::default()
+            },
+            orca: false,
+            mode: "edit".into(),
+            conv_id: None,
+            active_task_id: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+
+        let result = session.session_result();
+        let options = result["configOptions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(options[1]["id"], "thought_level");
+        assert_eq!(options[1]["currentValue"], "_page");
+        let helium = options[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["value"] == "gemini-web:helium")
+            .unwrap();
+        assert_eq!(
+            helium["_meta"]["reasoningEfforts"],
+            json!(["low", "medium", "high"])
+        );
     }
 }
