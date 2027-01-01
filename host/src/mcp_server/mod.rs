@@ -822,6 +822,10 @@ async fn handle_dock_http_route(
     body_buf: &[u8],
 ) -> std::io::Result<()> {
     match (method, path) {
+        ("GET", "/dock/models") => {
+            let result = host.handle_http_dock_models(query.contains_key("probe")).await;
+            write_host_json_result(stream, result).await
+        }
         ("GET", "/dock/sessions") => {
             let cwd = query
                 .get("cwd")

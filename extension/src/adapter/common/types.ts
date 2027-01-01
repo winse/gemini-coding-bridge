@@ -127,6 +127,8 @@ export interface SendMessageOptions {
   attachmentSettleTimeoutMs?: number;
   /** Optional explicit model selection to apply before sending (e.g. chosen in history editor). */
   desiredModel?: PersistedModelSelection;
+  /** Fail closed when an explicit Dock selection cannot be verified on the page. */
+  requireModel?: boolean;
 }
 
 export interface SyncComposerImagesParams {

@@ -100,6 +100,8 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     let data_dir = tempdir().unwrap();
     let ws_dir = tempdir().unwrap();
     let state_dir = tempdir().unwrap();
+    std::env::set_var("GCB_STATE_DIR", state_dir.path());
+    std::env::set_var("GCB_DAEMON_JSON", state_dir.path().join("daemon.json"));
     fs::write(ws_dir.path().join("README.md"), "# demo\n").unwrap();
 
     let server = HostServer::new(data_dir.path().to_path_buf()).unwrap();
@@ -150,7 +152,42 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     let worker = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if let OutboundNativeFrame::Command(cmd) = frame {
-                if cmd.method == "dock.dispatch" {
+                if cmd.method == "dock.models" {
+                    let probe = cmd.params["probeOnly"] == true;
+                    let catalog = if probe {
+                        json!({"source":"probe","models":[],"levels":[]})
+                    } else {
+                        json!({
+                            "source":"live",
+                            "models":[
+                                {"name":"Auto","primaryLabel":"Auto","auto":true},
+                                {"name":"Argon","primaryLabel":"Deep research"}
+                            ],
+                            "levels":[
+                                {"label":"Low","submenuParent":"Thinking level"},
+                                {"label":"Ultra","submenuParent":"Thinking level"}
+                            ]
+                        })
+                    };
+                    rpc(&srv_worker, "models", "dock.models.result",
+                        json!({"cmdId":cmd.cmd_id,"catalog":catalog})).await;
+                } else if matches!(cmd.method.as_str(), "dock.dispatch" | "dock.followup") {
+                    let level = if cmd.method == "dock.dispatch" { "Ultra" } else { "Low" };
+                    assert_eq!(cmd.params["model"], "Argon");
+                    assert_eq!(cmd.params["modelSelection"], json!({
+                        "currentLabel":format!("Argon {level}"),"primaryLabel":"Deep research",
+                        "submenuParent":"Thinking level","submenuLabel":level
+                    }));
+                    if cmd.method == "dock.dispatch" {
+                        assert_eq!(cmd.params["target"], "gemini-web");
+                    } else {
+                        rpc(&srv_worker, "failed", "dock.task.finish", json!({
+                            "taskId": cmd.params["taskId"],
+                            "status": "failed",
+                            "error": "Cannot confirm web model Argon Low. Prompt not sent."
+                        })).await;
+                        return;
+                    }
                     let task_id = cmd.params["taskId"].as_str().unwrap().to_string();
                     let _ = rpc(
                         &srv_worker,
@@ -183,7 +220,6 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
                         }),
                     )
                     .await;
-                    break;
                 }
             }
         }
@@ -193,6 +229,11 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"orca"}}}).to_string(),
         json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":ws_dir.path().to_string_lossy()}}).to_string(),
         json!({"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"gcb-acp-1","modeId":"agent"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:auto"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":6,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"low"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":7,"method":"session/set_model","params":{"sessionId":"gcb-acp-1","modelId":"gemini-web:argon"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":8,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"ultra"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":9,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"bogus"}}).to_string(),
         json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"gcb-acp-1","prompt":[{"type":"text","text":"Say hello"}]}}).to_string(),
     ]
     .join("\n")
@@ -207,7 +248,7 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         let mut opts = AcpCliOptions::default();
         opts.daemon_json_override = Some(daemon_json_clone);
         opts.browser_launch.disable_auto_launch = true;
-        run_acp_streams(Cursor::new(input_lines.into_bytes()), out_buf_writer, opts).unwrap();
+        run_acp_streams(Cursor::new(input_lines.into_bytes()), out_buf_writer.clone(), opts.clone()).unwrap();
         for _ in 0..100 {
             let txt = String::from_utf8_lossy(&out_buf_reader.0.lock().unwrap()).to_string();
             if txt.contains("\"id\":4") {
@@ -215,10 +256,23 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        // A new ACP process must restore the concrete selection by Dock conversation ID.
+        let session = gcb_host::dock::session_store::DockSessionStore::new().list(None).remove(0);
+        let sid = session.conv_id;
+        let follow = [
+            json!({"jsonrpc":"2.0","id":10,"method":"session/load","params":{"sessionId":sid}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"thought_level","value":"low"}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"session/prompt","params":{"sessionId":sid,"prompt":"follow up"}}),
+        ].map(|v| v.to_string()).join("\n");
+        run_acp_streams(Cursor::new(follow), out_buf_writer, opts).unwrap();
+        for _ in 0..100 {
+            if String::from_utf8_lossy(&out_buf_reader.0.lock().unwrap()).contains("\"id\":12") { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     });
 
-    worker.await.unwrap();
     acp_handle.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker).await.unwrap().unwrap();
 
     let raw = String::from_utf8(out_buf.0.lock().unwrap().clone()).unwrap();
     let msgs: Vec<Value> = raw
@@ -233,7 +287,18 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     let new_resp = msgs.iter().find(|m| m["id"] == 2).expect("session/new resp");
     assert_eq!(new_resp["result"]["sessionId"], "gcb-acp-1");
     assert!(new_resp["result"]["modes"]["availableModes"].is_array());
-    assert!(new_resp["result"]["models"]["availableModels"].is_array());
+    let model_ids: Vec<_> = new_resp["result"]["models"]["availableModels"]
+        .as_array().unwrap().iter().map(|m| m["modelId"].as_str().unwrap()).collect();
+    assert_eq!(model_ids, ["gemini-web", "aistudio", "auto", "gemini-web:auto", "gemini-web:argon"]);
+    let reply = |id: u64| msgs.iter().find(|m| m["id"] == id).unwrap();
+    assert_eq!(reply(5)["result"]["configOptions"][0]["currentValue"], "gemini-web:auto");
+    assert_eq!(reply(6)["error"]["code"], -32602);
+    assert_eq!(reply(8)["result"]["configOptions"][1]["category"], "thought_level");
+    assert_eq!(reply(9)["error"]["code"], -32602);
+    assert_eq!(reply(10)["result"]["models"]["currentModelId"], "gemini-web:argon");
+    assert_eq!(reply(10)["result"]["configOptions"][1]["currentValue"], "ultra");
+    assert_eq!(reply(12)["error"]["code"], -32002);
+    assert!(reply(12)["error"]["message"].as_str().unwrap().contains("Prompt not sent"));
 
     let chunk_notif = msgs
         .iter()
@@ -246,6 +311,46 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
 
     let prompt_resp = msgs.iter().find(|m| m["id"] == 4).expect("prompt resp");
     assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+}
+
+#[test]
+fn offline_acp_keeps_legacy_channels_and_isolates_model_state() {
+    let tmp = tempdir().unwrap();
+    let opts = AcpCliOptions {
+        daemon_json_override: Some(tmp.path().join("absent.json")),
+        ..Default::default()
+    };
+    let first = "gcb-acp-1";
+    let messages = [
+        ("session/new", json!({})),
+        ("session/new", json!({})),
+        ("session/set_model", json!({"sessionId": first, "modelId":"Neon"})),
+        ("session/resume", json!({"sessionId": first})),
+        ("session/load", json!({"sessionId":"gcb-acp-2"})),
+        ("session/set_config_option", json!({"sessionId": first, "configId":"model", "value":"aistudio"})),
+        ("session/set_config_option", json!({"sessionId": first, "configId":"thought_level", "value":"high"})),
+        ("session/set_model", json!({"sessionId": first, "modelId":"auto"})),
+        ("session/set_config_option", json!({"sessionId": first, "configId":"model", "value":"gemini-web"})),
+        ("session/set_model", json!({"sessionId": first, "modelId":"gemini-web:unknown"})),
+        ("session/set_config_option", json!({"sessionId":"missing", "configId":"model","value":"auto"})),
+    ];
+    let input = messages.iter().enumerate().map(|(id, (method, params))| {
+        json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}).to_string()
+    }).collect::<Vec<_>>().join("\n");
+    let out = SharedBuf::default();
+    run_acp_streams(Cursor::new(input), out.clone(), opts).unwrap();
+    let replies: Vec<Value> = String::from_utf8(out.0.lock().unwrap().clone()).unwrap()
+        .lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(replies[0]["result"]["models"]["availableModels"].as_array().unwrap().len(), 3);
+    assert_eq!(replies[3]["result"]["models"]["currentModelId"], "gemini-web:neon");
+    assert_eq!(replies[4]["result"]["models"]["currentModelId"], "gemini-web");
+    assert_eq!(replies[5]["result"]["configOptions"][0]["currentValue"], "aistudio");
+    assert_eq!(replies[5]["result"]["configOptions"].as_array().unwrap().len(), 2);
+    assert_eq!(replies[7]["result"], json!({}));
+    assert_eq!(replies[8]["result"]["configOptions"][0]["currentValue"], "gemini-web");
+    for index in [6, 9, 10] {
+        assert_eq!(replies[index]["error"]["code"], -32602);
+    }
 }
 
 #[test]

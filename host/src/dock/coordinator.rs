@@ -1,6 +1,7 @@
 use super::events::{DockEventBus, DockStreamEvent, SequencedDockEvent};
 use super::mailbox::{MailboxPollState, TaskMailbox};
 use super::session_store::{DockSessionStore, PersistedDockSession};
+use super::WebModelSelection;
 use crate::error::{ErrorCode, HostError, HostResult};
 use crate::policy::{
     normalize_dock_platform_key, DockGuardrailReservation, DockRateLimitGuard, DockRateLimitPolicy,
@@ -91,6 +92,8 @@ pub struct DockTaskSnapshot {
     pub tab_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<WebModelSelection>,
     pub mode: String,
     pub state: DockTaskState,
     pub round: u32,
@@ -154,6 +157,7 @@ struct CoordinatorState {
 #[derive(Clone)]
 pub struct DockCoordinator {
     state: Arc<Mutex<CoordinatorState>>,
+    model_replies: tokio::sync::broadcast::Sender<Value>,
     events: DockEventBus,
     session_store: DockSessionStore,
 }
@@ -175,6 +179,7 @@ pub struct RegisterDockTaskInput {
     pub caller_agent: String,
     pub target: String,
     pub model: Option<String>,
+    pub model_selection: Option<WebModelSelection>,
     pub mode: String,
     pub auto_approve_safe_edits: Option<bool>,
     pub timeout_sec: u64,
@@ -197,6 +202,7 @@ impl DockCoordinator {
                 platform_semaphores: HashMap::new(),
             })),
             events: DockEventBus::new(),
+            model_replies: tokio::sync::broadcast::channel(32).0,
             session_store: DockSessionStore::new(),
         }
     }
@@ -304,6 +310,7 @@ impl DockCoordinator {
             target: snap.target.clone(),
             platform: snap.platform.clone(),
             model: snap.model.clone(),
+            model_selection: snap.model_selection.clone(),
             mode: snap.mode.clone(),
             tab_id: snap.tab_id,
             tab_url: tab_url.or(prev_url),
@@ -409,6 +416,28 @@ impl DockCoordinator {
         Ok(cmd_id)
     }
 
+    pub fn handle_model_reply(&self, params: &Value) -> HostResult<Value> {
+        let _ = self.model_replies.send(params.clone());
+        Ok(json!({}))
+    }
+
+    pub async fn request_models(&self, probe_only: bool) -> HostResult<Value> {
+        // Subscribe before writing the frame. A late reply cannot satisfy a newer request.
+        let mut replies = self.model_replies.subscribe();
+        let id = self.send_host_command("dock.models", json!({ "probeOnly": probe_only }))?;
+        let deadline = Duration::from_secs(if probe_only { 2 } else { 6 });
+        tokio::time::timeout(deadline, async {
+            while let Ok(reply) = replies.recv().await {
+                if reply["cmdId"] == id {
+                    return Some(reply["catalog"].clone());
+                }
+            }
+            None
+        }).await.ok().flatten().ok_or_else(|| HostError::new(
+            ErrorCode::HostUnavailable, "Gemini model picker unavailable in connected extension", true,
+        ))
+    }
+
     pub fn register_and_dispatch(
         &self,
         input: RegisterDockTaskInput,
@@ -434,6 +463,7 @@ impl DockCoordinator {
             platform: None,
             tab_id: None,
             model: input.model.clone(),
+            model_selection: input.model_selection.clone(),
             mode: input.mode.clone(),
             state: DockTaskState::Queued,
             round: 0,
@@ -468,6 +498,7 @@ impl DockCoordinator {
             "callerAgent": input.caller_agent,
             "target": input.target,
             "model": input.model,
+            "modelSelection": input.model_selection,
             "mode": input.mode,
             "autoApproveSafeEdits": input.auto_approve_safe_edits,
             "timeoutSec": input.timeout_sec
@@ -545,6 +576,7 @@ impl DockCoordinator {
         conv_id: &str,
         mailbox: TaskMailbox,
         timeout_sec: u64,
+        model_override: Option<(Option<String>, Option<WebModelSelection>)>,
     ) -> HostResult<(String, Arc<Notify>, String)> {
         let (task_id, notify, cmd_params) = {
             let mut guard = self.state.lock().unwrap();
@@ -559,6 +591,13 @@ impl DockCoordinator {
                 HostError::invalid_args(format!("Dock task '{task_id}' is no longer available"))
             })?;
 
+            if let Some((model, selection)) = model_override {
+                if selection.is_some() && normalize_dock_platform_key(&entry.snapshot.target) != "gemini" {
+                    return Err(HostError::invalid_args("Cannot use Gemini selection on another channel"));
+                }
+                entry.snapshot.model = model;
+                entry.snapshot.model_selection = selection;
+            }
             let next_turn = entry.snapshot.followup_turn + 1;
             let trigger_prompt = mailbox.build_short_trigger_prompt(&entry.effective_root_buf);
 
@@ -586,6 +625,8 @@ impl DockCoordinator {
                 "resultRelPath": entry.snapshot.result_rel_path,
                 "triggerPrompt": trigger_prompt,
                 "followupTurn": next_turn,
+                "model": entry.snapshot.model,
+                "modelSelection": entry.snapshot.model_selection,
                 "timeoutSec": timeout_sec
             });
             (task_id, entry.notify.clone(), params)

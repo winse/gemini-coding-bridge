@@ -115,6 +115,9 @@ import {
   isFlowRuntimeMessageChannel,
 } from '../src/background/flow-coordinator';
 import { DockDispatcher } from '../src/subagent/dock-dispatcher';
+import { createDockModelDiscovery } from '../src/subagent/dock-models';
+import type { ModelPickerSnapshot } from '../src/runtime-messages';
+import { parsePersistedWorkbenchUiState, WORKBENCH_UI_STATE_STORAGE_KEY } from '../src/workbench/workbench-state';
 import { SubagentOrchestrator } from '../src/subagent/orchestrator';
 import { DEFAULT_WORKER_CONCURRENCY } from '../src/subagent/roles';
 import { ManagedWorkerTabPool } from '../src/subagent/tab-pool';
@@ -508,6 +511,20 @@ export default defineBackground({
     const dockDispatcher = new DockDispatcher({
       host: hostClient,
       pool: workerPool,
+      discoverModels: createDockModelDiscovery(
+        workerPool,
+        async (tabId) => {
+          const response = await sendTopFrameContentCmd<{ ok: boolean; modelPicker?: ModelPickerSnapshot }>(
+            tabId, { channel: 'gcb:content-cmd', cmd: 'getModelPicker', openMenu: true },
+          );
+          return response.ok ? response.modelPicker : undefined;
+        },
+        async () => {
+          const data = await chrome.storage.local.get(WORKBENCH_UI_STATE_STORAGE_KEY);
+          const ui = parsePersistedWorkbenchUiState(data[WORKBENCH_UI_STATE_STORAGE_KEY]);
+          return ui.cachedModelOptionsByPlatform?.gemini ?? [];
+        },
+      ),
       checkpointStore: store,
       mcpCatalog,
       getPreferences: () => loadPreferences(),

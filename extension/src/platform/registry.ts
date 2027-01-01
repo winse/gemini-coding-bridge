@@ -30,6 +30,8 @@ export const DEFAULT_WEB_MODEL_PLATFORM: CompiledPlatformId =
 export interface PlatformCapabilities {
   /** True when GCB can programmatically inspect & switch models on the web page. */
   readonly supportsInteractiveModelPicker: boolean;
+  /** Exposes a menu catalog and can verify explicit Dock selections before submission. */
+  readonly supportsDockModelSelection?: boolean;
   /** True when URLs support Google `/u/<n>/` multi-account index prefixes. */
   readonly supportsGoogleAccountIndex: boolean;
   /** True when native `@` cloud extension connectors (e.g. `@Google Workspace`) exist on the page. */
@@ -240,6 +242,7 @@ function createGeminiDescriptor(): PlatformDescriptor {
     documentTitleSuffixRe: /\s*[-–—|·]\s*(?:Google\s+)?Gemini$/i,
     capabilities: {
       supportsInteractiveModelPicker: true,
+      supportsDockModelSelection: true,
       supportsGoogleAccountIndex: true,
       supportsCloudConnectors: true,
       supportsNativeComposerTools: true,

@@ -1,8 +1,10 @@
 use super::client::{
-    cancel_task, dispatch_async, followup_async, list_sessions, resolve_daemon_online,
+    cancel_task, dispatch_async, followup_with_model, list_sessions, resolve_daemon_online,
     stream_task_events, try_read_running_daemon, DockClientConfig,
 };
+mod models;
 use crate::dock::events::DockStreamEvent;
+use crate::dock::WebModelSelection;
 use crate::dock::session_store::DockSessionStore;
 use crate::mcp_server::browser_launcher::BrowserLaunchConfig;
 use crate::rpc::HOST_VERSION;
@@ -98,6 +100,8 @@ struct AcpSessionState {
     cwd: String,
     target: String,
     model: Option<String>,
+    selection: Option<WebModelSelection>,
+    catalog: models::Catalog,
     mode: String,
     conv_id: Option<String>,
     active_task_id: Option<String>,
@@ -178,72 +182,6 @@ fn available_modes_payload(current_mode: &str) -> Value {
     })
 }
 
-fn available_models_payload(current_target: &str) -> Value {
-    let cur = match current_target {
-        "aistudio" | "ai-studio" => "aistudio",
-        "auto" => "auto",
-        _ => "gemini-web",
-    };
-    json!({
-        "currentModelId": cur,
-        "availableModels": [
-            {
-                "modelId": "gemini-web",
-                "name": "Gemini Web (GCB Dock)",
-                "description": "Browser Gemini Web session with live Search grounding and local GCB tools"
-            },
-            {
-                "modelId": "aistudio",
-                "name": "Google AI Studio (GCB Dock)",
-                "description": "Browser AI Studio session with ultra-long context and local GCB tools"
-            },
-            {
-                "modelId": "auto",
-                "name": "Auto (GCB Dock Default)",
-                "description": "Use default platform configured in GCB extension"
-            }
-        ]
-    })
-}
-
-fn config_options_payload(current_mode: &str, current_target: &str) -> Value {
-    let cur_mode = match current_mode {
-        "read_only" | "ask" => "ask",
-        "agent" => "agent",
-        _ => "edit",
-    };
-    let cur_model = match current_target {
-        "aistudio" | "ai-studio" => "aistudio",
-        "auto" => "auto",
-        _ => "gemini-web",
-    };
-    json!([
-        {
-            "id": "model",
-            "name": "Platform / Model",
-            "category": "model",
-            "type": "select",
-            "currentValue": cur_model,
-            "options": [
-                { "value": "gemini-web", "name": "Gemini Web" },
-                { "value": "aistudio", "name": "AI Studio" },
-                { "value": "auto", "name": "Auto" }
-            ]
-        },
-        {
-            "id": "mode",
-            "name": "Permission Mode",
-            "category": "mode",
-            "type": "select",
-            "currentValue": cur_mode,
-            "options": [
-                { "value": "edit", "name": "Edit" },
-                { "value": "agent", "name": "Agent (Auto-Approve Safe Edits)" },
-                { "value": "ask", "name": "Read-Only" }
-            ]
-        }
-    ])
-}
 
 fn extract_prompt_text(params: &Value) -> String {
     if let Some(arr) = params.get("prompt").and_then(Value::as_array) {
@@ -435,32 +373,25 @@ fn handle_sync_acp_method(
                 .unwrap_or_default();
             let sid = format!("gcb-acp-{}", guard.next_session_num);
             guard.next_session_num += 1;
-            let target = guard.default_target.clone();
-            let model = guard.default_model.clone();
-            let mode = guard.default_mode.clone();
-            guard.sessions.insert(
-                sid.clone(),
-                AcpSessionState {
-                    session_id: sid.clone(),
-                    cwd,
-                    target: target.clone(),
-                    model,
-                    mode: mode.clone(),
-                    conv_id: None,
-                    active_task_id: None,
-                    cancel_flag: Arc::new(AtomicBool::new(false)),
-                },
-            );
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "sessionId": sid,
-                    "modes": available_modes_payload(&mode),
-                    "models": available_models_payload(&target),
-                    "configOptions": config_options_payload(&mode, &target)
-                }
-            })
+            let mut session = AcpSessionState {
+                session_id: sid.clone(),
+                cwd,
+                target: guard.default_target.clone(),
+                model: guard.default_model.clone(),
+                selection: None,
+                catalog: models::Catalog::default(),
+                mode: guard.default_mode.clone(),
+                conv_id: None,
+                active_task_id: None,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            };
+            let cfg = guard.client_cfg.clone();
+            drop(guard);
+            session.catalog = models::discover(&cfg, &session.target);
+            session.initialize_model();
+            let result = session.session_result();
+            state.lock().unwrap().sessions.insert(sid, session);
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         "session/load" | "session/resume" => {
             let req_sid = params
@@ -475,18 +406,16 @@ fn handle_sync_acp_method(
                     "error": { "code": -32602, "message": "Missing 'sessionId'" }
                 });
             };
-            let mut guard = state.lock().unwrap();
-            if let Some(existing) = guard.sessions.get(sid).cloned() {
-                return json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "sessionId": existing.session_id,
-                        "modes": available_modes_payload(&existing.mode),
-                        "models": available_models_payload(&existing.target),
-                        "configOptions": config_options_payload(&existing.mode, &existing.target)
-                    }
-                });
+            let guard = state.lock().unwrap();
+            let cfg = guard.client_cfg.clone();
+            if let Some(target) = guard.sessions.get(sid).map(|s| s.target.clone()) {
+                drop(guard);
+                let catalog = models::discover(&cfg, &target);
+                let mut guard = state.lock().unwrap();
+                let existing = guard.sessions.get_mut(sid).unwrap();
+                existing.catalog = catalog;
+                existing.initialize_model();
+                return json!({ "jsonrpc": "2.0", "id": id, "result": existing.session_result() });
             }
             let store = DockSessionStore::new();
             let persisted = store.get(sid);
@@ -514,29 +443,24 @@ fn handle_sync_acp_method(
                     None
                 }
             });
-            guard.sessions.insert(
-                sid.to_string(),
-                AcpSessionState {
-                    session_id: sid.to_string(),
-                    cwd,
-                    target: target.clone(),
-                    model: persisted.and_then(|p| p.model),
-                    mode: mode.clone(),
-                    conv_id,
-                    active_task_id: None,
-                    cancel_flag: Arc::new(AtomicBool::new(false)),
-                },
-            );
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "sessionId": sid,
-                    "modes": available_modes_payload(&mode),
-                    "models": available_models_payload(&target),
-                    "configOptions": config_options_payload(&mode, &target)
-                }
-            })
+            drop(guard);
+            let catalog = models::discover(&cfg, &target);
+            let mut session = AcpSessionState {
+                session_id: sid.to_string(),
+                cwd,
+                target,
+                model: persisted.as_ref().and_then(|p| p.model.clone()),
+                selection: persisted.and_then(|p| p.model_selection),
+                catalog,
+                mode,
+                conv_id,
+                active_task_id: None,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            };
+            session.initialize_model();
+            let result = session.session_result();
+            state.lock().unwrap().sessions.insert(sid.to_string(), session);
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         "session/list" => {
             let cwd = params.get("cwd").and_then(Value::as_str);
@@ -595,71 +519,36 @@ fn handle_sync_acp_method(
             }
             json!({ "jsonrpc": "2.0", "id": id, "result": {} })
         }
-        "session/set_mode" => {
-            let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
-            let mode_id = params.get("modeId").and_then(Value::as_str).unwrap_or("edit");
+        "session/set_mode" | "session/set_model" | "session/set_config_option" => {
+            let sid = params["sessionId"].as_str().unwrap_or("");
+            let (key, field) = match method {
+                "session/set_mode" => ("mode", "modeId"),
+                "session/set_model" => ("model", "modelId"),
+                _ => (params["configId"].as_str().unwrap_or(""), "value"),
+            };
+            let value = params[field].as_str().unwrap_or("").trim();
+            let refresh = if key == "model" && matches!(value, "gemini-web" | "gemini") {
+                let guard = state.lock().unwrap();
+                let cfg = guard.sessions.contains_key(sid).then(|| guard.client_cfg.clone());
+                drop(guard);
+                cfg.map(|cfg| models::discover(&cfg, value))
+            } else {
+                None
+            };
             let mut guard = state.lock().unwrap();
-            if let Some(sess) = guard.sessions.get_mut(sid) {
-                sess.mode = match mode_id {
-                    "ask" | "read_only" => "read_only".to_string(),
-                    "agent" => "agent".to_string(),
-                    _ => "edit".to_string(),
-                };
+            let result = guard.sessions.get_mut(sid).ok_or("Unknown sessionId").and_then(|sess| {
+                sess.configure(key, value, method == "session/set_model")?;
+                if let Some(catalog) = refresh { sess.catalog = catalog; }
+                Ok(if method == "session/set_config_option" {
+                    json!({ "configOptions": sess.session_result()["configOptions"] })
+                } else {
+                    json!({})
+                })
+            });
+            match result {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err(message) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": message } }),
             }
-            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
-        }
-        "session/set_model" => {
-            let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
-            let model_id = params.get("modelId").and_then(Value::as_str).unwrap_or("gemini-web");
-            let mut guard = state.lock().unwrap();
-            if let Some(sess) = guard.sessions.get_mut(sid) {
-                match model_id {
-                    "gemini-web" | "aistudio" | "auto" => {
-                        sess.target = model_id.to_string();
-                        sess.model = None;
-                    }
-                    other => {
-                        sess.model = Some(other.to_string());
-                    }
-                }
-            }
-            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
-        }
-        "session/set_config_option" => {
-            let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
-            let config_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
-            let val = params.get("value").and_then(Value::as_str).unwrap_or("");
-            let mut guard = state.lock().unwrap();
-            if let Some(sess) = guard.sessions.get_mut(sid) {
-                match config_id {
-                    "model" => {
-                        if matches!(val, "gemini-web" | "aistudio" | "auto") {
-                            sess.target = val.to_string();
-                        } else if !val.is_empty() {
-                            sess.model = Some(val.to_string());
-                        }
-                    }
-                    "mode" => {
-                        sess.mode = match val {
-                            "ask" | "read_only" => "read_only".to_string(),
-                            "agent" => "agent".to_string(),
-                            _ => "edit".to_string(),
-                        };
-                    }
-                    _ => {}
-                }
-                let opts = config_options_payload(&sess.mode, &sess.target);
-                return json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "configOptions": opts }
-                });
-            }
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "configOptions": [] }
-            })
         }
         other => json!({
             "jsonrpc": "2.0",
@@ -727,7 +616,7 @@ fn handle_session_prompt<W: Write>(
         });
     }
 
-    let (sess_snapshot, client_cfg) = {
+    let (mut sess_snapshot, client_cfg) = {
         let mut guard = state.lock().unwrap();
         let Some(sess) = guard.sessions.get_mut(&sid) else {
             return json!({
@@ -751,24 +640,48 @@ fn handle_session_prompt<W: Write>(
         }
     };
 
-    let turn_res = if let Some(ref existing_conv) = sess_snapshot.conv_id {
-        match followup_async(
-            &daemon,
-            &client_cfg.client_name,
-            &sess_snapshot.cwd,
-            existing_conv,
-            &prompt_text,
-            900,
-        ) {
-            Ok(t) => Ok(t),
-            Err(_) => {
-                let payload = build_dispatch_payload(&sess_snapshot, &prompt_text);
-                dispatch_async(&daemon, &client_cfg.client_name, &sess_snapshot.cwd, &payload)
+    // session/new can precede Chrome startup. Populate the live session once online.
+    if sess_snapshot.needs_catalog() {
+        if let Some(catalog) = models::read_catalog(&daemon, &client_cfg.client_name, false) {
+            let options = {
+                let mut guard = state.lock().unwrap();
+                guard.sessions.get_mut(&sid).map(|session| {
+                    session.catalog = catalog.clone();
+                    session.initialize_model();
+                    session.session_result()["configOptions"].clone()
+                })
+            };
+            sess_snapshot.catalog = catalog;
+            sess_snapshot.initialize_model();
+            if let Some(config) = options.filter(|_| !sess_snapshot.needs_catalog()) {
+                emit_session_update(writer, &sid, json!({
+                    "sessionUpdate": "config_option_update", "configOptions": config
+                }));
             }
         }
+    }
+    // An older daemon would silently discard the structured fields. Probe the actual
+    // connected extension too (it may have changed since session/new).
+    if sess_snapshot.selection.is_some()
+        && models::read_catalog(&daemon, &client_cfg.client_name, true).is_none()
+    {
+        return json!({ "jsonrpc": "2.0", "id": id, "error": {
+            "code": -32001, "message": "Connected Host/extension cannot confirm Gemini model selection. Prompt not sent."
+        }});
+    }
+    let payload = build_dispatch_payload(&sess_snapshot, &prompt_text);
+    let dispatch = || dispatch_async(&daemon, &client_cfg.client_name, &sess_snapshot.cwd, &payload);
+    let turn_res = if let Some(ref existing_conv) = sess_snapshot.conv_id {
+        match followup_with_model(
+            &daemon, &client_cfg.client_name, &sess_snapshot.cwd, existing_conv,
+            &prompt_text, 900, Some(&payload),
+        ) {
+            // A persisted conversation may no longer be resident after a daemon restart.
+            Err(err) if err.to_string().contains("Unknown Dock conv_id") => dispatch(),
+            result => result,
+        }
     } else {
-        let payload = build_dispatch_payload(&sess_snapshot, &prompt_text);
-        dispatch_async(&daemon, &client_cfg.client_name, &sess_snapshot.cwd, &payload)
+        dispatch()
     };
 
     let turn = match turn_res {
@@ -785,7 +698,9 @@ fn handle_session_prompt<W: Write>(
     {
         let mut guard = state.lock().unwrap();
         if let Some(sess) = guard.sessions.get_mut(&sid) {
-            sess.conv_id = Some(turn.conv_id.clone());
+            if sess.target == sess_snapshot.target {
+                sess.conv_id = Some(turn.conv_id.clone());
+            }
             sess.active_task_id = Some(turn.task_id.clone());
         }
     }
@@ -938,6 +853,11 @@ fn handle_session_prompt<W: Write>(
             "id": id,
             "error": { "code": -32002, "message": message }
         }),
+        Ok(None) if sess_snapshot.selection.is_some() && !sess_snapshot.cancel_flag.load(Ordering::SeqCst) => json!({
+            "jsonrpc": "2.0", "id": id, "error": {
+                "code": -32003, "message": "Dock event stream closed without confirming the turn outcome"
+            }
+        }),
         Ok(None) => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -978,6 +898,9 @@ fn build_dispatch_payload(sess: &AcpSessionState, prompt_text: &str) -> Value {
     });
     if let Some(ref m) = sess.model {
         payload["model"] = Value::String(m.clone());
+    }
+    if let Some(selection) = &sess.selection {
+        payload["model_selection"] = json!(selection);
     }
     payload
 }

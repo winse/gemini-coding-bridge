@@ -348,7 +348,13 @@ export interface SyncConversationHistoryInput {
 
 
 
+export interface WorkerModel {
+  desiredModel: PersistedModelSelection;
+  requireModel?: boolean;
+}
+
 export interface StartTaskInput {
+  workerModel?: WorkerModel;
   tabId: number;
   workspaceId: string;
   accountKey?: string;
@@ -407,6 +413,7 @@ export class AgentRuntime {
   private readonly jobPollIntervalMs: number;
   private readonly subagentContext?: SubagentRuntimeContext;
   private readonly dedicatedWorker: boolean;
+  private workerModel?: WorkerModel;
   private mcpCatalog: McpCatalogRegistry;
   private readonly jobReactor: BackgroundJobReactor;
   private orchestrator: SubagentOrchestratorDelegate | null = null;
@@ -906,6 +913,7 @@ export class AgentRuntime {
   }
 
   async startTask(input: StartTaskInput): Promise<TaskCheckpoint> {
+    this.workerModel = this.dedicatedWorker ? input.workerModel : undefined;
     this.runEpoch += 1;
     this.pendingSteerImages = [];
     this.pendingResultImages = [];
@@ -1139,9 +1147,10 @@ export class AgentRuntime {
    * Used by `followup_subagent` to continue an existing completed or paused subagent session
    * in its preserved conversation context without re-reading files from scratch.
    */
-  async continueWithFollowup(followUpPrompt: string): Promise<void> {
+  async continueWithFollowup(followUpPrompt: string, workerModel?: WorkerModel): Promise<void> {
     const cp = this.current;
     if (!cp) return;
+    if (this.dedicatedWorker) this.workerModel = workerModel;
 
     this.runEpoch += 1;
     this.pauseRequested = false;
@@ -3103,6 +3112,7 @@ export class AgentRuntime {
             ...(forceReplaceDraft || replaceDraft ? { replaceDraft: true } : {}),
             ...(this.dedicatedWorker ? { dedicatedWorker: true } : {}),
             ...(options?.desiredModel ? { desiredModel: options.desiredModel } : {}),
+            ...this.workerModel,
             ...(activeAttachment ? { attachment: activeAttachment.attachment } : {}),
           };
           if (pending) {
@@ -3135,6 +3145,10 @@ export class AgentRuntime {
         } catch (err) {
           this.awaitingInitialRouteUpgrade = false;
           if (isSendStale()) return;
+          if (this.workerModel?.requireModel) {
+            await this.transitionToFailed(err instanceof Error ? err.message : String(err));
+            return;
+          }
           const retryNote =
             sendRetriesUsed > 0 ? `（已自动重试 ${sendRetriesUsed}/${maxSendAttempts} 次）` : '';
           await this.transitionToPaused(
@@ -3145,6 +3159,11 @@ export class AgentRuntime {
 
         if (receipt.ok) {
           break;
+        }
+
+        if (this.workerModel?.requireModel && receipt.error?.code === 'INVALID_PROTOCOL') {
+          await this.transitionToFailed(receipt.error.message);
+          return;
         }
 
         if (receipt.error?.code === 'COMPOSER_TRUNCATED') {
@@ -4371,7 +4390,7 @@ export class AgentRuntime {
     // When the user explicitly confirms retrying after exhausting all automatic timeout retries,
     // actively re-trigger an idle/stopped turn (native retry button or saved round payload) with a fresh budget.
     if (wasTimeoutPaused && !snap.generating && !snap.cloudToolBusy) {
-      const nativeRetry = this.adapter.retryLastTurn
+      const nativeRetry = !this.workerModel?.requireModel && this.adapter.retryLastTurn
         ? await this.adapter
             .retryLastTurn({
               baselineAssistantCount: cp.waitBaselineCount,
@@ -8613,9 +8632,13 @@ export class AgentRuntime {
             documentId: cp.binding.documentId,
             conversationKey: cp.binding.conversationKey,
           },
-          replaceDraft ? { replaceDraft: true } : undefined,
+          replaceDraft || this.workerModel ? { replaceDraft, ...this.workerModel } : undefined,
         );
         if (!isEpochStillActive()) return 'halted';
+        if (this.workerModel?.requireModel && receipt.error?.code === 'INVALID_PROTOCOL') {
+          await this.transitionToFailed(receipt.error.message);
+          return 'halted';
+        }
         if (receipt.ok) {
           cp.waitBaselineCount = receipt.assistantBaselineCount;
           cp.waitBaselineKey = receipt.assistantBaselineKey;
@@ -8640,6 +8663,10 @@ export class AgentRuntime {
         );
       } catch (err) {
         if (!isEpochStillActive()) return 'halted';
+        if (this.workerModel?.requireModel) {
+          await this.transitionToFailed(err instanceof Error ? err.message : String(err));
+          return 'halted';
+        }
         if (isFatalTabPollError(err)) {
           const reason = `绑定标签页不可用或已关闭：${err instanceof Error ? err.message : String(err)}`;
           if (this.subagentContext) await this.transitionToFailed(reason);
@@ -8651,7 +8678,7 @@ export class AgentRuntime {
     };
 
     const tryNativeRetry = async (prefix: 'native' | 'stop-and'): Promise<string | null> => {
-      if (!this.adapter.retryLastTurn) return null;
+      if (this.workerModel?.requireModel || !this.adapter.retryLastTurn) return null;
       const res = await this.adapter
         .retryLastTurn({
           baselineAssistantCount: cp.waitBaselineCount,

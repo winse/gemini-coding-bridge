@@ -15,6 +15,7 @@ import {
 } from '../adapter/common/selector-health';
 import { inspectAttachedImagesInPageComposer } from '../adapter/common/image-uploader';
 import {
+  applyRequiredModel,
   ensureModelSelectionApplied,
   inspectModelPickerWithMenu,
   readModelPickerSnapshot,
@@ -592,7 +593,11 @@ export function bootstrapPlatformContentScript(
             maxTurns,
           );
           sendResponse({ ok: true, transcript });
-        } else if (msg.cmd === 'send' && typeof msg.text === 'string' && msg.expected) {
+        } else if ((msg.cmd === 'send' || msg.cmd === 'sendWithModel') && typeof msg.text === 'string' && msg.expected) {
+          const required = msg.cmd === 'sendWithModel';
+          if (required && (!descriptor.capabilities.supportsDockModelSelection || !supportsInteractivePicker || !msg.desiredModel)) {
+            throw new Error('Web model selection is unavailable. Prompt not sent.');
+          }
           const sendText = msg.text;
           const sendExpected = msg.expected;
           const receipt = await focusGuard.run(
@@ -607,11 +612,12 @@ export function bootstrapPlatformContentScript(
                   reportModelPickerSnapshot(readModelPickerSnapshot(doc, platform));
                 } else if (msg.desiredModel) {
                   try {
-                    // Best-effort and time-bounded: a stuck model menu must never hang the send
-                    // (which would leave the runtime "sending" forever, even across Stop/continue).
+                    // Bound both interactive best-effort sync and strict Dock verification.
                     let pickerTimer: ReturnType<typeof setTimeout> | null = null;
                     const appliedPicker = await Promise.race([
-                      ensureModelSelectionApplied(doc, platform, msg.desiredModel),
+                      required
+                        ? applyRequiredModel(doc, platform, msg.desiredModel)
+                        : ensureModelSelectionApplied(doc, platform, msg.desiredModel),
                       new Promise<null>((resolve) => {
                         pickerTimer = setTimeout(() => resolve(null), SEND_MODEL_SYNC_TIMEOUT_MS);
                       }),
@@ -620,9 +626,11 @@ export function bootstrapPlatformContentScript(
                     });
                     if (appliedPicker) {
                       reportModelPickerSnapshot(appliedPicker);
+                    } else if (required) {
+                      throw new Error('Web model verification timed out. Prompt not sent.');
                     }
-                  } catch {
-                    // Best-effort model sync before sending; never block outgoing turn
+                  } catch (err) {
+                    if (required) throw err;
                   }
                 } else {
                   reportModelPickerSnapshot(readModelPickerSnapshot(doc, platform));

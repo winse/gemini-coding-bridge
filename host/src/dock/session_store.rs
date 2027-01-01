@@ -26,6 +26,8 @@ pub struct PersistedDockSession {
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<super::WebModelSelection>,
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<i64>,

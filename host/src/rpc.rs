@@ -339,6 +339,7 @@ impl HostServer {
             "logs.clear" => self.handle_logs_clear(),
             "mcp_server.status" => self.handle_mcp_server_status(),
             "mcp_server.configure" => self.handle_mcp_server_configure(params).await,
+            "dock.models.result" => self.inner.dock.handle_model_reply(params),
             "dock.task.ack" => self.inner.dock.handle_task_ack(params),
             "dock.task.progress" => self.inner.dock.handle_task_progress(params),
             "dock.task.finish" => self.inner.dock.handle_task_finish(params),

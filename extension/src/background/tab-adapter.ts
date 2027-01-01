@@ -689,9 +689,12 @@ export class TabMessagingAdapter implements PlatformAdapter {
     options?: SendMessageOptions,
   ): Promise<SendReceipt> {
     const { tabId, platform } = await this.resolveActiveOrBoundTab();
+    const { capabilities } = getPlatformDescriptor(platform);
+    if (options?.requireModel && (!capabilities.supportsDockModelSelection || !options.desiredModel)) {
+      throw new Error('This tab cannot apply the requested web model');
+    }
     const prefs = await loadPreferences().catch(() => null);
-    const desiredModel = !getPlatformDescriptor(platform).capabilities
-      .supportsInteractiveModelPicker
+    const desiredModel = !capabilities.supportsInteractiveModelPicker
       ? undefined
       : (options?.desiredModel ??
         // Each conversation owns its model; only a brand-new chat starts from the GCB-wide one.
@@ -709,7 +712,8 @@ export class TabMessagingAdapter implements PlatformAdapter {
     }
     const msg: BackgroundToContentMessage = {
       channel: 'gcb:content-cmd',
-      cmd: 'send',
+      // Old content scripts must reject a required selection instead of sending best-effort.
+      cmd: options?.requireModel ? 'sendWithModel' : 'send',
       text: effectiveText,
       expected,
       ...(options?.replaceDraft ? { replaceDraft: true } : {}),

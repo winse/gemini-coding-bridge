@@ -1,4 +1,5 @@
-import { AgentRuntime, isActiveAgentState } from '../agent/loop';
+import { AgentRuntime, isActiveAgentState, WorkerModel } from '../agent/loop';
+import type { DockModelCatalog } from './dock-models';
 import { McpCatalogRegistry } from '../mcp/catalog';
 import { PermissionMode, ToolClient } from '../native/client';
 import { HostCommandEnvelope } from '../native/transport';
@@ -9,8 +10,8 @@ import {
 } from '../sidepanel/feedback-model';
 import { resolveCheckpointStartedAtMs } from '../storage/history-sync';
 import { CheckpointStore, TaskCheckpoint } from '../storage/indexeddb';
-import { resolvePlatformFromAlias } from '../platform/registry';
-import { ApprovalPolicy, WebModelPlatform } from '../storage/preferences';
+import { getPlatformDescriptor, isRegisteredPlatformId, resolvePlatformFromAlias } from '../platform/registry';
+import { ApprovalPolicy, normalizePersistedModelSelection, WebModelPlatform } from '../storage/preferences';
 import { WorkerLease, WorkerTabPool } from './tab-pool';
 
 export interface DockSlot {
@@ -66,6 +67,7 @@ class MemoryDockCheckpointStore implements CheckpointStore {
 }
 
 interface ManagedDockRun {
+  workerModel?: WorkerModel;
   taskId: string;
   convId: string;
   sessionId: string;
@@ -87,6 +89,7 @@ interface ManagedDockRun {
 }
 
 export interface DockDispatcherOptions {
+  discoverModels?: () => Promise<DockModelCatalog>;
   host: ToolClient;
   pool: WorkerTabPool;
   checkpointStore?: CheckpointStore;
@@ -107,6 +110,23 @@ export interface DockDispatcherOptions {
   ) => string | null;
   focusBrowserTab?: (tabId: number) => Promise<void>;
   onStateChanged?: () => void;
+}
+
+function readWorkerModel(params: Record<string, unknown>, platform: WebModelPlatform): WorkerModel | undefined {
+  if (params.modelSelection != null) {
+    const desiredModel = normalizePersistedModelSelection(params.modelSelection);
+    const raw = params.modelSelection as Record<string, unknown>;
+    if (
+      !getPlatformDescriptor(platform).capabilities.supportsDockModelSelection ||
+      !desiredModel?.primaryLabel ||
+      ((raw.submenuLabel != null || raw.submenuParent != null) && !desiredModel.submenuLabel)
+    ) {
+      throw new Error('Invalid Gemini Web model selection');
+    }
+    return { desiredModel, requireModel: true };
+  }
+  const label = typeof params.model === 'string' ? params.model.trim() : '';
+  return label ? { desiredModel: { currentLabel: label, primaryLabel: label } } : undefined;
 }
 
 export function formatCallerAgentBadge(raw: string | undefined): string {
@@ -247,6 +267,16 @@ export class DockDispatcher {
   async handleHostCommand(cmd: HostCommandEnvelope): Promise<void> {
     const params = cmd.params ?? {};
     switch (cmd.method) {
+      case 'dock.models': {
+        let catalog: DockModelCatalog = { source: 'unavailable', models: [], levels: [] };
+        const prefs = await this.opts.getPreferences?.().catch(() => undefined);
+        if (isRegisteredPlatformId('gemini') && prefs?.dockEnabled !== false && this.opts.discoverModels) {
+          if (params.probeOnly) catalog.source = 'probe';
+          else catalog = await this.opts.discoverModels().catch(() => catalog);
+        }
+        await this.opts.host.dockModelsResult?.(cmd.cmdId, catalog).catch(() => undefined);
+        break;
+      }
       case 'dock.dispatch':
         await this.handleDispatch(params);
         break;
@@ -521,6 +551,7 @@ export class DockDispatcher {
 
     let lease: WorkerLease | null = null;
     try {
+      run.workerModel = readWorkerModel(params, platform);
       lease = await this.opts.pool.acquire(convId, { platform });
       if (run.cancelled) {
         await lease.release(false).catch(() => undefined);
@@ -561,10 +592,6 @@ export class DockDispatcher {
       run.runtime = runtime;
 
       await this.driveRuntimeTurn(run, runtime, async () => {
-        const modelLabel =
-          typeof params.model === 'string' && params.model.trim().length > 0
-            ? params.model.trim()
-            : undefined;
         await runtime.startTask({
           tabId: lease!.tabId,
           workspaceId,
@@ -572,14 +599,7 @@ export class DockDispatcher {
           mode: permMode,
           autoSend: true,
           sessionIdOverride: sessionId,
-          ...(modelLabel
-            ? {
-                desiredModel: {
-                  currentLabel: modelLabel,
-                  primaryLabel: modelLabel,
-                },
-              }
-            : {}),
+          workerModel: run.workerModel,
         });
       });
     } catch (err) {
@@ -640,6 +660,9 @@ export class DockDispatcher {
 
     let lease: WorkerLease | null = null;
     try {
+      if ('modelSelection' in params || 'model' in params) {
+        run.workerModel = readWorkerModel(params, run.platform);
+      }
       // 1. Prefer exact parked worker tab holding `convId`
       if (run.parkedSlotId && this.opts.pool.reacquireParked) {
         lease = await this.opts.pool.reacquireParked(run.parkedSlotId);
@@ -704,12 +727,13 @@ export class DockDispatcher {
             mode: run.mode,
             autoSend: true,
             sessionIdOverride: run.sessionId,
+            workerModel: run.workerModel,
           });
         });
       } else {
         const existingRuntime = run.runtime;
         await this.driveRuntimeTurn(run, existingRuntime, async () => {
-          await existingRuntime.continueWithFollowup(triggerPrompt);
+          await existingRuntime.continueWithFollowup(triggerPrompt, run.workerModel);
         });
       }
     } catch (err) {
@@ -798,6 +822,8 @@ export class DockDispatcher {
 
       unsub = runtime.subscribe((cp) => {
         if (!cp) return;
+        // subscribe() synchronously replays the previous turn, including any failure.
+        if (!unsub && baselineRound > 0) return;
         // Tag checkpoint with V8 Dock metadata for Workbench sidebar observability
         cp.dockCallerAgent = run.callerAgent;
         cp.dockWorkspaceRoot = run.effectiveRoot;
@@ -851,7 +877,8 @@ export class DockDispatcher {
 
         this.opts.onStateChanged?.();
 
-        if (cp.round <= baselineRound && baselineRound > 0) {
+        // A rejected pre-send selection fails before the follow-up round advances.
+        if (cp.round <= baselineRound && baselineRound > 0 && cp.state !== 'FAILED') {
           return;
         }
 

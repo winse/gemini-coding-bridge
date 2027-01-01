@@ -1,12 +1,30 @@
 use super::*;
 use crate::dock::coordinator::{normalize_dock_timeout_sec, RegisterDockTaskInput};
 use crate::dock::mailbox::TaskMailbox;
+use crate::dock::WebModelSelection;
 use crate::mcp_server::LoopbackClientContext;
 use crate::workspace_prompt::prompt_authorize_workspace_on_demand;
 use crate::workspace_resolver::{
     resolve_workspace, verify_followup_workspace, WorkspaceAuthScope, WorkspaceCandidateInput,
     WorkspaceError,
 };
+
+fn web_model_selection(args: &Value) -> HostResult<Option<WebModelSelection>> {
+    let Some(raw) = args.get("model_selection").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let selection: WebModelSelection = serde_json::from_value(raw.clone())
+        .map_err(|_| HostError::invalid_args("Invalid model_selection"))?;
+    if selection.submenu_parent.is_some() != selection.submenu_label.is_some()
+        || [
+            Some(&selection.current_label), Some(&selection.primary_label),
+            selection.submenu_parent.as_ref(), selection.submenu_label.as_ref(),
+        ].into_iter().flatten().any(|s| s.trim().is_empty() || s.chars().count() > 180)
+    {
+        return Err(HostError::invalid_args("Invalid Gemini model or thinking level"));
+    }
+    Ok(Some(selection))
+}
 
 impl HostServer {
     pub async fn execute_loopback_mcp_tool(
@@ -556,6 +574,10 @@ impl HostServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let model_selection = web_model_selection(args)?;
+        if model_selection.is_some() && crate::policy::normalize_dock_platform_key(&target) != "gemini" {
+            return Err(HostError::invalid_args("Explicit web model requires Gemini Web"));
+        }
         let mode_raw = args
             .get("mode")
             .and_then(|v| v.as_str())
@@ -690,6 +712,7 @@ impl HostServer {
             caller_agent,
             target: target.clone(),
             model: model.clone(),
+            model_selection,
             mode: mode_label.clone(),
             auto_approve_safe_edits,
             timeout_sec,
@@ -762,6 +785,13 @@ impl HostServer {
             }
         }
 
+        // A missing override inherits the previous turn. Explicit null clears it.
+        let model_override = if args.get("model_selection").is_some() || args.get("model").is_some() {
+            let model = args.get("model").and_then(Value::as_str).map(str::to_owned);
+            Some((model, web_model_selection(args)?))
+        } else {
+            None
+        };
         let next_round = prev_turn + 1;
         let mailbox =
             TaskMailbox::create_followup_round(&effective_root, &task_id, next_round, text)
@@ -780,7 +810,7 @@ impl HostServer {
         let (resolved_task_id, notify, _cmd_id) =
             self.inner
                 .dock
-                .dispatch_followup(conv_id, mailbox, timeout_sec)?;
+                .dispatch_followup(conv_id, mailbox, timeout_sec, model_override)?;
 
         if async_mode {
             let srv = self.clone();
@@ -801,6 +831,10 @@ impl HostServer {
 
         self.await_dock_task_with_snapshots(&resolved_task_id, notify, timeout_sec)
             .await
+    }
+
+    pub async fn handle_http_dock_models(&self, probe_only: bool) -> HostResult<Value> {
+        self.inner.dock.request_models(probe_only).await
     }
 
     pub async fn handle_http_dock_dispatch(

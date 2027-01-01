@@ -3,6 +3,7 @@ import { COMPILE_ENABLE_FLOW, COMPILE_INCLUDE_FLOW_CODE } from '../platform/buil
 import { PROTOCOL_VERSION, READ_ONLY_TOOLS, ToolName } from '../protocol/schemas';
 import type { FlowExtensionEvent } from '../adapter/flow/types';
 import type { TaskCheckpoint } from '../storage/indexeddb';
+import type { DockModelCatalog } from '../subagent/dock-models';
 import { HostCommandEnvelope, NativeRpcError, NativeTransport } from './transport';
 
 /** Code points per `history.put` / `history.get` chunk (must stay below the 768 KiB frame cap). */
@@ -478,6 +479,7 @@ export interface ToolClient {
   }): Promise<OutputFilterSnapshot>;
   onDisconnect(cb: (reason: string) => void): () => void;
   onHostCommand?(cb: (cmd: HostCommandEnvelope) => void): () => void;
+  dockModelsResult?(cmdId: string, catalog: DockModelCatalog): Promise<void>;
   dockTaskAck?(params: {
     taskId: string;
     convId?: string;
@@ -616,6 +618,10 @@ export class NativeHostClient implements ToolClient {
 
   onHostCommand(cb: (cmd: HostCommandEnvelope) => void): () => void {
     return this.transport.onHostCommand(cb);
+  }
+
+  async dockModelsResult(cmdId: string, catalog: DockModelCatalog): Promise<void> {
+    await this.transport.request('dock.models.result', { cmdId, catalog }, 5_000);
   }
 
   async dockTaskAck(params: {

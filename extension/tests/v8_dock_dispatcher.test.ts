@@ -4,6 +4,7 @@ import {
   ConversationBinding,
   ConversationSnapshot,
   PlatformAdapter,
+  SendMessageOptions,
   SendReceipt,
 } from '../src/adapter/common/types';
 import {
@@ -29,6 +30,7 @@ class ScriptedWorkerTabAdapter implements PlatformAdapter {
   private readonly listeners = new Set<(ev: AdapterEvent) => void>();
   private turnCount = 0;
   public readonly sentPrompts: string[] = [];
+  public readonly sendOptions: Array<SendMessageOptions | undefined> = [];
   public stopCalledCount = 0;
   public autoRespond = true;
 
@@ -86,8 +88,10 @@ class ScriptedWorkerTabAdapter implements PlatformAdapter {
   async send(
     text: string,
     _expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>,
+    options?: SendMessageOptions,
   ): Promise<SendReceipt> {
     this.sentPrompts.push(text);
+    this.sendOptions.push(options);
     const baseline = this.turnCount;
     const hdr = this.extractHeader(text);
 
@@ -424,6 +428,14 @@ describe('V8 External Agent Dock & Reverse Native Messaging', () => {
     });
 
     try {
+      const neon = {
+        currentLabel: 'Neon High', primaryLabel: 'Deeper analysis',
+        submenuParent: 'Thinking level', submenuLabel: 'High',
+      };
+      const carbon = {
+        currentLabel: 'Carbon Low', primaryLabel: 'Carbon',
+        submenuParent: 'Thinking level', submenuLabel: 'Low',
+      };
       // 1. Dispatch initial task
       await dispatcher.handleHostCommand({
         v: 1,
@@ -439,6 +451,8 @@ describe('V8 External Agent Dock & Reverse Native Messaging', () => {
           effectiveRoot: '/repos/project-alpha',
           callerAgent: 'antigravity-client',
           target: 'gemini-web',
+          model: 'Neon',
+          modelSelection: neon,
           mode: 'edit',
           autoApproveSafeEdits: true,
         },
@@ -451,6 +465,9 @@ describe('V8 External Agent Dock & Reverse Native Messaging', () => {
       expect(host.acks[0]?.tabId).toBe(firstWorkerTabId);
       expect(host.boundModes.get('dock-sess-100')).toBe('agent');
       expect(host.executedTools.some((t) => t.tool === 'write_file')).toBe(true);
+      const sent = createdWorkerTabs[0]!.adapter.sendOptions;
+      expect(sent.length).toBeGreaterThanOrEqual(2);
+      for (const opts of sent) expect(opts).toMatchObject({ desiredModel: neon, requireModel: true });
       expect(host.finishes).toHaveLength(1);
       expect(host.finishes[0]?.status).toBe('completed');
       expect(dispatcher.getSlotsSnapshot()[0]?.state).toBe('parked');
@@ -466,6 +483,7 @@ describe('V8 External Agent Dock & Reverse Native Messaging', () => {
           taskId: 'task-100',
           convId: 'conv-100',
           triggerPrompt: '请继续补充边界测试并写入 result-r2.md，最后一行写 DONE。',
+          modelSelection: carbon,
         },
       });
 
@@ -473,6 +491,7 @@ describe('V8 External Agent Dock & Reverse Native Messaging', () => {
       expect(host.finishes).toHaveLength(2);
       expect(host.finishes[1]?.status).toBe('completed');
       expect(dispatcher.getSlotsSnapshot()[0]?.turnsUsed).toBe(2);
+      expect(sent[sent.length - 1]).toMatchObject({ desiredModel: carbon, requireModel: true });
 
       // 3. Simulate user accidentally closing the parked background tab, then issuing another follow-up:
       // DockDispatcher must reopen using the saved `conversationUrl` via `resumeUrl`!
@@ -493,6 +512,23 @@ describe('V8 External Agent Dock & Reverse Native Messaging', () => {
       expect(createdWorkerTabs[1]!.url).toBe('https://gemini.google.com/app/dock-conv-201');
       expect(host.finishes).toHaveLength(3);
       expect(host.finishes[2]?.status).toBe('completed');
+      expect(createdWorkerTabs[1]!.adapter.sendOptions[0]).toMatchObject({
+        desiredModel: carbon, requireModel: true,
+      });
+
+      // A rejected selection fails the followup before its round number increments.
+      vi.spyOn(createdWorkerTabs[1]!.adapter, 'send').mockResolvedValueOnce({
+        ok: false, submittedAtMs: Date.now(), userMessageKey: null,
+        assistantBaselineKey: null, assistantBaselineCount: 0,
+        error: { code: 'INVALID_PROTOCOL', message: 'Cannot confirm Gemini Web model' },
+      });
+      await dispatcher.handleHostCommand({
+        v: 1, kind: 'host_command', cmdId: 'hc-4', method: 'dock.followup',
+        params: { taskId: 'task-100', convId: 'conv-100', modelSelection: neon },
+      });
+      expect(host.finishes[3]).toMatchObject({
+        status: 'failed', error: 'Cannot confirm Gemini Web model',
+      });
     } finally {
       dispatcher.dispose();
     }

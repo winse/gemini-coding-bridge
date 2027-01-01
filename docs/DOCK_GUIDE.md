@@ -166,6 +166,18 @@ gcb-host install-agent all \
 在刚才那个 gcb-dock 会话（conv_id）上继续追问：把刚才发现的第 2 个边界问题直接在那个 worktree 里修掉，并重新跑一遍 cargo test 验证。
 ```
 
+### 在 Orca 的 GCB Gemini 会话里选择网页模型
+
+使用 `gcb-host acp --target gemini-web` 或兼容的 `gcb-host --acp` 入口。Orca 的 Gemini 适配器在会话建立后读取选项，启动前的模型列表可能为空。Host 和 Chrome 扩展都需要支持此功能。
+
+1. 在会话的模型选择器里选择带有 **Gemini Web ·** 前缀的具体模型。网页的 **Auto** 对应 `gemini-web:auto`。原有的 `auto` 仍按 Dock 默认平台路由，`gemini-web` 和 `aistudio` 仍可直接选择通道。跨通道切换会在下次发送时新建网页会话。
+2. 选定非 Auto 的具体模型后，若网页菜单提供思考强度，再选择 **Thinking level**。`Use page setting` 表示不指定强度。Google AI Studio 当前只支持读取网页设置。
+3. 发送时，GCB 在专用工作标签页应用选择并核对网页状态。无法确认时会停止发送并报错。追问可在同一通道内更换模型或强度。
+
+扩展通过临时后台标签页读取当前账号的菜单，成功结果会复用一分钟。读取失败时可显示带 `cached` 标记的工作台缓存。没有可用数据时只列出通道，可在 Chrome 连接后重新打开会话。不同模型可用的强度可能不同，最终以实际发送页的校验为准。
+
+ACP 客户端通过 [会话配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options) 的 `model`、`thought_level` 和 `session/set_config_option` 进行选择，每次变更后应读取返回的完整 `configOptions`。只支持旧版 `models` 和 `session/set_model` 的客户端可选择模型，无法单独设置强度。
+
 ## 4. MCP 工具接口速查
 
 `gcb-host mcp-stdio` 的 `tools/list` 列出 **17 个工具**。

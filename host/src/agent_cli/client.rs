@@ -181,13 +181,29 @@ pub fn followup_async(
     text: &str,
     timeout_sec: u64,
 ) -> io::Result<DispatchedTurn> {
-    let body = json!({
+    followup_with_model(daemon, client_name, cwd, conv_id, text, timeout_sec, None)
+}
+
+pub fn followup_with_model(
+    daemon: &DaemonRecord,
+    client_name: &str,
+    cwd: &str,
+    conv_id: &str,
+    text: &str,
+    timeout_sec: u64,
+    model_override: Option<&Value>,
+) -> io::Result<DispatchedTurn> {
+    let mut body = json!({
         "conv_id": conv_id,
         "text": text,
         "workspace_dir": cwd,
         "timeout_sec": timeout_sec,
         "async": true
     });
+    if let Some(payload) = model_override {
+        body["model"] = payload["model"].clone();
+        body["model_selection"] = payload["model_selection"].clone();
+    }
     let (status, val) = http_json_request(
         daemon,
         "POST",

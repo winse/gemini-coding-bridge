@@ -141,7 +141,7 @@ export type BackgroundToContentMessage =
   | { channel: 'gcb:content-cmd'; cmd: 'readTranscript'; maxTurns?: number }
   | {
       channel: 'gcb:content-cmd';
-      cmd: 'send';
+      cmd: 'send' | 'sendWithModel';
       text: string;
       expected: Pick<ConversationBinding, 'documentId' | 'conversationKey'>;
       replaceDraft?: boolean;
