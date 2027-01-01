@@ -363,6 +363,47 @@ fn handle_sync_acp_method(
             "id": id,
             "result": {}
         }),
+        "session/options" => {
+            let guard = state.lock().unwrap();
+            let cwd = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| guard.workspace_override.clone())
+                .or_else(|| env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let target = guard.default_target.clone();
+            let model = guard.default_model.clone();
+            let mode = guard.default_mode.clone();
+            let cfg = guard.client_cfg.clone();
+            drop(guard);
+
+            let mut session = AcpSessionState {
+                session_id: "gcb-acp-options".to_string(),
+                cwd,
+                target: target.clone(),
+                model,
+                selection: None,
+                catalog: models::discover(&cfg, &target),
+                orca: models::is_orca(&cfg),
+                mode,
+                conv_id: None,
+                active_task_id: None,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            };
+            session.initialize_model();
+            let result = session.session_result();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "configOptions": result["configOptions"],
+                    "modes": result["modes"]
+                }
+            })
+        }
         "session/new" => {
             let mut guard = state.lock().unwrap();
             let cwd = params

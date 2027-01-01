@@ -383,6 +383,7 @@ fn offline_acp_keeps_legacy_channels_and_isolates_model_state() {
         ("session/set_config_option", json!({"sessionId": first, "configId":"model", "value":"gemini-web"})),
         ("session/set_model", json!({"sessionId": first, "modelId":"gemini-web:unknown"})),
         ("session/set_config_option", json!({"sessionId":"missing", "configId":"model","value":"auto"})),
+        ("session/options", json!({})),
     ];
     let input = messages.iter().enumerate().map(|(id, (method, params))| {
         json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}).to_string()
@@ -401,6 +402,7 @@ fn offline_acp_keeps_legacy_channels_and_isolates_model_state() {
     for index in [6, 9, 10] {
         assert_eq!(replies[index]["error"]["code"], -32602);
     }
+    assert!(replies[11]["result"]["configOptions"].is_array());
 }
 
 #[test]
