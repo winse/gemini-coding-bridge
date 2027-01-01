@@ -342,6 +342,15 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     let reply = |id: u64| msgs.iter().find(|m| m["id"] == id).unwrap();
     assert_eq!(reply(20)["result"]["agentCapabilities"]["sessionCapabilities"]["delete"], json!({}));
     let options = |id: u64| &reply(id)["result"]["configOptions"];
+    assert_eq!(
+        options(21)[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["value"] == "gemini-web:argon")
+            .expect("Argon model option")["_meta"]["reasoningEfforts"],
+        json!(["low", "ultra"])
+    );
     assert_eq!(options(21)[1]["category"], "thought_level");
     assert_eq!(options(21)[1]["currentValue"], "_page");
     assert_eq!(options(21)[0]["options"][4]["name"], "Gemini Web · Argon");

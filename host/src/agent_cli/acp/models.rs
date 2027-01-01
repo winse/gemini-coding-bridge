@@ -246,8 +246,15 @@ impl AcpSessionState {
             })
         };
         let mut add = |id: &str, name: &str, model: Option<&Model>| {
-            options.push(json!({ "value": id, "name": name }));
             let metadata = effort_metadata(model);
+            let mut option = json!({ "value": id, "name": name });
+            if !metadata.is_null() {
+                // Orca's initial model probe reads the model choices from
+                // `configOptions` before it has a live `models` response.
+                // Keep the effort declaration on each choice as well.
+                option["_meta"] = metadata.clone();
+            }
+            options.push(option);
             let mut item = json!({ "modelId": id, "name": name });
             if !metadata.is_null() {
                 item["_meta"] = metadata;
