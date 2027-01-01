@@ -550,11 +550,15 @@ describe('In-Page Workbench & Gemini Reliability Regressions', () => {
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'G', altKey: true, shiftKey: true }));
     expect(handle.getMode()).toBe('hidden');
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', altKey: true, shiftKey: true }));
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'F', code: 'KeyF', altKey: true, shiftKey: true }),
+    );
     expect(handle.getMode()).toBe('full');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'G', altKey: true, shiftKey: true }));
     expect(handle.getMode()).toBe('full');
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', altKey: true, shiftKey: true }));
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', altKey: true, shiftKey: true }),
+    );
     expect(handle.getMode()).toBe('hidden');
 
     handle.dispose();

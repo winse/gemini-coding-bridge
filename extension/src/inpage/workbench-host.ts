@@ -1386,15 +1386,21 @@ export function mountInPageWorkbenchHost(
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.altKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) {
-      if (!isHostInteractive()) return;
-      e.preventDefault();
-      setMode(mode === 'hidden' ? 'full' : 'hidden');
+    if (
+      !e.altKey ||
+      !e.shiftKey ||
+      (e.code !== 'KeyF' && e.key !== 'F' && e.key !== 'f') ||
+      !isHostInteractive()
+    ) {
+      return;
     }
+    e.preventDefault();
+    setMode(mode === 'hidden' ? 'full' : 'hidden');
   };
 
   win.addEventListener('resize', onWindowResize);
-  win.addEventListener('keydown', onKeyDown);
+  // Capture before page-level handlers so Gemini cannot consume the shortcut first.
+  win.addEventListener('keydown', onKeyDown, true);
 
   function scheduleReopenAfterReload(targetConversationKey?: string | null): void {
     if (mode !== 'full' && mode !== 'split') return;

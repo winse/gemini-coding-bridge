@@ -128,6 +128,11 @@ function bootstrapWorkbench(): void {
   const isLatestExternalConversation = (): boolean =>
     Boolean(sessionSync.getLatestState()?.activeTabGemini?.isExternalConversation);
 
+  const isWorkbenchToggleShortcut = (event: KeyboardEvent): boolean =>
+    event.altKey &&
+    event.shiftKey &&
+    (event.code === 'KeyF' || event.key === 'F' || event.key === 'f');
+
   const workbenchController: WorkbenchController & DockUiController = {
       async openSetupPage() {
         await sendScopedAction({ channel: 'gcb:ui-action', action: 'openSetupPage' });
@@ -795,6 +800,22 @@ function bootstrapWorkbench(): void {
     root,
     enhanceWorkbenchTimelineAndTooltips(root, workbenchApp),
   );
+
+  // When the embedded iframe owns focus, key events stay inside this browsing context and never
+  // reach the model page's window listener. Forward the shortcut through the host channel so
+  // Alt+Shift+F works both while typing in the workbench and while interacting with the page.
+  if (embedded) {
+    window.addEventListener(
+      'keydown',
+      (event) => {
+        if (!isWorkbenchToggleShortcut(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void workbenchController.setInPageWorkbenchMode?.('toggle');
+      },
+      true,
+    );
+  }
 
   let reconnectDelayMs = 400;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
