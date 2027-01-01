@@ -72,6 +72,17 @@ describe('Gemini ACP model discovery', () => {
     expect(catalog.levels.map((l) => l.label)).toEqual(['极高', 'adaptive']);
   });
 
+  it('only reports a page default that matches the live Gemini menu', () => {
+    const options = [
+      { label: 'Auto' }, { label: 'Deep analysis', description: '4 Neon' },
+      { label: 'High', submenuParent: 'Thinking level' },
+    ];
+    expect(geminiCatalog(options, 'live', 'Neon High').currentModel).toBe('Neon');
+    expect(geminiCatalog(options, 'live', 'Deep analysis').currentModel).toBe('Neon');
+    expect(geminiCatalog(options, 'live', 'Unknown').currentModel).toBeUndefined();
+    expect(geminiCatalog(options, 'cached', 'Neon High').currentModel).toBeUndefined();
+  });
+
   it('coalesces live inspection on a private worker, releases it and uses cache on failure', async () => {
     const release = vi.fn(async () => {});
     const pool = {
@@ -86,6 +97,7 @@ describe('Gemini ACP model discovery', () => {
     const [a, b] = await Promise.all([discover(), discover()]);
     expect(a).toEqual(b);
     expect(a.models.map((m) => m.name)).toEqual(['Auto', 'Neon']);
+    expect(a.currentModel).toBe('Auto');
     expect(inspect).toHaveBeenCalledWith(17);
     expect(pool.acquire).toHaveBeenCalledTimes(1);
     expect(release).toHaveBeenCalledWith(false);

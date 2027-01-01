@@ -102,6 +102,8 @@ struct AcpSessionState {
     model: Option<String>,
     selection: Option<WebModelSelection>,
     catalog: models::Catalog,
+    orca: bool,
+    level_preset: bool,
     mode: String,
     conv_id: Option<String>,
     active_task_id: Option<String>,
@@ -348,6 +350,7 @@ fn handle_sync_acp_method(
                         "sessionCapabilities": {
                             "list": {},
                             "resume": {},
+                            "delete": {},
                             "close": {}
                         }
                     },
@@ -380,6 +383,8 @@ fn handle_sync_acp_method(
                 model: guard.default_model.clone(),
                 selection: None,
                 catalog: models::Catalog::default(),
+                orca: models::is_orca(&guard.client_cfg),
+                level_preset: false,
                 mode: guard.default_mode.clone(),
                 conv_id: None,
                 active_task_id: None,
@@ -452,6 +457,8 @@ fn handle_sync_acp_method(
                 model: persisted.as_ref().and_then(|p| p.model.clone()),
                 selection: persisted.and_then(|p| p.model_selection),
                 catalog,
+                orca: models::is_orca(&cfg),
+                level_preset: false,
                 mode,
                 conv_id,
                 active_task_id: None,
@@ -475,7 +482,7 @@ fn handle_sync_acp_method(
                     None
                 }
             };
-            let list_val: Vec<Value> = if let Some(arr) = sessions {
+            let mut list_val: Vec<Value> = if let Some(arr) = sessions {
                 arr.into_iter()
                     .map(|item| {
                         json!({
@@ -504,6 +511,8 @@ fn handle_sync_acp_method(
                     })
                     .collect()
             };
+            let hidden = DockSessionStore::new().acp_hidden();
+            list_val.retain(|item| !hidden.contains(item["sessionId"].as_str().unwrap_or("")));
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -511,6 +520,39 @@ fn handle_sync_acp_method(
                     "sessions": list_val
                 }
             })
+        }
+        "session/delete" => {
+            // Orca only opens a discovery session if it can discard it afterwards.
+            // A listing session has no Dock conversation and needs no disk writes.
+            let sid = params["sessionId"].as_str().unwrap_or("").trim();
+            if sid.is_empty() {
+                return json!({ "jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32602, "message": "Missing 'sessionId'"
+                }});
+            }
+            let mut guard = state.lock().unwrap();
+            let conv_id = if sid.starts_with("conv_dock_") {
+                Some(sid)
+            } else {
+                guard.sessions.get(sid).and_then(|s| s.conv_id.as_deref())
+            };
+            if guard.sessions.values().any(|s| {
+                s.active_task_id.is_some()
+                    && (s.session_id == sid || (conv_id.is_some() && s.conv_id.as_deref() == conv_id))
+            }) {
+                return json!({ "jsonrpc": "2.0", "id": id, "error": {
+                    "code": -32000, "message": "Cannot delete an active session"
+                }});
+            }
+            if let Some(conv_id) = conv_id {
+                if let Err(err) = DockSessionStore::new().hide_from_acp(conv_id) {
+                    return json!({ "jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32000, "message": format!("Cannot update ACP history: {err}")
+                    }});
+                }
+            }
+            guard.sessions.remove(sid);
+            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
         }
         "session/close" => {
             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {

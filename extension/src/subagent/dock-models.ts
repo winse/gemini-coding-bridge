@@ -2,6 +2,7 @@ import {
   extractModelShortNameFromOption,
   isAutoModelLabel,
   normalizeModelPickerHierarchy,
+  resolveModelDisplayLabel,
 } from '../adapter/common/model-picker-labels';
 import { THINKING_LEVEL_TRIGGER_RE } from '../adapter/common/model-picker-shared';
 import type { ModelPickerOptionInfo, ModelPickerSnapshot } from '../runtime-messages';
@@ -9,6 +10,7 @@ import type { WorkerTabPool } from './tab-pool';
 
 export interface DockModelCatalog {
   source: 'live' | 'cached' | 'unavailable' | 'probe';
+  currentModel?: string;
   models: Array<{ name: string; primaryLabel: string; auto: boolean }>;
   levels: Array<{ label: string; submenuParent: string }>;
 }
@@ -16,6 +18,7 @@ export interface DockModelCatalog {
 export function geminiCatalog(
   options: ModelPickerOptionInfo[],
   source: DockModelCatalog['source'],
+  currentLabel?: string | null,
 ): DockModelCatalog {
   const catalog: DockModelCatalog = { source, models: [], levels: [] };
   for (const item of normalizeModelPickerHierarchy(options, null)) {
@@ -32,6 +35,13 @@ export function geminiCatalog(
       if (!name || catalog.models.some((m) => m.name.toLowerCase() === name.toLowerCase())) continue;
       catalog.models.push({ name, primaryLabel: label, auto: isAutoModelLabel(name) });
     }
+  }
+  // Only a live trigger can identify the page default. A cached menu may belong
+  // to a different tab or account.
+  if (source === 'live' && currentLabel) {
+    const current = resolveModelDisplayLabel(currentLabel, options).modelName.toLowerCase();
+    const match = catalog.models.find((m) => m.name.toLowerCase() === current);
+    if (match) catalog.currentModel = match.name;
   }
   return catalog;
 }
@@ -52,7 +62,7 @@ export function createDockModelDiscovery(
     try {
       const snapshot = await withDeadline(inspect(lease.tabId), 4000);
       if (!snapshot || snapshot.readOnly || snapshot.triggerDisabled) return;
-      const catalog = geminiCatalog(snapshot.options, 'live');
+      const catalog = geminiCatalog(snapshot.options, 'live', snapshot.currentLabel);
       if (catalog.models.length) {
         recent = { at: Date.now(), catalog };
         return catalog;

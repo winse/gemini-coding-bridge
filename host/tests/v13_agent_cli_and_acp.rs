@@ -158,7 +158,7 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
                         json!({"source":"probe","models":[],"levels":[]})
                     } else {
                         json!({
-                            "source":"live",
+                            "source":"live","currentModel":"Argon",
                             "models":[
                                 {"name":"Auto","primaryLabel":"Auto","auto":true},
                                 {"name":"Argon","primaryLabel":"Deep research"}
@@ -225,6 +225,21 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         }
     });
 
+    // Orca first creates a disposable session to populate its pre-chat picker.
+    let probe_lines = [
+        ("initialize", json!({"protocolVersion":1,"clientInfo":{"name":"orca","version":"1"}})),
+        ("session/new", json!({"cwd":ws_dir.path(),"mcpServers":[]})),
+        ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"thought_level","value":"low"})),
+        ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"model","value":"aistudio"})),
+        ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon:ultra"})),
+        ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon"})),
+        ("session/delete", json!({"sessionId":"gcb-acp-1"})),
+        ("session/delete", json!({"sessionId":"gcb-acp-1"})),
+        ("session/set_model", json!({"sessionId":"gcb-acp-1","modelId":"auto"})),
+        ("session/delete", json!({})),
+    ].iter().enumerate().map(|(i, (method, params))| {
+        json!({"jsonrpc":"2.0","id":20+i,"method":method,"params":params}).to_string()
+    }).collect::<Vec<_>>().join("\n");
     let input_lines = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"orca"}}}).to_string(),
         json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":ws_dir.path().to_string_lossy()}}).to_string(),
@@ -234,6 +249,10 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         json!({"jsonrpc":"2.0","id":7,"method":"session/set_model","params":{"sessionId":"gcb-acp-1","modelId":"gemini-web:argon"}}).to_string(),
         json!({"jsonrpc":"2.0","id":8,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"ultra"}}).to_string(),
         json!({"jsonrpc":"2.0","id":9,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"bogus"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":13,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon:low"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":14,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon:ultra"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":15,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:auto:ultra"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":16,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"ultra"}}).to_string(),
         json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"gcb-acp-1","prompt":[{"type":"text","text":"Say hello"}]}}).to_string(),
     ]
     .join("\n")
@@ -248,6 +267,8 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         let mut opts = AcpCliOptions::default();
         opts.daemon_json_override = Some(daemon_json_clone);
         opts.browser_launch.disable_auto_launch = true;
+        run_acp_streams(Cursor::new(probe_lines), out_buf_writer.clone(), opts.clone()).unwrap();
+        assert!(gcb_host::dock::session_store::DockSessionStore::new().list(None).is_empty());
         run_acp_streams(Cursor::new(input_lines.into_bytes()), out_buf_writer.clone(), opts.clone()).unwrap();
         for _ in 0..100 {
             let txt = String::from_utf8_lossy(&out_buf_reader.0.lock().unwrap()).to_string();
@@ -264,11 +285,20 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
             json!({"jsonrpc":"2.0","id":11,"method":"session/set_config_option","params":{"sessionId":sid,"configId":"thought_level","value":"low"}}),
             json!({"jsonrpc":"2.0","id":12,"method":"session/prompt","params":{"sessionId":sid,"prompt":"follow up"}}),
         ].map(|v| v.to_string()).join("\n");
-        run_acp_streams(Cursor::new(follow), out_buf_writer, opts).unwrap();
+        run_acp_streams(Cursor::new(follow), out_buf_writer.clone(), opts.clone()).unwrap();
         for _ in 0..100 {
             if String::from_utf8_lossy(&out_buf_reader.0.lock().unwrap()).contains("\"id\":12") { break; }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        let history = [
+            json!({"jsonrpc":"2.0","id":30,"method":"session/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":31,"method":"session/delete","params":{"sessionId":sid}}),
+            json!({"jsonrpc":"2.0","id":32,"method":"session/list","params":{}}),
+        ].map(|v| v.to_string()).join("\n");
+        run_acp_streams(Cursor::new(history), out_buf_writer.clone(), opts.clone()).unwrap();
+        opts.daemon_json_override = Some(state_dir.path().join("missing.json"));
+        run_acp_streams(Cursor::new(r#"{"jsonrpc":"2.0","id":33,"method":"session/list","params":{}}"#), out_buf_writer, opts).unwrap();
+        assert!(gcb_host::dock::session_store::DockSessionStore::new().get(&sid).is_some());
     });
 
     acp_handle.await.unwrap();
@@ -289,13 +319,38 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     assert!(new_resp["result"]["modes"]["availableModes"].is_array());
     let model_ids: Vec<_> = new_resp["result"]["models"]["availableModels"]
         .as_array().unwrap().iter().map(|m| m["modelId"].as_str().unwrap()).collect();
-    assert_eq!(model_ids, ["gemini-web", "aistudio", "auto", "gemini-web:auto", "gemini-web:argon"]);
+    assert_eq!(model_ids, ["gemini-web", "aistudio", "auto", "gemini-web:auto", "gemini-web:argon",
+        "gemini-web:argon:low", "gemini-web:argon:ultra"]);
     let reply = |id: u64| msgs.iter().find(|m| m["id"] == id).unwrap();
+    assert_eq!(reply(20)["result"]["agentCapabilities"]["sessionCapabilities"]["delete"], json!({}));
+    let options = |id: u64| &reply(id)["result"]["configOptions"];
+    assert_eq!(options(21)[1]["category"], "thought_level");
+    assert_eq!(options(21)[1]["currentValue"], "_page");
+    assert_eq!(options(21)[0]["options"][6]["name"], "Gemini Web · Argon · Ultra");
+    assert_eq!(options(22)[0]["currentValue"], "gemini-web:argon");
+    assert_eq!(options(22)[1]["currentValue"], "low");
+    assert_eq!(options(23)[1]["category"], "mode");
+    assert_eq!(options(24)[0]["currentValue"], "gemini-web:argon:ultra");
+    assert_eq!(options(24)[1]["currentValue"], "ultra");
+    assert_eq!(options(25)[1]["currentValue"], "_page");
+    assert_eq!(reply(26)["result"], json!({}));
+    assert_eq!(reply(27)["result"], json!({}));
+    assert_eq!(reply(28)["error"]["code"], -32602);
+    assert_eq!(reply(29)["error"]["code"], -32602);
+    assert_eq!(options(13)[1]["currentValue"], "low");
+    assert_eq!(options(14)[1]["currentValue"], "ultra");
+    assert_eq!(reply(15)["error"]["code"], -32602);
+    assert_eq!(options(16)[0]["currentValue"], "gemini-web:argon:ultra");
+    assert_eq!(reply(30)["result"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(reply(31)["result"], json!({}));
+    assert_eq!(reply(32)["result"]["sessions"], json!([]));
+    assert_eq!(reply(33)["result"]["sessions"], json!([]));
     assert_eq!(reply(5)["result"]["configOptions"][0]["currentValue"], "gemini-web:auto");
     assert_eq!(reply(6)["error"]["code"], -32602);
     assert_eq!(reply(8)["result"]["configOptions"][1]["category"], "thought_level");
     assert_eq!(reply(9)["error"]["code"], -32602);
     assert_eq!(reply(10)["result"]["models"]["currentModelId"], "gemini-web:argon");
+    assert_eq!(reply(10)["result"]["models"]["availableModels"].as_array().unwrap().len(), 5);
     assert_eq!(reply(10)["result"]["configOptions"][1]["currentValue"], "ultra");
     assert_eq!(reply(12)["error"]["code"], -32002);
     assert!(reply(12)["error"]["message"].as_str().unwrap().contains("Prompt not sent"));

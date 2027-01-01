@@ -29,15 +29,23 @@ struct Level {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Catalog {
+    current_model: Option<String>,
     models: Vec<Model>,
     levels: Vec<Level>,
     source: String,
 }
 
+pub(super) fn is_orca(cfg: &DockClientConfig) -> bool {
+    cfg.client_name.eq_ignore_ascii_case("orca-acp")
+}
+
 pub(super) fn discover(cfg: &DockClientConfig, target: &str) -> Catalog {
     // Session creation must also work offline, without launching a browser.
-    if channel(target) != "gemini-web" {
+    if channel(target) != "gemini-web"
+        && !(is_orca(cfg) && cfg.default_target.as_deref().map(channel) == Some("gemini-web"))
+    {
         return Catalog::default();
     }
     try_read_running_daemon(cfg)
@@ -77,6 +85,10 @@ fn web_id(name: &str) -> String {
     format!("gemini-web:{}", name.to_lowercase())
 }
 
+fn preset_id(model: &Model, level: &Level) -> String {
+    format!("{}:{}", web_id(&model.name), level.label.to_lowercase())
+}
+
 fn channel(target: &str) -> &str {
     match target {
         "gemini" => "gemini-web",
@@ -86,6 +98,16 @@ fn channel(target: &str) -> &str {
 }
 
 impl AcpSessionState {
+    // Orca's custom ACP catalog only learns thought_level for the active model.
+    // Offer the other choices as single writes too, including before the first prompt.
+    fn presets(&self) -> impl Iterator<Item = (&Model, &Level)> {
+        self.catalog
+            .models
+            .iter()
+            .filter(|m| self.orca && !m.auto)
+            .flat_map(|m| self.catalog.levels.iter().map(move |level| (m, level)))
+    }
+
     pub(super) fn needs_catalog(&self) -> bool {
         channel(&self.target) == "gemini-web" && self.catalog.models.is_empty()
     }
@@ -94,7 +116,13 @@ impl AcpSessionState {
         if channel(&self.target) != "gemini-web" {
             return None;
         }
-        let name = self.model.as_deref()?;
+        let name = match self.model.as_deref() {
+            Some(name) => name,
+            None if self.orca && self.catalog.source == "live" => {
+                self.catalog.current_model.as_deref()?
+            }
+            None => return None,
+        };
         self.catalog.models.iter().find(|m| m.name == name)
     }
 
@@ -135,7 +163,7 @@ impl AcpSessionState {
         let mut options = Vec::new();
         let mut models = Vec::new();
         let target = channel(&self.target);
-        let current = if target == "gemini-web" {
+        let mut current = if target == "gemini-web" {
             self.model
                 .as_deref()
                 .map(web_id)
@@ -143,39 +171,63 @@ impl AcpSessionState {
         } else {
             target.into()
         };
+        let selected_level = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.submenu_label.as_deref());
         let mut add = |id: &str, name: &str| {
             options.push(json!({ "value": id, "name": name }));
             models.push(json!({ "modelId": id, "name": name }));
         };
         for (id, name) in CHANNELS {
+            if id == "gemini-web" && self.orca && self.catalog.source == "live" {
+                if let Some(page) = &self.catalog.current_model {
+                    add(id, &format!("Gemini Web (page · {page})"));
+                    continue;
+                }
+            }
             add(id, name);
         }
-        if target == "gemini-web" {
+        if target == "gemini-web" || (self.orca && !self.catalog.models.is_empty()) {
+            let suffix = if self.catalog.source == "cached" {
+                " (cached)"
+            } else {
+                ""
+            };
             for item in &self.catalog.models {
-                let suffix = if self.catalog.source == "cached" {
-                    " (cached)"
-                } else {
-                    ""
-                };
                 add(
                     &web_id(&item.name),
                     &format!("Gemini Web · {}{suffix}", item.name),
                 );
             }
-            if let Some(name) = self.model.as_ref().filter(|_| self.web_model().is_none()) {
+            for (model, level) in self.presets() {
+                let id = preset_id(model, level);
+                if self.level_preset
+                    && self.model.as_ref() == Some(&model.name)
+                    && selected_level == Some(level.label.as_str())
+                {
+                    current = id.clone();
+                }
+                add(
+                    &id,
+                    &format!("Gemini Web · {} · {}{suffix}", model.name, level.label),
+                );
+            }
+            if let Some(name) = self
+                .model
+                .as_ref()
+                .filter(|_| target == "gemini-web" && self.web_model().is_none())
+            {
                 add(&current, &format!("Gemini Web · {name} (unverified)"));
             }
-        } else if !CHANNELS.iter().any(|(id, _)| *id == target) {
+        }
+        if !CHANNELS.iter().any(|(id, _)| *id == target) {
             add(target, target);
         }
         let mut config = vec![json!({
             "id": "model", "name": "Platform / Model", "category": "model", "type": "select",
             "currentValue": current, "options": options
         })];
-        let selected_level = self
-            .selection
-            .as_ref()
-            .and_then(|s| s.submenu_label.as_deref());
         let show_levels =
             self.web_model().is_some_and(|m| !m.auto) && !self.catalog.levels.is_empty();
         // Even if the menu became unavailable, keep a persisted override visible and clearable.
@@ -237,10 +289,16 @@ impl AcpSessionState {
                 .into();
             }
             "model" => {
+                let preset = self
+                    .presets()
+                    .find(|(m, l)| preset_id(m, l) == value)
+                    .map(|(m, l)| (m.name.clone(), l.clone()));
                 let (target, model) = if CHANNELS.iter().any(|(id, _)| *id == channel(value)) {
                     (channel(value).to_owned(), None)
+                } else if let Some((name, _)) = &preset {
+                    ("gemini-web".into(), Some(name.clone()))
                 } else if let Some(item) = self.catalog.models.iter().find(|m| {
-                    channel(&self.target) == "gemini-web"
+                    (channel(&self.target) == "gemini-web" || self.orca)
                         && (web_id(&m.name) == value
                             || m.name.eq_ignore_ascii_case(value)
                             || m.primary_label == value)
@@ -258,13 +316,17 @@ impl AcpSessionState {
                 if channel(&self.target) != target {
                     // A parked tab cannot change platform.
                     self.conv_id = None;
-                } else if model == self.model {
+                } else if model == self.model && preset.is_none() && !self.level_preset {
                     return Ok(());
                 }
                 self.target = target;
                 self.model = model;
                 self.selection = None;
                 self.initialize_model();
+                self.level_preset = preset.is_some();
+                if let Some((_, level)) = preset {
+                    self.apply_level(Some(&level))?;
+                }
             }
             "thought_level" => {
                 let clearing = value == "_page"
@@ -278,26 +340,54 @@ impl AcpSessionState {
                 {
                     return Err("Thinking level is unavailable for this model");
                 }
-                let selection = self.selection.as_mut().ok_or("No Gemini model selected")?;
-                let name = self.model.as_deref().ok_or("No Gemini model selected")?;
-                if value == "_page" {
-                    selection.current_label = name.into();
-                    selection.submenu_parent = None;
-                    selection.submenu_label = None;
+                let level = if value == "_page" {
+                    None
                 } else {
-                    let level = self
-                        .catalog
-                        .levels
-                        .iter()
-                        .find(|l| l.label.to_lowercase() == value)
-                        .ok_or("Unknown thinking level")?;
-                    selection.current_label = format!("{name} {}", level.label);
-                    selection.submenu_parent = Some(level.submenu_parent.clone());
-                    selection.submenu_label = Some(level.label.clone());
+                    Some(
+                        self.catalog
+                            .levels
+                            .iter()
+                            .find(|l| l.label.to_lowercase() == value)
+                            .ok_or("Unknown thinking level")?
+                            .clone(),
+                    )
+                };
+                // Leave a default route unpinned until the user requests an explicit
+                // level. Then verify both the observed model and level at send time.
+                if self.model.is_none() {
+                    if level.is_none() {
+                        return Ok(());
+                    }
+                    self.model = self.web_model().map(|m| m.name.clone());
+                    self.initialize_model();
                 }
+                // Some clients echo the selected preset's level after setting the model.
+                if self.level_preset
+                    && level.as_ref().map(|l| &l.label)
+                        == self
+                            .selection
+                            .as_ref()
+                            .and_then(|s| s.submenu_label.as_ref())
+                {
+                    return Ok(());
+                }
+                self.apply_level(level.as_ref())?;
+                self.level_preset = false;
             }
             _ => return Err("Unknown configId"),
         }
+        Ok(())
+    }
+
+    fn apply_level(&mut self, level: Option<&Level>) -> Result<(), &'static str> {
+        let selection = self.selection.as_mut().ok_or("No Gemini model selected")?;
+        let name = self.model.as_deref().ok_or("No Gemini model selected")?;
+        selection.current_label = match level {
+            Some(level) => format!("{name} {}", level.label),
+            None => name.into(),
+        };
+        selection.submenu_parent = level.map(|l| l.submenu_parent.clone());
+        selection.submenu_label = level.map(|l| l.label.clone());
         Ok(())
     }
 }

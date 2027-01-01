@@ -168,13 +168,15 @@ gcb-host install-agent all \
 
 ### 在 Orca 的 GCB Gemini 会话里选择网页模型
 
-使用 `gcb-host acp --target gemini-web` 或兼容的 `gcb-host --acp` 入口。Orca 的 Gemini 适配器在会话建立后读取选项，启动前的模型列表可能为空。Host 和 Chrome 扩展都需要支持此功能。
+在 Orca 的自定义 ACP 代理中，使用 `gcb-host acp --target gemini-web` 或兼容的 `gcb-host --acp` 入口。请先连接 Chrome 扩展并启用 Dock。打开模型选择器时，Orca 会创建临时 ACP 会话读取模型，再用 [`session/delete`](https://agentclientprotocol.com/protocol/v1/session-delete) 清理它。这个过程不会发送提示词。对已有会话执行该操作只会从 ACP 历史列表隐藏记录，Dock 和网页对话会保留。
 
-1. 在会话的模型选择器里选择带有 **Gemini Web ·** 前缀的具体模型。网页的 **Auto** 对应 `gemini-web:auto`。原有的 `auto` 仍按 Dock 默认平台路由，`gemini-web` 和 `aistudio` 仍可直接选择通道。跨通道切换会在下次发送时新建网页会话。
-2. 选定非 Auto 的具体模型后，若网页菜单提供思考强度，再选择 **Thinking level**。`Use page setting` 表示不指定强度。Google AI Studio 当前只支持读取网页设置。
+1. 在 **GCB Gemini** 的模型选择器中选一个具体模型，例如 **Gemini Web · Neon**。若首条消息前强度滑块不可用，可以直接选 **Gemini Web · Neon · High** 这样的组合项，同时设置模型和思考强度。可选名称来自当前账号的网页菜单。
+2. 当前模型提供思考强度时，也可用 **Thinking level** 单独调整。`Use page setting` 表示沿用网页强度。使用 **Gemini Web (page · …)** 时，手动指定强度会同时选定当时读取到的网页模型。网页 **Auto** 和 AI Studio 不提供强度设置。
 3. 发送时，GCB 在专用工作标签页应用选择并核对网页状态。无法确认时会停止发送并报错。追问可在同一通道内更换模型或强度。
 
-扩展通过临时后台标签页读取当前账号的菜单，成功结果会复用一分钟。读取失败时可显示带 `cached` 标记的工作台缓存。没有可用数据时只列出通道，可在 Chrome 连接后重新打开会话。不同模型可用的强度可能不同，最终以实际发送页的校验为准。
+网页的 **Auto** 对应 `gemini-web:auto`，`auto` 仍按 Dock 默认平台路由。`gemini-web` 和 `aistudio` 可直接选择通道。跨通道切换会在下次发送时新建网页会话。
+
+扩展通过临时后台标签页读取当前账号的菜单，成功结果会复用一分钟。读取失败时可显示带 `cached` 标记的工作台缓存。若仍只看到三个通道，请确认 Orca 指向新版 Host、在 Chrome 中重新加载新版扩展，然后重新打开 GCB Gemini 的模型菜单。不同模型可用的强度可能不同，最终以实际发送页的校验为准。
 
 ACP 客户端通过 [会话配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options) 的 `model`、`thought_level` 和 `session/set_config_option` 进行选择，每次变更后应读取返回的完整 `configOptions`。只支持旧版 `models` 和 `session/set_model` 的客户端可选择模型，无法单独设置强度。
 
