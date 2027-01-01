@@ -231,7 +231,6 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         ("session/new", json!({"cwd":ws_dir.path(),"mcpServers":[]})),
         ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"thought_level","value":"low"})),
         ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"model","value":"aistudio"})),
-        ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon:ultra"})),
         ("session/set_config_option", json!({"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon"})),
         ("session/delete", json!({"sessionId":"gcb-acp-1"})),
         ("session/delete", json!({"sessionId":"gcb-acp-1"})),
@@ -249,10 +248,7 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
         json!({"jsonrpc":"2.0","id":7,"method":"session/set_model","params":{"sessionId":"gcb-acp-1","modelId":"gemini-web:argon"}}).to_string(),
         json!({"jsonrpc":"2.0","id":8,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"ultra"}}).to_string(),
         json!({"jsonrpc":"2.0","id":9,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"bogus"}}).to_string(),
-        json!({"jsonrpc":"2.0","id":13,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon:low"}}).to_string(),
-        json!({"jsonrpc":"2.0","id":14,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:argon:ultra"}}).to_string(),
-        json!({"jsonrpc":"2.0","id":15,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"model","value":"gemini-web:auto:ultra"}}).to_string(),
-        json!({"jsonrpc":"2.0","id":16,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"ultra"}}).to_string(),
+        json!({"jsonrpc":"2.0","id":13,"method":"session/set_config_option","params":{"sessionId":"gcb-acp-1","configId":"thought_level","value":"ultra"}}).to_string(),
         json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"gcb-acp-1","prompt":[{"type":"text","text":"Say hello"}]}}).to_string(),
     ]
     .join("\n")
@@ -319,28 +315,23 @@ async fn acp_stdio_full_turn_streams_tool_and_message_updates() {
     assert!(new_resp["result"]["modes"]["availableModes"].is_array());
     let model_ids: Vec<_> = new_resp["result"]["models"]["availableModels"]
         .as_array().unwrap().iter().map(|m| m["modelId"].as_str().unwrap()).collect();
-    assert_eq!(model_ids, ["gemini-web", "aistudio", "auto", "gemini-web:auto", "gemini-web:argon",
-        "gemini-web:argon:low", "gemini-web:argon:ultra"]);
+    assert_eq!(model_ids, ["gemini-web", "aistudio", "auto", "gemini-web:auto", "gemini-web:argon"]);
     let reply = |id: u64| msgs.iter().find(|m| m["id"] == id).unwrap();
     assert_eq!(reply(20)["result"]["agentCapabilities"]["sessionCapabilities"]["delete"], json!({}));
     let options = |id: u64| &reply(id)["result"]["configOptions"];
     assert_eq!(options(21)[1]["category"], "thought_level");
     assert_eq!(options(21)[1]["currentValue"], "_page");
-    assert_eq!(options(21)[0]["options"][6]["name"], "Gemini Web · Argon · Ultra");
-    assert_eq!(options(22)[0]["currentValue"], "gemini-web:argon");
+    assert_eq!(options(21)[0]["options"][4]["name"], "Gemini Web · Argon");
+    assert!(!options(21)[0]["options"].as_array().unwrap().iter()
+        .any(|item| item["value"].as_str().unwrap_or("").contains(":low")));
     assert_eq!(options(22)[1]["currentValue"], "low");
     assert_eq!(options(23)[1]["category"], "mode");
-    assert_eq!(options(24)[0]["currentValue"], "gemini-web:argon:ultra");
-    assert_eq!(options(24)[1]["currentValue"], "ultra");
-    assert_eq!(options(25)[1]["currentValue"], "_page");
+    assert_eq!(options(24)[1]["currentValue"], "_page");
+    assert_eq!(reply(25)["result"], json!({}));
     assert_eq!(reply(26)["result"], json!({}));
-    assert_eq!(reply(27)["result"], json!({}));
+    assert_eq!(reply(27)["error"]["code"], -32602);
     assert_eq!(reply(28)["error"]["code"], -32602);
-    assert_eq!(reply(29)["error"]["code"], -32602);
-    assert_eq!(options(13)[1]["currentValue"], "low");
-    assert_eq!(options(14)[1]["currentValue"], "ultra");
-    assert_eq!(reply(15)["error"]["code"], -32602);
-    assert_eq!(options(16)[0]["currentValue"], "gemini-web:argon:ultra");
+    assert_eq!(options(13)[1]["currentValue"], "ultra");
     assert_eq!(reply(30)["result"]["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(reply(31)["result"], json!({}));
     assert_eq!(reply(32)["result"]["sessions"], json!([]));

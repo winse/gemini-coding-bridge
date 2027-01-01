@@ -170,7 +170,7 @@ gcb-host install-agent all \
 
 在 Orca 的自定义 ACP 代理中，使用 `gcb-host acp --target gemini-web` 或兼容的 `gcb-host --acp` 入口。请先连接 Chrome 扩展并启用 Dock。打开模型选择器时，Orca 会创建临时 ACP 会话读取模型，再用 [`session/delete`](https://agentclientprotocol.com/protocol/v1/session-delete) 清理它。这个过程不会发送提示词。对已有会话执行该操作只会从 ACP 历史列表隐藏记录，Dock 和网页对话会保留。
 
-1. 在 **GCB Gemini** 的模型选择器中选一个具体模型，例如 **Gemini Web · Neon**。若首条消息前强度滑块不可用，可以直接选 **Gemini Web · Neon · High** 这样的组合项，同时设置模型和思考强度。可选名称来自当前账号的网页菜单。
+1. 在 **GCB Gemini** 的模型选择器中选一个具体模型，例如 **Gemini Web · Neon**。模型列表只展示模型，不会把思考强度拆成重复的模型项。可选名称来自当前账号的网页菜单。
 2. 当前模型提供思考强度时，也可用 **Thinking level** 单独调整。`Use page setting` 表示沿用网页强度。使用 **Gemini Web (page · …)** 时，手动指定强度会同时选定当时读取到的网页模型。网页 **Auto** 和 AI Studio 不提供强度设置。
 3. 发送时，GCB 在专用工作标签页应用选择并核对网页状态。无法确认时会停止发送并报错。追问可在同一通道内更换模型或强度。
 

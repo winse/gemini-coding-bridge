@@ -85,10 +85,6 @@ fn web_id(name: &str) -> String {
     format!("gemini-web:{}", name.to_lowercase())
 }
 
-fn preset_id(model: &Model, level: &Level) -> String {
-    format!("{}:{}", web_id(&model.name), level.label.to_lowercase())
-}
-
 fn channel(target: &str) -> &str {
     match target {
         "gemini" => "gemini-web",
@@ -98,16 +94,6 @@ fn channel(target: &str) -> &str {
 }
 
 impl AcpSessionState {
-    // Orca's custom ACP catalog only learns thought_level for the active model.
-    // Offer the other choices as single writes too, including before the first prompt.
-    fn presets(&self) -> impl Iterator<Item = (&Model, &Level)> {
-        self.catalog
-            .models
-            .iter()
-            .filter(|m| self.orca && !m.auto)
-            .flat_map(|m| self.catalog.levels.iter().map(move |level| (m, level)))
-    }
-
     pub(super) fn needs_catalog(&self) -> bool {
         channel(&self.target) == "gemini-web" && self.catalog.models.is_empty()
     }
@@ -163,7 +149,7 @@ impl AcpSessionState {
         let mut options = Vec::new();
         let mut models = Vec::new();
         let target = channel(&self.target);
-        let mut current = if target == "gemini-web" {
+        let current = if target == "gemini-web" {
             self.model
                 .as_deref()
                 .map(web_id)
@@ -198,19 +184,6 @@ impl AcpSessionState {
                 add(
                     &web_id(&item.name),
                     &format!("Gemini Web · {}{suffix}", item.name),
-                );
-            }
-            for (model, level) in self.presets() {
-                let id = preset_id(model, level);
-                if self.level_preset
-                    && self.model.as_ref() == Some(&model.name)
-                    && selected_level == Some(level.label.as_str())
-                {
-                    current = id.clone();
-                }
-                add(
-                    &id,
-                    &format!("Gemini Web · {} · {}{suffix}", model.name, level.label),
                 );
             }
             if let Some(name) = self
@@ -289,14 +262,8 @@ impl AcpSessionState {
                 .into();
             }
             "model" => {
-                let preset = self
-                    .presets()
-                    .find(|(m, l)| preset_id(m, l) == value)
-                    .map(|(m, l)| (m.name.clone(), l.clone()));
                 let (target, model) = if CHANNELS.iter().any(|(id, _)| *id == channel(value)) {
                     (channel(value).to_owned(), None)
-                } else if let Some((name, _)) = &preset {
-                    ("gemini-web".into(), Some(name.clone()))
                 } else if let Some(item) = self.catalog.models.iter().find(|m| {
                     (channel(&self.target) == "gemini-web" || self.orca)
                         && (web_id(&m.name) == value
@@ -316,17 +283,13 @@ impl AcpSessionState {
                 if channel(&self.target) != target {
                     // A parked tab cannot change platform.
                     self.conv_id = None;
-                } else if model == self.model && preset.is_none() && !self.level_preset {
+                } else if model == self.model {
                     return Ok(());
                 }
                 self.target = target;
                 self.model = model;
                 self.selection = None;
                 self.initialize_model();
-                self.level_preset = preset.is_some();
-                if let Some((_, level)) = preset {
-                    self.apply_level(Some(&level))?;
-                }
             }
             "thought_level" => {
                 let clearing = value == "_page"
@@ -361,18 +324,7 @@ impl AcpSessionState {
                     self.model = self.web_model().map(|m| m.name.clone());
                     self.initialize_model();
                 }
-                // Some clients echo the selected preset's level after setting the model.
-                if self.level_preset
-                    && level.as_ref().map(|l| &l.label)
-                        == self
-                            .selection
-                            .as_ref()
-                            .and_then(|s| s.submenu_label.as_ref())
-                {
-                    return Ok(());
-                }
                 self.apply_level(level.as_ref())?;
-                self.level_preset = false;
             }
             _ => return Err("Unknown configId"),
         }
